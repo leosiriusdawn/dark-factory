@@ -1735,6 +1735,20 @@ entries:
     manifested_phase: unknown
     note: A plan step named a test path that does not exist, so the step's premise was never checked against the tree. The agent caught it on its own, and the digest shows no dispatch or filing consequence beyond that.
     evidence_quote: step-7 names a test path that doesn't exist, and the real test skips `plans/` anyway.
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 16a679c7-4589-4205-bff4-dac054a16370
+    origin_phase: unknown
+    manifested_phase: implement
+    note: The escalation's claim about what task 3962 changed was wrong. The agent checked the tree and corrected the premise before acting on it, showing an unverified task premise carried into dispatched work.
+    evidence_quote: The escalation says task 3962 added `stale_candidate` to the other outcome fakes; it didn't. It added `merge_sha=None` to the `RedVerifyContext` builds in four test files.
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 5e4eabbd-69c3-430d-adf2-746eeca84471
+    origin_phase: unknown
+    manifested_phase: architect
+    note: The filed task text stated a false premise about lane routing (the nightly legibility job as a docs-lane example). The agent found the premise was wrong and recorded a correction on the plan. The digest shows no verification at filing time, so origin phase is unknown.
+    evidence_quote: '**Task-text correction:** the task gives the nightly legibility job as an example of a run of docs requests. It always enqueues in the normal lane, so it never sends docs-lane requests; I recorded that correction on the plan.'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -31882,6 +31896,13 @@ entries:
     manifested_phase: unknown
     note: The digest's guard-trip detector counts source text that merely names the guard error as a trip. The trigger token here is DarkFactoryPathScopeViolation rather than 'blocked:', so the match rests on the same mechanism, not the identical token. The session's own text says it was not a refusal, and df_guard is 16 despite no real refusal.
     evidence_quote: The sighting was not a refusal.** The session it cites (task 10416) never got a `DarkFactoryPathScopeViolation` reply. It grepped the source of `agent_tool_descriptions.py`, which contains that error name, and the census detector in `scripts/legibility/detectors.py` counted the grep output as a guard trip.
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 28a30929-fe2f-447b-aef4-e03d16852bac
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The guard-trip detector counted a '+' source-diff line as a guard trip. The trigger token is 'done_gate_missing_files' rather than 'blocked:', but the mechanism the title names (source-diff text counted as a guard trip) is shown.
+    evidence_quote: '(record 45) [done_gate_missing_files] +        for fragment in (''42'', ''done'', ''done_gate_missing_files'', _SITE):'
   filed_tickets:
   - ticket: tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ
     project_root: /home/leo/src/dark-factory
@@ -32172,6 +32193,13 @@ entries:
     manifested_phase: verify
     note: Ruff I001 fires on a TDD test file whose import of orchestrator.merge_lane.known_red is not yet resolvable (ModuleNotFoundError for that module appears in the same session). The digest does not show the hand-applied gate override that the entry title names, so this match rests on the I001-on-unwritten-module pattern alone.
     evidence_quote: "I001 [*] Import block is un-sorted or un-formatted\n  --> orchestrator/tests/test_known_red_book.py:2:1 ... from orchestrator.merge_lane.known_red import ( ... ) ... - (record 532) [modulenotfounderror] E   ModuleNotFoundError: No module named 'orchestrator.merge_lane.known_red'"
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 7427b583-2c05-4860-ba31-2b3c96c8f713
+    origin_phase: implement
+    manifested_phase: verify
+    note: A TDD RED test file imports first-party module orchestrator.merge_test_schedule.leaks, which does not exist yet. Ruff's isort check then reports I001 on that import block at the ruff gate, matching the entry's mechanism.
+    evidence_quote: "I001 [*] Import block is un-sorted or un-formatted\n  --> orchestrator/tests/test_merge_test_schedule_leaks.py:3:1 ... from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow, LeakTransition, leak_event_data ... written against the new module orchestrator.merge_test_schedule.leaks (it does not exist yet)."
   filed_tickets:
   - ticket: tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM
     project_root: /home/leo/src/dark-factory
@@ -32815,6 +32843,41 @@ entries:
     manifested_phase: ops
     note: The not_found signal fired on a recon report's prose describing a file's absence, not on a failed command. The detector is counting quoted report text as a tool failure.
     evidence_quote: '[does not exist] ...d/tests/js/_jsx_harness.mjs. That is NOT on main. Measured 2026-09-08: the file does not exist'
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 493e3352-c97c-4e4e-b58a-d2b4e0714d8c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The digest's not_found count of 8 is driven by quoted source and prose text (e.g., a test assertion string and a raise statement in code under read), not by failed shell commands. Only record 73 shows an actual failed command, and it is a cat of a missing .task file.
+    evidence_quote: (record 635) [no such file or directory] raise FileNotFoundError(2, "No such file or directory", "systemd-cat")
+  - date: '2026-12-24'
+    project: dark_factory
+    session: dbd052d4-703a-4b44-9040-30f7b758cb60
+    origin_phase: ops
+    manifested_phase: ops
+    note: 'The digest''s not_found signal fired on text that was quoted content, not a failed command: a source-code raise statement (record 69) and a diff hunk line (record 96). The detector matched the phrase, not an actual failed lookup. The matched text is source and diff rather than documentation prose, but the mechanism is the same.'
+    evidence_quote: '- (record 69) [not found in] raise RuntimeError(f''CheckpointResult not found in {async_base_source}'')'
+  - date: '2026-12-24'
+    project: dark_factory
+    session: ccfecd9a-22a1-49a2-9fce-e59dedeea913/subagents/agent-ad3c5230dafcd026c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on command-not-found-style wording ("does not exist") that appears inside a docstring's prose, not on a failed command. This is the documentation-prose false positive the entry names.
+    evidence_quote: '[does not exist] """Every would-leak row in write order; none when the store does not exist, which is never created."""'
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 9b9c4330-094d-489e-bd70-9260975dda9e
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The not_found signal fired on the phrase 'does not exist' inside quoted task prose describing a producer step's verification, not on a failed command. The digest is a recon-class session with 0 user turns and no other signal counts.
+    evidence_quote: (record 46) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies "does not exist today"
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 2033103f-8bed-4969-9ddd-32f3459e6bc3
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The digest's single not_found signal fires on 'no such file or directory' text inside a quoted record (record 43) from a recon report, while tool_error and the other counters are zero, so no failed command produced the signal.
+    evidence_quote: '(record 43) [no such file or directory] ...ccache: error: failed to spawn Command { cd \"/opt/reify-canon/ws/...\" }` and `No such file or directory (os error 2)`.'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -52472,6 +52535,45 @@ candidates:
     origin_phase: ops
     manifested_phase: ops
     evidence_quote: systemd-run --user PATH lacks ~/.local/npm-global/bin → codex 'inner command not found'
+- id: cand-20261224-1
+  title: Cross-subproject imports fail at collection under verify's `uv run --project` despite root conftest sys.path wiring
+  cause: verify.py runs `uv run --project <subproject> pytest <subproject>/tests/...`, which limits the environment to one subproject, while the root conftest.py puts all workspace subprojects' src/ on sys.path. Imports from other subprojects therefore raise ModuleNotFoundError/reportMissingImports at collection, and the agent must diagnose an environment-wiring fault rather than a code fault.
+  area: verify-harness / python-environment
+  first_seen: '2026-12-24'
+  disposition: pending
+  sightings:
+  - date: '2026-12-24'
+    project: dark_factory
+    session: 3618fb6e-a831-4faa-9619-9e62babf1c22
+    origin_phase: unknown
+    manifested_phase: verify
+    evidence_quote: '...or any cross-subproject import not among orchestrator/shared/escalation) raises ModuleNotFoundError/reportMissingImports even though the root conftest.py wires all workspace subprojects'' src/ onto sys.path. Cause: verify.py runs `uv run --project orchestrator pytest orchestrator/tests/...`, which m'
+- id: cand-20261224-2
+  title: Scripted heredoc source edit asserts a guessed old-string anchor that is not in the file, failing the edit and forcing a re-read
+  cause: The agent wrote a python3 heredoc edit script whose old-text literal was not present in the target file. The script's assertion fired, so the edit was not applied and the agent had to re-read the file before retrying.
+  area: agent edit tooling (scripted in-place source edits via Bash heredoc)
+  first_seen: '2026-12-24'
+  disposition: pending
+  sightings:
+  - date: '2026-12-24'
+    project: dark_factory
+    session: fee8bf07-cc1d-4ef3-80ea-234af2564acc
+    origin_phase: implement
+    manifested_phase: implement
+    evidence_quote: "Bash({\"command\": \"python3 - <<'PY'\\nimport pathlib\\np=pathlib.Path('orchestrator/src/orchestrator/deterministic_runner.py')\\ns=p.read_text()\\nold='''        Swallowing the exception here converts an escape...) -> [exit 1] Exit code 1\nTraceback (most recent call last):\n  File \"<stdin>\", line 14, in <module>\nAssertionError"
+- id: cand-20261224-3
+  title: Recon agent repeatedly calls a nonexistent MCP tool name (count_memories_by_metadata) instead of a tool the server exposes
+  cause: The recon agent's model of the fused-memory tool surface does not match the tools the server actually registers. It invokes count_memories_by_metadata, which the harness rejects as unavailable, and repeats the call across several task ids without falling back to a valid tool.
+  area: recon / fused-memory tool surface
+  first_seen: '2026-12-24'
+  disposition: pending
+  sightings:
+  - date: '2026-12-24'
+    project: dark_factory
+    session: ed84cbb9-48dc-4eb0-ba51-99ae661393fd
+    origin_phase: recon
+    manifested_phase: recon
+    evidence_quote: '(record 37) count_memories_by_metadata({"filters": "{\"task_id\": \"1828\", \"stage2_suppress\": true}", "project_id": "solar_challenge"}) -> <tool_use_error>Error: No such tool available: count_memories_by_metadata</tool_use_error>'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
