@@ -312,6 +312,7 @@ class Host(Protocol):
     def lease_reading(self, tier: Tier) -> LeaseReading: ...
     def file_page(self, page: Page) -> bool: ...
     def log(self, line: str) -> None: ...
+    def warning(self, line: str) -> None: ...
 
 
 def unsupported(spec: TierSpec) -> tuple[str, ...]:
@@ -815,7 +816,7 @@ def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
     try:
         return read()
     except Exception as exc:
-        host.log(f"report: could not read {label} ({type(exc).__name__}: {exc}); showing unknown")
+        host.warning(f"report: could not read {label} ({type(exc).__name__}: {exc}); showing unknown")
         return None
 
 

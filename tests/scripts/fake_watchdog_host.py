@@ -238,3 +238,6 @@ class FakeHost:
 
     def log(self, line: str) -> None:
         self.lines.append(line)
+
+    def warning(self, line: str) -> None:
+        self.lines.append(f"WARNING: {line}")

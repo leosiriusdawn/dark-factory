@@ -143,6 +143,9 @@ class WatchdogHost:
     def log(self, line: str) -> None:
         self._journal(line)
 
+    def warning(self, line: str) -> None:
+        self._journal.warning(line)
+
     def now(self) -> float:
         return time.time()
 
@@ -170,7 +173,7 @@ class WatchdogHost:
         except urllib.error.HTTPError as exc:
             return exc.code
         except Exception as exc:
-            self._journal(f"{url} gave no HTTP response within {timeout_secs}s ({type(exc).__name__}: {exc})")
+            self._journal.warning(f"{url} gave no HTTP response within {timeout_secs}s ({type(exc).__name__}: {exc})")
             return None
 
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None:
