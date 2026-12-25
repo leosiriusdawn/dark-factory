@@ -58,6 +58,7 @@ from orchestrator.stranded_verified_green import (
     submit_verified_green_merge_request,
 )
 from orchestrator.task_ground_truth import EscalationRef
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
@@ -556,6 +557,29 @@ class TestMaybeSubmitStrandedVerifiedGreen:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'stranded-reaper'
+
+    async def test_submit_queues_the_request_at_its_tasks_tier(
+        self, harness: Harness, tmp_path: Path,
+    ) -> None:
+        """The stranded submission's merge_queued row carries the task's tier
+        and pin as the scheduler answers them (task 10118)."""
+        harness.scheduler.task_priority = (
+            lambda task_id: TaskPriority(tier='high', pinned=True, base_tier='low')
+        )
+        with patch(
+            'orchestrator.harness.detect_verified_green',
+            AsyncMock(return_value=_match(tmp_path)),
+        ):
+            await _submit_stranded(harness, _TID, {})
+
+        assert harness.event_store is not None
+        [row] = harness.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TID,
+        )
+        data = row.get('data') or {}
+        assert (data.get('tier'), data.get('base_tier'), data.get('pinned')) == (
+            'high', 'low', True,
+        )
 
     async def test_submit_records_the_merge_worker_s_pipeline_depth(
         self, harness: Harness, tmp_path: Path,
@@ -1592,6 +1616,7 @@ class TestSubmitVerifiedGreenMergeRequest:
         merge_queue: asyncio.Queue | None = None,
         config: Any = None,
         pipeline_depth: Callable[[], int] | None = None,
+        task_priority: TaskPriorityLookup | None = None,
     ):
         from orchestrator.merge_lane.types import QueuedBranch
 
@@ -1613,6 +1638,7 @@ class TestSubmitVerifiedGreenMergeRequest:
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
             update_task=update_task or AsyncMock(return_value=None),
+            task_priority=task_priority,
             pipeline_depth=pipeline_depth,
         )
         return req, queue
