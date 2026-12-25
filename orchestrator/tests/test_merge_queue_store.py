@@ -53,6 +53,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict
 from orchestrator.merge_lane.worker import GroupMergeRequest, MergeRequest, patch_content_contained
+from orchestrator.task_priority import TaskPriority
 
 pytestmark = pytest.mark.medium
 
@@ -778,6 +779,42 @@ class TestRecoveryRecordsThePipelineDepth:
         rows = await self._recover(tmp_path, registry=InFlightMergeRegistry())
 
         assert [row['queue_depth'] for row in rows] == [9, 9]
+
+
+@pytest.mark.asyncio
+class TestRecoveryRecordsTheTaskTier:
+    """Every recovered request's merge_queued row carries its task's tier
+    (task 10118), on the no-registry phase 2a and the registry phase 2b alike."""
+
+    async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
+        config = _real_config(tmp_path)
+        wt = tmp_path / 'wt'
+        wt.mkdir()
+        store = MergeQueueStore(tmp_path / 'merge_queue.json')
+        store.record(_make_req('42', '42', wt, config))
+        event_store = EventStore(tmp_path / 'runs.db', 'run-10118')
+
+        await recover_pending_merges(
+            store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
+            main_branch='main', branch_prefix='task/', registry=registry,
+            enqueue_merge_request=enqueue_merge_request,
+            select_recovery_winner=select_recovery_winner,
+            task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
+        )
+        return [
+            row.get('data') or {}
+            for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
+        ]
+
+    async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
+        [row] = await self._recover(tmp_path, registry=None)
+
+        assert (row['tier'], row['pinned']) == ('high', False)
+
+    async def test_phase_2b_with_a_registry(self, tmp_path: Path) -> None:
+        [row] = await self._recover(tmp_path, registry=InFlightMergeRegistry())
+
+        assert (row['tier'], row['pinned']) == ('high', False)
 
 
 # ---------------------------------------------------------------------------
