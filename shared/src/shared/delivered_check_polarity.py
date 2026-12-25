@@ -1047,7 +1047,7 @@ def _sibling_anchor_findings(check: Any, *, siblings: SiblingClaims) -> list[Che
 
 
 def _sweep_timeout_findings(check: Any) -> list[CheckFinding]:
-    """One WARN when a script check declares a ``timeout_secs`` the sweep never reaches.
+    """One WARN when a script check declares a ``timeout_secs`` above the sweep's default bound.
 
     No git call. Skipped unless *check* is a named ``kind='script'`` check
     whose ``timeout_secs`` is a real number strictly above the bound, so a
@@ -1070,10 +1070,11 @@ def _sweep_timeout_findings(check: Any) -> list[CheckFinding]:
                 f"delivered_check {name!r} (kind='script') declares timeout_secs={declared}, "
                 f'above the {DEFAULT_SWEEP_CHECK_TIMEOUT_SECS} s per-check bound the '
                 f"scheduler's sweep applies (the default of the orchestrator config key "
-                f'delivered_checks.check_timeout_secs). The sweep cuts a longer run off at '
-                f'that bound and reads it as ERRORED, never as a verdict, so the declared '
-                f'value is never honoured. Keep the script under the bound; a script that '
-                f'already finishes well inside it needs no change. Reported, NOT blocking.'
+                f'delivered_checks.check_timeout_secs). Under that default the sweep cuts a '
+                f'longer run off at the bound and reads it as ERRORED, never as a verdict, so '
+                f'the declared value is not honoured. Declare timeout_secs at or below the '
+                f'bound; if the script really needs longer, make it faster or split it. '
+                f'Reported, NOT blocking.'
             ),
         )
     ]
