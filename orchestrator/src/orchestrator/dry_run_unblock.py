@@ -28,6 +28,7 @@ from shared.cli_invoke import (
     BUDGET_EXHAUSTED_SUBTYPE,
     AgentFailureKind,
     AllAccountsCappedException,
+    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
@@ -124,14 +125,6 @@ _INFRA_FAILURE_KINDS: frozenset[AgentFailureKind] = frozenset({
     # verdict while the proposal text now carries the CLI's real cause.
     AgentFailureKind.CLI_INPUT_REJECTED,
 })
-
-# Outer wall-clock sanity bound for invoke_with_cap_retry's cap patience,
-# covering both its cap-retry loop and the gate's park on a pool frozen at
-# spawn. This is a fire-and-forget, best-effort block-time investigation — it
-# must NOT inherit the 14-day default, which would leave a background task
-# pending for weeks under a sustained cap storm.
-_DRY_RUN_CAP_WAIT_SANITY_SECS: float = 1800.0
-
 
 def _is_budget_exhausted(result: Any, budget_usd: float) -> bool:
     """Return True only when the agent's subtype explicitly signals budget exhaustion.
@@ -619,6 +612,7 @@ async def run_dry_run_unblock(
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
     task_priority: TaskPriorityLookup | None = None,
+    clock: RetryClock | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -636,6 +630,9 @@ async def run_dry_run_unblock(
 
     *task_priority* is the scheduler's tier lookup for the allowance
     reserve's task class; without it the task's own tier is used.
+
+    *clock* is the retry loop's time source, forwarded to
+    invoke_with_cap_retry; production callers pass nothing.
     """
     import time
 
@@ -788,7 +785,7 @@ async def run_dry_run_unblock(
                 project_id=project_id,
                 role=_ROLE,
                 work_class=work_class,
-                cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
+                clock=clock,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
                 resume_on_cap_hit=False,
@@ -1258,7 +1255,8 @@ def _cap_exhausted_entry(
     """Build the retryable infra_failure entry for a cap-exhausted investigation.
 
     AllAccountsCappedException means invoke_with_cap_retry spent the
-    ``_DRY_RUN_CAP_WAIT_SANITY_SECS`` bound, retrying caps or parked on a
+    shared default cap patience
+    (shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS), retrying caps or parked on a
     frozen pool — no AgentResult was ever produced, so this reuses the
     None-safe ``_failure_diagnostics(None)`` shape rather than the
     AgentResult-derived one, matching the task-2020 infra_failure entry shape.
