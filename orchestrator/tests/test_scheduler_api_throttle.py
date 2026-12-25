@@ -4,12 +4,15 @@ PRD plans/server-side-api-error-handling-prd.md decision 10 — throttle, not
 halt.  While ``SchedulerCallbacks.api_dispatch_throttle`` answers True the
 scheduler admits at most one dispatch at a time, the probe whose ordinary
 invocations tell the gate whether the provider recovered.  Tasks already in
-flight when the throttle turned on are not the probe and do not count.
+flight when the throttle turned on are not the probe and do not count.  Nor
+does a probe that ``SchedulerCallbacks.api_deferring_tasks`` lists: it waits
+out the outage in a steward deferral and produces no evidence.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Set
 from unittest.mock import AsyncMock
 
 import pytest
@@ -35,9 +38,17 @@ class _Throttle:
         return self.on
 
 
-def _scheduler(schedulers: Schedulers, throttle: Callable[[], bool] | None) -> Scheduler:
+def _scheduler(
+    schedulers: Schedulers,
+    throttle: Callable[[], bool] | None,
+    deferring: Callable[[], Set[str]] | None = None,
+) -> Scheduler:
     """A started Scheduler with six pending tasks on disjoint modules."""
-    callbacks = None if throttle is None else SchedulerCallbacks(api_dispatch_throttle=throttle)
+    callbacks = (
+        None
+        if throttle is None
+        else SchedulerCallbacks(api_dispatch_throttle=throttle, api_deferring_tasks=deferring)
+    )
     scheduler = schedulers.own(Scheduler(OrchestratorConfig(), callbacks=callbacks))
     scheduler.finish_startup()
     scheduler.get_tasks = AsyncMock(
@@ -151,3 +162,80 @@ async def test_a_previous_degradations_probe_is_not_this_ones(schedulers: Schedu
 
     assert await _acquire_id(scheduler) is not None, 'the re-trip admits its own probe'
     assert await _acquire_id(scheduler) is None
+
+
+async def test_a_deferring_probe_frees_the_probe_slot(schedulers: Schedulers) -> None:
+    """review:3327:b37395cf787b: a probe waiting in a steward deferral is not the probe."""
+    throttle = _Throttle()
+    throttle.on = True
+    deferring: set[str] = set()
+    scheduler = _scheduler(schedulers, throttle, lambda: deferring)
+    probe = await _acquire_id(scheduler)
+    assert probe is not None
+    assert await _acquire_id(scheduler) is None
+
+    deferring.add(probe)
+
+    replacement = await _acquire_id(scheduler)
+    assert replacement is not None
+    assert replacement != probe
+    assert await _acquire_id(scheduler) is None, 'the replacement is the one probe'
+
+
+async def test_a_probe_that_stops_deferring_does_not_take_the_slot_back(
+    schedulers: Schedulers,
+) -> None:
+    throttle = _Throttle()
+    throttle.on = True
+    deferring: set[str] = set()
+    scheduler = _scheduler(schedulers, throttle, lambda: deferring)
+    probe = await _acquire_id(scheduler)
+    assert probe is not None
+    deferring.add(probe)
+    replacement = await _acquire_id(scheduler)
+    assert replacement is not None
+
+    deferring.clear()  # its steward started at the escape; it is still dispatched
+
+    assert await _acquire_id(scheduler) is None, 'the replacement is still the one probe'
+    scheduler.release(replacement)
+    assert await _acquire_id(scheduler) is not None, 'the old probe no longer holds the slot'
+
+
+async def test_a_deferring_task_that_is_not_the_probe_changes_nothing(
+    schedulers: Schedulers,
+) -> None:
+    throttle = _Throttle()
+    deferring: set[str] = set()
+    scheduler = _scheduler(schedulers, throttle, lambda: deferring)
+    pre_trip = await _acquire_id(scheduler)
+    assert pre_trip is not None
+    throttle.on = True
+    assert await _acquire_id(scheduler) is not None, 'the probe'
+
+    deferring.add(pre_trip)
+
+    assert await _acquire_id(scheduler) is None
+
+
+async def test_a_raising_deferring_query_fails_open(
+    schedulers: Schedulers, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A policy bug must not halt dispatch, whichever throttle callback raises."""
+    throttle = _Throttle()
+    throttle.on = True
+    broken = False
+
+    def _deferring() -> Set[str]:
+        if broken:
+            raise RuntimeError('policy bug')
+        return set()
+
+    scheduler = _scheduler(schedulers, throttle, _deferring)
+    assert await _acquire_id(scheduler) is not None, 'the probe'
+    assert await _acquire_id(scheduler) is None
+
+    broken = True
+    with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+        assert await _acquire_id(scheduler) is not None, 'unthrottled while the query raises'
+    assert any('api_deferring_tasks raised' in r.getMessage() for r in caplog.records)
