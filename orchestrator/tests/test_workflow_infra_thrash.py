@@ -13,6 +13,7 @@ that write no work entry, such as a steward fix-commit, leave it counting.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -20,7 +21,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
-from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    assert_escalated_naming_the_lost_counter,
+    wire_metadata_backend,
+)
+from _write_authority_floor import metadata_with_write_authority_records
 from escalation.models import Escalation
 
 from orchestrator.artifacts import (
@@ -614,3 +620,31 @@ async def test_a_refused_counter_write_escalates_to_human():
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'infra-resume thrash counter')
+
+
+@pytest.mark.asyncio
+async def test_counter_write_on_a_task_carrying_defect_records_lands():
+    """esc-11735: the counter write must not carry the write-authority records the store refuses."""
+    f = _make(
+        metadata={
+            **metadata_with_write_authority_records(),
+            'retry_ledger': {
+                'consecutive_infra_resume_failures': 1,
+                'last_infra_resume_iteration_count': 5,
+            },
+        },
+        iteration_log=work_entries(5),
+        resolved_l0s=[_esc(category='infra_issue')],
+    )
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    before = copy.deepcopy(backend.blob)
+
+    outcome = await f.wf._check_infra_resume_thrash()
+
+    assert outcome is None
+    f.mark_blocked.assert_not_awaited()
+    assert backend.blob['retry_ledger']['consecutive_infra_resume_failures'] == 2
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == {
+        k: v for k, v in before.items() if k != 'retry_ledger'
+    }
