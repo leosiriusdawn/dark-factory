@@ -2,7 +2,7 @@
 
 ``seed-aof-shape`` writes the shape behind FalkorDB #3483 into a server's AOF:
 on ``soak_shape_<n>`` graphs, production's own index-creation statements
-(falkor_indices.plan_index_statements: per-property RANGE, verbatim FULLTEXT),
+(falkor_indices.plan_index_statements: CREATE FULLTEXT INDEX per label, per-property RANGE),
 a few Entity/RELATES_TO writes carrying the indexed properties, and a
 GRAPH.DELETE on alternate cycles, so a deleted name is re-created and at least
 one indexed graph survives. The restart soak then reloads that AOF. A statement
@@ -56,12 +56,13 @@ from fused_memory.backends.falkor_indices import (
     read_index_records,
 )
 from fused_memory.backends.falkor_string_bounds import exact_string_upper_bound
-from fused_memory.config.falkordb_endpoints import FalkorEndpoint, ProductionFalkorDBTarget
+from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _falkordb_soak_common import (
     COUNT_READ_TIMEOUT_MS,
     EXIT_REFUSED,
+    REFUSED_TARGETS,
     open_client,
     plan_operators,
     require_soak_endpoint,
@@ -284,7 +285,7 @@ def main(argv: list[str] | None = None, *, connect: Callable[[FalkorEndpoint], A
     args = _build_parser().parse_args(argv)
     try:
         endpoint = require_soak_endpoint(args.host, args.port)
-    except ProductionFalkorDBTarget as exc:
+    except REFUSED_TARGETS as exc:
         print(f'REFUSED: {exc}', file=sys.stderr)
         return EXIT_REFUSED
     started_at = datetime.now(UTC).isoformat(timespec='seconds')

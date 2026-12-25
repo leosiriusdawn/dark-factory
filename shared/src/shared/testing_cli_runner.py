@@ -1,4 +1,4 @@
-"""Test doubles for the ``shared.cli_invoke.CliRunner`` spawn seam.
+"""Test doubles for the ``shared.claude_runner.CliRunner`` spawn seam.
 
     pinned = pin_claude_binary(monkeypatch, tmp_path)
     runner = RecordingRunner(canned_claude_result())

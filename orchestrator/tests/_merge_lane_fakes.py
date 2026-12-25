@@ -42,6 +42,8 @@ its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
 through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
 ``GatedAdvanceGitOps`` is the real ``GitOps`` with ``advance_main`` held on an
 Event, which keeps a finalize head at FINALIZING with its verify done.
+``HeldMainReadGitOps`` is the real ``GitOps`` with its next ``get_main_sha``,
+once armed, held on an Event, which holds the merger inside an acquire pass.
 ``TreeScanRunner`` is the lane's ``ScanRunner`` (task 11052): it answers each
 tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
 and, given a repo, by the ``*.txt`` names in it, runs member trees only on
@@ -82,6 +84,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
@@ -113,6 +116,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
@@ -212,16 +216,32 @@ def lane_timing(**overrides: float) -> LaneTimingBudgets:
     return dataclasses.replace(package_default_lane_timing(), **overrides)
 
 
+def lane_scene_pins() -> dict[str, Any]:
+    """The ``OrchestratorConfig`` fields every lane scene holds at their code defaults.
+
+    The suite reads the operational ``dark-factory-orchestrator.yaml``, which
+    switches these knobs on: culprit scans (``merge_evidence``), the
+    rotating merge test schedule in mode log (``merge_test_schedule``) and
+    the known-red path in mode log (``merge_known_red``). A
+    scene that builds ``OrchestratorConfig`` itself splats these in, so the
+    next knob that yaml switches on gets its pin here, once. Each call returns
+    fresh config objects.
+    """
+    return {
+        'merge_evidence': MergeEvidenceConfig(),
+        'merge_test_schedule': MergeTestScheduleConfig(),
+        'merge_known_red': MergeKnownRedConfig(),
+    }
+
+
 def lane_scene_config(
     project_root: Path, git: GitConfig, **overrides: Any,
 ) -> OrchestratorConfig:
     """The ``OrchestratorConfig`` for a merge-lane test scene.
 
     The main-health probe is off (``escalate_preexisting_main_break=False``);
-    ``main_health_probe_spawned`` says why. Culprit scans are off
-    (``merge_evidence`` at its defaults) unless *overrides* name
-    ``merge_evidence``: the suite reads the operational
-    ``dark-factory-orchestrator.yaml``, which scans. *overrides* are any further
+    ``main_health_probe_spawned`` says why. Every ``lane_scene_pins`` knob is at
+    its code default unless *overrides* name it. *overrides* are any further
     ``OrchestratorConfig`` fields the scene needs. A scene that exercises the
     probe builds ``OrchestratorConfig`` itself with
     ``escalate_preexisting_main_break`` named, and
@@ -231,7 +251,7 @@ def lane_scene_config(
     return OrchestratorConfig(
         project_root=project_root, git=git,
         escalate_preexisting_main_break=False,
-        **{'merge_evidence': MergeEvidenceConfig(), **overrides},
+        **{**lane_scene_pins(), **overrides},
     )
 
 
@@ -304,6 +324,12 @@ def raises(error: BaseException) -> VerifyScript:
 
 def delegates_to(delegate: ScopedVerify) -> VerifyScript:
     return VerifyScript(result=passes().result, delegate=delegate)
+
+
+def raises_after(
+    release: asyncio.Event, error: BaseException, *, entered: asyncio.Event | None = None,
+) -> VerifyScript:
+    return VerifyScript(result=passes().result, error=error, release=release, entered=entered)
 
 
 def hangs_until(
@@ -715,6 +741,41 @@ class GatedAdvanceGitOps(GitOps):
             merge_sha, merge_worktree=merge_worktree, branch=branch, max_attempts=max_attempts,
             expected_main=expected_main, reverify_on_rebase=reverify_on_rebase,
         )
+
+
+class HeldMainReadGitOps(GitOps):
+    """The real GitOps whose next ``get_main_sha`` can be held on *release*.
+
+    ``hold_next_main_read()`` arms a one-shot hold: the next ``get_main_sha``
+    disarms it, sets *entered*, and waits for *release* before it reads main.
+    Every other read passes straight through. ``main_reads`` counts the reads
+    that have returned. suffix_graph.py::SuffixConflictTracker.recompute
+    reads main on every pass of the merger's acquire loop, so a hold armed
+    while the merger is idle holds it inside the pass that next wakes it.
+    """
+
+    def __init__(
+        self, config: GitConfig, project_root: Path, *,
+        release: asyncio.Event, entered: asyncio.Event,
+    ) -> None:
+        super().__init__(config, project_root)
+        self.release = release
+        self.entered = entered
+        self.main_reads = 0
+        self._hold_armed = False
+
+    def hold_next_main_read(self) -> None:
+        """Hold the next ``get_main_sha`` until *release* is set."""
+        self._hold_armed = True
+
+    async def get_main_sha(self) -> str:
+        if self._hold_armed:
+            self._hold_armed = False
+            self.entered.set()
+            await self.release.wait()
+        sha = await super().get_main_sha()
+        self.main_reads += 1
+        return sha
 
 
 class FakeClock:

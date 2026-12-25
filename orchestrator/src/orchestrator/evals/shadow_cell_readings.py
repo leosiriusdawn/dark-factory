@@ -45,6 +45,7 @@ __all__ = [
     'ShapeRule',
     'UnsettledEnd',
     'UnsupportedShapeError',
+    'read_cell_metrics',
     'read_settled_cell',
     'read_shape_cells',
     'read_terminal_kind',
@@ -436,6 +437,12 @@ def read_settled_cell(cell: ShadowCell, rule: ShapeRule) -> Reading:
         paired=rule.pairs(reference) and outcome is not CellOutcome.UNDECIDED,
         terminal_kind=_kind_of(raw),
     )
+
+
+def read_cell_metrics(cell: ShadowCell) -> EvalMetrics | MissingResult:
+    """*cell*'s recorded metrics, whatever its state; one with no readable result is a MissingResult."""
+    loaded = _load_cell_result(cell)
+    return loaded if isinstance(loaded, MissingResult) else loaded[0]
 
 
 def read_terminal_kind(cell: ShadowCell) -> str | MissingResult:

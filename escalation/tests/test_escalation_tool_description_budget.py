@@ -2,6 +2,9 @@
 
 ESCALATION_BUDGET is the checked-in per-tool limit on what a client is served;
 raising an entry is a reviewed diff, not silent growth.
+The orchestrator's operator tools, which the harness composes onto this
+server, are budgeted beside them in
+``orchestrator/tests/test_ops_tools.py::OPS_TOOLS_BUDGET``.
 
 The sizes are measured on the identity-less server
 (``create_server(queue, startup_sweep=False)``). A production server is built
@@ -31,35 +34,25 @@ ESCALATION_BUDGET = DescriptionBudget(
     tools=MappingProxyType({
         'amend_escalation': 2000,
         'claim_policy_class': 1500,
-        'claim_warm_worktree': 1500,
-        'clear_verify_host_quarantine': 750,
-        'declare_pin': 4750,
+        'declare_pin': 3500,
         'ensure_main_fix_task': 500,
-        'escalate_blocker': 3000,
-        'escalate_info': 2250,
+        'escalate_blocker': 3250,
+        'escalate_info': 2500,
         'evict_workflow': 1250,
-        'get_escalation': 250,
-        'get_merge_halt_status': 500,
-        'get_merge_queue': 750,
+        'get_escalation': 750,
+        'get_merge_queue': 1750,
         'get_pending_escalations': 4000,
         'get_task_escalation_history': 3250,
         'get_task_escalations': 2750,
-        'get_task_runtime_state': 1250,
-        'halt_merge_queue': 750,
-        'halt_scheduler': 1000,
         'merge_cancel': 5250,
         'merge_relane': 2750,
         'merge_request': 2750,
         'merge_status': 1500,
         'promote_to_l2': 2250,
-        'release_warm_worktree': 2000,
-        'release_workflow': 2250,
-        'reload_config': 1250,
+        'release_policy_class': 750,
         'resolve_escalation_shas': 1500,
-        'resolve_issue': 4000,
-        'resume_scheduler': 750,
+        'resolve_issue': 4750,
         'stamp_triage': 1250,
-        'unhalt_merge_queue': 750,
     }),
     instructions=500,
     table_home='escalation/tests/test_escalation_tool_description_budget.py::ESCALATION_BUDGET',

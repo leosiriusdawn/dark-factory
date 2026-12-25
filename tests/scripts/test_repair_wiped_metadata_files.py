@@ -33,8 +33,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
-# All three modules live in <repo>/scripts, which tests/scripts/conftest.py puts
+# All four modules (_plan_scope, _task_db_scan, the audit and the repair) live
+# in <repo>/scripts, which tests/scripts/conftest.py puts
 # on sys.path at collection time. As of task 3456, scripts/ is ALSO listed in
 # [tool.pyright] extraPaths in the root pyproject.toml — a precondition for the
 # `scripts` module's own declared type gate — so these imports resolve
@@ -43,39 +45,28 @@ import pytest
 # falsified it. Same correction in
 # tests/scripts/test_migrate_metadata_modules_to_files.py.
 #
-# The AUDIT_EXIT_* ladder is imported by the TEST only, never by
-# repair_wiped_metadata_files.py itself (whose one _task_db_scan import is
-# UNREADABLE_STORE_ERRORS) — see the lockstep guard at the bottom of this file
+# The AuditExit ladder is imported by the TEST only, never by
+# repair_wiped_metadata_files.py itself (whose three _task_db_scan imports are
+# discover_project_roots, UNREADABLE_STORE_ERRORS and
+# discover_or_report_no_default_root) — see the lockstep guard at the bottom of this file
 # for why that asymmetry is deliberate.
-from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
+from _task_db_scan import AuditExit
 from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
     PLAN_EVENT_TYPES,
     PLAN_EVENTS_SQL,
     AuditCoverage,
     WipeCandidate,
+    format_coverage,
 )
 from repair_wiped_metadata_files import (
     _MAX_CONSECUTIVE_LIVE_READ_FAILURES,
     ALL_DISPOSITIONS,
-    CLIENT_NAME,
-    EXIT_LIVE_READ_FAILED,
-    EXIT_NO_ROOT,
-    EXIT_NOTHING_SCANNED,
-    EXIT_OK,
-    EXIT_SERVER_UNREACHABLE,
-    EXIT_WRITE_FAILED,
+    EXIT_MEANINGS,
     FAILED,
     FAILED_LIVE_READ,
     PROVENANCE_KEY,
@@ -87,23 +78,27 @@ from repair_wiped_metadata_files import (
     SKIP_LOCK_LEVEL_FIDELITY,
     SKIP_MISSING,
     SKIP_NOT_TERMINAL,
+    RepairExit,
     RepairOutcome,
     RepairResult,
     _build_parser,
-    _make_client,
     build_repair_payload,
     classify_live_task,
     classify_reply,
     format_summary,
-    main_async,
+    main,
     plan_files_rejection_reason,
     repair_one,
     repair_project,
     select_repairable_candidates,
     writable_plan_files,
 )
+from shared.mcp_envelope import McpErrorType, write_failure_reason
+from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 from shared.testing_sqlite_spill import (
     SPILL_PAD,
     SPILL_ROWS,
@@ -298,8 +293,8 @@ def test_the_gate_and_the_payload_read_one_sanitised_list(tmp_path):
     on the filtered ``["a.py"]``, and a payload built from the RAW tuple would
     then ship ``["a.py", "   "]``. Nothing downstream catches that —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
-    the junk entry and it lands in metadata.files verbatim. The audit's
-    ``_coerce_file_list`` KEEPS whitespace-only entries by design (see
+    the junk entry and it lands in metadata.files verbatim. The shared
+    ``coerce_file_list`` KEEPS whitespace-only entries by design (see
     test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry),
     so this is a real reachable input, not a hypothetical.
 
@@ -422,12 +417,12 @@ def test_build_repair_payload_provenance_key_uses_the_x_namespace():
 # ---------------------------------------------------------------------------
 # classify_live_task — the immediately-before-write re-read gate.
 #
-# NOT CEREMONY. Task 3113's correction addendum documents _stamp_optimistic_path
-# (orchestrator/src/orchestrator/workflow.py:4550 — the method MOVED from 4413
-# since this plan was first written, so locate it by NAME) writing a task's
-# STALE dispatch-time metadata snapshot back as a whole blob. A repair applied
-# underneath a live workflow is therefore not merely racy: it is guaranteed to
-# be undone.
+# NOT CEREMONY. A live workflow keeps writing its task's metadata: its scope
+# reconcile persists files, and read-modify-write counters and stamps, and
+# replace-mode clears built from a re-read across an await (for example
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._clear_merge_retry_pending),
+# land throughout its run. A repair applied underneath a live workflow
+# therefore races those writes and can be undone.
 # ---------------------------------------------------------------------------
 
 
@@ -440,8 +435,8 @@ def test_classify_live_task_repairs_a_terminal_task_with_empty_files():
 
 
 def test_classify_live_task_skips_every_non_terminal_status():
-    """(b) a live workflow holds a dispatch-time metadata snapshot it writes
-    back wholesale, so repairing underneath one would be undone."""
+    """(b) a live workflow keeps writing its task's metadata, so a repair
+    applied underneath one races those writes and can be undone."""
     candidate = _candidate(21)
 
     for status in ("pending", "in-progress", "blocked", "deferred", "review"):
@@ -455,6 +450,17 @@ def test_classify_live_task_terminal_set_is_an_allowlist_so_new_statuses_fail_cl
     live = {"status": "some_future_status", "metadata": {"files": []}}
 
     assert classify_live_task(live, _candidate(22)) == SKIP_NOT_TERMINAL
+
+
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_classify_live_task_partitions_every_shared_status_by_terminal(status):
+    """Over the WHOLE shared vocabulary — infra-hold, merge-deferred and review
+    included, which the hand-listed tests above omit: an empty-files live task
+    is repaired exactly when shared.task_statuses.TERMINAL holds its status."""
+    live = {"status": str(status), "metadata": {"files": []}}
+
+    expected = REPAIR if status in TERMINAL else SKIP_NOT_TERMINAL
+    assert classify_live_task(live, _candidate(28)) == expected
 
 
 def test_classify_live_task_skips_a_task_whose_files_are_already_present():
@@ -473,7 +479,7 @@ def test_classify_live_task_skips_a_missing_or_empty_live_read():
 
 
 def test_classify_live_task_still_repairs_a_corrupt_files_value():
-    """(e) the emptiness predicate is the audit's _coerce_file_list, NOT bare
+    """(e) the emptiness predicate is the shared coerce_file_list, NOT bare
     truthiness. A non-list `files`, or a list of only blanks/non-strings, is
     corrupt data carrying no scope — the audit already nominated the task on
     exactly that reading, so a divergent predicate here would make the two
@@ -488,12 +494,12 @@ def test_classify_live_task_still_repairs_a_corrupt_files_value():
 def test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry():
     """THE BOUNDARY OF 'byte-identical', asserted rather than left implicit.
 
-    _coerce_file_list drops empty strings and non-strings but KEEPS a
+    coerce_file_list drops empty strings and non-strings but KEEPS a
     whitespace-only entry (`"  "` is a truthy str). A task whose files is
     `["  "]` therefore has non-empty metadata_files by the audit's reading and
     is never nominated as a candidate at all. The repair must read it the same
     way — treating it as 'no scope' here would make the repair claim damage the
-    audit does not see, which is the divergence reusing _coerce_file_list
+    audit does not see, which is the divergence reusing coerce_file_list
     exists to prevent."""
     live = {"status": "done", "metadata": {"files": ["  "]}}
 
@@ -504,185 +510,57 @@ def test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry():
 # classify_reply — the server-reply classifier shared by repair_one's write
 # and repair_project's live re-read.
 #
-# `ok` mirrors fused_memory.middleware.task_interceptor.
-# interceptor_write_succeeded (fused-memory/src/fused_memory/middleware/
-# task_interceptor.py:5829-5868) — but NOT by transcribing it. As of task 4608
-# classify_reply DELEGATES the whole `ok` decision to
-# scripts/migrate_metadata_modules_to_files.py::write_failure_reason and only
-# wraps the returned `str | None` in a ReplyVerdict; see classify_reply's own
-# docstring for why delegation runs in that direction. The canonical predicate
-# both descend from is still not importable from a scripts/ runtime context,
-# and its own contract is independently pinned at
-# fused-memory/tests/test_task_interceptor.py:10863+ ("task-1184:
-# interceptor_write_succeeded helper contract") — auditing for drift means
-# reading it too, since it can change without this table going red.
-#
-# `answered` is the second axis `interceptor_write_succeeded` has no need of:
-# whether the server explained ITSELF (an explicit error/success:False
-# marker) or said nothing usable at all (`{}`, non-dict -> indistinguishable
-# from a dead transport). NOTE: `answered` alone is not sufficient for
+# `ok` is shared.mcp_envelope.write_failure_reason's verdict: classify_reply
+# calls it and wraps the returned `str | None` in a ReplyVerdict. `answered`
+# is the second axis that predicate has no need of: whether the server
+# explained ITSELF (an explicit error/success:False marker) or said nothing
+# usable at all (`{}`, non-dict). NOTE: `answered` alone is not sufficient for
 # repair_project's live re-read to treat a reply as a benign, named skip —
 # see repair_project for the full rule.
 # ---------------------------------------------------------------------------
 
+_CLASSIFY_REPLY_ROWS = [
+    # (reply, ok, answered)
+    pytest.param(None, False, False, id="none"),
+    pytest.param("ok", False, False, id="str"),
+    pytest.param([], False, False, id="list"),
+    pytest.param({}, False, False, id="empty-dict"),
+    pytest.param(
+        {"error": "No tasks found for ID(s): 2464", "error_type": McpErrorType.TASK_NOT_FOUND.value},
+        False, True, id="error-with-error-type",
+    ),
+    pytest.param({"success": False, "error_type": "DuplicateCandidateKeyError"}, False, True, id="success-false"),
+    pytest.param({"success": None}, False, True, id="success-none"),
+    pytest.param({"success": 0}, False, True, id="success-zero"),
+    pytest.param({"success": ""}, False, True, id="success-empty-str"),
+    pytest.param({"id": "77", "status": "done", "metadata": {"files": []}}, True, True, id="plain-record"),
+    pytest.param({"success": True}, True, True, id="success-true"),
+]
 
-def test_classify_reply_truth_table():
-    """One table, both axes, so `ok` and `answered` are read off one place."""
-    from migrate_metadata_modules_to_files import (
-        MCP_IS_ERROR_KEY,
-        RAW_REPLY_KEY,
-    )
 
-    # Not a dict at all -> unanswered, non-empty detail naming what arrived.
-    for reply in (None, "ok", []):
-        verdict = classify_reply(reply)
-        assert verdict.ok is False, reply
-        assert verdict.answered is False, reply
-        assert verdict.detail, reply
+@pytest.mark.parametrize(("reply", "ok", "answered"), _CLASSIFY_REPLY_ROWS)
+def test_classify_reply_reads_the_shared_write_success_predicate(reply, ok, answered):
+    """One table, both axes, and `ok` is the shared predicate's verdict on every row.
 
-    # The detail for a non-dict names the type and carries the VALUE UNQUOTED
-    # for a str. That wording was CHOSEN, not overlooked: delegating the
-    # not-a-dict branch routes through migrate's `_clip`, which returns a `str`
-    # as-is and only `repr`s non-strings, where the deleted transcription
-    # applied `repr` unconditionally ("... str: 'boom'"). Nothing parses this
-    # detail, and unquoted reads better for an operator staring at a
-    # stringified error page. Pinned so the next reader sees it was decided.
-    #
-    # BY COMPONENT, NOT BY WHOLE STRING, deliberately. The prose belongs to
-    # migrate's `_clip`; asserting it verbatim from this side would recreate —
-    # in a test — the exact message-wording coupling classify_reply's docstring
-    # refuses to take on in code, so a reword made entirely in the sibling file
-    # would turn THIS file red. The three clauses below are the decision itself:
-    # the type is named, the value survives, and it is NOT `repr`-quoted. The
-    # exact wording is pinned once where `_clip` lives, at tests/scripts/
-    # test_migrate_metadata_modules_to_files.py::
-    # test_clip_passes_a_str_through_unquoted_and_reprs_everything_else.
-    detail = classify_reply("boom").detail or ""
-    assert "str" in detail
-    assert "boom" in detail
-    assert "'boom'" not in detail
+    The second assertion is the contract: a reply is ok exactly when
+    shared.mcp_envelope.write_failure_reason finds no failure in it, so the
+    repair and every other script read one write-success rule.
+    """
+    verdict = classify_reply(reply)
 
-    # Empty dict -> unanswered, non-empty detail naming the emptiness: `{}`
-    # carries no positive write signal and must not be read as success.
-    verdict = classify_reply({})
-    assert verdict.ok is False
-    assert verdict.answered is False
-    assert verdict.detail
-    assert "empty" in verdict.detail.lower()
+    assert (verdict.ok, verdict.answered) == (ok, answered)
+    assert verdict.ok is (write_failure_reason(reply) is None)
+    assert (verdict.detail is None) is ok
 
-    # An explicit error marker -> the server ANSWERED, and the detail carries
-    # BOTH the error_type and the message — the wording
-    # test_repair_project_reports_the_servers_own_reason_for_a_missing_task
-    # (below) already depends on; must not be weakened.
+
+def test_classify_reply_detail_carries_the_error_type_and_the_servers_message():
+    """repair_project's SKIP_MISSING detail depends on this wording."""
     verdict = classify_reply(
-        {"error": "No tasks found for ID(s): 2464", "error_type": "TaskNotFoundError"}
+        {"error": "No tasks found for ID(s): 2464", "error_type": McpErrorType.TASK_NOT_FOUND.value}
     )
-    assert verdict.ok is False
-    assert verdict.answered is True
+
     assert "TaskNotFoundError" in (verdict.detail or "")
     assert "No tasks found for ID(s): 2464" in (verdict.detail or "")
-
-    # success: False -> answered, non-empty detail.
-    verdict = classify_reply(
-        {"success": False, "error_type": "DuplicateCandidateKeyError"}
-    )
-    assert verdict.ok is False
-    assert verdict.answered is True
-    assert verdict.detail
-
-    # Any FALSY success value is a failure, not just a literal `False` —
-    # matching interceptor_write_succeeded's own rule,
-    # `bool(resp.get('success', True))`, exactly.
-    for reply in ({"success": None}, {"success": 0}):
-        verdict = classify_reply(reply)
-        assert verdict.ok is False, reply
-        assert verdict.answered is True, reply
-        assert verdict.detail, reply
-
-    # Ordinary success shapes -> ok, answered, no detail.
-    for reply in (
-        {"success": True},
-        {"id": "2464", "status": "done"},
-        {"id": "77", "status": "done", "metadata": {"files": []}},
-    ):
-        verdict = classify_reply(reply)
-        assert verdict.ok is True, reply
-        assert verdict.answered is True, reply
-        assert verdict.detail is None, reply
-
-    # THE TWO TRANSPORT-STAMPED SHAPES, closed by task 4608's delegation. Both
-    # are NON-EMPTY dicts with no `error` and no `success` key, so the deleted
-    # transcription fell straight through to its ok branch and reported each as
-    # a REPAIR THAT NEVER HAPPENED — in a script that writes live task
-    # metadata. `answered is False` because a transport stamp is not the server
-    # explaining ITSELF: `_raw` is by construction a reply this script could not
-    # read as structured JSON, and `_mcp_is_error` is the ENVELOPE's flag rather
-    # than the tool body's verdict. The keys are IMPORTED, never re-spelled as
-    # `'_raw'` / `'_mcp_is_error'` literals — a transcribed literal would keep
-    # passing if migrate renamed a key, reintroducing at the test layer the very
-    # drift class this task removes from the source.
-    for reply in (
-        {RAW_REPLY_KEY: "Error calling tool update_task: boom"},
-        {MCP_IS_ERROR_KEY: True, "id": "9"},
-    ):
-        verdict = classify_reply(reply)
-        assert verdict.ok is False, reply
-        assert verdict.answered is False, reply
-        assert verdict.detail, reply
-
-
-def test_classify_reply_delegates_to_the_migrations_predicate_rather_than_restating_it(
-    monkeypatch,
-):
-    """THE STRUCTURAL GUARD: one implementation, not two that currently agree.
-
-    The truth table above pins WHAT classify_reply decides; a faithful
-    re-transcription of write_failure_reason's cascade would satisfy every row
-    of it. That is exactly the state task 4608 removed and exactly the state it
-    must stay out of: the copy drifted once already, missing both transport
-    checks for the whole life of task 4528's fix.
-
-    So this pins WHERE the decision is made, by substitution — the same
-    can-not-be-satisfied-by-a-copy shape as
-    ``test_repair_client_does_not_restate_the_parents_handshake`` below, one
-    level down. Method identity is unavailable for a module-level function
-    reached through a caller, so the equivalent handle is monkeypatching the
-    attribute on the migrate module and checking that classify_reply FOLLOWS
-    it. This works because the import is function-scoped: ``from X import Y``
-    inside the body re-reads the attribute off the module object on every call.
-    A module-level import would bind the name once and silently make this test
-    vacuous, which is why the source keeps the import where it is.
-
-    Asserted in BOTH directions, so neither an unconditional pre-check nor an
-    unconditional post-check can pass: a substitute that FAILS an ordinary
-    success shape must be obeyed, and a substitute that PASSES `{}` — a shape
-    every copy of this cascade rejects — must be obeyed too.
-    """
-    import migrate_metadata_modules_to_files as migrate_mod
-
-    guidance = (
-        "classify_reply stopped routing this shape through "
-        "migrate_metadata_modules_to_files.write_failure_reason. If splitting "
-        "them is deliberate and justified, DELETE THIS TEST in the same commit "
-        "and say why in the message — do NOT satisfy it by re-transcribing the "
-        "cascade into classify_reply, which is the exact silent-drift copy "
-        "task 4608 removed (it had already lost both transport-stamped checks). "
-        "The truth table above stays either way; it is what catches a copy that "
-        "has drifted, but only AFTER it drifts."
-    )
-
-    sentinel = "the delegate said no"
-    monkeypatch.setattr(
-        migrate_mod, "write_failure_reason", lambda reply: sentinel,
-    )
-    verdict = classify_reply({"id": "9", "status": "done"})
-    assert verdict.ok is False, guidance
-    assert verdict.detail == sentinel, guidance
-
-    monkeypatch.setattr(migrate_mod, "write_failure_reason", lambda reply: None)
-    verdict = classify_reply({})
-    assert verdict.ok is True, guidance
-    assert verdict.detail is None, guidance
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +579,7 @@ class _FakeClient:
         self._raises = raises
         self._returns = returns if returns is not None else {"success": True}
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, arguments))
         if self._raises is not None:
             raise self._raises
@@ -720,17 +598,14 @@ class _DuplicateCandidateKeyError(RuntimeError):
 
 
 class _ConnectError(OSError):
-    """Shape-alike for httpx.ConnectError — a dead socket mid-batch.
+    """Shape-alike for a dead socket mid-batch.
 
     Not httpx.ConnectError itself, and not imported: a pure unit test of
     repair_project's live re-read must not depend on a transport library, and
     the `except Exception` arm it exercises (scripts/repair_wiped_metadata_files.py)
-    catches ANY exception type by construction — the fused-memory tool layer
-    never raises across the wire (`@mcp_tool_errors` converts every
-    server-side exception into an ordinary reply dict), so an exception
-    reaching that arm can only ever be client-side/transport, and no
-    sub-classification by exception type is needed or wanted there. A plain
-    OSError subclass is a faithful enough stand-in for that purpose."""
+    catches ANY exception type by construction: every raised call is a call
+    that produced no usable reply, whatever its type. A plain OSError subclass
+    is a faithful enough stand-in for that purpose."""
 
 
 def test_repair_one_issues_exactly_one_merge_mode_update_task():
@@ -831,36 +706,6 @@ def test_repair_one_treats_an_empty_reply_as_failed():
 
     assert result.disposition == FAILED
     assert result.detail
-
-
-def test_repair_one_treats_a_transport_stamped_reply_as_failed():
-    """The closed hole on the WRITE path, asserted as a DISPOSITION.
-
-    Both shapes are NON-EMPTY dicts carrying neither `error` nor `success`, so
-    the transcribed twin classify_reply used to be fell straight through to its
-    ok branch and this function returned REPAIR — a repair reported against a
-    reply the transport could not even read, in a script that writes live task
-    metadata. Task 4608's delegation closed it; this pins the outcome an
-    operator actually reads, one level above the truth table.
-
-    The keys are IMPORTED, never re-spelled as `'_raw'` / `'_mcp_is_error'`
-    literals: a transcribed literal would keep passing if the migrate module
-    renamed the marker it stamps.
-    """
-    from migrate_metadata_modules_to_files import MCP_IS_ERROR_KEY, RAW_REPLY_KEY
-
-    for payload in (
-        {RAW_REPLY_KEY: "Error calling tool update_task: boom"},
-        {MCP_IS_ERROR_KEY: True, "id": "2464"},
-    ):
-        client = _FakeClient(returns=payload)
-
-        result = asyncio.run(
-            repair_one(client, _ROOT, _candidate(5), now_iso=_NOW, repair_task_id=_RUN_TASK_ID)
-        )
-
-        assert result.disposition == FAILED, payload
-        assert result.detail, payload
 
 
 def test_repair_one_accepts_a_plain_success_shape():
@@ -1054,11 +899,14 @@ def test_failed_live_read_is_a_registered_disposition():
 
 
 def test_format_summary_echoes_the_audit_coverage_block():
-    """(c) the coverage counts travel with the result, verbatim."""
+    """(c) the summary carries the audit's own coverage block, verbatim and
+    contiguous."""
     summary = format_summary(_result([_outcome(1, REPAIR)]))
 
-    for count in ("3363", "951", "135", "2277"):
-        assert count in summary, count
+    block = format_coverage(_COVERAGE)
+    lines = summary.splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
 
 
 def test_format_summary_states_the_observable_subset_caveat_even_with_zero_repairs():
@@ -1310,8 +1158,8 @@ def test_repair_project_declines_to_write_when_the_live_task_is_not_terminal(tmp
     verdict: a refactor that dropped the ``continue`` after the disposition
     check would leave every one of those tests green while writing to a live
     task. This is the single most safety-critical branch in the script — the
-    whole "repairing underneath a live workflow is guaranteed to be undone"
-    argument rests on it — so the wiring is asserted end-to-end, on the absence
+    whole "a repair underneath a live workflow can be undone" argument
+    rests on it — so the wiring is asserted end-to-end, on the absence
     of the update_task call.
     """
     root = _wiped_project(tmp_path)
@@ -1377,11 +1225,9 @@ def test_repair_project_reports_a_mid_batch_transport_death_as_failed_live_read(
     partway through a batch must not report every remaining candidate as a
     benign skip indistinguishable from one the server genuinely said is
     gone — that would let the run exit 0 having left candidates unexamined.
-    The `except` arm is transport-only BY CONSTRUCTION: ``@mcp_tool_errors``
-    (fused-memory/src/fused_memory/server/tool_errors.py:44-59) converts
-    every server-side exception into an ordinary reply dict, so nothing but a
-    client-side/transport failure can ever reach it — hence no
-    sub-classification by exception type here.
+    Every raised call lands in the `except` arm, whatever its type: a call
+    that raised produced no usable reply, so no sub-classification by
+    exception type is needed here.
     """
     root = _wiped_project(tmp_path)
     client = _FakeClient(raises=_ConnectError("Connection refused"))
@@ -1401,8 +1247,8 @@ def test_repair_project_stops_dialling_after_repeated_transport_failures_mid_bat
     """A CIRCUIT BREAKER, NOT AN UNBOUNDED RETRY. Once the transport has
     proven dead a few times in a row, every remaining candidate must be
     recorded as FAILED_LIVE_READ WITHOUT another get_task call — a realistic
-    40+ candidate sweep must not spend 20+ minutes re-dialling (the client's
-    timeout is 30s, migrate_metadata_modules_to_files.py) a socket that has
+    40+ candidate sweep must not spend 20+ minutes re-dialling (the shared
+    McpToolSession's default timeout is 30s) a server that has
     already announced itself as dead, before the summary and exit code ever
     print. This preserves the module's resilience argument (not losing the
     record of writes already applied) without re-dialling a transport that
@@ -1427,6 +1273,7 @@ def test_repair_project_stops_dialling_after_repeated_transport_failures_mid_bat
     assert len(client.calls) == _MAX_CONSECUTIVE_LIVE_READ_FAILURES
     tripped_detail = result.outcomes[-1].detail or ""
     assert "not re-dialled" in tripped_detail
+    assert "no usable reply" in tripped_detail
     assert str(_MAX_CONSECUTIVE_LIVE_READ_FAILURES) in tripped_detail
 
 
@@ -1456,10 +1303,8 @@ def test_repair_project_treats_an_answered_backend_error_as_failed_live_read(tmp
 
 def test_repair_project_reports_an_unanswered_live_reread_as_failed_live_read(tmp_path):
     """AN UNANSWERED REPLY IS THE SAME UNJUDGED STATE AS A DEAD SOCKET. A
-    wedged server that ACKs with a 202 or an empty body reaches this script
-    as literally ``{}`` (``FusedMemoryClient._post``,
-    scripts/migrate_metadata_modules_to_files.py:89-90) — genuinely reachable
-    through this script's own transport, not a hypothetical. Filing it as a
+    wedged server can answer a tool call with an empty object, which reaches
+    this script as literally ``{}``. Filing it as a
     benign SKIP_MISSING would be the empty-reply fix (classify_reply) leaking
     straight back out here: the run would still exit 0 having left this
     candidate unexamined.
@@ -1473,49 +1318,6 @@ def test_repair_project_reports_an_unanswered_live_reread_as_failed_live_read(tm
 
     assert [o.disposition for o in result.outcomes] == [FAILED_LIVE_READ]
     assert [name for name, _ in client.calls] == ["get_task"]
-
-
-def test_repair_project_reports_a_transport_stamped_live_reread_as_failed_live_read(
-    tmp_path,
-):
-    """THE HOLE TASK 4608 CLOSED, ASSERTED WHERE IT ACTUALLY BIT.
-
-    Both shapes are NON-EMPTY dicts carrying neither `error` nor `success`, so
-    before the delegation `classify_reply` called them ok and the reply flowed
-    straight on into `classify_live_task(_unwrap_task(live), candidate)` —
-    where, having no `status` key, it was judged as though the server had
-    answered. A run could therefore file a benign skip, or attempt a WRITE,
-    against a reply the transport could not read at all.
-
-    The truth table above pins the VERDICT; this pins the DISPOSITION, which is
-    what the summary prints and what the exit code is derived from. They are
-    not the same guard: a refactor of the `if not verdict.ok:` arm, or of
-    `_unwrap_task`, could regress this end-to-end behaviour with every unit
-    test still green.
-
-    `get_task` is asserted to be the ONLY call: an unreadable re-read must stop
-    the candidate before the write, not merely relabel it afterwards. Distinct
-    project names per iteration because `_wiped_project` builds a real tree.
-
-    The keys are IMPORTED, never re-spelled — same reason as the truth table's.
-    """
-    from migrate_metadata_modules_to_files import MCP_IS_ERROR_KEY, RAW_REPLY_KEY
-
-    replies = (
-        {RAW_REPLY_KEY: "Error calling tool get_task: boom"},
-        {MCP_IS_ERROR_KEY: True, "id": "9"},
-    )
-    for index, reply in enumerate(replies):
-        root = _wiped_project(tmp_path, name=f"proj{index}")
-        client = _FakeClient(returns=reply)
-
-        result = asyncio.run(
-            repair_project(client, str(root), apply=True, now_iso=_NOW, repair_task_id=_RUN_TASK_ID)
-        )
-
-        assert [o.disposition for o in result.outcomes] == [FAILED_LIVE_READ], reply
-        assert [name for name, _ in client.calls] == ["get_task"], reply
-        assert result.outcomes[0].detail, reply
 
 
 def test_repair_project_still_skips_a_genuinely_missing_task_as_skip_missing(tmp_path):
@@ -1706,10 +1508,10 @@ def test_main_exit_0_on_a_clean_project_and_still_prints_coverage(tmp_path):
 
 def test_main_exit_2_when_no_project_root_resolves(tmp_path):
     """(d) 2 = no project root resolved to a readable tasks.db. Reusing the
-    audit's discover_project_roots, which already drops roots with none."""
+    _task_db_scan's discover_project_roots, which already drops roots with none."""
     result = _run_cli("--project-root", str(tmp_path / "no-such-project"))
 
-    assert result.returncode == EXIT_NO_ROOT
+    assert result.returncode == 2
     assert "no project root" in result.stderr.lower()
 
 
@@ -1732,7 +1534,7 @@ def test_main_apply_is_the_only_way_to_write(tmp_path):
         "--project-root", str(root), "--apply", "--server-url", _CLOSED_PORT_URL
     )
 
-    assert result.returncode == EXIT_SERVER_UNREACHABLE, result.stderr
+    assert result.returncode == 4, result.stderr
     assert "could not reach the fused-memory MCP server" in result.stderr
     assert _CLOSED_PORT_URL in result.stderr
     assert "NOTHING was written" in result.stderr
@@ -1764,7 +1566,7 @@ def test_main_one_unreadable_root_does_not_abort_the_other_roots(tmp_path):
         "--project-root", str(bad), "--project-root", str(good), "--json"
     )
 
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert [p["project_root"] for p in payload["projects"]] == [str(good)]
     assert [o["task_id"] for o in payload["projects"][0]["outcomes"]] == [11]
@@ -1793,7 +1595,7 @@ def test_main_skips_a_stub_root_naming_connect_ros_reason(tmp_path):
         "--project-root", str(stub), "--project-root", str(good), "--json"
     )
 
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert [p["project_root"] for p in payload["projects"]] == [str(good)]
     assert [o["task_id"] for o in payload["projects"][0]["outcomes"]] == [11]
@@ -1815,171 +1617,189 @@ def test_main_exit_3_when_every_resolved_root_is_unreadable(tmp_path):
 
     result = _run_cli("--project-root", str(bad))
 
-    assert result.returncode == EXIT_NOTHING_SCANNED, result.stdout
+    assert result.returncode == 3, result.stdout
     assert "NOTHING was examined" in result.stderr
     assert "not a clean result" in result.stderr
 
 
 # ---------------------------------------------------------------------------
-# EXIT_LIVE_READ_FAILED — a mid-batch transport death must be VISIBLE in the
-# exit code, not silently folded into exit 0.
+# --apply over a real-socket stand-in for fused-memory.
 #
-# These run main_async IN-PROCESS with a monkeypatched _make_client, rather
-# than through the _run_cli subprocess fixture above. The bug needs the
-# handshake to SUCCEED and the server to die AFTER it; _run_cli's only
-# unreachable-server lever is _CLOSED_PORT_URL, which fails AT the handshake
-# and correctly yields EXIT_SERVER_UNREACHABLE (see
-# test_main_apply_is_the_only_way_to_write above) — it can never reach the
-# mid-batch state, and reproducing that in a subprocess would need a real stub
-# HTTP server that answers `initialize` and then closes. Patching
-# `_make_client` — the single, already-isolated construction seam that is
-# built lazily and only on the apply path — is the cheapest honest
-# reproduction. Do NOT "fix" this back into a subprocess test; it structurally
-# cannot exercise this branch. The subprocess tests for codes 0/2/3/4 above
-# are untouched.
+# These run main() IN-PROCESS against shared.testing_mcp_stub.StubMcpServer,
+# whose tools handler below serves a scripted get_task / update_task. The
+# handshake, the clientInfo.name and the write payload are wire facts the stub
+# records, so nothing in the script is patched. The mid-batch transport death
+# needs the handshake to SUCCEED and every later call to fail, which the
+# stub's REDIRECT_307 answer does: it redirects each tools/call to itself
+# until the client gives up, while the handshake is answered normally.
 # ---------------------------------------------------------------------------
 
 
-@contextlib.asynccontextmanager
-async def _client_context(client):
-    """Async context manager stand-in for what `_make_client` normally
-    returns, so `main_async`'s `AsyncExitStack.enter_async_context` has
-    something to enter without dialling httpx at all. `__aenter__` hands back
-    *client* directly; teardown is a no-op, same as a real client's."""
-    yield client
+def _done_with_empty_files(arguments):
+    return {"id": arguments["id"], "status": "done", "metadata": {"files": []}}
 
 
-class _ScriptedClient:
-    """A `_ToolClient` whose replies are scripted ONE PER CALL, in order.
+def _updated_record(arguments):
+    return {"id": arguments["id"], "status": "done", "metadata": json.loads(arguments["metadata"])}
 
-    `main_async` constructs exactly ONE client for a whole `--apply` run and
-    shares it across every resolved root (the `for root in roots:` loop around
-    the single `_make_client` call), so proving the write/unread PRECEDENCE
-    needs one client that behaves differently call-to-call: a real write
-    failure on the first root, a dead transport on the second. `_FakeClient`
-    above only ever returns (or raises) the same thing on every call, which
-    cannot express that.
+
+def _fake_fused_memory(*, get_task=_done_with_empty_files, update_task=_updated_record):
+    """A StubMcpServer tools handler serving get_task and update_task.
+
+    Each tool's script maps the call's arguments to its reply; a script that
+    raises makes the stub answer that call with ``result.isError``.
     """
+    scripts = {"get_task": get_task, "update_task": update_task}
 
-    def __init__(self, script):
-        self.calls: list[tuple[str, dict]] = []
-        self._script = list(script)
+    def tools(name, arguments):
+        return scripts[name](arguments)
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
-        self.calls.append((name, arguments))
-        action = self._script.pop(0)
-        if isinstance(action, BaseException):
-            raise action
-        return action
+    return tools
 
 
-def test_main_async_reports_a_mid_batch_transport_death_as_exit_live_read_failed(
-    tmp_path, monkeypatch
-):
-    """(a) A server that dies mid-batch leaves one or more candidates
+def _refuse(arguments):
+    raise RuntimeError(f"scripted refusal of task {arguments['id']}")
+
+
+def _apply(server, *roots, extra=()):
+    argv = [arg for root in roots for arg in ("--project-root", str(root))]
+    return main([*argv, "--apply", "--server-url", server.url, "--json", *extra])
+
+
+def _dispositions(capsys):
+    payload = json.loads(capsys.readouterr().out)
+    return [(o["task_id"], o["disposition"]) for p in payload["projects"] for o in p["outcomes"]]
+
+
+def _initialize_params(server):
+    [initialize] = [r.body for r in server.requests if r.body and r.body.get("method") == "initialize"]
+    return initialize["params"]
+
+
+def test_apply_reports_an_is_error_write_as_failed_and_exits_write_failed(tmp_path, capsys):
+    """B9, write path: an update_task the server answers with isError is a FAILED write, never a repair."""
+    root = _wiped_project(tmp_path)
+
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory(update_task=_refuse)) as server:
+        exit_code = _apply(server, root)
+
+    assert exit_code is RepairExit.WRITE_FAILED
+    assert _dispositions(capsys) == [(2464, FAILED)]
+
+
+def test_apply_against_a_normal_server_repairs_with_a_merge_mode_write(tmp_path, capsys):
+    """B9's control row: the same run against a server that accepts the write is a repair."""
+    root = _wiped_project(tmp_path)
+
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory()) as server:
+        exit_code = _apply(server, root)
+        writes = server.tool_call_arguments("update_task")
+
+    assert exit_code is RepairExit.OK
+    assert _dispositions(capsys) == [(2464, REPAIR)]
+    assert [w["metadata_mode"] for w in writes] == ["merge"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "client_name"),
+    [
+        pytest.param((), f"repair-wiped-metadata-files-{REPAIR_TASK_ID}", id="default-task-id"),
+        pytest.param(("--task-id", "3427"), "repair-wiped-metadata-files-3427", id="task-id-3427"),
+    ],
+)
+def test_the_apply_handshake_names_the_task_the_run_is_performed_for(tmp_path, capsys, extra, client_name):
+    """fused-memory derives a write's agent_id from clientInfo.name, so the name is the run's attribution."""
+    root = _wiped_project(tmp_path)
+
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory()) as server:
+        _apply(server, root, extra=extra)
+        params = _initialize_params(server)
+
+    assert params["protocolVersion"] == MCP_PROTOCOL_VERSION
+    assert params["clientInfo"]["name"] == client_name
+
+
+def test_apply_files_an_is_error_live_read_as_failed_live_read_never_skip_missing(tmp_path, capsys):
+    """A get_task the server answered with isError never confirmed the task is gone."""
+    root = _wiped_project(tmp_path)
+
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory(get_task=_refuse)) as server:
+        exit_code = _apply(server, root)
+        writes = server.tool_call_arguments("update_task")
+
+    assert exit_code is RepairExit.LIVE_READ_FAILED
+    assert _dispositions(capsys) == [(2464, FAILED_LIVE_READ)]
+    assert writes == ()
+
+
+def test_apply_files_a_task_not_found_live_read_as_skip_missing_and_exits_ok(tmp_path, capsys):
+    """THE PRECEDENCE CASE THAT COULD REGRESS IF THE "task confirmed absent"
+    PREDICATE WERE EVER WIDENED: a live re-read the server ANSWERED by
+    confirming the task itself is gone is a benign, named skip, not an
+    unread candidate. A run whose only outcome is SKIP_MISSING must still
+    exit 0 — it must not be swept into RepairExit.LIVE_READ_FAILED.
+    """
+    root = _wiped_project(tmp_path)
+
+    def task_not_found(arguments):
+        return {
+            "error": f"No tasks found for ID(s): {arguments['id']}",
+            "error_type": McpErrorType.TASK_NOT_FOUND.value,
+        }
+
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory(get_task=task_not_found)) as server:
+        exit_code = _apply(server, root)
+
+    assert exit_code is RepairExit.OK
+    assert _dispositions(capsys) == [(2464, SKIP_MISSING)]
+
+
+def test_apply_reports_a_mid_batch_transport_death_as_exit_live_read_failed(tmp_path, capsys):
+    """A server that handshakes and then stops answering leaves candidates
     unexamined, which is not a clean run — the CLI's own epilog defines exit
     0 as "ran, nothing failed", so this run must return a distinct,
     non-zero code instead.
     """
     root = _wiped_project(tmp_path)
-    monkeypatch.setattr(
-        "repair_wiped_metadata_files._make_client",
-        lambda server_url, **_kwargs: _client_context(
-            _FakeClient(raises=_ConnectError("Connection refused"))
-        ),
-    )
-    args = _build_parser().parse_args(["--project-root", str(root), "--apply"])
 
-    exit_code = asyncio.run(main_async(args))
+    with StubMcpServer(stateful=False, answer=StubAnswer.REDIRECT_307) as server:
+        exit_code = _apply(server, root)
 
-    assert exit_code == EXIT_LIVE_READ_FAILED
+    assert exit_code is RepairExit.LIVE_READ_FAILED
+    assert _dispositions(capsys) == [(2464, FAILED_LIVE_READ)]
 
 
-def test_main_async_returns_exit_ok_when_the_only_outcome_is_skip_missing(
-    tmp_path, monkeypatch
-):
-    """THE PRECEDENCE CASE THAT COULD REGRESS IF THE "task confirmed absent"
-    PREDICATE WERE EVER WIDENED: a live re-read the server ANSWERED by
-    confirming the task itself is gone is a benign, named skip, not an
-    unread candidate. A run whose only outcome is SKIP_MISSING must still
-    exit 0 — it must not be swept into EXIT_LIVE_READ_FAILED alongside the
-    genuinely-unjudged cases above.
-    """
-    root = _wiped_project(tmp_path)
-    monkeypatch.setattr(
-        "repair_wiped_metadata_files._make_client",
-        lambda server_url, **_kwargs: _client_context(
-            _FakeClient(
-                returns={
-                    "error": "No tasks found for ID(s): 2464",
-                    "error_type": "TaskNotFoundError",
-                }
-            )
-        ),
-    )
-    args = _build_parser().parse_args(["--project-root", str(root), "--apply"])
-
-    exit_code = asyncio.run(main_async(args))
-
-    assert exit_code == EXIT_OK
-
-
-def test_exit_live_read_failed_is_distinct_from_every_other_exit_code():
-    """(b) 5 must not be a fold into 1, or into anything else. main()'s own
-    docstring states EACH CODE DENOTES EXACTLY ONE OUTCOME, and 1 specifically
-    means a WRITE was attempted and rejected — mapping an unread candidate
-    onto it would send an operator hunting for a failed write that never
-    happened, the same reasoning that made 3 and 4 separate codes.
-    """
-    codes = (
-        EXIT_OK,
-        EXIT_WRITE_FAILED,
-        EXIT_NO_ROOT,
-        EXIT_NOTHING_SCANNED,
-        EXIT_SERVER_UNREACHABLE,
-        EXIT_LIVE_READ_FAILED,
-    )
-    assert len(set(codes)) == len(codes), codes
-
-
-def test_exit_write_failed_outranks_exit_live_read_failed(tmp_path, monkeypatch):
+def test_exit_write_failed_outranks_exit_live_read_failed(tmp_path, capsys):
     """(c) PRECEDENCE: a rejected write is the more actionable signal, and 5's
     own meaning — "candidates were left unexamined" — does not describe a
     failed write. Root A produces a genuine FAILED write; root B's live
-    re-read dies mid-batch. The run must report EXIT_WRITE_FAILED, not
-    EXIT_LIVE_READ_FAILED, even though root B's candidate really was never
-    judged (both counts are still fully summarised above the exit code —
-    unchanged by this step).
+    re-read gets no usable reply. The run must report RepairExit.WRITE_FAILED,
+    not RepairExit.LIVE_READ_FAILED, even though root B's candidate really was never
+    judged (both counts are still fully summarised above the exit code).
     """
     root_a = _wiped_project(tmp_path, name="a", task_id=11)
     root_b = _wiped_project(tmp_path, name="b", task_id=22)
-    client = _ScriptedClient(
-        [
-            {"id": "11", "status": "done", "metadata": {"files": []}},  # a: get_task
-            {"error": "lock_charter_error: directory lock rejected"},  # a: update_task
-            _ConnectError("Connection refused"),  # b: get_task dies
-        ]
-    )
-    monkeypatch.setattr(
-        "repair_wiped_metadata_files._make_client",
-        lambda server_url, **_kwargs: _client_context(client),
-    )
-    args = _build_parser().parse_args(
-        ["--project-root", str(root_a), "--project-root", str(root_b), "--apply"]
-    )
 
-    exit_code = asyncio.run(main_async(args))
+    def get_task(arguments):
+        return _refuse(arguments) if arguments["id"] == "22" else _done_with_empty_files(arguments)
 
-    assert exit_code == EXIT_WRITE_FAILED
-    assert exit_code != EXIT_LIVE_READ_FAILED
+    def update_task(arguments):
+        return {"error": "lock_charter_error: directory lock rejected"}
+
+    tools = _fake_fused_memory(get_task=get_task, update_task=update_task)
+    with StubMcpServer(stateful=False, tools=tools) as server:
+        exit_code = _apply(server, root_a, root_b)
+
+    assert exit_code is RepairExit.WRITE_FAILED
+    assert _dispositions(capsys) == [(11, FAILED), (22, FAILED_LIVE_READ)]
 
 
 # ---------------------------------------------------------------------------
 # Lockstep guard for the task-3817 decision that this script keeps its own
-# EXIT_* ladder instead of adopting _task_db_scan.run_audit_cli — rationale in
-# _task_db_scan.py's module docstring. The shared constants are IMPORTED below,
-# never re-spelled as 0/1/2/3 literals, or the guard would drift exactly as the
-# thing it guards against.
+# RepairExit ladder instead of adopting _task_db_scan.run_audit_cli — rationale
+# in task 3817's record, plans/review-all-s25-scripts-instruments-prd.md D12.
+# The shared enum is IMPORTED below, never re-spelled as 0/1/2/3 literals, or
+# the guard would drift exactly as the thing it guards against.
 # ---------------------------------------------------------------------------
 
 
@@ -1987,234 +1807,42 @@ def test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder():
     """The four shared codes must keep the SAME integers as Tier 3's.
 
     Task 3817 decided repair_wiped_metadata_files.py keeps its own copy of the
-    ladder that _task_db_scan.py's AUDIT_EXIT_* constants own. The two copies
+    ladder that _task_db_scan.py's AuditExit enum owns. The two copies
     were kept numerically aligned BY CONVENTION — nothing in the repo reads an
     exit code from both tools today — and this test is what freezes that
     convention, since a hand-maintained alignment nothing checks agrees only by
     luck. Renumbering a copy deliberately is allowed; it must edit this test
     rather than drift past it unnoticed.
     """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_WRITE_FAILED == AUDIT_EXIT_FINDINGS
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
+    assert int(RepairExit.OK) == int(AuditExit.OK)
+    assert int(RepairExit.WRITE_FAILED) == int(AuditExit.FINDINGS)
+    assert int(RepairExit.NO_ROOT) == int(AuditExit.NO_ROOT)
+    assert int(RepairExit.NOTHING_SCANNED) == int(AuditExit.NOTHING_AUDITED)
 
 
-def test_exit_server_unreachable_is_this_scripts_own_extension():
-    """4 is this script's own code, with no Tier-3 counterpart.
+def test_repair_exit_values_are_the_frozen_contract():
+    """0-3 shadow Tier 3 (above); 4 and 5 are this script's own extensions.
 
-    Tier 3 has no fifth code, so EXIT_SERVER_UNREACHABLE cannot be checked for
-    lockstep; pinning the literal records that the value is this script's to
-    choose. Non-collision with the Tier-3 codes needs no assertion here — it is
-    already implied: the lockstep test above proves the four AUDIT_EXIT_* values
-    ARE this script's first four codes, and
-    test_repair_exit_constants_are_pairwise_distinct proves 4 differs from all
-    four of those.
+    RepairExit is @unique, so a duplicate value fails at import: this pin
+    subsumes the old pairwise-distinct test, and catches a renumber that
+    stays distinct.
     """
-    assert EXIT_SERVER_UNREACHABLE == 4
-
-
-def test_repair_exit_constants_are_pairwise_distinct():
-    """Each code denotes EXACTLY ONE outcome — mirroring the shared module's own
-    test_audit_exit_constants_are_pairwise_distinct in
-    scripts/tests/test_task_db_scan.py.
-
-    Collapsing any pair is the silent fail-soft docs/legibility/
-    design-invariants.md forbids: folding 3 into 0 reports "examined nothing at
-    all" as a clean sweep, and folding 4 into 1 sends an operator hunting for a
-    rejected write that was never attempted.
-    """
-    codes = [
-        EXIT_OK,
-        EXIT_WRITE_FAILED,
-        EXIT_NO_ROOT,
-        EXIT_NOTHING_SCANNED,
-        EXIT_SERVER_UNREACHABLE,
-        EXIT_LIVE_READ_FAILED,
+    assert [m.value for m in RepairExit] == [0, 1, 2, 3, 4, 5]
+    assert [m.name for m in RepairExit] == [
+        "OK", "WRITE_FAILED", "NO_ROOT", "NOTHING_SCANNED",
+        "SERVER_UNREACHABLE", "LIVE_READ_FAILED",
     ]
-    assert len(set(codes)) == len(codes), codes
 
 
-def test_make_client_is_attributable_to_this_repair_not_the_migration():
-    """THE PROPERTY THE OVERRIDE EXISTS FOR: an attributable clientInfo.name.
-
-    It is load-bearing, not cosmetic. fused-memory derives a write's
-    ``agent_id`` from ``clientInfo.name``, so a client that keeps the parent's
-    ``'migrate-metadata'`` files these repair writes under the MIGRATION's
-    identity and the 36 backfills stop being traceable to task 3329.
-
-    Asserted on the CONSTRUCTED CLIENT, not on anyone's source text. That
-    matters for more than style: this test must survive DF 3437, which gives
-    the parent a ``getattr(self, '_client_name', ...)`` seam and DELETES
-    RepairFusedMemoryClient._initialize entirely. The ``_client_name``
-    attribute is what carries the name through that change, so reading it here
-    is exactly the invariant that should outlive the clone.
-
-    ``_make_client`` only constructs — no connection is opened until a call is
-    issued — so this costs no server and no network.
-    """
-    client = _make_client("http://127.0.0.1:9", repair_task_id=REPAIR_TASK_ID)
-
-    assert client._client_name == CLIENT_NAME
-    assert client._client_name != "migrate-metadata"
-
-
-# ---------------------------------------------------------------------------
-# The repair client INHERITS the parent's handshake rather than restating it.
-#
-# Task 3329 shipped RepairFusedMemoryClient with a full clone of
-# FusedMemoryClient._initialize, because the parent baked clientInfo.name in as
-# a literal and scripts/migrate_metadata_modules_to_files.py was outside 3329's
-# lock scope. Task 3437 gave the parent a `_client_name` seam and deleted the
-# clone; the two tests below are what keep it deleted.
-#
-# BOTH ASSERT ON CONSTRUCTED CLIENTS, NEVER ON ANYONE'S SOURCE TEXT. That
-# distinction is not stylistic. 3329's first attempt at this guard scraped the
-# parent's source for `protocolVersion` and was deleted at 57eb02b53f as a
-# BLOCKING review fix (esc-3329-5) with three findings: it asserted on the
-# source text of a file the task did not own; it guarded one leaf while reading
-# as a whole-handshake guard; and — decisively — it went RED exactly when the
-# clone was correctly removed. A guard that fires when the defect is fixed is
-# worse than no guard.
-# ---------------------------------------------------------------------------
-
-
-def _record_handshake(client) -> list[dict]:
-    """Run ``_initialize`` against a stubbed ``_post`` and return the payloads.
-
-    NO SERVER, NO SOCKET, NO TRANSPORT. ``_initialize`` only ever calls
-    ``self._post``, which is replaced here on the INSTANCE (an instance
-    attribute shadows the class's method), so the real ``_post`` — and its
-    ``assert self._client is not None`` — never runs. Clients are constructed
-    directly, never via ``async with``, so ``__aenter__``, the only thing that
-    builds an ``httpx.AsyncClient``, never fires either.
-
-    Deliberately a twin of the helper in
-    tests/scripts/test_migrate_metadata_modules_to_files.py rather than a shared
-    import: importing one test module from another couples their collection, and
-    a two-caller double does not belong in a conftest.py that 20 unrelated
-    modules in this directory also load.
-
-    THE COPIES NEVER STRADDLE A SINGLE ASSERTION, which is what makes the
-    duplication safe rather than merely cheap. Every recording in this file goes
-    through THIS copy — including both sides of
-    ``test_repair_handshake_is_the_parents_with_only_the_name_substituted``,
-    which records the repair client and the parent client through the same
-    function and compares the results. So the two copies drifting apart cannot
-    silently change what any test here means; at worst one file's tests keep
-    passing while the other's recording is broken, which that file's own tests
-    would show.
-    """
-    posts: list[dict] = []
-
-    async def _fake_post(payload: dict) -> dict:
-        posts.append(payload)
-        return {}
-
-    client._post = _fake_post
-    asyncio.run(client._initialize())
-    return posts
-
-
-def test_repair_client_does_not_restate_the_parents_handshake():
-    """THE STRUCTURAL GUARD: the subclass inherits ``_initialize``, not a copy.
-
-    This is what makes drift IMPOSSIBLE rather than merely currently-absent. A
-    payload comparison alone would go green again the moment someone
-    reintroduced a clone that happened to be accurate on the day they wrote it;
-    method identity cannot be satisfied by a copy at all, however faithful.
-
-    The clone this replaces was a real silent-drift hazard, recorded as such in
-    its own docstring: bump the parent's ``protocolVersion`` and the copy keeps
-    handshaking with the stale one, with nothing going red.
-
-    Asserted on ``type(client)``, i.e. on the class actually constructed by
-    ``_make_client`` — not on a grep of the script that defines it.
-
-    IT IS A PROHIBITION ON ANY OVERRIDE, INCLUDING A LEGITIMATE ONE. The
-    behavioural guard below (payload equivalence) subsumes this one for accurate
-    clones and only fires once a clone has actually drifted; this one refuses
-    the copy up front. The cost is that a future override with a real reason —
-    a repair-specific header, an extra initialize param — goes red with no
-    defect present. The assertion message below says what to do about that, so
-    nobody reaches for the one bad way out of the pair.
-    """
-    from migrate_metadata_modules_to_files import (
-        FusedMemoryClient,
-    )
-
-    client = _make_client("http://127.0.0.1:9", repair_task_id=_RUN_TASK_ID)
-
-    assert type(client)._initialize is FusedMemoryClient._initialize, (
-        "RepairFusedMemoryClient has its own _initialize again. If that is "
-        "deliberate and justified, DELETE THIS TEST in the same commit and say "
-        "why in the message — do NOT satisfy it by copying the parent's "
-        "handshake into the override, which is the exact silent-drift clone "
-        "task 3437 removed. The payload-equivalence test below stays either "
-        "way; it is what catches a clone that has drifted."
-    )
-
-
-def test_repair_handshake_is_the_parents_with_only_the_name_substituted():
-    """THE BEHAVIOURAL GUARD: same handshake on the wire, different name.
-
-    Covers what the deleted source-scraping guard aimed at but could not reach —
-    BOTH JSON-RPC posts, the ``protocolVersion``, the capabilities block and the
-    method names — by recording what each client actually posts and comparing
-    the two lists once ``clientInfo.name`` is normalised out.
-
-    It has NO FALSE-POSITIVE MODE, which is the property esc-3329-5 found the
-    regex version lacked: a legitimate parent change (a ``protocolVersion`` bump,
-    a new capability) moves BOTH sides together, so this stays green when it
-    should. It goes red only for the defect it names — a repair client whose
-    handshake stops being the parent's.
-
-    The name itself is still checked directly on each side, so normalising it
-    away cannot hide the attribution property that
-    ``test_make_client_is_attributable_to_this_repair_not_the_migration`` exists
-    for.
-    """
-    from migrate_metadata_modules_to_files import (
-        FusedMemoryClient,
-    )
-
-    repair_posts = _record_handshake(
-        _make_client("http://127.0.0.1:9", repair_task_id=REPAIR_TASK_ID)
-    )
-    parent_posts = _record_handshake(FusedMemoryClient("http://127.0.0.1:9"))
-
-    assert repair_posts[0]["params"]["clientInfo"]["name"] == CLIENT_NAME
-    assert parent_posts[0]["params"]["clientInfo"]["name"] == "migrate-metadata"
-
-    def _name_normalised(posts: list[dict]) -> list[dict]:
-        # Deep copy so the assertions above stay true of the recorded payloads.
-        copied = json.loads(json.dumps(posts))
-        copied[0]["params"]["clientInfo"]["name"] = "<normalised>"
-        return copied
-
-    assert _name_normalised(repair_posts) == _name_normalised(parent_posts)
+def test_repair_exit_meanings_cover_every_member():
+    assert set(EXIT_MEANINGS) == set(RepairExit)
+    assert not hasattr(EXIT_MEANINGS, "__setitem__")
 
 
 # ---------------------------------------------------------------------------
 # A later pass is attributable to ITS OWN task: --task-id reaches both the
 # provenance stamp and the clientInfo.name fused-memory derives agent_id from.
 # ---------------------------------------------------------------------------
-
-
-def test_make_client_names_the_task_the_run_is_performed_for():
-    posts = _record_handshake(_make_client("http://127.0.0.1:9", repair_task_id="3427"))
-
-    assert posts[0]["params"]["clientInfo"]["name"] == "repair-wiped-metadata-files-3427"
-
-
-def test_a_run_without_the_task_id_flag_handshakes_under_the_first_pass_name():
-    args = _build_parser().parse_args(["--project-root", "x"])
-
-    posts = _record_handshake(
-        _make_client("http://127.0.0.1:9", repair_task_id=args.repair_task_id)
-    )
-
-    assert posts[0]["params"]["clientInfo"]["name"] == CLIENT_NAME
 
 
 def test_task_id_flag_defaults_to_the_first_pass_and_accepts_a_later_task():
@@ -2238,30 +1866,15 @@ def test_task_id_flag_rejects_a_value_that_names_no_task(value, capsys):
     assert repr(value) in capsys.readouterr().err
 
 
-def test_main_async_attributes_an_applied_write_to_the_task_id_flag(
-    tmp_path, monkeypatch
-):
+def test_apply_attributes_the_write_to_the_task_id_flag(tmp_path, capsys):
     root = _wiped_project(tmp_path)
-    client = _ScriptedClient(
-        [{"status": "done", "metadata": {"files": []}}, {"success": True}]
-    )
-    client_task_ids: list[str] = []
 
-    def _fake_make_client(server_url, *, repair_task_id):
-        client_task_ids.append(repair_task_id)
-        return _client_context(client)
+    with StubMcpServer(stateful=False, tools=_fake_fused_memory()) as server:
+        exit_code = _apply(server, root, extra=("--task-id", "3427"))
+        [write] = server.tool_call_arguments("update_task")
 
-    monkeypatch.setattr("repair_wiped_metadata_files._make_client", _fake_make_client)
-    args = _build_parser().parse_args(
-        ["--project-root", str(root), "--task-id", "3427", "--apply"]
-    )
-
-    exit_code = asyncio.run(main_async(args))
-
-    assert exit_code == EXIT_OK
-    assert client_task_ids == ["3427"]
-    [(_name, arguments)] = [call for call in client.calls if call[0] == "update_task"]
-    assert json.loads(arguments["metadata"])[PROVENANCE_KEY]["task"] == "3427"
+    assert exit_code is RepairExit.OK
+    assert json.loads(write["metadata"])[PROVENANCE_KEY]["task"] == "3427"
 
 
 def test_main_project_root_is_repeatable(tmp_path):

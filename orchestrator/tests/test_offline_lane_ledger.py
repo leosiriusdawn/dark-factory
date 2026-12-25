@@ -223,10 +223,39 @@ class TestNumericLeg:
 
         assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.fails_in_isolation, (A,))]
 
+    def test_a_clear_reifys_record_names_passes_in_isolation_and_adds_no_unnamed_clear(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [(FlakeVerdict.passes_in_isolation, (B,))]
+
+    def test_an_inconclusive_test_reifys_record_names_is_unconfirmable_by_name(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (), (C,))))
+
+        assert [(s.verdict, s.test_ids, s.unconfirmable_reason) for s in suppressions] == [
+            (FlakeVerdict.unconfirmable, (C,), INCONCLUSIVE_UNEXPLAINED),
+        ]
+
+    def test_a_reproduction_and_a_named_clear_are_one_suppression_each(self) -> None:
+        suppressions = _suppressions(_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (A,), (B,), ())))
+
+        assert [(s.verdict, s.test_ids) for s in suppressions] == [
+            (FlakeVerdict.fails_in_isolation, (A,)),
+            (FlakeVerdict.passes_in_isolation, (B,)),
+        ]
+
     def test_a_numeric_exit_is_one_id_less_suppression(self) -> None:
         (suppression,) = _suppressions(_numeric(Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')))
 
         assert (suppression.test_ids, suppression.unconfirmable_reason) == ((), 'numeric_exit')
+
+    def test_a_refused_confirm_is_one_id_less_suppression_under_its_own_reason(self) -> None:
+        refused = Unconfirmable(UnconfirmableReason.CONFIRM_REFUSED, 'unnamed red — step 5 (gui_node) exited 1')
+
+        (suppression,) = _suppressions(_numeric(refused))
+
+        assert (suppression.verdict, suppression.test_ids, suppression.unconfirmable_reason) == (
+            FlakeVerdict.unconfirmable, (), 'confirm_refused',
+        )
 
 
 class TestNothingToRecord:
@@ -238,6 +267,29 @@ class TestNothingToRecord:
         observation = replace(_observation(), outcome=Outage(probe), probe=probe)
 
         assert _suppressions(observation) == ()
+
+
+@pytest.mark.parametrize(
+    ('observation', 'command'),
+    [
+        (_red(reproduced=(A,), cleared=(B,), inconclusive=(C,)), COMMAND),
+        (
+            _observation(
+                outcome=Unconfirmable(UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, '2'),
+                detect=_run('detect', HEAD1, _observation().started_at, failing=(A,)),
+            ),
+            COMMAND,
+        ),
+        (_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())), LEGACY_NUMERIC_COMMAND),
+        (_numeric(Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')), LEGACY_NUMERIC_COMMAND),
+    ],
+    ids=['confirmed-red', 'unconfirmable', 'numeric-unnamed-clear', 'numeric-exit'],
+)
+def test_every_suppression_names_its_command(observation: PassObservation, command: str) -> None:
+    suppressions = _suppressions(observation)
+
+    assert suppressions
+    assert [s.command for s in suppressions] == [command] * len(suppressions)
 
 
 def _green(head: str = HEAD1, *, at=T0 + SPACED, pass_id: str = 'p1') -> PassObservation:

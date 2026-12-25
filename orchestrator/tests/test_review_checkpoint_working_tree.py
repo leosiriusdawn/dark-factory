@@ -26,7 +26,8 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _tree_scan import python_files
 from df_pytest_isolation import git_redirect_env
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore

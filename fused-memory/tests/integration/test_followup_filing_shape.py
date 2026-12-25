@@ -38,7 +38,7 @@ _REWRITE = {
     'title': 'Harden the src/app request path',
     'description': 'The request-path follow-ups as one task.',
     'details': '- retry timeout\n- tenant cache key\n- lock release',
-    'files_to_modify': list(_AREA_FILES),
+    'files': list(_AREA_FILES),
     'priority': 'low',
 }
 
@@ -584,7 +584,7 @@ async def test_row_9c_a_settled_dependent_promotes_the_held_task_only_when_reope
     if settled == 'done':
         await _land(stack, dependent)
     else:
-        _ok(await stack.call('set_task_status', id=dependent, status='cancelled'))
+        _ok(await stack.call('set_task_status', id=dependent, status='cancelled', cancel_reason={'kind': 'moot'}))
     assert (await stack.row(dependent))['status'] == settled
 
     _ok(await stack.call('add_dependency', id=dependent, depends_on=bundle))
@@ -660,7 +660,7 @@ async def test_row_14b_setting_trigger_met_on_the_holder_is_refused(gate: tuple[
     stack, _llm = gate
     _parent, _bundle, holder = await _scenario_one(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True})
+    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True}, metadata_mode='merge')
 
     assert answer.get('error_type') == 'FollowupHolderProtectedError', answer
     metadata = await stack.metadata(holder)
@@ -677,7 +677,7 @@ async def test_row_15_releasing_the_holder_promotes_its_three_held_tasks_by_huma
     held = [await _file_held(stack, parent, item) for item in _BUNDLE_ITEMS]
     [holder] = await stack.holder_ids()
 
-    _ok(await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True))
+    _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
 
     assert (await stack.row(holder))['status'] == 'cancelled'
     for task_id in held:
@@ -721,7 +721,7 @@ async def test_rows_17_and_14_the_deploy_day_stock_is_held_once_and_its_holder_r
         backfilled = await restarted.events(EventType.followup_hold_backfilled)
         assert [event['count'] for event in backfilled] == [_DEPLOY_DAY_STOCK, 0]
 
-        refused = await restarted.call('set_task_status', id=holder, status='cancelled')
+        refused = await restarted.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'})
 
         assert (refused.get('error_type'), refused.get('held_count')) == (
             'FollowupHolderProtectedError', _DEPLOY_DAY_STOCK,

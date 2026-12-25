@@ -1,8 +1,10 @@
 """scripts/migrate_cancel_reasons.py: stamp a legacy cancel_reason on every pre-gate cancelled row.
 
-Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. Drives main(argv) in-process
-over an injected post callable that serves get_tasks and applies update_task merges, and over main's
-default one-session transport against a StubMcpServer and against a port that refuses connections.
+Contract: plans/cancel-with-children-prd.md, the task-8264 amendment (task 14074: the write goes
+through the stamp_legacy_cancel_reason seam, never update_task). Drives main(argv) in-process over an
+injected post callable that serves get_tasks and emulates the seam, and over main's default
+one-session transport against a StubMcpServer and against a port that refuses connections. What a
+stamp writes is shared.legacy_cancel_reason's, pinned in shared/tests/test_legacy_cancel_reason.py.
 """
 
 from __future__ import annotations
@@ -18,10 +20,10 @@ import pytest
 from shared.cancel_dispositions import (
     CancelReason,
     CancelReasonKind,
-    parse_reason_record,
     reason_record_to_json,
     stamp_reason,
 )
+from shared.legacy_cancel_reason import plan_legacy_stamp
 from shared.project_layout import tasks_db
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
@@ -33,6 +35,7 @@ _VALID = reason_record_to_json(
         stamped_by='claude-x',
     )
 )
+_SERVER_NOW = datetime(2026, 12, 17, tzinfo=UTC)
 
 
 class FakeStore:
@@ -58,15 +61,31 @@ class FakeStore:
         if tool == 'get_tasks':
             wanted = set(arguments['statuses'])
             return {'tasks': [copy.deepcopy(row) for row in rows.values() if row['status'] in wanted]}
+        if tool == 'stamp_legacy_cancel_reason':
+            return self._stamp(rows[arguments['id']], arguments)
         if tool == 'update_task':
-            assert arguments['metadata_mode'] == 'merge'
-            row = rows[arguments['id']]
-            row['metadata'] = {**(row.get('metadata') or {}), **arguments['metadata']}
-            return {'success': True, 'task_id': arguments['id']}
+            raise AssertionError('the migration never writes through update_task')
         raise AssertionError(f'unexpected tool {tool}')
 
-    def updates(self) -> list[dict[str, Any]]:
-        return [arguments for tool, arguments in self.calls if tool == 'update_task']
+    @staticmethod
+    def _stamp(row: dict[str, Any], arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """The server's seam: refuse a live row, no-op on a record, else merge the planned stamp."""
+        task_id = arguments['id']
+        if row['status'] != 'cancelled':
+            return {
+                'success': False, 'error': 'legacy_cancel_reason_refused',
+                'error_type': 'LegacyCancelReasonRefusedError', 'task_id': task_id,
+                'reason_code': 'not_cancelled', 'status': row['status'],
+            }
+        metadata = row.get('metadata') or {}
+        if (stamp := plan_legacy_stamp(metadata)) is None:
+            return {'success': True, 'id': task_id, 'stamped': False, 'cancel_reason': metadata['cancel_reason']}
+        fields = stamp.fields(stamped_at=_SERVER_NOW, stamped_by=arguments['agent_id'])
+        row['metadata'] = {**metadata, **fields}
+        return {'success': True, 'id': task_id, 'stamped': True, 'cancel_reason': fields['cancel_reason']}
+
+    def stamps(self) -> list[dict[str, Any]]:
+        return [arguments for tool, arguments in self.calls if tool == 'stamp_legacy_cancel_reason']
 
 
 def _project(tmp_path: Path, name: str = 'proj') -> Path:
@@ -112,7 +131,7 @@ def test_a_dry_run_writes_nothing_and_reports_what_it_would_stamp(
 
     out = capsys.readouterr().out
     assert code == 0
-    assert store.updates() == []
+    assert store.stamps() == []
     assert str(root) in out
     assert '1, 2, 3, 5, 7, 8' in out
     assert 'x_cancel_reason: 4' in out
@@ -123,67 +142,59 @@ def test_a_dry_run_writes_nothing_and_reports_what_it_would_stamp(
     assert 'superseded_by: 1' in out
 
 
-def test_apply_stamps_a_legacy_record_naming_the_keys_present(root: Path, store: FakeStore) -> None:
+def test_apply_stamps_each_unstamped_row_through_the_seam(root: Path, store: FakeStore) -> None:
     code = _run(store, '--project-root', str(root), '--apply')
 
     assert code == 0
-    updates = {arguments['id']: arguments for arguments in store.updates()}
-    assert sorted(updates) == ['1', '2', '3', '5', '7', '8']
-    for task_id in ('1', '2', '3'):
-        assert list(updates[task_id]['metadata']) == ['cancel_reason']
-    for arguments in updates.values():
-        assert arguments['metadata_mode'] == 'merge'
-        assert arguments['agent_id'] == migrate_cancel_reasons.MIGRATION_AGENT_ID == 'migrate-cancel-reasons'
-    records = {task_id: parse_reason_record(arguments['metadata']['cancel_reason']) for task_id, arguments in updates.items()}
-    assert {record.kind for record in records.values()} == {CancelReasonKind.LEGACY}
-    assert records['1'].legacy_keys == ('superseded_by', 'x_cancel_reason')
-    assert records['2'].legacy_keys == ('cancellation_reason',)
-    assert records['3'].legacy_keys == ()
-    assert records['1'].stamped_by == 'migrate-cancel-reasons'
-    assert store.projects[str(root)]['1']['metadata']['x_cancel_reason'] == 'old'
+    stamps = store.stamps()
+    assert sorted(arguments['id'] for arguments in stamps) == ['1', '2', '3', '5', '7', '8']
+    for arguments in stamps:
+        assert arguments == {
+            'project_root': str(root),
+            'id': arguments['id'],
+            'agent_id': migrate_cancel_reasons.MIGRATION_AGENT_ID,
+        }
+    assert migrate_cancel_reasons.MIGRATION_AGENT_ID == 'migrate-cancel-reasons'
+    assert 'update_task' not in {tool for tool, _ in store.calls}
 
 
 def test_a_valid_reason_is_skipped(root: Path, store: FakeStore) -> None:
     _run(store, '--project-root', str(root), '--apply')
 
-    assert '4' not in {arguments['id'] for arguments in store.updates()}
+    assert '4' not in {arguments['id'] for arguments in store.stamps()}
     assert store.projects[str(root)]['4']['metadata']['cancel_reason'] == _VALID
 
 
-def test_a_cancel_reason_that_does_not_parse_moves_aside_as_json_under_a_legacy_record(
-    root: Path, store: FakeStore,
+def test_an_apply_reports_what_it_stamped_and_moved_aside(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _run(store, '--project-root', str(root), '--apply')
 
-    metadata = store.projects[str(root)]['5']['metadata']
-    assert metadata['x_cancel_reason'] == '{"kind": "nope"}'
-    record = parse_reason_record(metadata['cancel_reason'])
-    assert (record.kind, record.legacy_keys) == (CancelReasonKind.LEGACY, ('x_cancel_reason',))
+    out = capsys.readouterr().out
+    assert 'stamped legacy (6): 1, 2, 3, 5, 7, 8' in out
+    assert 'pre-gate cancel_reason moved aside to x_cancel_reason[_<n>]: 5, 7, 8' in out
+    assert 'already stamped' not in out
 
 
-def test_free_text_beside_a_differing_x_cancel_reason_moves_to_the_next_free_key(
-    root: Path, store: FakeStore,
+def test_a_row_stamped_between_the_read_and_the_write_is_not_reported_as_stamped(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    _run(store, '--project-root', str(root), '--apply')
+    # A reopen then a reasoned re-cancel lands on row 7 after get_tasks: the seam answers
+    # stamped False and writes nothing, so the report must not count it as stamped.
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+        if tool == 'stamp_legacy_cancel_reason' and arguments['id'] == '7':
+            store.projects[arguments['project_root']]['7']['metadata']['cancel_reason'] = _VALID
+        return store(url, tool, arguments, timeout=timeout)
 
-    metadata = store.projects[str(root)]['8']['metadata']
-    assert (metadata['x_cancel_reason'], metadata['x_cancel_reason_2']) == ('other text', 'free text')
-    record = parse_reason_record(metadata['cancel_reason'])
-    assert record.legacy_keys == ('x_cancel_reason', 'x_cancel_reason_2')
+    code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply'], post=post)
 
-
-def test_a_free_text_cancel_reason_moves_to_x_cancel_reason_under_a_legacy_record(
-    root: Path, store: FakeStore,
-) -> None:
-    _run(store, '--project-root', str(root), '--apply')
-
-    (update,) = [arguments for arguments in store.updates() if arguments['id'] == '7']
-    assert sorted(update['metadata']) == ['cancel_reason', 'x_cancel_reason']
-    metadata = store.projects[str(root)]['7']['metadata']
-    assert metadata['x_cancel_reason'] == 'subsumed by #8949'
-    record = parse_reason_record(metadata['cancel_reason'])
-    assert record.kind == CancelReasonKind.LEGACY
-    assert record.legacy_keys == ('x_cancel_reason', 'x_subsumed_by')
+    out = capsys.readouterr().out
+    assert code == migrate_cancel_reasons.MigrationExit.OK
+    assert 'stamped legacy (5): 1, 2, 3, 5, 8' in out
+    assert 'pre-gate cancel_reason moved aside to x_cancel_reason[_<n>]: 5, 8' in out
+    assert 'x_subsumed_by' not in out
+    assert 'already stamped at write time, not written (1): 7' in out
+    assert store.projects[str(root)]['7']['metadata']['cancel_reason'] == _VALID
 
 
 def test_a_write_that_fails_mid_apply_stops_the_run_and_fails_it(
@@ -192,10 +203,10 @@ def test_a_write_that_fails_mid_apply_stops_the_run_and_fails_it(
     landed: list[str] = []
 
     def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
-        if tool == 'update_task' and landed:
+        if tool == 'stamp_legacy_cancel_reason' and landed:
             return {'error': 'disk full', 'error_type': 'BoomError'}
         reply = store(url, tool, arguments, timeout=timeout)
-        if tool == 'update_task':
+        if tool == 'stamp_legacy_cancel_reason':
             landed.append(arguments['id'])
         return reply
 
@@ -208,13 +219,30 @@ def test_a_write_that_fails_mid_apply_stops_the_run_and_fails_it(
     assert 'BoomError' in out
 
 
+def test_a_stamp_the_seam_refuses_fails_the_run(
+    root: Path, store: FakeStore, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A row reopened between the read and the write: the seam refuses it as not cancelled.
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+        if tool == 'stamp_legacy_cancel_reason':
+            store.projects[arguments['project_root']][arguments['id']]['status'] = 'pending'
+        return store(url, tool, arguments, timeout=timeout)
+
+    code = migrate_cancel_reasons.main(['--project-root', str(root), '--apply'], post=post)
+
+    out = capsys.readouterr().out
+    assert code == migrate_cancel_reasons.MigrationExit.FAILED
+    assert 'FAILED after' in out
+    assert 'legacy_cancel_reason_refused' in out
+
+
 def test_a_second_apply_writes_nothing(root: Path, store: FakeStore) -> None:
     _run(store, '--project-root', str(root), '--apply')
-    written = len(store.updates())
+    written = len(store.stamps())
 
     _run(store, '--project-root', str(root), '--apply')
 
-    assert len(store.updates()) == written
+    assert len(store.stamps()) == written
 
 
 @pytest.mark.parametrize('failure', ['raising', 'erroring'])
@@ -243,7 +271,7 @@ def test_mains_default_transport_carries_the_whole_run_over_one_mcp_session(root
         ]
 
     assert code == 0
-    assert sorted(arguments['id'] for arguments in store.updates()) == ['1', '2', '3', '5', '7', '8']
+    assert sorted(arguments['id'] for arguments in store.stamps()) == ['1', '2', '3', '5', '7', '8']
     assert len(initializes) == 1
 
 

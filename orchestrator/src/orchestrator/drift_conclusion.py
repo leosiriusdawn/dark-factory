@@ -10,6 +10,7 @@ reaches the hosts only through the ``DivergenceProbe`` port.
 from __future__ import annotations
 
 import functools
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -253,7 +254,7 @@ def divergence_escalation(finding: DriftFinding, *, escalation_id: str) -> Escal
             f'The {passing.leg} host {passing.host!r} passed. Runs: '
             + '; '.join(_describe(run) for run in runs)
             + '.'
-            + _suppression_note(runs)
+            + flake_suppression_note(run.category for run in runs)
         ),
         suggested_action=_suggested_action(failing, passing),
         evidence=[
@@ -296,11 +297,12 @@ def _describe_failure(run: DriftLegRun) -> str:
     return text
 
 
-def _suppression_note(runs: list[DriftLegRun]) -> str:
+def flake_suppression_note(categories: Iterable[str]) -> str:
+    """The footnote for a verdict whose green came from a flake-suppression rerun, else ''."""
     # The literal is matched, not imported: verify.py names this category in a
     # sentinel path, and a rename there degrades to "footnote not shown", never
     # to a lost signal, since every run's category is listed verbatim.
-    if not any(run.category == 'merge_flake_suppressed' for run in runs):
+    if not any(category == 'merge_flake_suppressed' for category in categories):
         return ''
     return (
         ' A category of "merge_flake_suppressed" means that run\'s green came from '

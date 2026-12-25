@@ -113,7 +113,7 @@ def _workflow(
     )
     wf.worktree = _WORKTREE
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     return wf
 
 
@@ -179,6 +179,7 @@ def _done_plan_artifacts(wf: TaskWorkflow) -> TaskArtifacts:
             'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'done', 'commit': _TIP,
         }],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(wf.session_id)
     return artifacts
 

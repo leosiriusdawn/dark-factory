@@ -105,8 +105,11 @@ class Stack:
     event_buffer: EventBuffer
     config: FusedMemoryConfig
     server: Any
+    ticket_store: TicketStore
     others: list[Project] = field(default_factory=list)
     reconciler: TargetedReconciler | None = None
+    known_projects: dict[str, str] | None = None
+    """The map the server's refile tools hold, by reference: a test may drop a project from it."""
 
     @property
     def root(self) -> str:
@@ -265,14 +268,20 @@ class StackFactory:
         register_roots: bool = False,
         backstop: bool = False,
         reason_enforce: bool = False,
+        curator: bool = True,
     ) -> Stack:
         """The factories let a test inject a subclass; ``other_projects`` adds that many more
         git checkouts served by the same store, and ``register_roots`` names every project's
-        root in a BacklogPolicy through register_known_project_roots. ``backstop`` wires a
+        root in a BacklogPolicy through register_known_project_roots and hands the same map to
+        create_mcp_server as ``known_projects`` (the refile tools read it). ``backstop`` wires a
         TargetedReconciler both ways as server/main.py does, so a cancel's own post-write
         reconcile runs the backstop sweep and the sweep's writes re-enter the interceptor.
         ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
-        a cancel that names no ``cancel_reason`` is refused; off, as shipped, it lands."""
+        a cancel that names no ``cancel_reason`` is refused. The default is off whatever the
+        tracked config.yaml ships (on since task 14073), so a stack built with the default lets a
+        reasonless cancel land; pass ``reason_enforce=True`` to model production.
+        ``curator=False`` turns the curator off: its corpus lives in Qdrant, which a medium
+        test may not reach, so a planning commit's best-effort indexing is then a no-op."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()
@@ -295,13 +304,14 @@ class StackFactory:
         self._closers.append(ticket_store.close)
         config = FusedMemoryConfig()
         config.cancel_reason.enforce = reason_enforce
+        config.curator.enabled = curator
         project = Project(root, backend)
         policy: BacklogPolicy | None = None
+        known_projects: dict[str, str] | None = None
         if register_roots:
+            known_projects = {known.project_id: known.root for known in (project, *others)}
             policy = BacklogPolicy(event_buffer, None, hard_limit=1_000_000)
-            policy.register_known_project_roots({
-                known.project_id: known.root for known in (project, *others)
-            })
+            policy.register_known_project_roots(known_projects)
         reconciler: TargetedReconciler | None = None
         if backstop:
             recon_journal = ReconciliationJournal(base / 'recon')
@@ -325,9 +335,13 @@ class StackFactory:
             journal=journal,
             event_buffer=event_buffer,
             config=config,
-            server=create_mcp_server(AsyncMock(), task_interceptor=interceptor),
+            server=create_mcp_server(
+                AsyncMock(), task_interceptor=interceptor, known_projects=known_projects,
+            ),
+            ticket_store=ticket_store,
             others=others,
             reconciler=reconciler,
+            known_projects=known_projects,
         )
 
     async def close(self) -> None:
@@ -346,6 +360,8 @@ class ScriptedBackend(SqliteTaskBackend):
         self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
         self.update_calls: Counter[str] = Counter()
         self.lose_status_for: set[str] = set()
+        self.lose_next_status: set[tuple[str, str]] = set()
+        """Each (project_root, status) loses its next status write, then is disarmed."""
         self.fail_read_for: set[str] = set()
         self.fail_update_for: set[str] = set()
 
@@ -366,11 +382,18 @@ class ScriptedBackend(SqliteTaskBackend):
             'actual_status': stored.get('status'),
         }
 
+    def _loses_status(self, task_id: str, status: str, project_root: str) -> bool:
+        armed = (project_root, status)
+        if armed in self.lose_next_status:
+            self.lose_next_status.discard(armed)
+            return True
+        return task_id in self.lose_status_for
+
     async def set_task_status(
         self, task_id: str, status: str, project_root: str, tag: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        if task_id in self.lose_status_for:
+        if self._loses_status(task_id, status, project_root):
             return await self._not_persisted(task_id, status, project_root, tag)
         return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
 
@@ -378,7 +401,7 @@ class ScriptedBackend(SqliteTaskBackend):
         self, task_id: str, status: str, project_root: str, tag: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        if task_id in self.lose_status_for:
+        if self._loses_status(task_id, status, project_root):
             return await self._not_persisted(task_id, status, project_root, tag)
         return await super().set_status_and_stamp_audit(
             task_id, status, project_root, tag, **kwargs,

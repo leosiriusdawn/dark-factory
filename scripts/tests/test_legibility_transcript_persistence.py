@@ -25,16 +25,14 @@ from pathlib import Path
 import pytest
 from legibility import check_transcript_persistence as mod
 from legibility.config import load_config
-
-from orchestrator import session_reaper, session_records
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 SCRIPT = Path(__file__).parent.parent / "legibility" / "check_transcript_persistence.py"
 
 
 def test_script_is_executable():
-    """Mirrors test_install_transcript_check_timer.py::test_script_is_executable.
-
-    deterministic_task_guard.py::_validate_before_done requires
+    """deterministic_task_guard.py::_validate_before_done requires
     os.access(resolved, os.X_OK) before a script can be bound as
     metadata.before_done.script, so a non-executable mode bit silently makes
     this detector un-bindable (task 4616)."""
@@ -112,7 +110,7 @@ def _write_transcript(projects_root: Path, cwd: str, name: str, first_user_text:
     *first_user_text* — the signal ``find_matching_transcript`` matches a
     record's prompt prefix against.
     """
-    enc = mod.inventory.encode_cwd(cwd)
+    enc = session_records.encode_cwd(cwd)
     session_dir = projects_root / enc
     session_dir.mkdir(parents=True, exist_ok=True)
     path = session_dir / name
@@ -497,7 +495,7 @@ def test_find_missing_transcripts_end_to_end(tmp_path):
     assert found.start_ts == missing.start_ts
     assert found.exit_code == 0
     assert "Diagnose the stuck reconciliation" in found.prompt_prefix
-    assert found.expected_dir == projects / mod.inventory.encode_cwd(member_missing)
+    assert found.expected_dir == projects / session_records.encode_cwd(member_missing)
 
 
 def test_find_matching_transcript_missing_dir_returns_none(tmp_path):
@@ -517,7 +515,7 @@ def test_find_matching_transcript_missing_dir_returns_none(tmp_path):
 # ---------------------------------------------------------------------------
 # task 3272: underscore cwds must resolve to their REAL on-disk encoded dir
 #
-# ``find_matching_transcript`` uses ``inventory.encode_cwd`` as a DIRECT
+# ``find_matching_transcript`` uses ``shared.session.records.encode_cwd`` as a DIRECT
 # LOOKUP KEY (``session_dir.is_dir()`` -> None), with no ``is_member``
 # re-check to save it — unlike inventory.py's two superset pre-filters. So an
 # encoder that drops a character silently turns every present transcript of
@@ -548,7 +546,7 @@ def _write_transcript_in_literal_dir(
     """Write a transcript into an EXPLICITLY NAMED encoded dir.
 
     Sibling of :func:`_write_transcript` that takes the encoded dir name as a
-    literal instead of deriving it via ``inventory.encode_cwd``, so the
+    literal instead of deriving it via ``shared.session.records.encode_cwd``, so the
     fixture cannot track a bug in the encoder it is meant to test.
 
     When *cwd* is given it is recorded on the user line, the way a real
@@ -744,7 +742,7 @@ def test_find_matching_transcript_path_like_launch_id_never_resolves_outside_exp
         claude_session_id=_REBOUND_SESSION_ID,
         claude_launch_session_id=bad_id,
     )
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -766,7 +764,7 @@ def test_find_matching_transcript_path_like_bound_id_never_resolves_outside_expe
     projects = tmp_path / "projects"
     bad_id = make_bad_id(tmp_path)
     rec = _spawn_record("sess-bad-id", _DF_CWD, _USABLE_PROMPT, claude_session_id=bad_id)
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -802,7 +800,7 @@ def test_find_matching_transcript_path_like_current_id_matches_exactly_on_launch
         claude_session_id=bad_id,
         claude_launch_session_id=_LAUNCH_SESSION_ID,
     )
-    expected_dir = projects / mod.inventory.encode_cwd(_DF_CWD)
+    expected_dir = projects / session_records.encode_cwd(_DF_CWD)
     decoy_name = f"{bad_id}.jsonl"
     (expected_dir / decoy_name).parent.mkdir(parents=True, exist_ok=True)
     _write_transcript(projects, _DF_CWD, decoy_name, "An unrelated session elsewhere.")
@@ -1098,7 +1096,7 @@ def _missing_finding(
         prompt_prefix="Diagnose the stuck reconciliation on task 2701.",
         start_ts=_iso(FIXED_NOW - timedelta(hours=1)),
         exit_code=0,
-        expected_dir=Path("/tmp/projects") / mod.inventory.encode_cwd(cwd),
+        expected_dir=Path("/tmp/projects") / session_records.encode_cwd(cwd),
         claude_session_id=claude_session_id,
         claude_launch_session_id=claude_launch_session_id,
     )
@@ -1411,3 +1409,93 @@ def test_read_spawn_script_unreadable_returns_empty(tmp_path):
     a_dir = tmp_path / "a_dir"
     a_dir.mkdir()
     assert mod._read_spawn_script(a_dir) == ""
+
+
+# ---------------------------------------------------------------------------
+# --predicate: the gate of the legibility-transcript-check-<project> chains
+# ---------------------------------------------------------------------------
+
+def _result(
+    *, missing: bool = False, escalated: bool = False, force_persistence_ok: bool | None = None
+) -> mod.CheckResult:
+    return mod.CheckResult(
+        exit_code=1 if missing or force_persistence_ok is False else 0,
+        missing=[_missing_finding()] if missing else [],
+        skipped_unbound_orphans=0,
+        escalated=escalated,
+        force_persistence_ok=force_persistence_ok,
+        reason="r",
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (_result(), 0),
+        (_result(missing=True, escalated=True), 0),
+        (_result(missing=True, escalated=False), 1),
+        (_result(force_persistence_ok=False), 1),
+        (_result(force_persistence_ok=None), 0),
+        (_result(force_persistence_ok=True), 0),
+    ],
+    ids=[
+        "no-finding",
+        "finding-posted",
+        "finding-unposted",
+        "preventer-failed",
+        "preventer-unchecked",
+        "preventer-present",
+    ],
+)
+def test_predicate_exit_code_passes_once_every_finding_reached_its_alarm(result, expected):
+    assert mod.predicate_exit_code(result) == expected
+
+
+def _main_args(fleet: Path, projects: Path, config_path: Path) -> list[str]:
+    """main()'s flags for the fixture, on the fixture's clock and the production 48 h window."""
+    return [
+        "--config", str(config_path),
+        "--fleet-root", str(fleet),
+        "--projects-root", str(projects),
+        "--now", str(FIXED_NOW.timestamp()),
+        "--lookback-hours", "48",
+    ]
+
+
+def _last_stdout_json(out: str) -> dict:
+    return json.loads(out.splitlines()[-1])
+
+
+def test_main_predicate_passes_with_no_finding_and_prints_the_verdict_last(tmp_path, capsys):
+    fleet, projects, config_path = _build_fleet_and_projects(tmp_path, include_lost=False)
+
+    rc = mod.main([*_main_args(fleet, projects, config_path), "--predicate"])
+
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "no lost transcripts detected" in out
+    assert _last_stdout_json(out) == {"missing": 0, "escalated": False, "skipped_unbound_orphans": 0}
+
+
+def test_main_predicate_fails_on_a_finding_its_alarm_could_not_post(tmp_path, capsys):
+    fleet, projects, config_path = _build_fleet_and_projects(tmp_path, include_lost=True)
+
+    rc = mod.main([*_main_args(fleet, projects, config_path), "--predicate"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "ran with NO transcript" in captured.err
+    verdict = _last_stdout_json(captured.out)
+    assert verdict["missing"] >= 1
+    assert verdict["escalated"] is False
+
+
+def test_main_without_predicate_prints_no_verdict_line(tmp_path, capsys):
+    fleet, projects, config_path = _build_fleet_and_projects(tmp_path, include_lost=True)
+
+    rc = mod.main(_main_args(fleet, projects, config_path))
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "ran with NO transcript" in captured.err
+    assert not [line for line in captured.out.splitlines() if line.lstrip().startswith("{")]

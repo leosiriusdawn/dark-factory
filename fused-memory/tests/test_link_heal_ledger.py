@@ -28,6 +28,7 @@ from fused_memory.maintenance.link_heal_ledger import (
     AmbiguousRun,
     Disposition,
     ExaminationRecord,
+    LedgerOutdated,
     LinkHealLedger,
     NothingToUndo,
     RunKind,
@@ -61,9 +62,10 @@ def _planned(
     child_sha: str = CHILD_SHA,
     parent_sha: str | None = PARENT_SHA,
     source: BasisSource = BasisSource.CORPUS,
+    project: str = PROJECT,
 ) -> PlannedAction:
     return PlannedAction.planned(
-        project_id=PROJECT,
+        project_id=project,
         child_id=_child(n),
         action=action,
         pre_image=LinkImage(parent_id=parent, kind=kind, contested=None),
@@ -1122,8 +1124,9 @@ class TestPerProjectSweepWindows:
         *,
         projects: tuple[str, ...] = (PROJECT,),
         complete: bool = True,
+        dry_run: bool = False,
     ) -> None:
-        run_id = ledger.start_run(RunSource.SWEEP, writes=False)
+        run_id = ledger.start_run(RunSource.SWEEP, writes=False, dry_run=dry_run)
         ledger.record_sweep_window(
             run_id, CreatedWindow(since=since, until=until), projects=projects, complete=complete,
         )
@@ -1182,6 +1185,17 @@ class TestPerProjectSweepWindows:
         assert ledger.sweep_watermark(PROJECT) == T1
         assert ledger.sweep_watermark('reify') == T1
 
+    def test_a_dry_run_window_never_moves_it(self, ledger):
+        self._swept(ledger, T0, T1)
+        self._swept(ledger, T1, T2, dry_run=True)
+
+        assert ledger.sweep_watermark(PROJECT) == T1
+
+    def test_a_dry_run_alone_sets_none(self, ledger):
+        self._swept(ledger, T0, T1, dry_run=True)
+
+        assert ledger.sweep_watermark(PROJECT) is None
+
 
 class TestRunLock:
     def test_acquiring_records_the_holder(self, tmp_path):
@@ -1225,3 +1239,333 @@ class TestRunLock:
             assert lock.reclaimed_from.pid == 2**22 + 12345
             assert lock.reclaimed_from.started_at == '2026-10-01T00:00:00+00:00'
             assert json.loads(lock_path.read_text())['pid'] == os.getpid()
+
+
+OTHER_PROJECT = 'reify'
+
+
+def _already_pending(planned: PlannedAction, action_id: int) -> ExaminationRecord:
+    """The examination that finds *planned* already pending as row *action_id*."""
+    return ExaminationRecord(
+        project_id=planned.project_id,
+        child=LiveRecord(
+            memory_id=planned.child_id, text='child', metadata=planned.pre_image.as_dict(),
+        ),
+        parent_id=planned.pre_image.parent_id,
+        parent=None,
+        basis_source=planned.basis_source,
+        basis_key=planned.basis_key,
+        decision=planned.action,
+        disposition=Disposition.ALREADY_PENDING,
+        pending_action_id=action_id,
+    )
+
+
+def _stage(ledger, planned: PlannedAction, *, source: RunSource, dry_run: bool) -> int:
+    """Stage *planned* by a fresh plan run of *source*; the staged row's id."""
+    run_id = ledger.start_run(source, writes=False, dry_run=dry_run)
+    with ledger.publishing_planned(run_id, [_staged(planned)], source):
+        pass
+    (row,) = ledger.run_actions(run_id)
+    return row.action_id
+
+
+def _examine(ledger, planned: PlannedAction, action_id: int, *, source: RunSource, dry_run: bool):
+    run_id = ledger.start_run(source, writes=False, dry_run=dry_run)
+    with ledger.publishing_planned(run_id, [_already_pending(planned, action_id)], source):
+        pass
+
+
+def _dry_run_only(ledger, source: RunSource, action_id: int) -> bool:
+    (row,) = [row for row in ledger.pending_actions(source) if row.action_id == action_id]
+    return row.dry_run_only
+
+
+class TestRunFlags:
+    def test_a_ledger_written_before_the_run_flags_gains_them(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        old_id = 'd' * 32
+        conn = sqlite3.connect(db)
+        try:
+            conn.executescript(_SCHEMA_BEFORE_RECORDS)
+            conn.execute(
+                'INSERT INTO runs (run_id, source, writes, started_at) VALUES (?, ?, ?, ?)',
+                (old_id, RunSource.SWEEP.value, 0, '2026-11-01T00:00:00+00:00'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        ledger = LinkHealLedger(db)
+        try:
+            assert _columns(db, 'runs') >= {'dry_run', 'projects_json'}
+            old = ledger.resolve_run(old_id)
+            assert old.dry_run is False
+            assert old.projects is None
+            new_id = ledger.start_run(
+                RunSource.SWEEP, writes=False, dry_run=True, projects=['dark_factory', 'reify'],
+            )
+            new = ledger.resolve_run(new_id)
+            assert new.dry_run is True
+            assert new.projects == ('dark_factory', 'reify')
+        finally:
+            ledger.close()
+        LinkHealLedger(db).close()
+
+    def test_a_run_started_without_the_flags_is_no_dry_run_and_names_no_projects(self, ledger):
+        run = ledger.resolve_run(ledger.start_run(RunSource.CORPUS, writes=False))
+        assert (run.dry_run, run.projects) == (False, None)
+
+
+class TestPendingByProject:
+    def test_a_project_scope_returns_only_that_projects_rows_oldest_first(self, ledger):
+        run_id = ledger.start_run(RunSource.CORPUS, writes=False)
+        ids = ledger.add_planned(run_id, [
+            _planned(1), _planned(2, project=OTHER_PROJECT), _planned(3),
+        ])
+
+        scoped = ledger.pending_actions(RunSource.CORPUS, projects=[PROJECT])
+        everything = ledger.pending_actions(RunSource.CORPUS)
+
+        assert [row.action_id for row in scoped] == [ids[0], ids[2]]
+        assert [row.action_id for row in everything] == ids
+        assert ledger.pending_actions(RunSource.CORPUS, projects=[OTHER_PROJECT, PROJECT]) == (
+            everything
+        )
+
+
+class TestDryRunOnly:
+    def test_a_heal_a_dry_run_staged_is_dry_run_only(self, ledger):
+        action_id = _stage(ledger, _planned(1), source=RunSource.SWEEP, dry_run=True)
+
+        assert _dry_run_only(ledger, RunSource.SWEEP, action_id) is True
+        (row,) = [row for row in ledger.run_actions(ledger.recent_runs(1)[0].run_id)]
+        assert row.dry_run_only is True
+
+    def test_a_later_dry_run_finding_it_pending_leaves_it_dry_run_only(self, ledger):
+        action_id = _stage(ledger, _planned(1), source=RunSource.SWEEP, dry_run=True)
+
+        _examine(ledger, _planned(1), action_id, source=RunSource.SWEEP, dry_run=True)
+
+        assert _dry_run_only(ledger, RunSource.SWEEP, action_id) is True
+
+    def test_a_non_dry_run_of_its_source_finding_it_pending_releases_it(self, ledger):
+        action_id = _stage(ledger, _planned(1), source=RunSource.SWEEP, dry_run=True)
+
+        _examine(ledger, _planned(1), action_id, source=RunSource.SWEEP, dry_run=False)
+
+        assert _dry_run_only(ledger, RunSource.SWEEP, action_id) is False
+
+    def test_a_non_dry_run_of_another_source_does_not_release_it(self, ledger):
+        action_id = _stage(ledger, _planned(1), source=RunSource.SWEEP, dry_run=True)
+
+        _examine(ledger, _planned(1), action_id, source=RunSource.CORPUS, dry_run=False)
+
+        assert _dry_run_only(ledger, RunSource.SWEEP, action_id) is True
+
+    def test_a_heal_a_non_dry_run_staged_or_add_planned_added_is_not(self, ledger):
+        staged = _stage(ledger, _planned(1), source=RunSource.SWEEP, dry_run=False)
+        run_id = ledger.start_run(RunSource.SWEEP, writes=False)
+        (added,) = ledger.add_planned(run_id, [_planned(2)])
+
+        assert _dry_run_only(ledger, RunSource.SWEEP, staged) is False
+        assert _dry_run_only(ledger, RunSource.SWEEP, added) is False
+
+
+class TestExecutedActions:
+    def test_every_heal_a_run_executed_in_any_state_and_no_undo_step(self, ledger):
+        states = (
+            ActionState.APPLIED, ActionState.SKIPPED_STALE, ActionState.SKIPPED_CAP,
+            ActionState.FAILED, ActionState.WITHHELD_UNCALIBRATED,
+        )
+        plan_run = ledger.start_run(RunSource.CORPUS, writes=False)
+        ids = ledger.add_planned(plan_run, [_planned(n) for n in range(1, len(states) + 2)])
+        apply_run = ledger.start_run(RunSource.CORPUS, writes=True)
+        other_apply = ledger.start_run(RunSource.CORPUS, writes=True)
+        for action_id, state in zip(ids, states, strict=False):
+            ledger.set_outcome(action_id, state, apply_run, None)
+        ledger.set_outcome(ids[-1], ActionState.APPLIED, other_apply, None)
+        (original,) = [row for row in ledger.applied_actions(apply_run)]
+        undo_run = ledger.start_run(RunSource.UNDO, writes=True)
+        ledger.add_undo_step(
+            undo_run, original, before=original.planned.post_image,
+            after=original.planned.pre_image, state=ActionState.APPLIED, detail=None,
+        )
+
+        executed = ledger.executed_actions(apply_run)
+
+        assert [row.action_id for row in executed] == ids[:len(states)]
+        assert [row.state for row in executed] == list(states)
+        assert ledger.executed_actions(undo_run) == []
+
+
+def _without_run_flags(db: Path) -> None:
+    """Drop the run-flag columns from a current ledger, as an older ledger lacks them."""
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute('ALTER TABLE runs DROP COLUMN dry_run')
+        conn.execute('ALTER TABLE runs DROP COLUMN projects_json')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _action_id_lookup_plan(db: Path) -> list[str]:
+    """The query plan's detail lines for looking up examinations by action_id."""
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            'EXPLAIN QUERY PLAN SELECT 1 FROM examinations WHERE action_id = ?', (1,),
+        ).fetchall()
+        return [row[3] for row in rows]
+    finally:
+        conn.close()
+
+
+def _link_lookup_plan(db: Path) -> list[str]:
+    """The query plan's detail lines for looking up examinations by link.
+
+    Not MIN(id): a MIN(id) lookup plans as a min-rowid ``SEARCH examinations``
+    walk even with no index, so it could not tell the index is missing.
+    """
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute(
+            'EXPLAIN QUERY PLAN SELECT id FROM examinations '
+            'WHERE project_id = ? AND child_id = ? AND parent_id = ?',
+            ('p', 'c', 'q'),
+        ).fetchall()
+        return [row[3] for row in rows]
+    finally:
+        conn.close()
+
+
+def _assert_searched_by_link(plan: list[str]) -> None:
+    assert any(
+        line.startswith('SEARCH examinations')
+        and '(project_id=? AND child_id=? AND parent_id=?)' in line
+        for line in plan
+    ), plan
+    assert not any(line.startswith('SCAN examinations') for line in plan), plan
+
+
+def _drop_examinations_indexes_led_by(db: Path, column: str) -> None:
+    """Drop every examinations index led by *column*, as a ledger written before it lacks one."""
+    conn = sqlite3.connect(db)
+    try:
+        names = [row[1] for row in conn.execute("PRAGMA index_list('examinations')")]
+        for name in names:
+            columns = conn.execute(f"PRAGMA index_info('{name}')").fetchall()
+            if columns and columns[0][2] == column:
+                conn.execute(f'DROP INDEX "{name}"')
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestReadOnlyOpen:
+    def _written(self, db: Path) -> str:
+        ledger = LinkHealLedger(db)
+        try:
+            run_id = ledger.start_run(RunSource.CORPUS, writes=False)
+            ledger.add_planned(run_id, [_planned(1)])
+        finally:
+            ledger.close()
+        return run_id
+
+    def test_it_reads_a_current_ledger_and_leaves_it_byte_identical(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        run_id = self._written(db)
+        before = db.read_bytes()
+
+        reader = LinkHealLedger(db, read_only=True)
+        try:
+            assert [run.run_id for run in reader.recent_runs(5)] == [run_id]
+            assert [row.planned for row in reader.pending_actions(RunSource.CORPUS)] == [
+                _planned(1),
+            ]
+        finally:
+            reader.close()
+
+        assert db.read_bytes() == before
+
+    def test_a_write_through_it_is_refused_by_sqlite(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        self._written(db)
+
+        reader = LinkHealLedger(db, read_only=True)
+        try:
+            with pytest.raises(sqlite3.OperationalError):
+                reader.start_run(RunSource.CORPUS, writes=False)
+        finally:
+            reader.close()
+
+    def test_an_outdated_ledger_is_refused_naming_its_missing_columns(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        self._written(db)
+        _without_run_flags(db)
+        before = db.read_bytes()
+
+        with pytest.raises(LedgerOutdated) as refused:
+            LinkHealLedger(db, read_only=True)
+
+        message = str(refused.value)
+        assert 'runs.dry_run' in message
+        assert 'runs.projects_json' in message
+        assert db.read_bytes() == before
+        assert 'dry_run' not in _columns(db, 'runs')
+
+
+def _assert_searched_by_action_id(plan: list[str]) -> None:
+    assert any(
+        line.startswith('SEARCH examinations') and '(action_id=?)' in line for line in plan
+    ), plan
+    assert not any(line.startswith('SCAN examinations') for line in plan), plan
+
+
+class TestExaminationsByAction:
+    @pytest.mark.defect('review:9606:e4faf0ac67f4')
+    def test_a_new_ledger_looks_up_examinations_by_action_through_an_index(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_action_id(_action_id_lookup_plan(db))
+
+    @pytest.mark.defect('review:9606:e4faf0ac67f4')
+    def test_a_ledger_whose_examinations_predate_the_index_gains_it_on_a_read_write_open(
+        self, tmp_path,
+    ):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+        _drop_examinations_indexes_led_by(db, 'action_id')
+        assert any(
+            line.startswith('SCAN examinations') for line in _action_id_lookup_plan(db)
+        )
+
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_action_id(_action_id_lookup_plan(db))
+
+
+class TestExaminationsByLink:
+    """triage_sweep_evidence's sweep join looks examinations up by (project_id, child_id, parent_id)."""
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_new_ledger_looks_up_examinations_by_link_through_an_index(self, tmp_path):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_link(_link_lookup_plan(db))
+
+    @pytest.mark.defect('followup:14599:esc-14599-1-defects')
+    def test_a_ledger_whose_examinations_predate_the_link_index_gains_it_on_a_read_write_open(
+        self, tmp_path,
+    ):
+        db = tmp_path / 'link_heal.db'
+        LinkHealLedger(db).close()
+        _drop_examinations_indexes_led_by(db, 'project_id')
+        assert any(line.startswith('SCAN examinations') for line in _link_lookup_plan(db))
+
+        LinkHealLedger(db).close()
+
+        _assert_searched_by_link(_link_lookup_plan(db))

@@ -71,26 +71,26 @@ class PausePolicy:
             )
 
 
-_EWA_RATE = PausePolicy(
-    pause_class=PauseClass.EWA_RATE,
-    may_halt=False,
-    predicate_retestable=Retestability.NO,
-    persisted=False,
-    rehydration=Rehydration.NOT_APPLICABLE,
-    live_recovery=LiveRecovery.NOT_APPLICABLE,
-    bound=Bound.NOT_APPLICABLE,
-    released_by_pause_escalation=False,
-)
-_PARK_STOP = PausePolicy(
-    pause_class=PauseClass.PARK_STOP,
-    may_halt=False,
-    predicate_retestable=Retestability.NO,
-    persisted=False,
-    rehydration=Rehydration.NOT_APPLICABLE,
-    live_recovery=LiveRecovery.NOT_APPLICABLE,
-    bound=Bound.NOT_APPLICABLE,
-    released_by_pause_escalation=False,
-)
+def _never_halts(pause_class: PauseClass) -> PausePolicy:
+    """The row of a class retired from halting: it escalates and never holds.
+
+    The one home of that row's shape, shared by every retired class (EWA,
+    park-stop, watcher guard; PRD §6).
+    """
+    return PausePolicy(
+        pause_class=pause_class,
+        may_halt=False,
+        predicate_retestable=Retestability.NO,
+        persisted=False,
+        rehydration=Rehydration.NOT_APPLICABLE,
+        live_recovery=LiveRecovery.NOT_APPLICABLE,
+        bound=Bound.NOT_APPLICABLE,
+        released_by_pause_escalation=False,
+    )
+
+
+_EWA_RATE = _never_halts(PauseClass.EWA_RATE)
+_PARK_STOP = _never_halts(PauseClass.PARK_STOP)
 _COST_CEILING = PausePolicy(
     pause_class=PauseClass.COST_CEILING,
     may_halt=True,
@@ -111,16 +111,11 @@ _NO_LANDINGS = PausePolicy(
     bound=Bound.UNBOUNDED,
     released_by_pause_escalation=True,
 )
-_WATCHER_GUARD = PausePolicy(
-    pause_class=PauseClass.WATCHER_GUARD,
-    may_halt=True,
-    predicate_retestable=Retestability.NO,
-    persisted=True,
-    rehydration=Rehydration.REASSERT,
-    live_recovery=LiveRecovery.NEVER,
-    bound=Bound.UNBOUNDED,
-    released_by_pause_escalation=True,
-)
+# A watcher-guard trip stops only the escalation-watcher supervisor and files
+# the born-at-L2 watcher-outage escalation (ruling 2026-10-07, task 4721;
+# task 6473). The member stays so a legacy persisted row reads as this class
+# and is declined at restart, not read as an operator hold (stored_pause_class).
+_WATCHER_GUARD = _never_halts(PauseClass.WATCHER_GUARD)
 _OPERATOR = PausePolicy(
     pause_class=PauseClass.OPERATOR,
     may_halt=True,

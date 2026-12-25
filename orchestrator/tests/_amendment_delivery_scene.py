@@ -47,9 +47,10 @@ from _workflow_helpers import (
     FakeMetadataBackend,
     _config,
     _make_git_ops,
+    built_prompt,
     wire_metadata_backend,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.briefing import BriefingAssembler
@@ -445,7 +446,7 @@ class AmendmentScene:
                 f'{len(passes)} pass(es) were scripted'
             )
             actions = passes[len(prompts)]
-            prompts.append(kwargs['prompt'])
+            prompts.append(await built_prompt(kwargs))
             for action in actions:
                 action(self)
             return AgentResult(
@@ -484,7 +485,8 @@ class AmendmentScene:
         self._text = {**self._text, 'description': description}
         if title is not None:
             self._title = title
-        return await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
+        await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
+        return True
 
     def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
         """A fresh dispatch, reading this task text and the stored metadata."""

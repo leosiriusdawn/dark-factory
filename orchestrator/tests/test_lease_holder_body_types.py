@@ -17,8 +17,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from shared.session import leases as session_leases
 
-from orchestrator import session_leases
 from orchestrator import session_registry as sr
 
 _NOW = datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC)

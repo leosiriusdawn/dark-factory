@@ -313,7 +313,7 @@ Used if present, not required: task 9144 (`MergeOutcome.kind`), task 9182 (one t
 | Task 9182 (one terminal hook) | consumes | a request leaving the lane | 9182 | ρ calls `forget` in `_retire_item`; 9182 carries that onto its hook. Dated note |
 | Tasks 9144, 9207 | none | the outcome kind and block table | each its own | a scan conviction is the existing post-merge-verify block; no new kind |
 | Task 9766 (moves `EventType`) | none | where event names live | 9766 | new event types are declared in `EventType` wherever it lives at dispatch |
-| Tasks 5411, 10996 (docs gate, docs lane) | consumes | a docs-lane verify is not a full gate | 10996 | such a request is never a batch member; dated note |
+| Tasks 5411, 10996 (docs gate, docs lane) | consumes | a docs-lane verify is not a full gate | 10996 | such a request is never a batch member; dated note. 2026-12-21 (task 14035, ruling 2026-12-14): a docs-lane request in the pipeline verifies with the full gate, so it may be a batch member |
 | `plans/merge-chain-visibility-prd.md`; tasks 10759, 10761, 10762, 10621 | amends | "isolation", `unchained_mark`, the `chain_policy` snapshot block and the depth-basis vocabulary are defined by the mark and the table | this PRD defines what follows a red batch and how a batch is sized; that PRD records and shows it | θ: a design gate that revises that PRD. 10759, 10761, 10762 depend on θ |
 | Tasks 10741, 10742, 10753 (small fixes to the chain-policy code) | superseded | code β2 deletes | — | cancel at decompose |
 | Tasks 9176, 4838, 5623; gate 10217 leaf C | none; same file for κ | lane holds and the journal across a restart | each its own | named as owners in ι2's register. κ keeps an operator's halt across a restart on today's `HaltState`, with the operator as its owner; dated notes on 9176 (carry it into the holder model) and 4838 (a restored operator halt is not an ownerless one) |
@@ -671,7 +671,8 @@ All costs are in verifies. A batch has `f` new and `c` cleared members, `n = f +
   and need not be adjacent in it; the reservation and `build_chain` are given exactly them.
 - **Not candidates:** a request in scan, one that verifies alone, a docs-lane request, a train, a request still
   stacked on an unlanded base. A request that verifies alone and a re-verify of a rebased head (task 10721) take
-  no members.
+  no members. 2026-12-21 (task 14035, ruling 2026-12-14): a docs-lane request is now a candidate; in the pipeline
+  it verifies with the full gate like any member.
 - **Rates.** `fit_rates` is pure, over the newest 600 outcome rows of `BatchState`, 150 `merge_scan` rows and 300
   `merge_observation` rows, which the lane reads at start and keeps current:
 

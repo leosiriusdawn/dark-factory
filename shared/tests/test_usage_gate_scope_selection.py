@@ -35,7 +35,8 @@ from unittest.mock import patch
 import pytest
 from _usage_gate_test_helpers import SCOPE, make_gate, make_mock_cost_store, set_scope_cap
 
-from shared.usage_gate import AccountPhase
+from shared.account_state import AccountPhase
+from shared.testing import drive_to
 
 pytestmark = pytest.mark.medium
 
@@ -372,7 +373,7 @@ class TestScopeWaitProbeInteraction:
         # B: mid-probe → skipped by selection AND does not count toward is_paused
         # (which ignores probe_in_flight). B carries no scope cap, so once its
         # probe confirms it has fable headroom.
-        b.probe_in_flight = True
+        drive_to(gate, b.name, AccountPhase.PROBE_IN_FLIGHT)
         assert a.phase == AccountPhase.AVAILABLE
         assert b.phase == AccountPhase.PROBE_IN_FLIGHT
 

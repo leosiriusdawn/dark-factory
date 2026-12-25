@@ -13,18 +13,16 @@ from pathlib import Path
 import pytest
 import shared.locking as shared_locking
 from _census_helpers import census_lines
+from shared.locking import EXTENSIONLESS_FILENAMES, directory_locks, is_file_path
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.middleware import lock_charter_guard
 from fused_memory.middleware.gitignored_deliverable_guard import (
     GitignoredDeliverableFinding,
     gitignored_deliverable_reject,
 )
 from fused_memory.middleware.lock_charter_guard import (
-    EXTENSIONLESS_FILENAMES,
-    FILE_EXTENSIONS,
-    directory_locks,
     extract_files,
-    is_file_path,
     lock_charter_error,
 )
 
@@ -34,15 +32,13 @@ _SOURCE = 'lock_charter_guard.extract_files'
 
 
 # ---------------------------------------------------------------------------
-# Drift guards — what this suite pins, and what it deliberately does not:
+# What this suite pins about the vectors, and what it deliberately does not:
 #
-# Tier 1 (test_extension_drift_guard, test_extensionless_drift_guard): each
-#   vector against a canonical literal in this file.  Update BOTH together when
-#   the allowlist changes.  This does NOT catch α/γ drift on its own.
-#
-# α == γ (test_gamma_vectors_match_shared_locking): this copy against
-#   shared.locking's.  Both copies are committed in this repo, so the
-#   comparison depends only on the commit under verify.
+# One Python home (test_lock_charter_guard_reads_shared_locking_s_own_vector):
+#   the predicate and both vectors are shared.locking's, and this suite imports
+#   them from there; lock_charter_guard holds no copy and re-exports none.  Their tier-1 literal pin is shared/tests/test_locking.py's
+#   (TestFileExtensionsDriftGuard, TestExtensionlessFilenamesDriftGuard).  The
+#   canonical lists below stay because the corpus tests here read them.
 #
 # Cross-repo (reify's scripts/lock-charter-guard.sh and tracked corpus): NOT
 #   in this suite.  A sibling checkout's working state must not sit on the
@@ -51,7 +47,8 @@ _SOURCE = 'lock_charter_guard.extract_files'
 #   drift.  OPERATIONS.md section 9a.
 # ---------------------------------------------------------------------------
 
-# The canonical α/γ vector — update this list AND FILE_EXTENSIONS together.
+# The canonical α/γ vector — update this list AND shared.locking.FILE_EXTENSIONS
+# together.
 # Widened 36 -> 58 by the git-ls-files sweep 2026-07-28
 # (reify #5726 / dark_factory #3117); generated from α's --list-extensions.
 # Widened 58 -> 59 on 2026-08-06: `csv`, flagged by the corpus->allowlist guard
@@ -71,26 +68,18 @@ _CANONICAL_EXTENSIONS = [
     'yaml', 'yml',
 ]
 
-def test_extension_drift_guard():
-    """Tier-1 (same-file): sorted(FILE_EXTENSIONS) must match _CANONICAL_EXTENSIONS.
+def test_lock_charter_guard_reads_shared_locking_s_own_vector():
+    """lock_charter_guard's unrecognised-extension check reads shared.locking's FILE_EXTENSIONS; it holds no copy.
 
-    This is a same-file consistency check — FILE_EXTENSIONS and _CANONICAL_EXTENSIONS
-    must be updated together.  For α/γ drift see
-    test_gamma_vectors_match_shared_locking.
+    Identity, not equality: an equal copy is a second home that can drift
+    (task 9204).  The module exports none of shared.locking's names, so each
+    has one import path.  The literal pin of the vectors is
+    shared/tests/test_locking.py's.
     """
-    assert sorted(FILE_EXTENSIONS) == _CANONICAL_EXTENSIONS
-
-
-def test_gamma_vectors_match_shared_locking():
-    """α == γ: both of this module's vectors must equal shared.locking's.
-
-    Each Tier-1 guard compares one copy only with a literal in its own test
-    file, so an edit to one Python copy plus its own literal would pass both.
-    Until task 11623 the cross-repo guards gave this transitively (each copy
-    equal to reify's emitter); this pins it directly, without leaving the repo.
-    """
-    assert FILE_EXTENSIONS == shared_locking.FILE_EXTENSIONS
-    assert EXTENSIONLESS_FILENAMES == shared_locking.EXTENSIONLESS_FILENAMES
+    assert lock_charter_guard.FILE_EXTENSIONS is shared_locking.FILE_EXTENSIONS
+    assert not {
+        'EXTENSIONLESS_FILENAMES', 'FILE_EXTENSIONS', 'directory_locks', 'is_file_path',
+    } & set(lock_charter_guard.__all__)
 
 
 # ---------------------------------------------------------------------------
@@ -283,15 +272,15 @@ def test_leading_dot_directories_stay_directories(path):
 # declaring ONLY such paths strip to an empty charter and fall through to the
 # per-task `task-<id>` synthetic lock, holding no lock on the file it edits.
 #
-# Update _CANONICAL_EXTENSIONLESS AND EXTENSIONLESS_FILENAMES together when the
-# vector changes.  Also update the verbatim copies in
-# shared/src/shared/locking.py AND shared/tests/test_locking.py.
+# Update _CANONICAL_EXTENSIONLESS AND shared.locking.EXTENSIONLESS_FILENAMES
+# together when the vector changes, and the verbatim copy in
+# shared/tests/test_locking.py.
 #
 # The corpora below are VERBATIM DUPLICATES of the α copies in
-# shared/tests/test_locking.py, for the same reason _CANONICAL_EXTENSIONS is:
-# the two predicate copies are NOT linked by a re-export, so each must be
-# pinned independently, and byte-identical corpora let a reader diff the two
-# suites and see at a glance that they agree.
+# shared/tests/test_locking.py.  They were pinned twice while two predicate
+# copies existed; since task 9204 both suites test shared.locking's one
+# predicate, so the duplication is a follow-up (task 14921), and byte-identity keeps the two
+# suites diffable by eye until then.
 #
 # EVIDENCE — `git ls-files -s` over BOTH repos, re-measured 2026-08-09 (and
 # identical to the 2026-07-31 measurement): every tracked path whose final
@@ -342,15 +331,6 @@ _EXTENSIONLESS_ACCEPT_PATHS = [
     # reify
     'scripts/cargo-audit-orphans',
 ]
-
-
-def test_extensionless_drift_guard():
-    """Tier-1 (same-file): sorted(EXTENSIONLESS_FILENAMES) == _CANONICAL_EXTENSIONLESS.
-
-    Same shape and same reason as test_extension_drift_guard above; its α/γ
-    counterpart is test_gamma_vectors_match_shared_locking.
-    """
-    assert sorted(EXTENSIONLESS_FILENAMES) == _CANONICAL_EXTENSIONLESS
 
 
 def test_extensionless_filenames_is_frozenset():
@@ -446,7 +426,8 @@ def test_accept_corpus_covers_every_canonical_extension():
 
     Coverage is derived from ``is_file_path`` itself rather than from a
     hand-written re-implementation of its segment parsing (there are already
-    three real implementations: this module, ``shared.locking``, and α's bash).
+    two real implementations: ``shared.locking``, which this module
+    imports, and α's bash).
     A path counts for ``ext`` only if the predicate under test ACCEPTS it and it
     ends in ``.<ext>``; because every canonical extension is dot-free (asserted
     first), ``path.endswith('.' + ext)`` holds iff the substring after the path's
@@ -603,9 +584,9 @@ def test_every_tracked_extension_is_allowlisted():
         f'task declaring one in metadata.files is rejected with a '
         f'LockCharterViolation:\n'
         + '\n'.join(f'  .{ext} — e.g. {path}' for ext, path in sorted(unknown.items()))
-        + '\nAdd each to FILE_EXTENSIONS here, to shared/src/shared/locking.py, '
-        'and to reify scripts/lock-charter-guard.sh _EXTS (all three must agree), '
-        'plus _CANONICAL_EXTENSIONS and _ACCEPT_PATHS in both test copies.'
+        + '\nAdd each to FILE_EXTENSIONS in shared/src/shared/locking.py, its one '
+        'Python home, and to reify scripts/lock-charter-guard.sh _EXTS (both must '
+        'agree), plus _CANONICAL_EXTENSIONS and _ACCEPT_PATHS in both test copies.'
     )
 
 
@@ -661,9 +642,9 @@ def test_every_tracked_extensionless_file_is_allowlisted():
     ``scripts/check_lock_charter_drift.py::check_extensionless``.
 
     This sweep IS duplicated between the α and γ suites, unlike the
-    extension-corpus vectors which are pinned twice for drift detection.  The
-    difference is the failure mode: the extension vector is fully pinned by the
-    two drift guards, whereas this one gates a REPO-level property — a
+    extension-corpus vectors.  The difference is the failure mode: the
+    extension vector is fully pinned by shared/tests/test_locking.py's literal
+    drift guard, whereas this one gates a REPO-level property — a
     newly-added tracked file changes the correct answer without any test vector
     changing, so whichever suite runs must be able to see it.
 
@@ -716,9 +697,8 @@ def test_every_tracked_extensionless_file_is_allowlisted():
         f'with nothing:\n'
         + '\n'.join(f'  {name} — e.g. {path}' for name, path in sorted(unknown.items()))
         + '\nAdd each name to EXTENSIONLESS_FILENAMES in '
-        'shared/src/shared/locking.py AND '
-        'fused-memory/src/fused_memory/middleware/lock_charter_guard.py, '
-        'and to reify scripts/lock-charter-guard.sh _EXTLESS (all three must '
+        'shared/src/shared/locking.py, its one Python home, '
+        'and to reify scripts/lock-charter-guard.sh _EXTLESS (both must '
         'agree; the nightly scripts/check_lock_charter_drift.py reports reify), '
         'plus _CANONICAL_EXTENSIONLESS and _EXTENSIONLESS_ACCEPT_PATHS in '
         'both test copies.'
@@ -794,8 +774,12 @@ class TestExtractFiles:
     def test_missing_files_key_returns_empty(self):
         assert extract_files({'other': 'val'}) == []
 
-    def test_non_list_files_returns_empty(self):
-        assert extract_files({'files': 'a/b.rs'}) == []
+    def test_a_str_files_value_is_one_path(self):
+        assert extract_files({'files': 'a/b.rs'}) == ['a/b.rs']
+
+    def test_a_dict_files_value_returns_empty(self):
+        """A dict's keys are never declared paths (``shared.declared_files``)."""
+        assert extract_files({'files': {'a/b.rs': 1}}) == []
 
     def test_unparseable_json_returns_empty(self):
         assert extract_files('not valid json {{{') == []
@@ -866,6 +850,18 @@ class TestLockCharterError:
 
         result = lock_charter_error(['hooks/some-new-hook'])
         assert 'EXTENSIONLESS_FILENAMES' in result['hint']
+
+    @pytest.mark.parametrize('path', ['hooks/some-new-hook', 'docs/schema.proto'])
+    def test_hint_names_shared_locking_as_the_one_python_home(self, path):
+        """The allowlist remedy names one Python file to edit: shared.locking's.
+
+        lock_charter_guard holds no copy of the vectors (task 9204), so a hint that
+        still told the caller to edit it too would name a file with no vector in it.
+        """
+        hint = lock_charter_error([path])['hint']
+
+        assert 'shared/src/shared/locking.py' in hint
+        assert 'lock_charter_guard.py' not in hint
 
     def test_error_message_mentions_directories(self):
         result = lock_charter_error(['crates/'])

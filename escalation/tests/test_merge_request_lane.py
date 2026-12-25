@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import types
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ from escalation.server import create_server
 # ---------------------------------------------------------------------------
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
+    from orchestrator.event_store import EventStore
+    from orchestrator.git_ops import GitOps
+    from orchestrator.merge_lane import MergeLane
     from orchestrator.merge_lane.types import MergeOutcome
     from orchestrator.merge_lane.worker import (
         InFlightMergeRegistry,
@@ -106,12 +110,15 @@ def _make_harness(
     return harness
 
 
-def _make_server(tmp_path: Path, harness, mq: asyncio.Queue, registry=None):
+def _make_server(
+    tmp_path: Path, harness, mq: asyncio.Queue, registry=None,
+    event_store: EventStore | None = None,
+):
     """``registry`` is only passed when a test needs it PRE-SEEDED.
 
     A pre-seeded entry is what makes a submission coalesce instead of
     dispatching, which is the only way to reach the ``'attached'`` response
-    shape.
+    shape. ``event_store`` is passed when a test reads the rows it writes.
     """
     return create_server(
         EscalationQueue(tmp_path / 'esc'),
@@ -119,6 +126,7 @@ def _make_server(tmp_path: Path, harness, mq: asyncio.Queue, registry=None):
         orch_config=OrchestratorConfig(project_root=tmp_path / 'repo'),
         harness=harness,
         merge_inflight_registry=registry if registry is not None else InFlightMergeRegistry(),
+        event_store=event_store,
     )
 
 
@@ -160,16 +168,18 @@ async def _submit(tmp_path: Path, harness, **kwargs) -> tuple[dict[str, Any], li
 
 
 async def _submit_nonblocking(
-    tmp_path: Path, harness, *, registry=None, **kwargs
+    tmp_path: Path, harness, *, registry=None, event_store: EventStore | None = None,
+    mq: asyncio.Queue | None = None, **kwargs,
 ) -> dict[str, Any]:
     """Submit with ``wait_secs=0`` and return the immediate non-blocking shape.
 
-    Deliberately runs with NO worker.  The non-blocking path answers before
-    anything dequeues, so this response is the whole of what the submitter
-    learns at submit time — which is what makes it the audit surface.
+    Deliberately runs with NO running worker.  The non-blocking path answers
+    before anything dequeues, so this response is the whole of what the
+    submitter learns at submit time — which is what makes it the audit
+    surface. ``mq`` is passed when the test built an idle worker over it.
     """
-    mq: asyncio.Queue = asyncio.Queue()
-    server = _make_server(tmp_path, harness, mq, registry=registry)
+    queue: asyncio.Queue = mq if mq is not None else asyncio.Queue()
+    server = _make_server(tmp_path, harness, queue, registry=registry, event_store=event_store)
     return await asyncio.wait_for(
         call_merge_request(
             server,
@@ -643,3 +653,50 @@ class TestRealSchedulerReadFeedsLaneSource:
         assert result.get('status') == 'queued', result
         assert result.get('lane') == 'high', result
         assert result.get('lane_source') == 'task_metadata', result
+
+
+# ---------------------------------------------------------------------------
+# merge_queued records the worker's pipeline depth (task 5622)
+# ---------------------------------------------------------------------------
+
+
+class TestMergeQueuedRecordsTheWorkersDepth:
+    """The merge_queued row and the submit response read one count: the
+    worker's pipeline depth, which is ``snapshot()['depth']``."""
+
+    @staticmethod
+    async def _submit(
+        tmp_path: Path, *, with_worker: bool,
+    ) -> tuple[dict[str, Any], list[dict], MergeLane | None]:
+        mq: asyncio.Queue = asyncio.Queue()
+        harness = _make_harness()
+        worker = None
+        if with_worker:
+            git = OrchestratorConfig(project_root=tmp_path / 'repo').git
+            worker = MergeLane(GitOps(git, tmp_path / 'repo'), mq)
+            harness._merge_worker = worker
+        db_path = tmp_path / 'events.db'
+        result = await _submit_nonblocking(
+            tmp_path, harness, event_store=EventStore(db_path, 'run-5622'), mq=mq,
+        )
+        conn = sqlite3.connect(str(db_path))
+        try:
+            rows = conn.execute(
+                "SELECT data FROM events WHERE event_type = 'merge_queued' ORDER BY id",
+            ).fetchall()
+        finally:
+            conn.close()
+        return result, [json.loads(data) for (data,) in rows], worker
+
+    async def test_the_row_and_the_response_read_the_worker_s_depth(self, tmp_path: Path) -> None:
+        result, rows, worker = await self._submit(tmp_path, with_worker=True)
+        assert worker is not None
+
+        [queued] = rows
+        assert queued['queue_depth'] == result['queue_depth'] == worker.snapshot()['depth'] == 1
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path) -> None:
+        _, rows, _ = await self._submit(tmp_path, with_worker=False)
+
+        [queued] = rows
+        assert 'queue_depth' not in queued

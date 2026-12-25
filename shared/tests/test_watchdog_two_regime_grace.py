@@ -20,15 +20,10 @@ import pytest
 import startup_completion_fixtures as scf
 from _watchdog_fakes import ELAPSED_ROUNDING_SECS, make_watchdog_proc, parse_kill_stderr
 
-from shared.cli_invoke import (
-    AgentFailureKind,
-    SubprocessResult,
-    TranscriptWatch,
-    classify_agent_failure,
-    parse_claude_output,
-    run_cli_subprocess,
-    startup_complete_for_session,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult, parse_claude_output
+from shared.transcript import startup_complete_for_session
 from shared.watchdog_bounds import KillRegime
 
 _CORPUS = scf.load_startup_completion_corpus()
@@ -131,9 +126,9 @@ async def _watch_row(
     config_dir, session_id = scf.materialize_config_dir(row, tmp_path / row['id'])
     child = proc if proc is not None else make_watchdog_proc()
     with (
-        patch('shared.cli_invoke.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
-        patch('shared.cli_invoke.terminate_process_group', AsyncMock()),
-        patch('shared.cli_invoke.snapshot_process_group', return_value=''),
+        patch('shared.claude_runner.asyncio.create_subprocess_exec', AsyncMock(return_value=child)),
+        patch('shared.claude_runner.terminate_process_group', AsyncMock()),
+        patch('shared.claude_runner.snapshot_process_group', return_value=''),
     ):
         return await run_cli_subprocess(
             ['fake'], cwd=tmp_path, env={},
@@ -190,7 +185,7 @@ class TestBoundaryRow13:
         self, tmp_path: Path,
     ) -> None:
         with patch(
-            'shared.cli_invoke.startup_complete_for_session', wraps=startup_complete_for_session,
+            'shared.claude_runner.startup_complete_for_session', wraps=startup_complete_for_session,
         ) as predicate:
             result = await _watch_row(
                 _ROWS_BY_ID['healthy_pre_first_token_5rec'], tmp_path,
@@ -208,7 +203,7 @@ class TestBoundaryRow13:
             return False
 
         with patch(
-            'shared.cli_invoke.startup_complete_for_session', side_effect=slow_false_verdict,
+            'shared.claude_runner.startup_complete_for_session', side_effect=slow_false_verdict,
         ):
             result = await _watch_row(
                 _ROWS_BY_ID['healthy_pre_first_token_5rec'], tmp_path,

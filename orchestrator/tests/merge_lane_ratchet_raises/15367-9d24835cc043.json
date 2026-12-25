@@ -1,0 +1,30 @@
+{
+  "task_id": "15367",
+  "reason": "Net-additive defect coverage for task 15367: write-authority tests for the narrowed _stamp_first_merge_enqueue and _stamp_merge_retry_pending writes, and the merge-phase liveness stamp/clear lifecycle, drive the same private TaskWorkflow seams their sibling tests use; no production code gained private reads.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_first_enqueue_stamp.py",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_phase_liveness.py",
+      "baseline": 61,
+      "current": 63
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_retry_pending.py",
+      "baseline": 55,
+      "current": 57
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6250,
+      "current": 6255
+    }
+  ]
+}

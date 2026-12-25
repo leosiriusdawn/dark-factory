@@ -18,15 +18,14 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from escalation.queue import EscalationQueue
 
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import finish_stage
 
 CONSOLIDATOR = 'fused_memory.reconciliation.stages.memory_consolidator'
 FLAG_CHAIN = 'fused_memory.reconciliation.stage1_flag_chain'
@@ -113,7 +112,6 @@ def _full_cycle(failing_callee: str, error: BaseException, cycle_summary: AsyncM
     """A one-flag full cycle in which *failing_callee* raises *error*; yields its mock."""
     failing = AsyncMock(side_effect=error)
     with (
-        patch.object(BaseStage, 'run', new=AsyncMock(return_value=_one_flag_report())),
         patch(f'{FLAG_CHAIN}.dedup_flags', new=AsyncMock(side_effect=lambda **kw: kw['flags'])),
         patch(
             f'{FLAG_CHAIN}.filter_false_absence_flags',
@@ -127,13 +125,7 @@ def _full_cycle(failing_callee: str, error: BaseException, cycle_summary: AsyncM
 
 
 async def _run(stage: MemoryConsolidator) -> StageReport:
-    return await run_stage(
-        stage,
-        events=[],
-        watermark=Watermark(project_id=stage.project_id),
-        prior_reports=[],
-        run_id='run-failure-isolation',
-    )
+    return await finish_stage(stage, _one_flag_report(), run_id='run-failure-isolation')
 
 
 def _own_stats(stats: dict[str, Any], prefixes: tuple[str, ...]) -> dict[str, Any]:

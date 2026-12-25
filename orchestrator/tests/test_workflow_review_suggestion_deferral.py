@@ -24,7 +24,7 @@ from _review_loop_harness import review_loop_workflow
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeMcp
 from _workflow_run import WorkflowRun
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -185,7 +185,7 @@ class TestDeferReviewSuggestions:
         assert disposition is SuggestionDisposition.NOT_FILED
         assert _queue(scene.wf) == []
         scene.wf.scheduler.update_task.assert_awaited_once_with(
-            scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, append=True,
+            scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, metadata_mode='additive',
         )
         assert _noted(scene.wf) == [note]
 
@@ -289,7 +289,7 @@ class TestRouteDeferredReviewSuggestions:
         assert disposition is SuggestionDisposition.NOT_FILED
         flush_scene.route.assert_not_awaited()
         flush_scene.wf.scheduler.update_task.assert_awaited_once_with(
-            flush_scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, append=True,
+            flush_scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, metadata_mode='additive',
         )
         assert _noted(flush_scene.wf) == [note]
 

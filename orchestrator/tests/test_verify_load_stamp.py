@@ -28,7 +28,7 @@ import shlex
 from typing import Any
 
 import pytest
-from _serial_recovery_helpers import xdist_offenders
+from _serial_recovery_helpers import pyproject_with_addopts, xdist_offenders
 from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -301,20 +301,21 @@ TESTS_SCRIPTS_TEST_COMMAND = (
 
 
 class TestXdistWorkers:
-    """``verify._xdist_workers(cmd, verify_env)`` — two facts, neither guessed.
+    """``verify._xdist_workers(cmd, env, invocation_dir=...)`` — four facts, none guessed.
 
-    D17 asks for "the xdist worker count actually in effect". Measured, the
-    dominant live case admits no single answer: the command above carries no
-    ``-n``, so the count comes from pyproject ``addopts``, which verify never
-    reads. Collapsing that to one integer would mean either guessing (report
-    the env value even when nothing says ``auto``) or fabricating (report a
-    default) — and a guessed worker count inside a measurement corpus is
-    indistinguishable from a measured one a month later, which is the exact
-    class of fabricated datum this deliverable exists to remove.
+    D17 asks for "the xdist worker count actually in effect". The dominant live
+    command carries no ``-n``, so argv alone cannot answer it: the count comes
+    from the governing pyproject ``addopts``. A guessed worker count inside a
+    measurement corpus is indistinguishable from a measured one a month later,
+    which is the class of fabricated datum this deliverable exists to remove.
 
-    So: two orthogonal, separately-sourced, independently-nullable facts. The
-    census derives the count where it is derivable and says "unknown" where it
-    is not.
+    So each key is separately sourced and independently nullable:
+    ``n_flag`` is the count argv applies, ``auto_num_workers`` is
+    ``PYTEST_XDIST_AUTO_NUM_WORKERS`` as the child sees it, and ``mode`` and
+    ``n_applied`` are what pytest resolves after merging the governing
+    ``addopts``, ``PYTEST_ADDOPTS`` and argv (``xdist_mode.py::resolve_xdist_mode``,
+    reading config under *invocation_dir*). ``mode`` and ``n_applied`` are null
+    wherever a source cannot be read or pytest would refuse the options.
     """
 
     @pytest.fixture(autouse=True)
@@ -330,6 +331,7 @@ class TestXdistWorkers:
         ambient value set it themselves.
         """
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
 
     def test_the_exact_key_set(self):
         from orchestrator.verify import _xdist_workers
@@ -337,7 +339,49 @@ class TestXdistWorkers:
         assert set(_xdist_workers(LIVE_TEST_COMMAND, {})) == {
             'n_flag',
             'auto_num_workers',
+            'mode',
+            'n_applied',
         }
+
+    @staticmethod
+    def _member(root, addopts=('-m', 'not large')):
+        """*root* holding a pyproject whose addopts are *addopts*."""
+        (root / 'pyproject.toml').write_text(pyproject_with_addopts(addopts))
+        return root
+
+    def _mode(self, cmd, env, invocation_dir):
+        from orchestrator.verify import _xdist_workers
+
+        record = _xdist_workers(cmd, env, invocation_dir=invocation_dir)
+        return record['mode'], record['n_applied']
+
+    def test_a_serial_member_records_serial(self, tmp_path):
+        assert self._mode('uv run pytest tests/', {}, self._member(tmp_path)) == ('serial', None)
+
+    def test_a_capped_serial_member_records_distributed(self, tmp_path):
+        assert self._mode('uv run pytest tests/ -n 8', {}, self._member(tmp_path)) == (
+            'distributed', '8',
+        )
+
+    def test_an_ini_literal_is_a_mode_the_flag_does_not_show(self, tmp_path):
+        """``n_flag`` reads argv only; ``mode`` and ``n_applied`` read what pytest merges."""
+        from orchestrator.verify import _xdist_workers
+
+        record = _xdist_workers(
+            'uv run pytest tests/', {},
+            invocation_dir=self._member(tmp_path, ('-n', '8', '--dist', 'loadgroup')),
+        )
+
+        assert record['n_flag'] is None
+        assert (record['mode'], record['n_applied']) == ('distributed', '8')
+
+    def test_pytest_addopts_in_the_passed_env_is_honoured(self, tmp_path):
+        mode = self._mode('uv run pytest tests/', {'PYTEST_ADDOPTS': '-n 4'}, self._member(tmp_path))
+
+        assert mode == ('distributed', '4')
+
+    def test_no_config_records_an_unknown_mode_never_serial(self, tmp_path):
+        assert self._mode('uv run pytest tests/', {}, tmp_path) == (None, None)
 
     def test_an_explicit_worker_count_is_read_off_the_flag(self):
         from orchestrator.verify import _xdist_workers
@@ -449,7 +493,7 @@ class TestXdistWorkers:
         assert _XDIST_N_FLAGS <= _PYTEST_VALUE_FLAGS
 
     def test_the_live_command_carries_no_flag_and_says_so(self):
-        """The dominant case: addopts decides, and verify cannot see addopts."""
+        """The dominant case: addopts decides, which argv's ``n_flag`` cannot show."""
         from orchestrator.verify import _xdist_workers
 
         assert _xdist_workers(LIVE_TEST_COMMAND, {})['n_flag'] is None
@@ -561,7 +605,7 @@ class TestXdistWorkers:
         )
 
     def test_the_two_facts_are_independent(self):
-        """Neither field is derived from the other — that is the whole point.
+        """Neither ``n_flag`` nor ``auto_num_workers`` is derived from the other — that is the whole point.
 
         The env value is reported even with no ``-n auto`` to consume it, and a
         literal ``-n`` is reported with no env value present. A reader that
@@ -574,10 +618,14 @@ class TestXdistWorkers:
         assert _xdist_workers(LIVE_TEST_COMMAND, env) == {
             'n_flag': None,
             'auto_num_workers': '6',
+            'mode': None,
+            'n_applied': None,
         }
         assert _xdist_workers('uv run pytest tests/ -n 8', {}) == {
             'n_flag': '8',
             'auto_num_workers': None,
+            'mode': None,
+            'n_applied': None,
         }
 
     @pytest.mark.parametrize(
@@ -585,19 +633,23 @@ class TestXdistWorkers:
         ['', '   ', 'uv run pytest tests/ -n', "pytest 'unclosed", '&&', '-n 8'],
         ids=['empty', 'blank', 'dangling-n', 'unbalanced-quote', 'bare-op', 'bare-flag'],
     )
-    def test_a_malformed_command_never_raises(self, cmd):
+    def test_a_malformed_command_never_raises(self, cmd, tmp_path):
         """Same never-raise contract as ``_load_sample``: nulls, not an exception.
 
         ``-n`` with no following token is the interesting one — the structured
         splitter falls back to bare-flag classification rather than indexing
         past the end, so there is no value to report and none is invented.
+        pytest refuses it as a usage error, so it records no mode either: a
+        ``'serial'`` there would describe a run that never happened.
         """
         from orchestrator.verify import _xdist_workers
 
-        record = _xdist_workers(cmd, {})
+        record = _xdist_workers(cmd, {}, invocation_dir=self._member(tmp_path))
 
-        assert set(record) == {'n_flag', 'auto_num_workers'}
+        assert set(record) == {'n_flag', 'auto_num_workers', 'mode', 'n_applied'}
         assert record['n_flag'] is None
+        assert record['mode'] is None
+        assert record['n_applied'] is None
 
     def test_the_record_is_json_native(self):
         from orchestrator.verify import _xdist_workers
@@ -685,7 +737,7 @@ class TestLoadReachesTheSummaryPayload:
             [self._run('test'), self._run('lint', load=self._load(cpu=7.5))],
             'clean',
             '',
-            role='task',
+            role='task', tested_commit=None,
         )
 
         assert [e['load'] for e in payload['commands']] == [
@@ -705,7 +757,7 @@ class TestLoadReachesTheSummaryPayload:
         legacy = self._run()
         del legacy['load']
 
-        payload = _build_summary_payload([legacy], 'clean', '', role='task')
+        payload = _build_summary_payload([legacy], 'clean', '', role='task', tested_commit=None)
 
         assert payload['commands'][0]['load'] is None
 
@@ -717,7 +769,7 @@ class TestLoadReachesTheSummaryPayload:
         del legacy['load']
 
         payload = _build_summary_payload(
-            [legacy, self._run('lint')], 'clean', '', role='task',
+            [legacy, self._run('lint')], 'clean', '', role='task', tested_commit=None,
         )
 
         assert all('load' in entry for entry in payload['commands'])
@@ -730,7 +782,7 @@ class TestLoadReachesTheSummaryPayload:
             [self._run('test'), self._run('type', cmd=None, load=None)],
             'clean',
             '',
-            role='task',
+            role='task', tested_commit=None,
         )
 
         assert [e['label'] for e in payload['commands']] == ['test']
@@ -738,7 +790,7 @@ class TestLoadReachesTheSummaryPayload:
     def test_the_payload_is_json_native(self):
         from orchestrator.verify import _build_summary_payload
 
-        payload = _build_summary_payload([self._run()], 'clean', '', role='task')
+        payload = _build_summary_payload([self._run()], 'clean', '', role='task', tested_commit=None)
 
         assert json.loads(json.dumps(payload)) == payload
 
@@ -929,6 +981,9 @@ class TestTheStampIsTakenOnTheRealPath:
         same resolution it is checking.
         """
         monkeypatch.delenv('PYTEST_XDIST_AUTO_NUM_WORKERS', raising=False)
+        # The resolved mode reads PYTEST_ADDOPTS off the same child env; a
+        # verify run and an operator shell may both export one.
+        monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
 
     @staticmethod
     def _stamped(summary):
@@ -1007,7 +1062,7 @@ class TestTheStampIsTakenOnTheRealPath:
         assert {e['label'] for e in entries} == set(n_flag_by_label)
         for entry in entries:
             xdist = entry['load']['xdist']
-            assert set(xdist) == {'n_flag', 'auto_num_workers'}
+            assert set(xdist) == {'n_flag', 'auto_num_workers', 'mode', 'n_applied'}
             assert xdist['n_flag'] == n_flag_by_label[entry['label']], (
                 f"{entry['label']}: the flag on disk is not the one the "
                 f"rendered command carried"
@@ -1016,6 +1071,34 @@ class TestTheStampIsTakenOnTheRealPath:
                 f"{entry['label']}: nothing set PYTEST_XDIST_AUTO_NUM_WORKERS "
                 f"for this spawn, so the stamp must say so"
             )
+
+    @pytest.mark.asyncio
+    async def test_the_resolved_mode_reaches_disk(self, tmp_path, segmented):
+        """The resolved xdist mode is read where the command runs, and persisted.
+
+        Both directories the test command runs from hold a serial pyproject:
+        the chain's first segment runs in ``shared/``, its second from the
+        root with ``--project shared``. Unsegmented, ``-n 8`` on argv
+        distributes; segmented, neither segment carries ``-n`` and admission
+        is off, so each runs serial.
+        """
+        serial = pyproject_with_addopts(('-m', 'not large'))
+        (tmp_path / 'pyproject.toml').write_text(serial)
+        (tmp_path / 'shared').mkdir()
+        (tmp_path / 'shared' / 'pyproject.toml').write_text(serial)
+
+        _result, summary = await _run_and_read_summary(
+            tmp_path, segmented=segmented, reader=_rising_reader(),
+        )
+
+        test_entry = next(e for e in self._stamped(summary) if e['label'] == 'test')
+        if segmented:
+            assert [seg['xdist']['mode'] for seg in test_entry['segments']] == [
+                'serial', 'serial',
+            ]
+        else:
+            xdist = test_entry['load']['xdist']
+            assert (xdist['mode'], xdist['n_applied']) == ('distributed', '8')
 
     @pytest.mark.asyncio
     async def test_a_skipped_leg_contributes_no_entry(self, tmp_path, segmented):

@@ -458,9 +458,8 @@ class _RecordingPersist:
     def __init__(self) -> None:
         self.patches: list[dict] = []
 
-    async def __call__(self, patch: dict) -> bool:
+    async def __call__(self, patch: dict) -> None:
         self.patches.append(patch)
-        return True
 
 
 def _parked_refs(repo: Path, task_id: str) -> list[str]:

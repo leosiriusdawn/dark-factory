@@ -104,8 +104,18 @@ class TestModuleLevelAll:
             'PROGRESS_TIMEOUT_RESUME_PROMPT',
             'PromptBuilder',
             'AllAccountsCappedException',
-            'invoke_claude_agent',
             'invoke_with_cap_retry',
+        }
+
+    def test_claude_runner_all(self):
+        from shared import claude_runner
+
+        assert set(claude_runner.__all__) == {
+            'ArgvWrapper',
+            'CliRunner',
+            'TranscriptWatch',
+            'invoke_claude_agent',
+            'run_cli_subprocess',
         }
 
     def test_claude_argv_all(self):
@@ -151,6 +161,7 @@ class TestModuleLevelAll:
             'AgentResult',
             'CliSubtype',
             'classify_cap_kill',
+            'is_aware',
             'is_cli_invocation_rejected',
             'is_server_error_status',
             'is_timed_out_with_progress',
@@ -178,6 +189,7 @@ class TestModuleLevelAll:
 
         assert set(account_state.__all__) == {
             'AccountPhase',
+            'AccountSnapshot',
             'AccountState',
             'IllegalTransitionError',
             'ProbeSpawnError',
@@ -233,7 +245,7 @@ class TestModuleLevelAll:
         from shared import safe_io
 
         assert hasattr(safe_io, '__all__'), 'safe_io must define __all__'
-        assert set(safe_io.__all__) == {'atomic_write_text', 'load_json_or_warn'}
+        assert set(safe_io.__all__) == {'atomic_write_text', 'load_json_or_warn', 'write_staged_texts'}
 
     def test_mcp_idempotency_all(self):
         from shared import mcp_idempotency
@@ -256,6 +268,7 @@ class TestInitAllCompleteness:
             agent_result,
             async_sqlite_base,
             claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -273,6 +286,7 @@ class TestInitAllCompleteness:
             | set(agent_result.__all__)
             | set(agent_failure.__all__)
             | set(claude_argv.__all__)
+            | set(claude_runner.__all__)
             | set(cli_invoke.__all__)
             | set(cli_result.__all__)
             | set(usage_gate.__all__)
@@ -299,6 +313,7 @@ class TestInitAllCompleteness:
             agent_result,
             async_sqlite_base,
             claude_argv,
+            claude_runner,
             cli_invoke,
             cli_result,
             config_models,
@@ -317,6 +332,7 @@ class TestInitAllCompleteness:
             (agent_result, 'agent_result'),
             (agent_failure, 'agent_failure'),
             (claude_argv, 'claude_argv'),
+            (claude_runner, 'claude_runner'),
             (cli_invoke, 'cli_invoke'),
             (cli_result, 'cli_result'),
             (usage_gate, 'usage_gate'),

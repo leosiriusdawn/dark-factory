@@ -9,14 +9,17 @@ from __future__ import annotations
 import dataclasses
 import logging
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, is_resume_rejected
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, is_resume_rejected
 from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.testing_retry_clock import fake_retry_clock
+from shared.usage_gate import AccountVerdict
 
 
 def _rejection(**changes: object):
@@ -91,17 +94,27 @@ def _resumed_non_success(session_id: str = ARMED, **fields: Any) -> AgentResult:
     return AgentResult(success=False, output='', session_id=session_id, **fields)
 
 
-async def _drive(side_effect: list, *, detect_cap_hit: MagicMock | None = None, **kwargs: Any):
+async def _drive(
+    side_effect: list, *, verdicts: list[AccountVerdict] | None = None, **kwargs: Any,
+):
+    """Run the loop over *side_effect*; by default no attempt is a cap, so a
+    success is SERVED and a failure is NOT_ACCOUNT."""
+    if verdicts is None:
+        verdicts = [
+            AccountVerdict.SERVED if r.success else AccountVerdict.NOT_ACCOUNT
+            for r in side_effect
+        ]
     gate = make_gate_mock(
         account_count=2,
         before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b', 'tok-a']),
-        detect_cap_hit=detect_cap_hit or MagicMock(return_value=False),
+        verdicts=verdicts,
     )
-    with (
-        patch('shared.cli_invoke.invoke_claude_agent', new_callable=AsyncMock, side_effect=side_effect) as mock_invoke,
-        patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
-    ):
-        got = await invoke_with_cap_retry(gate, 'test-label', prompt='real task', **kwargs)
+    mock_invoke = AsyncMock(side_effect=side_effect)
+    fake, clock = fake_retry_clock()
+    got = await invoke_with_cap_retry(
+        gate, 'test-label', prompt='real task', invoke_fn=mock_invoke,
+        clock=clock, **kwargs,
+    )
     return got, mock_invoke
 
 
@@ -157,7 +170,7 @@ class TestAResumedRunThatDidWorkIsReturned:
         )
 
         got, mock_invoke = await _drive(
-            [capped, did_work], detect_cap_hit=MagicMock(side_effect=[True, False]),
+            [capped, did_work], verdicts=[AccountVerdict.CAPPED, AccountVerdict.NOT_ACCOUNT],
         )
 
         assert mock_invoke.await_count == 2

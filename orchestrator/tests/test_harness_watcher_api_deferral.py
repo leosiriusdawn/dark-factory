@@ -25,7 +25,7 @@ from shared.cli_result import AgentResult
 from shared.invocation_outcome import OK, ServerError
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness
+from orchestrator.harness import Harness, WatcherOutageCause
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import Scheduler
 
@@ -156,7 +156,7 @@ class TestWatcherRotationDeferredByApiOutage:
         """A deferred rotation proves nothing about the watcher: its outage L2 stays open."""
         h, queue = _make_harness(tmp_path)
         _submit_api_l1(queue)
-        h._file_watcher_outage_l2('watcher_crashloop')
+        h._file_watcher_outage_l2(WatcherOutageCause.GUARD_TRIP, 'watcher_crashloop')
         l2_id = queue.find_pending_l2_by_root_cause(h._WATCHER_OUTAGE_ROOT_CAUSE)
         assert l2_id is not None
         await _trip(h)

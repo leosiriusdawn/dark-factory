@@ -129,7 +129,8 @@ class TestIsTransientApiRequeue:
 
     def test_producer_classifier_contract(self):
         """Pin the cross-module marker: classify_agent_failure(HTTP 529) -> is_transient."""
-        from shared.cli_invoke import AgentResult, classify_agent_failure
+        from shared.agent_failure import classify_agent_failure
+        from shared.cli_result import AgentResult
         result = AgentResult(success=False, output='', api_error_status=529)
         cls = classify_agent_failure(result)
         assert is_transient_api_requeue(f'Planning failed: {cls.summary}') is True

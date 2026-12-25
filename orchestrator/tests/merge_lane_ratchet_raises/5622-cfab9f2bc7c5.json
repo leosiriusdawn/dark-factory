@@ -1,0 +1,18 @@
+{
+  "task_id": "5622",
+  "reason": "net-additive: merge events report the real pipeline depth (task 5622); intake gains the fail-open read_pipeline_depth reader",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py",
+      "baseline": 103,
+      "current": 107
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6502,
+      "current": 6506
+    }
+  ]
+}

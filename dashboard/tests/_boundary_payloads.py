@@ -17,6 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, NamedTuple
 from unittest.mock import AsyncMock, patch
 
@@ -35,6 +36,7 @@ from _prd_lanes_tree import (
     tree_tasks,
 )
 from _prd_tree import prd_tree_tasks
+from _project_runs_db import EventRow, write_project_runs_db
 from _quality_fixture import GitRepo
 from _quality_rows import (
     NO_COST,
@@ -47,25 +49,24 @@ from _quality_rows import (
     write_quality_db,
 )
 from _quality_snapshots import snapshot_doc, write_snapshot
-from _runs_db_fixture import EVENTS_DDL, EventRow, runs_db_path, write_runs_db
 from _served_reads import forget_escalation_corpus, forget_served_reads
-from escalation.archive import archive_dir_for_date
 from escalation.models import DeliveredCheckOwner, Escalation
 from escalation.queue import EscalationQueue
 from fastapi.testclient import TestClient
 from shared.capability_manifest import sidecar_path
+from shared.escalation_layout import archive_dir_for_date
 from shared.locking import files_to_modules
 from shared.project_id import project_id_for_root
+from shared.project_layout import runs_db
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck, LinesBase
 from shared.quality_series.rows import Cost, LandingRow, Outcomes
 from shared.task_statuses import TaskStatus
+from shared.testing_fake_clock import FakeClock
 
-import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus, task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -75,7 +76,15 @@ from dashboard.data.quality_snapshots import BASELINE_HOME
 from dashboard.data.quality_store import QualitySample
 from dashboard.data.scheduler import _scheduler_cache_clear
 from dashboard.data.served_read import join_outlived_waits, unanswered_wait_count
-from dashboard.loops import _QualityStore
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    LINEAGE_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    caches,
+    install_caches,
+)
+from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 10, 4, 9, 0, 0, tzinfo=UTC)
 """The instant every scenario's first render is served at."""
@@ -92,6 +101,15 @@ SCHEDULER = '/api/v2/dashboard/scheduler'
 PRDS = '/api/v2/dashboard/prds'
 QUALITY = '/api/v2/dashboard/quality'
 QUALITY_SNAPSHOT_DIFF = '/api/v2/dashboard/quality/snapshot-diff'
+
+MERGE_QUEUE_CHAIN_REPLY: dict[str, Any] = json.loads(
+    (Path(__file__).resolve().parents[2] / 'shared' / 'tests' / 'fixtures'
+     / 'merge_queue_snapshot_chain.json').read_text(),
+)
+"""df's live get_merge_queue reply with a reserved chain (PRD plans/merge-chain-visibility-prd.md D23)."""
+
+_UNSERVED_ESCALATION_URL = 'http://127.0.0.1:9/mcp'
+"""An escalation URL nothing answers; every probe of it is patched at mcp_tool_call."""
 
 # in_flight 43 (running 25), backlog 1310, terminal 4106: total 5459.
 DARK_FACTORY_COUNTS: Mapping[TaskStatus, int] = {
@@ -164,7 +182,7 @@ CHECK_OWNER: DeliveredCheckOwner = {
 }
 """The delivered_check_owner of the one dependency_capability record the check-owner scenario files."""
 
-CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': escalation_corpus.CORPUS_TTL_SECONDS, 'b': 3600.0}
+CORPUS_TTL_GENERATIONS: Mapping[str, float] = {'a': ESCALATION_CORPUS_POLICY.ttl_seconds, 'b': 3600.0}
 """Each corpus generation's TTL; the counts must not depend on it."""
 
 MEMORY_OPS: tuple[tuple[str, str], ...] = (
@@ -282,7 +300,7 @@ class _SchedulerByRoot:
 
 def quiet_ledgers(root: Path) -> None:
     """An empty run ledger and an empty escalation queue: a project that has recorded nothing."""
-    write_runs_db(root)
+    write_project_runs_db(root)
     (root / 'data' / 'escalations').mkdir(parents=True, exist_ok=True)
 
 
@@ -296,6 +314,13 @@ def _get(client: TestClient, path: str, **params: str) -> dict[str, Any]:
     return resp.json()
 
 
+_UNIT_TTL = 15.0
+"""The snapshot unit's TTL under :func:`_canned_roots`, whose clock passes it at every reading."""
+
+_LINEAGE_TTL = 300.0
+"""The lineage read's TTL in the policy the lapsed-lineage scenario installs on fake time."""
+
+
 @contextmanager
 def _canned_roots(
     client: TestClient,
@@ -304,6 +329,7 @@ def _canned_roots(
     *,
     schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
     furnish: Mapping[str, Callable[[Path], object]] | None = None,
+    policies: Mapping[str, CachePolicy] = MappingProxyType({}),
 ) -> Iterator[Callable[[datetime], dict[str, Any]]]:
     """Configure the app over one tmp root per substrate; yield GET /tasks at a named instant.
 
@@ -311,8 +337,11 @@ def _canned_roots(
     the substrate its root is labelled with, and every scheduler read by
     *schedulers* (see :class:`_SchedulerByRoot`), so no read reaches a live
     fused-memory. *furnish* lays out a labelled root's files before the first
-    read. The unit TTL is zero, so every acquisition reads the substrate and a
+    read. The unit cache's clock reads one TTL later at every reading, so no
+    stored unit is ever fresh: every acquisition reads the substrate and a
     failure lands on the very next one; the last good store is what survives.
+    *policies* are installed beside that unit policy, for the other caches a
+    scenario puts on its own clock.
     """
     roots = [workdir / label for label in substrates]
     for root in roots:
@@ -320,6 +349,15 @@ def _canned_roots(
         if furnish is not None and root.name in furnish:
             furnish[root.name](root)
     app.state.config = DashboardConfig(project_root=roots[0], known_project_roots=roots[1:])
+    unit_clock = FakeClock()
+
+    def a_ttl_later() -> float:
+        unit_clock.advance(_UNIT_TTL)
+        return unit_clock()
+
+    install_caches(CacheRegistry.build(
+        {'task_snapshot': CachePolicy(ttl_seconds=_UNIT_TTL, clock=a_ttl_later), **policies},
+    ))
     forget_served_reads()
 
     def render(at: datetime) -> dict[str, Any]:
@@ -331,7 +369,6 @@ def _canned_roots(
             patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot(substrates)),
             patch('dashboard.data.scheduler.mcp_tool_call', new=_SchedulerByRoot(schedulers or {})),
             patch('dashboard.data.active_tasks.fetch_task_runtime', new=AsyncMock(return_value={})),
-            patch.object(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0),
         ):
             yield render
     finally:
@@ -436,37 +473,71 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     return bodies
 
 
+MERGE_VERIFY_ACTIVITY: tuple[tuple[timedelta, str, str, dict[str, Any]], ...] = (
+    (timedelta(hours=30), '2', 'merge_verify', {
+        'runner': 'local', 'passed': True, 'duration_ms': 900000, 'chain_items': 1,
+    }),
+    (timedelta(hours=4), '3', 'verdict_voided', {
+        'dead_link': 'd' * 40, 'reason': 'chain_dead', 'point': 'dispatch',
+        'item_commit': 'c' * 40, 'killer': {'site': 'cascade_remerge', 'task_id': '1'},
+    }),
+    (timedelta(hours=3), '2', 'merge_verify_cancelled', {
+        'cause': 'cascade', 'elapsed_ms': 120000, 'fraction': 0.2, 'host': 'verify-a',
+        'batch_size': 2,
+    }),
+    (timedelta(hours=2), '1', 'merge_verify', {
+        'runner': 'verify-a', 'passed': False, 'duration_ms': 600000,
+        'runner_reason': 'prefer_remote_free', 'base_relation': 'stacked',
+        'chain_items': 2, 'chain_task_ids': ['1', '3'],
+    }),
+)
+"""(age before T0, task id, event type, data) of each verify-activity row the merge history holds,
+oldest first: the producer appends rows in time order, and the list reads newest by id."""
+
+
 def _write_merge_history(root: Path) -> None:
     """*root*'s runs.db, holding :data:`MERGE_ATTEMPTS` as task ids 1, 2, ...
 
     Each done attempt also lands: a ``merge_finalized`` done event at the same
-    instant, under the sha ``sha-<task id>``.
+    instant, under the sha ``sha-<task id>``. The Recent verifies list reads
+    :data:`MERGE_VERIFY_ACTIVITY`: a deep α ``merge_verify`` 2h before T0
+    whose members are recorded, a pre-α one 30h before (outside 24h), one
+    ``merge_verify_cancelled`` at 3h and one ``verdict_voided`` at 4h.
     """
-    store = runs_db_path(root)
-    store.parent.mkdir(parents=True)
     attempts = list(enumerate(MERGE_ATTEMPTS, start=1))
-    with closing(sqlite3.connect(store)) as conn:
-        conn.executescript(EVENTS_DDL)
-        conn.executemany(
-            'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
-            "VALUES (?, ?, ?, 'merge_attempt', 'merge', ?, ?)",
-            [
-                ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
-                 json.dumps({'outcome': attempt.outcome}), attempt.duration_ms)
-                for task_id, attempt in attempts
-            ],
-        )
-        conn.executemany(
-            'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data) '
-            "VALUES (?, ?, ?, 'merge_finalized', 'merge', ?)",
-            [
-                ((T0 - attempt.age).isoformat(), f'run-{task_id}', str(task_id),
-                 json.dumps({'state': 'done', 'merge_sha': f'sha-{task_id}'}))
-                for task_id, attempt in attempts
-                if attempt.outcome == 'done'
-            ],
-        )
-        conn.commit()
+    write_project_runs_db(root, [
+        *(
+            {'timestamp': (T0 - age).isoformat(), 'run_id': 'run-verify',
+             'task_id': task_id, 'event_type': event_type, 'phase': 'merge', 'data': data}
+            for age, task_id, event_type, data in MERGE_VERIFY_ACTIVITY
+        ),
+        *(
+            {'timestamp': (T0 - attempt.age).isoformat(), 'run_id': f'run-{task_id}',
+             'task_id': str(task_id), 'event_type': 'merge_attempt', 'phase': 'merge',
+             'data': {'outcome': attempt.outcome}, 'duration_ms': attempt.duration_ms}
+            for task_id, attempt in attempts
+        ),
+        *(
+            {'timestamp': (T0 - attempt.age).isoformat(), 'run_id': f'run-{task_id}',
+             'task_id': str(task_id), 'event_type': 'merge_finalized', 'phase': 'merge',
+             'data': {'state': 'done', 'merge_sha': f'sha-{task_id}'}}
+            for task_id, attempt in attempts
+            if attempt.outcome == 'done'
+        ),
+    ])
+
+
+_LIVE_MERGE_REPLIES: Mapping[str, Any] = {
+    'get_merge_queue': MERGE_QUEUE_CHAIN_REPLY,
+    'get_merge_halt_status': {'wired': True, 'halted': False},
+}
+
+
+async def _live_merge_reply(
+    _client: object, _base_url: str, tool: str, _arguments: dict, timeout: float = 10,
+) -> Any:
+    """The escalation MCP's answer to the /merge-queue route's two tools."""
+    return _LIVE_MERGE_REPLIES[tool]
 
 
 def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
@@ -482,12 +553,23 @@ def _window_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             with installed_clock(app, fixed_clock(T0)):
                 bodies[f'merge_{window}'] = _get(client, MERGE_QUEUE, window=window)
 
+    with _canned_roots(client, workdir / 'merge_live', {'dark-factory': _substrate(REIFY_COUNTS)}):
+        _write_merge_history(app.state.config.project_root)
+        app.state.config = replace(
+            app.state.config, escalation_urls={'dark-factory': _UNSERVED_ESCALATION_URL},
+        )
+        with (
+            patch('dashboard.data.mcp_client.mcp_tool_call', new=_live_merge_reply),
+            installed_clock(app, fixed_clock(T0)),
+        ):
+            bodies['merge_live_chain'] = _get(client, MERGE_QUEUE)
+
     return bodies
 
 
 def _write_completions(root: Path) -> None:
     """*root*'s runs.db holding done completions in two hours before :data:`T0`, beside an empty queue."""
-    write_runs_db(root, task_results=[
+    write_project_runs_db(root, task_results=[
         ('1', 'done', T0 - timedelta(hours=2)),
         ('2', 'done', T0 - timedelta(hours=1, minutes=30)),
         ('3', 'done', T0 - timedelta(minutes=30)),
@@ -584,11 +666,14 @@ def _corpus_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         _file_escalations(app.state.config)
         for hours, (generation, ttl) in enumerate(CORPUS_TTL_GENERATIONS.items()):
             at = T0 + timedelta(hours=hours)
+            policy = CachePolicy(ttl_seconds=ttl)
+            install_caches(CacheRegistry.build({
+                'task_snapshot': caches().task_snapshot.policy,
+                'escalation_corpus': policy,
+                'analytics': policy,
+            }))
             forget_escalation_corpus()
-            with (
-                patch.object(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl),
-                installed_clock(app, fixed_clock(at)),
-            ):
+            with installed_clock(app, fixed_clock(at)):
                 bodies[f'escalations_{generation}'] = _get(client, ESCALATIONS)
                 bodies[f'analytics_{generation}'] = _get(client, ESCALATION_ANALYTICS)
         forget_escalation_corpus()
@@ -829,10 +914,10 @@ def _furnish_lanes(
 
     def furnish(root: Path) -> None:
         if ledger_readable:
-            write_runs_db(root, _lane_events(tree))
+            write_project_runs_db(root, _lane_events(tree))
         else:
-            runs_db_path(root).parent.mkdir(parents=True)
-            runs_db_path(root).write_bytes(b'this is not a sqlite database\n' * 64)
+            runs_db(root).parent.mkdir(parents=True)
+            runs_db(root).write_bytes(b'this is not a sqlite database\n' * 64)
         if queue:
             _file_lane_escalations(root, tree)
         for scenario in tree.values():
@@ -925,16 +1010,21 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             substrates = {LANES_ROOT: substrate, QUEUELESS_ROOT: _substrate(REIFY_COUNTS)}
             furnish = {
                 LANES_ROOT: _furnish_lanes(tree, ledger_readable=ledger_readable, queue=queue),
-                QUEUELESS_ROOT: write_runs_db,
+                QUEUELESS_ROOT: write_project_runs_db,
             }
+            lineage_clock = FakeClock()
+            lapsing = {'lineage': replace(
+                LINEAGE_POLICY, ttl_seconds=_LINEAGE_TTL, clock=lineage_clock,
+            )}
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
+                policies=lapsing if lineage_lapses else {},
             ) as render_tasks:
                 if lineage_lapses:
                     render_prds_settled(client, T0)
                     substrate.fail_when = _lineage_read
-                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
-                        bodies[name] = render_prds_settled(client, T0)
+                    lineage_clock.advance(_LINEAGE_TTL)
+                    bodies[name] = render_prds_settled(client, T0)
                 else:
                     bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
@@ -1170,7 +1260,7 @@ def _dated_commits(root: Path, times: Iterable[datetime]) -> list[str]:
 
 async def _scan_snapshots(config: DashboardConfig, root: Path, *, markers: bool) -> None:
     """The quality loop's snapshot tick over *root*, then its marker tick when *markers*."""
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await refresh_snapshots(store.connection, [root], nightly_dir=config.quality_metrics_dir,
                                 now=QUALITY_SNAPSHOT_SCANNED_AT)
         if markers:

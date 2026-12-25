@@ -68,7 +68,7 @@ its producer lands.
 | Capability | Check | Evidence | Verdict |
 |---|---|---|---|
 | corpus read filtered | grep absent `await self._taskmaster.get_tasks(project_root)` in `task_curator.py` | unfiltered call in `_build_corpus` on main. Substrate: `TaskBackendProtocol.get_tasks(..., statuses=)` and `shared.task_statuses.ACTIVE` exist on main | PASS |
-| R4 via metadata lookup | grep present `key=['"]suggestion_hash['"]` in `task_interceptor.py` | `producer:task-6385` (upstream) builds `TaskBackendProtocol.find_tasks_by_metadata`; it raises on a store error and never returns an empty result on failure | PASS |
+| R4 via metadata lookup | grep present `key=['"]suggestion_hash['"]` in `r4_idempotency.py` | `producer:task-6385` (upstream) builds `TaskBackendProtocol.find_tasks_by_metadata`; it raises on a store error and never returns an empty result on failure | PASS |
 | unavailable-streams census | grep present `unavailable_streams` in `curator_types.py` | built by ζ on α's `PoolWithheld` | PASS |
 | dependency-stream substrate | manual | `TaskBackendProtocol.get_dependency_edges` and `get_statuses_raw(ids=)` exist on main | PASS |
 | numeric premise (G6 branch 1) | basis stated | ~24 ms per candidate (1,693 open rows) against ~140 ms (6,665 rows): a stdlib `json.loads` proxy on the live store, 2026-10-10. The signal asserts the filter and the census, not a latency threshold | PASS |

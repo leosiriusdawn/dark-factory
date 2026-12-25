@@ -26,6 +26,7 @@ from redis.exceptions import ResponseError
 from fused_memory.backends.falkor_indices import (
     INDEX_CATALOG_QUERY,
     expected_index_set,
+    parse_index_statement,
     plan_index_statements,
 )
 
@@ -38,15 +39,18 @@ INDEX_STATEMENTS = [statement for statement, _ in plan_index_statements(expected
 DELETE = 'GRAPH.DELETE'
 
 
+REFUSAL = 'Can not override index configuration'
+
+
 class RecordingGraph:
-    def __init__(self, name: str, log: list, refuse: str | None = None) -> None:
+    def __init__(self, name: str, log: list, refuse: frozenset[str] = frozenset()) -> None:
         self.name = name
         self.log = log
         self.refuse = refuse
 
     async def query(self, query: str, params=None):
-        if self.refuse is not None and self.refuse in query:
-            raise ResponseError(f"Received 4 arguments to procedure '{self.refuse}', expected at most 1")
+        if query in self.refuse:
+            raise ResponseError(REFUSAL)
         self.log.append((self.name, query, params))
 
     async def delete(self) -> None:
@@ -54,7 +58,7 @@ class RecordingGraph:
 
 
 class RecordingClient:
-    def __init__(self, existing: tuple[str, ...] = (), refuse: str | None = None) -> None:
+    def __init__(self, existing: tuple[str, ...] = (), refuse: frozenset[str] = frozenset()) -> None:
         self.existing = list(existing)
         self.refuse = refuse
         self.log: list = []
@@ -64,6 +68,11 @@ class RecordingClient:
 
     def select_graph(self, name: str) -> RecordingGraph:
         return RecordingGraph(name, self.log, self.refuse)
+
+
+def _creates_node_fulltext(statement: str) -> bool:
+    _label, entity_type, _field, index_type = parse_index_statement(statement)[0]
+    return (entity_type, index_type) == ('NODE', 'FULLTEXT')
 
 
 def _index_blocks(log: list) -> list[tuple[str, list[str]]]:
@@ -142,16 +151,15 @@ class TestSeedAofShape:
 
     @pytest.mark.asyncio
     async def test_a_statement_the_server_refuses_is_recorded_and_the_shape_goes_on(self) -> None:
-        refused_procedure = 'db.idx.fulltext.createNodeIndex'
-        refused = [statement for statement in INDEX_STATEMENTS if refused_procedure in statement]
-        client = RecordingClient(refuse=refused_procedure)
+        refused = frozenset(statement for statement in INDEX_STATEMENTS if _creates_node_fulltext(statement))
+        client = RecordingClient(refuse=refused)
 
         result = await _mod.seed_aof_shape(client, 4)
 
         assert refused
         assert result.index_statements == 4 * (len(INDEX_STATEMENTS) - len(refused))
         assert result.refused_statements == 4 * len(refused)
-        assert len(result.refusals) == 1 and refused_procedure in result.refusals[0]
+        assert result.refusals == (REFUSAL,)
         assert result.deletes == 2
         assert [graph for graph, query, _ in client.log if query == DELETE]
         assert len([query for _, query, _ in client.log if ':RELATES_TO' in query and 'CREATE (' in query]) == 4

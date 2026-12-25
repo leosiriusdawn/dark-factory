@@ -16,7 +16,7 @@ import pytest
 from _api_outage_phase2_harness import Phase2Ledger, run_phase2_outage
 from _api_outage_sim import incident_529_result
 from escalation.models import Escalation
-from shared.cli_invoke import AgentFailureKind, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
 
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.digest import CategoryShare, aggregate_escalations

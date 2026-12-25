@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from shared.cli_invoke import AgentResult, SubprocessResult
+from shared.cli_result import AgentResult, CliSubtype, SubprocessResult
 from shared.process_cost import ProcessCostBasis
 
 from orchestrator.agents.agent_run_home import (
@@ -303,7 +303,7 @@ def parse_mimo_sessions(
         return AgentResult(
             success=False,
             output=f'{_exit_line(run)} and left no session in its store',
-            subtype='error_no_session',
+            subtype=CliSubtype.ERROR_NO_SESSION,
             cost_basis=ProcessCostBasis.USAGE_ESTIMATE,
             duration_ms=run.duration_ms,
             stderr=run.stderr,
@@ -321,7 +321,7 @@ def parse_mimo_sessions(
     error = terminal_info.get('error')
     text = _text_of(terminal)
     subtype = _subtype(run, root, len(root_steps), terminal_info, max_turns)
-    success = subtype == 'success'
+    success = subtype is CliSubtype.SUCCESS
     return AgentResult(
         success=success,
         output=text if success else _failure_output(run, subtype, text, terminal_info, max_turns),
@@ -379,25 +379,27 @@ def _subtype(
     root_step_count: int,
     terminal_info: Mapping[str, Any],
     max_turns: int,
-) -> str:
+) -> CliSubtype:
     if root is None:
-        return 'error_no_root_session'
+        return CliSubtype.ERROR_NO_ROOT_SESSION
     if root_step_count >= max_turns:
-        return 'error_max_turns'
+        return CliSubtype.ERROR_MAX_TURNS
     finished = terminal_info.get('error') is None and terminal_info.get('finish') == 'stop'
-    return 'success' if run.returncode == 0 and not run.timed_out and finished else 'error'
+    if run.returncode == 0 and not run.timed_out and finished:
+        return CliSubtype.SUCCESS
+    return CliSubtype.ERROR
 
 
 def _failure_output(
     run: SubprocessResult,
-    subtype: str,
+    subtype: CliSubtype,
     text: str,
     terminal_info: Mapping[str, Any],
     max_turns: int,
 ) -> str:
-    if subtype == 'error_no_root_session':
+    if subtype is CliSubtype.ERROR_NO_ROOT_SESSION:
         return f"{_exit_line(run)} and its store holds no session identifiable as the run's root"
-    if subtype == 'error_max_turns':
+    if subtype is CliSubtype.ERROR_MAX_TURNS:
         return f'{_exit_line(run)} at its {max_turns}-step cap' + (f': {text}' if text else '')
     return _error_message(terminal_info.get('error')) or text or _unfinished(run, terminal_info)
 

@@ -30,6 +30,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import WorkflowState, WorkflowStateMachine
 
+pytestmark = pytest.mark.security_invariant
+
 
 @pytest.fixture(autouse=True)
 def _reset_sandbox_state():

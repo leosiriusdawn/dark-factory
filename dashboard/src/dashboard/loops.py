@@ -1,8 +1,8 @@
 """The three wall-clock-aligned background samplers and the stores they own.
 
-The dashboard writes its own history: ``_burndown_loop`` writes one value
-or gap row per project from the task snapshot unit, ``_metrics_loop``
-snapshots orchestrator/queue metrics, and ``_quality_loop`` writes one
+The dashboard writes its own history: ``burndown_loop`` writes one value
+or gap row per project from the task snapshot unit, ``metrics_loop``
+snapshots orchestrator/queue metrics, and ``quality_loop`` writes one
 value or gap sample per git-checkout project plus its new landing rows,
 then rescans that project's quality-metrics snapshot files, then refreshes
 its stored marker derivation,
@@ -12,18 +12,12 @@ SQLite store and checkpoints it periodically so the WAL cannot grow without
 bound. Burndown and metrics also downsample old rows on a slower cadence;
 quality.db is outside the retention policy, so its loop never does.
 
-``_BurndownStore``, ``_MetricsStore`` and ``_QualityStore`` live here rather
+``BurndownStore``, ``MetricsStore`` and ``QualityStore`` live here rather
 than in ``app.py`` because they are these loops' writable stores — the loops
 are their only writer, and the migration a store performs on ``open()``
 exists so its loop can run. ``app.py``'s ``lifespan`` constructs the three
 stores, and ``dashboard/src/dashboard/background_loops.py`` binds the three
 loops into ``PRODUCTION_LOOPS``.
-
-Those names carry a leading underscore from when burndown and metrics
-lived in one file with the app, and the quality pair follows suit; all six
-are this module's interface rather than private detail. Read the underscore
-as vestigial, not as a private-use signal — the move that created this
-module was a pure extraction, with renaming outside its scope.
 """
 
 from __future__ import annotations
@@ -31,12 +25,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from pathlib import Path
 
 import aiosqlite
 import httpx
 from fastapi import FastAPI
 from shared.async_sqlite_base import AsyncSqliteBase
+from shared.project_layout import runs_db
 
 from dashboard.config import DashboardConfig
 from dashboard.data.burndown import (
@@ -56,7 +50,7 @@ from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_sampler import QUALITY_SAMPLE_INTERVAL_SECONDS, collect_quality
 from dashboard.data.quality_snapshot_sampler import refresh_snapshots
 from dashboard.data.quality_store import QUALITY_SCHEMA, ensure_marker_tables
-from dashboard.project_dbs import _project_scoped_dbs_labeled
+from dashboard.project_dbs import project_scoped_dbs_labeled
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +59,13 @@ _DOWNSAMPLE_INTERVAL_SECONDS = 3600  # 1 hour
 _CHECKPOINT_INTERVAL_SECONDS = 3600  # 1 hour
 
 
-class _BurndownStore(AsyncSqliteBase):
+class BurndownStore(AsyncSqliteBase):
     """Writable WAL-mode store for the burndown snapshot collector.
 
     Subclasses AsyncSqliteBase so that open() applies the full Phase-3
     durability pragma triad (synchronous=FULL, wal_autocheckpoint=100,
     journal_size_limit=64 MiB) and checkpoint() is available for periodic
-    use by _burndown_loop.
+    use by burndown_loop.
     """
 
     @property
@@ -88,7 +82,7 @@ class _BurndownStore(AsyncSqliteBase):
 
         ``BURNDOWN_SCHEMA`` is applied with ``CREATE TABLE IF NOT EXISTS``, so a
         burndown.db created before a column was added never gains it from the
-        DDL alone.  Migrating here — before ``_burndown_loop`` can run — is what
+        DDL alone.  Migrating here — before ``burndown_loop`` can run — is what
         keeps the collector from ever meeting an un-migrated table.  Closes the
         connection on failure so a half-open store is never left behind.
         """
@@ -101,12 +95,12 @@ class _BurndownStore(AsyncSqliteBase):
             raise
 
 
-class _MetricsStore(AsyncSqliteBase):
+class MetricsStore(AsyncSqliteBase):
     """Writable WAL-mode store for the metrics snapshot collector.
 
-    Mirrors _BurndownStore — subclasses AsyncSqliteBase so that open()
+    Mirrors BurndownStore — subclasses AsyncSqliteBase so that open()
     applies the full Phase-3 durability pragma triad and checkpoint() is
-    available for periodic use by _metrics_loop.
+    available for periodic use by metrics_loop.
     """
 
     @property
@@ -119,7 +113,7 @@ class _MetricsStore(AsyncSqliteBase):
         return self._require_conn()
 
 
-class _QualityStore(AsyncSqliteBase):
+class QualityStore(AsyncSqliteBase):
     """Writable WAL-mode store for quality.db; its schema is dashboard.data.quality_store's."""
 
     @property
@@ -134,7 +128,7 @@ class _QualityStore(AsyncSqliteBase):
     async def open(self) -> None:
         """Open, then reshape a markers table older than the marker producer.
 
-        Runs before ``_quality_loop`` can write a marker, and closes the connection on failure
+        Runs before ``quality_loop`` can write a marker, and closes the connection on failure
         so a half-open store is never left behind.
         """
         await super().open()
@@ -158,8 +152,8 @@ async def _sleep_to_aligned_tick(interval: int) -> None:
     await asyncio.sleep(max(0.0, target - now))
 
 
-async def _burndown_loop(
-    store: _BurndownStore,
+async def burndown_loop(
+    store: BurndownStore,
     config: DashboardConfig,
     client: httpx.AsyncClient,
 ) -> None:
@@ -196,8 +190,8 @@ async def _burndown_loop(
             logger.warning('Burndown snapshot error', exc_info=True)
 
 
-async def _metrics_loop(
-    store: _MetricsStore,
+async def metrics_loop(
+    store: MetricsStore,
     app: FastAPI,
     *,
     pool: DbPool,
@@ -245,11 +239,7 @@ async def _metrics_loop(
         config: DashboardConfig = app.state.config
         recon_db = await pool.get(config.reconciliation_db)
         tickets_db = await pool.get(config.tickets_db)
-        merge_dbs = await _project_scoped_dbs_labeled(
-            config,
-            pool,
-            Path('data/orchestrator/runs.db'),
-        )
+        merge_dbs = await project_scoped_dbs_labeled(config, pool, runs_db)
         await collect_metrics_snapshot(
             conn=conn,
             config=config,
@@ -284,7 +274,7 @@ async def _metrics_loop(
             logger.warning('Metrics snapshot error', exc_info=True)
 
 
-async def _refresh_quality_snapshots(store: _QualityStore, config: DashboardConfig) -> None:
+async def _refresh_quality_snapshots(store: QualityStore, config: DashboardConfig) -> None:
     """The snapshot tick, guarded on its own so that no quality tick's failure stops another."""
     try:
         await refresh_snapshots(store.connection, config.all_project_roots,
@@ -293,7 +283,7 @@ async def _refresh_quality_snapshots(store: _QualityStore, config: DashboardConf
         logger.warning('Quality snapshot scan failed', exc_info=True)
 
 
-async def _refresh_quality_markers(store: _QualityStore, config: DashboardConfig) -> None:
+async def _refresh_quality_markers(store: QualityStore, config: DashboardConfig) -> None:
     """The marker tick, guarded on its own so that no quality tick's failure stops another."""
     try:
         await refresh_markers(store.connection, config.all_project_roots)
@@ -301,7 +291,7 @@ async def _refresh_quality_markers(store: _QualityStore, config: DashboardConfig
         logger.warning('Quality marker refresh failed', exc_info=True)
 
 
-async def _quality_loop(store: _QualityStore, config: DashboardConfig) -> None:
+async def quality_loop(store: QualityStore, config: DashboardConfig) -> None:
     """Each tick, write one quality sample per git-checkout project root, rescan its snapshot
     files, then refresh its markers.
 

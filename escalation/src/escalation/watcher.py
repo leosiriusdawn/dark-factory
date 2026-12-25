@@ -80,15 +80,16 @@ from inotify_simple import Event, INotify, flags
 from shared.timestamps import parse_timestamp_or_warn
 
 from escalation.actionable_l1 import actionable_l1s
-from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
+from escalation.models import BORN_AT_L2_SEVERITIES, Escalation, UnknownEscalationValue
 from escalation.scan import read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
-#: UnicodeDecodeError: a long-lived watcher must survive one undecodable record
-#: (see ``escalation/src/escalation/scan.py::read_escalation_for_scan``).
+#: UnicodeDecodeError and UnknownEscalationValue: a long-lived watcher must
+#: survive one undecodable record, or one whose closed field is outside its
+#: vocabulary (see ``escalation/src/escalation/scan.py::read_escalation_for_scan``).
 _WATCHER_PARSE_ERRORS: tuple[type[BaseException], ...] = (
-    json.JSONDecodeError, KeyError, TypeError, UnicodeDecodeError,
+    json.JSONDecodeError, KeyError, TypeError, UnicodeDecodeError, UnknownEscalationValue,
 )
 
 

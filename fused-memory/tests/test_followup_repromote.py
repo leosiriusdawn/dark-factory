@@ -23,6 +23,7 @@ from _submit_stack import two_projects as two_projects
 from pydantic import ValidationError
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.config.schema import FollowupHoldConfig, FusedMemoryConfig
 from fused_memory.middleware.followup_hold import (
     FollowupHolders,
@@ -275,14 +276,14 @@ async def test_a_seed_whose_promotion_fails_is_escalated_by_name_and_the_pass_go
     project = await _project(stack)
     poisoned = await project.held('The retry loop swallows the timeout', metadata={**_FOLLOWUP, 'x_finding_key': ['fk-1']})
     healthy = await project.held('The tenant leaks into the log', metadata={**_FOLLOWUP, 'x_finding_key': ['fk-2']})
-    write = stack.backend.update_task
+    write = stack.backend.drop_edges_with_metadata
 
-    async def update_task(task_id: str, *args: Any, **kwargs: Any) -> Any:
-        if str(task_id) == str(poisoned):
+    async def drop_edges_with_metadata(project_root: str, drops: Sequence[EdgeDrop], **kwargs: Any) -> Any:
+        if any(str(drop.task_id) == str(poisoned) for drop in drops):
             raise RuntimeError('row locked')
-        return await write(task_id, *args, **kwargs)
+        return await write(project_root, drops, **kwargs)
 
-    monkeypatch.setattr(stack.backend, 'update_task', update_task)
+    monkeypatch.setattr(stack.backend, 'drop_edges_with_metadata', drop_edges_with_metadata)
 
     assert await project.sweep() == (healthy,)
 

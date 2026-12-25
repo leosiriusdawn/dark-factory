@@ -147,7 +147,7 @@ class TestMovedNameScanner:
     def test_names_that_stayed_and_prose_are_not_reported(self) -> None:
         source = (
             'from shared.cli_invoke import invoke_with_cap_retry\n'
-            "patch('shared.cli_invoke.invoke_claude_agent')\n"
+            "patch('shared.cli_invoke.invoke_with_cap_retry')\n"
             '"""shared.cli_invoke.AgentResult moved to shared.cli_result."""\n'
         )
         assert self._uses(source) == []

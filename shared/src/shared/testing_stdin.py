@@ -1,7 +1,7 @@
 """Stdin-delivery test stubs for the spawn runner (task 3147).
 
 There is one spawn runner that carries an agent payload on stdin,
-``shared.cli_invoke.run_cli_subprocess``, used by every backend (claude,
+``shared.claude_runner.run_cli_subprocess``, used by every backend (claude,
 sandboxed and direct, and the codex and mimo payloads).  It once had a
 starvation defect that these stubs reproduce.
 

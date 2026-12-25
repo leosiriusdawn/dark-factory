@@ -5614,7 +5614,7 @@ class TestPersistAttemptLogs:
         from orchestrator.verify import _persist_attempt_logs
         return _persist_attempt_logs(
             worktree, attempt_id, runs,
-            _build_summary_payload(runs, category, cause_hint, role='task'),
+            _build_summary_payload(runs, category, cause_hint, role='task', tested_commit=None),
         )
 
     def _make_runs(self):
@@ -7026,7 +7026,7 @@ class TestPersistAttemptLogsModulePrefix:
         kwargs = {}
         if module_prefix is not None:
             kwargs['module_prefix'] = module_prefix
-        summary = _build_summary_payload(runs, category, cause_hint, role='task')
+        summary = _build_summary_payload(runs, category, cause_hint, role='task', tested_commit=None)
         return _persist_attempt_logs(worktree, attempt_id, runs, summary, **kwargs)
 
     def _make_runs(self):
@@ -9152,7 +9152,7 @@ class TestRunCmdStreaming:
 class TestRunFullVerificationReuse:
     """Tests for run_full_verification reusing config._module_configs.
 
-    Guards the optimization that skips _discover_module_configs when
+    Guards the optimization that skips discover_module_configs when
     config._module_configs is already populated and project_root matches
     config.project_root.
     """
@@ -9170,9 +9170,9 @@ class TestRunFullVerificationReuse:
     async def test_reuses_populated_config_module_configs_when_root_matches(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification skips _discover_module_configs when config._module_configs
+        """run_full_verification skips discover_module_configs when config._module_configs
         is already populated and the resolved project_root arg matches config.project_root."""
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         config._module_configs = {
@@ -9186,7 +9186,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9194,7 +9194,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count == 0, (
-            f'Expected _discover_module_configs not to be called when reusing '
+            f'Expected discover_module_configs not to be called when reusing '
             f'config._module_configs; called {call_count} time(s)'
         )
         # Confirm semantic equivalence: the reused dict was actually consumed —
@@ -9214,13 +9214,13 @@ class TestRunFullVerificationReuse:
     async def test_falls_back_to_discovery_when_module_configs_empty(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification calls _discover_module_configs when config._module_configs is None.
+        """run_full_verification calls discover_module_configs when config._module_configs is None.
 
         None is the sentinel meaning "discovery never ran" (the PrivateAttr default).
         With no orchestrator.yaml files under tmp_path, discovery returns {} and
         the global-fallback branch fires (run_verification once with no module_config).
         """
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         # config._module_configs left as default None (never-discovered sentinel)
@@ -9232,7 +9232,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         # No orchestrator.yaml in tmp_path → discovery returns {} → global fallback fires
         passing = self._make_passing_result()
@@ -9240,7 +9240,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when config._module_configs is None '
+            f'Expected discover_module_configs to be called when config._module_configs is None '
             f'(never-discovered sentinel); called {call_count} time(s)'
         )
 
@@ -9248,9 +9248,9 @@ class TestRunFullVerificationReuse:
     async def test_falls_back_to_discovery_when_root_arg_differs(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification falls back to _discover_module_configs when the project_root
+        """run_full_verification falls back to discover_module_configs when the project_root
         arg resolves to a different path than config.project_root."""
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Config is rooted at one directory
         config_root = tmp_path / 'config_root'
@@ -9267,7 +9267,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         # Pass a different root → resolved paths differ → must re-discover
         other_root = tmp_path / 'other_root'
@@ -9277,7 +9277,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(other_root, config)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when project_root differs '
+            f'Expected discover_module_configs to be called when project_root differs '
             f'from config.project_root; called {call_count} time(s)'
         )
 
@@ -9295,10 +9295,10 @@ class TestRunFullVerificationReuse:
 
         RED until the sentinel is implemented (step-2 changes the guard from
         `if config._module_configs` to `if config._module_configs is not None`).
-        With the current falsy guard, {} triggers the else-branch and _discover_module_configs
+        With the current falsy guard, {} triggers the else-branch and discover_module_configs
         IS called — so call_count will be >= 1 and this assertion fails.
         """
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         # Simulate a load_config that ran discovery and found zero subprojects.
@@ -9311,7 +9311,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9319,7 +9319,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count == 0, (
-            f'Expected _discover_module_configs NOT to be called when config._module_configs '
+            f'Expected discover_module_configs NOT to be called when config._module_configs '
             f'is {{}} (discovered-empty); called {call_count} time(s). '
             f'The reuse guard must use `is not None` to distinguish '
             f'"never discovered" (None) from "discovered, found nothing" ({{}}).'
@@ -9341,7 +9341,7 @@ class TestRunFullVerificationReuse:
         """force_rediscover=True bypasses the cached snapshot and re-walks the filesystem.
 
         Even when config._module_configs is populated (snapshot present) and the root
-        matches, passing force_rediscover=True must trigger a fresh _discover_module_configs
+        matches, passing force_rediscover=True must trigger a fresh discover_module_configs
         call — so a subproject orchestrator.yaml written after the snapshot is picked up.
 
         RED until step-4 adds the force_rediscover parameter to run_full_verification.
@@ -9349,7 +9349,7 @@ class TestRunFullVerificationReuse:
         """
         import yaml
 
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Populate the snapshot with only 'dashboard'
         config = OrchestratorConfig(project_root=tmp_path)
@@ -9371,7 +9371,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9379,7 +9379,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config, force_rediscover=True)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when force_rediscover=True '
+            f'Expected discover_module_configs to be called when force_rediscover=True '
             f'despite snapshot being present; called {call_count} time(s)'
         )
         # The freshly-discovered 'newmod' prefix must appear among the call args
@@ -9420,7 +9420,7 @@ class TestRunFullVerificationReuse:
         # reintroduced) — a distinct failure mode from "newmod silently snuck in".
         import yaml
 
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Populate the snapshot with only 'dashboard' — BEFORE writing the second yaml
         config = OrchestratorConfig(project_root=tmp_path)
@@ -9442,7 +9442,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.config._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9452,7 +9452,7 @@ class TestRunFullVerificationReuse:
 
         # Snapshot reused → no walk
         assert call_count == 0, (
-            f'Expected _discover_module_configs NOT to be called (snapshot reused); '
+            f'Expected discover_module_configs NOT to be called (snapshot reused); '
             f'called {call_count} time(s). The intentional default is snapshot-reuse; '
             f'a caller that needs fresh discovery must pass force_rediscover=True.'
         )
@@ -9987,7 +9987,7 @@ class TestBuildSummaryPayload:
 
     def _build(self, runs, category='test_failure', cause_hint=''):
         from orchestrator.verify import _build_summary_payload
-        return _build_summary_payload(runs, category, cause_hint, role='task')
+        return _build_summary_payload(runs, category, cause_hint, role='task', tested_commit=None)
 
     def test_top_level_keys_present(self):
         """Returned dict has category, cause_hint, rc, timed_out, cmd, started_at,
@@ -10044,6 +10044,16 @@ class TestBuildSummaryPayload:
         assert payload['rc'] == 0
         assert payload['commands'] == []
 
+    def test_leg_resources_rides_through_and_reads_none_on_a_run_without_it(self):
+        """A remote stream's ``leg_resources`` list survives the whitelist; any other entry carries None (task 10459)."""
+        leg_records = [{'leg': 'test', 'capture': 'unavailable'}]
+        runs = _make_runs(include_lint=True)
+        runs[0] = {**runs[0], 'leg_resources': leg_records}
+
+        commands = self._build(runs)['commands']
+
+        assert [c['leg_resources'] for c in commands] == [leg_records, None]
+
 
 class TestArchiveVerifyLogs:
     """Tests for archive_verify_logs (introduced by task 1768)."""
@@ -10062,7 +10072,7 @@ class TestArchiveVerifyLogs:
         from orchestrator.verify import archive_verify_logs
         return archive_verify_logs(
             runs, archive_root, task_id, attempt_id, category, cause_hint,
-            module_prefix=module_prefix, role='merge',
+            module_prefix=module_prefix, role='merge', tested_commit=None,
         )
 
     # (a) writes per-command .log files into <archive_root>/<task_id>/
@@ -12582,7 +12592,7 @@ class TestSummaryPayloadNamesTheKilledRun:
         ]
 
     def test_killed_run_outranks_a_passing_run(self):
-        payload = _build_summary_payload(self._runs(), 'infra_kill', '', role='task')
+        payload = _build_summary_payload(self._runs(), 'infra_kill', '', role='task', tested_commit=None)
         assert payload['rc'] == -9
         assert payload['cmd'] == _KILLED_LINT_CMD
         assert payload['duration_secs'] == 0.31
@@ -12591,12 +12601,12 @@ class TestSummaryPayloadNamesTheKilledRun:
     def test_killed_run_outranks_a_genuine_nonzero_failure(self):
         runs = self._runs()
         runs[0]['rc'] = 1
-        payload = _build_summary_payload(runs, 'infra_kill', '', role='task')
+        payload = _build_summary_payload(runs, 'infra_kill', '', role='task', tested_commit=None)
         assert payload['rc'] == -9
         assert payload['cmd'] == _KILLED_LINT_CMD
 
     def test_all_commands_are_still_listed(self):
-        payload = _build_summary_payload(self._runs(), 'infra_kill', '', role='task')
+        payload = _build_summary_payload(self._runs(), 'infra_kill', '', role='task', tested_commit=None)
         assert [c['label'] for c in payload['commands']] == ['test', 'lint']
         assert [c['rc'] for c in payload['commands']] == [0, -9]
 
@@ -12609,7 +12619,7 @@ class TestSummaryPayloadNamesTheKilledRun:
             {'label': 'lint', 'cmd': 'ruff check .', 'rc': 0, 'timed_out': False,
              'started_at': 't1', 'duration_secs': 3.0},
         ]
-        payload = _build_summary_payload(runs, 'test_failure', '', role='task')
+        payload = _build_summary_payload(runs, 'test_failure', '', role='task', tested_commit=None)
         assert payload['rc'] == 1
         assert payload['cmd'] == 'pytest'
         assert payload['duration_secs'] == 12.0
@@ -12621,7 +12631,7 @@ class TestSummaryPayloadNamesTheKilledRun:
             {'label': 'lint', 'cmd': 'ruff check .', 'rc': 1, 'timed_out': False,
              'started_at': 't1', 'duration_secs': 3.0},
         ]
-        payload = _build_summary_payload(runs, 'infra_timeout', '', role='task')
+        payload = _build_summary_payload(runs, 'infra_timeout', '', role='task', tested_commit=None)
         assert payload['cmd'] == 'pytest'
         assert payload['timed_out'] is True
 

@@ -37,13 +37,10 @@ production CostStore writer, for both of those suites.
 And `fake_claude_cli` / `pool_roster` / `sentinel_login` (task 6042): a
 JSON-mode fake `claude` binary keyed on the leased OAuth token, a hermetic
 account roster, and a decoy operator login, for the legibility suites that
-drive the shared session runner end to end. The real UsageGate those fixtures
-drive has its dead-PID probe-dir sweep confined by the plugin
-``pytest_configure`` arms (task 6275).
-
-And `private_tempdir` (task 11128): an autouse re-base of
-``tempfile.gettempdir()`` onto a fresh per-test dir, so no session runner's
-dead-PID sweep or scratch config dir touches the host /tmp.
+drive the shared session runner end to end. The real UsageGate and session
+runner those fixtures drive keep their scratch dirs and dead-PID sweeps in the
+suite-wide autouse `private_tempdir`
+(``df_pytest_isolation.py::private_tempdir``), which ``pytest_configure`` arms.
 
 And `fake_recorder` / `fake_timer_systemctl` (task 5285): an executable that records
 each call's argv and environment, replacing the private recorder and fake-`uv`
@@ -51,13 +48,15 @@ copies in the flag-marker and reclaim wrapper suites, and a fake `systemctl`
 modelling the verbs the timer installers call, replacing the installer suites'
 private copies. Its `unit_values` reads a committed systemd unit's directives
 through the production parser, replacing those suites' hand-rolled parsers.
+`fake_fused_memory_unit` (task 4681) is the fake fused-memory.service the
+reclaim wrapper and reclaim predicate suites both read their roots from.
 """
 import asyncio
 import json
 import os
 import sqlite3
 import sys
-import tempfile
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -78,10 +77,11 @@ from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -107,17 +107,16 @@ if str(_THIS_DIR) not in sys.path:
 
 
 def pytest_configure(config):
-    """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
+    """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and the private per-test tempdir."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
 
 
 # The fleet-deploy-clock redirect this directory relied on used to be defined
@@ -172,39 +171,6 @@ def _isolate_legibility_trickle_state(tmp_path_factory, monkeypatch):
         'DARK_FACTORY_LEGIBILITY_STATE_ROOT',
         str(tmp_path_factory.mktemp('legibility-state')),
     )
-
-
-# ---------------------------------------------------------------------------
-# Private tempdir per test (task 11128).
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope='session')
-def _private_tempdir_parent(tmp_path_factory):
-    return tmp_path_factory.mktemp('tempdir')
-
-
-@pytest.fixture(autouse=True)
-def private_tempdir(_private_tempdir_parent, monkeypatch):
-    """Re-base ``tempfile.gettempdir()`` onto a fresh, empty, private dir.
-
-    It keeps a SessionRunner's dead-PID sweep
-    (``scripts/legibility/session_runner.py::_sweep_stale_session_config_dirs_once``)
-    from listing and deleting under the shared host /tmp, which blocked for
-    >300s on a ~300k-entry /tmp in esc-5296-7. It also keeps the runner's and
-    the UsageGate's scratch ``TaskConfigDir`` dirs out of the host /tmp.
-
-    Autouse, so safety never rests on which test first set the sweep's
-    once-per-process mark. It is an in-process patch: a spawned child sweeps
-    whatever ``TMPDIR`` its spawner passes.
-
-    This is decision D15's mechanism in
-    plans/review-all-s20-cli-invocation-and-usage-gate-prd.md; task 9882 owns
-    the suite-wide arm.
-    """
-    root = Path(tempfile.mkdtemp(dir=_private_tempdir_parent))
-    monkeypatch.setattr(tempfile, 'tempdir', str(root))
-    return root
 
 
 # ---------------------------------------------------------------------------
@@ -937,7 +903,7 @@ def fake_claude_cli(tmp_path, monkeypatch):
     fake needs nothing else on PATH to start. Starts with the default plan;
     call ``.plan(...)`` to script it.
     """
-    from shared.cli_invoke import resolve_claude_binary
+    from shared.claude_argv import resolve_claude_binary
 
     bin_dir = tmp_path / 'fake-claude-bin'
     bin_dir.mkdir()
@@ -1138,6 +1104,33 @@ def fake_recorder(tmp_path):
     return _install
 
 
+@pytest.fixture
+def fake_fused_memory_unit(tmp_path, monkeypatch, fake_recorder):
+    """A fake `systemctl` first on PATH whose `show` answers as fused-memory.service; returns its installer.
+
+    For the suites that run scripts/lib/known_project_roots.sh through a
+    wrapper. Any inherited DASHBOARD_KNOWN_PROJECT_ROOTS is deleted and a unit
+    declaring no roots is installed at once, so no row reaches the host's real
+    systemctl. ``install(environment_line)`` answers `show` with that line
+    instead, starting a fresh call log; build the line with
+    scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
+    """
+    from fused_memory_unit_environment import unit_environment_line
+
+    bin_dir = tmp_path / 'systemctl-bin'
+
+    def _install(environment_line: str) -> FakeRecorder:
+        return fake_recorder(
+            'systemctl', bin_dir=bin_dir, exit_code=1,
+            replies={'show': {'stdout': environment_line, 'exit_code': 0}},
+        )
+
+    _install(unit_environment_line())
+    monkeypatch.setenv('PATH', f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv('DASHBOARD_KNOWN_PROJECT_ROOTS', raising=False)
+    return _install
+
+
 # ---------------------------------------------------------------------------
 # Shared fake systemctl for the timer installers (task 5285).
 #
@@ -1168,11 +1161,21 @@ def main(argv):
         for unit in units:
             if unit not in state['enabled_timers']:
                 state['enabled_timers'].append(unit)
+    unknown = [unit for unit in units if unit not in state['enabled_timers']]
+    if verb == 'disable' and os.environ.get('FAKE_SYSTEMCTL_IGNORE_DISABLE') != '1':
+        state['enabled_timers'] = [u for u in state['enabled_timers'] if u not in units]
     with open(STATE_PATH, 'w') as f:
         json.dump(state, f)
 
+    if verb == 'daemon-reload' and os.environ.get('FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD') == '1':
+        print('Failed to reload daemon: Access denied', file=sys.stderr)
+        return 1
     if verb in ('daemon-reload', 'enable'):
         return 0
+    if verb == 'disable':
+        for unit in unknown:
+            print('Failed to disable unit: Unit file %s does not exist.' % unit, file=sys.stderr)
+        return 1 if unknown else 0
     if verb == 'start':
         if os.environ.get('FAKE_SYSTEMCTL_FAIL_START') == '1':
             unit = units[0] if units else '<unit>'
@@ -1184,6 +1187,9 @@ def main(argv):
         print(os.environ.get('FAKE_SYSTEMCTL_WORKDIR', ''))
         return 0
     if verb == 'list-timers':
+        if os.environ.get('FAKE_SYSTEMCTL_FAIL_LIST_TIMERS') == '1':
+            print('Failed to connect to bus: No medium found', file=sys.stderr)
+            return 1
         enabled = state['enabled_timers']
         if os.environ.get('FAKE_SYSTEMCTL_OMIT_LIST_TIMERS') == '1':
             enabled = []
@@ -1206,16 +1212,24 @@ class FakeTimerSystemctl:
     into ``calls()``. ``daemon-reload`` succeeds. ``enable`` marks each
     non-flag argument enabled. ``list-timers`` prints one line per enabled
     unit, then ``N timers listed.``. ``show`` prints $FAKE_SYSTEMCTL_WORKDIR.
-    ``start`` succeeds. Any other verb exits 1, so an installer that starts
-    calling a new verb fails loudly.
+    ``start`` succeeds. ``disable`` (``--now`` ignored) un-lists each non-flag
+    unit and exits 0, or 1 when one was not listed, systemd's "does not exist"
+    for a unit already removed. Any other verb exits 1, so an installer that
+    starts calling a new verb fails loudly.
 
-    Two env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
+    Five env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
     makes ``list-timers`` list nothing. FAKE_SYSTEMCTL_FAIL_START=1 makes
     ``start`` print systemd's own ``Job for <unit> failed.`` wording and exit 1.
     That text shares a stream with the script under test's own stderr, so a
     test must assert on a token only that script prints.
+    FAKE_SYSTEMCTL_IGNORE_DISABLE=1 makes ``disable`` record the call and exit
+    as usual but leave the unit listed, a timer that survived its disable.
+    FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD=1 and FAKE_SYSTEMCTL_FAIL_LIST_TIMERS=1
+    make ``daemon-reload`` and ``list-timers`` print a systemd-style error and
+    exit 1.
 
-    State persists across calls until ``reset()``.
+    State persists across calls until ``reset()``, which can start with
+    *enabled_timers* already listed.
     """
 
     def __init__(self, bin_dir: Path, state_path: Path):
@@ -1226,8 +1240,8 @@ class FakeTimerSystemctl:
     def calls(self) -> list[list[str]]:
         return json.loads(self._state_path.read_text())['calls']
 
-    def reset(self) -> None:
-        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': []}))
+    def reset(self, enabled_timers: Sequence[str] = ()) -> None:
+        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': list(enabled_timers)}))
 
 
 @pytest.fixture

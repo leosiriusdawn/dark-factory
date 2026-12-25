@@ -23,12 +23,14 @@ import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import assert_update_wire_mode, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import EventType, Harness
 from orchestrator.scheduler import Scheduler
+from orchestrator.task_write import MetadataWriteFailed
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -80,8 +82,9 @@ def _make_l1_esc(
     category: str = 'infra_issue',
     summary: str = 'something went wrong',
     status: str = 'resolved',
-    resolved_by: str = 'l2-cascade:esc-100-1',
+    resolved_by: str = 'interactive:coordinator',
     level: int = 1,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=f'esc-{task_id}-1',
@@ -93,6 +96,7 @@ def _make_l1_esc(
         level=level,
         status=status,
         resolved_by=resolved_by,
+        cascade_parent_id=cascade_parent_id,
     )
 
 
@@ -164,7 +168,7 @@ def _make_fake_scheduler(
     Returns (persisted_metadata, call_order) so tests can inspect state.
     The backend simulates:
       - get_task: returns the current persisted_metadata, under *status*
-      - update_task: applies update (with optional append/merge semantics)
+      - update_task: applies update (a shallow merge, whatever the mode)
       - set_task_status: records the call in call_order
 
     *status* must AGREE with the ``harness`` fixture's ``get_status`` stub.
@@ -180,11 +184,10 @@ def _make_fake_scheduler(
     async def fake_get_task(tid):
         return {'id': tid, 'status': status, 'metadata': dict(persisted_metadata)}
 
-    async def fake_update_task(tid, md, *, append=False, metadata_mode=None):
+    async def fake_update_task(tid, md, *, metadata_mode):
         if isinstance(md, dict):
             persisted_metadata.update(md)
         call_order.append('update_task')
-        return True
 
     async def fake_set_task_status(tid, status, **kwargs):
         call_order.append('set_task_status')
@@ -220,7 +223,8 @@ class TestBelowThresholdFlips:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         expected_sig = Harness._reblock_signature(esc)
 
@@ -229,7 +233,7 @@ class TestBelowThresholdFlips:
         # Drive three flips via _on_escalation_resolved
         for expected_count in range(1, 4):
             call_order.clear()
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
             # Counter should have been persisted
@@ -247,6 +251,31 @@ class TestBelowThresholdFlips:
                 f'flip {expected_count}: expected update_task before set_task_status, '
                 f'got {call_order}'
             )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_persist_withholds_the_flip(harness: Harness, caplog):
+    """Persist before proceeding: a count the store refused withholds the flip."""
+    harness.scheduler.update_task = AsyncMock(
+        side_effect=MetadataWriteFailed.refused('42', {'error': 'refused', 'error_type': 'X'}),
+    )
+    queue = _make_mock_queue()
+    harness._escalation_queue = queue
+    esc = _make_l1_esc(task_id='42', cascade_parent_id='esc-100-1')
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+        proceed = await harness._check_reblock_guard(esc, '42')
+
+    assert proceed is False
+    harness.scheduler.update_task.assert_awaited_once()
+    assert any(
+        r.levelno == logging.WARNING and '42' in r.getMessage() and 'reblock' in r.getMessage()
+        for r in caplog.records
+    ), caplog.records
+    [filed] = queue._submitted
+    assert (filed.task_id, filed.level, filed.agent_role) == ('42', 2, 'harness-reblock-guard')
+    assert 'did not land' in filed.summary
+    assert 'refused' in filed.detail
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +301,8 @@ class TestSignatureReset:
             task_id=task_id,
             category='task_failure',  # different category → different signature
             summary='completely different failure',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         new_sig = Harness._reblock_signature(new_esc)
         assert new_sig != old_sig, 'test requires signatures to differ'
@@ -292,7 +322,7 @@ class TestSignatureReset:
 
         harness.scheduler.set_task_status = recording_set_task_status
 
-        harness._on_escalation_resolved(new_esc)
+        deliver(harness, new_esc, parent=cascade_parent(new_esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -318,9 +348,6 @@ def _make_mock_queue(*, pending_l2_root_cause: str | None = None):
 
     Exposes make_id, submit, find_pending_l2_by_root_cause, get.
     submitted_escalations is a list of submitted Escalation objects.
-
-    q.get() returns None (no parent L2) so _resolve_escalation_action falls
-    back to the legacy mapping (resolved → 'resume').
     """
     submitted: list = []
 
@@ -338,8 +365,7 @@ def _make_mock_queue(*, pending_l2_root_cause: str | None = None):
     q.submit = submit
     q.find_pending_l2_by_root_cause = find_pending_l2_by_root_cause
     q._submitted = submitted
-    # get() must return None so _resolve_escalation_action falls back to the
-    # legacy resolved→resume mapping (not an unrecognised MagicMock action).
+    # get() finds no record, where a bare MagicMock would answer a truthy mock.
     q.get = MagicMock(return_value=None)
     return q
 
@@ -365,7 +391,8 @@ class TestThresholdTrip:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -389,7 +416,7 @@ class TestThresholdTrip:
         harness.scheduler.set_task_status = spy_set
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -449,7 +476,8 @@ class TestReblockGuardEscalationEvent:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -463,7 +491,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be WITHHELD
@@ -504,7 +532,8 @@ class TestReblockGuardEscalationEvent:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -519,7 +548,7 @@ class TestReblockGuardEscalationEvent:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # No new L2 submitted (dedup)
@@ -553,7 +582,8 @@ class TestDedupAndHumanReset:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         sig = Harness._reblock_signature(esc)
 
@@ -567,7 +597,7 @@ class TestDedupAndHumanReset:
             initial_metadata={'reblock_guard': {'count': 3, 'signature': sig}},
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # No second L2 should be submitted
@@ -588,7 +618,8 @@ class TestDedupAndHumanReset:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
 
         # No queue (no L2 should be filed — this is just a normal flip)
@@ -608,7 +639,7 @@ class TestDedupAndHumanReset:
 
         harness.scheduler.set_task_status = recording_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -629,14 +660,15 @@ class TestDedupAndHumanReset:
 
 
 def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
-    """Wire harness.scheduler with a fake backend that distinguishes append semantics.
+    """Wire harness.scheduler with a fake backend that distinguishes the metadata modes.
 
     This backend simulates real database behaviour:
-      - update_task(tid, md, append=False)  → REPLACE whole metadata blob with md
-        (shallow replace — siblings are clobbered; this is the bad path that
-        step-11 must catch when append=True is absent).
-      - update_task(tid, md, append=True)   → RECURSIVE MERGE: only the keys in
-        md are merged into the existing blob; siblings survive.
+      - update_task(tid, md, metadata_mode='replace')  → REPLACE the whole
+        metadata blob with md (siblings are clobbered; the bad path).
+      - update_task(tid, md, metadata_mode='merge')    → SHALLOW MERGE: the keys
+        in md overwrite wholesale; siblings survive.
+      - update_task(tid, md, metadata_mode='additive') → RECURSIVE MERGE: md is
+        deep-merged into the existing blob; siblings survive.
       - set_task_status                     → AUDIT MERGE: merges in an extra
         'reopen_reason' key (like the real interceptor) and updates status,
         preserving all other existing keys.
@@ -672,23 +704,20 @@ def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
     async def fake_get_status(tid):
         return task_state['status']
 
-    async def fake_update_task(tid, md, *, append=False, metadata_mode=None):
+    async def fake_update_task(tid, md, *, metadata_mode):
         """Simulates the #1827 metadata_mode contract.
 
         metadata_mode='merge': shallow last-write-wins, siblings preserved.
-        metadata_mode='additive' / append=True: recursive deep merge.
-        metadata_mode='replace' / default: whole-blob replace (clobber hazard).
+        metadata_mode='additive': recursive deep merge.
+        metadata_mode='replace': whole-blob replace (clobber hazard).
         """
-        # Resolve effective mode: metadata_mode > append True→additive > default
         if metadata_mode == 'merge':
             task_state['metadata'] = {**task_state['metadata'], **md}
-        elif metadata_mode == 'additive' or (metadata_mode is None and append):
+        elif metadata_mode == 'additive':
             task_state['metadata'] = _deep_merge(task_state['metadata'], md)
         else:
-            # replace: simulate the clobber hazard (metadata_mode='replace' or default)
             task_state['metadata'] = dict(md)
         call_order.append('update_task')
-        return True
 
     async def fake_set_task_status(tid, status, **kwargs):
         # Simulate the reopen_reason audit-merge the real interceptor performs.
@@ -712,12 +741,10 @@ def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
 class TestMetadataClobberBoundary:
     """C3.4: counter survives a full blocked→pending→in-progress→blocked cycle.
 
-    This test FAILS if _check_reblock_guard calls update_task WITHOUT append=True
-    because the fake backend then replaces the whole metadata blob with just
-    {'reblock_guard': {...}}, clobbering sibling keys ('files', 'memory_hints').
-
-    After step-12 adds append=True the recursive-merge path preserves siblings
-    and the test passes.
+    This test FAILS if _check_reblock_guard writes update_task with
+    metadata_mode='replace', because the fake backend then replaces the whole
+    metadata blob with just {'reblock_guard': {...}}, clobbering sibling keys
+    ('files', 'memory_hints'). The guard's 'merge' write preserves siblings.
     """
 
     async def test_counter_survives_full_cycle_and_siblings_preserved(
@@ -742,7 +769,8 @@ class TestMetadataClobberBoundary:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
         expected_sig = Harness._reblock_signature(esc)
 
@@ -756,7 +784,7 @@ class TestMetadataClobberBoundary:
 
         # ── 1st flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         # Counter persisted
@@ -781,7 +809,7 @@ class TestMetadataClobberBoundary:
 
         # ── 2nd flip: blocked → pending ──────────────────────────────────────
         call_order.clear()
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = task_state['metadata'].get('reblock_guard')
@@ -799,13 +827,13 @@ class TestMetadataClobberBoundary:
         # ── Critical: sibling metadata keys must survive the full cycle ───────
         meta = task_state['metadata']
         assert 'files' in meta, (
-            "Sibling key 'files' was clobbered — update_task must use append=True"
+            "Sibling key 'files' was clobbered — the reblock guard must write with metadata_mode='merge'"
         )
         assert meta['files'] == ['foo.py', 'bar.py'], (
             f"'files' value corrupted: {meta['files']!r}"
         )
         assert 'memory_hints' in meta, (
-            "Sibling key 'memory_hints' was clobbered — update_task must use append=True"
+            "Sibling key 'memory_hints' was clobbered — the reblock guard must write with metadata_mode='merge'"
         )
         assert meta['memory_hints'] == ['hint1', 'hint2'], (
             f"'memory_hints' value corrupted: {meta['memory_hints']!r}"
@@ -823,10 +851,10 @@ class TestOrphanBranchGuard:
 
     The orphan path in _on_escalation_resolved fires when:
       - escalation.level >= 1
-      - resolved_by does NOT start with 'l2-cascade:'
+      - escalation.cascade_parent_id is None (not a cascade member)
       - escalation.task_id NOT in _escalation_events
 
-    Both the l2-cascade and orphan paths call _cascade_unblock_member, so
+    Both the cascade and orphan paths call _cascade_unblock_member, so
     the guard must behave identically regardless of which branch delivered
     the escalation.
     """
@@ -834,9 +862,9 @@ class TestOrphanBranchGuard:
     async def test_orphan_branch_increments_counter_and_proceeds(
         self, harness: Harness
     ):
-        """Orphan escalation (not l2-cascade) increments guard and flips to pending."""
+        """Orphan escalation (not a cascade member) increments guard and flips to pending."""
         task_id = '42'
-        # resolved_by does NOT start with 'l2-cascade:' → orphan/direct path
+        # cascade_parent_id is None → orphan/direct path
         esc = _make_l1_esc(
             task_id=task_id,
             category='infra_issue',
@@ -859,7 +887,7 @@ class TestOrphanBranchGuard:
 
         harness.scheduler.set_task_status = spy_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Counter persisted with count=1
@@ -884,7 +912,7 @@ class TestOrphanBranchGuard:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='sweep-watcher',  # not l2-cascade → orphan path
+            resolved_by='sweep-watcher',  # not a cascade member → orphan path
             level=1,
         )
         sig = Harness._reblock_signature(esc)
@@ -905,7 +933,7 @@ class TestOrphanBranchGuard:
         harness.scheduler.set_task_status = spy_set
 
         with caplog.at_level(logging.WARNING):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc)
             await asyncio.gather(*list(harness._background_tasks))
 
         # Flip must be withheld
@@ -941,7 +969,8 @@ class TestCorruptMetadataRobustness:
             task_id=task_id,
             category='infra_issue',
             summary='disk full',
-            resolved_by='l2-cascade:esc-100-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-100-1',
         )
 
         # Seed a corrupt string value for reblock_guard
@@ -959,7 +988,7 @@ class TestCorruptMetadataRobustness:
         harness.scheduler.set_task_status = spy_set
 
         # Must not raise; should proceed with count=1
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -985,7 +1014,8 @@ class TestCorruptMetadataRobustness:
             task_id=task_id,
             category='task_failure',
             summary='worker crashed',
-            resolved_by='l2-cascade:esc-200-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-200-1',
         )
 
         persisted_metadata, _ = _make_fake_scheduler(
@@ -1001,7 +1031,7 @@ class TestCorruptMetadataRobustness:
 
         harness.scheduler.set_task_status = spy_set
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         guard = persisted_metadata.get('reblock_guard')
@@ -1032,9 +1062,8 @@ class TestReblockGuardWireMode:
     the whole reblock_guard key wholesale (new count wins) while preserving
     sibling metadata keys.
 
-    RED today: _check_reblock_guard calls update_task(append=True) →
-    after step-5, wrapper maps that to metadata_mode='additive', not 'merge'.
-    GREEN after step-7 impl (switch append=True → metadata_mode='merge').
+    Pins that _check_reblock_guard writes with metadata_mode='merge', not
+    'additive'.
     """
 
     async def test_reblock_guard_increment_forwards_merge_mode(
@@ -1065,7 +1094,8 @@ class TestReblockGuardWireMode:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_payloads.append(payload)
-            return {}
+            landed = {'id': task_id, 'updated': True}
+            return {'jsonrpc': '2.0', 'id': 1, 'result': {'structuredContent': landed}}
 
         real_scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)

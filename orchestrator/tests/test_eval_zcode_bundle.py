@@ -1,9 +1,9 @@
-"""The 'glm-5.3-zcode' eval candidate and its mandatory same-model Claude-harness control.
+"""The 'glm-5.4-zcode' eval candidate and its mandatory same-model Claude-harness control.
 
 GLM measured only under the Claude harness measures its imitation of a
 Claude-Code-shaped agent (plans/live-shadow-eval-prd.md decision 15), and an
 arm without its control measures nothing. So the control is compared live
-rather than against literals: the arm must equal 'glm-5.3-endpoint' in
+rather than against literals: the arm must equal 'glm-5.4-endpoint' in
 everything except its name and backend.
 """
 
@@ -26,8 +26,8 @@ from orchestrator.evals.metrics import RoleUnderTest, is_proxied_endpoint, resol
 from orchestrator.evals.runner import build_eval_orch_config
 from orchestrator.shadow_types import CostBasis
 
-ZCODE_ARM = 'glm-5.3-zcode'
-CONTROL = 'glm-5.3-endpoint'
+ZCODE_ARM = 'glm-5.4-zcode'
+CONTROL = 'glm-5.4-endpoint'
 
 
 @pytest.fixture(autouse=True)

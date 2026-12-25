@@ -18,6 +18,7 @@ from typing import Any
 
 from shared.async_sqlite_base import AsyncSqliteBase
 from shared.billing_mode import BillingMode
+from shared.cgroup_placement import RESOURCE_COLUMNS, AttemptResources, resource_column_values
 from shared.invocation_attempts import ATTEMPT_COLUMNS
 from shared.sqlite_column_migration import add_column_if_missing
 
@@ -78,7 +79,16 @@ CREATE TABLE IF NOT EXISTS invocations (
     sysprompt_sha       TEXT,
     invocation_id       TEXT,
     attempt             INTEGER NOT NULL DEFAULT 1,
-    returned            INTEGER NOT NULL DEFAULT 1
+    returned            INTEGER NOT NULL DEFAULT 1,
+    cgroup_capture         TEXT,
+    cgroup_capture_reason  TEXT,
+    cpu_usec               INTEGER,
+    memory_peak_bytes      INTEGER,
+    swap_peak_bytes        INTEGER,
+    cpu_stall_some_usec    INTEGER,
+    memory_stall_some_usec INTEGER,
+    memory_stall_full_usec INTEGER,
+    io_stall_some_usec     INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_inv_project
@@ -133,6 +143,19 @@ _ADDED_INVOCATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ('session_id', 'TEXT'),
     ('sysprompt_sha', 'TEXT'),
     *ATTEMPT_COLUMNS,
+    *RESOURCE_COLUMNS,
+)
+
+# The INSERT's column list: one tuple, so its placeholders cannot drift from it.
+_INVOCATION_INSERT_COLUMNS: tuple[str, ...] = (
+    'run_id', 'task_id', 'project_id', 'account_name', 'model', 'role',
+    'cost_usd', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+    'cache_create_tokens', 'duration_ms', 'capped', 'started_at', 'completed_at',
+    *(column for column, _ in _ADDED_INVOCATION_COLUMNS),
+)
+_INVOCATION_INSERT_SQL = (
+    f'INSERT INTO invocations ({", ".join(_INVOCATION_INSERT_COLUMNS)}) '
+    f'VALUES ({", ".join("?" * len(_INVOCATION_INSERT_COLUMNS))})'
 )
 
 
@@ -337,6 +360,7 @@ class CostStore(AsyncSqliteBase):
         invocation_id: str | None = None,
         attempt: int = 1,
         returned: bool = True,
+        resources: AttemptResources | None = None,
     ) -> None:
         """Insert one row into the invocations table: one attempt of one invocation.
 
@@ -379,18 +403,19 @@ class CostStore(AsyncSqliteBase):
         count readers count only returned rows
         (``shared/src/shared/invocation_attempts.py``).  The three must agree;
         see :func:`_checked_attempt`.
+
+        ``resources`` is this attempt's C5 cgroup reading, stored in the nine
+        resource columns (vocabulary: ``shared/src/shared/cgroup_placement.py``).
+        None stores NULLs, meaning no placement was attempted (fused-memory's
+        rows, for example).  A value that is not an ``AttemptResources``
+        raises TypeError before anything is inserted.
         """
         reason = _checked_cap_reason(capped=capped, capped_reason=capped_reason)
         _checked_attempt(invocation_id=invocation_id, attempt=attempt, returned=returned)
         billing = None if billing_mode is None else BillingMode(billing_mode)
+        resource_values = resource_column_values(resources)
         await self._execute(
-            'INSERT INTO invocations '
-            '(run_id, task_id, project_id, account_name, model, role, '
-            ' cost_usd, input_tokens, output_tokens, cache_read_tokens, '
-            ' cache_create_tokens, duration_ms, capped, started_at, completed_at, '
-            ' model_id, capped_reason, billing_mode, resumed, session_id, sysprompt_sha, '
-            ' invocation_id, attempt, returned) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            _INVOCATION_INSERT_SQL,
             (
                 run_id,
                 task_id,
@@ -416,6 +441,7 @@ class CostStore(AsyncSqliteBase):
                 invocation_id,
                 attempt,
                 int(returned),
+                *resource_values,
             ),
         )
 

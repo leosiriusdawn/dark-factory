@@ -91,8 +91,8 @@ _CONTROL_SPEND = _spend(
 _METERED_SPEND = _spend(
     METERED,
     {
-        'implementer': (configs.KIMI_MODEL, 1.5, 'price_table'),
-        'debugger': (configs.KIMI_MODEL, 0.5, 'price_table'),
+        'implementer': (configs.DEEPSEEK_MODEL, 1.5, 'price_table'),
+        'debugger': (configs.DEEPSEEK_MODEL, 0.5, 'price_table'),
         'reviewer': ('opus', 1.0, 'cli'),
     },
     2400.0,

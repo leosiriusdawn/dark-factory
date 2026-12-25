@@ -66,7 +66,8 @@ table above: no `/unblock`, no worktree).
 ```json
 {
   "mcpServers": {
-    "escalation":   { "type": "http", "url": "http://127.0.0.1:8103/mcp" },
+    "escalation":   { "type": "http", "url": "http://127.0.0.1:8103/mcp",
+                      "headers": { "X-Escalation-Identity": "${ESCALATION_IDENTITY:-interactive}" } },
     "fused-memory": { "type": "http", "url": "http://127.0.0.1:8002/mcp" }
   }
 }
@@ -932,10 +933,10 @@ harness builds its 8103 server with the same `create_escalation_server(...)`
 the orchestrator uses
 (`fused-memory/src/fused_memory/reconciliation/harness.py:2016`), so
 `promote_to_l2` is registered there too, and the identity gate
-(`escalation/src/escalation/authority.py:65`) only denies *identified*
-callers outside `PROMOTE_ALLOWED` — a header-less `recon-watch/mcp.json`
-session is never identified, so the call goes through and mints a real L2
-file. **It works, and that is exactly the problem:** nothing automated ever
+(`escalation/src/escalation/ladder_gates.py::promote_identity`) admits every
+identity in `PROMOTE_ALLOWED` — a `recon-watch/mcp.json` session sends
+`interactive` (unless its launcher set `ESCALATION_IDENTITY`), a member of
+it, so the call goes through and mints a real L2 file. **It works, and that is exactly the problem:** nothing automated ever
 consumes it. The orchestrator harness supervises `escalation-watcher-auto`
 as its own subprocess (`_start_watcher_supervisor`,
 `orchestrator/src/orchestrator/harness.py:10572`), and the rotation prompt

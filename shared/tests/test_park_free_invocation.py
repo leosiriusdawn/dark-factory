@@ -22,39 +22,48 @@ auth-failed through the gate's public slot API, never by writing its state.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, make_gate
+from _usage_gate_test_helpers import (
+    SCOPE,
+    cap_banner,
+    cap_result,
+    make_gate,
+    observed_reset,
+    park_records,
+)
 
-from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
-from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
-from shared.usage_gate import PoolFrozen
+from shared.account_state import PoolFrozen
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.testing import observe_alone
 
 pytestmark = pytest.mark.medium
 
 _BOUND_SECS = 2.0
 
 
-def _cap() -> CapHit:
+def _cap() -> AgentResult:
     """A cap resetting well past any test's runtime, so no refresh reopens it."""
-    return CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap')
+    return cap_result(cap_banner(timedelta(hours=5)))
 
 
-_AUTH = AuthFailed(status=401)
+_AUTH = AgentResult(success=False, output='Error', api_error_status=401)
 
 
-async def _gate_reporting(names, *outcomes: InvocationOutcome, scope=None, **cfg):
-    """A gate over *names* with each outcome reported, in order, by the slot
-    each next invocation in *scope* would get: the first outcome lands on the
+async def _gate_observing(names, *results: AgentResult, scope=None, **cfg):
+    """A gate over *names* with each result observed, in order, by the slot
+    each next invocation in *scope* would get: the first result lands on the
     first admissible account, the next on the one after it, and so on."""
     gate = make_gate(list(names), **cfg)
-    for outcome in outcomes:
+    for result in results:
         async with gate.invoke_slot(model=scope) as slot:
-            slot.report(outcome)
+            slot.observe(result)
     return gate
 
 
@@ -64,8 +73,8 @@ async def gates():
     auth failure starts a background re-probe)."""
     built = []
 
-    async def _build(names, *outcomes, scope=None, **cfg):
-        gate = await _gate_reporting(names, *outcomes, scope=scope, **cfg)
+    async def _build(names, *results, scope=None, **cfg):
+        gate = await _gate_observing(names, *results, scope=scope, **cfg)
         built.append(gate)
         return gate
 
@@ -228,22 +237,42 @@ async def test_invoke_slot_forwards_the_allowance(gates):
         assert frozen.auth_failed_account_names == ('b',)
 
 
-async def test_a_bounded_park_still_serves_an_account_that_reopens_in_time(gates):
-    """The account reopens through the gate's real reset path: its resume
-    probe (stubbed to succeed by ``make_gate``) fires at its reset time."""
-    soon = CapHit(resets_at=datetime.now(UTC) + timedelta(seconds=0.5), reason='test cap')
-    gate = await gates(('a', 'b'), _cap(), soon, wait_for_reset=True)
+async def _until_parked(caplog, park: asyncio.Task) -> None:
+    """Wait, within the suite bound, until *park* emits its first fleet-park heartbeat.
+
+    The park logs that heartbeat on its first pass through the park loop, before
+    any timed wait, so the poll only has to yield to it, never sleep real time.
+    """
+
+    async def _poll() -> None:
+        while not park.done() and not park_records(caplog):
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(_poll(), _BOUND_SECS)
+    assert not park.done(), f'before_invoke returned before it parked: {park!r}'
+
+
+async def test_a_bounded_park_still_serves_an_account_that_reopens_in_time(gates, caplog):
+    """b is capped a minute out. Once the bounded caller has parked, the test
+    stands in for the clock reaching b's reset with ``reopen_expired_caps``, so
+    the caller is served by a reopen it did not cause. A park that ignored the
+    reopen would raise PoolFrozen at its allowance instead of returning b."""
+    gate = await gates(('a', 'b'), _cap())
+    b_cap = observe_alone(gate, 'b', cap_result(cap_banner(timedelta(minutes=1))))
     assert gate.is_paused, 'fixture must start frozen, or nothing parks'
     allowance = 2.0
 
-    started = time.monotonic()
-    lease = await asyncio.wait_for(
-        gate.before_invoke(max_wait_secs=allowance), _BOUND_SECS + allowance,
-    )
-    elapsed = time.monotonic() - started
+    park = asyncio.create_task(gate.before_invoke(max_wait_secs=allowance))
+    try:
+        await _until_parked(caplog, park)
+        gate.reopen_expired_caps(now=observed_reset(b_cap))
+        lease = await asyncio.wait_for(park, _BOUND_SECS + allowance)
+    finally:
+        park.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await park
 
     assert lease is not None and lease.name == 'b', lease
-    assert elapsed < allowance, f'served after {elapsed:.3f}s, not within the {allowance}s bound'
 
 
 class _RecordingInvoke:

@@ -22,6 +22,19 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from _landing_evidence_helpers import stub_landing_commit_check
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
+from _park_test_helpers import make_task
+from _startup_harness import (
+    RejoinScene,
+    drain_background_tasks,
+    drain_until_settled,
+    escalation_queue,
+    event_data,
+    held_by_task,
+    lock_keys,
+    recover_requests,
+    rejoin_scene,
+    take_queued_request,
+)
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
@@ -33,7 +46,9 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
+from orchestrator.merge_lane.types import MergeBlockCategory, MergeOutcome, MergeRoute
 from orchestrator.recovery_emission import RecoverySweepTally
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.stranded_verified_green import (
@@ -43,6 +58,8 @@ from orchestrator.stranded_verified_green import (
     submit_verified_green_merge_request,
 )
 from orchestrator.task_ground_truth import EscalationRef
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
+from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
 
@@ -96,13 +113,19 @@ async def _drain_background(harness: Harness) -> None:
     await asyncio.gather(*list(harness._background_tasks))
 
 
-def _merge_queue_depth(harness: Harness) -> int:
-    """Depth of the harness's private merge queue.
+def _merge_queue(harness: Harness) -> asyncio.Queue:
+    """The harness's private merge queue.
 
-    Ditto — this is the suite's most-repeated internal read, so it gets the
-    same single-site treatment rather than one coupling per assertion.
+    Ditto — this is the suite's most-repeated internal read, so it and
+    :func:`_merge_queue_depth` get the same single-site treatment rather than
+    one coupling per assertion.
     """
-    return harness._merge_queue.qsize()
+    return harness._merge_queue
+
+
+def _merge_queue_depth(harness: Harness) -> int:
+    """Depth of the harness's private merge queue (see :func:`_merge_queue`)."""
+    return _merge_queue(harness).qsize()
 
 
 @pytest.fixture(autouse=True)
@@ -463,7 +486,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.scheduler = MagicMock()
     h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
     h.scheduler.set_task_status = AsyncMock()
-    h.scheduler.update_task = AsyncMock(return_value=True)
+    h.scheduler.update_task = AsyncMock(return_value=None)
     h.scheduler.get_status = AsyncMock(return_value='blocked')
 
     # Derive get_task's row from get_statuses() so TaskGroundTruth.derive_truth's
@@ -534,6 +557,49 @@ class TestMaybeSubmitStrandedVerifiedGreen:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'stranded-reaper'
+
+    async def test_submit_queues_the_request_at_its_tasks_tier(
+        self, harness: Harness, tmp_path: Path,
+    ) -> None:
+        """The stranded submission's merge_queued row carries the task's tier
+        and pin as the scheduler answers them (task 10118)."""
+        harness.scheduler.task_priority = (
+            lambda task_id: TaskPriority(tier='high', pinned=True, base_tier='low')
+        )
+        with patch(
+            'orchestrator.harness.detect_verified_green',
+            AsyncMock(return_value=_match(tmp_path)),
+        ):
+            await _submit_stranded(harness, _TID, {})
+
+        assert harness.event_store is not None
+        [row] = harness.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TID,
+        )
+        data = row.get('data') or {}
+        assert (data.get('tier'), data.get('base_tier'), data.get('pinned')) == (
+            'high', 'low', True,
+        )
+
+    async def test_submit_records_the_merge_worker_s_pipeline_depth(
+        self, harness: Harness, tmp_path: Path,
+    ) -> None:
+        """With a real (not running) merge worker on the harness, the stranded
+        submission's merge_queued row carries that worker's pipeline depth:
+        one, for the single submission sitting in its inbox (task 5622)."""
+        worker = MergeLane(harness.git_ops, _merge_queue(harness))
+        harness._merge_worker = worker
+        with patch(
+            'orchestrator.harness.detect_verified_green',
+            AsyncMock(return_value=_match(tmp_path)),
+        ):
+            await _submit_stranded(harness, _TID, {})
+
+        assert harness.event_store is not None
+        [row] = harness.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TID,
+        )
+        assert (row.get('data') or {}).get('queue_depth') == worker.pipeline_depth() == 1
 
     async def test_submit_files_no_stranded_blocked_l1_itself(
         self, harness: Harness, tmp_path: Path,
@@ -1542,13 +1608,15 @@ class TestSubmitVerifiedGreenMergeRequest:
     async def _submit(
         self, tmp_path: Path,
         *,
-        source: str = 'architect-desync',
+        route: MergeRoute = MergeRoute.ARCHITECT_DESYNC,
         marker_key: str = 'architect_merge_request',
         done_callback: Callable[[asyncio.Future], None] | None = None,
         update_task: Any = None,
         event_store: EventStore | None = None,
         merge_queue: asyncio.Queue | None = None,
         config: Any = None,
+        pipeline_depth: Callable[[], int] | None = None,
+        task_priority: TaskPriorityLookup | None = None,
     ):
         from orchestrator.merge_lane.types import QueuedBranch
 
@@ -1566,10 +1634,12 @@ class TestSubmitVerifiedGreenMergeRequest:
             module_configs=[],
             merge_queue=queue,
             event_store=event_store,
-            source=source,
+            route=route,
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
-            update_task=update_task or AsyncMock(return_value=True),
+            update_task=update_task or AsyncMock(return_value=None),
+            task_priority=task_priority,
+            pipeline_depth=pipeline_depth,
         )
         return req, queue
 
@@ -1606,10 +1676,10 @@ class TestSubmitVerifiedGreenMergeRequest:
     async def test_threads_source_to_merge_queued_event(
         self, tmp_path: Path,
     ) -> None:
-        """The submission's merge_queued event carries data.source=<source>,
+        """The submission's merge_queued event carries data.source=<route>,
         so the two callers stay distinguishable in the event stream."""
         store = EventStore(tmp_path / 'submit-runs.db', 'run-1')
-        await self._submit(tmp_path, source='architect-desync', event_store=store)
+        await self._submit(tmp_path, route=MergeRoute.ARCHITECT_DESYNC, event_store=store)
 
         rows = store.fetch_events_by_type_all_runs(
             EventType.merge_queued, task_id=_TID,
@@ -1617,10 +1687,20 @@ class TestSubmitVerifiedGreenMergeRequest:
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'architect-desync'
 
+    async def test_records_the_pipeline_depth_on_merge_queued(
+        self, tmp_path: Path,
+    ) -> None:
+        """The worker's depth accessor reaches the merge_queued row (task 5622)."""
+        store = EventStore(tmp_path / 'submit-runs.db', 'run-1')
+        await self._submit(tmp_path, event_store=store, pipeline_depth=lambda: 5)
+
+        [row] = store.fetch_events_by_type_all_runs(EventType.merge_queued, task_id=_TID)
+        assert (row.get('data') or {}).get('queue_depth') == 5
+
     async def test_stamps_marker_under_the_given_key(
         self, tmp_path: Path,
     ) -> None:
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
         req, _queue = await self._submit(
             tmp_path, marker_key='architect_merge_request', update_task=update_task,
         )
@@ -1643,7 +1723,7 @@ class TestSubmitVerifiedGreenMergeRequest:
     ) -> None:
         """The stamp and the freshness predicate agree — a just-stamped marker
         suppresses an immediate re-submit by the same caller."""
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
         await self._submit(tmp_path, update_task=update_task)
         call = update_task.await_args
         assert call is not None
@@ -1657,7 +1737,9 @@ class TestSubmitVerifiedGreenMergeRequest:
         """Best-effort marker stamp: a lost marker only risks a benign
         re-submit, so a write failure must never abort the remediation (the
         request is already enqueued)."""
-        update_task = AsyncMock(side_effect=RuntimeError('scheduler down'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('42', ConnectionError('scheduler down')),
+        )
         req, queue = await self._submit(tmp_path, update_task=update_task)
 
         assert queue.qsize() == 1
@@ -1891,3 +1973,96 @@ class TestBlockedArmConsumesTheSharedPinPredicate:
         await _reconcile_stranded(harness, tid, 'blocked')
 
         assert _done_provenance(harness, tid) is not None
+
+
+# ---------------------------------------------------------------------------
+# Task 10214: the reaper's submission takes the task's free files until its
+# merge resolves, through the intake step 1c0a builds.
+# ---------------------------------------------------------------------------
+
+_HELD_TID = '40'
+
+
+async def _reaper_scene(tmp_path: Path, *, intake: bool = True) -> RejoinScene:
+    """A real Scheduler holding blocked task 40, whose branch changes a.py; step 1c0a run when *intake*."""
+    scene = await rejoin_scene(tmp_path, [make_task(_HELD_TID, 'medium', [], status='blocked')])
+    if intake:
+        await recover_requests(scene.harness)
+    scene.scheduler.finish_startup()
+    return scene
+
+
+async def _reap(scene: RejoinScene) -> None:
+    """Drive the reaper's verified-green submit of task 40's branch, which changes a.py."""
+    h = scene.harness
+    worktree = (await h.git_ops.create_worktree(_HELD_TID)).path
+    (worktree / 'a.py').write_text('# 40\n')
+    await h.git_ops.commit(worktree, 'Change a.py')
+    tip = await h.git_ops.resolve_branch_sha(f'task/{_HELD_TID}')
+    assert tip is not None
+    match = VerifiedGreenMatch(lane=_LANE, branch=f'task/{_HELD_TID}', tip_sha=tip, worktree=worktree)
+    with patch('orchestrator.harness.detect_verified_green', AsyncMock(return_value=match)):
+        assert await _submit_stranded(h, _HELD_TID, {}) is True
+    await drain_background_tasks(h)
+
+
+def _a_key(scene: RejoinScene) -> tuple[str, ...]:
+    return lock_keys(scene.harness, ['a.py'], _HELD_TID)
+
+
+@pytest.mark.asyncio
+class TestTheReapersSubmissionTakesTheHold:
+    async def test_one_submission_takes_the_free_files_once(self, tmp_path: Path) -> None:
+        scene = await _reaper_scene(tmp_path)
+
+        await _reap(scene)
+
+        keys = _a_key(scene)
+        [acquired] = event_data(scene.store, 'lock_acquired', _HELD_TID)
+        assert acquired['reason'] == 'submitted_merge'
+        [queued] = event_data(scene.store, 'merge_queued', _HELD_TID)
+        assert queued['source'] == 'stranded-reaper'
+        assert queued['held_for_merge'] == list(keys)
+        assert scene.scheduler.get_state_snapshot().held_by_task[_HELD_TID] == keys
+
+    async def test_a_landing_ends_the_hold(self, tmp_path: Path) -> None:
+        scene = await _reaper_scene(tmp_path)
+        await _reap(scene)
+        assert held_by_task(scene.scheduler)[_HELD_TID] == _a_key(scene)
+
+        take_queued_request(scene.harness).result.set_result(
+            MergeOutcome(status='done', merge_sha='0' * 40),
+        )
+        await drain_until_settled(scene.harness)
+
+        assert _HELD_TID not in held_by_task(scene.scheduler)
+
+    async def test_a_durable_failure_ends_the_hold_and_files_only_the_reapers_l2(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _reaper_scene(tmp_path)
+        await _reap(scene)
+        assert held_by_task(scene.scheduler)[_HELD_TID] == _a_key(scene)
+
+        take_queued_request(scene.harness).result.set_result(MergeOutcome(
+            status='blocked', reason='merge screen refused the branch',
+            block_category=MergeBlockCategory.MERGE_SCREEN,
+        ))
+        await drain_until_settled(scene.harness)
+
+        assert _HELD_TID not in held_by_task(scene.scheduler)
+        pending = escalation_queue(scene.harness).get_by_task(_HELD_TID, status='pending')
+        assert [(e.level, e.category) for e in pending] == [(2, 'stranded_merge_failed')]
+        assert scene.session.row(_HELD_TID)['status'] == 'blocked'
+
+    async def test_before_step_1c0a_the_reaper_submits_and_takes_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _reaper_scene(tmp_path, intake=False)
+
+        await _reap(scene)
+
+        [queued] = event_data(scene.store, 'merge_queued', _HELD_TID)
+        assert queued['source'] == 'stranded-reaper'
+        assert event_data(scene.store, 'lock_acquired', _HELD_TID) == []
+        assert _HELD_TID not in held_by_task(scene.scheduler)

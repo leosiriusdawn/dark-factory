@@ -10,7 +10,9 @@ outcome, so the coordinator can hand it to consequence leg 2.
 A run whose architect was never asked is not a measurement of the candidate:
 an exhausted pool ends the run on the usage cap, and any other never-asked
 refusal raises ``ArchitectNotMeasured`` rather than being scored as a
-plan-less candidate (INV-11).
+plan-less candidate (INV-11). A codex architect that did not finish while
+codex's ChatGPT login is absent ends ``chatgpt_login_absent``, as an
+implementer cell does (``evals/shadow_chatgpt_login.py::ended_without_chatgpt_login``).
 
 When consequence leg 2 is enabled, its incumbent implementer must resolve
 before leg 1 spends anything, so a misnamed incumbent refuses the cell at
@@ -37,6 +39,7 @@ from orchestrator.evals.architect_eval import (
     JudgePlan,
     open_eval_artifacts,
 )
+from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.judge import judge_plan_quality
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
 from orchestrator.evals.measurement import MeasurementStage, UnmeasuredCause
@@ -48,6 +51,11 @@ from orchestrator.evals.shadow_cell import (
     open_cell_worktree,
     refuse_other_shapes,
     release_cell,
+)
+from orchestrator.evals.shadow_chatgpt_login import (
+    ended_without_chatgpt_login,
+    log_chatgpt_login_absent,
+    resolve_chatgpt_login,
 )
 from orchestrator.evals.shadow_invocation import run_shadow_architect_eval
 from orchestrator.evals.shadow_runner import incumbent_implementer
@@ -62,7 +70,8 @@ _PLAN_ONLY_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 
 Its one invocation runs under ``architect_eval.py::invoke_architect``'s own
 progress-aware timeout, not a workflow cell's run limit, so it has no
-active-time stuck-catcher until task 13613.
+active-time stuck-catcher until task 13613. A wall-clock-only backend gets this
+ceiling as its watchdog (``architect_eval.py::architect_invocation``).
 """
 
 
@@ -86,11 +95,17 @@ def _architect_refusals(metrics: EvalMetrics) -> list[tuple[UnmeasuredCause, str
     ]
 
 
-def _run_end(cell_id: str, metrics: EvalMetrics, result_path: Path) -> RunEnd:
-    """How the run ended; raises, naming the persisted result, when the architect was never asked but not for the cap."""
+def _run_end(
+    cell_id: str, metrics: EvalMetrics, result_path: Path, *,
+    outcome: str, candidate: EvalConfig, chatgpt_login: Callable[[], bool],
+) -> RunEnd:
+    """How the run ended; raises, naming the persisted result, when the architect was never asked but not for the cap or the login."""
     refusals = _architect_refusals(metrics)
     if any(cause is UnmeasuredCause.CAP_EXHAUSTED for cause, _reason in refusals):
         return RunEnd.USAGE_CAP
+    if ended_without_chatgpt_login(outcome, candidate, chatgpt_login):
+        log_chatgpt_login_absent(cell_id, candidate)
+        return RunEnd.CHATGPT_LOGIN_ABSENT
     if metrics.cap_tainted:
         cause, reason = refusals[0] if refusals else (UnmeasuredCause.LEGACY_UNCLASSIFIED, 'no record')
         raise ArchitectNotMeasured(cell_id, cause, reason, result_path)
@@ -121,6 +136,7 @@ class ArchitectShadowRunner:
         invoke: InvokeAgent = invoke_agent,
         judge: JudgePlan = judge_plan_quality,
         clock: Callable[[], datetime] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> None:
         self._base_config = base_config
         self._usage_gate = usage_gate
@@ -129,6 +145,7 @@ class ArchitectShadowRunner:
         self._invoke = invoke
         self._judge = judge
         self._clock = resolve_wall_time_source(clock)
+        self._chatgpt_login = resolve_chatgpt_login(chatgpt_login)
 
     async def prepare(self, request: CellRequest) -> Path:
         refuse_other_shapes(self, ShadowShape.ARCHITECT, request)
@@ -184,7 +201,10 @@ class ArchitectShadowRunner:
         metrics = EvalMetrics.from_dict(result.metrics)
         result_path = self._results.path_for(result)
         return CellRunOutcome(
-            end=_run_end(request.cell.cell_id, metrics, result_path),
+            end=_run_end(
+                request.cell.cell_id, metrics, result_path,
+                outcome=result.outcome, candidate=request.candidate, chatgpt_login=self._chatgpt_login,
+            ),
             metrics=metrics,
             result_path=result_path,
             cost_usd=metrics.cost_usd,

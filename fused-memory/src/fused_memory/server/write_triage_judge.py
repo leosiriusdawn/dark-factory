@@ -66,8 +66,8 @@ from fused_memory.llm.transient_retry import (
     call_with_retries,
     transient_upstream_delay,
 )
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.routing.json_extract import extract_json
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 
 # The per-store-cosine reader, IMPORTED rather than re-implemented (INV-5) —
 # the same import, for the same reason, that ``write_triage`` itself makes.
@@ -86,6 +86,11 @@ from fused_memory.server.write_triage import (
     TriageJudgeVerdict,
 )
 from fused_memory.services.plan_route import PlanRoute, PlanRouteSite
+from fused_memory.services.triage_observation import (
+    NO_JUDGE_CALL,
+    JudgeAttempt,
+    JudgeMeasurement,
+)
 from fused_memory.utils.clip_disclosure import TruncationFact, elide_text
 
 if TYPE_CHECKING:
@@ -1043,6 +1048,19 @@ def _provider_credentials(memory_service: Any, provider: str) -> _ProviderCreden
     return _ProviderCredentials(client_kwargs, serves_responses_api, route)
 
 
+def candidate_client_kwargs(memory_service: Any) -> dict[str, Any]:
+    """The judge route's OpenAI SDK kwargs, plan-route gated, for the shadow candidate.
+
+    The write-triage candidate (``server/triage_candidate.py::candidate_model_call``)
+    is an OpenAI Responses model, so this is the ``openai`` arm whatever the
+    judge's own provider: the same key and endpoint the judge would use there,
+    riding the plan route's gated client when that endpoint is the plan proxy.
+    Read once, by the rollout controller (``server/triage_controller.py``).
+    """
+    creds = _on_the_plan_route(_provider_credentials(memory_service, 'openai'), memory_service, 'openai')
+    return dict(creds.client_kwargs)
+
+
 class _JudgeReply(NamedTuple):
     """What one judge call returned: the raw answer text and the provider's usage."""
 
@@ -1249,6 +1267,60 @@ async def _call_anthropic(
     )
 
 
+class JudgeMeter:
+    """Collects the baseline judge's attempts for ONE write, on the event loop's clock.
+
+    ``judge_write(meter=...)`` fills it where the attempts happen, so a failed
+    attempt and a give-up raise keep their timing (PRD §§1,6) although
+    ``triage_write`` turns the raise into a fail-open and drops the verdict's
+    usage. A meter that was never started measures no judge call.
+    """
+
+    def __init__(self) -> None:
+        self._budget_seconds: float | None = None
+        self._started: float | None = None
+        self._elapsed: float | None = None
+        self._attempts: list[JudgeAttempt] = []
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
+
+    def start(self, budget_seconds: float) -> None:
+        """Mark the judge as called under *budget_seconds*."""
+        if self._started is not None:
+            raise RuntimeError('a JudgeMeter measures one write; it was already started')
+        self._budget_seconds = budget_seconds
+        self._started = self._now()
+
+    def record(self, attempt: JudgeAttempt) -> None:
+        self._attempts.append(attempt)
+
+    def finish(self) -> None:
+        if self._started is not None and self._elapsed is None:
+            self._elapsed = max(0.0, self._now() - self._started)
+
+    def measurement(self) -> JudgeMeasurement:
+        if self._started is None:
+            return NO_JUDGE_CALL
+        return JudgeMeasurement(
+            judge_called=True,
+            budget_seconds=self._budget_seconds,
+            elapsed_seconds=self._elapsed if self._elapsed is not None else 0.0,
+            attempts=tuple(self._attempts),
+        )
+
+
+def _attempt_of(latency: float, usage: JudgeUsage | None, failure: str | None) -> JudgeAttempt:
+    return JudgeAttempt(
+        latency_seconds=max(0.0, latency),
+        input_tokens=usage.input_tokens if usage is not None else None,
+        output_tokens=usage.output_tokens if usage is not None else None,
+        reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
+        failure=failure,
+    )
+
+
 async def judge_write(
     *,
     memory_service: Any,
@@ -1256,6 +1328,7 @@ async def judge_write(
     project_id: str,
     decision: Any,
     candidates: Any = (),
+    meter: JudgeMeter | None = None,
 ) -> TriageJudgeVerdict:
     """Adjudicate one judged write, naming the candidate the verdict is about.
 
@@ -1315,6 +1388,11 @@ async def judge_write(
     (``TriageJudgeVerdict.usage``), so the eval can price a write without
     patching the SDK (task 5846 item 3). The early returns made no call and
     carry ``None``; so does a call whose usage could not be read.
+
+    METER. A *meter* (:class:`JudgeMeter`) receives every attempt, failed ones
+    included, and the judge budget; it is filled even when this raises. The
+    early returns leave it unstarted, which measures no judge call.
+    ``meter=None`` changes nothing.
     """
     if not resolve_judge_enabled(memory_service):
         # SAID OUT LOUD, unlike the empty-slate return below. An unlogged
@@ -1348,6 +1426,7 @@ async def judge_write(
             content, selected, field_chars=resolve_judge_field_chars(memory_service),
         ),
         reasoning_effort=resolve_judge_reasoning_effort(memory_service),
+        meter=meter,
     )
     if attempted.attempts > 1:
         logger.info(
@@ -1370,27 +1449,39 @@ async def _call_llm_with_retries(
     model: str,
     prompt: str,
     reasoning_effort: str | None,
+    meter: JudgeMeter | None = None,
 ) -> Attempted[_JudgeReply]:
     """:func:`_call_llm`, retrying a transient upstream answer inside the judge budget.
 
     ``judge_timeout_seconds`` bounds the whole call, attempts and waits
     included: each attempt gets what remains, and a retry is taken only when
     its wait ends inside the budget. ``judge_max_attempts`` bounds the count.
+    A *meter* records each attempt as it ends, a raising one included.
     """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + resolve_judge_timeout(memory_service)
+    budget_seconds = resolve_judge_timeout(memory_service)
+    deadline = loop.time() + budget_seconds
     max_attempts = resolve_judge_max_attempts(memory_service)
     base_delay_seconds = resolve_judge_retry_base_delay(memory_service)
 
     async def attempt() -> _JudgeReply:
-        return await _call_llm(
-            provider=provider,
-            model=model,
-            prompt=prompt,
-            memory_service=memory_service,
-            timeout=deadline - loop.time(),
-            reasoning_effort=reasoning_effort,
-        )
+        began = loop.time()
+        try:
+            reply = await _call_llm(
+                provider=provider,
+                model=model,
+                prompt=prompt,
+                memory_service=memory_service,
+                timeout=deadline - loop.time(),
+                reasoning_effort=reasoning_effort,
+            )
+        except Exception as exc:
+            if meter is not None:
+                meter.record(_attempt_of(loop.time() - began, None, type(exc).__name__))
+            raise
+        if meter is not None:
+            meter.record(_attempt_of(loop.time() - began, reply.usage, None))
+        return reply
 
     def retry_delay(exc: BaseException, failed_attempts: int) -> float | None:
         wait = transient_upstream_delay(
@@ -1400,9 +1491,17 @@ async def _call_llm_with_retries(
             return None
         return wait
 
-    return await call_with_retries(
-        attempt, max_attempts=max_attempts, retry_delay=retry_delay,
-    )
+    if meter is None:
+        return await call_with_retries(
+            attempt, max_attempts=max_attempts, retry_delay=retry_delay,
+        )
+    meter.start(budget_seconds)
+    try:
+        return await call_with_retries(
+            attempt, max_attempts=max_attempts, retry_delay=retry_delay,
+        )
+    finally:
+        meter.finish()
 
 
 ROUTE_PROBE_PROMPT = 'Route probe: answer with any JSON object.'

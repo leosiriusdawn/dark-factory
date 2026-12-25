@@ -8,8 +8,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
-from escalation import archive
-from escalation.models import Escalation
+from shared import escalation_layout
+
+from escalation.models import Escalation, UnknownEscalationValue
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,8 @@ logger = logging.getLogger(__name__)
 def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
     """Yield every ``esc-*.json`` path under *escalations_dir* and its archive subtree.
 
-    The queue root is scanned first, then ``archive.ARCHIVE_SUBDIR`` recursively.
+    The queue root is scanned first, then ``shared.escalation_layout.ARCHIVE_SUBDIR``
+    recursively.
     Paths are deduplicated by stem: a root copy wins over any archive copy of
     the same id, and an id present under several dated archive subdirs is
     yielded once.  A missing or non-directory *escalations_dir* yields nothing.
@@ -32,7 +34,7 @@ def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
         seen.add(path.stem)
         yield path
 
-    archive_root = escalations_dir / archive.ARCHIVE_SUBDIR
+    archive_root = escalations_dir / escalation_layout.ARCHIVE_SUBDIR
     if archive_root.exists():
         for path in archive_root.rglob('esc-*.json'):
             if path.stem not in seen:
@@ -40,11 +42,26 @@ def iter_all_escalation_paths(escalations_dir: Path) -> Iterator[Path]:
                 yield path
 
 
-#: Default parse-failure tuple for :func:`read_escalation_for_scan`.  Deliberately
-#: NOT widened to bare ``ValueError``: a validation ``ValueError`` raised by
-#: ``Escalation.from_json`` must still surface to a queue caller.  Callers that
-#: must survive any malformed file pass their own wider tuple.
-_SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (json.JSONDecodeError, KeyError, TypeError)
+#: Default parse-failure tuple for :func:`read_escalation_for_scan`.
+#: UnknownEscalationValue (a closed field outside its vocabulary, or malformed
+#: evidence) is a per-record content fault, so a scan skips that one file.  Still
+#: deliberately NOT widened to bare ``ValueError``: any other validation
+#: ``ValueError`` raised by ``Escalation.from_json`` must surface to a queue
+#: caller.  Callers that must survive any malformed file pass
+#: :data:`TOLERANT_PARSE_ERRORS`.
+_SCAN_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    json.JSONDecodeError, KeyError, TypeError, UnknownEscalationValue,
+)
+
+#: The parse-failure tuple of a reader that must survive any malformed record
+#: file by skipping it: the startup sweep's passes and the archive prune.  Bare
+#: ``ValueError`` covers every validation failure of ``Escalation.from_json``
+#: and, as its subclass, the ``UnicodeDecodeError`` of an undecodable file.
+#: Defined once so those readers cannot drift apart; a reader that must let a
+#: validation fault surface keeps the default tuple instead.
+TOLERANT_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    json.JSONDecodeError, KeyError, TypeError, ValueError,
+)
 
 
 #: The closed set of outcomes :func:`read_escalation_for_scan` reports.  A

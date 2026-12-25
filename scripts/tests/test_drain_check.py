@@ -1,5 +1,6 @@
-"""Tests for scripts/drain_check.py — the STDLIB-ONLY reader of α's (task
-2395) per-unit merge-idle heartbeat, consumed by γ's drain gate in
+"""Tests for scripts/drain_check.py — the reader of α's (task 2395) per-unit
+merge-idle heartbeat (stdlib plus the stdlib shared leaves, no orchestrator
+import), consumed by γ's drain gate in
 restart-all-orchestrators.sh (task 2397).
 
 step-1: pure classify(heartbeat, now, fresh_window) taxonomy -- idle / busy
@@ -13,9 +14,12 @@ import subprocess
 import time
 from pathlib import Path
 
+import drain_check
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
-from drain_check import classify, heartbeat_path, resolve_fleet_dir
+from drain_check import classify, heartbeat_path
+
+from shared import fleet_coordination
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -97,40 +101,12 @@ def test_exactly_at_fresh_window_boundary_is_still_fresh():
 
 
 # ---------------------------------------------------------------------------
-# step-3: resolve_fleet_dir / heartbeat_path / drift-vs-α test
+# step-3: heartbeat_path
 # ---------------------------------------------------------------------------
-
-def test_resolve_fleet_dir_honours_env_override():
-    env = {"ORCH_FLEET_DIR": "/tmp/some-fleet-dir"}
-    assert resolve_fleet_dir(env) == Path("/tmp/some-fleet-dir")
-
-
-def test_resolve_fleet_dir_falls_back_to_default_when_unset():
-    assert resolve_fleet_dir({}) == drain_check_default_fleet_dir()
-
-
-def test_resolve_fleet_dir_falls_back_to_default_when_empty():
-    assert resolve_fleet_dir({"ORCH_FLEET_DIR": ""}) == drain_check_default_fleet_dir()
-
 
 def test_heartbeat_path_joins_fleet_dir_and_unit_json():
     fleet_dir = Path("/tmp/some-fleet-dir")
     assert heartbeat_path(fleet_dir, UNIT) == fleet_dir / f"{UNIT}.json"
-
-
-def drain_check_default_fleet_dir():
-    from drain_check import DEFAULT_FLEET_DIR
-
-    return DEFAULT_FLEET_DIR
-
-
-def test_default_fleet_dir_matches_orchestrator_fleet_heartbeat():
-    """DRIFT GUARD: the stdlib-only mirror in drain_check.py must never
-    silently diverge from α's canonical DEFAULT_FLEET_DIR."""
-    import drain_check
-    import orchestrator.fleet_heartbeat as fleet_heartbeat
-
-    assert drain_check.DEFAULT_FLEET_DIR == fleet_heartbeat.DEFAULT_FLEET_DIR
 
 
 def test_classify_reads_the_orchestrators_own_drain_heartbeat():
@@ -327,8 +303,8 @@ def test_cli_now_defaults_to_current_time_when_omitted(tmp_path):
     assert idle_result.stdout.strip() == "idle"
 
 
-def test_cli_fleet_dir_defaults_via_resolve_fleet_dir(tmp_path):
-    """Omitting --fleet-dir falls back to resolve_fleet_dir() -- honouring
+def test_cli_fleet_dir_defaults_to_orch_fleet_dir(tmp_path):
+    """Omitting --fleet-dir resolves C1's HEARTBEAT_DIR -- honouring
     ORCH_FLEET_DIR from the environment."""
     _write_raw_heartbeat(tmp_path, UNIT, merge_idle=True, ts_epoch=NOW)
 
@@ -342,6 +318,31 @@ def test_cli_fleet_dir_defaults_via_resolve_fleet_dir(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.stdout.strip() == "idle"
 
+
+def test_cli_with_an_explicit_fleet_dir_never_resolves_the_default(
+    tmp_path, monkeypatch, capsys,
+):
+    """The restart script always passes --fleet-dir and reads any drain_check
+    failure as 'absent', so a failing default probe must not run when the
+    directory is given."""
+    def _refuse(*_args, **_kwargs):
+        raise RuntimeError("the default fleet dir was resolved")
+
+    monkeypatch.delenv("ORCH_FLEET_DIR", raising=False)
+    monkeypatch.setattr(fleet_coordination, "fleet_home", _refuse)
+    with pytest.raises(RuntimeError, match="the default fleet dir was resolved"):
+        fleet_coordination.resolve(fleet_coordination.HEARTBEAT_DIR)
+    _write_raw_heartbeat(tmp_path, UNIT, merge_idle=False, ts_epoch=NOW)
+
+    rc = drain_check.main([
+        "--unit", UNIT,
+        "--fleet-dir", str(tmp_path),
+        "--fresh-window", str(FRESH_WINDOW),
+        "--now", str(NOW),
+    ])
+
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "busy"
 
 # ---------------------------------------------------------------------------
 # task 5371: classify under a drain request -- verifying / overdue / refused.

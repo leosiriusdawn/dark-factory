@@ -11,17 +11,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pydantic
 import pytest
-from _usage_gate_test_helpers import make_gate, ok_result, scripted_invoke
+from _usage_gate_seam import reset_ahead
+from _usage_gate_test_helpers import (
+    cap_banner,
+    cap_result,
+    make_gate,
+    ok_result,
+    park_records,
+    scripted_invoke,
+)
 
+from shared.account_state import AccountPhase
 from shared.cli_invoke import invoke_with_cap_retry
 from shared.config_models import UsageCapConfig
-from shared.invocation_outcome import CapHit
+from shared.testing import drive_to
 
 pytestmark = pytest.mark.medium
 
@@ -29,21 +37,9 @@ _SERVED_WITHIN_SECS = 5.0
 _STILL_BLOCKED_AFTER_SECS = 0.1
 
 
-def _an_hour_from_now() -> datetime:
-    return datetime.now(UTC) + timedelta(hours=1)
-
-
-def _a_minute_ago() -> datetime:
-    return datetime.now(UTC) - timedelta(minutes=1)
-
-
-def _cap_hit(resets_at: datetime) -> CapHit:
-    return CapHit(resets_at=resets_at, reason='usage limit reached')
-
-
-async def _report_cap(gate, resets_at: datetime) -> None:
-    async with gate.invoke_slot() as slot:
-        slot.report(_cap_hit(resets_at))
+def _an_hour_cap():
+    """A failed result whose banner caps the account for an hour."""
+    return cap_result(cap_banner(timedelta(hours=1)))
 
 
 async def _eventually(predicate) -> None:
@@ -86,9 +82,9 @@ async def test_a_long_running_probe_holder_does_not_starve_a_second_caller_after
 
     watcher = None
     try:
-        await _report_cap(gate, _an_hour_from_now())
-        await _report_cap(gate, _a_minute_ago())
-        await _eventually(lambda: gate.capped_account_names == ('max-a',))
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=1)))
+        drive_to(gate, 'max-c', AccountPhase.PROBING)
+        assert gate.capped_account_names == ('max-a',), gate.capped_account_names
 
         watcher = asyncio.create_task(
             invoke_with_cap_retry(
@@ -129,14 +125,14 @@ async def test_a_long_running_probe_holder_does_not_starve_a_second_caller_after
 async def test_a_verdict_reported_after_the_hold_expired_still_caps_the_account():
     gate = make_gate(['max-a'], probe_slot_hold_secs=0.05)
     try:
-        await _report_cap(gate, _a_minute_ago())
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
         async with gate.invoke_slot() as holder:
             second = await asyncio.wait_for(
                 gate.before_invoke(), timeout=_SERVED_WITHIN_SECS,
             )
             assert second is not None and second.name == 'max-a'
 
-            holder.report(_cap_hit(_an_hour_from_now()))
+            holder.observe(_an_hour_cap())
 
         assert gate.capped_account_names == ('max-a',)
     finally:
@@ -147,13 +143,13 @@ async def test_the_probe_slot_still_blocks_a_second_caller_inside_the_hold():
     gate = make_gate(['max-a'], probe_slot_hold_secs=60)
     second = None
     try:
-        await _report_cap(gate, _a_minute_ago())
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
         async with gate.invoke_slot() as holder:
             second = asyncio.create_task(gate.before_invoke())
             await asyncio.sleep(_STILL_BLOCKED_AFTER_SECS)
             assert not second.done()
 
-            holder.report(_cap_hit(_an_hour_from_now()))
+            holder.observe(_an_hour_cap())
 
         assert gate.capped_account_names == ('max-a',)
         await asyncio.sleep(_STILL_BLOCKED_AFTER_SECS)
@@ -181,9 +177,9 @@ async def test_a_confirm_inside_the_hold_is_never_overridden_by_it():
     gate = make_gate(['max-a'], probe_slot_hold_secs=hold_secs)
     try:
         with _recorded_loop_errors() as loop_errors:
-            await _report_cap(gate, _a_minute_ago())
+            drive_to(gate, 'max-a', AccountPhase.PROBING)
             async with gate.invoke_slot() as holder:
-                holder.confirm()
+                holder.observe(ok_result())
             lease = await asyncio.wait_for(
                 gate.before_invoke(), timeout=_SERVED_WITHIN_SECS,
             )
@@ -202,9 +198,9 @@ async def test_a_cap_verdict_inside_the_hold_is_never_overridden_by_it():
     gate = make_gate(['max-a'], probe_slot_hold_secs=hold_secs)
     try:
         with _recorded_loop_errors() as loop_errors:
-            await _report_cap(gate, _a_minute_ago())
+            drive_to(gate, 'max-a', AccountPhase.PROBING)
             async with gate.invoke_slot() as holder:
-                holder.report(_cap_hit(_an_hour_from_now()))
+                holder.observe(_an_hour_cap())
 
             await asyncio.sleep(hold_secs * 3)
 
@@ -214,29 +210,17 @@ async def test_a_cap_verdict_inside_the_hold_is_never_overridden_by_it():
         await gate.shutdown()
 
 
-def _park_payloads(caplog) -> list[dict]:
-    payloads = []
-    for record in caplog.records:
-        try:
-            payload = json.loads(record.getMessage())
-        except ValueError:
-            continue
-        if isinstance(payload, dict) and payload.get('event') == 'all_capped_park':
-            payloads.append(payload)
-    return payloads
-
-
 async def test_a_park_behind_a_held_claim_names_the_account_awaiting_its_verdict(caplog):
     caplog.set_level(logging.WARNING, logger='shared.usage_gate')
     gate = make_gate(['max-a'], probe_slot_hold_secs=60)
     parked = None
     try:
-        await _report_cap(gate, _a_minute_ago())
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
         async with gate.invoke_slot():
             parked = asyncio.create_task(gate.before_invoke())
-            await _eventually(lambda: _park_payloads(caplog))
+            await _eventually(lambda: park_records(caplog))
 
-        payload = _park_payloads(caplog)[0]
+        _, payload = park_records(caplog)[0]
         assert payload['probe_in_flight_accounts'] == ['max-a'], payload
         assert payload['capped_accounts'] == [], payload
     finally:
@@ -249,7 +233,7 @@ async def test_shutdown_disarms_a_pending_hold():
     hold_secs = 0.05
     gate = make_gate(['max-a'], probe_slot_hold_secs=hold_secs)
     try:
-        await _report_cap(gate, _a_minute_ago())
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
         async with gate.invoke_slot():
             await gate.shutdown()
             await asyncio.sleep(hold_secs * 3)

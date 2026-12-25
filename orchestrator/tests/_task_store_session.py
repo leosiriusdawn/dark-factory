@@ -8,7 +8,9 @@ its next tick what the previous one wrote. A ``done`` write for a task named in
 payload ``tool_rejection.parse_rejection`` parses into a
 ``DoneGateRejection``; the row is left unchanged. An ``update_task`` for a task
 named in ``refuse_metadata_for`` is answered with a structured validation
-refusal and also leaves the row unchanged. ``find_tasks_by_metadata`` answers a
+refusal and also leaves the row unchanged. ``update_task`` also enforces
+fused-memory's passthrough-only write-authority floor via
+``_write_authority_floor.py``. ``find_tasks_by_metadata`` answers a
 presence lookup (no ``value``) from the same table, one page, with each row's
 ``matched_value`` when ``include_value`` is set.
 
@@ -30,6 +32,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable
 
 from _scheduler_pass_scenario import TaskStoreMcpSession
+from _write_authority_floor import write_authority_rejection
 
 #: The lease fields ``set_task_claimant`` writes; each is applied only when sent.
 _CLAIMANT_FIELDS = ('claimant_run_id', 'heartbeat_at')
@@ -123,6 +126,9 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         patch = json.loads(incoming) if isinstance(incoming, str) else dict(incoming)
         mode = arguments.get('metadata_mode', 'merge')
         current = self._table[task_id].get('metadata') or {}
+        rejection = write_authority_rejection(task_id, current, patch, mode)
+        if rejection is not None:
+            return self._envelope(json.dumps(rejection))
         if mode == 'merge':
             merged = {**current, **patch}
         elif mode == 'replace':

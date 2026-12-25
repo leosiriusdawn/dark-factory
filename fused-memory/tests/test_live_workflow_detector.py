@@ -31,9 +31,9 @@ from fused_memory.services.live_workflow_detector import (
     corroboration_for_task,
     corroboration_verdict,
     detect_live_workflow,
+    external_dependency_ids,
     has_live_workflow_corroboration,
     is_corroboration_gated,
-    is_pure_gate_metadata,
     is_unclaimed_awaiting_dependency,
     is_workflow_live_for_task,
     read_corroboration_inputs,
@@ -853,82 +853,6 @@ class TestBlockedNormalOrchestratorSuppression:
 
 
 # ---------------------------------------------------------------------------
-# Pure-gate metadata classifier (task 3751)
-# ---------------------------------------------------------------------------
-
-
-class TestIsPureGateMetadata:
-    """is_pure_gate_metadata identifies the DeterministicRunner PURE-GATE shape.
-
-    A pure gate is `always_escalates` truthy AND `before_done` absent/falsy — the
-    same two metadata fields DeterministicRunner itself branches on. Its whole
-    execution is "file one born-at-L2 escalation, stamp metadata.gate_escalated_at,
-    set status blocked": no script, no systemd, no git_ops. A truthy `before_done`
-    DISQUALIFIES the shape because that path runs a blocking deploy/predicate
-    script while the task's status is still 'pending'.
-
-    Fail-safe direction: only POSITIVE evidence of the shape returns True. Any
-    non-Mapping input (None, a string, an int, a list) returns False, so an
-    absent/unparseable metadata blob leaves the task live.
-    """
-
-    def test_always_escalates_alone_is_a_pure_gate(self):
-        """`always_escalates` truthy with `before_done` absent entirely => True.
-
-        This is dark_factory task 3845's exact metadata shape (verified by a
-        direct get_task read): no `before_done` key at all.
-        """
-        assert is_pure_gate_metadata({'always_escalates': True}) is True
-
-    def test_explicit_none_before_done_is_a_pure_gate(self):
-        """An explicit `before_done: None` is equivalent to the key being absent."""
-        assert is_pure_gate_metadata({'always_escalates': True, 'before_done': None}) is True
-
-    def test_truthy_before_done_disqualifies(self):
-        """A before_done deploy/predicate task is NOT a pure gate.
-
-        `Harness._run_deterministic_slot` never flips the task to 'in-progress',
-        so such a task stays 'pending' for the entire duration of a blocking
-        script run — recon must not treat it as provably-idle.
-        """
-        metadata = {
-            'always_escalates': True,
-            'before_done': {'kind': 'predicate', 'script': 'x.sh'},
-        }
-        assert is_pure_gate_metadata(metadata) is False
-
-    @pytest.mark.parametrize(
-        'metadata',
-        [
-            {'always_escalates': False},
-            {},
-            {'task_kind': 'deterministic'},
-        ],
-        ids=['always_escalates_false', 'empty', 'task_kind_only'],
-    )
-    def test_missing_or_falsy_always_escalates_is_not_a_pure_gate(self, metadata):
-        """Without truthy `always_escalates` there is no positive evidence of the shape."""
-        assert is_pure_gate_metadata(metadata) is False
-
-    @pytest.mark.parametrize(
-        'metadata',
-        [None, 'not-a-dict', 42, []],
-        ids=['none', 'str', 'int', 'list'],
-    )
-    def test_non_mapping_input_is_not_a_pure_gate(self, metadata):
-        """Fail-safe toward live: anything that is not a Mapping returns False."""
-        assert is_pure_gate_metadata(metadata) is False
-
-    def test_truthiness_not_identity(self):
-        """A truthy-but-not-`True` value still qualifies.
-
-        Task metadata round-trips through JSON, so the classifier must use
-        truthiness rather than `is True`.
-        """
-        assert is_pure_gate_metadata({'always_escalates': 'true'}) is True
-
-
-# ---------------------------------------------------------------------------
 # Pending-deterministic pure-gate orchestrator_live suppression (task 3751)
 # ---------------------------------------------------------------------------
 
@@ -1197,6 +1121,78 @@ class TestIsUnclaimedAwaitingDependency:
         assert is_unclaimed_awaiting_dependency(task, {'9739': 'pending'}) == (
             not carries_claimant({'claimant_run_id': claimant})
         )
+
+
+def _externally_awaiting_task(**overrides: object) -> dict:
+    """An unclaimed pending normal task held only by cross-project dep reify:5613 (task 8599)."""
+    fields: dict = {
+        'dependencies': [],
+        'metadata': {'task_kind': 'normal', 'external_deps': ['reify:5613']},
+    }
+    fields.update(overrides)
+    return _awaiting_task(**fields)
+
+
+class TestIsUnclaimedAwaitingExternalDependency:
+    """The external arm of is_unclaimed_awaiting_dependency (task 8599): a
+    metadata.external_deps key, verbatim 'project:id', checked against the same
+    UNMET_DEPENDENCY_STATUSES and behind the same unclaimed check as local deps."""
+
+    @pytest.mark.parametrize('dep_status', ['pending', 'in-progress', 'blocked'])
+    def test_unmet_external_dep_is_awaiting(self, dep_status):
+        task = _externally_awaiting_task()
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': dep_status}) is True
+
+    @pytest.mark.parametrize(
+        'dep_status',
+        ['done', 'cancelled', 'merge-deferred', 'unknown_project', 'unknown_task', 'malformed'],
+    )
+    def test_no_positive_evidence_is_not_awaiting(self, dep_status):
+        task = _externally_awaiting_task()
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': dep_status}) is False
+
+    def test_external_dep_absent_from_status_map_is_not_evidence(self):
+        assert is_unclaimed_awaiting_dependency(_externally_awaiting_task(), {}) is False
+
+    def test_json_string_metadata_is_read(self):
+        task = _externally_awaiting_task(
+            metadata=json.dumps({'task_kind': 'normal', 'external_deps': ['reify:5613']}),
+        )
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': 'pending'}) is True
+
+    def test_satisfied_local_dep_with_unmet_external_dep_is_awaiting(self):
+        task = _externally_awaiting_task(dependencies=[9739])
+        statuses = {'9739': 'done', 'reify:5613': 'pending'}
+        assert is_unclaimed_awaiting_dependency(task, statuses) is True
+
+    @pytest.mark.parametrize(
+        'overrides',
+        [{'claimant_run_id': 'run-x/y/pid=1'}, {'heartbeat_at': '2026-11-04T10:00:00+00:00'}],
+        ids=['claimant', 'heartbeat'],
+    )
+    def test_external_arm_does_not_bypass_the_unclaimed_check(self, overrides):
+        task = _externally_awaiting_task(**overrides)
+        assert is_unclaimed_awaiting_dependency(task, {'reify:5613': 'pending'}) is False
+
+
+class TestExternalDependencyIds:
+    """external_dependency_ids reads metadata.external_deps with the scheduler's parser."""
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{'external_deps': ['reify:5613']}, json.dumps({'external_deps': ['reify:5613']})],
+        ids=['dict', 'json_string'],
+    )
+    def test_reads_external_deps(self, metadata):
+        assert external_dependency_ids({'metadata': metadata}) == ['reify:5613']
+
+    @pytest.mark.parametrize(
+        'task',
+        [{}, {'metadata': None}, {'metadata': 'garbage{'}, {'metadata': {'external_deps': 'x'}}],
+        ids=['absent', 'none', 'unparseable', 'wrong_shape'],
+    )
+    def test_absent_or_malformed_metadata_reads_empty(self, task):
+        assert external_dependency_ids(task) == []
 
 
 # ---------------------------------------------------------------------------

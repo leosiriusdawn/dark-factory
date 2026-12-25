@@ -26,6 +26,13 @@ import pytest
 import pytest_asyncio
 from _named_project_root import named_project_root
 from _run_slot_driver import SlotRun, build_slot_harness, run_slot_with
+from _shadow_coordinator_doubles import (
+    CoordinatorRig,
+    FilingEscalator,
+    build_coordinator,
+    seed_cell,
+    shadow_config,
+)
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.task_read import TaskFound
@@ -34,7 +41,7 @@ from shared.usage_gate import UsageGate
 from orchestrator import harness as harness_mod
 from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness, task_report_from_run
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_reports import TaskReport
@@ -150,20 +157,21 @@ def _recording_coordinator() -> MagicMock:
 
 
 class TestTaskReportFromRun:
-    def _metrics(self) -> WorkflowMetrics:
+    def _metrics(self, **steward: Any) -> WorkflowMetrics:
         return WorkflowMetrics(
             total_cost_usd=1.25, total_duration_ms=4321, agent_invocations=6,
-            execute_iterations=3, verify_attempts=2,
+            execute_iterations=3, verify_attempts=2, **steward,
         )
 
     def test_a_done_run(self):
         terminal = TerminalReport(
             outcome=WorkflowOutcome.DONE, reason='', phase=WorkflowState.DONE, detail='',
-            category=None, merge_sha='m' * 40,
+            category=None,
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 2, 0.5, 1,
+            _assignment(), terminal,
+            self._metrics(steward_invocations=1, steward_cost_usd=0.5), 2,
             block_reason='', completed_at=_COMPLETED_AT,
         )
 
@@ -173,7 +181,7 @@ class TestTaskReportFromRun:
             verify_attempts=2, review_cycles=2, steward_cost_usd=0.5, steward_invocations=1,
             completed_at=_COMPLETED_AT, block_reason='', block_detail='', block_phase='',
             block_category='', counts_against_requeue_cap=True, api_error_status=None,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha='m' * 40,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
     def test_a_blocked_run_names_the_phase_it_blocked_from(self):
@@ -185,7 +193,7 @@ class TestTaskReportFromRun:
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 0, 0.0, 0,
+            _assignment(), terminal, self._metrics(), 0,
             block_reason='hard_cancel: drain', completed_at=_COMPLETED_AT,
         )
 
@@ -196,7 +204,7 @@ class TestTaskReportFromRun:
             completed_at=_COMPLETED_AT, block_reason='hard_cancel: drain',
             block_detail='3 tests failed', block_phase='verify', block_category='task_failure',
             counts_against_requeue_cap=False, api_error_status=429,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha=None,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
 
@@ -491,3 +499,93 @@ class TestARunEndSettlesNothing:
         cell = await self._end_a_run(run_harness, run_store, AsyncMock(return_value=blocked))
 
         assert self._row(run_store, cell).state is ShadowCellState.AWAITING_REFERENCE
+
+
+class _StopComposition(Exception):
+    """Raised by the create_server stub once the harness's queue has its callbacks."""
+
+
+@pytest.mark.asyncio
+class TestStormResolutionReachesTheCoordinator:
+    """Resolving the storm L1 on the harness's own queue lifts the live coordinator's pause (task 7528)."""
+
+    @pytest_asyncio.fixture
+    async def wired(
+        self, run_harness, run_store, costs, tmp_path, monkeypatch,
+    ) -> tuple[EscalationQueue, CoordinatorRig]:
+        captured: list[EscalationQueue] = []
+        rigs: list[CoordinatorRig] = []
+
+        def stop_at_create_server(queue: EscalationQueue, *_args: Any, **_kwargs: Any) -> Any:
+            captured.append(queue)
+            raise _StopComposition
+
+        monkeypatch.setattr(harness_mod, 'create_server', stop_at_create_server)
+        with pytest.raises(_StopComposition):
+            await _managed(run_harness, 'escalation-server').start()
+        [queue] = captured
+
+        def build(*_args: Any, **kwargs: Any) -> ShadowCoordinator:
+            rig = build_coordinator(
+                tmp_path, costs,
+                store=run_store,
+                escalator=FilingEscalator(kwargs['escalation_queue']),
+                config=shadow_config(daily_budget_usd=1.0),
+            )
+            rigs.append(rig)
+            return rig.coordinator
+
+        monkeypatch.setattr(harness_mod, 'build_shadow_coordinator', build)
+        await _managed(run_harness, 'shadow-eval').start()
+        [rig] = rigs
+        assert run_harness.shadow_coordinator is rig.coordinator
+        return queue, rig
+
+    @staticmethod
+    async def _trip_the_budget(queue: EscalationQueue, rig: CoordinatorRig) -> str:
+        """Seed an over-budget cell and expire, both on the rig's own clock, so the budget trips."""
+        seed_cell(rig, ShadowCellState.AWAITING_REFERENCE, task_id='over-budget', cost_usd=1.2)
+        await rig.coordinator.expire(rig.clock.now())
+        [filed] = queue.get_pending()
+        assert rig.store.get_shadow_storm(_PROJECT).paused is True
+        return filed.id
+
+    async def test_a_resume_lifts_the_live_pause_and_repends_no_task(
+        self, run_harness, run_store, wired,
+    ):
+        queue, rig = wired
+        coordinator = rig.coordinator
+        filed_id = await self._trip_the_budget(queue, rig)
+        rig.clock.advance(timedelta(minutes=5))
+
+        queue.resolve(
+            filed_id, 'resume the campaign', resolved_by='interactive', resolution_action='resume',
+        )
+        await asyncio.gather(*run_harness._background_tasks)
+
+        assert run_store.get_shadow_storm(_PROJECT).paused is False
+        assert coordinator.storm_state().paused is False
+        events = run_harness.event_store.fetch_events_by_type_all_runs(EventType.shadow_storm_resumed)
+        assert len(events) == 1
+        run_harness.scheduler.set_task_status.assert_not_awaited()
+
+    async def test_a_close_only_keeps_the_pause_and_the_record_says_so(
+        self, run_harness, run_store, wired,
+    ):
+        queue, rig = wired
+        filed_id = await self._trip_the_budget(queue, rig)
+        ruling = 'end the campaign'
+
+        queue.resolve(
+            filed_id, ruling, dismiss=True,
+            resolved_by='interactive', resolution_action='close_only',
+        )
+        await asyncio.gather(*run_harness._background_tasks)
+
+        assert run_store.get_shadow_storm(_PROJECT).paused is True
+        run_harness.scheduler.set_task_status.assert_not_awaited()
+        record = queue.get(filed_id)
+        assert record is not None and record.resolution is not None
+        noted = record.resolution.removeprefix(ruling)
+        assert noted != record.resolution and noted.strip()
+        assert repr('close_only') in noted

@@ -30,7 +30,7 @@ from orchestrator.evals import configs as configs_module
 from orchestrator.evals import zai_probe
 from orchestrator.evals.results import EvalResult
 
-_GLM_NAMES = ('glm-5.3-endpoint', 'glm-5.3-flash-endpoint')
+_GLM_NAMES = ('glm-5.4-endpoint', 'glm-5.3-flash-endpoint')
 _PROBE = ('probe',)
 
 
@@ -70,7 +70,7 @@ class _Invocation:
 _ZAI_INVOCATIONS = {
     'eval': _Invocation(
         lambda p: [
-            'eval', '--task', str(p.task), '--config-name', 'glm-5.3-endpoint',
+            'eval', '--task', str(p.task), '--config-name', 'glm-5.4-endpoint',
             '--config', str(p.config),
         ],
         'run_eval', stage_result=_one_result,
@@ -84,11 +84,11 @@ _ZAI_INVOCATIONS = {
     ),
     'eval-ofat': _Invocation(
         lambda p: ['eval-ofat', '--config', str(p.config), '--tasks-dir', str(p.tasks_dir)],
-        'run_ofat_stage', ofat_additions=('glm-5.3-endpoint',),
+        'run_ofat_stage', ofat_additions=('glm-5.4-endpoint',),
     ),
     'eval-matrix': _Invocation(
         lambda p: ['eval-matrix', '--config', str(p.config), '--tasks-dir', str(p.tasks_dir)],
-        'run_matrix_stage', ofat_additions=('glm-5.3-endpoint',),
+        'run_matrix_stage', ofat_additions=('glm-5.4-endpoint',),
     ),
 }
 

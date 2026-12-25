@@ -12,8 +12,9 @@ record. Consumers:
   * ``tests/scripts/test_module_verify_budgets.py::test_module_carries_its_own_measured_verify_budget``,
     which reads ``RULED_BUDGET_CENSUS``
   * ``tests/scripts/test_fallback_verify_config.py::MEASURED_FLEET_SEGMENT_SECS``
-  * ``scripts/verify_budget_census.py::gate_floor_rule``, which reads
-    ``RULED_BUDGET_CENSUS`` to decide which modules the D17 floor applies to
+
+``scripts/verify_budget_census.py`` does not import this module: it cites
+``RULED_BUDGET_CENSUS`` by path, from ``scripts/verify_budget_policy.py``.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ class BudgetCensus(NamedTuple):
     here, and provably so. A 14-day window from 2026-09-14 reaches back to
     08-31 and straddles the retired 3-slot / 3600-ceiling regime, whose max was
     4991s -> a floor of 7500, which trips
-    ``tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING``
+    ``scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING``
     on evidence from a configuration that no longer exists. D17's rule says
     "under the PREVAILING config", so the window is
     ``intersection(trailing-14d, prevailing regime)`` and assertion (4) of
@@ -114,9 +115,10 @@ ORCHESTRATOR_BUDGET_CENSUS = BudgetCensus(
 )
 
 
-# The one home of WHICH modules ruling D17 holds to their census floor instead
-# of min_budget. Read by the budget gate's ruled-exception branch and by the
-# census report, which must agree on it.
+# The census record for each module in
+# scripts/verify_budget_policy.py::D17_CENSUS_MODULES, the modules ruling D17
+# holds to their census floor instead of min_budget. Read by the budget gate's
+# ruled-exception branch, which pins its keys equal to that set.
 RULED_BUDGET_CENSUS: Mapping[str, BudgetCensus] = MappingProxyType({
     'orchestrator': ORCHESTRATOR_BUDGET_CENSUS,
 })

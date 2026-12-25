@@ -4,7 +4,7 @@ This is the one place where the measurements and the per-site verdicts for the F
 
 Every figure below is dated. Each verdict gives its reason, so that it can be checked and proved wrong rather than taken on trust. Written by task 7794 (2026-11-14). The architect took the measurements. The implementer added the `GRAPH.RO_QUERY` row of the matrix.
 
-**Bottom line (2026-11-14): no site is reachable today, so there is nothing to fix in-tree.** Five fused-memory symbols, two committed scripts and three graphiti_core sites have the crashing shape. Each one is safe only because of where its values come from. The group_id sites stop being safe if a project whose id is a stopword is ever registered (see "The latent condition").
+**Bottom line (2026-11-14): no site is reachable today, so there is nothing to fix in-tree.** Five fused-memory symbols, two committed scripts and three graphiti_core sites have the crashing shape. Each one is safe only because of where its values come from. The group_id sites would stop being safe if a project whose id is a stopword were registered and provisioned; since task 10125 (2026-12) such a registration is refused rather than provisioned (see "The latent condition").
 
 ## The hazard
 
@@ -119,7 +119,7 @@ The scripts' edge-only sites are not affected: `score_overreach_composite.py`'s 
 
 ## The latent condition
 
-Every group_id site above becomes reachable if a project whose canonical id is a stopword is registered in `fused-memory/src/fused_memory/models/scope.py::configured_known_projects_map`. `GraphitiBackend._ensure_indices` would then provision stopword indices on a graph of that name, and every `[project_id]` list would hold a stopword. `fused-memory/src/fused_memory/utils/validation.py::validate_project_id` and `::canonicalize_project_id` accept `'a'`, `'it'` and `'no'`. The read tools have no registry gate, but an unregistered graph gets no indices, so reading one cannot crash. The architect filed follow-up ticket `tkt_0RWZYRKW8TXKT6CD2113N3QZER` to refuse such ids when a project is registered.
+Every group_id site above becomes reachable if a project whose canonical id is a stopword is registered in `fused-memory/src/fused_memory/models/scope.py::configured_known_projects_map`. `GraphitiBackend._ensure_indices` would then provision stopword indices on a graph of that name, and every `[project_id]` list would hold a stopword. `fused-memory/src/fused_memory/utils/validation.py::validate_project_id` and `::canonicalize_project_id` accept `'a'`, `'it'` and `'no'`. The read tools have no registry gate, but an unregistered graph gets no indices, so reading one cannot crash. Since task 10125 (2026-12) such ids are refused at two points. First, GraphitiBackend's provisioning registry drops a stopword id with an ERROR naming it and FalkorDB#3348 (`fused-memory/src/fused_memory/backends/graphiti_client.py::GraphitiBackend.__init__`, applying `fused-memory/src/fused_memory/backends/falkor_indices.py::reject_stopword_graph_name`), so that project's graph gets no indices and its reads cannot crash. Second, `GraphitiBackend.ensure_indices` raises `StopwordGraphNameError` before any I/O, which covers callers that bypass the registry.
 
 ## How to re-measure
 

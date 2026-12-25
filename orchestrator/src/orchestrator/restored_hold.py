@@ -1,5 +1,7 @@
-"""What owns a module-lock hold the Scheduler restored at start-up, and the claim taken over it.
+"""What owns a module-lock hold the Scheduler took for a task no workflow runs, and the claim taken over it.
 
+Such a hold is restored at start-up (a recovered merge request or a rejoin
+stamp owns it) or taken when a merge is submitted for the task (task 10214).
 The rule: a hold owned by a rejoin stamp waits for a start and for nothing
 else, so it keeps its keys but no one owns the task
 (OPERATIONS.md §"Restart rejoin").
@@ -18,6 +20,8 @@ from orchestrator.id_tie_break import id_tie_break
 class RestoredHoldKind(StrEnum):
     RECOVERED_REQUEST = 'recovered_request'
     """Owned by a recovered merge request still in the merge queue."""
+    SUBMITTED_REQUEST = 'submitted_request'
+    """Owned by a merge request submitted for a task no workflow held (task 10214)."""
     WAITING_FOR_START = 'waiting_for_start'
     """Owned by a rejoin stamp: it waits for the task's next start and for nothing else."""
 

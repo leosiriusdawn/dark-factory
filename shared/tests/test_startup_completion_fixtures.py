@@ -25,7 +25,7 @@ import pytest
 import startup_completion_fixtures as scf
 from _oauth_accounts import ALL_TOKEN_LETTERS, available_tokens
 
-from shared import cli_invoke
+from shared import transcript
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -841,18 +841,18 @@ class TestPredicateDiscrimination:
         config_dir, session_id = scf.materialize_config_dir(row, tmp_path)
         recorded = row['substrate_returns']
 
-        assert cli_invoke.transcript_exists(config_dir, session_id) is (
+        assert transcript.transcript_exists(config_dir, session_id) is (
             recorded['transcript_exists']
         ), f'{row["id"]}: transcript_exists differs from the recorded observation'
 
-        records = cli_invoke.read_transcript_records(config_dir, session_id)
+        records = transcript.read_transcript_records(config_dir, session_id)
         assert (records is None) is recorded['read_transcript_records_is_none'], (
             f'{row["id"]}: read_transcript_records None-ness differs'
         )
         assert (None if records is None else len(records)) == recorded['record_count'], (
             f'{row["id"]}: record_count differs'
         )
-        assert cli_invoke.count_transcript_turns(config_dir, session_id) == (
+        assert transcript.count_transcript_turns(config_dir, session_id) == (
             recorded['count_transcript_turns']
         ), f'{row["id"]}: count_transcript_turns differs'
 
@@ -902,7 +902,7 @@ class TestPredicateDiscrimination:
         # The tri-state contract C5's conservative degrade rests on: "cannot
         # locate/read the transcript" must never be folded into True or False.
         config_dir, session_id = scf.materialize_config_dir(row, tmp_path)
-        unreadable = cli_invoke.read_transcript_records(config_dir, session_id) is None
+        unreadable = transcript.read_transcript_records(config_dir, session_id) is None
         verdict = scf.evaluate_startup_completion_predicate(config_dir, session_id)
         if unreadable:
             assert verdict is None, (

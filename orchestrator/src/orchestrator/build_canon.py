@@ -7,11 +7,12 @@ import logging
 import os
 import secrets
 import shlex
-import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+from shared.python_env import without_python_env_selection
 
 from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.tree_removal import remove_tree
@@ -26,6 +27,7 @@ __all__ = [
     'agent_path',
     'resolve_leg_launcher_reaping_stamped',
     'session_bind_prefix',
+    'with_canon_path',
 ]
 
 logger = logging.getLogger(__name__)
@@ -45,7 +47,8 @@ class LegLauncher:
 
     @classmethod
     def through(cls, primitive: Path) -> LegLauncher:
-        return cls((sys.executable, '-I', str(primitive), 'exec', '--'))
+        """Through *primitive*, run by its own shebang: the project chooses its interpreter, not this process."""
+        return cls((str(primitive), 'exec', '--'))
 
     def shell_command(self, cmd: str, nice: Sequence[str]) -> str:
         """The verify leg's shell string: nice outermost, then the primitive, then bash."""
@@ -197,3 +200,13 @@ def agent_path(shim_dir: str, home: Path, rest: str) -> str | None:
     if not shim_dir:
         return None
     return os.pathsep.join([shim_dir, str(home / '.cargo' / 'bin'), *([rest] if rest else [])])
+
+
+def with_canon_path(canon: BuildCanonConfig, env: Mapping[str, str]) -> dict[str, str]:
+    """*env* with the canon agent PATH (agent_path) when shim_dir is set; a copy of *env* otherwise.
+
+    The rest of PATH is env's own, else this process's without its Python env selection.
+    """
+    rest = env.get('PATH') or without_python_env_selection(os.environ).get('PATH', '')
+    path = agent_path(canon.shim_dir, Path.home(), rest)
+    return dict(env) if path is None else {**env, 'PATH': path}

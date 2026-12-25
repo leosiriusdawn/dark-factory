@@ -1,5 +1,11 @@
 """Tests for usage cap detection and gate lifecycle.
 
+Every gate here is built by ``_orch_helpers.build_usage_gate`` and moved only
+through its public calls: ``try_lease`` / ``before_invoke`` leases, a verdict
+observed on an ``InvokeSlot``, ``shared.testing.drive_to`` and
+``reopen_expired_caps(now=...)`` standing in for the clock. Per-account state is
+read with ``shared.testing.snapshot_of``.
+
 Reset-time parsing is NOT here: task 4357 retired usage_gate.py's
 `_parse_resets_at` fork and the orchestrator re-export that kept it importable,
 so that coverage lives with the single surviving copy, in
@@ -10,13 +16,29 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import build_usage_gate
+from shared.account_state import AccountLease, AccountPhase, PoolFrozen, SessionBudgetExhausted
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.usage_gate import SessionBudgetExhausted, UsageGate
+from shared.testing import (
+    TaskWatch,
+    drive_to,
+    let_tasks_run,
+    observe_alone,
+    pass_a_clock_tick,
+    snapshot_of,
+)
+from shared.usage_gate import (
+    AccountVerdict,
+    InvokeSlot,
+    SlotAlreadySettled,
+    UsageGate,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -47,46 +69,79 @@ def _make_gate(
     )
 
 
-# --- Cap hit detection ---
+_CAP = "You've hit your usage limit"
+_CAP_UNTIL_NOW = f'{_CAP} · resets in 0m'
 
 
-class TestDetectCapHit:
-    def test_detects_hit_your_limit(self):
-        gate = _make_gate(num_accounts=1)
-        stderr = "You've hit your usage limit for Claude. Your usage resets in 3h."
-        assert gate.detect_cap_hit(stderr, '', oauth_token='token-a') is True
+def _future_minute(hours: int = 1) -> datetime:
+    """A whole-minute UTC instant *hours* from now: a reset drive_to accepts."""
+    return (datetime.now(UTC) + timedelta(hours=hours)).replace(second=0, microsecond=0)
 
-    def test_detects_youve_used(self):
-        gate = _make_gate(num_accounts=1)
-        result = "You've used all available tokens. Usage resets in 45m."
-        assert gate.detect_cap_hit('', result, oauth_token='token-a') is True
 
-    def test_extra_usage_phrases_are_cap_hits(self):
-        # "extra usage" patterns were re-added in 1e8a9b2dd0 after
+def _failed(stderr: str = '', output: str = '') -> AgentResult:
+    return AgentResult(success=False, output=output, stderr=stderr)
+
+
+async def _parked(task: asyncio.Task) -> bool:
+    """Whether *task* is still waiting once every runnable task has reached its next wait."""
+    await let_tasks_run()
+    return not task.done()
+
+
+# --- Cap classification by observe ---
+
+
+class TestObserveClassifiesCaps:
+    @pytest.mark.parametrize(
+        ('stderr', 'output'),
+        [
+            pytest.param(f'{_CAP} for Claude. Your usage resets in 3h.', '', id='hit-your-limit'),
+            pytest.param('', "You've used all available tokens. Usage resets in 45m.", id='youve-used'),
+            pytest.param(
+                "You're out of extra usage for this period. Your plan resets in 1h.", '',
+                id='out-of-extra-usage',
+            ),
+            # "You're now using extra" is a cap: overage billing started.
+            pytest.param(
+                '', "You're now using extra usage credits. Your plan resets in 1h.",
+                id='now-using-extra',
+            ),
+            pytest.param("YOU'VE HIT YOUR usage limit resets in 3h", '', id='case-insensitive'),
+        ],
+    )
+    def test_a_cap_phrase_caps_the_leased_account(self, stderr: str, output: str):
+        # The "extra usage" phrases were re-added in 1e8a9b2dd0 after
         # "You're out of extra usage" was observed as a real cap signal.
         gate = _make_gate(num_accounts=1)
-        assert gate.detect_cap_hit(
-            "You're out of extra usage for this period. Your plan resets in 1h.", '', oauth_token='token-a'
-        ) is True
-        # "You're now using extra" is a CAP_HIT (overage billing started)
-        gate2 = _make_gate(num_accounts=1)
-        assert gate2.detect_cap_hit(
-            '', "You're now using extra usage credits. Your plan resets in 1h.", oauth_token='token-a'
-        ) is True
 
-    def test_detects_near_cap_close_to(self):
-        gate = _make_gate(num_accounts=1)
-        stderr = "You're close to your usage limit."
-        assert gate.detect_cap_hit(stderr, '', oauth_token='token-a') is True
+        decision = observe_alone(gate, 'max-a', _failed(stderr, output))
 
-    def test_no_false_positive_normal_output(self):
-        gate = _make_gate(num_accounts=1)
-        assert gate.detect_cap_hit('', 'Task completed successfully') is False
-        assert gate.detect_cap_hit('some warning', 'all good') is False
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert decision.account_name == 'max-a'
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.CAPPED
 
-    def test_case_insensitive(self):
+    def test_a_near_cap_warning_annotates_without_capping(self):
         gate = _make_gate(num_accounts=1)
-        assert gate.detect_cap_hit("YOU'VE HIT YOUR usage limit resets in 3h", '', oauth_token='token-a') is True
+
+        decision = observe_alone(gate, 'max-a', _failed("You're close to your usage limit."))
+
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
+        acct = snapshot_of(gate, 'max-a')
+        assert acct.near_cap is True
+        assert acct.phase is AccountPhase.AVAILABLE
+
+    @pytest.mark.parametrize(
+        ('stderr', 'output'),
+        [('', 'Task completed successfully'), ('some warning', 'all good')],
+    )
+    def test_normal_output_is_no_account_verdict(self, stderr: str, output: str):
+        gate = _make_gate(num_accounts=1)
+        before = gate.account_snapshot()
+
+        decision = observe_alone(gate, 'max-a', _failed(stderr, output))
+
+        assert decision.verdict is AccountVerdict.NOT_ACCOUNT
+        assert gate.account_snapshot() == before
 
 
 # --- Session budget ---
@@ -141,58 +196,50 @@ class TestGateLifecycle:
     async def test_starts_open(self):
         gate = _make_gate(num_accounts=1)
         assert not gate.is_paused
-        # before_invoke should return immediately
-        token = await asyncio.wait_for(gate.before_invoke(), timeout=0.1)
+        # park=False: a gate with nothing open raises rather than waiting.
+        token = await gate.before_invoke(park=False)
         assert token is not None
         assert token.token == 'token-a'
 
     @pytest.mark.asyncio
     async def test_capped_account_means_paused(self):
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         assert gate.is_paused
 
     @pytest.mark.asyncio
     async def test_uncap_unpauses(self):
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute())
         assert gate.is_paused
-        gate._accounts[0].capped = False
+        drive_to(gate, 'max-a', AccountPhase.AVAILABLE)
         assert not gate.is_paused
 
     @pytest.mark.asyncio
     async def test_before_invoke_blocks_when_all_capped(self):
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].capped = True
-        # resets_at in future — refresh won't uncap
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
+        # resets_at in future — the refresh before_invoke runs won't uncap
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute())
 
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(gate.before_invoke(), timeout=0.1)
+        waiter = asyncio.create_task(gate.before_invoke())
+        try:
+            assert await _parked(waiter)
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        with pytest.raises(PoolFrozen):
+            await gate.before_invoke(park=False)
 
     @pytest.mark.asyncio
     async def test_before_invoke_unblocks_on_uncap(self):
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].capped = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute())
+        waiter = asyncio.create_task(gate.before_invoke())
+        assert await _parked(waiter)
 
-        async def uncap_after_delay():
-            await asyncio.sleep(0.05)
-            gate._accounts[0].capped = False
-            gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.AVAILABLE)
 
-        # Bind so the finally below can reap it deterministically.
-        uncap_task = asyncio.create_task(uncap_after_delay())
-        try:
-            # Generous timeout: this asserts on the outcome (gate unblocks,
-            # leases token-a), not wall-clock timing, since the loop can be
-            # starved under xdist load — but stays well under the 60s
-            # global pytest-timeout, whose thread method kills the worker.
-            token = await asyncio.wait_for(gate.before_invoke(), timeout=5)
-        finally:
-            # return_exceptions=True: don't let driver cleanup mask a
-            # genuine TimeoutError raised above.
-            await asyncio.gather(uncap_task, return_exceptions=True)
+        token = await waiter
         assert token is not None
         assert token.token == 'token-a'
 
@@ -200,8 +247,8 @@ class TestGateLifecycle:
     async def test_pause_tracks_duration(self):
         gate = _make_gate(num_accounts=1)
         assert gate.total_pause_secs == 0.0
-        gate._pause_started_at = datetime.now(UTC)
-        await asyncio.sleep(0.05)
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        pass_a_clock_tick()  # the pause has a length
         assert gate.total_pause_secs > 0
 
     @pytest.mark.asyncio
@@ -214,8 +261,7 @@ class TestGateLifecycle:
 
     @pytest.mark.asyncio
     async def test_no_accounts_raises(self):
-        gate = _make_gate(num_accounts=1)
-        gate._accounts = []
+        gate = _make_gate(num_accounts=0)
         with pytest.raises(RuntimeError, match='No OAuth accounts'):
             await gate.before_invoke()
 
@@ -230,8 +276,7 @@ class TestStartupCheck:
         gate = _make_gate(num_accounts=2)
         await gate.check_at_startup()
         assert not gate.is_paused
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
+        assert gate.capped_account_names == ()
 
 
 # --- Multi-account before_invoke ---
@@ -248,7 +293,7 @@ class TestBeforeInvoke:
     @pytest.mark.asyncio
     async def test_returns_second_when_first_capped(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         token = await gate.before_invoke()
         assert token is not None
         assert token.token == 'token-b'
@@ -256,105 +301,77 @@ class TestBeforeInvoke:
     @pytest.mark.asyncio
     async def test_blocks_when_all_capped_then_resumes(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
-        gate._accounts[1].capped = True
-        gate._accounts[1].resets_at = datetime.now(UTC) + timedelta(hours=1)
+        # B resets first, so the clock that reopens it reopens nothing else.
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute(hours=2))
+        drive_to(gate, 'max-b', AccountPhase.CAPPED, resets_at=_future_minute(hours=1))
+        waiter = asyncio.create_task(gate.before_invoke())
+        assert await _parked(waiter)
 
-        async def uncap_after_delay():
-            await asyncio.sleep(0.05)
-            gate._accounts[1].capped = False
-            gate._open.set()
+        drive_to(gate, 'max-b', AccountPhase.AVAILABLE)
 
-        # Bind to a name (and await it below): a task with no strong
-        # reference can be garbage-collected mid-execution (see the asyncio
-        # docs on create_task), and awaiting it in `finally` reaps it
-        # deterministically so it can't outlive the test.
-        uncap_task = asyncio.create_task(uncap_after_delay())
-        try:
-            # The background task's 0.05s uncap delay can be pushed well past
-            # a tight ceiling when the event loop is starved under full-suite
-            # xdist load (14k+ tests, 16 workers) — this is not a correctness
-            # signal, just scheduling latency. Use a generous, load-tolerant
-            # budget so the assertion is effectively on the rotation OUTCOME
-            # (token-b) rather than wall-clock timing; it still raises
-            # TimeoutError (failing the test) if the background task's
-            # capped = False + _open.set() never runs. 5s is ~100x the 0.05s
-            # delay — load-tolerant while staying well clear of the 60s
-            # global pytest-timeout (orchestrator/pyproject.toml): that
-            # timeout's thread method os._exit()s the xdist worker on expiry
-            # rather than failing this test cleanly, so a ceiling closer to
-            # it would trade one flake class for a worse one. Matches the
-            # 5.0s precedent set for the same starved-loop rationale in
-            # fused-memory/tests/test_event_queue.py's _wait_for.
-            token = await asyncio.wait_for(gate.before_invoke(), timeout=5)
-        finally:
-            # return_exceptions=True: don't let driver cleanup mask a
-            # genuine TimeoutError/assertion failure raised above.
-            await asyncio.gather(uncap_task, return_exceptions=True)
-
+        token = await waiter
         assert token is not None
         assert token.token == 'token-b'
 
     @pytest.mark.asyncio
     async def test_refresh_uncaps_account_before_blocking(self):
-        """When all accounts are flagged as capped but one's reset time has
-        passed, before_invoke should uncap it via the time-based refresh."""
+        """When all accounts are capped but one's reset time has passed,
+        before_invoke reopens it via its own clock sweep instead of parking."""
         gate = _make_gate()
-        gate._accounts[0].capped = True
-        gate._accounts[0].pause_started_at = datetime.now(UTC)
-        gate._accounts[0].resets_at = datetime.now(UTC) - timedelta(hours=1)  # past
-        gate._accounts[1].capped = True
-        gate._accounts[1].resets_at = datetime.now(UTC) + timedelta(hours=1)  # future
+        # A's banner says it resets now, so by the time before_invoke sweeps
+        # the reset has passed; B's is an hour out.
+        assert observe_alone(gate, 'max-a', _failed(_CAP_UNTIL_NOW)).verdict is AccountVerdict.CAPPED
+        drive_to(gate, 'max-b', AccountPhase.CAPPED, resets_at=_future_minute())
 
-        token = await asyncio.wait_for(gate.before_invoke(), timeout=0.5)
+        token = await gate.before_invoke(park=False)
 
         assert token is not None
         assert token.token == 'token-a'
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is True
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.PROBE_IN_FLIGHT
+        assert gate.capped_account_names == ('max-b',)
 
 
-# --- Cap hit detection (multi-account) ---
+# --- Cap observed on a leased account (multi-account) ---
 
 
-class TestDetectCapHitMultiAccount:
+class TestObserveCapsTheLeasedAccount:
     def test_marks_correct_account_capped(self):
         gate = _make_gate()
-        hit = gate.detect_cap_hit(
-            "You've hit your usage limit", '', 'claude', oauth_token='token-a',
-        )
-        assert hit is True
-        assert gate._accounts[0].capped is True
-        assert gate._accounts[1].capped is False
+        lease = gate.try_lease()
+        assert lease is not None and lease.name == 'max-a'
+
+        decision = InvokeSlot(gate, lease).observe(_failed(_CAP))
+
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert gate.capped_account_names == ('max-a',)
         # Global gate still open (account B available)
-        assert gate._open.is_set()
+        assert not gate.is_paused
 
     def test_closes_global_gate_when_all_capped(self):
         gate = _make_gate()
-        gate._accounts[1].capped = True  # pre-cap account B
-        hit = gate.detect_cap_hit(
-            "You've hit your usage limit", '', 'claude', oauth_token='token-a',
-        )
-        assert hit is True
-        assert gate._accounts[0].capped is True
-        # Global gate closed — all capped
-        assert not gate._open.is_set()
+        drive_to(gate, 'max-b', AccountPhase.CAPPED)  # pre-cap account B
 
-    def test_unknown_token_returns_false(self):
-        """Unknown tokens cannot be attributed to any account — detect_cap_hit
-        returns False so the retry loop doesn't incorrectly increment
-        consecutive_cap_hits for a token that won't be retried anyway.
+        decision = observe_alone(gate, 'max-a', _failed(_CAP))
+
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert gate.capped_account_names == ('max-a', 'max-b')
+        # Global gate closed — all capped
+        assert gate.is_paused
+
+    def test_unknown_token_is_an_unattributed_cap(self):
+        """A token that resolves to no account cannot be attributed: the
+        verdict is UNATTRIBUTED_CAP and no account state changes, so the retry
+        loop does not count a cap against a token it will not retry anyway.
         """
         gate = _make_gate()
-        hit = gate.detect_cap_hit(
-            "You've hit your usage limit", '', 'claude', oauth_token='unknown-token',
-        )
-        assert hit is False
-        # No account state mutated
-        assert gate._accounts[0].capped is False
-        assert gate._accounts[1].capped is False
-        assert gate._open.is_set()
+        before = gate.account_snapshot()
+        ghost = AccountLease(name='max-z', token='unknown-token', generation=0)
+
+        decision = InvokeSlot(gate, ghost).observe(_failed(_CAP))
+
+        assert decision.verdict is AccountVerdict.UNATTRIBUTED_CAP
+        assert gate.account_snapshot() == before
+        assert not gate.is_paused
 
 
 # --- is_paused ---
@@ -363,18 +380,17 @@ class TestDetectCapHitMultiAccount:
 class TestIsPaused:
     def test_not_paused_when_one_account_available(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         assert not gate.is_paused
 
     def test_paused_when_all_accounts_capped(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
-        gate._accounts[1].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        drive_to(gate, 'max-b', AccountPhase.CAPPED)
         assert gate.is_paused
 
     def test_not_paused_with_no_accounts(self):
-        gate = _make_gate(num_accounts=1)
-        gate._accounts = []
+        gate = _make_gate(num_accounts=0)
         assert not gate.is_paused
 
 
@@ -388,13 +404,13 @@ class TestActiveAccountName:
 
     def test_returns_second_when_first_capped(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         assert gate.active_account_name == 'max-b'
 
     def test_returns_none_when_all_capped(self):
         gate = _make_gate()
-        gate._accounts[0].capped = True
-        gate._accounts[1].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        drive_to(gate, 'max-b', AccountPhase.CAPPED)
         assert gate.active_account_name is None
 
 
@@ -404,18 +420,16 @@ class TestActiveAccountName:
 class TestShutdown:
     @pytest.mark.asyncio
     async def test_cancels_all_account_resume_tasks(self):
-        gate = _make_gate()
+        gate = _make_gate(wait_for_reset=True)
+        watch = TaskWatch()
 
-        async def never_return():
-            await asyncio.sleep(3600)
-
-        for acct in gate._accounts:
-            acct.resume_task = asyncio.create_task(never_return())
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        drive_to(gate, 'max-b', AccountPhase.CAPPED)
+        assert len(watch.live()) == 2  # one resume loop per capped account
 
         await gate.shutdown()
 
-        for acct in gate._accounts:
-            assert acct.resume_task is None
+        assert watch.live() == set()
 
 
 # --- Three-account failover ---
@@ -427,258 +441,145 @@ class TestThreeAccountFailover:
         """Cap A → picks B, cap B → picks C."""
         gate = _make_gate(num_accounts=3)
 
-        token = await gate.before_invoke()
-        assert token is not None
-        assert token.token == 'token-a'
+        lease = await gate.before_invoke()
+        assert lease is not None
+        assert lease.token == 'token-a'
 
-        gate.detect_cap_hit("You've hit your usage limit resets in 3h", '', 'claude', 'token-a')
-        token = await gate.before_invoke()
-        assert token is not None
-        assert token.token == 'token-b'
+        InvokeSlot(gate, lease).observe(_failed(f'{_CAP} resets in 3h'))
+        lease = await gate.before_invoke()
+        assert lease is not None
+        assert lease.token == 'token-b'
 
-        gate.detect_cap_hit("You've hit your usage limit resets in 3h", '', 'claude', 'token-b')
-        token = await gate.before_invoke()
-        assert token is not None
-        assert token.token == 'token-c'
+        InvokeSlot(gate, lease).observe(_failed(f'{_CAP} resets in 3h'))
+        lease = await gate.before_invoke()
+        assert lease is not None
+        assert lease.token == 'token-c'
 
     @pytest.mark.asyncio
     async def test_skips_middle_capped_account(self):
         gate = _make_gate(num_accounts=3)
-        gate._accounts[0].capped = True
-        gate._accounts[1].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        drive_to(gate, 'max-b', AccountPhase.CAPPED)
         token = await gate.before_invoke()
         assert token is not None
         assert token.token == 'token-c'
 
 
-# --- Refresh (time-based) ---
+# --- The clock's edge out of CAPPED (reopen_expired_caps) ---
 
 
-class TestRefreshCappedAccounts:
-    @pytest.mark.asyncio
-    async def test_uncaps_account_when_resets_at_passed(self):
+def _cap_resetting_at(gate: UsageGate, resets: dict[str, datetime]) -> None:
+    """Cap each named account until its own reset."""
+    for name, resets_at in resets.items():
+        drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
+
+
+def _phases(gate: UsageGate) -> dict[str, AccountPhase]:
+    return {snap.name: snap.phase for snap in gate.account_snapshot()}
+
+
+class TestReopenExpiredCaps:
+    def test_reopens_account_when_resets_at_passed(self):
         gate = _make_gate(num_accounts=1)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.resets_at = datetime.now(UTC) - timedelta(hours=1)
-        acct.pause_started_at = datetime.now(UTC) - timedelta(hours=2)
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
 
-        any_uncapped = await gate._refresh_capped_accounts()
+        assert gate.reopen_expired_caps(now=reset + timedelta(hours=1)) is True
 
-        assert any_uncapped is True
-        assert acct.capped is False
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.PROBING
 
-    @pytest.mark.asyncio
-    async def test_keeps_account_capped_when_resets_at_in_future(self):
+    def test_keeps_account_capped_when_resets_at_in_future(self):
         gate = _make_gate(num_accounts=1)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
 
-        any_uncapped = await gate._refresh_capped_accounts()
+        assert gate.reopen_expired_caps(now=reset - timedelta(minutes=1)) is False
+        assert gate.reopen_expired_caps() is False
 
-        assert any_uncapped is False
-        assert acct.capped is True
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.CAPPED
 
-    @pytest.mark.asyncio
-    async def test_keeps_account_capped_when_resets_at_is_none(self):
+    def test_keeps_account_capped_when_resets_at_is_none(self):
         gate = _make_gate(num_accounts=1)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.resets_at = None
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
 
-        any_uncapped = await gate._refresh_capped_accounts()
+        assert gate.reopen_expired_caps(now=datetime.now(UTC) + timedelta(days=3650)) is False
 
-        assert any_uncapped is False
-        assert acct.capped is True
+        acct = snapshot_of(gate, 'max-a')
+        assert (acct.phase, acct.resets_at) == (AccountPhase.CAPPED, None)
 
-    @pytest.mark.asyncio
-    async def test_uncaps_multiple_past_reset_accounts(self):
+    def test_reopens_multiple_past_reset_accounts(self):
         gate = _make_gate(num_accounts=2)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.resets_at = datetime.now(UTC) - timedelta(hours=1)
-            acct.pause_started_at = datetime.now(UTC) - timedelta(hours=2)
+        _cap_resetting_at(gate, {'max-a': _future_minute(1), 'max-b': _future_minute(2)})
 
-        any_uncapped = await gate._refresh_capped_accounts()
+        assert gate.reopen_expired_caps(now=_future_minute(3)) is True
 
-        assert any_uncapped is True
-        assert not gate._accounts[0].capped
-        assert not gate._accounts[1].capped
+        assert _phases(gate) == {'max-a': AccountPhase.PROBING, 'max-b': AccountPhase.PROBING}
 
-    @pytest.mark.asyncio
-    async def test_mixed_reset_times(self):
-        """One account past reset, one still in future."""
+    def test_mixed_reset_times(self):
+        """One account past reset, the others still in the future."""
         gate = _make_gate(num_accounts=3)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.pause_started_at = datetime.now(UTC)
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)  # future
-        gate._accounts[1].resets_at = datetime.now(UTC) - timedelta(hours=1)  # past
-        gate._accounts[2].resets_at = datetime.now(UTC) + timedelta(hours=2)  # future
+        b_reset = _future_minute(1)
+        _cap_resetting_at(gate, {
+            'max-a': _future_minute(2), 'max-b': b_reset, 'max-c': _future_minute(3),
+        })
 
-        any_uncapped = await gate._refresh_capped_accounts()
+        assert gate.reopen_expired_caps(now=b_reset) is True
 
-        assert any_uncapped is True
-        assert gate._accounts[0].capped is True
-        assert gate._accounts[1].capped is False
-        assert gate._accounts[2].capped is True
+        assert _phases(gate) == {
+            'max-a': AccountPhase.CAPPED,
+            'max-b': AccountPhase.PROBING,
+            'max-c': AccountPhase.CAPPED,
+        }
 
-    @pytest.mark.asyncio
-    async def test_gate_reopens_when_any_uncapped(self):
+    def test_gate_reopens_when_any_reopened(self):
         gate = _make_gate(num_accounts=2)
-        gate._accounts[0].capped = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
-        gate._accounts[1].capped = True
-        gate._accounts[1].resets_at = datetime.now(UTC) - timedelta(hours=1)
-        gate._accounts[1].pause_started_at = datetime.now(UTC)
-        gate._open.clear()
+        b_reset = _future_minute(1)
+        _cap_resetting_at(gate, {'max-a': _future_minute(2), 'max-b': b_reset})
+        assert gate.is_paused
 
-        await gate._refresh_capped_accounts()
+        gate.reopen_expired_caps(now=b_reset)
 
-        assert gate._open.is_set()
+        assert not gate.is_paused
 
-    @pytest.mark.asyncio
-    async def test_tracks_pause_duration_on_uncap(self):
+    def test_tracks_pause_duration_on_reopen(self):
         gate = _make_gate(num_accounts=1)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-        acct.pause_started_at = datetime.now(UTC) - timedelta(seconds=10)
-        # step-29/30: _total_pause_secs is gate-level-only. This CAPPED state
-        # is built by directly setting acct.capped (bypassing _transition), so
-        # stamp the gate clock too to match the per-account backdate.
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=10)
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
+        pass_a_clock_tick()  # the pause has a length
 
-        await gate._refresh_capped_accounts()
+        gate.reopen_expired_caps(now=reset)
 
-        assert gate._total_pause_secs > 9.0
+        paused = gate.total_pause_secs
+        assert paused > 0
+        pass_a_clock_tick()  # a pause clock still running would now read more
+        assert gate.total_pause_secs == paused
 
     @pytest.mark.asyncio
     async def test_before_invoke_blocks_when_resets_at_in_future(self):
-        """When all capped with resets_at in future, before_invoke should block."""
+        """When all capped with resets_at in future, before_invoke parks."""
         gate = _make_gate(num_accounts=2)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
+        _cap_resetting_at(gate, {'max-a': _future_minute(1), 'max-b': _future_minute(2)})
 
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(gate.before_invoke(), timeout=0.2)
+        waiter = asyncio.create_task(gate.before_invoke())
+        try:
+            assert await _parked(waiter)
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
 
     @pytest.mark.asyncio
     async def test_before_invoke_finds_reset_via_refresh(self):
-        """All flagged capped, but B's reset time has passed — should pick B."""
+        """All capped, but B's reset has passed: before_invoke's own sweep picks B."""
         gate = _make_gate(num_accounts=3)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.pause_started_at = datetime.now(UTC)
-            acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        # B has already reset
-        gate._accounts[1].resets_at = datetime.now(UTC) - timedelta(hours=1)
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute(1))
+        assert observe_alone(gate, 'max-b', _failed(_CAP_UNTIL_NOW)).verdict is AccountVerdict.CAPPED
+        drive_to(gate, 'max-c', AccountPhase.CAPPED, resets_at=_future_minute(2))
 
-        token = await asyncio.wait_for(gate.before_invoke(), timeout=0.5)
+        token = await gate.before_invoke(park=False)
 
         assert token is not None
         assert token.token == 'token-b'
-        assert gate._accounts[1].capped is False
-
-
-# --- Resume probe (timer-based) ---
-
-
-class TestResumeProbe:
-    @pytest.mark.asyncio
-    async def test_sleeps_until_resets_at_then_uncaps(self):
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) + timedelta(milliseconds=50)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=1.0,
-        )
-
-        assert acct.capped is False
-        assert gate._open.is_set()
-
-    @pytest.mark.asyncio
-    async def test_reopens_global_gate(self):
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)  # already past
-        gate._open.clear()
-
-        await gate._account_resume_probe_loop(acct)
-
-        assert gate._open.is_set()
-
-    @pytest.mark.asyncio
-    async def test_noop_if_already_uncapped(self):
-        """If _refresh_capped_accounts already uncapped the account, probe skips."""
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = False  # already uncapped
-        acct.pause_started_at = None
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-
-        old_pause_secs = gate._total_pause_secs
-        await gate._account_resume_probe_loop(acct)
-
-        # No double-counting of pause duration
-        assert gate._total_pause_secs == old_pause_secs
-
-    @pytest.mark.asyncio
-    async def test_defaults_to_1h_when_no_resets_at(self):
-        """When resets_at is None, probe defaults to 1h — verify it doesn't crash."""
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = None
-
-        # Start probe, then cancel after a short delay (don't wait 1h)
-        task = asyncio.create_task(gate._account_resume_probe_loop(acct))
-        await asyncio.sleep(0.05)
-        # Probe should still be sleeping (1h default)
-        assert not task.done()
-        assert acct.capped is True
-        task.cancel()
-        await asyncio.wait_for(task, timeout=1.0)
-
-    @pytest.mark.asyncio
-    async def test_probe_cancellation(self):
-        """Probe should be cancellable while sleeping and leave account capped."""
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-
-        task = asyncio.create_task(gate._account_resume_probe_loop(acct))
-        await asyncio.sleep(0.05)
-        task.cancel()
-        await asyncio.wait_for(task, timeout=1.0)
-
-        assert acct.capped is True
-
-    @pytest.mark.asyncio
-    async def test_tracks_pause_duration(self):
-        gate = _make_gate()
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC) - timedelta(seconds=10)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-        # step-29/30: _total_pause_secs is gate-level-only. This CAPPED state
-        # is built by directly setting acct.capped (bypassing _transition), so
-        # stamp the gate clock too to match the per-account backdate.
-        gate._pause_started_at = datetime.now(UTC) - timedelta(seconds=10)
-
-        await gate._account_resume_probe_loop(acct)
-
-        assert gate._total_pause_secs > 9.0
-        assert acct.pause_started_at is None
+        assert gate.capped_account_names == ('max-a', 'max-c')
 
 
 # --- Cap retry rotation ---
@@ -690,69 +591,43 @@ class TestCapRetryRotation:
         """Cap A → pick B → cap B → pick C."""
         gate = _make_gate(num_accounts=3)
 
-        token1 = await gate.before_invoke()
-        assert token1 is not None
-        assert token1.token == 'token-a'
+        lease1 = await gate.before_invoke()
+        assert lease1 is not None
+        assert lease1.token == 'token-a'
 
-        gate.detect_cap_hit("You've hit your limit · resets 5pm",
-                            '', 'claude', oauth_token='token-a')
-        assert gate._accounts[0].capped is True
-        assert gate._open.is_set()
+        decision = InvokeSlot(gate, lease1).observe(_failed("You've hit your limit · resets 5pm"))
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.CAPPED
+        assert not gate.is_paused
 
-        token2 = await gate.before_invoke()
-        assert token2 is not None
-        assert token2.token == 'token-b'
+        lease2 = await gate.before_invoke()
+        assert lease2 is not None
+        assert lease2.token == 'token-b'
 
-        gate.detect_cap_hit("You've hit your limit · resets 6am",
-                            '', 'claude', oauth_token='token-b')
-        assert gate._accounts[1].capped is True
-        assert gate._open.is_set()
+        decision = InvokeSlot(gate, lease2).observe(_failed("You've hit your limit · resets 6am"))
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert snapshot_of(gate, 'max-b').phase is AccountPhase.CAPPED
+        assert not gate.is_paused
 
-        token3 = await gate.before_invoke()
-        assert token3 is not None
-        assert token3.token == 'token-c'
+        lease3 = await gate.before_invoke()
+        assert lease3 is not None
+        assert lease3.token == 'token-c'
 
     @pytest.mark.asyncio
     async def test_all_capped_then_one_resets_via_timer(self):
-        """All three capped, then B's reset time arrives."""
+        """All three capped, then the clock reaches B's reset."""
         gate = _make_gate(num_accounts=3)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        gate._open.clear()
+        b_reset = _future_minute(1)
+        # B resets first, so the clock that reopens it reopens nothing else.
+        _cap_resetting_at(gate, {
+            'max-a': _future_minute(2), 'max-b': b_reset, 'max-c': _future_minute(3),
+        })
+        waiter = asyncio.create_task(gate.before_invoke())
+        assert await _parked(waiter)
 
-        async def uncap_b_after_delay():
-            await asyncio.sleep(0.05)
-            gate._accounts[1].capped = False
-            gate._accounts[1].pause_started_at = None
-            gate._open.set()
+        gate.reopen_expired_caps(now=b_reset)
 
-        # Bind to a name (and await it below): a task with no strong
-        # reference can be garbage-collected mid-execution (see the asyncio
-        # docs on create_task), and awaiting it in `finally` reaps it
-        # deterministically instead of leaking a pending task into the loop
-        # if the assertions below fail first.
-        uncap_task = asyncio.create_task(uncap_b_after_delay())
-        try:
-            # The background task's 0.05s uncap delay can be pushed well past
-            # a tight ceiling when the event loop is starved under full-suite
-            # xdist load (14k+ tests, 16 workers) — this is not a correctness
-            # signal, just scheduling latency. Use a generous, load-tolerant
-            # budget so the assertion is effectively on the rotation OUTCOME
-            # (token-b) rather than wall-clock timing; it still raises
-            # TimeoutError (failing the test) if the timer-reset rotation
-            # never fires at all. 5s is ~100x the 0.05s delay — load-tolerant
-            # while staying well clear of the 60s global pytest-timeout
-            # (orchestrator/pyproject.toml): that timeout's thread method
-            # os._exit()s the xdist worker on expiry rather than failing this
-            # test cleanly, so a ceiling closer to it would trade one flake
-            # class for a worse one. Matches the 5.0s precedent set for the
-            # same starved-loop rationale in
-            # fused-memory/tests/test_event_queue.py's _wait_for.
-            token = await asyncio.wait_for(gate.before_invoke(), timeout=5)
-        finally:
-            await uncap_task
-
+        token = await waiter
         assert token is not None
         assert token.token == 'token-b'
 
@@ -775,188 +650,171 @@ class TestSingleAccountUnifiedPath:
     @pytest.mark.asyncio
     async def test_blocks_when_single_account_capped(self):
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].capped = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=_future_minute())
 
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(gate.before_invoke(), timeout=0.1)
+        waiter = asyncio.create_task(gate.before_invoke())
+        try:
+            assert await _parked(waiter)
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
 
     @pytest.mark.asyncio
-    async def test_cap_hit_marks_single_account(self):
+    async def test_cap_marks_single_account(self):
         gate = _make_gate(num_accounts=1)
-        gate.detect_cap_hit("You've hit your usage limit resets in 3h", '', 'claude', 'token-a')
-        assert gate._accounts[0].capped is True
+        lease = await gate.before_invoke()
+        assert lease is not None
+
+        decision = InvokeSlot(gate, lease).observe(_failed(f'{_CAP} resets in 3h'))
+
+        assert decision.verdict is AccountVerdict.CAPPED
+        assert gate.capped_account_names == ('max-a',)
         assert gate.is_paused
-        assert not gate._open.is_set()
 
     @pytest.mark.asyncio
-    async def test_probe_uncaps_single_account(self):
+    async def test_reopened_single_account_serves_again(self):
+        """The clock passing the reset reopens the account to one probing
+        caller, whose served result opens it to all."""
         gate = _make_gate(num_accounts=1)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) + timedelta(milliseconds=50)
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
 
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=1.0,
-        )
+        gate.reopen_expired_caps(now=reset)
+        assert not gate.is_paused
+        lease = await gate.before_invoke(park=False)
+        assert lease is not None
+        assert gate.probe_in_flight_account_names == ('max-a',)
 
-        assert acct.capped is False
-        assert gate._open.is_set()
+        decision = InvokeSlot(gate, lease).observe(AgentResult(success=True, output='done'))
+
+        assert decision.verdict is AccountVerdict.SERVED
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.AVAILABLE
 
     @pytest.mark.asyncio
     async def test_startup_check_is_noop(self):
         gate = _make_gate(num_accounts=1)
         await gate.check_at_startup()
-        assert gate._accounts[0].capped is False
+        assert gate.capped_account_names == ()
         assert not gate.is_paused
 
 
-# --- Refresh vs probe interaction ---
+# --- Clock sweep vs the resume loops ---
 
 
 class TestRefreshVsProbeInteraction:
     @pytest.mark.asyncio
-    async def test_refresh_detects_reset_even_if_probe_sleeping(self):
-        """Refresh should uncap an account whose reset time has passed,
-        even though its probe task is still sleeping."""
-        gate = _make_gate(num_accounts=3)
-        for acct in gate._accounts:
-            acct.capped = True
-            acct.pause_started_at = datetime.now(UTC)
-            acct.resets_at = datetime.now(UTC) + timedelta(hours=1)
-        # B has already reset
-        gate._accounts[1].resets_at = datetime.now(UTC) - timedelta(hours=1)
+    async def test_clock_reopens_an_account_whose_probe_is_still_waiting(self):
+        """The clock reopens an account whose reset has passed while its
+        resume loop is still waiting out its backoff; the other caps stay."""
+        gate = _make_gate(num_accounts=3, wait_for_reset=True)
+        b_reset = _future_minute(1)
+        watch = TaskWatch()
+        try:
+            _cap_resetting_at(gate, {
+                'max-a': _future_minute(2), 'max-b': b_reset, 'max-c': _future_minute(3),
+            })
+            await let_tasks_run()
+            assert len(watch.live()) == 3  # each cap's resume loop waits out its 300 s backoff
 
-        refreshed = await gate._refresh_capped_accounts()
+            assert gate.reopen_expired_caps(now=b_reset) is True
 
-        assert refreshed is True
-        assert gate._accounts[0].capped is True
-        assert gate._accounts[1].capped is False
-        assert gate._accounts[2].capped is True
-
-    @pytest.mark.asyncio
-    async def test_gate_reopens_when_refresh_finds_uncapped(self):
-        gate = _make_gate(num_accounts=2)
-        gate._accounts[0].capped = True
-        gate._accounts[0].resets_at = datetime.now(UTC) + timedelta(hours=1)
-        gate._accounts[1].capped = True
-        gate._accounts[1].pause_started_at = datetime.now(UTC)
-        gate._accounts[1].resets_at = datetime.now(UTC) - timedelta(hours=1)
-        gate._open.clear()
-
-        await gate._refresh_capped_accounts()
-
-        assert gate._open.is_set()
-
-
-# --- Probe interval / backoff ---
-
-
-class TestProbeInterval:
-    @pytest.mark.asyncio
-    async def test_probe_uncaps_after_interval_not_resets_at(self):
-        """Probe should uncap after probe_interval_secs, not wait for resets_at."""
-        gate = _make_gate(probe_interval_secs=1, max_probe_interval_secs=10)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        # resets_at is far in the future
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=3.0,
-        )
-
-        # Should have uncapped optimistically before resets_at
-        assert acct.capped is False
-        assert gate._open.is_set()
-        # probe_count reset to 0 after successful probe
-        assert acct.probe_count == 0
+            assert _phases(gate) == {
+                'max-a': AccountPhase.CAPPED,
+                'max-b': AccountPhase.PROBING,
+                'max-c': AccountPhase.CAPPED,
+            }
+        finally:
+            await gate.shutdown()
 
     @pytest.mark.asyncio
-    async def test_probe_backoff(self):
-        """Higher probe_count should mean longer sleep via exponential backoff."""
-        gate = _make_gate(probe_interval_secs=1, max_probe_interval_secs=100)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
-        acct.probe_count = 3  # 2^3 = 8 second interval
+    async def test_gate_reopens_while_the_resume_loops_wait(self):
+        gate = _make_gate(num_accounts=2, wait_for_reset=True)
+        b_reset = _future_minute(1)
+        watch = TaskWatch()
+        try:
+            _cap_resetting_at(gate, {'max-a': _future_minute(2), 'max-b': b_reset})
+            await let_tasks_run()
+            assert len(watch.live()) == 2  # each cap's resume loop waits out its 300 s backoff
+            assert gate.is_paused
 
-        # Should NOT complete in 0.5 seconds (interval is 8s)
-        task = asyncio.create_task(gate._account_resume_probe_loop(acct))
-        await asyncio.sleep(0.5)
-        assert not task.done()
-        assert acct.capped is True
-        task.cancel()
-        await asyncio.wait_for(task, timeout=1.0)
+            gate.reopen_expired_caps(now=b_reset)
 
-    @pytest.mark.asyncio
-    async def test_probe_resets_count_after_resets_at(self):
-        """probe_count should reset to 0 when past resets_at."""
-        gate = _make_gate(probe_interval_secs=1, max_probe_interval_secs=10)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)  # already past
-        acct.probe_count = 5
-
-        await gate._account_resume_probe_loop(acct)
-
-        assert acct.capped is False
-        assert acct.probe_count == 0
-
-    @pytest.mark.asyncio
-    async def test_probe_respects_ceiling(self):
-        """Backoff should be capped at max_probe_interval_secs."""
-        gate = _make_gate(probe_interval_secs=1, max_probe_interval_secs=2)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
-        acct.probe_count = 10  # 2^10 = 1024, but capped at 2
-
-        # Should complete within 3 seconds (ceiling = 2s, not 1024s)
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=4.0,
-        )
-        assert acct.capped is False
-
-    @pytest.mark.asyncio
-    async def test_probe_sleeps_remaining_when_close_to_reset(self):
-        """When resets_at is closer than probe interval, sleep only until resets_at."""
-        gate = _make_gate(probe_interval_secs=100, max_probe_interval_secs=1000)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        # 50ms until reset — much less than 100s probe interval
-        acct.resets_at = datetime.now(UTC) + timedelta(milliseconds=50)
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=1.0,
-        )
-
-        assert acct.capped is False
-        assert acct.probe_count == 0  # past reset → count reset
+            assert not gate.is_paused
+        finally:
+            await gate.shutdown()
 
 
-# --- CostStore init / properties ---
+# --- CostStore rows ---
+
+
+def _attach_store(gate: UsageGate) -> AsyncMock:
+    """Attach a recording store to *gate* (call on a running loop) and return it."""
+    store = AsyncMock()
+    gate.attach_cost_store(store)
+    return store
+
+
+def _rows(store: AsyncMock) -> list[tuple[str, str, dict]]:
+    """``(account_name, event_type, details)`` of every row written, in call order."""
+    return [
+        (call.kwargs['account_name'], call.kwargs['event_type'], json.loads(call.kwargs['details']))
+        for call in store.save_account_event.call_args_list
+    ]
+
+
+def _event_types(store: AsyncMock) -> list[str]:
+    """The event_type of every row written, in call order."""
+    return [event_type for _name, event_type, _details in _rows(store)]
+
+
+async def _resume_by_the_gates_own_probe(gate: UsageGate, name: str) -> None:
+    """Cap *name* with a reset already reached, so the resume loop the cap
+    starts (wait_for_reset) probes without a wait; return once it has ended.
+
+    The probe is build_usage_gate's default, which finds the account open.
+    """
+    watch = TaskWatch()
+    assert observe_alone(gate, name, _failed(_CAP_UNTIL_NOW)).verdict is AccountVerdict.CAPPED
+    await watch.settle()
 
 
 class TestCostStoreInit:
-    def test_init_accepts_cost_store_param(self):
-        """UsageGate.__init__ must accept an optional cost_store keyword arg."""
-        mock_cs = AsyncMock()
-        config = UsageCapConfig(wait_for_reset=False, accounts=[])
-        gate = UsageGate(config, cost_store=mock_cs)
-        assert gate._cost_store is mock_cs
+    @pytest.mark.asyncio
+    async def test_a_store_passed_to_the_constructor_receives_the_rows(self, monkeypatch):
+        """UsageGate(config, cost_store=...) writes the gate's rows to that store."""
+        monkeypatch.setenv('CLAUDE_OAUTH_A', 'token-a')
+        store = AsyncMock()
+        config = UsageCapConfig(
+            wait_for_reset=False,
+            accounts=[AccountConfig(name='max-a', oauth_token_env='CLAUDE_OAUTH_A')],
+        )
+        gate = UsageGate(config, cost_store=store)
+        try:
+            drive_to(gate, 'max-a', AccountPhase.CAPPED)
+            await gate.flush_events()
+        finally:
+            await gate.shutdown()
 
-    def test_init_cost_store_defaults_to_none(self):
-        """cost_store defaults to None when not supplied."""
-        config = UsageCapConfig(wait_for_reset=False, accounts=[])
+        assert _event_types(store) == ['cap_hit']
+
+    @pytest.mark.asyncio
+    async def test_a_gate_constructed_without_a_store_writes_nowhere_and_raises_nothing(
+        self, monkeypatch,
+    ):
+        """cost_store defaults to None: the cap still lands, with no row to write."""
+        monkeypatch.setenv('CLAUDE_OAUTH_A', 'token-a')
+        config = UsageCapConfig(
+            wait_for_reset=False,
+            accounts=[AccountConfig(name='max-a', oauth_token_env='CLAUDE_OAUTH_A')],
+        )
         gate = UsageGate(config)
-        assert gate._cost_store is None
+        try:
+            drive_to(gate, 'max-a', AccountPhase.CAPPED)
+            await gate.flush_events()
+        finally:
+            await gate.shutdown()
+
+        assert gate.capped_account_names == ('max-a',)
 
     def test_project_id_defaults_to_none(self):
         gate = _make_gate()
@@ -976,11 +834,6 @@ class TestCostStoreInit:
         gate.run_id = 'run-abc-123'
         assert gate.run_id == 'run-abc-123'
 
-    def test_last_account_name_defaults_to_none(self):
-        """_last_account_name is initialised to None."""
-        gate = _make_gate()
-        assert gate._last_account_name is None
-
 
 # --- CostStore cap_hit event ---
 
@@ -988,174 +841,103 @@ class TestCostStoreInit:
 class TestCostStoreCapHitEvent:
     @pytest.mark.asyncio
     async def test_cap_hit_calls_save_account_event(self):
-        """detect_cap_hit fires save_account_event('cap_hit') when cost_store is set."""
-        mock_cs = AsyncMock()
+        """An observed cap writes one 'cap_hit' row naming the account."""
         gate = _make_gate(num_accounts=1)
-        gate._cost_store = mock_cs
-        gate._project_id = 'proj-1'
-        gate._run_id = 'run-42'
+        store = _attach_store(gate)
+        gate.project_id = 'proj-1'
+        gate.run_id = 'run-42'
 
-        gate.detect_cap_hit(
-            "You've hit your usage limit resets in 3h", '', 'claude', 'token-a',
-        )
-        # Drain the fire-and-forget task
-        await asyncio.sleep(0)
+        observe_alone(gate, 'max-a', _failed(f'{_CAP} resets in 3h'))
+        await gate.flush_events()
 
-        mock_cs.save_account_event.assert_called_once()
-        call_kwargs = mock_cs.save_account_event.call_args
-        assert call_kwargs.kwargs.get('account_name', call_kwargs.args[0] if call_kwargs.args else None) == 'max-a' or \
-               call_kwargs.args[0] == 'max-a'
-        # event_type must be 'cap_hit'
-        event_type = call_kwargs.kwargs.get('event_type') or call_kwargs.args[1]
-        assert event_type == 'cap_hit'
+        assert [(name, event_type) for name, event_type, _ in _rows(store)] == [
+            ('max-a', 'cap_hit'),
+        ]
 
     @pytest.mark.asyncio
     async def test_cap_hit_event_carries_project_and_run_ids(self):
-        mock_cs = AsyncMock()
         gate = _make_gate(num_accounts=1)
-        gate._cost_store = mock_cs
-        gate._project_id = 'dark_factory'
-        gate._run_id = 'run-99'
+        store = _attach_store(gate)
+        gate.project_id = 'dark_factory'
+        gate.run_id = 'run-99'
 
-        gate.detect_cap_hit(
-            "You've hit your usage limit resets in 1h", '', 'claude', 'token-a',
-        )
-        await asyncio.sleep(0)
+        observe_alone(gate, 'max-a', _failed(f'{_CAP} resets in 1h'))
+        await gate.flush_events()
 
-        call = mock_cs.save_account_event.call_args
-        # project_id and run_id must be passed
-        all_args = list(call.args) + list(call.kwargs.values())
-        assert 'dark_factory' in all_args
-        assert 'run-99' in all_args
+        call = store.save_account_event.call_args
+        assert call.kwargs['project_id'] == 'dark_factory'
+        assert call.kwargs['run_id'] == 'run-99'
 
     @pytest.mark.asyncio
     async def test_cap_hit_event_details_contains_reason(self):
-        """details field should be a JSON string containing the cap reason."""
-        mock_cs = AsyncMock()
+        """The row's details are JSON carrying the cap reason."""
         gate = _make_gate(num_accounts=1)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
 
-        gate.detect_cap_hit(
-            "You've hit your usage limit", '', 'claude', 'token-a',
-        )
-        await asyncio.sleep(0)
+        observe_alone(gate, 'max-a', _failed(_CAP))
+        await gate.flush_events()
 
-        call = mock_cs.save_account_event.call_args
-        # Find the details arg (should be a JSON string with 'reason' key)
-        all_args = list(call.args) + list(call.kwargs.values())
-        details_str = next((a for a in all_args if isinstance(a, str) and 'reason' in a), None)
-        assert details_str is not None
-        import json as _json
-        details = _json.loads(details_str)
+        [(_name, event_type, details)] = _rows(store)
+        assert event_type == 'cap_hit'
         assert 'reason' in details
 
     @pytest.mark.asyncio
     async def test_no_cap_hit_event_without_cost_store(self):
-        """No event emitted and no error raised when cost_store is None."""
+        """No row and no error when the gate has no store."""
         gate = _make_gate(num_accounts=1)
-        assert gate._cost_store is None
-        # Should complete without error
-        gate.detect_cap_hit("You've hit your usage limit", '', 'claude', 'token-a')
-        await asyncio.sleep(0)  # no tasks to drain, but no error either
+
+        observe_alone(gate, 'max-a', _failed(_CAP))
+        await gate.flush_events()
+
+        assert gate.capped_account_names == ('max-a',)
 
 
 # --- CostStore resumed event ---
 
 
-async def _drain_cost_events(gate) -> None:
-    """Await the gate's fire-and-forget cost-event writes.
-
-    Since task 9804 (D11) _transition writes the 'resumed' row through the
-    gate's fire-and-forget writer, so it lands after the loop returns.
-    """
-    await gate.flush_events()
-
-
 class TestCostStoreResumedEvent:
     @pytest.mark.asyncio
     async def test_resumed_event_after_past_reset(self):
-        """'resumed' event is emitted when probe uncaps after resets_at has passed."""
-        mock_cs = AsyncMock()
-        gate = _make_gate(num_accounts=1)
-        gate._cost_store = mock_cs
-        gate._project_id = 'proj-x'
-        gate._run_id = 'run-r1'
+        """The resume loop's probe, fired once the reset has passed, writes the 'resumed' row."""
+        gate = _make_gate(num_accounts=1, wait_for_reset=True)
+        store = _attach_store(gate)
+        gate.project_id = 'proj-x'
+        gate.run_id = 'run-r1'
+        try:
+            await _resume_by_the_gates_own_probe(gate, 'max-a')
+            await gate.flush_events()
+        finally:
+            await gate.shutdown()
 
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)  # past
-
-        await gate._account_resume_probe_loop(acct)
-        await _drain_cost_events(gate)
-
-        mock_cs.save_account_event.assert_called_once()
-        call = mock_cs.save_account_event.call_args
-        event_type = call.kwargs.get('event_type') or call.args[1]
-        assert event_type == 'resumed'
-        account_name = call.kwargs.get('account_name') or call.args[0]
-        assert account_name == 'max-a'
-
-    @pytest.mark.asyncio
-    async def test_resumed_event_optimistic_probe(self):
-        """'resumed' event is emitted on optimistic probe (resets_at in future)."""
-        mock_cs = AsyncMock()
-        gate = _make_gate(probe_interval_secs=1, max_probe_interval_secs=10,
-                          num_accounts=1)
-        gate._cost_store = mock_cs
-
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) + timedelta(hours=5)  # future
-
-        await asyncio.wait_for(
-            gate._account_resume_probe_loop(acct), timeout=3.0,
-        )
-        await _drain_cost_events(gate)
-
-        mock_cs.save_account_event.assert_called_once()
-        call = mock_cs.save_account_event.call_args
-        event_type = call.kwargs.get('event_type') or call.args[1]
-        assert event_type == 'resumed'
+        # The cap's own row, then the one row the resume writes.
+        assert [(name, event_type) for name, event_type, _ in _rows(store)] == [
+            ('max-a', 'cap_hit'), ('max-a', 'resumed'),
+        ]
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.PROBING
 
     @pytest.mark.asyncio
     async def test_resumed_event_details_has_label(self):
-        """details JSON should include 'label' key describing the resume type."""
-        mock_cs = AsyncMock()
+        """The 'resumed' row's details carry a label naming what reopened the account."""
         gate = _make_gate(num_accounts=1)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
 
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
+        gate.reopen_expired_caps(now=reset)
+        await gate.flush_events()
 
-        await gate._account_resume_probe_loop(acct)
-        await _drain_cost_events(gate)
-
-        call = mock_cs.save_account_event.call_args
-        all_args = list(call.args) + list(call.kwargs.values())
-        import json as _json
-        details_str = next((a for a in all_args if isinstance(a, str) and 'label' in a), None)
-        assert details_str is not None
-        details = _json.loads(details_str)
-        assert 'label' in details
+        assert _rows(store)[-1] == ('max-a', 'resumed', {'label': 'reset time passed'})
 
     @pytest.mark.asyncio
     async def test_no_resumed_event_without_cost_store(self):
-        """No error when cost_store is None and probe loop completes."""
-        gate = _make_gate(num_accounts=1)
-        assert gate._cost_store is None
+        """No error when the gate has no store and the probe resumes the account."""
+        gate = _make_gate(num_accounts=1, wait_for_reset=True)
+        try:
+            await _resume_by_the_gates_own_probe(gate, 'max-a')
+        finally:
+            await gate.shutdown()
 
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-
-        # Should complete cleanly with no AttributeError
-        await gate._account_resume_probe_loop(acct)
-        assert acct.capped is False
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.PROBING
 
 
 # --- CostStore failover event ---
@@ -1164,126 +946,109 @@ class TestCostStoreResumedEvent:
 class TestCostStoreFailoverEvent:
     @pytest.mark.asyncio
     async def test_failover_event_emitted_on_account_switch(self):
-        """When before_invoke switches accounts, a 'failover' event is emitted."""
-        mock_cs = AsyncMock()
+        """When before_invoke switches accounts, a 'failover' row is written."""
         gate = _make_gate(num_accounts=2)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
 
-        # First call — establishes max-a as last_account_name, no failover
+        # First call — max-a serves; no failover
         token1 = await gate.before_invoke()
         assert token1 is not None
         assert token1.token == 'token-a'
-        assert gate._last_account_name == 'max-a'
-        mock_cs.save_account_event.assert_not_called()
+        await gate.flush_events()
+        assert _rows(store) == []
 
-        # Cap max-a, second call should pick max-b and emit failover
-        gate._accounts[0].capped = True
+        # Cap max-a, second call should pick max-b and write the failover
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         token2 = await gate.before_invoke()
         assert token2 is not None
         assert token2.token == 'token-b'
-        assert gate._last_account_name == 'max-b'
+        await gate.flush_events()
 
-        # Let fire-and-forget cost event task run
-        await asyncio.sleep(0)
-
-        mock_cs.save_account_event.assert_called_once()
-        call = mock_cs.save_account_event.call_args
-        event_type = call.kwargs.get('event_type') or call.args[1]
-        assert event_type == 'failover'
+        # The cap's own row, then the one row the switch writes.
+        assert _event_types(store) == ['cap_hit', 'failover']
 
     @pytest.mark.asyncio
     async def test_no_failover_on_first_invoke(self):
-        """First call to before_invoke sets last_account_name but emits no event."""
-        mock_cs = AsyncMock()
+        """The first before_invoke picks an account but writes no failover row."""
         gate = _make_gate(num_accounts=2)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
 
         await gate.before_invoke()
-        mock_cs.save_account_event.assert_not_called()
+        await gate.flush_events()
+
+        store.save_account_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_no_failover_when_same_account(self):
-        """No failover event if same account is returned on consecutive calls."""
-        mock_cs = AsyncMock()
+        """No failover row if the same account serves consecutive calls."""
         gate = _make_gate(num_accounts=2)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
 
         await gate.before_invoke()
-        mock_cs.save_account_event.assert_not_called()
-
         await gate.before_invoke()
-        mock_cs.save_account_event.assert_not_called()
+        await gate.flush_events()
+
+        store.save_account_event.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_failover_details_has_from_and_to(self):
-        """details JSON should include 'from' and 'to' account names."""
-        mock_cs = AsyncMock()
+        """The failover row's details name the 'from' and 'to' accounts."""
         gate = _make_gate(num_accounts=2)
-        gate._cost_store = mock_cs
+        store = _attach_store(gate)
 
-        await gate.before_invoke()
-        gate._accounts[0].capped = True
-        await gate.before_invoke()
+        first = await gate.before_invoke()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
+        second = await gate.before_invoke()
+        await gate.flush_events()
 
-        # Let fire-and-forget cost event task run
-        await asyncio.sleep(0)
-
-        call = mock_cs.save_account_event.call_args
-        all_args = list(call.args) + list(call.kwargs.values())
-        import json as _json
-        details_str = next((a for a in all_args if isinstance(a, str) and 'from' in a), None)
-        assert details_str is not None
-        details = _json.loads(details_str)
-        assert details.get('from') == 'max-a'
-        assert details.get('to') == 'max-b'
+        assert first is not None and second is not None
+        assert _rows(store)[-1] == (
+            'max-b', 'failover', {'from': first.name, 'to': second.name},
+        )
+        assert (first.name, second.name) == ('max-a', 'max-b')
 
     @pytest.mark.asyncio
     async def test_no_failover_event_without_cost_store(self):
-        """No error on failover when cost_store is None."""
+        """No error on failover when the gate has no store."""
         gate = _make_gate(num_accounts=2)
-        assert gate._cost_store is None
 
         await gate.before_invoke()
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         token = await gate.before_invoke()
         assert token is not None
         assert token.token == 'token-b'  # failover happened silently
 
 
-# --- All event paths with cost_store=None ---
+# --- All event paths with no store ---
 
 
 class TestNoCostStore:
-    """Comprehensive test that all three event emission paths silently no-op
-    when cost_store is None — no AttributeError, no TypeError, no output."""
+    """All three row-writing paths silently write nothing when the gate has
+    no store — no AttributeError, no TypeError, no output."""
 
     @pytest.mark.asyncio
     async def test_cap_hit_no_error(self):
         gate = _make_gate(num_accounts=1)
-        assert gate._cost_store is None
-        gate.detect_cap_hit("You've hit your usage limit", '', 'claude', 'token-a')
-        await asyncio.sleep(0)
-        assert gate._accounts[0].capped is True  # cap still registered
+        observe_alone(gate, 'max-a', _failed(_CAP))
+        await gate.flush_events()
+        assert gate.capped_account_names == ('max-a',)  # cap still registered
 
     @pytest.mark.asyncio
     async def test_resumed_no_error(self):
         gate = _make_gate(num_accounts=1)
-        assert gate._cost_store is None
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-        await gate._account_resume_probe_loop(acct)
-        assert acct.capped is False  # still uncapped correctly
+        reset = _future_minute()
+        drive_to(gate, 'max-a', AccountPhase.CAPPED, resets_at=reset)
+        gate.reopen_expired_caps(now=reset)
+        await gate.flush_events()
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.PROBING  # still uncapped correctly
 
     @pytest.mark.asyncio
     async def test_failover_no_error(self):
         gate = _make_gate(num_accounts=2)
-        assert gate._cost_store is None
         token1 = await gate.before_invoke()
         assert token1 is not None
         assert token1.token == 'token-a'
-        gate._accounts[0].capped = True
+        drive_to(gate, 'max-a', AccountPhase.CAPPED)
         token2 = await gate.before_invoke()
         assert token2 is not None
         assert token2.token == 'token-b'  # failover worked silently
@@ -1292,32 +1057,29 @@ class TestNoCostStore:
     async def test_all_three_paths_no_error(self):
         """Exercise all three paths in one test to prove no leakage of side-effects."""
         gate = _make_gate(num_accounts=2, wait_for_reset=False)
-        assert gate._cost_store is None
 
-        # Cap A via detect_cap_hit (cap_hit path)
-        await gate.before_invoke()  # sets last_account_name = max-a
-        gate.detect_cap_hit("You've hit your usage limit resets in 3h", '', 'claude', 'token-a')
-        await asyncio.sleep(0)
+        # Cap A by observe on its lease (cap_hit path)
+        lease = await gate.before_invoke()
+        assert lease is not None
+        InvokeSlot(gate, lease).observe(_failed(f'{_CAP} resets in 3h'))
+        await gate.flush_events()
 
         # Failover to B
         token = await gate.before_invoke()
         assert token is not None
         assert token.token == 'token-b'
 
-        # Uncap A via probe loop (resumed path)
-        acct = gate._accounts[0]
-        acct.capped = True
-        acct.pause_started_at = datetime.now(UTC)
-        acct.resets_at = datetime.now(UTC) - timedelta(seconds=1)
-        await gate._account_resume_probe_loop(acct)
-        assert acct.capped is False
+        # Reopen A by the clock passing its reset (resumed path)
+        assert gate.reopen_expired_caps(now=datetime.now(UTC) + timedelta(hours=4)) is True
+        await gate.flush_events()
+        assert gate.capped_account_names == ()
 
 
 # --- build_usage_gate helper ---
 
 
 class TestBuildUsageGateHelper:
-    """Tests for the shared build_usage_gate() helper in conftest.py."""
+    """Tests for the shared build_usage_gate() helper in _orch_helpers.py."""
 
     def test_build_usage_gate_returns_usage_gate_instance(self):
         """build_usage_gate with 1 account returns a UsageGate instance."""
@@ -1332,29 +1094,43 @@ class TestBuildUsageGateHelper:
             AccountConfig(name='test-b', oauth_token_env='TEST_TOKEN_B'),
         ]
         gate = build_usage_gate(acct_cfgs, ['tok-a', 'tok-b'])
-        assert len(gate._accounts) == 2
-        assert gate._accounts[0].name == 'test-a'
-        assert gate._accounts[0].token == 'tok-a'
-        assert gate._accounts[1].name == 'test-b'
-        assert gate._accounts[1].token == 'tok-b'
+        assert gate.account_names == ('test-a', 'test-b')
+        first = gate.try_lease()
+        second = gate.try_lease(exclude=['test-a'])
+        assert first is not None and second is not None
+        assert (first.name, first.token) == ('test-a', 'tok-a')
+        assert (second.name, second.token) == ('test-b', 'tok-b')
 
-    def test_build_usage_gate_open_event_starts_set(self):
-        """The gate's _open event is set (unpaused) immediately after construction."""
+    @pytest.mark.asyncio
+    async def test_build_usage_gate_starts_open(self):
+        """The gate is open immediately after construction: before_invoke serves at once."""
         acct_cfgs = [AccountConfig(name='test-a', oauth_token_env='TEST_TOKEN_A')]
         gate = build_usage_gate(acct_cfgs, ['tok-a'])
-        assert gate._open.is_set()
+        assert not gate.is_paused
+        lease = await gate.before_invoke(park=False)
+        assert lease is not None and lease.name == 'test-a'
 
-    def test_build_usage_gate_applies_wait_for_reset(self):
-        """wait_for_reset=True is reflected in gate._config.wait_for_reset."""
+    @pytest.mark.asyncio
+    async def test_build_usage_gate_applies_wait_for_reset(self):
+        """wait_for_reset=True: a cap inside the running loop starts the account's resume task."""
         acct_cfgs = [AccountConfig(name='test-a', oauth_token_env='TEST_TOKEN_A')]
         gate = build_usage_gate(acct_cfgs, ['tok-a'], wait_for_reset=True)
-        assert gate._config.wait_for_reset is True
+        watch = TaskWatch()
+        try:
+            drive_to(gate, 'test-a', AccountPhase.CAPPED)
+            assert len(watch.live()) == 1
+        finally:
+            await gate.shutdown()
 
     def test_build_usage_gate_applies_session_budget_usd(self):
-        """session_budget_usd is reflected in gate._config.session_budget_usd."""
+        """session_budget_usd: check_session_budget raises once the tally reaches it."""
         acct_cfgs = [AccountConfig(name='test-a', oauth_token_env='TEST_TOKEN_A')]
         gate = build_usage_gate(acct_cfgs, ['tok-a'], session_budget_usd=7.5)
-        assert gate._config.session_budget_usd == pytest.approx(7.5)
+        gate.on_agent_complete(7.0)
+        gate.check_session_budget()
+        gate.on_agent_complete(0.5)
+        with pytest.raises(SessionBudgetExhausted):
+            gate.check_session_budget()
 
     def test_build_usage_gate_raises_on_length_mismatch(self):
         """ValueError is raised when account_configs and tokens have different lengths."""
@@ -1368,16 +1144,33 @@ class TestBuildUsageGateHelper:
         with pytest.raises(TypeError, match='bare str'):
             build_usage_gate(acct_cfgs, 'tok-a')  # bare string, not a list
 
-    def test_build_usage_gate_applies_probe_interval_secs(self):
-        """probe_interval_secs and max_probe_interval_secs are forwarded to gate._config."""
+    @pytest.mark.asyncio
+    async def test_build_usage_gate_applies_probe_interval_secs(self, monkeypatch):
+        """probe_interval_secs and max_probe_interval_secs set the resume loop's waits:
+        the base, doubling per failed probe, held at the ceiling."""
         acct_cfgs = [AccountConfig(name='test-a', oauth_token_env='TEST_TOKEN_A')]
         gate = build_usage_gate(
             acct_cfgs, ['tok-a'],
+            wait_for_reset=True,
             probe_interval_secs=7,
             max_probe_interval_secs=42,
+            probe=AsyncMock(side_effect=[False, False, False, True]),
         )
-        assert gate._config.probe_interval_secs == 7
-        assert gate._config.max_probe_interval_secs == 42
+        waits: list[float] = []
+
+        async def record_the_wait(delay: float) -> None:
+            waits.append(delay)
+
+        monkeypatch.setattr(asyncio, 'sleep', record_the_wait)
+        watch = TaskWatch()
+        try:
+            drive_to(gate, 'test-a', AccountPhase.CAPPED, resets_at=_future_minute(hours=5))
+            await watch.settle()
+        finally:
+            await gate.shutdown()
+
+        assert waits == [7, 14, 28, 42]
+        assert snapshot_of(gate, 'test-a').phase is AccountPhase.PROBING
 
     def test_build_usage_gate_run_probe_is_asyncmock(self):
         """gate._run_probe is an AsyncMock so tests don't spawn real claude processes."""
@@ -1387,99 +1180,97 @@ class TestBuildUsageGateHelper:
 
 
 class TestInvokeSlot:
-    """Tests for the InvokeSlot context manager."""
+    """The invoke_slot context manager's probe claim, settled by observe."""
 
     @pytest.mark.asyncio
-    async def test_confirm_clears_probe_in_flight(self):
-        """Calling slot.confirm() clears probe_in_flight — normal success path."""
+    async def test_an_observed_success_opens_the_probed_account(self):
+        """A success observed on the slot that claimed the probe opens the account."""
         gate = _make_gate(num_accounts=1)
-        # Simulate freshly-probed account
-        gate._accounts[0].probing = True
-        gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
 
         async with gate.invoke_slot() as slot:
             assert slot.token == 'token-a'
-            assert gate._accounts[0].probe_in_flight is True
-            slot.confirm(0.50)
+            assert gate.probe_in_flight_account_names == ('max-a',)
+            decision = slot.observe(AgentResult(success=True, output='done', cost_usd=0.50))
 
-        assert gate._accounts[0].probe_in_flight is False
+        assert decision.verdict is AccountVerdict.SERVED
+        assert gate.probe_in_flight_account_names == ()
+        assert snapshot_of(gate, 'max-a').phase is AccountPhase.AVAILABLE
+        assert gate.cumulative_cost == pytest.approx(0.50)
 
     @pytest.mark.asyncio
-    async def test_detect_cap_hit_settles_slot(self):
-        """slot.detect_cap_hit() returning True settles the slot — no double release."""
+    async def test_an_observed_cap_settles_the_slot(self):
+        """An observed cap settles the slot: the account is CAPPED, and the
+        slot takes no second verdict."""
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].probing = True
-        gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
 
         async with gate.invoke_slot() as slot:
-            hit = slot.detect_cap_hit(
-                "You've hit your usage limit. Resets in 3h.", '', 'claude',
-            )
-            assert hit is True
-            assert gate._accounts[0].capped is True
-            assert gate._accounts[0].probe_in_flight is False
+            decision = slot.observe(_failed(f'{_CAP}. Resets in 3h.'))
+            assert decision.verdict is AccountVerdict.CAPPED
+            assert snapshot_of(gate, 'max-a').phase is AccountPhase.CAPPED
+            with pytest.raises(SlotAlreadySettled):
+                slot.observe(AgentResult(success=True, output=''))
 
-        # __aexit__ should NOT re-release (idempotent, but verify no crash)
-        assert gate._accounts[0].probe_in_flight is False
+        assert gate.capped_account_names == ('max-a',)
+        assert gate.probe_in_flight_account_names == ()
 
     @pytest.mark.asyncio
     async def test_unsettled_exit_releases_probe_slot(self):
-        """Exiting without confirm or cap-hit releases the probe slot."""
+        """Exiting without an observed verdict releases the probe slot."""
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].probing = True
-        gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
 
         async with gate.invoke_slot() as _:
             # Simulate resume-failed: just exit without settling
-            assert gate._accounts[0].probe_in_flight is True
+            assert gate.probe_in_flight_account_names == ('max-a',)
 
         # __aexit__ should have released
-        assert gate._accounts[0].probe_in_flight is False
+        assert gate.probe_in_flight_account_names == ()
 
     @pytest.mark.asyncio
     async def test_exception_releases_probe_slot(self):
         """Exceptions release the probe slot via __aexit__."""
         gate = _make_gate(num_accounts=1)
-        gate._accounts[0].probing = True
-        gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
 
         with pytest.raises(RuntimeError, match='boom'):
             async with gate.invoke_slot() as _:
-                assert gate._accounts[0].probe_in_flight is True
+                assert gate.probe_in_flight_account_names == ('max-a',)
                 raise RuntimeError('boom')
 
-        assert gate._accounts[0].probe_in_flight is False
+        assert gate.probe_in_flight_account_names == ()
 
     @pytest.mark.asyncio
-    async def test_settle_prevents_release(self):
-        """Calling slot.settle() prevents __aexit__ from releasing."""
+    async def test_an_observed_verdict_suppresses_the_exit_release(self):
+        """Once observed, the slot's exit releases nothing — not even a claim
+        another caller took on the same account since."""
         gate = _make_gate(num_accounts=2)
-        # Simulate heuristic cap detection path: _handle_cap_detected is
-        # called directly, which clears probe_in_flight; slot.settle() marks
-        # the slot as handled so __aexit__ doesn't call release_probe_slot.
-        gate._accounts[0].probing = True
-        gate._open.set()
+        drive_to(gate, 'max-a', AccountPhase.PROBING)
 
         async with gate.invoke_slot() as slot:
-            assert gate._accounts[0].probe_in_flight is True
-            # Simulate _handle_cap_detected clearing probe_in_flight
-            gate._handle_cap_detected('heuristic cap', None, slot.token)
-            slot.settle()
+            assert slot.observe(_failed(f'{_CAP} resets in 3h')).verdict is AccountVerdict.CAPPED
+            # The clock passes the reset and another caller claims max-a's probe.
+            assert gate.reopen_expired_caps(now=datetime.now(UTC) + timedelta(hours=4)) is True
+            other = gate.try_lease()
+            assert other is not None and other.name == 'max-a'
 
-        assert gate._accounts[0].capped is True
-        assert gate._accounts[0].probe_in_flight is False
+        assert gate.probe_in_flight_account_names == ('max-a',)
+        assert gate.lease_is_current(other)
 
     @pytest.mark.asyncio
     async def test_normal_account_no_probe(self):
-        """Non-probing accounts: confirm works, no probe_in_flight involved."""
+        """A non-probing account: an observed success, no probe claim involved."""
         gate = _make_gate(num_accounts=1)
 
         async with gate.invoke_slot() as slot:
             assert slot.token == 'token-a'
-            assert gate._accounts[0].probe_in_flight is False
-            slot.confirm(1.0)
+            assert gate.probe_in_flight_account_names == ()
+            decision = slot.observe(AgentResult(success=True, output='done', cost_usd=1.0))
 
-        assert gate._accounts[0].probe_in_flight is False
+        assert decision.verdict is AccountVerdict.SERVED
+        assert gate.probe_in_flight_account_names == ()
+        assert gate.cumulative_cost == pytest.approx(1.0)
 
 
 def test_orchestrator_usage_gate_shim_is_gone() -> None:

@@ -569,6 +569,24 @@ allowlist test greps real imports.
    (`fused-memory/src/fused_memory/reconciliation/coalescing.py`, `event_buffer.py`), and one
    batched backend write for the edge drops and stamps. Raised by ζ's review (task 8418); none of
    these files is ζ's.
+   *Resolved in task 11406 (2026-12-17):* neither a coalescing key nor a count exclusion. A
+   coalescing key would fold away the per-task rows row 15 needs. Excluding the rows from
+   `count_buffered` alone would leave them in the trigger, the stats and the stage drains. Instead
+   the five follow-up hold events and a registered holder's `holder_protected` refusal
+   (`models/reconciliation.py::LEDGER_EVENT_TYPES`) are stored with
+   their own status, `recorded`, so every `buffered` query skips them by construction
+   (`fused-memory/src/fused_memory/recon_state/event_buffer.py::EventBuffer.push`). `peek_recorded`
+   reads them back, one row per task, and `cleanup_drained` sweeps them with the drained rows.
+   `backlog_policy.py` and `coalescing.py` are unchanged. A release also commits its events in
+   one buffer write (`EventBuffer.push_many`, through `TaskInterceptor.hold_emit_batch`) instead
+   of N queued pushes, so it never bursts the global queue depth that every project's backlog
+   counts (`fused-memory/src/fused_memory/recon_state/backlog_policy.py::BacklogPolicy.current_backlog`).
+   The second option was taken too: promotion writes one
+   `TaskBackendProtocol.drop_edges_with_metadata` batch per closure level, so a release's directly
+   held tasks land in one backend write, and each further closure level in one more. Measured on a test SQLite
+   store on a heavily loaded host, a `set_task_status` releasing 3,000 took 8.8 s and 10.5 s and
+   grew the backlog by 1, against 109.4 s and 3,001 (refused at the default limit of 500) for the
+   code before it.
 
 ## Appendix A. G1 / G3 / G6 self-check
 

@@ -950,6 +950,7 @@ async def apply_audit_annotations(
             await backend.update_task(
                 task_id, project_root,
                 metadata=json.dumps({'x_provenance_audit': annotation}),
+                metadata_mode='merge',
                 tag=tag,
             )
             logger.info('Annotated task %s (verdict=%s)', task_id, verdict)

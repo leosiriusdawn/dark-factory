@@ -15,9 +15,13 @@ The executors:
   opener owns the three-state mapping.
 - :func:`read_runs_db_async` is the async form of :func:`read_runs_db`; with a
   caller's aiosqlite connection it runs there instead.
+- :func:`run_query_async` is the async form of :func:`run_query`: on a
+  caller's aiosqlite connection; raises.
 
-A decode error propagates from all three (INV-11). The sync executors refuse
-to run on a thread with a running event loop (INV-8).
+A decode error propagates from all four (INV-11). The sync executors refuse
+to run on a thread with a running event loop (INV-8), and the async ones
+decode on a worker thread, so a large window's decode never stalls the
+caller's loop.
 
 Schema skew (D4b): before running, the executor probes ``pragma_table_info``
 for each table the query's variants require, runs the first variant whose
@@ -330,6 +334,22 @@ async def _fetch_async(
     return variant, rows
 
 
+async def _decode_off_the_loop(variant: RunsQuery[T], rows: list[sqlite3.Row]) -> T:
+    """*variant*'s decode of *rows*, on a worker thread: decode is pure (see RunsQuery)."""
+    return await asyncio.to_thread(variant.decode, rows)
+
+
+async def run_query_async(conn: aiosqlite.Connection, query: RunsQuery[T]) -> T:
+    """Async :func:`run_query`: run *query* on the caller's aiosqlite *conn*.
+
+    *conn* is opened on read_only_uri. Raises :class:`SchemaTooOld` and
+    ``sqlite3.Error``; the caller maps them. The connection's own
+    ``row_factory`` is left as it was. The rows are decoded on a worker thread.
+    """
+    variant, rows = await _fetch_async(conn, query)
+    return await _decode_off_the_loop(variant, rows)
+
+
 async def read_runs_db_async(
     conn: aiosqlite.Connection | None, query: RunsQuery[T], *, path: str | Path
 ) -> ReadResult[T]:
@@ -338,7 +358,7 @@ async def read_runs_db_async(
     With *conn* None it runs :func:`read_runs_db` on a worker thread, so the
     refusal checks and their mapping have one home. With a caller's aiosqlite
     *conn* (opened on read_only_uri) it runs there, mapping failures the same
-    way against *path*.
+    way against *path*, and decodes the rows on a worker thread.
     """
     if conn is None:
         return await asyncio.to_thread(read_runs_db, path, query)
@@ -347,4 +367,4 @@ async def read_runs_db_async(
         variant, rows = await _fetch_async(conn, query)
     except (SchemaTooOld, sqlite3.Error, OSError) as exc:
         return _unreadable(resolved, exc)
-    return Read(variant.decode(rows))
+    return Read(await _decode_off_the_loop(variant, rows))

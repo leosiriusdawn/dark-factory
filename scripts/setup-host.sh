@@ -1101,8 +1101,8 @@ info "Creating Claude Code skill symlinks"
 
 # Every operator skill is wired as a whole-directory symlink under
 # ~/.claude/skills/<name> so its references/ and scripts/ travel with it and
-# tools that symlink ~/.claude/skills (Codex via ~/.agents/skills, Antigravity
-# via ~/.gemini/config/skills) pick them all up from one source.
+# other tools pick them all up from one source: Codex via an ~/.agents/skills
+# symlink, Antigravity via the ~/.gemini/config/skills.json manifest below.
 #
 # Deliberately NOT wired: escalation-watcher-auto and unblock-auto are
 # sub-agent-only skills loaded programmatically by the orchestrator/watcher —
@@ -1122,6 +1122,7 @@ _operator_skills=(
   prd
   recon-escalation-watcher
   reflect
+  refile
   review
   review-all
   review-briefing
@@ -1159,6 +1160,26 @@ if [ -d "$COMMANDS_DIR" ]; then
       fi
     done
   done
+fi
+
+# Antigravity refuses read_file on anything inside its own config dir, and
+# follows symlinks to decide, so a ~/.gemini/config/skills link lists every
+# skill but leaves each one unreadable. Declare ~/.claude/skills in a
+# skills.json manifest instead, and retire such a link. An existing
+# skills.json is the operator's own and is left alone.
+GEMINI_CONFIG_DIR="$HOME/.gemini/config"
+legacy_gemini_skills="$GEMINI_CONFIG_DIR/skills"
+if [ -L "$legacy_gemini_skills" ] && [ "$(readlink -f "$legacy_gemini_skills")" = "$(readlink -f "$SKILLS_DIR")" ]; then
+  rm "$legacy_gemini_skills"
+  ok "Removed legacy ~/.gemini/config/skills symlink"
+fi
+gemini_skills_manifest="$GEMINI_CONFIG_DIR/skills.json"
+if [ -e "$gemini_skills_manifest" ]; then
+  ok "Keeping existing ~/.gemini/config/skills.json"
+else
+  mkdir -p "$GEMINI_CONFIG_DIR"
+  printf '{\n  "entries": [\n    { "path": "~/.claude/skills" }\n  ]\n}\n' > "$gemini_skills_manifest"
+  ok "Antigravity skills.json -> ~/.claude/skills"
 fi
 
 # ---------------------------------------------------------------------------

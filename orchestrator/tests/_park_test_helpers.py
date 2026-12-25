@@ -18,10 +18,9 @@ from typing import Any, NamedTuple
 from _orch_helpers import HermeticMcpSession
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
+from shared.scheduler_overrides import OverrideStore, ParkEvictionRequestStore
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.overrides import OverrideStore
-from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.scheduler import Scheduler
 
 

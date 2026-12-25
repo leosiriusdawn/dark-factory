@@ -1,0 +1,132 @@
+# Task 7866, section "Free space: trend, floors, plateau".
+# One-off evidence. Run after gc_arms.py.txt: python3 -I free_space.py.txt
+# Inputs: /tmp/7866-gc.json (pool-health free= series, passes), /tmp/7866-orch-{pre,post}.log.
+import re, json, math, collections, statistics as st, datetime as dt
+
+U = dt.timezone.utc
+def T(s): return dt.datetime.fromisoformat(s).astimezone(U).timestamp()
+def iso(t): return dt.datetime.fromtimestamp(t, U).strftime('%Y-%m-%dT%H:%MZ')
+PRE0 = T('2026-12-08T16:57:15+00:00'); POST0 = T('2026-12-15T19:55:28+00:00'); SNAP = T('2026-12-23T10:26:59+00:00')
+WIN = {'PRE': (PRE0, PRE0 + 7 * 86400), 'POST': (POST0, POST0 + 7 * 86400), 'POST+': (POST0, SNAP)}
+G = json.load(open('/tmp/7866-gc.json'))
+free = [(t, f) for t, f in G['free']]
+T95 = {3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306}
+
+def ols(x, y):
+    n = len(x); mx = st.mean(x); my = st.mean(y)
+    sxx = sum((a - mx) ** 2 for a in x); b = sum((a - mx) * (c - my) for a, c in zip(x, y)) / sxx
+    a0 = my - b * mx; res = [c - (a0 + b * a) for a, c in zip(x, y)]
+    s2 = sum(r * r for r in res) / (n - 2); return a0, b, math.sqrt(s2 / sxx), sum(r * r for r in res)
+
+print('== daily min / mean / max (GiB), UTC day pieces inside each window ==')
+for w in ('PRE', 'POST'):
+    a, b = WIN[w]; d = collections.defaultdict(list)
+    for t, f in free:
+        if a <= t < b: d[dt.datetime.fromtimestamp(t, U).strftime('%m-%d')].append(f)
+    for k, v in sorted(d.items()): print(f'{w} {k} n={len(v)} min {min(v)} mean {st.mean(v):.0f} max {max(v)}')
+    F = [(f, t) for t, f in free if a <= t < b]
+    print(f'{w}: min {min(F)[0]} at {iso(min(F)[1])}; max {max(F)[0]} at {iso(max(F)[1])}; first {F[0][0]}, last {F[-1][0]}')
+
+print('\n== OLS slope, GiB/day ==')
+fits = {}
+for w, (a, b) in WIN.items():
+    P = [((t - a) / 86400, f) for t, f in free if a <= t < b]
+    a0, b1, se, _ = ols([p[0] for p in P], [p[1] for p in P])
+    # daily-mean fit: honest CI under the 5-minute samples' autocorrelation
+    d = collections.defaultdict(list)
+    for x, f in P: d[int(x)].append((x, f))
+    D = [(st.mean(x for x, _ in v), st.mean(f for _, f in v)) for k, v in sorted(d.items()) if len(v) >= 200]
+    da, db, dse, _ = ols([p[0] for p in D], [p[1] for p in D])
+    tq = T95.get(len(D) - 2, 2.0)
+    fits[w] = (b1, db, dse, tq, len(D), P)
+    print(f'{w}: 5-min OLS {b1:+.1f} GiB/day (naive SE {se:.1f}, n={len(P)}); '
+          f'daily-mean OLS {db:+.1f} GiB/day, 95% CI [{db - tq*dse:+.1f}, {db + tq*dse:+.1f}] (n={len(D)} days)')
+
+print('\n== floor events ==')
+for w, (a, b) in WIN.items():
+    F = [f for t, f in free if a <= t < b]
+    print(f'{w}: samples below 500 GiB: {sum(f < 500 for f in F)}; below 200 GiB: {sum(f < 200 for f in F)}')
+
+print('\n== large single-interval steps (|Δ| >= 150 GiB between consecutive samples), POST+ ==')
+P = [(t, f) for t, f in free if WIN['POST+'][0] <= t < WIN['POST+'][1]]
+for (t0, f0), (t1, f1) in zip(P, P[1:]):
+    if abs(f1 - f0) >= 150:
+        inpass = [p for p in G['passes'] if p['start'] - 300 <= t1 and p['end'] + 300 >= t0]
+        print(f'  {iso(t0)} -> {iso(t1)}: {f1 - f0:+d} GiB; orchestrator passes overlapping: '
+              f'{[(p["end_iso"], p["fields"]["reset"]) for p in inpass]}')
+
+print('\n== saturating fit free(t) = Finf + (F0 - Finf) exp(-t/tau), POST+ daily means, vs linear ==')
+a, b = WIN['POST+']
+d = collections.defaultdict(list)
+for t, f in free:
+    if a <= t < b: d[int((t - a) // 86400)].append(((t - a) / 86400, f))
+D = [(st.mean(x for x, _ in v), st.mean(f for _, f in v)) for k, v in sorted(d.items()) if len(v) >= 100]
+X = [p[0] for p in D]; Y = [p[1] for p in D]
+la, lb, lse, lsse = ols(X, Y)
+best = None
+for i in range(1, 600):
+    tau = i * 0.1
+    z = [math.exp(-x / tau) for x in X]
+    # Y = Finf*(1 - z) + F0*z  -> linear in (Finf, F0)
+    s11 = sum((1 - q) ** 2 for q in z); s12 = sum((1 - q) * q for q in z); s22 = sum(q * q for q in z)
+    r1 = sum((1 - q) * y for q, y in zip(z, Y)); r2 = sum(q * y for q, y in zip(z, Y))
+    det = s11 * s22 - s12 * s12
+    if abs(det) < 1e-9: continue
+    finf = (r1 * s22 - r2 * s12) / det; f0 = (s11 * r2 - s12 * r1) / det
+    sse = sum((y - (finf * (1 - q) + f0 * q)) ** 2 for q, y in zip(z, Y))
+    if best is None or sse < best[0]: best = (sse, tau, finf, f0)
+n = len(D)
+aic_lin = n * math.log(lsse / n) + 2 * 2; aic_sat = n * math.log(best[0] / n) + 2 * 3
+print(f'n={n} daily means: linear {la:.0f} {lb:+.1f}/day SSE {lsse:.0f} AIC {aic_lin:.1f}; '
+      f'saturating tau={best[1]:.1f} d Finf={best[2]:.0f} F0={best[3]:.0f} SSE {best[0]:.0f} AIC {aic_sat:.1f}')
+print('daily means:', [(round(x, 2), round(y)) for x, y in D])
+# profile: range of Finf whose SSE is within the linear fit's SSE (not distinguishable from linear)
+ok = []
+for i in range(1, 600):
+    tau = i * 0.1; z = [math.exp(-x / tau) for x in X]
+    s11 = sum((1 - q) ** 2 for q in z); s12 = sum((1 - q) * q for q in z); s22 = sum(q * q for q in z)
+    r1 = sum((1 - q) * y for q, y in zip(z, Y)); r2 = sum(q * y for q, y in zip(z, Y))
+    det = s11 * s22 - s12 * s12
+    if abs(det) < 1e-9: continue
+    finf = (r1 * s22 - r2 * s12) / det; f0 = (s11 * r2 - s12 * r1) / det
+    sse = sum((y - (finf * (1 - q) + f0 * q)) ** 2 for q, y in zip(z, Y))
+    if sse <= lsse: ok.append((tau, finf))
+if ok: print(f'saturating fits at least as good as linear: tau {min(o[0] for o in ok):.1f}-{max(o[0] for o in ok):.1f} d, Finf {min(o[1] for o in ok):.0f}-{max(o[1] for o in ok):.0f} GiB')
+
+print('\n== turnover inputs (orchestrator journal acquire lines, POST) ==')
+LINE = re.compile(r'^(\S+) \S+ (\S+?)\[(\d+)\]: (.*)$')
+acq = collections.defaultdict(list); routes = collections.Counter()
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); msg = m.group(4)
+        r = re.search(r'acquire_warm_lane: route=(\S+) edge=\S+ lane=\S+/(_lane-\d+) task=(\S+)', msg)
+        if r:
+            acq[r.group(2)].append((t, r.group(3), r.group(1)))
+            if WIN['POST'][0] <= t < WIN['POST'][1]: routes[r.group(1)] += 1
+a, b = WIN['POST']
+rekeys = 0; tenures = []; lanes_seen = set()
+for lane, L in acq.items():
+    L.sort()
+    for (t0, k0, _), (t1, k1, r1) in zip(L, L[1:]):
+        if a <= t1 < b and k1 != k0: rekeys += 1
+    # tenures that start in POST: same task until a different task acquires; censored at POST end
+    i = 0
+    while i < len(L):
+        t0, k0, _ = L[i]
+        j = i + 1
+        while j < len(L) and L[j][1] == k0: j += 1
+        if a <= t0 < b:
+            end = L[j][0] if j < len(L) else b
+            tenures.append((min(end, b) - t0) / 86400); lanes_seen.add(lane)
+        i = j
+print(f'POST route counts: {dict(routes)}')
+print(f'POST re-keys (a lane acquired by a different task than its previous acquirer): {rekeys} ({rekeys/7:.1f}/day) over {len(acq)} lanes with acquires')
+if tenures:
+    cap = [min(x, 14) for x in tenures]
+    m1 = st.mean(cap); m2 = sum(x * x for x in cap) / len(cap)
+    print(f'tenures starting in POST: n={len(cap)}, mean {m1:.2f} d (censored at POST end), p50 {st.median(cap):.2f} d, '
+          f'mean age of a lane in steady state E[T^2]/(2E[T]) = {m2/(2*m1):.2f} d')
+pa = [p['fields'].get('preserved_assigned') for p in G['passes'] if a <= p['end'] < b and 'preserved_assigned' in p['fields']]
+print(f'preserved_assigned per POST pass: mean {st.mean(pa):.1f}, first-day mean {st.mean(pa[:90]):.1f}, last-day mean {st.mean(pa[-90:]):.1f}')

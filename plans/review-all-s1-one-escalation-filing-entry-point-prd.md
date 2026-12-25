@@ -507,7 +507,12 @@ ARCHITECTURE.md escalation paragraph.
   the task store via any automated filer, or indeed leaking out of the eval in any way") is therefore
   enforced where an eval cell is built, not at the door: λ1 and λ2 keep eval records and every other
   eval product out of production stores, μ puts corpus cells' agents under the production sandbox, and
-  the invariant `eval-writes-no-production-state` (λ2) states it. Out of scope by the lead's reading,
+  the invariant `eval-writes-no-production-state` (λ2) states it. The per-agent MCP servers
+  (plan-tools, verdict-tools) and the orchestrator's markup-outbox relays hold no workflow handle the
+  cell factory can refuse, so they resolve their stores from the worktree instead, through
+  `shared/src/shared/project_layout.py::worktree_store_root`, which places an eval cell's markup
+  escalations and fact journal under its eval worktree root (task 15046, from esc-9810-1); κ2's
+  contained record therefore never reaches the production queue directory. Out of scope by the lead's reading,
   shown to Leo: the daily memory-eval runner's `eval_regression` escalations
   (`fused-memory/scripts/memory_eval_runner.py`) are meant to reach a human, so the rule does not apply
   to them; the eval worktree's shared `.git` (refs, the single `refs/stash`, hooks, objects) stays a
@@ -927,8 +932,9 @@ INV-18 to INV-22, by landing order). Draft text:
 >
 > **Checkable design question(s)**: Does this feature add or move a store, sink, filer, queue or
 > archive that an eval cell can reach? Is the eval cell's handle on it set in `evals/profile.py`'s
-> `EVAL_PROFILE` or refused by `evals/runner.py::_cell_workflow`, and does a row of the eval boundary
-> suite fail when the cell writes to it (B11's zero-write delta for queues, `runs.db`, transcripts,
+> `EVAL_PROFILE`, refused by `evals/runner.py::_cell_workflow`, or resolved from the eval worktree by
+> `shared/project_layout.py::worktree_store_root` (a per-agent MCP server's or relay's store), and
+> does a row of the eval boundary suite fail when the cell writes to it (B11's zero-write delta for queues, `runs.db`, transcripts,
 > verify logs and task writes; B5 for memory; B10 for the agents' MCP servers)?
 >
 > **Evidence**: task 4757 measured one 53-cell campaign writing 36 memories, 7 escalations and 3 task
@@ -945,7 +951,8 @@ INV-18 to INV-22, by landing order). Draft text:
 > output.
 
 Trigger shape for gates.md: *a store, sink, filer, queue or archive an eval cell can reach, not
-declared in `EVAL_PROFILE` or refused by the eval cell factory (`eval-writes-no-production-state`)?*
+declared in `EVAL_PROFILE`, refused by the eval cell factory, or resolved from the eval worktree by
+`shared/project_layout.py::worktree_store_root` (`eval-writes-no-production-state`)?*
 ## Cross-PRD relationship
 
 Edge notation: "X → Y" means X depends on Y (Y lands first). Wave-2 tasks are named by id; wave-3

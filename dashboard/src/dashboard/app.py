@@ -4,46 +4,50 @@ Serves a single-page React UI from ``static/redux/`` and exposes a JSON API
 under ``/api/v2/dashboard/*`` that the React app polls every few seconds.
 The aggregator layer in ``dashboard.data.*`` is shared by every endpoint.
 
-This file owns app construction, lifespan wiring, the route table for the
-handlers that live in ``dashboard.api.*``, the ``/healthz`` probe apparatus
-and the endpoints not yet extracted. The three background samplers live in
-``dashboard.loops``.
+This file owns app construction, the lifespan that opens and closes the
+app's shared resources, the route table wiring every ``dashboard.api.*``
+router, and the two shell routes: ``index`` (the SPA entry point) and
+``/api/health``. Every other route lives in its own ``dashboard.api.*``
+module; the ``/healthz`` probe apparatus is in ``dashboard.api.health`` and
+the background samplers in ``dashboard.loops``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import threading
-import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import NamedTuple, cast
 
-import aiosqlite
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-from shared.asyncio_tasks import abandon_task, track_task
+from fastapi.responses import Response
 
 from dashboard.api import burndown as api_burndown_routes
+from dashboard.api import costs as api_costs_routes
+from dashboard.api import curator as api_curator_routes
 from dashboard.api import escalations as api_escalations_routes
+from dashboard.api import health as api_health_routes
 from dashboard.api import invariants as api_invariants_routes
+from dashboard.api import load as api_load_routes
 from dashboard.api import memory as api_memory_routes
+from dashboard.api import memory_evals as api_memory_evals_routes
+from dashboard.api import memory_graphs as api_memory_graphs_routes
 from dashboard.api import merge_queue as api_merge_queue_routes
 from dashboard.api import orchestrators as api_orchestrators_routes
+from dashboard.api import performance as api_performance_routes
 from dashboard.api import prds as api_prds_routes
 from dashboard.api import quality as api_quality_routes
+from dashboard.api import recon as api_recon_routes
 from dashboard.api import referent_sources as api_referent_sources_routes
+from dashboard.api import scheduler as api_scheduler_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
-from dashboard.api.clock import app_clock, install_clock, live_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api import write_proxy as api_write_proxy_routes
+from dashboard.api.clock import install_clock, live_clock
+from dashboard.api.health import build_health_probe, install_health
 from dashboard.asset_build import (
     AssetBuild,
     AssetBuildHeaders,
@@ -53,69 +57,11 @@ from dashboard.asset_build import (
 )
 from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
-from dashboard.data import memory as memory_data
-from dashboard.data import redux_api
-from dashboard.data.cap_history import (
-    AccountsSummary,
-    CapInterval,
-    bucketise_cap_sparkline,
-    compute_capped_now_and_windows,
-    read_cap_intervals,
-    summarize_accounts,
-)
-from dashboard.data.chart_utils import ChartData
-from dashboard.data.costs import (
-    aggregate_account_events,
-    aggregate_cost_by_account,
-    aggregate_cost_by_project,
-    aggregate_cost_by_role,
-    aggregate_cost_summary,
-    aggregate_cost_trend,
-)
-from dashboard.data.datum import unknown_datum
+from dashboard.data import mcp_client
 from dashboard.data.db import DbPool
-from dashboard.data.escalation_corpus import (
-    CORPUS_FRESHNESS_BOUND_SECONDS,
-    acquire_corpus,
-    corpus_queues,
-    reconciliation_queue,
-)
-from dashboard.data.load import get_load_metrics
-from dashboard.data.mcp_fanout import (
-    FANOUT_FAILURE_EXCEPTIONS,
-    PreformattedFanoutError,
-    TTLCache,
-    describe_exc,
-    first_success,
-    reap_detached_refreshes,
-)
-from dashboard.data.memory_evals import build_memory_evals, root_scan_succeeded
-from dashboard.data.metrics import (
-    fan_out_list_tickets,
-    get_curator_sparks,
-    get_recon_sparks,
-)
-from dashboard.data.model_role import aggregate_model_role_rollup
-from dashboard.data.performance import (
-    aggregate_performance_cards,
-    aggregate_performance_history,
-    unread_listing,
-)
-from dashboard.data.reconciliation import (
-    get_buffer_stats,
-    get_burst_state,
-    get_latest_verdict,
-    get_recent_runs,
-    get_watermarks,
-    partition_burst_state,
-)
-from dashboard.data.scheduler import get_scheduler_snapshot
-from dashboard.data.task_snapshot import ROW_READ_FIELDS, ROW_READ_STATUSES
-from dashboard.data.tasks import fetch_task_page
-from dashboard.data.utils import safe_gather_result
-from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
-from dashboard.loops import _BurndownStore, _MetricsStore, _QualityStore
-from dashboard.project_dbs import _cost_dbs, _cost_sources
+from dashboard.data.ttl_cache import CacheRegistry, install_caches, reap_detached_refreshes
+from dashboard.loops import BurndownStore, MetricsStore, QualityStore
+from dashboard.static_assets import RevalidatingStaticFiles, revalidating_page
 
 _pkg_dir = Path(__file__).parent
 _redux_dir = _pkg_dir / 'static' / 'redux'
@@ -274,7 +220,7 @@ async def _close_each(*closers: Callable[[], Awaitable[object]]) -> None:
     are written in.
 
     ``Exception``, never ``BaseException``, matching
-    :func:`~dashboard.data.mcp_fanout.reap_detached_refreshes`: a
+    ``dashboard/src/dashboard/data/ttl_cache.py::reap_detached_refreshes``: a
     ``CancelledError`` here is the shutdown ITSELF being cancelled, and
     carrying on through it would make teardown unkillable. Every failure is
     logged and the first also propagates, for the reason ``lifespan`` lets a
@@ -325,20 +271,27 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     this lifespan would wire its stores and loops to a config it never built.
     ``app.state`` assignment is retained purely for request handlers (which
     read ``request.app.state.config``) and for the tests that swap it.
-    ``dashboard/src/dashboard/loops.py::_metrics_loop``'s docstring states the
+    ``dashboard/src/dashboard/loops.py::metrics_loop``'s docstring states the
     resulting invariant in full;
     ``dashboard/tests/test_lifespan_resource_binding.py`` pins it.
 
+    **The caches are app-scoped**: startup builds a fresh
+    ``CacheRegistry``, installs it (``ttl_cache.py::install_caches``) and
+    parks it on ``app.state.caches``, every time and never restoring on exit,
+    so of overlapping lifespans the one entered last is the one readers see.
+
     **Shutdown also reaps detached cache refreshes**, which are the one thing
-    it ends that this lifespan did not open.  ``TTLCache`` instances are
-    module-level and so process-global: a bypass refresh abandoned by its
-    caller (``TTLCache._start_bypass``) is deliberately never cancelled while
-    the process runs, because a late store still heals the key for whoever
-    asks next.  No one asks next after shutdown, while the task still pins a
-    connection on the ``http_client`` closed below — and, the caches being
-    global, it outlives this app into the next one.  See
-    ``TTLCache.cancel_live_bypasses`` for why that reap is scoped to the
-    running event loop.
+    it ends that this lifespan did not open.  A bypass refresh its caller
+    abandoned runs on as its own task, and is deliberately never cancelled
+    while the process runs, because a late store still heals the key for
+    whoever asks next.  No one asks next after shutdown, while the task still
+    pins a connection on the ``http_client`` closed below, and nothing else
+    ends it: it outlives this app into the next one.  The reap reaches every
+    live cache through ``ttl_cache``'s enrolment, whichever registry built it,
+    since the registry a bypass's cache belongs to may already have been
+    replaced by a later lifespan.  See
+    ``dashboard/src/dashboard/data/ttl_cache.py::TTLCache.cancel_live_bypasses``
+    for why that reap is scoped to the running event loop.
 
     **Whatever else shutdown does, the resources this lifespan OPENED are
     closed on every exit path** — one where a teardown step above them raises,
@@ -359,6 +312,9 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     app.state.config = config
     install_clock(app, live_clock)
     install_asset_build(app, AssetBuild.at_start(_redux_dir))
+    registry = CacheRegistry.build()
+    install_caches(registry)
+    app.state.caches = registry
     http_client = httpx.AsyncClient(
         follow_redirects=True,
         limits=_build_http_limits(config),
@@ -366,24 +322,25 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     app.state.http_client = http_client
     pool = DbPool()
     app.state.db = pool
-    app.state.start_time = time.monotonic()
+    health = build_health_probe(config, pool, http_client)
+    install_health(app, health)
 
     # Burndown snapshot collector (writable WAL connection with full durability triad).
     burndown_path = config.burndown_db
-    burndown_store = _BurndownStore(burndown_path, busy_timeout_ms=5000)
+    burndown_store = BurndownStore(burndown_path, busy_timeout_ms=5000)
     await burndown_store.open()
     app.state.burndown_store = burndown_store
 
     # Metrics snapshot collector (separate WAL writer with full durability triad).
     metrics_path = config.metrics_db
-    metrics_store = _MetricsStore(metrics_path, busy_timeout_ms=5000)
+    metrics_store = MetricsStore(metrics_path, busy_timeout_ms=5000)
     await metrics_store.open()
     app.state.metrics_store = metrics_store
     app.state.metrics_db_path = metrics_path  # preserved for healthz / other callers
 
     # Quality sampler store (third WAL writer). Bound to the LOCAL config only:
     # its loop is its one user, so app.state gets no handle.
-    quality_store = _QualityStore(config.quality_db, busy_timeout_ms=5000)
+    quality_store = QualityStore(config.quality_db, busy_timeout_ms=5000)
     await quality_store.open()
 
     # Every background task is created here, LAST, with nothing awaited between
@@ -397,7 +354,7 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     # The reaper reclaims pool connections a cancelled request orphaned, which
     # httpcore itself cannot: dashboard/src/dashboard/http_pool.py states the
     # mechanism. It takes the LOCAL http_client — never app.state.http_client —
-    # for the reason dashboard/src/dashboard/loops.py::_metrics_loop's docstring
+    # for the reason dashboard/src/dashboard/loops.py::metrics_loop's docstring
     # gives in full (task 3771).
     samplers = (
         (
@@ -421,6 +378,9 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
         for task in background:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        # While http_client and pool are still open, so a live fan-out probe
+        # unwinds against them rather than against closed ones.
+        await health.aclose()
         # After the loops above, so THIS app's background tasks cannot
         # enqueue a fresh refresh behind this reap; before http_client.aclose()
         # below, so a cancelled refresh unwinds into a pool that still
@@ -430,8 +390,8 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
         # abandon-don't-cancel leak this reap narrows rather than abolishes.
         await reap_detached_refreshes()
         # After that reap, which cancels callers but not the exchanges they
-        # started (memory.py::_post).
-        await memory_data.cancel_inflight_exchanges()
+        # started (mcp_client.py::_post).
+        await mcp_client.cancel_inflight_exchanges()
     finally:
         await _close_each(
             burndown_store.close,
@@ -444,12 +404,14 @@ async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
 
 app = FastAPI(title='Dark Factory Dashboard', lifespan=lifespan)
 app.add_middleware(AssetBuildHeaders)
-app.mount('/static', StaticFiles(directory=str(_pkg_dir / 'static')), name='static')
+app.mount('/static', RevalidatingStaticFiles(directory=str(_pkg_dir / 'static')), name='static')
 
 # Route table for the handlers extracted out of this file (task 5586). Each
 # module owns its own router and declares its own literal path, so a path
-# and the handler serving it stay in one file.
+# and the handler serving it stay in one file. No request path matches two
+# routes in this table, so the order of these calls decides nothing.
 app.include_router(api_tasks_routes.router)
+app.include_router(api_health_routes.router)
 app.include_router(api_merge_queue_routes.router)
 app.include_router(api_burndown_routes.router)
 app.include_router(api_memory_routes.router)
@@ -460,19 +422,28 @@ app.include_router(api_task_prose_routes.router)
 app.include_router(api_invariants_routes.router)
 app.include_router(api_prds_routes.router)
 app.include_router(api_quality_routes.router)
+app.include_router(api_memory_graphs_routes.router)
+app.include_router(api_recon_routes.router)
+app.include_router(api_costs_routes.router)
+app.include_router(api_performance_routes.router)
+app.include_router(api_curator_routes.router)
+app.include_router(api_scheduler_routes.router)
+app.include_router(api_load_routes.router)
+app.include_router(api_memory_evals_routes.router)
+app.include_router(api_write_proxy_routes.router)
 
 
 # ---------------------------------------------------------------------------
-# Page route + simple endpoints
+# Shell routes
 # ---------------------------------------------------------------------------
 
 
 @app.get('/')
-async def index(request: Request) -> HTMLResponse:
+async def index(request: Request) -> Response:
     """Serve the React SPA entry point, carrying the asset build it boots with."""
     build = app_asset_build(request.app)
     html = (_redux_dir / 'index.html').read_text(encoding='utf-8')
-    return HTMLResponse(inject_page_build(html, build.on_disk() if build else None))
+    return revalidating_page(inject_page_build(html, build.on_disk() if build else None), request.headers)
 
 
 @app.get('/api/health')
@@ -480,1253 +451,8 @@ async def health() -> dict:
     return {'status': 'ok'}
 
 
-_THREAD_LIMIT = 50
-# Per-DB probe deadline. Invariant (machine-checked by
-# test_healthz_budget_is_structurally_deliverable):
-#   _DB_PROBE_TIMEOUT * len(_healthz_db_targets(...)) <= _HEALTHZ_TOTAL_BUDGET
-#   0.9 * 3 = 2.7 <= 3.0, leaving 0.3s of slack so the total deadline is a
-#   real backstop for non-probe overhead rather than a bound that coincides
-#   exactly with the sum of the parts. Raising either constant requires
-#   raising the other.
-_DB_PROBE_TIMEOUT = 0.9
-# Whole-handler deadline, strictly below the tightest real caller
-# (`curl -sf --max-time 5` in dark-factory-dashboard-watchdog.service:6),
-# leaving ~2s of headroom for HTTP connect/serialisation so the degraded
-# verdict is actually deliverable to that caller instead of arriving behind it
-# (measured before this budget existed: 503 delivered at 50.6s).
-_HEALTHZ_TOTAL_BUDGET = 3.0
-
-# Per-request budget for the DATA-PLANE (MCP fan-out) probe. Invariant
-# (machine-checked by test_healthz_data_plane_budget_is_structurally_deliverable):
-#   _DB_PROBE_TIMEOUT * len(_healthz_db_targets(...)) + _MCP_PROBE_TIMEOUT
-#     <= _HEALTHZ_TOTAL_BUDGET
-#   0.9 * 3 + 0.2 = 2.9 <= 3.0, leaving 0.1s of slack.
-#
-# NOTHING WAS WIDENED to make room: _DB_PROBE_TIMEOUT and _HEALTHZ_TOTAL_BUDGET
-# are untouched. 0.2s is sufficient precisely BECAUSE the probe never needs to
-# see a healthy fetch FINISH -- it either finds grace for free, or it leaves a
-# background task running for the NEXT /healthz to observe. See
-# _probe_mcp_fanout.
-_MCP_PROBE_TIMEOUT = 0.2
-
-# How long a single observed fan-out COMPLETION answers for.
-#
-# A lapsed grace is cheap rather than alarming: the next /healthz starts a
-# probe, and a probe younger than _MCP_PROBE_OUTSTANDING_LIMIT reports
-# 'probing', never 'timeout'. So this window only decides how often /healthz
-# spends an MCP traversal. 30.0 also absorbs the journal's routine ~2.0s
-# ReadTimeout/recovered cycles against localhost:8002 without flipping the
-# verdict.
-_MCP_FANOUT_OK_GRACE_SECONDS = 30.0
-
-# How long a LIVE probe may be outstanding before it is reported as a wedge.
-#
-# Only a completed probe stamps the grace, so an unattended dashboard's grace
-# lapses every 30.0 s and the next /healthz launches a probe it cannot observe
-# inside 0.2 s. Younger than this, that probe reports 'probing' -- it has shown
-# nothing yet -- rather than a false 'timeout'. Older, it has outlived
-# tasks.DEFAULT_WHOLE_OPERATION_BUDGET (the cap on one healthy cold task read)
-# nearly three times over, and the wedge is reported for as long as it
-# lasts. Invariant (machine-checked by
-# test_healthz_data_plane_budget_is_structurally_deliverable):
-#   _MCP_PROBE_OUTSTANDING_LIMIT >= tasks.DEFAULT_WHOLE_OPERATION_BUDGET
-_MCP_PROBE_OUTSTANDING_LIMIT = 20.0
-
-
-def _healthz_db_targets(config: DashboardConfig) -> list[tuple[str, Path]]:
-    """The (name, path) pairs /healthz probes.
-
-    Kept introspectable (rather than inlined in the handler) so the budget
-    invariant above can be checked against however many DBs are actually
-    probed instead of a hard-coded count.
-    """
-    return [
-        ('reconciliation', config.reconciliation_db),
-        ('write_journal', config.write_journal_db),
-        ('runs', config.runs_db),
-    ]
-
-
-# Abandoned _probe_db tasks (see below): the strong references that keep them
-# alive until they unwind, per shared/src/shared/asyncio_tasks.py::track_task.
-_ABANDONED_PROBES: set[asyncio.Task] = set()
-
-
-async def _probe_db(pool: DbPool, db_path: Path, budget: float) -> str:
-    """Probe one database under a single deadline covering acquire + execute + fetch.
-
-    Returns 'ok' | 'failed' | 'timeout' | 'error' | 'unavailable'. Never
-    raises for any DB-level failure — every probe outcome is a status
-    string. The single exception is caller cancellation, which is
-    propagated deliberately (see below).
-
-    'timeout' means the probe did not finish inside *budget*. 'error' means
-    it finished fast by RAISING (corrupt DB, connection closed under us,
-    disk I/O error) — a distinct fact, kept distinct because the handler
-    keys `checks['deadline_exceeded']` on 'timeout' and would otherwise tell
-    the operator a ~0ms failure blew the deadline. Only the status string
-    reaches the payload, so the exception itself is logged at WARNING with
-    exc_info; without that it would be unrecoverable anywhere.
-
-    Runs the probe in its own task and ABANDONS it — rather than awaiting
-    its cancellation — on EVERY exceptional exit from the `asyncio.wait`
-    below: budget expiry, or the caller (this coroutine's own task) being
-    cancelled out from under it. A deadline wrapped around `async with
-    conn.execute(...)` is not actually hang-free: when it fires mid-fetch,
-    the cancellation is consumed unwinding into the cursor's `__aexit__`,
-    which issues a NEW `await cursor.close()` that nothing will cancel a
-    second time. `asyncio.wait_for`/`asyncio.timeout` both await that
-    cancelled operation's unwinding, reintroducing the hazard.
-    `asyncio.wait(..., timeout=budget)` returns at the deadline WITHOUT
-    awaiting the task, so a hung cleanup can never block this handler.
-
-    Abandoning the task does not repair a wedged connection — it stays
-    wedged and will simply time out again on the next /healthz call. That's
-    intended: /healthz reports, it does not repair, and per-DB caps mean a
-    poisoned connection costs one _DB_PROBE_TIMEOUT, never the whole handler.
-
-    It does not LEAK one either, though it once did (task 3466, and again —
-    via caller cancellation rather than budget expiry — as task 4089). When
-    the abandoned task is cancelled inside `pool.get()`, DbPool keeps the
-    in-flight `aiosqlite.connect()` alive under `asyncio.shield` and adopts
-    the connection when it lands, so a slow open becomes a warm cached
-    connection for the next probe rather than a stranded (non-daemon)
-    aiosqlite worker thread. That matters here specifically: the
-    `_THREAD_LIMIT` check above exists to detect exactly such leaks, so
-    /healthz must not manufacture them itself. Caller cancellation (uvicorn
-    `--timeout-graceful-shutdown` force-cancelling request tasks at
-    restart; a client disconnect) reaches this same await, which is why the
-    `except BaseException` below re-raises rather than swallowing it — a
-    cancelled request must stay cancelled, never be laundered into a
-    'timeout' verdict.
-    """
-
-    async def _inner() -> str:
-        conn = await pool.get(db_path)
-        if conn is None:
-            return 'unavailable'
-        # Explicit await + close on the success path only — no `async with`,
-        # so cancellation never triggers a second, uncancellable close().
-        cursor = await conn.execute('SELECT 1')
-        row = await cursor.fetchone()
-        await cursor.close()
-        return 'ok' if row is not None else 'failed'
-
-    task = asyncio.create_task(_inner())
-    try:
-        done, _pending = await asyncio.wait({task}, timeout=budget)
-    except BaseException:
-        # asyncio.wait() does not cancel what it waits on, and we catch
-        # BaseException (not just CancelledError) so no exceptional exit
-        # from this await leaves the task untracked — rationale above.
-        abandon_task(task, _ABANDONED_PROBES)
-        raise
-    if task not in done:
-        abandon_task(task, _ABANDONED_PROBES)
-        return 'timeout'  # ONLY a real budget expiry is a 'timeout'
-    try:
-        return task.result()
-    except Exception:
-        # The payload can only carry a status string, so the exception itself
-        # would be unrecoverable if it were not logged here (INV-2
-        # structured-facts-at-failure).
-        logger.warning('/healthz probe failed for %s', db_path, exc_info=True)
-        return 'error'
-
-
-# --- Data-plane probe state (task 4884 / #4790) ------------------------------
-#
-# The single-flight probe, and the loop time at which a fan-out last
-# COMPLETED. Module state rather than app.state because /healthz is the only
-# reader and a test hook resets both: _mcp_probe_state_clear.
-
-
-class _LiveProbe(NamedTuple):
-    """The in-flight fan-out probe task, paired with WHEN it was started.
-
-    One value rather than two globals because the two must move together: a
-    start instant is only meaningful for the task it belongs to, so a clear
-    that forgot the timestamp would date the NEXT probe from the previous
-    one's launch and report a brand-new probe as a wedge.
-    """
-
-    task: asyncio.Task
-    started_at: float
-
-
-_mcp_probe: _LiveProbe | None = None
-_mcp_fanout_last_ok: float | None = None
-
-# Strong references to live probe tasks, held until they end -- the same hazard
-# _ABANDONED_PROBES exists for; see shared/src/shared/asyncio_tasks.py::track_task.
-_MCP_PROBES: set[asyncio.Task] = set()
-
-
-def _mcp_probe_state_clear() -> None:
-    """Test hook: forget the grace stamp and abandon any live probe task.
-
-    Deliberately DOES cancel, unlike budget expiry (see _probe_mcp_fanout): a
-    test hook's job is to leave no cross-test state behind, whereas expiry's
-    whole point is that the task keeps running for the next call to observe.
-    """
-    global _mcp_probe, _mcp_fanout_last_ok
-    live = _mcp_probe
-    _mcp_probe = None
-    _mcp_fanout_last_ok = None
-    if live is not None and not (task := live.task).done():
-        # Fire-and-forget: track_task already holds the strong reference and
-        # consumes the exception, so do NOT await the unwinding here.
-        task.cancel()
-
-
-async def _fanout_probe_completion(
-    client: httpx.AsyncClient,
-    config: DashboardConfig,
-) -> float:
-    """Run ONE fan-out fetch; return the loop time at which it COMPLETED.
-
-    Stamping the instant INSIDE the task is what makes
-    ``_MCP_FANOUT_OK_GRACE_SECONDS`` mean what its name says. Nothing consumes
-    a finished probe until the next /healthz happens to run, which can be a
-    watchdog tick — or minutes — later; dating the grace from that OBSERVATION
-    would hand a full fresh window to a fan-out that finished long ago, and so
-    mask a wedge that began in between. The two readings diverge in precisely
-    the case this probe exists to catch.
-
-    It reads ONE row of the snapshot unit's row query, because the verdict
-    needs a completed traversal and not its rows; the reasoning is recorded in
-    ``plans/dashboard-one-datum-one-path-prd.md`` ("The ``/healthz`` probe
-    reads one row of the unit's row query").
-    """
-    await fetch_task_page(
-        client, config, config.project_root,
-        statuses=sorted(ROW_READ_STATUSES), page_size=1, offset=0,
-        fields=ROW_READ_FIELDS,
-    )
-    return asyncio.get_running_loop().time()
-
-
-async def _probe_mcp_fanout(
-    client: httpx.AsyncClient,
-    config: DashboardConfig,
-    budget: float,
-) -> str:
-    """Probe whether a caller can traverse the MCP fan-out, inside *budget*.
-
-    Returns 'ok' | 'probing' | 'timeout' | 'error', extending
-    :func:`_probe_db`'s verdict-string contract by one value. Never raises for
-    a data-plane failure.
-
-    THE LOAD-BEARING RULE, in the same voice as _probe_db's: ``'timeout'``
-    means the FAN-OUT PATH could not be traversed inside the budget. It is NOT
-    a claim about fused-memory's reachability, and it is NOT a claim that a
-    fetch failed. ``'probing'`` is the fourth value and means strictly less
-    than any of them: a fan-out is in flight and has not yet demonstrated
-    anything either way. It does not flip the verdict, exactly as _probe_db's
-    ``'unavailable'`` does not.
-
-    Both of the obvious probes are wrong, and the 2026-08-27 incident is what
-    proves it. fused-memory was REACHABLE for all 19.8 hours of that wedge --
-    /api/v2/dashboard/{memory,scheduler} served fine from the same MCP server
-    over the same shared httpx client -- so a probe keyed on reachability would
-    have reported healthy throughout, which is exactly the blind spot this
-    closes. Conversely a probe keyed on the fetch SUCCEEDING false-alarms: the
-    journal's routine ReadTimeout/recovered cycles return the
-    ``{'offline': True, ...}`` marker after ~2.0s, longer than any budget that
-    fits inside _HEALTHZ_TOTAL_BUDGET. Only "could a caller get THROUGH to
-    the substrate, inside a bound" separates the two, and that is the property
-    the incident actually violated. So a COMPLETED fan-out is 'ok' whatever it
-    returned, the offline marker included.
-
-    Two signals, cheapest first:
-
-    1. GRACE -- a completion of THIS probe observed within
-       _MCP_FANOUT_OK_GRACE_SECONDS. This is what keeps an occasional 2.0s
-       ReadTimeout from flipping the verdict.
-    2. PROBE -- start, or JOIN if one is already live, a single-flight
-       background ``fetch_task_page`` and wait at most *budget* using
-       ``asyncio.wait({task}, timeout=...)`` (NOT ``wait_for``, which awaits
-       the cancelled operation's unwinding -- the same reason _probe_db uses
-       this idiom).
-
-    The probe is deliberately the RAW, uncached ``fetch_task_page``, and
-    nothing another caller stored is consulted: a stored value must never
-    answer for a traversal (one-datum-one-path PRD decision 17), because a read
-    that completed before a wedge began says nothing about whether a caller can
-    get through now.
-
-    The task is NOT cancelled on expiry and NOT relaunched while live. That is
-    what makes the two cases distinguishable at all: a healthy-but-COLD system
-    reports 'probing' while its background fetch runs (~6s worst case) and
-    'ok' from the moment it lands; a WEDGED key never lands, so once the probe
-    has been outstanding for _MCP_PROBE_OUTSTANDING_LIMIT the verdict becomes
-    'timeout' and STAYS there -- which is precisely the 19.8h fact nothing
-    reported. Cancelling on expiry would instead relaunch a doomed task per
-    watchdog tick, and single-flight is what stops three /healthz calls costing
-    three.
-
-    The grace lapses on a healthy but unattended dashboard too, and the
-    'probing' verdict is what stops that lapse reading as a wedge. See
-    _MCP_PROBE_OUTSTANDING_LIMIT.
-    """
-    global _mcp_probe, _mcp_fanout_last_ok
-    loop = asyncio.get_running_loop()
-
-    last_ok = _mcp_fanout_last_ok
-    if last_ok is not None and (loop.time() - last_ok) < _MCP_FANOUT_OK_GRACE_SECONDS:
-        return 'ok'
-
-    live = _mcp_probe
-    if live is not None and live.task.get_loop() is not loop:
-        # A Task is bound to the loop that CREATED it, and asyncio.wait()
-        # raises on one belonging to another (typically closed) loop instead
-        # of returning -- which would 500 the one handler whose entire
-        # contract is that it always delivers a verdict. Every TestClient
-        # context and every in-process loop restart makes this reachable, so
-        # the invariant is enforced here rather than left to each caller's
-        # teardown. Forget it (its own loop is gone, so nothing here can
-        # await it) and probe afresh.
-        live = None
-    if live is None:
-        task = asyncio.create_task(_fanout_probe_completion(client, config))
-        live = _LiveProbe(task=task, started_at=loop.time())
-        _mcp_probe = live
-        track_task(task, _MCP_PROBES)
-
-    done, _pending = await asyncio.wait({live.task}, timeout=budget)
-    if live.task not in done:
-        # STILL RUNNING -- leave it alone, deliberately (see above). Whether
-        # that is news depends ONLY on how long it has been outstanding.
-        if (loop.time() - live.started_at) < _MCP_PROBE_OUTSTANDING_LIMIT:
-            return 'probing'
-        return 'timeout'  # ONLY an outstanding probe past its limit is a wedge
-
-    # It completed, now or between calls. Consume it exactly once.
-    _mcp_probe = None
-    try:
-        completed_at = live.task.result()
-    except asyncio.CancelledError:
-        # Only _mcp_probe_state_clear or loop shutdown cancels a probe; report
-        # it rather than laundering it into a verdict about the data plane.
-        return 'error'
-    except Exception:
-        # The payload can only carry a status string, so the exception itself
-        # would be unrecoverable if it were not logged here (INV-2
-        # structured-facts-at-failure) -- _probe_db's rationale, verbatim.
-        logger.warning('/healthz MCP fan-out probe raised', exc_info=True)
-        return 'error'
-    # The COMPLETION instant, measured inside the task -- not the instant this
-    # call happened to observe it. See _fanout_probe_completion.
-    _mcp_fanout_last_ok = completed_at
-    return 'ok'
-
-
-@app.get('/healthz')
-async def healthz(request: Request) -> JSONResponse:
-    """Deep health check — detects thread leaks and unresponsive DB connections.
-
-    A deep diagnostic/readiness surface — deliberately NOT a liveness probe,
-    and deliberately wired to nothing that kills (see
-    plans/dashboard-availability-prd.md task epsilon, Resolved-decision 1).
-    Always returns a verdict within `_HEALTHZ_TOTAL_BUDGET` seconds, no
-    matter how badly a backing DB connection is wedged, and states that
-    budget plus whether any probe hit its deadline in the response
-    (`checks['budget_seconds']` / `checks['deadline_exceeded']`) so an
-    operator reading a 503 doesn't have to read the source to recover facts
-    the handler already had in hand.
-
-    `checks['deadline_exceeded']` reflects budget expiry ONLY. A probe that
-    fails fast by raising is reported as `'error'` (with the exception
-    logged), not `'timeout'`, so the field means what it says.
-    """
-    checks: dict = {}
-    healthy = True
-    deadline_exceeded = False
-
-    thread_count = threading.active_count()
-    threads_ok = thread_count < _THREAD_LIMIT
-    checks['threads'] = {'count': thread_count, 'limit': _THREAD_LIMIT, 'ok': threads_ok}
-    if not threads_ok:
-        healthy = False
-
-    pool: DbPool = request.app.state.db
-    config: DashboardConfig = request.app.state.config
-    checks['connections'] = {'open': pool.open_count}
-
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _HEALTHZ_TOTAL_BUDGET
-    for name, db_path in _healthz_db_targets(config):
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            checks[f'db_{name}'] = 'deadline_exceeded'
-            healthy = False
-            deadline_exceeded = True
-            continue
-        # _probe_db covers acquire + execute + fetch under ONE deadline, so a
-        # stalled pool.get() (per-path open-lock contention, a slow
-        # aiosqlite.connect()) can't hang the handler any more than a slow
-        # query can.
-        status = await _probe_db(pool, db_path, min(remaining, _DB_PROBE_TIMEOUT))
-        checks[f'db_{name}'] = status
-        if status not in ('ok', 'unavailable'):
-            healthy = False
-        # Load-bearing: keyed on 'timeout' ALONE. _probe_db reports a probe
-        # that raised as 'error', which flips healthy above but must not
-        # claim the handler blew its budget — folding 'error' back into
-        # 'timeout' here would silently re-break this flag.
-        if status == 'timeout':
-            deadline_exceeded = True
-
-    # DATA-PLANE CHECK (task 4884 / #4790), inside the SAME deadline as the DB
-    # probes above.
-    #
-    # THE RESTART DECISION, stated here so it cannot be silently reversed: a
-    # data-plane failure surfaces as this 503 with a named check and
-    # deliberately does NOT trip the watchdog's restart path. Three reasons,
-    # each with its evidence:
-    #
-    #  1. scripts/dashboard-watchdog.py::PROBE_URL already defaults to the
-    #     SHALLOW /api/health handler, not /healthz. The task text's premise
-    #     ("FAIL_STREAK consecutive /healthz failures") does not describe the
-    #     shipped watchdog.
-    #  2. Probing /healthz WAS the 2026-07-30 defect -- 192 restarts in 3
-    #     hours, ~27% downtime, from a service that was serving requests
-    #     throughout -- and moving off it was the fix. This handler's own
-    #     docstring records /healthz as deliberately wired to nothing that
-    #     kills (plans/dashboard-availability-prd.md task epsilon,
-    #     Resolved-decision 1).
-    #  3. Task 4789 has since bounded the refresh latch
-    #     (mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS = 15.0, plus a tracked
-    #     self-healing bypass), so the specific unbounded wedge a restart once
-    #     cleared can no longer persist. The residual is a slow or hung MCP
-    #     SUBSTRATE, which is not in this process -- restarting the dashboard
-    #     does not fix it, and MAX_RESTARTS/RATE_WINDOW_SECS would merely
-    #     rate-limit the flapping.
-    #
-    # THE COUNTER-ARGUMENT, named so a future reader can re-open this on
-    # evidence rather than rediscover it: a restart DID clear the 2026-08-27
-    # wedge. It no longer applies, for reason 3 -- what a restart cleared then
-    # was the never-released latch, which cannot recur. If a wedge is ever
-    # observed that a restart clears AND that 4789's bypass does not, that is
-    # new evidence and this decision should be re-opened, not worked around.
-    #
-    # Pinned by test_watchdog_probes_the_shallow_endpoint_not_healthz.
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        checks['mcp_fanout'] = 'deadline_exceeded'
-        healthy = False
-        deadline_exceeded = True
-    else:
-        http_client: httpx.AsyncClient = request.app.state.http_client
-        status = await _probe_mcp_fanout(
-            http_client, config, min(remaining, _MCP_PROBE_TIMEOUT),
-        )
-        checks['mcp_fanout'] = status
-        # 'probing' is NOT a claim of ill-health, exactly as the DB loop's
-        # 'unavailable' is not: a fan-out started moments ago has demonstrated
-        # nothing yet, and an unattended dashboard reaches that state every
-        # time the grace lapses. Folding it into the verdict would 503 an idle but
-        # perfectly healthy dashboard on a fixed cadence forever — a false
-        # alarm on the exact signal this check adds. See
-        # _MCP_PROBE_OUTSTANDING_LIMIT for the bound that keeps 'probing' from
-        # absorbing a real wedge.
-        if status not in ('ok', 'probing'):
-            healthy = False
-        # Load-bearing, exactly as in the DB loop: keyed on 'timeout' ALONE.
-        # An 'error' verdict flips healthy but must not claim the handler blew
-        # its budget.
-        if status == 'timeout':
-            deadline_exceeded = True
-
-    checks['uptime_seconds'] = round(time.monotonic() - request.app.state.start_time, 1)
-    checks['budget_seconds'] = _HEALTHZ_TOTAL_BUDGET
-    checks['deadline_exceeded'] = deadline_exceeded
-
-    return JSONResponse(
-        content={'status': 'healthy' if healthy else 'degraded', 'checks': checks},
-        status_code=200 if healthy else 503,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Multi-project DB helpers
-# ---------------------------------------------------------------------------
-
-
-async def _performance_resources(
-    config: DashboardConfig,
-    pool: DbPool,
-) -> tuple[list[aiosqlite.Connection | None], list[Path]]:
-    """Return ``(dbs, esc_dirs)`` for the performance API."""
-    roots = config.all_project_roots
-    run_paths = [root / 'data' / 'orchestrator' / 'runs.db' for root in roots]
-    esc_dirs = [root / 'data' / 'escalations' for root in roots]
-    dbs = [await pool.get(p) for p in run_paths]
-    return dbs, esc_dirs
-
-
-# ---------------------------------------------------------------------------
-# JSON API: /api/v2/dashboard/*
-# ---------------------------------------------------------------------------
-
-
-@app.get('/api/v2/dashboard/memory-graphs')
-async def api_memory_graphs(request: Request) -> JSONResponse:
-    """MEMORY_OPS from the write journal; a failed read is an unknown reading, never a 500."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    clock = app_clock(request.app)
-    db = await pool.get(config.write_journal_db)
-    render_at = clock()
-    try:
-        ops = await get_memory_ops(db, now=render_at)
-    except Exception as exc:
-        logger.warning('memory-graphs: memory ops read failed', exc_info=True)
-        ops = unknown_datum(
-            f'memory ops read failed: {type(exc).__name__}: {exc}',
-            MEMORY_OPS_FRESHNESS_BOUND_SECONDS,
-        )
-    served_at = clock()
-    return JSONResponse(redux_api.shape_memory_graphs(ops, served_at=served_at))
-
-
-@app.get('/api/v2/dashboard/recon')
-async def api_recon(request: Request) -> JSONResponse:
-    """RECON_STATE + AGENTS — latest reconciliation buffer/burst/runs/verdict."""
-    now = app_clock(request.app)()
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    db = await pool.get(config.reconciliation_db)
-
-    metrics_db = await pool.get(config.metrics_db)
-    bs_r, burst_r, wm_r, verdict_r, runs_r, sparks_r = await asyncio.gather(
-        get_buffer_stats(db, now=now),
-        get_burst_state(db, now=now),
-        get_watermarks(db),
-        get_latest_verdict(db),
-        get_recent_runs(db),
-        get_recon_sparks(metrics_db, days=1, now=now),
-        return_exceptions=True,
-    )
-    buffer_stats = safe_gather_result(
-        bs_r,
-        {'buffered_count': 0, 'oldest_event_age_seconds': None},
-        'recon/buffer',
-    )
-    burst_state_raw = safe_gather_result(burst_r, [], 'recon/burst')
-    active_burst, _ = partition_burst_state(burst_state_raw, now=now)
-    watermarks = safe_gather_result(wm_r, [], 'recon/watermarks')
-    verdict = safe_gather_result(verdict_r, None, 'recon/verdict')
-    runs = safe_gather_result(runs_r, [], 'recon/runs')
-    sparks = safe_gather_result(
-        sparks_r,
-        {
-            'buffered_count': {'labels': [], 'values': []},
-            'active_agents': {'labels': [], 'values': []},
-        },
-        'recon/sparks',
-    )
-    return JSONResponse(
-        redux_api.shape_recon(
-            buffer_stats=buffer_stats,
-            burst_state=active_burst,
-            watermarks=watermarks,
-            verdict=verdict,
-            runs=runs,
-            sparks=sparks,
-        )
-    )
-
-
-@app.get('/api/v2/dashboard/costs')
-async def api_costs(request: Request) -> JSONResponse:
-    """COSTS — flat summary, per-project / per-account / per-role / trend / events."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
-    dbs = await _cost_sources(config, pool)
-    now = app_clock(request.app)()
-    summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
-        aggregate_cost_summary(dbs, days=window.days, now=now),
-        aggregate_cost_by_project(dbs, days=window.days, now=now),
-        aggregate_cost_by_account(dbs, days=window.days, now=now),
-        aggregate_cost_by_role(dbs, days=window.days, now=now),
-        aggregate_cost_trend(dbs, days=window.days, now=now),
-        aggregate_account_events(dbs, days=window.days, now=now),
-        aggregate_model_role_rollup(dbs, days=window.days, now=now),
-        return_exceptions=True,
-    )
-    shaped = redux_api.shape_costs(
-        summary=safe_gather_result(summary, {}, 'costs/summary'),
-        by_project=safe_gather_result(by_project, {}, 'costs/by_project'),
-        by_account=safe_gather_result(by_account, {}, 'costs/by_account'),
-        by_role=safe_gather_result(by_role, {}, 'costs/by_role'),
-        trend=safe_gather_result(trend, {}, 'costs/trend'),
-        events=safe_gather_result(events, [], 'costs/events'),
-        by_model_role=safe_gather_result(
-            by_model_role, {'rows': [], 'turn_cap_saturation': {}}, 'costs/by_model_role',
-        ),
-    )
-    return JSONResponse(with_window(shaped, window))
-
-
-@app.get('/api/v2/dashboard/performance')
-async def api_performance(request: Request) -> JSONResponse:
-    """PERFORMANCE + PERFORMANCE_LISTING + served_at — per-project cards Datum, sparkline histories, and the listing's provenance."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    dbs, esc_dirs = await _performance_resources(config, pool)
-    window = _parse_window(request.query_params, default='7d')
-    now = app_clock(request.app)()
-    cards_r, history_r = await asyncio.gather(
-        aggregate_performance_cards(dbs, esc_dirs, days=window.days, now=now),
-        aggregate_performance_history(dbs, days=window.days, now=now),
-        return_exceptions=True,
-    )
-    if isinstance(cards_r, BaseException):
-        listing = safe_gather_result(
-            cards_r,
-            unread_listing(
-                f'the performance cards could not be read: {describe_exc(cards_r)}',
-                days=window.days,
-            ),
-            'perf/cards',
-        )
-    else:
-        listing = cards_r
-    shaped = redux_api.shape_performance(
-        listing=listing,
-        history=safe_gather_result(history_r, {}, 'perf/history'),
-        served_at=now,
-    )
-    return JSONResponse(with_window(shaped, window))
-
-
-# Bounds each URL's rendered 'Type: message' cause in the 502 detail; the
-# call-site WARNING keeps the full text.
-_MCP_WRITE_DETAIL_CHAR_LIMIT = 200
-
-
-def _fused_memory_unreachable_response(errors: list[str]) -> JSONResponse:
-    return JSONResponse(
-        {'error': 'fused_memory_unreachable', 'detail': '; '.join(errors)},
-        status_code=502,
-    )
-
-
-def _fused_memory_outcome_unknown_response(errors: list[str]) -> JSONResponse:
-    return JSONResponse(
-        {'error': 'fused_memory_outcome_unknown', 'detail': '; '.join(errors)},
-        status_code=502,
-    )
-
-
-async def _mcp_write_proxy(
-    http_client: httpx.AsyncClient,
-    config: DashboardConfig,
-    tool_name: str,
-    args: dict,
-    *,
-    treat_not_found_as_404: bool = True,
-) -> JSONResponse:
-    """The single MCP-write proxy behind the curator-cancel and scheduler write routes.
-
-    Validation and argument construction stay in the calling route handler.
-    This calls *tool_name* on fused_memory_urls in order, rendering transport
-    errors and mapping not_found to 404 when *treat_not_found_as_404*. It fails
-    over to the next URL only when the failure proves the request never reached
-    the server, answering 502 ``fused_memory_unreachable`` when every URL fails
-    that way. Any other failure answers 502 ``fused_memory_outcome_unknown``
-    without trying another URL, because every URL reaches the same store and
-    none of these tools is idempotent (DESIGN.md "Curator Tickets & Routing
-    Invariant").
-    """
-
-    async def _call(url: str) -> JSONResponse:
-        try:
-            result = await memory_data.mcp_tool_call(http_client, url, tool_name, args)
-        except FANOUT_FAILURE_EXCEPTIONS as exc:
-            # Rendering rationale: the describe_exc and PreformattedFanoutError docstrings.
-            detail = describe_exc(exc)
-            logger.warning('%s failed for %s: %s', tool_name, url, detail)
-            raise PreformattedFanoutError(detail[:_MCP_WRITE_DETAIL_CHAR_LIMIT]) from exc
-        # A non-dict result (list, None) is forwarded verbatim, never a 500.
-        if (
-            treat_not_found_as_404
-            and isinstance(result, dict)
-            and result.get('error') == 'not_found'
-        ):
-            return JSONResponse(result, status_code=404)
-        return JSONResponse(result)
-
-    return await first_success(
-        config.fused_memory_urls,
-        _call,
-        log_label=tool_name,
-        # _call already logs each failing URL at WARNING, so first_success
-        # stays quiet and the failure is reported exactly once.
-        log_failures=False,
-        offline_result=_fused_memory_unreachable_response,
-        ambiguous_result=_fused_memory_outcome_unknown_response,
-    )
-
-
-@app.post('/api/v2/dashboard/curator/cancel')
-async def api_curator_cancel(request: Request) -> JSONResponse:
-    """Proxy POST /curator/cancel → fused-memory cancel_ticket MCP tool.
-
-    Accepts ``{"ticket_id": "tkt_..."}`` and returns the tool's response
-    verbatim.  Status-code mapping:
-      - ``error == 'not_found'``    → 404
-      - network / transport errors  → 502
-      - everything else             → 200
-    """
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-
-    ticket_id = body.get('ticket_id') if isinstance(body, dict) else None
-    if not isinstance(ticket_id, str) or not ticket_id.startswith('tkt_'):
-        return JSONResponse(
-            {
-                'error': 'invalid_ticket_id',
-                'detail': "ticket_id must be a string starting with 'tkt_'",
-            },
-            status_code=400,
-        )
-
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-
-    # Each ticket lives on exactly one fused-memory instance, so not_found from
-    # the first reachable URL is authoritative and short-circuits the fan-out
-    # as a 404. Rationale: DESIGN.md → "Curator Tickets & Routing Invariant".
-    return await _mcp_write_proxy(
-        http_client,
-        config,
-        'cancel_ticket',
-        {'ticket_id': ticket_id},
-        treat_not_found_as_404=True,
-    )
-
-
-_CURATOR_ENDPOINT_TIMEOUT_SECONDS = 5.0
-
-
-@app.get('/api/v2/dashboard/curator')
-async def api_curator(request: Request) -> JSONResponse:
-    """CURATOR_STATE — pending tickets, latency centiles, capped sparkline."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    now = app_clock(request.app)()
-
-    # 1 + 2 + 3. Fan-out list_tickets, latency sparks, and cap intervals all
-    #              run concurrently — the fan-out dominates latency under slow
-    #              MCP, so overlapping it with DB queries cuts p95 materially.
-    _empty_sparks: dict[str, dict[str, list]] = {
-        'pending': {'labels': [], 'values': []},
-        'p50': {'labels': [], 'values': []},
-        'p90': {'labels': [], 'values': []},
-        'p99': {'labels': [], 'values': []},
-    }
-
-    # Each leg resolves its own DB connection inside the gather so that a
-    # transient pool.get failure (OSError, etc.) degrades only that leg —
-    # safe_gather_result (applied below) absorbs the failure per-leg rather
-    # than propagating out of api_curator and producing a 500.  The fan-out
-    # leg uses mcp_tool_call (not pool.get) and is therefore unaffected.
-    async def _sparks_leg() -> dict[str, dict[str, list]]:
-        md = await pool.get(config.metrics_db)
-        return await get_curator_sparks(md, days=1, now=now)
-
-    async def _intervals_leg() -> list[CapInterval]:
-        cd = await _cost_dbs(config, pool)
-        # days=7 matches _sample_curator look-back so caps older than 1 day are
-        # not misreported as uncapped (consistent with metrics.py:323).
-        return await read_cap_intervals(cd, days=7, now=now)
-
-    fanout_r, sparks_r, intervals_r, state_r = await asyncio.gather(
-        fan_out_list_tickets(
-            http_client,
-            config,
-            timeout=_CURATOR_ENDPOINT_TIMEOUT_SECONDS,
-        ),
-        _sparks_leg(),
-        _intervals_leg(),
-        # Bounded on BOTH layers, like every other probe in task 3871: the
-        # budget bounds each individual HTTP request (including pool
-        # acquisition), wait_for bounds the whole operation because a cold
-        # session is three posts across up to N urls. The outer bound is
-        # derived via memory.py::enclosing_deadline — see its docstring for
-        # why it must exceed the per-request budget.
-        asyncio.wait_for(
-            memory_data.get_curator_state(
-                http_client, config, timeout=_CURATOR_ENDPOINT_TIMEOUT_SECONDS,
-            ),
-            timeout=memory_data.enclosing_deadline(_CURATOR_ENDPOINT_TIMEOUT_SECONDS),
-        ),
-        return_exceptions=True,
-    )
-    # fan_out_list_tickets never raises a normal Exception (per-root failures are
-    # swallowed internally), but non-Exception BaseExceptions (CancelledError,
-    # KeyboardInterrupt, SystemExit) intentionally propagate via safe_gather_result
-    # so asyncio cancellation and process signals are not silenced during shutdown.
-    raw_tickets, pending_total = safe_gather_result(fanout_r, ([], 0), 'curator/fan_out')
-    curator_sparks = safe_gather_result(sparks_r, _empty_sparks, 'curator/sparks')
-    intervals: list[CapInterval] = safe_gather_result(intervals_r, [], 'curator/intervals')
-    curator_state: dict = safe_gather_result(state_r, {'offline': True}, 'curator/state')
-
-    # Map raw MCP rows to the dashboard display shape (age_seconds, title, etc.).
-    # Pure CPU — runs after the gather with no latency penalty.
-    pending: list[dict] = []
-    for r in raw_tickets:
-        created_at_str = r.get('created_at', '')
-        age_seconds: int | None = None
-        if created_at_str:
-            try:
-                created_dt = datetime.fromisoformat(created_at_str)
-                if created_dt.tzinfo is None:
-                    created_dt = created_dt.replace(tzinfo=UTC)
-                age_seconds = int((now - created_dt).total_seconds())
-            except (ValueError, TypeError):
-                age_seconds = None
-        pending.append(
-            {
-                'ticket_id': r.get('ticket_id', ''),
-                'project_id': r.get('project_id', ''),
-                'title': r.get('candidate_title') or '',
-                'files': r.get('files', []),
-                'created_at': created_at_str,
-                'age_seconds': age_seconds,
-            }
-        )
-
-    # Extract account_count from the already-fetched gate dict so healthy accounts
-    # with no recent cap events are counted as available (the denominator fix).
-    account_count: int = (
-        curator_state.get('account_count', 0) if isinstance(curator_state, dict) else 0
-    )
-
-    # capped_now (all-accounts-capped semantics via summarize_accounts) + capped_windows
-    # (all-accounts simultaneously capped merge) come from one helper — single source
-    # of truth shared with _sample_curator.  Pass account_count so healthy accounts
-    # without recent cap events are NOT counted as capped (fixes the reported bug where
-    # 1 wedged interval among N accounts showed "Capped").
-    # See dashboard.data.cap_history for the semantics rationale.
-    # The sparkline downstream (bucketise_cap_sparkline) renders the strict
-    # all-accounts-capped window — a 1 in the sparkline means EVERY account was
-    # blocked at that bucket.
-    _empty_capped: ChartData = {'labels': [], 'values': []}
-    try:
-        capped_now, capped_windows = compute_capped_now_and_windows(intervals, account_count)
-        capped_spark: ChartData = bucketise_cap_sparkline(capped_windows, now=now)
-    except Exception:
-        # Raise to WARNING so the silent capped_now=0 degrade is always visible in logs.
-        # The prior code returned capped_now=1 when any interval was open-ended; that
-        # conservative fallback would now give a false positive because the helper
-        # no longer uses any-account semantics.  WARNING is the right visibility level.
-        logger.warning('curator/capped_now_and_spark computation failed — degrading capped_now to 0', exc_info=True)
-        capped_now = 0
-        capped_spark = _empty_capped
-
-    # Compute per-account availability summary in its own try/except so a failure
-    # here does not affect capped_now / capped_spark (or vice versa).
-    _empty_summary: AccountsSummary = {'total': 0, 'capped': 0, 'available': 0, 'capped_accounts': [], 'account_names': []}
-    try:
-        accounts_summary: AccountsSummary = summarize_accounts(intervals, total_accounts=account_count)
-    except Exception:
-        logger.warning('curator/accounts_summary computation failed', exc_info=True)
-        accounts_summary = _empty_summary
-
-    if 'paused' in curator_state:
-        paused_reason: str | None = curator_state.get('paused_reason')
-    else:
-        if curator_state:
-            logger.debug('curator/state: unexpected response shape %r', curator_state)
-        paused_reason = None
-
-    return JSONResponse(
-        redux_api.shape_curator(
-            pending=pending,
-            curator_sparks=curator_sparks,
-            capped_spark=cast(dict, capped_spark),
-            capped_now=capped_now,
-            paused_reason=paused_reason,
-            pending_total=pending_total,
-            accounts_summary=accounts_summary,
-        )
-    )
-
-
-@app.get('/api/v2/dashboard/scheduler')
-async def api_scheduler(request: Request) -> JSONResponse:
-    """SCHEDULER — task contention, parks, overrides, and event sparklines."""
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    (
-        rows,
-        modules,
-        pin_queue,
-        events_by_task,
-        offline_projects,
-        paused_projects,
-        recovery_events,
-        degraded_projects,
-    ), snapshot_at = await get_scheduler_snapshot(http_client, config)
-    return JSONResponse(
-        redux_api.shape_scheduler(
-            rows=rows,
-            modules=modules,
-            pin_queue=pin_queue,
-            events_by_task=events_by_task,
-            offline_projects=offline_projects,
-            degraded_projects=degraded_projects,
-            paused_projects=paused_projects,
-            recovery_events=recovery_events,
-            snapshot_at=snapshot_at,
-        )
-    )
-
-
-_VALID_BOOST_TIERS = frozenset({'critical', 'high', 'medium', 'low', 'polish'})
-# Dashboard boundary uses 'ttl_until' (matching the row/override shape).
-# The MCP tool expects 'ttl' — translation happens in api_scheduler_clear_override.
-_VALID_CLEAR_FIELDS = frozenset({'boost_tier', 'pinned', 'reserve_now', 'ttl_until'})
-
-
-@app.post('/api/v2/dashboard/scheduler/override')
-async def api_scheduler_override(request: Request) -> JSONResponse:
-    """Proxy POST /scheduler/override → set_task_priority_override MCP tool."""
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-
-    if not isinstance(body, dict):
-        return JSONResponse({'error': 'invalid_body'}, status_code=400)
-
-    task_id = body.get('task_id')
-    if not isinstance(task_id, str) or not task_id:
-        return JSONResponse({'error': 'invalid_task_id'}, status_code=400)
-
-    project_root = body.get('project_root')
-    if not isinstance(project_root, str) or not project_root:
-        return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
-
-    boost_tier = body.get('boost_tier')
-    if boost_tier is not None and boost_tier not in _VALID_BOOST_TIERS:
-        return JSONResponse(
-            {
-                'error': 'invalid_boost_tier',
-                'detail': f'must be one of {sorted(_VALID_BOOST_TIERS)}',
-            },
-            status_code=400,
-        )
-
-    # Type-check bool fields before forwarding — forwarding 'yes'/1 verbatim
-    # would surface whatever fused-memory chooses to return, inconsistent with
-    # the strict validation applied to boost_tier/ttl_minutes/task_id/project_root.
-    pinned = body.get('pinned')
-    if pinned is not None and not isinstance(pinned, bool):
-        return JSONResponse({'error': 'invalid_pinned'}, status_code=400)
-
-    reserve_now = body.get('reserve_now')
-    if reserve_now is not None and not isinstance(reserve_now, bool):
-        return JSONResponse({'error': 'invalid_reserve_now'}, status_code=400)
-
-    pin_order = body.get('pin_order')
-    # Reject non-integer pin_order (bool subclasses int in Python, so exclude it)
-    if pin_order is not None and not (
-        isinstance(pin_order, int) and not isinstance(pin_order, bool)
-    ):
-        return JSONResponse(
-            {'error': 'invalid_pin_order', 'detail': 'pin_order must be an integer'},
-            status_code=400,
-        )
-    if pin_order is not None and pinned is not True:
-        return JSONResponse(
-            {'error': 'invalid_pin_order', 'detail': 'pin_order requires pinned=True'},
-            status_code=400,
-        )
-
-    # Validate and translate ttl_minutes → ttl_secs.
-    # Client (scheduler_drawer.jsx) sends ttl_minutes; the MCP tool takes ttl_secs.
-    # ttl_until is not forwarded — MCP uses ttl_secs, so passing ttl_until verbatim
-    # was always a no-op.
-    ttl_secs: int | None = None
-    if 'ttl_minutes' in body:
-        ttl_raw = body['ttl_minutes']
-        try:
-            ttl_val = float(ttl_raw)  # raises TypeError for None
-        except (TypeError, ValueError):
-            return JSONResponse(
-                {
-                    'error': 'invalid_ttl_minutes',
-                    'detail': 'ttl_minutes must be a positive number ≤ 1440',
-                },
-                status_code=400,
-            )
-        if ttl_val <= 0 or ttl_val > 1440:
-            return JSONResponse(
-                {
-                    'error': 'invalid_ttl_minutes',
-                    'detail': 'ttl_minutes must be a positive number ≤ 1440',
-                },
-                status_code=400,
-            )
-        ttl_secs = int(round(ttl_val * 60))
-
-    args: dict = {'task_id': task_id, 'project_root': project_root}
-    # Forward recognised optional fields; exclude ttl_until (not a MCP param)
-    # and ttl_minutes (translated above into ttl_secs).
-    for key in ('boost_tier', 'pinned', 'pin_order', 'reserve_now'):
-        if key in body:
-            args[key] = body[key]
-    if ttl_secs is not None:
-        args['ttl_secs'] = ttl_secs
-
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    return await _mcp_write_proxy(http_client, config, 'set_task_priority_override', args)
-
-
-@app.post('/api/v2/dashboard/scheduler/clear-override')
-async def api_scheduler_clear_override(request: Request) -> JSONResponse:
-    """Proxy POST /scheduler/clear-override → clear_task_priority_override MCP tool.
-
-    Without ``fields`` the whole override row is cleared. With ``fields`` each
-    named field is cleared by its own call, because the tool clears one
-    ``field`` per call; the first response that is not a 200 is returned, else
-    the last one.
-    """
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-
-    if not isinstance(body, dict):
-        return JSONResponse({'error': 'invalid_body'}, status_code=400)
-
-    task_id = body.get('task_id')
-    if not isinstance(task_id, str) or not task_id:
-        return JSONResponse({'error': 'invalid_task_id'}, status_code=400)
-
-    project_root = body.get('project_root')
-    if not isinstance(project_root, str) or not project_root:
-        return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
-
-    fields = body.get('fields')
-    if fields is not None:
-        if not isinstance(fields, list) or not fields:
-            return JSONResponse(
-                {'error': 'invalid_fields', 'detail': 'fields must be a non-empty list'},
-                status_code=400,
-            )
-        invalid = [f for f in fields if f not in _VALID_CLEAR_FIELDS]
-        if invalid:
-            return JSONResponse(
-                {'error': 'invalid_fields', 'detail': f'unknown fields: {invalid}'},
-                status_code=400,
-            )
-
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    row = {'task_id': task_id, 'project_root': project_root}
-
-    async def clear(args: dict) -> JSONResponse:
-        return await _mcp_write_proxy(http_client, config, 'clear_task_priority_override', args)
-
-    if fields is None:
-        return await clear(row)
-    for field_name in fields[:-1]:
-        response = await clear({**row, 'field': _mcp_clear_field(field_name)})
-        if response.status_code != 200:
-            return response
-    return await clear({**row, 'field': _mcp_clear_field(fields[-1])})
-
-
-def _mcp_clear_field(field_name: str) -> str:
-    """The dashboard boundary speaks 'ttl_until' (the row shape); the tool's field is 'ttl'."""
-    return 'ttl' if field_name == 'ttl_until' else field_name
-
-
-@app.post('/api/v2/dashboard/scheduler/reorder-pin-queue')
-async def api_scheduler_reorder_pin_queue(request: Request) -> JSONResponse:
-    """Proxy POST /scheduler/reorder-pin-queue → reorder_pin_queue MCP tool."""
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-
-    if not isinstance(body, dict):
-        return JSONResponse({'error': 'invalid_body'}, status_code=400)
-
-    task_ids = body.get('task_ids')
-    if not isinstance(task_ids, list):
-        return JSONResponse(
-            {'error': 'invalid_task_ids', 'detail': 'task_ids must be a list'}, status_code=400
-        )
-
-    # Validate each element at the boundary — the override endpoint enforces
-    # str/non-empty for task_id, and reorder should match.  Without this a
-    # request like task_ids=[None, {}, []] would proceed past the duplicate
-    # check (str() of dissimilar non-string objects rarely collides) and the
-    # failure would surface from fused-memory rather than failing fast here.
-    if not all(isinstance(t, str) and t for t in task_ids):
-        return JSONResponse(
-            {'error': 'invalid_task_ids', 'detail': 'task_ids must be non-empty strings'},
-            status_code=400,
-        )
-
-    project_root = body.get('project_root')
-    if not isinstance(project_root, str) or not project_root:
-        return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
-
-    if len(task_ids) != len(set(task_ids)):
-        return JSONResponse({'error': 'duplicate_task_ids'}, status_code=400)
-
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    # reorder_pin_queue forwards MCP results verbatim (no not_found→404 mapping),
-    # so the React layer can toast on 'mismatch' without an extra round-trip.
-    return await _mcp_write_proxy(
-        http_client,
-        config,
-        'reorder_pin_queue',
-        {'ordered_task_ids': task_ids, 'project_root': project_root},
-        treat_not_found_as_404=False,
-    )
-
-
-@app.post('/api/v2/dashboard/scheduler/evict-park')
-async def api_scheduler_evict_park(request: Request) -> JSONResponse:
-    """Proxy POST /scheduler/evict-park → request_park_eviction MCP tool."""
-    try:
-        body = await request.json()
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        body = None
-
-    if not isinstance(body, dict):
-        return JSONResponse({'error': 'invalid_body'}, status_code=400)
-
-    task_id = body.get('task_id')
-    if not isinstance(task_id, str) or not task_id:
-        return JSONResponse({'error': 'invalid_task_id'}, status_code=400)
-
-    project_root = body.get('project_root')
-    if not isinstance(project_root, str) or not project_root:
-        return JSONResponse({'error': 'invalid_project_root'}, status_code=400)
-
-    config: DashboardConfig = request.app.state.config
-    http_client: httpx.AsyncClient = request.app.state.http_client
-    # request_park_eviction is a pure enqueue (returns {'requested': True, ...})
-    # with no not_found semantics — forward results verbatim like reorder_pin_queue.
-    return await _mcp_write_proxy(
-        http_client,
-        config,
-        'request_park_eviction',
-        {'task_id': task_id, 'project_root': project_root},
-        treat_not_found_as_404=False,
-    )
-
-
-@app.get('/api/load')
-async def api_load(request: Request) -> JSONResponse:
-    """Host load metrics — latest value + 60-sample sparkline for each of the 9 known metrics."""
-    config: DashboardConfig = request.app.state.config
-    pool: DbPool = request.app.state.db
-    db = await pool.get(config.load_samples_db)
-    result = await get_load_metrics(db)
-    return JSONResponse(result)
-
-
-# ---------------------------------------------------------------------------
-# Memory-evals TTL cache
-# ---------------------------------------------------------------------------
-
-_MEMORY_EVALS_TTL_SECONDS = 60.0
-_memory_evals_cache: TTLCache[dict] = TTLCache(ttl_seconds=lambda: _MEMORY_EVALS_TTL_SECONDS)
-
-
-def _memory_evals_cache_clear() -> None:
-    """Clear the memory-evals TTL cache (test hook)."""
-    _memory_evals_cache.clear()
-
-
-@app.get('/api/v2/dashboard/memory-evals')
-async def api_memory_evals(request: Request) -> JSONResponse:
-    """MEMORY_EVALS — metric trends, verdicts, limits provenance and escalation parity.
-
-    The artifact scan (every metrics-*.json across every eval dir, plus the
-    limits/verdicts artifacts) runs in a worker thread via asyncio.to_thread
-    behind a ~60s single-flight TTL cache, so a cold scan never blocks the
-    event loop and repeated polls within the window are free. Each rebuild
-    reads `now` once from the app's clock (dashboard.api.clock); it stamps
-    the payload, and stamps the escalation corpus walk only if this rebuild
-    triggers one.
-
-    A scan that never REACHED the tree is served but NOT cached (cache_ok=
-    root_scan_succeeded): an absent root and an unwalkable one are both O(1) to
-    re-derive, so re-checking each poll costs nothing, while caching them
-    would keep reporting "no evals have ever run" for a full TTL window after
-    the tree lands. A build-ABORTING bug (a top-level internal_error, carrying
-    no eval_id) is likewise not cached: how much of the tree is missing from
-    that payload is unknown, and a bug is never a steady state. A degraded ROW
-    (a corrupt metrics file, an unknown kind, or a per-eval internal_error that
-    cost exactly one eval row) IS still cached — the walk happened, re-running
-    it would not fix it, and that walk is the expensive thing this cache exists
-    to prevent. The issue rides the payload either way, so which side of that
-    line a degradation falls on costs the operator no visibility.
-
-    Same idiom as the escalation corpus cache
-    (dashboard/src/dashboard/data/escalation_corpus.py::acquire_corpus): both
-    decline to cache only a scan that reached NOTHING. The asymmetry is that
-    memory-evals has ONE root, so "reached nothing" and "reached not
-    everything" coincide here; the corpus has N queues and must distinguish
-    them.
-
-    The escalation source is the reconciliation queue
-    (escalation_corpus.py::reconciliation_queue): memory-eval regressions are
-    filed onto the 8103 recon queue (memory-eval-program.md M3). It is read
-    through the escalation corpus' one walk and cache, the same the Escalations
-    tab reads, so a linked alarm and its escalation row cannot disagree. The
-    queue joined and the queue id the payload names (MEMORY_EVALS.
-    escalation_queue, the key the client's links resolve under) both come from
-    that one QueueRef, so they cannot disagree either. A corpus walk that
-    raises is joined as an unknown corpus, an unreadable_escalations issue on a
-    payload cached like any degraded row, never a 500.
-    """
-    config: DashboardConfig = request.app.state.config
-    memory_evals_dir = config.memory_evals_dir
-    queue = reconciliation_queue(config)
-    key = f'{memory_evals_dir}|{queue.directory}'
-    clock = app_clock(request.app)
-
-    async def _refresh() -> dict:
-        now = clock()
-        try:
-            corpus = await acquire_corpus(corpus_queues(config), now=now)
-        except Exception as exc:
-            logger.exception('memory-evals: escalation corpus walk failed; joining no escalations')
-            corpus = unknown_datum(
-                f'the escalation corpus walk failed: {type(exc).__name__}: {exc}',
-                CORPUS_FRESHNESS_BOUND_SECONDS,
-            )
-        return await asyncio.to_thread(
-            build_memory_evals, memory_evals_dir, corpus, queue.id, now=now,
-        )
-
-    result = await _memory_evals_cache.get_or_refresh(key, _refresh, cache_ok=root_scan_succeeded)
-    return JSONResponse(redux_api.shape_memory_evals(**result, escalation_queue=queue.id))
-
-
 # Tests import these helpers directly.
 __all__: Sequence[str] = (
     'app',
     'lifespan',
-    '_performance_resources',
-    '_mcp_probe_state_clear',
-    '_memory_evals_cache_clear',
 )

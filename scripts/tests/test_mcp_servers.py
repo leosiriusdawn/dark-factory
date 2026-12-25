@@ -14,9 +14,11 @@ from typing import Any
 import mcp_servers
 import pytest
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
+from escalation.models import Escalation
 from shared.mcp_session import McpCallError
 from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
+from sitting_escalation_servers import serve_project_queue
 
 pytestmark = pytest.mark.whole_tree_guard
 
@@ -112,6 +114,34 @@ def test_call_tool_with_a_client_name_bound_is_a_post_callable() -> None:
 def test_a_tool_error_reply_raises_the_mcp_call_error_unchanged() -> None:
     with StubMcpServer(stateful=False, answer=StubAnswer.IS_ERROR) as stub, pytest.raises(McpCallError):
         mcp_servers.call_tool(stub.url, 'get_tasks', {'project_root': '/r'}, client_name='probe', timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
+
+
+@pytest.mark.medium
+def test_a_real_escalation_servers_list_reads_come_out_as_lists(tmp_path: Path) -> None:
+    """The wire truth every ToolCall script reads: fastmcp unwraps a list-annotated tool's list.
+
+    get_pending_escalations and get_task_escalations are annotated
+    ``list[dict] | dict``, so fastmcp serves their list as ``structuredContent
+    {'result': [...]}`` flagged ``wrap_result``; the port hands back the list.
+    """
+    with serve_project_queue(tmp_path, 'probe') as served:
+        call = mcp_servers.tool_call(served.base_url, client_name='probe', timeout=_LOOPBACK_CALL_TIMEOUT_SECS)
+
+        assert call('get_pending_escalations', {'compact': True}) == []
+
+        seeded = Escalation(
+            id='esc-4242-1', task_id='4242', agent_role='implementer', severity='blocking',
+            category='design_concern', summary='a seeded record',
+        )
+        (served.queue_dir / f'{seeded.id}.json').write_text(seeded.to_json(), encoding='utf-8')
+
+        pending = call('get_pending_escalations', {'compact': True})
+        assert isinstance(pending, list)
+        assert [row['task_id'] for row in pending] == ['4242']
+
+        filed = call('get_task_escalations', {'task_id': '4242', 'compact': True})
+        assert isinstance(filed, list)
+        assert [row['id'] for row in filed] == ['esc-4242-1']
 
 
 # ---------------------------------------------------------------------------

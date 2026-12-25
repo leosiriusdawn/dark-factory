@@ -79,12 +79,12 @@ def test_the_family_holds_exactly_the_two_arms_and_they_are_opt_in_by_name_only(
 @pytest.mark.parametrize('blank', [configs.MIMO_AUTH_TOKEN_ENV, configs.MIMO_BASE_URL_ENV])
 def test_a_blank_key_or_base_leaves_the_arm_without_credentials(arm, blank, monkeypatch):
     monkeypatch.setenv(blank, '')
-    assert shadow_open_policy.candidate_has_credentials(_resolve(arm)) is False
+    assert shadow_open_policy.candidate_has_credentials(_resolve(arm), chatgpt_login=True) is False
 
 
 @pytest.mark.parametrize('arm', ARMS)
 def test_a_set_key_and_base_give_the_arm_credentials(arm):
-    assert shadow_open_policy.candidate_has_credentials(_resolve(arm)) is True
+    assert shadow_open_policy.candidate_has_credentials(_resolve(arm), chatgpt_login=True) is True
 
 
 @pytest.mark.parametrize(('arm', 'control', 'model'), PAIRS)

@@ -2,8 +2,9 @@
 
 Given an explicit endpoint, that credential is the endpoint's client key.
 
-``shared.cli_invoke.invoke_claude_agent`` is the path fused-memory
-reconciliation and the legibility runner use. The spawning process holds the
+``shared.claude_runner.invoke_claude_agent`` is the path fused-memory
+reconciliation and the legibility runner reach through the retry loop's
+default dispatcher. The spawning process holds the
 OAuth pool and API keys; its child must see only ``CLAUDE_CODE_OAUTH_TOKEN``.
 The observation is the env the real child saw: a fake `claude` named by
 CLAUDE_BINARY dumps `env -0`.
@@ -21,10 +22,10 @@ import pytest
 
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import invoke_claude_agent
+from shared.claude_runner import invoke_claude_agent
 from shared.secret_env import is_secret_env_name
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',

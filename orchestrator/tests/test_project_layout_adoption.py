@@ -28,7 +28,7 @@ from click.testing import CliRunner
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared import project_layout
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.mcp_markup_middleware import MARKUP_STORM_ERROR_TYPE
 from shared.project_id import project_id_for_root
 from shared.project_layout import (

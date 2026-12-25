@@ -12,8 +12,10 @@ from pathlib import Path
 
 import pytest
 from _canon_stub import canon_calls, write_canon_stub
+from _known_red_fakes import make_book
 from _lane_episode_fakes import (
     COMMAND,
+    HEAD0,
     HEAD1,
     LANE_COMMAND,
     A,
@@ -22,11 +24,16 @@ from _lane_episode_fakes import (
     FakeLedgerClient,
     _run,
 )
+from _merge_test_schedule_fixtures import SchedRepo
 from escalation.queue import EscalationQueue
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.build_canon import PRIMITIVE, LegLauncher
 from orchestrator.config import LaneCommand, OrchestratorConfig
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.known_red import ArmSource
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook, audit_book_owners
 from orchestrator.offline_lane_confirm import (
     Confirmed,
     ConfirmMode,
@@ -37,7 +44,7 @@ from orchestrator.offline_lane_confirm import (
     outcome_to_json,
 )
 from orchestrator.offline_lane_confirm import confirm as lane_confirm
-from orchestrator.offline_lane_episode_state import PassEffect, PassObservation
+from orchestrator.offline_lane_episode_state import EpisodeStore, PassEffect, PassObservation
 from orchestrator.offline_lane_episodes import LaneEngine
 from orchestrator.offline_lane_filing import EvidenceNote
 from orchestrator.offline_lane_pass import (
@@ -64,7 +71,7 @@ from orchestrator.offline_lane_records import (
 from orchestrator.offline_lane_runs import ConfirmRunner, OutputFormat, ProbeSeam, run_probe
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL, VerifyCacheAuditHook
-from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_evidence import UnitTier
 
@@ -109,15 +116,17 @@ class FakeConfirm:
     outcome: Confirmed | Unconfirmable = REPRODUCED
     ended: Callable[[RunRecord], RunRecord] = _exited
     calls: list[tuple[ConfirmTarget, RunRecord | None]] = field(default_factory=list)
+    command: str = COMMAND
 
     async def __call__(
         self, target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner,
     ) -> Confirmed | Unconfirmable:
         self.log.append('confirm')
         self.calls.append((target, detect))
-        lane_pass = self.store.current_pass(COMMAND)
+        lane_pass = self.store.current_pass(self.command)
         assert lane_pass is not None
-        self.store.write_run(lane_pass, self.ended(_run('confirm', lane_pass.head, self.store.now(), failing=(A,))))
+        record = self.ended(_run('confirm', lane_pass.head, self.store.now(), failing=(A,)))
+        self.store.write_run(lane_pass, dataclasses.replace(record, command=self.command))
         return self.outcome
 
 
@@ -146,13 +155,14 @@ def _detect(
     *,
     failing: tuple[str, ...] = (),
     ended: Callable[[RunRecord], RunRecord] = _exited,
+    command: str = COMMAND,
 ) -> DetectSeam:
-    """A generic command's detect seam that leaves a real detect record, red when *failing* names tests."""
+    """A *command*'s detect seam that leaves a real detect record, red when *failing* names tests."""
 
     async def detect() -> tuple[int, str]:
-        lane_pass = store.current_pass(COMMAND)
+        lane_pass = store.current_pass(command)
         assert lane_pass is not None
-        record = ended(_run('detect', lane_pass.head, store.now(), failing=failing))
+        record = dataclasses.replace(ended(_run('detect', lane_pass.head, store.now(), failing=failing)), command=command)
         store.write_run(lane_pass, record)
         return record.returncode, ''
 
@@ -194,11 +204,12 @@ class Pass:
         engine: PassObserver | None = None,
         probe_runner: ProbeSeam = run_probe,
         stopping: Callable[[], bool] = never_stopping,
+        head: str = HEAD1,
     ) -> bool:
         return await run_pass(
             target,
             worktree=self.tmp_path,
-            head=HEAD1,
+            head=head,
             detect=detect,
             confirm=confirm or FakeConfirm(self.store, self.log),
             store=self.store,
@@ -444,12 +455,114 @@ async def test_the_stop_alone_never_drops_an_exit_ended_pass(tmp_path):
     assert lane.pass_blocks() == (outcome_to_json(REPRODUCED), EFFECT.to_json())
 
 
+
+def _no_verdict(record: RunRecord) -> RunRecord:
+    """*record* as a generic command that chose not to run exits: the lane's no-verdict status, by its own exit."""
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS)
+
+
+@pytest.mark.asyncio
+async def test_a_generic_detect_exiting_the_no_verdict_status_gives_no_verdict(tmp_path, caplog):
+    """Task 15015: a gated command that did not run is observed as a pass that saw nothing.
+
+    No outage probe, no confirm and no hook runs, and the engine sees no outcome, so it shows nothing
+    for any held episode (PRD ``plans/offline-lane-red-path-prd.md`` D5).
+    """
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log)
+    hook = RecordingHook(lane.log)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.offline_lane_pass'):
+        green = await lane.run(
+            _detect(lane.store, ended=_no_verdict), target=PROBED, confirm=confirm_seam, hooks=(hook,),
+            probe_runner=_probe(lane.log, SIGTERMED_PROBE),
+        )
+
+    observation = lane.observed()
+    assert green is False
+    assert lane.log == ['observe']
+    assert (observation.outcome, observation.confirm, observation.probe) == (None, None, None)
+    assert observation.detect == lane.store.last_record(COMMAND, Phase.DETECT)
+    assert observation.detect is not None and observation.detect.returncode == NO_VERDICT_EXIT_STATUS
+    assert lane.pass_blocks() == (None, EFFECT.to_json())
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith(f'offline-lane: {COMMAND} sub-run head={HEAD1[:12]} status=NO_VERDICT ended_by=exit')
+
+
+@pytest.mark.asyncio
+async def test_an_injected_generic_detect_seam_exiting_the_no_verdict_status_gives_no_verdict(tmp_path):
+    """A seam that wrote no record is judged by its exit code alone, as a green one is."""
+    lane = Pass(tmp_path)
+    hook = RecordingHook(lane.log)
+
+    green = await lane.run(_injected(NO_VERDICT_EXIT_STATUS), confirm=FakeConfirm(lane.store, lane.log), hooks=(hook,))
+
+    observation = lane.observed()
+    assert green is False
+    assert lane.log == ['observe']
+    assert (observation.detect, observation.outcome, observation.confirm) == (None, None, None)
+    assert lane.pass_blocks() == (None, EFFECT.to_json())
+
+
+def _cut_off_no_verdict(record: RunRecord) -> RunRecord:
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS, ended_by='timeout')
+
+
+def _no_verdict_with_outcomes(record: RunRecord) -> RunRecord:
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS, outcomes={A: 'passed'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target', 'command', 'failing', 'ended'),
+    [
+        pytest.param(GENERIC, COMMAND, (A,), _no_verdict, id='names-a-failing-test'),
+        pytest.param(GENERIC, COMMAND, (), _no_verdict_with_outcomes, id='carries-per-test-outcomes'),
+        pytest.param(GENERIC, COMMAND, (), _cut_off_no_verdict, id='cut-off-by-the-bound'),
+        pytest.param(LaneLeg.numeric(), LEGACY_NUMERIC_COMMAND, (), _no_verdict, id='legacy-numeric-leg'),
+        pytest.param(LaneLeg.infra(), LEGACY_INFRA_COMMAND, (), _no_verdict, id='legacy-infra-leg'),
+    ],
+)
+async def test_the_no_verdict_status_is_an_ordinary_red_unless_a_generic_detect_ran_nothing(
+    tmp_path, target: LaneLeg, command: str, failing: tuple[str, ...], ended: Callable[[RunRecord], RunRecord],
+):
+    """A run showing any sign of having run tests, or not a generic detect, cannot use 77 to hide a red."""
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log, command=command)
+
+    green = await lane.run(
+        _detect(lane.store, failing=failing, ended=ended, command=command), target=target, confirm=confirm_seam,
+    )
+
+    assert green is False
+    assert lane.log[0] == 'confirm'
+    assert lane.observed().outcome == REPRODUCED
+
+
 def test_production_registers_the_verify_cache_audit_hook(tmp_path):
     (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), None)
 
     assert isinstance(hook, VerifyCacheAuditHook)
     assert asyncio.run(hook(COMMAND, HEAD1, REPRODUCED, ())) == ()
     assert not registry.registry_db_path(tmp_path).exists()
+
+
+def test_with_no_book_the_production_hooks_are_the_verify_cache_audit_hook_alone(tmp_path):
+    (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), None, book=None)
+
+    assert isinstance(hook, VerifyCacheAuditHook)
+
+
+@pytest.mark.asyncio
+async def test_with_a_book_the_known_red_audit_hook_follows_the_verify_cache_audit_hook(tmp_path):
+    scene = await make_book(tmp_path, mode='on')
+
+    verify_cache_hook, known_red_hook = lane_pass_outcome_hooks(
+        OrchestratorConfig(project_root=tmp_path), None, book=scene.book,
+    )
+
+    assert isinstance(verify_cache_hook, VerifyCacheAuditHook)
+    assert isinstance(known_red_hook, KnownRedAuditHook)
 
 
 AUDIT_LEG = LaneLeg.generic(LaneCommand(
@@ -461,25 +574,25 @@ BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
 BETA_KEY = keys.UnitKey.of('module:beta:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:beta', 'b' * 40)))
 
 
-def _audit_record(store: RunRecordStore, phase: str) -> RunRecord:
+def _audit_record(store: RunRecordStore, phase: str, node: str = ALPHA_NODE) -> RunRecord:
     lane_pass = store.current_pass(AUDIT_COMMAND)
     assert lane_pass is not None
-    record = dataclasses.replace(_run(phase, lane_pass.head, store.now(), failing=(ALPHA_NODE,)), command=AUDIT_COMMAND)
+    record = dataclasses.replace(_run(phase, lane_pass.head, store.now(), failing=(node,)), command=AUDIT_COMMAND)
     store.write_run(lane_pass, record)
     return record
 
 
-def _audit_detect(store: RunRecordStore) -> DetectSeam:
+def _audit_detect(store: RunRecordStore, node: str = ALPHA_NODE) -> DetectSeam:
     async def detect() -> tuple[int, str]:
-        return _audit_record(store, 'detect').returncode, ''
+        return _audit_record(store, 'detect', node).returncode, ''
 
     return detect
 
 
-def _audit_confirm(store: RunRecordStore) -> ConfirmSeam:
+def _audit_confirm(store: RunRecordStore, node: str = ALPHA_NODE) -> ConfirmSeam:
     async def confirm(target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner) -> Confirmed:
-        _audit_record(store, 'confirm')
-        return Confirmed(ConfirmMode.INTERSECTED, (ALPHA_NODE,), (), ())
+        _audit_record(store, 'confirm', node)
+        return Confirmed(ConfirmMode.INTERSECTED, (node,), (), ())
 
     return confirm
 
@@ -613,7 +726,7 @@ async def test_a_red_pass_hands_its_confirm_a_runner_through_the_resolved_launch
     async def confirm_through_runner(
         target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner,
     ) -> Confirmed | Unconfirmable:
-        await runner(['sh', '-c', 'exit 0'], cwd=tmp_path, output_format=OutputFormat.OPAQUE, junit_path=None, nice=())
+        await runner(['sh', '-c', 'exit 0'], cwd=tmp_path, output_format=OutputFormat.PYTEST, junit_path=None, nice=())
         return REPRODUCED
 
     await run_pass(
@@ -631,3 +744,82 @@ async def test_a_red_pass_hands_its_confirm_a_runner_through_the_resolved_launch
 
     assert resolved == [tmp_path]
     assert canon_calls(tmp_path) == [['exec', '--', 'sh', '-c', 'exit 0']]
+
+
+@pytest.mark.asyncio
+async def test_open_question_8_the_hooks_see_one_head_and_the_episode_records_it(tmp_path):
+    """The detect and the confirm a hook is shown both ran on the pass head; the episode keeps it as its first red."""
+    lane = Pass(tmp_path)
+    engine = LaneEngine(
+        OrchestratorConfig(project_root=tmp_path), FakeAncestry(),
+        task_client=FakeLedgerClient(lane.log), escalation_queue=None, now=lane.clock,
+    )
+    hook = RecordingHook(lane.log, notes=())
+    await lane.run(_detect(lane.store, command=AUDIT_COMMAND), target=AUDIT_LEG, engine=engine, head=HEAD0)
+    lane.clock.advance(minutes=30)
+
+    await lane.run(
+        _audit_detect(lane.store), target=AUDIT_LEG, confirm=_audit_confirm(lane.store), hooks=(hook,), engine=engine,
+    )
+
+    ((command, head, outcome, run_records),) = hook.calls
+    assert (command, head) == (AUDIT_COMMAND, HEAD1)
+    assert sorted((record.phase, record.head) for record in run_records) == [
+        (Phase.CONFIRM, HEAD1), (Phase.DETECT, HEAD1),
+    ]
+    assert isinstance(outcome, Confirmed)
+    assert outcome.reproduced == (ALPHA_NODE,)
+    assert parse_node(ALPHA_NODE) == PytestNode('alpha', 'tests/test_a.py::t1')
+    episode = EpisodeStore(tmp_path, clock=lane.clock).load(AUDIT_COMMAND).episodes[ALPHA_NODE]
+    assert (episode.first_red_head, episode.last_green_head) == (HEAD1, HEAD0)
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+@pytest.mark.defect('review:12440:7e0c8623f8d8')
+@pytest.mark.parametrize(
+    ('repo_file', 'node', 'expected'),
+    [
+        ('alpha/tests/test_a.py', ALPHA_NODE, ('alpha/tests/test_a.py', 'tests/test_a.py::t1')),
+        (
+            'tests/repo_guards/test_y.py',
+            str(PytestNode('tests/repo_guards', 'tests/repo_guards/test_y.py::test_t')),
+            ('tests/repo_guards/test_y.py', 'tests/repo_guards/test_y.py::test_t'),
+        ),
+    ],
+    ids=['self-rooted', 'tree-rooted'],
+)
+async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns(tmp_path, repo_file, node, expected):
+    repo = SchedRepo.init(tmp_path / 'repo', {repo_file: 'def t1():\n    assert False\n'})
+    head = repo.head()
+    scene = await make_book(tmp_path, mode='on', search=False)
+    config = OrchestratorConfig(project_root=repo.root, merge_known_red=MergeKnownRedConfig(mode=KnownRedMode.ON, search=False))
+    hooks = lane_pass_outcome_hooks(config, EscalationQueue(tmp_path / 'escalations'), book=scene.book)
+    lane = Pass(repo.root)
+    client = FakeLedgerClient(lane.log)
+    engine = LaneEngine(
+        config, FakeAncestry(), task_client=client, escalation_queue=None, now=lane.clock,
+        book_owners=audit_book_owners(scene.book),
+    )
+
+    async def one_pass() -> None:
+        await lane.run(
+            _audit_detect(lane.store, node), target=AUDIT_LEG, confirm=_audit_confirm(lane.store, node), hooks=hooks,
+            engine=engine, head=head,
+        )
+
+    await one_pass()
+
+    (entry,) = scene.book.open()
+    assert (entry.check.file, entry.check.test_id) == expected
+    assert (entry.first_red_sha, entry.armed_by) == (head, ArmSource.AUDIT)
+    (brk,) = scene.filer.breaks
+    assert entry.fix_task_id == '1001'
+
+    lane.clock.advance(minutes=30)
+    await one_pass()
+
+    assert client.submitted == []
+    assert scene.filer.breaks == [brk]
+    episode = EpisodeStore(repo.root, clock=lane.clock).load(AUDIT_COMMAND).episodes[node]
+    assert episode.covering_task_id == '1001'

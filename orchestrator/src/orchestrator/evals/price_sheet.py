@@ -31,7 +31,6 @@ from orchestrator.operator_config_home import operator_config_dir
 __all__ = [
     'PRICE_SHEET_ENV',
     'PRICE_SHEET_NAME',
-    'ChatGptLogin',
     'ClaudeSeat',
     'CreditPlanPrice',
     'LevelTwoShare',
@@ -39,6 +38,7 @@ __all__ = [
     'Period',
     'PriceSheet',
     'PriceSheetError',
+    'WeeklyCapacityPlan',
     'load_price_sheet',
     'price_sheet_path',
 ]
@@ -121,13 +121,17 @@ class CreditPlanPrice(_Frozen):
         return weekly_price / weekly_credits
 
 
-class ChatGptLogin(_Frozen):
-    """The ChatGPT login codex arms run on: its price and its measured weekly capacity in list dollars."""
+class WeeklyCapacityPlan(_Frozen):
+    """A plan bought for a price and measured by its weekly capacity in list dollars.
+
+    Two plans have this shape: the ChatGPT login codex arms run on, and the
+    Antigravity plan the agy arm runs on.
+    """
 
     price_usd: float = Field(gt=0)
     period: Period
     weekly_capacity_list_usd: float | None = Field(
-        default=None, gt=0, description='None while the capacity is unmeasured: the login is then unpriced.',
+        default=None, gt=0, description='None while the capacity is unmeasured: the plan is then unpriced.',
     )
 
     @property
@@ -158,7 +162,8 @@ class LevelTwoShare(_Frozen):
 class PriceSheet(_Frozen):
     seat: ClaudeSeat
     credit_plans: dict[CreditPlan, CreditPlanPrice] = {}
-    chatgpt_login: ChatGptLogin
+    chatgpt_login: WeeklyCapacityPlan
+    antigravity_plan: WeeklyCapacityPlan | None = None
     verify_usd_per_hour: float = Field(gt=0)
     escalation_charge_usd: float = Field(gt=0)
     level_two_share: LevelTwoShare

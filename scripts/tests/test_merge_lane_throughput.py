@@ -8,9 +8,7 @@ non-hermetic and would self-invalidate within hours (plan decision 3).
 """
 from __future__ import annotations
 
-import argparse
 import json
-import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,94 +18,8 @@ import merge_lane_throughput as mlt
 import pytest
 from shared.merge_outcomes import OutcomeKind
 from shared.project_layout import default_project_root, runs_db
-
-# ---------------------------------------------------------------------------
-# parse_window — clock-free: ``now`` is always injected, never read inside.
-# ---------------------------------------------------------------------------
-
-NOW = datetime(2026, 9, 5, 12, 30, tzinfo=UTC)
-
-
-def test_parse_window_relative_14d_is_now_minus_14_days():
-    lo, hi = mlt.parse_window('14d', NOW)
-    assert hi == NOW
-    assert lo == NOW - timedelta(days=14)
-    assert lo.tzinfo is not None and hi.tzinfo is not None
-    assert lo.utcoffset() == timedelta(0)
-    assert hi.utcoffset() == timedelta(0)
-
-
-def test_parse_window_relative_30d_is_now_minus_30_days():
-    lo, hi = mlt.parse_window('30d', NOW)
-    assert (lo, hi) == (NOW - timedelta(days=30), NOW)
-
-
-def test_parse_window_dated_range_is_exactly_those_two_instants():
-    # The dated form is how a caller reproduces the PRD's dated baseline;
-    # `14d` resolves relative to NOW and therefore cannot (plan decision 3).
-    lo, hi = mlt.parse_window(
-        '2026-08-20T16:10:00+00:00..2026-09-03T16:10:00+00:00', NOW
-    )
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-
-
-def test_parse_window_naive_iso_endpoint_is_interpreted_as_utc():
-    lo, hi = mlt.parse_window('2026-08-20T16:10:00..2026-09-03T16:10:00', NOW)
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-    assert lo.utcoffset() == timedelta(0)
-
-
-def test_parse_window_mixed_naive_and_aware_endpoints_both_utc():
-    lo, hi = mlt.parse_window('2026-08-20T16:10:00..2026-09-03T16:10:00+00:00', NOW)
-    assert lo == datetime(2026, 8, 20, 16, 10, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 16, 10, tzinfo=UTC)
-
-
-def test_parse_window_date_only_endpoints_are_midnight_utc():
-    lo, hi = mlt.parse_window('2026-08-20..2026-09-03', NOW)
-    assert lo == datetime(2026, 8, 20, 0, 0, tzinfo=UTC)
-    assert hi == datetime(2026, 9, 3, 0, 0, tzinfo=UTC)
-
-
-@pytest.mark.parametrize('spec', ['', 'd', '14', '14x', 'a..b', '0d', '-3d'])
-def test_parse_window_rejects_malformed_specs_loudly(spec):
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    # The offending text must be echoed back — a bare "bad window" would make
-    # the operator guess which of several --window flags was wrong.
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_reversed_range():
-    spec = '2026-09-03T16:10:00+00:00..2026-08-20T16:10:00+00:00'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_empty_range_lo_equals_hi():
-    spec = '2026-09-03T16:10:00+00:00..2026-09-03T16:10:00+00:00'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_parse_window_rejects_three_part_range():
-    spec = '2026-08-20..2026-08-25..2026-09-03'
-    with pytest.raises(argparse.ArgumentTypeError) as exc:
-        mlt.parse_window(spec, NOW)
-    assert repr(spec) in str(exc.value)
-
-
-def test_iso_formats_the_spelling_the_events_table_stores():
-    # Window bounds are used directly as SQL string comparands against the
-    # `timestamp` TEXT column, so the spelling must match byte-for-byte.
-    assert mlt._iso(datetime(2026, 8, 20, 16, 10, tzinfo=UTC)) == (
-        '2026-08-20T16:10:00+00:00'
-    )
-
+from shared.run_events import EventType
+from shared.runs_read.query import open_runs_db, producer_timestamp
 
 # runs.db is built in tmp_path by conftest's `make_runs_db`, never checked in
 # as a binary blob, so every asserted number's input stays legible in a diff.
@@ -317,29 +229,26 @@ def corpus_roots(tmp_path, make_runs_db):
 
 
 # ---------------------------------------------------------------------------
-# The I/O rim: _connect_ro + load_events.
+# The I/O rim: shared.runs_read's open_runs_db + load_events. The opener's
+# mode=ro and never-create properties are pinned by
+# shared/src/shared/tasks_db_readonly.py::connect_ro's own tests.
 # ---------------------------------------------------------------------------
 
 
-def test_connect_ro_opens_readable_and_refuses_writes(make_runs_db):
-    db = make_runs_db([{'event_type': 'merge_verify'}])
-    conn = mlt._connect_ro(db)
-    try:
-        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 1
-        # The mode=ro pin. If this ever starts passing silently, the script has
-        # gained the ability to mutate a live orchestrator store.
-        with pytest.raises(sqlite3.OperationalError, match='readonly database'):
-            conn.execute(
-                "INSERT INTO events (timestamp, run_id, event_type) "
-                "VALUES ('x', 'y', 'z')"
-            )
-    finally:
-        conn.close()
+def test_collect_project_on_a_root_with_no_runs_db_creates_no_file(tmp_path):
+    root = tmp_path / 'empty_project'
+    (root / 'data' / 'orchestrator').mkdir(parents=True)
+    bundle = mlt.collect_project(root, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['error'] is not None
+    assert not runs_db(root).exists()
 
 
-def test_connect_ro_refuses_a_missing_database(tmp_path):
-    with pytest.raises(sqlite3.OperationalError):
-        mlt._connect_ro(tmp_path / 'nope.db')
+def test_the_bundle_window_is_labelled_in_the_producers_spelling(corpus_roots):
+    root_a, _ = corpus_roots
+    bundle = mlt.collect_project(root_a, CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bundle['window'] == (
+        producer_timestamp(CORPUS_LO_DT), producer_timestamp(CORPUS_HI_DT),
+    ) == (CORPUS_LO, CORPUS_HI)
 
 
 def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs_db):
@@ -362,42 +271,62 @@ def test_load_events_returns_only_in_window_rows_of_the_requested_type(make_runs
         {'event_type': 'merge_finalized', 'task_id': 'other', 'timestamp': _ts(12, 4),
          'data': {'state': 'done'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
+        by_member = mlt.load_events(conn, EventType.merge_verify, CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
     assert [r['task_id'] for r in rows] == ['at_lo', 'mid']
     assert rows[0] == {'timestamp': CORPUS_LO, 'task_id': 'at_lo',
                        'data': {'runner': 'local'}}
+    assert type(rows[0]['data']) is dict
+    # An EventType member names the same rows as its value.
+    assert by_member == rows
 
 
-def test_load_events_degrades_malformed_and_null_data_to_empty_dict(make_runs_db):
+def test_load_events_loads_null_data_as_an_empty_dict(make_runs_db):
     db = make_runs_db([
-        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 1),
-         'data': '{not json'},
         {'event_type': 'merge_verify', 'task_id': 'null', 'timestamp': _ts(12, 2),
          'data': None},
-        {'event_type': 'merge_verify', 'task_id': 'scalar', 'timestamp': _ts(12, 3),
-         'data': '42'},
         {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 4),
          'data': {'runner': 'local'}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         rows = mlt.load_events(conn, 'merge_verify', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
         conn.close()
-    # emit() is fire-and-forget, so a truncated row is possible and must not
-    # abort the read of every other row in the window.
-    assert [r['data'] for r in rows] == [{}, {}, {}, {'runner': 'local'}]
+    assert [r['data'] for r in rows] == [{}, {'runner': 'local'}]
+
+
+@pytest.mark.parametrize('payload', ['{not json', '42'])
+def test_a_malformed_payload_is_a_labelled_error_naming_the_row(
+    make_runs_db, tmp_path, corpus_roots, payload
+):
+    # No producer writes such a row (EventStore.emit stores json.dumps of a
+    # dict in one INSERT), so the read model names it rather than hiding it.
+    bad_root = _make_project_root(make_runs_db, tmp_path, 'bad', [
+        {'event_type': 'merge_verify', 'task_id': 'ok', 'timestamp': _ts(12, 1),
+         'data': {'runner': 'local'}},
+        {'event_type': 'merge_verify', 'task_id': 'bad', 'timestamp': _ts(12, 2),
+         'data': payload},
+    ])
+    root_a, _ = corpus_roots
+    bad, good = mlt.collect_projects([bad_root, root_a], CORPUS_LO_DT, CORPUS_HI_DT)
+    assert bad['error'] is not None
+    assert str(runs_db(bad_root)) in bad['error']
+    assert 'events row 2' in bad['error']
+    assert bad['sections'] == {}
+    assert good['error'] is None
+    assert good['sections']['landings_per_day']['median'] == 2.0
 
 
 def test_load_events_returns_empty_list_when_nothing_matches(make_runs_db):
     db = make_runs_db([
         {'event_type': 'merge_verify', 'timestamp': _ts(12, 1), 'data': {}},
     ])
-    conn = mlt._connect_ro(db)
+    conn = open_runs_db(db)
     try:
         assert mlt.load_events(conn, 'verdict_voided', CORPUS_LO_DT, CORPUS_HI_DT) == []
     finally:
@@ -408,7 +337,7 @@ def test_corpus_roots_materialise_both_dbs_at_the_expected_path(corpus_roots):
     root_a, root_b = corpus_roots
     for root in (root_a, root_b):
         assert (root / 'data' / 'orchestrator' / 'runs.db').is_file()
-    conn = mlt._connect_ro(root_a / 'data' / 'orchestrator' / 'runs.db')
+    conn = open_runs_db(root_a / 'data' / 'orchestrator' / 'runs.db')
     try:
         fins = mlt.load_events(conn, 'merge_finalized', CORPUS_LO_DT, CORPUS_HI_DT)
     finally:
@@ -417,20 +346,6 @@ def test_corpus_roots_materialise_both_dbs_at_the_expected_path(corpus_roots):
     # is out of window.
     assert len(fins) == 16
     assert sum(1 for f in fins if f['data']['state'] == 'done') == 13
-
-
-def test_percentile_returns_none_on_an_empty_series():
-    # NOT 0.0 — "no laptop verify in this window" must never render as a p50 of
-    # zero minutes.
-    assert mlt._percentile([], 50) is None
-
-
-def test_percentile_uses_linear_interpolation_between_order_statistics():
-    assert mlt._percentile([10.0], 50) == 10.0
-    assert mlt._percentile([0.0, 1.0, 3.0, 4.0], 50) == 2.0
-    assert mlt._percentile([0.0, 1.0, 2.0, 3.0], 90) == pytest.approx(2.7)
-    # Unsorted input must be sorted internally.
-    assert mlt._percentile([4.0, 0.0, 3.0, 1.0], 50) == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -2284,17 +2199,14 @@ _NA_WINDOW = (CORPUS_LO, CORPUS_HI)
 
 
 @pytest.mark.parametrize(
-    'render', [mlt._num, mlt._count, mlt._pct, mlt._rate],
-    ids=['_num', '_count', '_pct', '_rate'],
+    'render', [mlt._count, mlt._pct, mlt._rate],
+    ids=['_count', '_pct', '_rate'],
 )
 def test_every_renderer_turns_none_into_n_a_never_a_zero(render):
     assert render(None) == 'n/a'
 
 
 def test_the_renderers_still_format_a_real_value():
-    assert mlt._num(12.34) == '12.3'
-    assert mlt._num(12.34, 3) == '12.340'
-    assert mlt._num(0.0) == '0.0'
     assert mlt._count(27) == '27'
     assert mlt._count(0) == '0'
     assert mlt._pct(0.222) == '22.2%'
@@ -2610,6 +2522,22 @@ def test_main_stamps_the_window_it_actually_resolved_not_the_spec(
     # confused for one another.
     assert '2026-08-10T00:00:00+00:00 .. 2026-08-15T00:00:00+00:00' in out
     assert '--window' not in out
+
+
+def test_main_accepts_an_hours_window_resolved_against_the_injected_clock(
+    capsys, corpus_roots
+):
+    """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+    root_a, _ = corpus_roots
+    now = datetime(2026, 8, 15, 12, 0, tzinfo=UTC)
+    code = mlt.main(
+        ['--project-root', str(root_a), '--window', '6h', '--json'], now=now,
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert json.loads(out)['window'] == [
+        producer_timestamp(now - timedelta(hours=6)), producer_timestamp(now),
+    ]
 
 
 def test_main_occupancy_prints_all_three_estimators(capsys, corpus_roots):

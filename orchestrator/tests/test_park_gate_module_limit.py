@@ -19,7 +19,6 @@ Every assertion goes through the lock table's public seams.
 
 from __future__ import annotations
 
-from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -29,7 +28,6 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
 from orchestrator.lock_table import ModuleLockTable
 from orchestrator.pin_reservation import BlockerKind
 from orchestrator.scheduler import Scheduler
@@ -252,7 +250,7 @@ def _scheduler(schedulers: Schedulers, module_overrides: dict[str, int]) -> tupl
         max_per_module=1, lock_depth=2, module_overrides=module_overrides,
     )
     store = _RecordingEventStore()
-    scheduler = schedulers.own(Scheduler(config, event_store=cast(EventStore, store)))
+    scheduler = schedulers.own(Scheduler(config, event_store=store))
     scheduler.finish_startup()
     scheduler.lock_table.install_parks('F', ['wide.json'], 'high')
     scheduler.get_tasks = AsyncMock(return_value=[

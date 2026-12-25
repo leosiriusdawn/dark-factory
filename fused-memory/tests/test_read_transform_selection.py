@@ -3622,22 +3622,29 @@ def _fake_config(recon_dir):
 
 
 class _FakeMemoryService:
-    """Enough service for the driver to initialise, seed and tear down.
+    """Enough service for the driver to construct, seed through and tear down.
 
     Like the real service it exposes no backend: the driver reaches the Mem0
     backend through the stores ``maintenance_stores`` yields.
     """
 
-    initialize_raises = False
+    #: Every service constructed since ``_install_doubles`` last reset it.
+    instances: list = []
 
     def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
         self.write_journal = write_journal
         self.closed = False
+        #: Every opening the factory asked for, in order.  The driver opens
+        #: ServiceOpen.NONE, so a pass leaves this empty.
+        self.openings: list[str] = []
+        type(self).instances.append(self)
 
     async def initialize(self):
-        if type(self).initialize_raises:
-            raise RuntimeError('qdrant unreachable')
+        self.openings.append('initialize')
+
+    async def initialize_for_reads(self):
+        self.openings.append('initialize_for_reads')
 
     async def close(self):
         self.closed = True
@@ -3656,12 +3663,15 @@ class TestFetchProductionRankingsHoldsALease:
     """
 
     @staticmethod
-    def _install_doubles(monkeypatch, tmp_path, *, initialize_raises=False):
+    def _install_doubles(monkeypatch, tmp_path, *, seed_raises=False):
         """Patch the driver's seams at their source; return the observations.
 
         `drop_collections` is the first statement in the driver's `try`, so
         it fires before any collection exists — the instant the lease has to
         already be live.
+
+        *seed_raises* makes the seed write raise the way an unreachable Qdrant
+        does.  The pass opens nothing, so the seed is its first store contact.
         """
         import fused_memory.config.schema as schema_mod
         import fused_memory.services.memory_service as service_mod
@@ -3674,12 +3684,14 @@ class TestFetchProductionRankingsHoldsALease:
             at_drop.append(reaper.live_leases())
 
         async def _seed(*args, **kwargs):
+            if seed_raises:
+                raise RuntimeError('qdrant unreachable')
             return None
 
         async def _fetch(*args, **kwargs):
             return {'queries': {}}
 
-        monkeypatch.setattr(_FakeMemoryService, 'initialize_raises', initialize_raises)
+        monkeypatch.setattr(_FakeMemoryService, 'instances', [])
         monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _fake_config(tmp_path / 'recon'))
         monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
         # maintenance_stores builds the backends it injects; the fake config
@@ -3728,6 +3740,9 @@ class TestFetchProductionRankingsHoldsALease:
         assert handed[0][1] is built
         assert handed[1][0] == 'fetch_arm'
         assert handed[1][1] is built
+        # The pass opens ServiceOpen.NONE: the Mem0 backend connects lazily,
+        # so no initialize() of either kind is awaited.
+        assert [service.openings for service in _FakeMemoryService.instances] == [[]]
 
     async def test_the_lease_is_released_once_the_call_returns(self, monkeypatch, tmp_path):
         mod = _mod()
@@ -3779,29 +3794,11 @@ class TestFetchProductionRankingsHoldsALease:
         assert 'reaper' in order, order
         assert 'reaper' not in order[order.index('queue_dir'):], order
 
-    async def test_the_raising_flag_is_restored_rather_than_left_set(self, tmp_path):
-        """`initialize_raises` is a CLASS attribute, so setting it directly
-        would leave the double raising for the rest of the pytest process.
-
-        Nothing breaks today only because every test that touches
-        `_FakeMemoryService` goes through `_install_doubles` first, which
-        resets it — an invariant a future test that constructs the double
-        directly has no way to know about, and whose breakage would surface
-        as an order-dependent failure under `pytest-randomly`.  Asserted
-        inside one test through a nested monkeypatch context, so it does not
-        itself depend on collection order.
-        """
-        with pytest.MonkeyPatch.context() as patcher:
-            self._install_doubles(patcher, tmp_path, initialize_raises=True)
-            assert _FakeMemoryService.initialize_raises is True
-
-        assert _FakeMemoryService.initialize_raises is False
-
-    async def test_the_lease_is_released_when_the_service_raises(self, monkeypatch, tmp_path):
+    async def test_the_lease_is_released_when_seeding_raises(self, monkeypatch, tmp_path):
         """A failed pass must not hold the cron off any more than a failed
         bake-off does."""
         mod = _mod()
-        reaper, _ = self._install_doubles(monkeypatch, tmp_path, initialize_raises=True)
+        reaper, _ = self._install_doubles(monkeypatch, tmp_path, seed_raises=True)
 
         with pytest.raises(RuntimeError, match='qdrant unreachable'):
             await mod.fetch_production_rankings([], project_suffix='utest')

@@ -22,7 +22,8 @@ from _api_outage_sim import (
     reify_4429_wedge_result,
     sigkill_wedge_result,
 )
-from shared.cli_invoke import AgentFailureKind, classify_agent_failure, is_zero_output_timeout
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import is_zero_output_timeout
 
 from orchestrator.scheduler import is_transient_api_requeue
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome

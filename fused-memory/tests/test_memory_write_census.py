@@ -105,14 +105,14 @@ CENSUS: dict[CensusKey, CensusRow] = {
         1, Disposition.CODE_WRITER, 'cycle summary system-record mirror with no subject task',
         tests=(
             'test_summary_pool.py::TestWriteCycleSummaryRemediationFlag'
-            '::test_remediation_true_stamps_ledger_payload_and_mirror_metadata',
+            '::test_remediation_true_stamps_ledger_payload_not_mirror_metadata',
         ),
     ),
     ('server/tools.py', 'create_mcp_server.add_episode', 'add_episode'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",
     ),
-    ('server/tools.py', 'create_mcp_server._add_memory_unkeyed', 'add_memory'): CensusRow(
-        2, Disposition.RELAY, "the MCP tool body under its replay key; the caller authors the text",
+    ('server/tools.py', 'create_mcp_server._add_memory_unkeyed.write', 'add_memory'): CensusRow(
+        1, Disposition.RELAY, "the MCP tool body under its replay key, bound once for every path; the caller authors the text",
     ),
     ('server/tools.py', 'create_mcp_server.add_system_record', 'add_system_record'): CensusRow(
         1, Disposition.RELAY, "the MCP tool body; the caller authors the text",

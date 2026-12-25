@@ -8,7 +8,7 @@ _fm_cancel_children_stack builds; nothing private is patched.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,9 @@ from shared.followup_hold_records import (
     FollowupHolder,
     PromotionCause,
 )
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 
 pytestmark = pytest.mark.medium
@@ -202,7 +204,7 @@ async def _partly_released_holder(stack: Stack) -> tuple[str, str, str]:
     holder = await _seed_holder(stack)
     held = await _seed_held(stack, holder, 'H')
     unheld = await _seed_unheld(stack, holder)
-    await stack.backend.set_task_status(holder, 'cancelled', stack.root)
+    await stack.backend.set_task_status(holder, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     return holder, held, unheld
 
 
@@ -285,28 +287,31 @@ async def test_a_release_may_name_a_held_followup(build_stack: StackBuilder) -> 
     await _assert_promoted_by_release(stack, held, holder)
 
 
-class _UpdateFailingBackend(SqliteTaskBackend):
-    """A real store whose update_task raises for the tasks in ``fail_update_for``."""
+class _PromotionFailingBackend(SqliteTaskBackend):
+    """A real store whose promotion write raises for a batch naming a task in ``fail_promotion_for``."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.fail_update_for: set[str] = set()
+        self.fail_promotion_for: set[str] = set()
 
-    async def update_task(self, task_id: str, project_root: str, *args: Any, **kwargs: Any) -> Any:
-        if task_id in self.fail_update_for:
-            raise RuntimeError(f'injected update_task failure for task {task_id}')
-        return await super().update_task(task_id, project_root, *args, **kwargs)
+    async def drop_edges_with_metadata(
+        self, project_root: str, drops: Sequence[EdgeDrop], *, tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        for drop in drops:
+            if str(drop.task_id) in self.fail_promotion_for:
+                raise RuntimeError(f'injected promotion failure for task {drop.task_id}')
+        return await super().drop_edges_with_metadata(project_root, drops, tag=tag)
 
 
 @pytest.mark.asyncio
 async def test_a_late_release_that_stops_partway_answers_late_with_its_warning(
     build_stack: StackBuilder,
 ) -> None:
-    stack = await build_stack(backend_factory=_UpdateFailingBackend)
+    stack = await build_stack(backend_factory=_PromotionFailingBackend)
     backend = stack.backend
-    assert isinstance(backend, _UpdateFailingBackend)
+    assert isinstance(backend, _PromotionFailingBackend)
     holder, held, unheld = await _partly_released_holder(stack)
-    backend.fail_update_for.add(held)
+    backend.fail_promotion_for.add(held)
 
     result = await _cancel(stack, holder, release_holder=True, children={unheld: {'action': 'keep'}})
 
@@ -315,11 +320,11 @@ async def test_a_late_release_that_stops_partway_answers_late_with_its_warning(
     assert result['no_op'] is True, result
     assert result['executed'] == [{'child': unheld, 'action': 'keep', 'outcome': 'stamped'}]
     assert result['post_write_warnings'] == [
-        {'stage': 'release_holder', 'error': f'injected update_task failure for task {held}'},
+        {'stage': 'release_holder', 'error': f'injected promotion failure for task {held}'},
     ]
     await _assert_held(stack, held, holder)
 
-    backend.fail_update_for.clear()
+    backend.fail_promotion_for.clear()
     assert 'error' not in await _cancel(stack, holder, release_holder=True)
     await _assert_promoted_by_release(stack, held, holder)
 

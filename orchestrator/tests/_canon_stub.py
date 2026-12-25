@@ -1,6 +1,7 @@
 """A recording stand-in for a project's ``scripts/canon_run.py`` build primitive.
 
-The stub appends its argv to ``<worktree>/canon_calls.jsonl`` and its own
+The stub is an executable started by its own shebang, as the real primitive
+is. It appends its argv to ``<worktree>/canon_calls.jsonl`` and its own
 niceness to ``<worktree>/canon_niceness.jsonl``, both found through its own path
 because ``-I`` ignores PYTHON* variables, then execs the command after ``--``,
 as the real primitive does.
@@ -9,12 +10,14 @@ as the real primitive does.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 CALLS_FILE = 'canon_calls.jsonl'
 NICENESS_FILE = 'canon_niceness.jsonl'
 
 _STUB = '''\
+#!{interpreter} -I
 import json, os, sys
 from pathlib import Path
 
@@ -32,7 +35,8 @@ def write_canon_stub(worktree: Path) -> Path:
     """Write the stub at ``<worktree>/scripts/canon_run.py`` and return its path."""
     script = worktree / 'scripts' / 'canon_run.py'
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text(_STUB.format(calls=CALLS_FILE, niceness=NICENESS_FILE))
+    script.write_text(_STUB.format(interpreter=sys.executable, calls=CALLS_FILE, niceness=NICENESS_FILE))
+    script.chmod(0o755)
     return script
 
 

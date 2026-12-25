@@ -27,6 +27,7 @@ from _orch_helpers import HermeticMcpSession
 from _queued_work_rig import build_rig, offer, pending, rig_config, running
 from _scheduler_owner import Schedulers
 from _stacked_repo import commit_files, git, make_repo, rev_parse
+from _workflow_helpers import built_prompt
 from escalation.queue import EscalationQueue
 
 from orchestrator.attempt_register import AttemptOrigin
@@ -79,7 +80,7 @@ class FirstAgentCall:
         self.view: AgentView | None = None
 
     async def __call__(self, **kwargs: Any) -> Any:
-        prompt, cwd = str(kwargs['prompt']), Path(kwargs['cwd'])
+        prompt, cwd = await built_prompt(kwargs), Path(kwargs['cwd'])
         if self.view is None:
             self.view = AgentView(
                 prompt=prompt,
@@ -286,7 +287,7 @@ async def build_launch_rig(
     harness._escalation_queue = queue
     harness._run_id = 'run-1'
     monkeypatch.setattr('orchestrator.harness.HAS_STEWARD', False)
-    for build in ('build_architect_prompt', 'build_implementer_prompt', 'build_debugger_prompt'):
+    for build in ('build_architect_prompt', 'build_implementer_prompt', 'build_debugger_prompt', 'build_merger_prompt'):
         setattr(harness.briefing, build, AsyncMock(return_value='Do the task.'))
     launch_rig = LaunchRig(
         harness=harness,

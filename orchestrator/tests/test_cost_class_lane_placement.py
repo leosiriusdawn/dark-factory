@@ -17,11 +17,12 @@ from pathlib import Path
 
 import df_pytest_cost_class
 import pytest
+from _group_led_probes import ProbeCommand, group_led_probes
 from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.pytest_mark_grammar import marker_name
 
-from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
+from orchestrator.config import LaneCommand, OrchestratorConfig, discover_module_configs
 from orchestrator.pytest_markers import (
     OFF_GATE_COST_CLASS_MARKER_NAMES,
     applies_any_marker_anywhere,
@@ -74,7 +75,7 @@ class _Run:
 
 def _pytest_modules() -> dict[str, tuple[str, VerifyCmd]]:
     modules = {}
-    for prefix, module in _discover_module_configs(REPO_ROOT).items():
+    for prefix, module in discover_module_configs(REPO_ROOT).items():
         cmd = parse_config_command(module.test_command or '')
         if cmd.tool is ToolKind.PYTEST and cmd.raw is None:
             modules[prefix] = (module.test_command or '', cmd)
@@ -229,17 +230,37 @@ def test_a_ruled_large_test_leaves_every_gate_for_one_lane_entry(
 def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.MonkeyPatch) -> None:
     """The entries collect concurrently, so the test costs the slowest one rather than their sum."""
     env = env_resolving_running_interpreter({k: v for k, v in os.environ.items() if k != 'PYTEST_ADDOPTS'})
-    probes = {
-        entry.name: subprocess.Popen(
-            [*shlex.split(entry.command), '--collect-only', '-q'],
-            cwd=REPO_ROOT / lane.directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
+    commands = {
+        entry.name: ProbeCommand((*shlex.split(entry.command), '--collect-only', '-q'), REPO_ROOT / lane.directory)
         for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
     }
-    for name, probe in probes.items():
-        stdout, stderr = probe.communicate()
-        assert probe.returncode == 0, f'{name}: {stdout}\n{stderr}'
-        assert '::' in stdout, f'{name} collected nothing:\n{stdout}'
+    failures: list[str] = []
+    with group_led_probes(commands, env=env) as probes:
+        for name, probe in probes.items():
+            stdout, stderr = probe.communicate()
+            if probe.returncode != 0:
+                failures.append(f'{name}: exit {probe.returncode}\n{stdout}\n{stderr}')
+            elif '::' not in stdout:
+                failures.append(f'{name} collected nothing:\n{stdout}')
+    assert failures == [], '\n\n'.join(failures)
+
+
+def test_every_offline_lane_entry_a_gate_refusal_names_runs_its_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    cited = df_pytest_cost_class.BUCKET_LANE_ENTRIES
+    assert cited, 'no off-gate bucket names an offline-lane entry'
+    entries = {entry.name: entry for entry in _load_committed_config(monkeypatch).git.offline_lane_commands}
+    problems = []
+    for bucket, ref in sorted(cited.items()):
+        entry = entries.get(ref.name)
+        if entry is None or not entry.enabled:
+            problems.append(f'{bucket}: the gate refusal names {ref.name!r}, which is no enabled git.offline_lane_commands entry')
+            continue
+        directory = _Run.of(parse_config_command(entry.command), entry.cwd or '.').directory
+        if directory != ref.cwd:
+            problems.append(f'{bucket}: the gate refusal says {ref.name!r} runs in {ref.cwd}, but it runs in {directory}')
+        if not expression_definitely_selects(resolve_marker_expression(None, entry.command) or '', frozenset({bucket})):
+            problems.append(f'{bucket}: the gate refusal names {ref.name!r}, whose command {entry.command!r} does not select -m {bucket}')
+    assert problems == [], '\n'.join(problems)
 
 
 def test_the_plugin_mirrors_the_verify_role_vocabulary() -> None:

@@ -1,0 +1,36 @@
+{
+  "task_id": "10116",
+  "reason": "Measurement-only twin event: merge_twin_enqueued is emitted at the single decision point where a second live request for a branch is enqueued, merge_lane/intake.py::register_and_enqueue_merge_request (heuristic 11, SPOT), via two small helpers (_other_holder, _report_twin_enqueued) that read the new _InFlightEntry.source field; plus one new TaskWorkflow._submit_to_merge_queue call in test_workflow.py pinning the tips-unavailable fall-through branch (the 2026-11-14 recovered-holder shape).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py",
+      "baseline": 108,
+      "current": 114
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py::register_and_enqueue_merge_request",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow.py",
+      "baseline": 142,
+      "current": 143
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6564,
+      "current": 6570
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6137,
+      "current": 6138
+    }
+  ]
+}

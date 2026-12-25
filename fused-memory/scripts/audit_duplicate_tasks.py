@@ -57,17 +57,12 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from shared.task_priorities import PRIORITY_RANK, PRIORITY_TIERS
+from shared.task_transitions import ActorClass
+
 from fused_memory.utils.target_store_preflight import assert_task_store_populated
 
 logger = logging.getLogger('audit_duplicate_tasks')
-
-# Priority rank: higher number = higher priority. Absent / unknown → 0.
-_PRIORITY_RANK: dict[str, int] = {
-    'critical': 4,
-    'high': 3,
-    'medium': 2,
-    'low': 1,
-}
 
 
 def _id_as_int(task: dict, fallback: int = 0) -> int:
@@ -251,13 +246,16 @@ def pick_survivor(group: list[dict]) -> tuple[dict, list[dict]]:
     Survivor = highest priority; ties broken by lowest int(task['id'])
     (earliest created).  Raises ``ValueError`` for groups with < 2 tasks.
 
-    Priority ranking: critical(4) > high(3) > medium(2) > low(1) > absent(0).
+    Priority ranking: by shared tier order (critical first); absent or unknown
+    below every tier.
     """
     if len(group) < 2:
         raise ValueError(f'pick_survivor requires a group of ≥ 2 tasks, got {len(group)}')
 
     def _rank(t: dict) -> tuple[int, int]:
-        priority_score = _PRIORITY_RANK.get((t.get('priority') or '').lower(), 0)
+        priority_score = -PRIORITY_RANK.get(
+            (t.get('priority') or '').lower(), len(PRIORITY_TIERS)
+        )
         # Negate ID so that lower ID wins ties (max key → lowest ID).
         # Use sys.maxsize fallback so non-numeric IDs (e.g. '1.2') rank last
         # in tie-breaking rather than raising ValueError.
@@ -459,7 +457,9 @@ async def apply_changes(
 
     for task_id in plan.get('cancellations', []):
         try:
-            await backend.set_task_status(task_id, 'cancelled', project_root, tag)
+            await backend.set_task_status(
+                task_id, 'cancelled', project_root, tag, actor=ActorClass.HUMAN,
+            )
             logger.info('Cancelled task %s', task_id)
             cancelled += 1
         except Exception as exc:

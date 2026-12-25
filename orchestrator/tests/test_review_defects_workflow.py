@@ -25,7 +25,7 @@ from _workflow_helpers import (
     FakeBriefing,
     _make_review,
 )
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.defects import (
     DEFECTS_METADATA_KEY,
     Declare,

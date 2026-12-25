@@ -100,13 +100,17 @@ async def hermetic_task_stack(
     The curator is on iff *curator* is given; *write_journal*, initialised, is
     the MCP server's journal. Both are closed with the stack.
     """
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+    config = FusedMemoryConfig()
+    # The backend enforces the transition verdict with the loaded task_status,
+    # as server/main.py::_build_task_backend builds it (task 9248).
+    backend = SqliteTaskBackend(
+        TaskmasterConfig(project_root=str(tmp_path)), task_status=config.task_status,
+    )
     await backend.start()
     event_buffer = EventBuffer(db_path=tmp_path / 'stack_eb.db', buffer_size_threshold=100)
     await event_buffer.initialize()
     ticket_store = TicketStore(tmp_path / 'stack_tickets.db')
     await ticket_store.initialize()
-    config = FusedMemoryConfig()
     config.taskmaster = None
     config.curator.enabled = curator is not None
     interceptor = TaskInterceptor(

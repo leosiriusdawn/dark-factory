@@ -6,9 +6,11 @@ import gc
 import subprocess
 import sys
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import FrameType
 
 import pytest
 from _stage1_figures_fixtures import observed_pass_at
@@ -17,12 +19,15 @@ from _stage1_report_fixtures import (
     Flags,
     PassSpec,
     audit_pass,
+    budget_spent_once,
     fixture_phase,
     header,
+    memo_beside,
     observed_load,
     observed_pass,
     observed_test,
     path_access,
+    spent_budget,
     write_observations,
 )
 from df_access_classes import PathAccess, Row
@@ -43,7 +48,9 @@ from orchestrator.verify_cache.observation_store import (
     TestRef,
     observation_dir,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1 import passes
+from orchestrator.verify_cache.stage1.flagged_seconds import FlaggedSecondsMemo
 from orchestrator.verify_cache.stage1.passes import (
     ChargedWork,
     ModuleObservations,
@@ -66,10 +73,15 @@ def store(tmp_path: Path) -> ObservationStore:
     return ObservationStore(tmp_path / 'store')
 
 
+@pytest.fixture
+def memo(store: ObservationStore) -> FlaggedSecondsMemo:
+    return memo_beside(store)
+
+
 def _read(store: ObservationStore) -> tuple[ReadPasses, list[ModuleObservations]]:
     """The store's read, and the tables pass's modules in the order read_store delivered them."""
     delivered: list[ModuleObservations] = []
-    read = read_store(store, delivered.append)
+    read = read_store(store, delivered.append, memo=memo_beside(store), budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses), read
     return read, delivered
 
@@ -103,24 +115,27 @@ def _as_format_1(path: Path) -> None:
 
 class TestNoProducer:
     def test_a_store_whose_root_does_not_exist_has_no_producer(self, store: ObservationStore) -> None:
-        assert read_store(store, _drop) == NoProducer()
+        assert read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
 
     def test_a_store_holding_only_an_audit_pass_has_no_producer(self, store: ObservationStore) -> None:
         audit_pass(store)
         store.new_run_directory(STARTED)
-        assert read_store(store, _drop) == NoProducer()
+        assert read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()
 
 
 class TestReadFailure:
-    def test_a_missing_store_is_a_read_failure_carrying_its_reason(self) -> None:
-        failure = read_store(StoreMissing('no main checkout for /lane'), _drop)
+    def test_a_missing_store_is_a_read_failure_carrying_its_reason(self, tmp_path: Path) -> None:
+        failure = read_store(
+            StoreMissing('no main checkout for /lane'), _drop,
+            memo=FlaggedSecondsMemo(tmp_path / 'memo'), budget=RunBudget.unbounded(),
+        )
         assert isinstance(failure, ReadFailure)
         assert any('no main checkout for /lane' in reason for reason in failure.reasons)
 
     def test_a_malformed_pass_record_names_its_file(self, store: ObservationStore) -> None:
         run_dir = observed_pass(store, _one_test_pass())
         (run_dir / 'pass.json').write_text('{"format": 2}')
-        failure = read_store(store, _drop)
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(run_dir / 'pass.json') in reason for reason in failure.reasons)
 
@@ -128,7 +143,7 @@ class TestReadFailure:
         run_dir = observed_pass(store, _one_test_pass())
         path = _alpha_file(run_dir)
         _as_format_1(path)
-        failure = read_store(store, _drop)
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason and 'format 1' in reason for reason in failure.reasons)
 
@@ -137,7 +152,7 @@ class TestReadFailure:
         path = _alpha_file(run_dir)
         with path.open('a') as stream:
             stream.write('not json\n')
-        failure = read_store(store, _drop)
+        failure = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(failure, ReadFailure)
         assert any(str(path) in reason for reason in failure.reasons)
 
@@ -204,6 +219,44 @@ class TestTablesPass:
         assert sorted(module.module for module in delivered) == ['alpha', 'beta']
 
 
+@contextmanager
+def _collector_paused() -> Iterator[None]:
+    """No automatic collection runs a finalizer while the window's frames are live."""
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+class _FramePinningCycle:
+    """Garbage as an earlier test leaves it, whose finalizer keeps the frame it ran in, as pytest keeps an unraisable exception's traceback."""
+
+    def __init__(self, kept: list[FrameType]) -> None:
+        self.kept = kept
+        self.cycle: _FramePinningCycle | None = self
+
+    def __del__(self) -> None:
+        self.kept.append(sys._getframe())
+
+
+@contextmanager
+def _frame_pinning_garbage() -> Iterator[None]:
+    """Cyclic garbage that pins the frame of any collection run inside the window, so such a collection fails the release check; freed by refcount on exit."""
+    kept: list[FrameType] = []
+    planted = weakref.ref(_FramePinningCycle(kept))
+    try:
+        yield
+    finally:
+        survivor = planted()
+        if survivor is not None:
+            survivor.cycle = None
+        del survivor
+        kept.clear()
+
+
 class TestStreaming:
     def test_each_module_of_the_tables_pass_is_delivered_once_in_name_order(self, store: ObservationStore) -> None:
         observations = {
@@ -225,7 +278,6 @@ class TestStreaming:
         build = ModuleObservations.of
 
         def watched_of(module: str, files: tuple) -> ModuleObservations:
-            gc.collect()
             released_when_read.append(all(ref() is None for ref in earlier))
             return build(module, files)
 
@@ -234,7 +286,9 @@ class TestStreaming:
             earlier.extend(weakref.ref(observed) for observed in module.files)
 
         monkeypatch.setattr(ModuleObservations, 'of', staticmethod(watched_of))
-        assert isinstance(read_store(store, each_module), ReadPasses)
+        with _collector_paused(), _frame_pinning_garbage():
+            read = read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
+        assert isinstance(read, ReadPasses), read
         assert released_when_read == [True, True]
 
     def test_an_error_the_consumer_raises_propagates_as_itself_not_as_a_read_failure(
@@ -246,7 +300,7 @@ class TestStreaming:
             raise PermissionError(f'the consumer of {module.module} failed')
 
         with pytest.raises(PermissionError, match='the consumer of alpha failed'):
-            read_store(store, each_module)
+            read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
 
     def test_a_flagged_test_of_the_tables_pass_takes_its_seconds_without_a_second_read(
         self, store: ObservationStore,
@@ -261,7 +315,7 @@ class TestStreaming:
             if module.module == 'alpha':
                 _alpha_file(run_dir).write_text('not json\n')
 
-        read = read_store(store, each_module)
+        read = read_store(store, each_module, memo=memo_beside(store), budget=RunBudget.unbounded())
         assert isinstance(read, ReadPasses), read
         assert read.flagged_seconds == {ref: 3.0}
         assert read.unknown_seconds == ()
@@ -459,6 +513,178 @@ class TestFlaggedSeconds:
         [unknown] = read.unknown_seconds
         assert unknown.tests == frozenset({ref})
         assert str(_alpha_file(middle)) in unknown.reason
+
+
+def _after_the_wording(reason: str, budget: RunBudget) -> str:
+    """What *reason* says after the budget's ran_out wording, which it must open with."""
+    wording = budget.ran_out('')
+    assert reason.startswith(wording), reason
+    return reason.removeprefix(wording)
+
+
+class TestBudget:
+    def test_a_budget_spent_before_the_first_module_is_a_read_failure_naming_that_module(
+        self, store: ObservationStore,
+    ) -> None:
+        run_dir = observed_pass(store, _one_test_pass())
+        budget = spent_budget()
+        delivered: list[ModuleObservations] = []
+        failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
+        assert isinstance(failure, ReadFailure), failure
+        assert delivered == []
+        [reason] = failure.reasons
+        named = _after_the_wording(reason, budget)
+        assert 'alpha' in named and 'beta' not in named
+        assert str(run_dir) in named
+
+    def test_a_budget_spent_after_one_module_delivers_it_and_fails_naming_the_next(
+        self, store: ObservationStore,
+    ) -> None:
+        run_dir = observed_pass(store, _one_test_pass())
+        delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: bool(delivered))
+        failure = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
+        assert isinstance(failure, ReadFailure), failure
+        assert [module.module for module in delivered] == ['alpha']
+        [reason] = failure.reasons
+        named = _after_the_wording(reason, budget)
+        assert 'beta' in named and 'alpha' not in named
+        assert str(run_dir) in named
+
+    def test_an_older_pass_s_flagged_module_left_unread_by_a_spent_budget_leaves_its_test_s_seconds_unknown(
+        self, store: ObservationStore,
+    ) -> None:
+        ref = TestRef('alpha', 'tests/test_a.py::test_one')
+        older = observed_pass(store, _one_test_pass(flags=Flags(failed_only_observed=frozenset({ref}))))
+        tables = _one_test_pass(started_at=STARTED + timedelta(hours=1))
+        observed_pass(store, tables)
+        tables_modules = len(tables.observations)
+        delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: len(delivered) == tables_modules)
+        read = read_store(store, delivered.append, memo=memo_beside(store), budget=budget)
+        assert isinstance(read, ReadPasses), read
+        assert len(delivered) == tables_modules
+        assert ref not in read.flagged_seconds
+        [unknown] = read.unknown_seconds
+        assert unknown.tests == frozenset({ref})
+        assert str(older) in _after_the_wording(unknown.reason, budget)
+
+
+MEMOISED = TestRef('alpha', 'tests/test_a.py::test_one')
+
+
+def _flagging_pass(store: ObservationStore, hour: int, seconds: float) -> Path:
+    """An observed pass *hour* hours after STARTED that observed MEMOISED in *seconds* and flagged it."""
+    observations = {'alpha': (observed_test(MEMOISED.test, seconds=seconds),), 'beta': ()}
+    flags = Flags(failed_only_observed=frozenset({MEMOISED}))
+    return observed_pass(store, _one_test_pass(
+        started_at=STARTED + timedelta(hours=hour), observations=observations, flags=flags,
+    ))
+
+
+def _tables_pass(store: ObservationStore, hour: int) -> PassSpec:
+    """A usable pass *hour* hours after STARTED that flags nothing; its spec."""
+    spec = _one_test_pass(started_at=STARTED + timedelta(hours=hour))
+    observed_pass(store, spec)
+    return spec
+
+
+class TestMemo:
+    def test_an_older_pass_s_flagged_seconds_once_found_are_not_decoded_again(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        older = _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        first, _ = _read(store)
+        assert first.flagged_seconds == {MEMOISED: 4.0}
+        _alpha_file(older).write_text('not json\n')
+        second, _ = _read(store)
+        assert second.flagged_seconds == {MEMOISED: 4.0}
+        assert second.unknown_seconds == ()
+
+    def test_an_unreadable_older_flagged_module_is_not_kept_and_is_read_once_restored(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        older = _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        path = _alpha_file(older)
+        readable = path.read_text()
+        path.write_text('not json\n')
+        first, _ = _read(store)
+        [unknown] = first.unknown_seconds
+        assert unknown.tests == frozenset({MEMOISED})
+        assert memo.held(older.name, 'alpha') is None
+        path.write_text(readable)
+        second, _ = _read(store)
+        assert second.flagged_seconds == {MEMOISED: 4.0}
+        assert second.unknown_seconds == ()
+
+    def test_seconds_the_memo_holds_are_used_after_the_budget_is_spent(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        _flagging_pass(store, 0, 4.0)
+        tables = _tables_pass(store, 1)
+        _read(store)
+        delivered: list[ModuleObservations] = []
+        budget = budget_spent_once(lambda: len(delivered) == len(tables.observations))
+        read = read_store(store, delivered.append, memo=memo, budget=budget)
+        assert isinstance(read, ReadPasses), read
+        assert read.flagged_seconds == {MEMOISED: 4.0}
+        assert read.unknown_seconds == ()
+
+    def test_the_memo_of_a_pass_the_store_no_longer_holds_is_deleted(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        gone = '20261201T000000-gone00'
+        memo.keep(gone, 'alpha', {MEMOISED: 9.0})
+        older = _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        _read(store)
+        assert not (memo.directory / f'{gone}.json').exists()
+        assert memo.held(gone, 'alpha') is None
+        assert memo.held(older.name, 'alpha') == {MEMOISED: 4.0}
+
+    def test_the_tables_pass_s_flagged_seconds_are_kept_so_none_is_decoded_once_a_newer_pass_takes_the_tables(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        former = _flagging_pass(store, 0, 4.0)
+        first, _ = _read(store)
+        assert first.tables_pass is not None and first.tables_pass.directory == former
+        _alpha_file(former).write_text('not json\n')
+        _tables_pass(store, 1)
+        second, _ = _read(store)
+        assert second.flagged_seconds == {MEMOISED: 4.0}
+        assert second.unknown_seconds == ()
+
+    def test_a_memo_that_cannot_be_kept_still_gives_the_figure_and_says_why_it_was_not_kept(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        memo.directory.parent.mkdir(parents=True, exist_ok=True)
+        memo.directory.write_text('a regular file where the memo directory belongs\n')
+        read, _ = _read(store)
+        assert read.flagged_seconds == {MEMOISED: 4.0}
+        [reason] = read.memo_unkept
+        assert str(memo.directory) in reason
+
+    def test_a_memo_kept_without_failure_reports_nothing_unkept(self, store: ObservationStore) -> None:
+        _flagging_pass(store, 0, 4.0)
+        _tables_pass(store, 1)
+        read, _ = _read(store)
+        assert read.memo_unkept == ()
+
+    def test_a_newer_flagging_pass_added_after_an_older_figure_is_kept_gives_the_seconds(
+        self, store: ObservationStore, memo: FlaggedSecondsMemo,
+    ) -> None:
+        older = _flagging_pass(store, 0, 1.0)
+        _tables_pass(store, 2)
+        first, _ = _read(store)
+        assert first.flagged_seconds == {MEMOISED: 1.0}
+        assert memo.held(older.name, 'alpha') == {MEMOISED: 1.0}
+        _flagging_pass(store, 1, 4.0)
+        second, _ = _read(store)
+        assert second.flagged_seconds == {MEMOISED: 4.0}
 
 
 def test_a_pass_flagging_a_test_it_did_not_observe_is_still_the_tables_pass(store: ObservationStore) -> None:

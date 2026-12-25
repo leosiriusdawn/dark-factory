@@ -8,11 +8,11 @@ as the laptop's own hard-floor guard, ``scripts/laptop_battery_guard.py::decide`
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.verify_host_battery_config import (
     VerifyHostBatteryConfig,
     check_battery_thresholds,
@@ -123,7 +123,7 @@ class BatteryPolicy:
 
 
 class PowerProbeRunner(Protocol):
-    async def env_probe_run(self) -> Callable[..., Awaitable[tuple[int, str, str]]]: ...
+    async def env_probe_run(self) -> EnvProbeSeam: ...
 
 
 async def read_host_power(runner: PowerProbeRunner) -> HostPower:
@@ -137,8 +137,8 @@ async def read_host_power(runner: PowerProbeRunner) -> HostPower:
 
 
 async def _read_power_supply(runner: PowerProbeRunner) -> HostPower:
-    run = await runner.env_probe_run()
-    rc, stdout, stderr = await run(power_supply_argv())
+    seam = await runner.env_probe_run()
+    rc, stdout, stderr = await seam.run(power_supply_argv())
     if rc != 0:
         raise PowerReadError(f'power_supply read exited {rc}: {stderr.strip()}')
     return parse_power_supply(stdout)

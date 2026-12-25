@@ -21,7 +21,7 @@ import httpx
 
 
 class CannedMCP:
-    """A stand-in for :func:`dashboard.data.memory.mcp_tool_call`.
+    """A stand-in for :func:`dashboard.data.mcp_client.mcp_tool_call`.
 
     Faithful to the substrate contracts the units above it depend on,
     because a paging loop tested against a non-paging fake tests nothing:

@@ -1277,10 +1277,9 @@ async def repoint_task_citations(
     ``metadata_mode`` contract): supplied keys overwrite wholesale and omitted
     keys are preserved. So the payload carries WHOLE top-level key values —
     repointing ``memory_hints.queries[0]`` resends the entire ``memory_hints``
-    value, never a nested fragment, or the write would wipe its siblings. An
-    explicit ``metadata_mode`` is mandatory rather than stylistic: a bare
-    ``append=False`` metadata write is rejected by the backend
-    (``_resolve_metadata_mode``) after the task-2180 metadata-wipe incident.
+    value, never a nested fragment, or the write would wipe its siblings. A
+    metadata write must state its ``metadata_mode``
+    (``shared.task_metadata_wire::write_modes``).
 
     Write success is read via ``interceptor_write_succeeded``, NOT try/except:
     interceptor gates REFUSE BY RETURNING ``{'success': False, 'error_type':

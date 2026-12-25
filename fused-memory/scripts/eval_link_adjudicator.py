@@ -32,7 +32,9 @@ Two populations:
 
 Arm ``fake`` is a deterministic stand-in, pure in the texts, that runs the real
 sharding and parsing path with no CLI call. A real arm names a Claude CLI model
-alias. A storm of failed shards is recorded on its arm row, never filed: this is
+alias, and its calls run on the fleet account pool that ``usage_cap`` names,
+never on the host login (task 10768); the pool's tokens come from the checkout's
+.env. A storm of failed shards is recorded on its arm row, never filed: this is
 measurement.
 
 Usage, from ``fused-memory/``::
@@ -42,13 +44,15 @@ Usage, from ``fused-memory/``::
 
 The report goes to ``--out`` (default ``calibration/link_adjudicator_report.json``,
 or ``calibration/link_adjudicator_report_triage.json`` with ``--pairs``) and to
-stdout. Exit 0 when it is written; 2 when the corpus or pairs are refused.
+stdout. Exit 0 when it is written; 2 when the corpus or pairs are refused, or a
+real arm is named and no pool account resolves.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import copy
 import hashlib
 import json
@@ -56,7 +60,7 @@ import logging
 import math
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -64,13 +68,20 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.safe_io import atomic_write_text
 
 from fused_memory.config.schema import FusedMemoryConfig, LinkHealConfig
 from fused_memory.maintenance._utils import override_config_path
+from fused_memory.maintenance.adjudicator_pool import (
+    NoPoolAccount,
+    load_checkout_env,
+    maintenance_pool,
+)
 from fused_memory.maintenance.link_adjudicator import (
     RATER_BRIEF_PATH,
     ClaudeShardAsker,
+    Invoke,
     LinkPair,
     LinkVerdict,
     Shard,
@@ -98,13 +109,14 @@ from fused_memory.maintenance.link_heal_store import (
     server_tool_caller,
 )
 from fused_memory.maintenance.verdict_majority import Pair, Resolution, resolve_verdicts
-from fused_memory.server.grouped_read import AMENDMENT_KIND
+from fused_memory.memory_metadata import AMENDMENT_KIND
 from fused_memory.utils.script_loader import load_script
 
 _SCRIPTS = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
     import write_triage_stats as _stats
+    from shared.usage_gate import UsageGate
 else:
     _stats = load_script(_SCRIPTS / 'write_triage_stats.py', 'write_triage_stats')
 
@@ -384,7 +396,7 @@ class EvalRefused(Exception):
     """The eval refused its inputs before scoring anything."""
 
 
-REFUSALS = (EvalRefused, OSError, ValueError)
+REFUSALS = (EvalRefused, OSError, ValueError, NoPoolAccount)
 
 EXIT_OK = 0
 EXIT_REFUSED = 2
@@ -417,8 +429,15 @@ def _fake_word(item: ShardItem) -> str:
     return _FAKE_WORDS[digest[0] % len(_FAKE_WORDS)].value
 
 
-def default_ask_for(arm: str) -> ShardAsker:
-    return FakeShardAsker() if arm == FAKE_ARM else ClaudeShardAsker()
+def default_ask_for(
+    arm: str, gate: UsageGate, *, invoke: Invoke = invoke_with_cap_retry,
+) -> ShardAsker:
+    """A real arm's asker, its CLI calls on the pool's *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return ClaudeShardAsker(usage_gate=gate, invoke=invoke)
 
 
 class _CostMeter:
@@ -448,7 +467,19 @@ class EvalEnv:
     tool_caller_for: Callable[[str], AbstractAsyncContextManager[ToolCaller]] = (
         server_tool_caller
     )
-    ask_for: Callable[[str], ShardAsker] = default_ask_for
+    ask_for: Callable[[str, UsageGate], ShardAsker] = default_ask_for
+
+
+@contextlib.asynccontextmanager
+async def arm_askers(
+    arms: Sequence[str], config: FusedMemoryConfig, env: EvalEnv,
+) -> AsyncIterator[Callable[[str], ShardAsker]]:
+    """Each arm's asker. The real arms share one account pool, opened only when one is named."""
+    if all(arm == FAKE_ARM for arm in arms):
+        yield lambda _arm: FakeShardAsker()
+        return
+    async with maintenance_pool(config.usage_cap) as gate:
+        yield lambda arm: FakeShardAsker() if arm == FAKE_ARM else env.ask_for(arm, gate)
 
 
 async def _live_pair(row: CorpusRow, store: LinkHealStore) -> tuple[LiveRecord, LiveRecord] | Exclusion:
@@ -601,17 +632,19 @@ async def run(argv: Sequence[str], env: EvalEnv) -> int:
     args = build_parser().parse_args(argv)
     config = env.config_loader(args.config)
     mode = Mode.HAND_LINK if args.pairs is None else Mode.TRIAGE
-    try:
-        population = await _load_population(args, config, env, mode)
-    except REFUSALS as refusal:
-        print(f'eval_link_adjudicator refused: {refusal}', file=sys.stderr)
-        return EXIT_REFUSED
-    arms = [
-        await score_arm_run(
-            arm, population, link_heal=config.link_heal, ask=env.ask_for(arm), mode=mode,
-        )
-        for arm in args.arms
-    ]
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            ask_for = await stack.enter_async_context(arm_askers(args.arms, config, env))
+            population = await _load_population(args, config, env, mode)
+        except REFUSALS as refusal:
+            print(f'eval_link_adjudicator refused: {refusal}', file=sys.stderr)
+            return EXIT_REFUSED
+        arms = [
+            await score_arm_run(
+                arm, population, link_heal=config.link_heal, ask=ask_for(arm), mode=mode,
+            )
+            for arm in args.arms
+        ]
     report = build_report(
         population, arms,
         mode=mode,
@@ -629,6 +662,7 @@ async def run(argv: Sequence[str], env: EvalEnv) -> int:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    load_checkout_env()
     return asyncio.run(run(sys.argv[1:], EvalEnv()))
 
 

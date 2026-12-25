@@ -54,7 +54,11 @@ section, and with the docs half untested nothing would catch the drift.
 
 from __future__ import annotations
 
+import json
+
+import pytest
 from _roles_helpers import tool_is_granted
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 
 from orchestrator.agents.roles import (
     _MEMORY_INSTRUCTIONS,
@@ -76,6 +80,13 @@ _IN_PLACE_UPDATE_TOOL = 'mcp__fused-memory__update_memory'
 # `test_plan_authoring_roles_carry_the_rule` below is the derived counterpart
 # that a future PLAN-AUTHORING role cannot escape.
 _MEMORY_INSTRUCTION_ROLES = (ARCHITECT, IMPLEMENTER, DEBUGGER, DEEP_REVIEWER, SIMPLE_TASK)
+
+# The curator-sitting filing shape (task 7942): each metadata pair the submit
+# boundary converts into a human-curation gate, spelled as in a JSON metadata
+# object. fused-memory/tests/test_followup_parent_edge.py files the same pairs.
+_CURATION_GATE_FILING_PAIRS = tuple(
+    f'{json.dumps(key)}: {json.dumps(value)}' for key, value in CURATION_GATE_METADATA.items()
+)
 
 
 def test_memory_instructions_splice_the_amend_routing_rule() -> None:
@@ -140,6 +151,19 @@ def test_plan_authoring_roles_carry_the_rule() -> None:
         f'system_prompt: {offenders}. A role that can write a plan step must '
         'carry the rule saying which steps it may not write -- splice '
         '_MEMORY_INSTRUCTIONS (or MEMORY_AMEND_ROUTING_RULE directly) into it.'
+    )
+
+
+@pytest.mark.parametrize('pair', _CURATION_GATE_FILING_PAIRS)
+def test_rule_names_the_curation_gate_filing_shape(pair: str) -> None:
+    """The rule names the shape a curator-sitting follow-up is filed in."""
+    assert pair in MEMORY_AMEND_ROUTING_RULE, (
+        f'MEMORY_AMEND_ROUTING_RULE does not name {pair!r}. The rule tells '
+        'agents to file a follow-up task for a curator sitting, so it must '
+        'name the shape the submit boundary turns into a gate the L2 watcher '
+        'curates. Without it the follow-up lands task_kind=\'normal\' and '
+        'reaches an architect, which cannot perform the amendment (reify '
+        'task 11258).'
     )
 
 

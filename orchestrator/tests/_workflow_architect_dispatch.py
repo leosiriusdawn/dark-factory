@@ -8,8 +8,10 @@ another runner. This module finds
 those dispatch sites and follows every argument they hand to ARCHITECT back
 through the method's own bindings, nested ``def``s and assignments, to the
 ``self.briefing.build_*`` builders it names. A builder counts whether it is
-called or passed by reference, as in ``partial(self.briefing.build_..., ...)``;
-a builder the same method uses for another role does not count.
+called or passed by reference, as in ``partial(self.briefing.build_..., ...)``,
+or reached through a *builder factory*: a method such as
+``_completion_prompt_builder`` that returns a nested ``def``. A builder the
+same method uses for another role does not count.
 
 A workflow.py refactor that dispatches the architect in a shape this scan does
 not recognise, such as passing ARCHITECT by keyword or through ``_invoke_writer``,
@@ -31,10 +33,11 @@ def architect_briefing_builders() -> set[str]:
     """The ``self.briefing.build_*`` builders whose output workflow.py hands to ARCHITECT."""
     methods = _workflow_methods()
     runners = _architect_runners(methods)
+    factories = _builder_factories(methods)
     return {
         builder
         for method in methods.values()
-        for builder in _builders_reachable(method, _dispatch_arguments(method, runners))
+        for builder in _builders_reachable(method, _dispatch_arguments(method, runners), factories)
     }
 
 
@@ -119,6 +122,20 @@ def _architect_runners(methods: dict[str, _Method]) -> set[str]:
     return runners
 
 
+def _builder_factories(methods: dict[str, _Method]) -> dict[str, set[str]]:
+    """Methods that return one of their nested ``def``s, mapped to the briefing builders it names."""
+    factories: dict[str, set[str]] = {}
+    for name, method in methods.items():
+        nested = {node.name for node in ast.walk(method) if isinstance(node, _Method) and node is not method}
+        returned = [
+            node.value for node in ast.walk(method)
+            if isinstance(node, ast.Return) and isinstance(node.value, ast.Name) and node.value.id in nested
+        ]
+        if returned:
+            factories[name] = _builders_reachable(method, list(returned), {})
+    return factories
+
+
 def _local_bindings(method: _Method) -> dict[str, list[ast.AST]]:
     """What each name in *method* is bound to: a nested ``def`` or an assigned value."""
     bindings: dict[str, list[ast.AST]] = defaultdict(list)
@@ -138,8 +155,10 @@ def _local_bindings(method: _Method) -> dict[str, list[ast.AST]]:
     return bindings
 
 
-def _builders_reachable(method: _Method, arguments: list[ast.expr]) -> set[str]:
-    """The briefing builders *arguments* name, directly or through *method*'s bindings."""
+def _builders_reachable(
+    method: _Method, arguments: list[ast.expr], factories: dict[str, set[str]],
+) -> set[str]:
+    """The briefing builders *arguments* name, directly, through *method*'s bindings, or through a builder factory."""
     bindings = _local_bindings(method)
     builders: set[str] = set()
     followed: set[str] = set()
@@ -147,6 +166,8 @@ def _builders_reachable(method: _Method, arguments: list[ast.expr]) -> set[str]:
     while pending:
         node = pending.pop()
         builders |= _briefing_builders_named(node)
+        for call in _calls(node):
+            builders |= factories.get(_self_method_name(call) or '', set())
         for name in _names_read(node) - followed:
             followed.add(name)
             pending += bindings.get(name, [])

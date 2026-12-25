@@ -48,7 +48,8 @@ illustration::
 An unrated or tied pair, an arm file or snapshot that differs from what π2
 published, or a population artifact that lacks a key μ reads exits 1 with the
 reason on stderr and writes neither artifact. A failure writing them exits 1
-too.
+too: both bodies are staged before either file is replaced, so a body that
+cannot be written replaces neither (``shared.safe_io.write_staged_texts``).
 """
 from __future__ import annotations
 
@@ -67,7 +68,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
-from shared.safe_io import atomic_write_text
+from shared.safe_io import write_staged_texts
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.server.write_triage_judge import (
@@ -633,17 +634,6 @@ def _json_body(doc: Mapping[str, Any]) -> str:
     return json.dumps(doc, indent=2, ensure_ascii=False) + '\n'
 
 
-def _write_artifacts(bodies: Mapping[Path, str]) -> None:
-    """Write each body atomically, one file after another.
-
-    Each file is either wholly replaced or left as it was. A write that fails
-    after the first leaves the earlier files replaced and the later ones not:
-    the artifacts then disagree until the next successful run.
-    """
-    for path, body in bodies.items():
-        atomic_write_text(path, body)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -655,7 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     best_out = args.out_dir / BEST_CONFIG_NAME
     try:
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        _write_artifacts({matrix_out: _json_body(matrix), best_out: _json_body(best)})
+        write_staged_texts({matrix_out: _json_body(matrix), best_out: _json_body(best)})
     except OSError as failure:
         print(f'cannot write the artifacts under {args.out_dir}: {failure}', file=sys.stderr)
         return 1

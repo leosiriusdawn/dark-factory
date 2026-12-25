@@ -308,13 +308,14 @@ the `--path` that expands it.
 - **Session start** — build the briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`): the conventions of the area you will work in, and the context of your task.
 - **Encountering unfamiliar entities** — `get_entity` to understand relationships
 - **Before architectural decisions** — search for prior decisions and rationale
-- **Tasks with memory_hints** — only if you can actually see them. `metadata.memory_hints`
-  is currently a **reconciliation-internal** channel: the sole consumer is recon Stage 1's
-  context assembler, and no orchestrator-dispatched task role holds `get_task`, so a
-  dispatched agent cannot read its own hints. An interactive session (which does hold
-  `get_task`) can read and execute them. Dispatched agents get their memory context from
-  the briefing's `# Context` block instead. Task **3254** decides whether to wire hints
-  through to agents or retire the channel; until it lands, don't plan around them.
+- **Tasks with memory_hints** — reconciliation attaches `metadata.memory_hints` to some
+  tasks. Most dispatched briefings run the first `HINT_QUERIES_EXECUTED` queries
+  (`shared/src/shared/memory_hints.py`) and show the results not already in the
+  `# Context` block under `## Task Hints`: every task-scoped role (architect, simple_task,
+  leaf_owner, reviewers, steward, resume) plus the implementer and debugger. The amender,
+  completion judge and scope-drift follow-up get none, so such a session that needs a
+  hint runs it with `search`. The `entities` half is never delivered. An interactive
+  session reads the hints with `get_task` and runs the queries with `search`.
 
 ### When to write memory
 - **Decisions made** — immediately, don't wait until session end
@@ -339,10 +340,18 @@ add_memory(content="Task 3127 moved retries into the caller because they hid lat
 
 ## Write-Tagging Convention
 
-Always pass these parameters on write operations:
+Always pass these parameters on memory write operations (`add_memory` and the other memory tools that declare them):
 - **`project_id`**: `"dark_factory"`
 - **`agent_id`**: descriptive identifier, e.g. `"claude-interactive"`, `"claude-task-7"`, `"reconciliation-stage-1"`
 - **`entities`**: declare what the write is about (`[]` if nothing), e.g. `[{'kind': 'task', 'id': 3127}]`. Omitting it always succeeds; a declaration your own content contradicts is rejected. A task entry may add a `relation` word and a note may declare the files it describes; when to use each is in `/memory` (`.claude/commands/memory.md`).
+
+`project_id` belongs only to the fused-memory tools that declare it: the memory
+tools, `get_task_facts`, and the reconciliation controls (`trigger_reconciliation`,
+`get_status`, `get_queue_stats`, `get_dead_letters` and the like). Task tools such as
+`get_task`, `get_tasks`, `submit_task` and `update_task` identify the project by
+`project_root` alone (see Task Routing below) and refuse `project_id` with
+`unknown_argument`, as they refuse any argument a tool does not declare, `agent_id`
+included on tools that lack it.
 
 ## Task Routing
 
@@ -358,8 +367,9 @@ trigger targeted reconciliation automatically.
 `submit_task` followed by `add_dependency` races the scheduler. Verify a
 filed batch with `get_task`, not `search_tasks`. The search corpus holds
 every task `submit_task` filed outside planning mode, whatever its status
-since (`deferred` included), but it gains a planning-mode batch only at
-`commit_planning`
+since (`deferred` included), but it gains a planning-mode batch only at a
+`commit_planning` that targets `pending`, never at a `deferred` or
+`cancelled` one
 (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks`),
 and its hits are ranked by similarity rather than looked up by id.
 
@@ -442,10 +452,10 @@ the task-author pin is in `docs/task-authoring.md`.
 ### Starting a session
 1. Build the context briefing in `/memory` → "Context Briefing" (`.claude/commands/memory.md`). Its query phrasing has one home, `shared/src/shared/briefing_queries.py`; this file does not restate it. There is no project-overview search: for orientation read the documents that section's "Two queries are absent on purpose" paragraph names.
 2. Read task state narrowly, as item 3 of that section says. Never call `get_tasks` without `statuses` and `fields`.
-3. If working on a specific task, read it with `get_task` — and if it carries
-   `memory_hints`, execute the hint queries. This works in an **interactive** session;
-   an orchestrator-dispatched task agent holds no `get_task` and cannot do it (see
-   "When to read memory" above, and task 3254).
+3. If working on a specific task in an interactive session, read it with `get_task`,
+   and if it carries `memory_hints`, run its hint queries with `search`. Most dispatched
+   briefings have already done this; "When to read memory" above names the ones that
+   have not.
 
 ### During a session
 - Write decisions and discoveries immediately via `add_memory` — don't batch until the end
@@ -493,9 +503,13 @@ read-only) before manually restarting anything. Full model, `--report`
 column reference, and the soak signal to watch:
 **`OPERATIONS.md` §"Fleet redeploy & watchdog"**.
 
-Restart sweeps hold a lease, with known residuals: read `--report`'s
-`FLEET-LEASE:` line rather than assuming. `--drain` mechanics:
-`OPERATIONS.md` §"Reading a drain".
+Each tier's restart sweep holds a kernel lock for its whole run, so a second
+sweep of the same tier exits 75 (a deliberate deploy passes `--lease-wait
+SECS`) and a broken lease CLI exits 70; `--report` prints one `FLEET-LEASE:`
+line per tier, so read those rather than assuming. A `--drain` sweep gates
+every unit concurrently and restarts at most `ORCH_RESTART_CONCURRENCY`
+(default 2) at a time, dark-factory last; mechanics in `OPERATIONS.md`
+§"Reading a drain".
 
 ## Working in the main checkout
 

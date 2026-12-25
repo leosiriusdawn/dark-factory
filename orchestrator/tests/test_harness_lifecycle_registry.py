@@ -22,6 +22,7 @@ do not yet exist.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -34,7 +35,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
-from _flake_ledger_seed import seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _known_red_fakes import evidence, file_check, make_book
+from _l0_sweep_harness import pending_l0
+from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -43,8 +47,9 @@ from shared.task_submit import SubmitOutcome, SubmittedTask
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
-from orchestrator.background_service import BackgroundService, ManagedService
+from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
@@ -64,9 +69,22 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason, KnownRedBook
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    read_leaks,
+    read_model_fit,
+    schedule_db_path,
+)
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
+from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
 
 pytestmark = pytest.mark.medium
 
@@ -75,7 +93,7 @@ pytestmark = pytest.mark.medium
 # service's whole life and stops last (task 7366); then escalation-server and
 # merge-worker (the recovery block needs the escalation server live and the
 # merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
-# and the eight BackgroundService sweeps follow, then the always-on services
+# and the nine BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
@@ -83,7 +101,8 @@ pytestmark = pytest.mark.medium
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, follows (task 3171), and
 # idle-workflow-reaper, registered unconditionally with its kill switch also
-# read per pass, follows it (task 5153).
+# read per pass, follows it (task 5153). merge-test-schedule-fit, always
+# registered with its mode read per pass, follows it (task 12429).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216).
@@ -97,6 +116,7 @@ _CANONICAL_ORDER = [
     'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
+    'stale-l0-surface',
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
@@ -116,6 +136,10 @@ _CANONICAL_ORDER = [
     'flake-ledger-health',
     'progress-age',
     'idle-workflow-reaper',
+    'merge-test-schedule-fit',
+    'known-red-tick',
+    'known-red-search',
+    'agent-cgroup-sweep',
     'shadow-settle',
 ]
 
@@ -157,6 +181,56 @@ class TestLifecycleRegistrationOrder:
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
 
+    def test_disabled_stale_l0_surface_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=False))
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        names = [s.name for s in harness._lifecycle.services]
+        assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        harness = Harness(config)
+
+        harness._build_lifecycle_registry()
+
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        assert surface.interval_secs == config.stale_l0_surface_interval_secs == 900.0
+
+    @pytest.mark.asyncio
+    async def test_the_registered_stale_l0_surface_pass_surfaces_a_strand_once_across_ticks(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, stale_l0_surface_enabled=True)
+        harness = Harness(config)
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [surface] = [s for s in harness._lifecycle.services if s.name == 'stale-l0-surface']
+        assert isinstance(surface, BackgroundService)
+        queue = EscalationQueue(tmp_path / 'escalations')
+        harness._escalation_queue = queue
+        event_store = _RecordingEventStore()
+        harness.event_store = event_store
+        esc = pending_l0(
+            queue.make_id('5189'), task_id='5189',
+            pending_secs=2 * config.stale_l0_surface_threshold_secs, now=datetime.now(UTC),
+        )
+        queue.submit(esc)
+
+        await surface.pass_fn()
+        await surface.pass_fn()
+
+        surfaced = [
+            payload['data']['escalation_id']
+            for name, payload in event_store.events if name == 'stale_l0_strand_surfaced'
+        ]
+        assert surfaced == [esc.id]
+
     def test_scheduled_deploy_settle_follows_the_recon_sweep_gate(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(project_root=tmp_path)
         config.deterministic_recon_sweep_enabled = False
@@ -179,6 +253,22 @@ class TestLifecycleRegistrationOrder:
         assert harness._lifecycle is not None
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
+
+    @pytest.mark.asyncio
+    async def test_the_agent_cgroup_sweep_runs_at_its_interval_and_is_a_no_op_unsplit(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, agent_cgroups=AgentCgroupsConfig(sweep_interval_secs=123.0))
+        harness = Harness(config)
+        [sweep] = [s for s in harness.lifecycle_services() if s.name == 'agent-cgroup-sweep']
+        assert isinstance(sweep, BackgroundService)
+        assert sweep.interval_secs == 123.0
+
+        with patch.object(harness.agent_cgroups, 'sweep', wraps=harness.agent_cgroups.sweep) as swept:
+            await sweep.pass_fn()
+
+        swept.assert_called_once_with()
+        assert harness.agent_cgroups.sweep() is None
 
     @pytest.mark.asyncio
     async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(
@@ -593,6 +683,38 @@ class TestDeferredSuggestionRecoveryPass:
             assert server.tool_call_arguments('submit_task') == ()
         assert len(artifacts.read_deferred_suggestions()) == 1
 
+class TestMergeTestScheduleFitPass:
+    """The registered ``merge-test-schedule-fit`` pass writes the daily fit in a scheduling mode (task 12429)."""
+
+    @staticmethod
+    def _service(config: OrchestratorConfig, tmp_path: Path) -> BackgroundService:
+        h = Harness(config)
+        h.event_store = EventStore(tmp_path / 'runs.db', run_id='t')
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'merge-test-schedule-fit'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_a_log_mode_pass_writes_one_model_fit(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert isinstance(await read_model_fit(ScheduleStore(schedule_db_path(tmp_path))), ModelFit)
+
+    @pytest.mark.asyncio
+    async def test_a_mode_off_pass_creates_no_schedule_store(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.OFF))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
+
 class TestTaskMetaGcPass:
     """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
 
@@ -781,8 +903,14 @@ class TestFlakeLedgerHealthPass:
 
     @staticmethod
     def _config(tmp_path: Path) -> OrchestratorConfig:
-        """Operational config, with every flake_ledger knob this test relies on pinned."""
-        config = OrchestratorConfig(project_root=tmp_path)
+        """Operational config, with every flake_ledger knob this test relies on pinned.
+
+        The root test_command is pinned to a pytest run the isolated rerun can scope.
+        A bare config inherits the operational YAML's chained command, and with no
+        module configs discovered, merge_gate's class 1 would read not applicable
+        (isolated_rerun_reach.py, task 13157).
+        """
+        config = OrchestratorConfig(project_root=tmp_path, test_command='pytest')
         config.flake_ledger.enabled = True
         config.flake_ledger.gate_blind_rate_threshold = 0.25
         config.flake_ledger.gate_blind_min_observations = 8
@@ -861,6 +989,34 @@ class TestFlakeLedgerHealthPass:
         await self._health_service(h).pass_fn()
 
         assert self._gate_blind_records(h) == []
+
+    @pytest.mark.asyncio
+    async def test_a_project_the_rerun_cannot_reach_files_no_gate_blind_record(
+        self, tmp_path: Path,
+    ) -> None:
+        # reify's shape: no module registered, a root test_command that is not one
+        # pytest run.  The pass reads that from the config the harness holds.
+        h = self._blind_harness(tmp_path)
+        h.config.test_command = REIFY_ROOT_TEST_COMMAND
+        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
+        # offline_lane has its own confirm, so the config does not silence it.  Its
+        # record witnesses that the pass ran: run_tick swallows a failed pass, and an
+        # empty queue alone would not tell a silenced merge_gate from that.
+        now = datetime.now(UTC)
+        for i in range(8):
+            seed_occurrence(
+                ledger_db_path(tmp_path),
+                test_id=UNKNOWN_TEST_ID,
+                observed_at=(now - timedelta(hours=1, minutes=i)).isoformat(),
+                verdict=FlakeVerdict.unconfirmable,
+                call_site=FlakeCallSite.offline_lane,
+            )
+
+        await self._health_service(h).pass_fn()
+
+        [record] = self._gate_blind_records(h)
+        assert 'offline_lane' in record.summary, record.summary
+        assert 'merge_gate' not in record.summary, record.summary
 
 
 # ---------------------------------------------------------------------------
@@ -977,3 +1133,150 @@ class TestMergeWorkerLaunchedAfterStartup:
 
         stop.assert_not_called()
         on_shutdown.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The known-red book's tick (task 12435)
+# ---------------------------------------------------------------------------
+
+
+def _registered(harness: Harness, name: str) -> LifecycleService:
+    """The service *name* in the harness's freshly built lifecycle registry."""
+    harness._build_lifecycle_registry()
+    assert harness._lifecycle is not None
+    [service] = [s for s in harness._lifecycle.services if s.name == name]
+    return service
+
+
+def _sweep(harness: Harness, name: str) -> BackgroundService:
+    service = _registered(harness, name)
+    assert isinstance(service, BackgroundService)
+    return service
+
+
+async def _built_book(harness: Harness) -> KnownRedBook:
+    """The book the harness builds beside its merge worker, installed with its leak tracker where its services
+    read them."""
+    await harness._install_known_red_book()
+    book = harness._known_red_book
+    assert book is not None
+    return book
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedTick:
+    @staticmethod
+    def _tick(harness: Harness) -> BackgroundService:
+        return _sweep(harness, 'known-red-tick')
+
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await self._tick(harness).pass_fn()
+
+    async def test_a_pass_ticks_the_harness_book(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        scene = await make_book(tmp_path / 'book')
+        check = file_check('t')
+        await scene.book.arm(
+            [check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]),
+        )
+        harness._known_red_book = scene.book
+        scene.store.clear_open(check.file, reason=ClearReason.OPERATOR, by='leo', note='env', at=scene.clock())
+
+        await self._tick(harness).pass_fn()
+
+        assert scene.book.open() == ()
+
+
+# ---------------------------------------------------------------------------
+# The known-red search for the causing landing, and the book's other call sites (task 12440)
+# ---------------------------------------------------------------------------
+
+
+def _tool_result(payload: dict) -> dict:
+    """*payload* as an MCP tool call's result carries it."""
+    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+
+
+async def _fix_task_store_tool(name: str, arguments: dict, **_kwargs) -> dict:
+    """The task store as the fix filer reads it: no open owner, and every task it files pending."""
+    if name == 'find_tasks_by_metadata':
+        return _tool_result({'results': [], 'pagination': {'has_more': False}})
+    if name == 'get_task':
+        return _tool_result({'data': {'id': arguments['id'], 'status': 'pending', 'metadata': {}}})
+    return _tool_result({'success': True})
+
+
+def _filing_harness(tmp_path: Path) -> tuple[Harness, AsyncMock]:
+    """A harness in mode on with search off, whose book files through a scheduler recording each submission."""
+    harness = Harness(OrchestratorConfig(
+        project_root=tmp_path, merge_known_red=MergeKnownRedConfig(mode=KnownRedMode.ON, search=False),
+    ))
+    submit_task = AsyncMock(return_value=SubmittedTask('5001', 'deferred'))
+    harness.scheduler = MagicMock(
+        submit_task=submit_task,
+        dispatch_tool=AsyncMock(side_effect=_fix_task_store_tool),
+        grant_main_health_fix_precedence=AsyncMock(return_value=None),
+    )
+    return harness, submit_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedSearch:
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await _sweep(harness, 'known-red-search').pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
+    async def test_the_built_book_files_its_fix_task_with_the_composed_brief(self, tmp_path: Path) -> None:
+        harness, submit_task = _filing_harness(tmp_path)
+        book = await _built_book(harness)
+        check = file_check('t')
+
+        await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
+        await _sweep(harness, 'known-red-tick').pass_fn()
+
+        submit_task.assert_awaited_once()
+        assert submit_task.await_args is not None
+        assert 'Marking this task done clears nothing' in submit_task.await_args.args[0]['details']
+
+    async def test_the_built_book_tells_its_clears_to_the_search_pass(self, tmp_path: Path) -> None:
+        harness, _ = _filing_harness(tmp_path)
+        book = await _built_book(harness)
+        check = file_check('t')
+        await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
+        search = _sweep(harness, 'known-red-search')
+        await search.pass_fn()
+
+        await book.note_moved('m' * 40, reported_files={check.file}, still_failing=())
+        await search.pass_fn()
+
+        leaks = await read_leaks(ScheduleStore(schedule_db_path(tmp_path)))
+        assert isinstance(leaks, tuple)
+        assert [(leak.file, leak.is_open) for leak in leaks] == [(check.file, False)]
+
+    @pytest.mark.parametrize('built', [True, False], ids=['book-built', 'no-book'])
+    async def test_the_offline_lane_is_handed_the_audit_hook_of_the_built_book(self, tmp_path: Path, built: bool) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.git.offline_lane_enabled = True
+        config.git.persistent_offline_deep_worktree = True
+        harness = Harness(config)
+        if built:
+            await _built_book(harness)
+        lane = _registered(harness, 'offline-lane')
+        assert isinstance(lane, ManagedService)
+
+        await lane.start()
+        try:
+            worker = harness._offline_lane_worker
+            assert isinstance(worker, OfflineLaneWorker)
+            hooks = [type(hook) for hook in worker.pass_outcome_hooks]
+        finally:
+            await lane.stop()
+
+        assert hooks == ([VerifyCacheAuditHook, KnownRedAuditHook] if built else [VerifyCacheAuditHook])

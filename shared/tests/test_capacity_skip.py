@@ -24,7 +24,7 @@ from _capacity_skip import (
     result_looks_like_capacity_failure,
 )
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.invocation_outcome import CapHit, NearCap, classify_invocation
 
 # The verbatim real-CLI strings are DERIVED from _capacity_skip, never restated

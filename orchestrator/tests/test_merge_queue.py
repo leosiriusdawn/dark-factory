@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _free_space_fakes import ScriptedFreeSpace
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -51,8 +53,10 @@ from _orch_helpers import (
 )
 from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
-from _scene_git import gitops_task_branch
+from _scene_git import gitops_task_branch, task_branch_worktree
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
 from shared import project_layout
 from shared.project_layout import verify_logs_dir
 
@@ -67,6 +71,7 @@ from orchestrator.git_ops import (
     WorktreeMissing,
     _run,
 )
+from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
     DropGuardResult,
     _check_plan_files_touched_in_branch,
@@ -75,7 +80,7 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
@@ -87,7 +92,6 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
     RemergeBase,
     RemergeReason,
-    TerminalOutcomeRecord,
 )
 from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import (
@@ -111,11 +115,9 @@ from orchestrator.merge_lane.worker import (
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,
-    TerminalOutcomeRetention,
     _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _classify_branch_presence,
-    _ensure_verify_disk_space,
     _is_speculation_race,
     item_merge_wt,
 )
@@ -123,6 +125,8 @@ from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.warm_base_pin_alarm import WARM_BASE_PIN_FAILED_SENTINEL, WarmBasePinAlarm
+from orchestrator.warm_base_promote import PromoteDecision, PromoteReason
 
 pytestmark = pytest.mark.medium
 
@@ -1021,9 +1025,8 @@ class TestResolveQueuedBranchRef:
         """Already-prefixed input 'task/X' resolves to 'task/X'.
 
         create_worktree('rqbr-pre') creates refs/heads/task/rqbr-pre.
-        When branch='task/rqbr-pre':
-          rule 1: try prefix+'task/rqbr-pre' = 'task/task/rqbr-pre' → absent.
-          rule 2: try 'task/rqbr-pre' as-is → present → return 'task/rqbr-pre'.
+        'task/rqbr-pre' is already canonical, so it is the one candidate
+        probed (no 'task/task/rqbr-pre' probe) → present → 'task/rqbr-pre'.
         """
         await git_ops.create_worktree('rqbr-pre')
         result = await git_ops.resolve_queued_branch_ref('task/rqbr-pre')
@@ -1046,6 +1049,18 @@ class TestResolveQueuedBranchRef:
         await _run(['git', 'branch', 'feature/rqbr-x', 'main'], cwd=git_repo)
         result2 = await git_ops.resolve_queued_branch_ref('feature/rqbr-x')
         assert result2 == 'feature/rqbr-x'
+
+    async def test_solo_branch_resolves_as_is(
+        self, git_ops: GitOps, git_repo: Path,
+    ):
+        """A bare '_solo-<id>' branch, outside the task namespace, names its own ref."""
+        await _run(['git', 'branch', '_solo-rqbr', 'main'], cwd=git_repo)
+        assert await git_ops.resolve_queued_branch_ref('_solo-rqbr') == '_solo-rqbr'
+
+        resolved = await resolve_queued_branch('_solo-rqbr', 'task/', git_ops)
+        _, solo_sha, _ = await _run(['git', 'rev-parse', '_solo-rqbr'], cwd=git_repo)
+        assert resolved.branch.full_name == '_solo-rqbr'
+        assert resolved.tip == solo_sha.strip()
 
     async def test_missing_branch_returns_none(self, git_ops: GitOps):
         """A branch that does not exist in any form returns None."""
@@ -1400,6 +1415,39 @@ class TestMergeLaneSingleRequest:
         # The main checkout's working tree is synced too, not just the ref.
         assert (git_ops.project_root / 'queued.py').exists()
 
+    async def test_non_task_branch_lands_under_its_real_name(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ):
+        """A docs/* branch merges through the lane, and its landing marker names docs/*.
+
+        The merge subject must name the real branch, not 'task/task/docs/...',
+        so find_merge_marker answers for the branch that was submitted.
+        """
+        branch = 'docs/lane-real-name'
+        worktree = await task_branch_worktree(
+            git_ops.project_root,
+            branch=branch,
+            worktree=git_ops.worktree_base / 'docs-lane-real-name',
+            files={'docs/real-name.md': '# real name\n'},
+            message='Add docs page',
+        )
+        resolved = await resolve_queued_branch(branch, config.git.branch_prefix, git_ops)
+        req = dataclasses.replace(
+            _make_request('docs-real-name', branch, worktree, config),
+            branch=resolved.branch,
+        )
+
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        result = await merge_through_lane(lane, queue, req)
+
+        assert result.status == 'done', result.reason
+        _, content, _ = await _run(
+            ['git', 'show', 'main:docs/real-name.md'], cwd=git_ops.project_root,
+        )
+        assert '# real name' in content
+        assert await git_ops.find_merge_marker(branch, gate_on_existing_ref=False) is not None
+
     async def test_blocks_when_merge_drops_plan_target(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ):
@@ -1738,6 +1786,12 @@ class TestMergeLaneSingleRequest:
         )
         assert rc == 0, f'orphan_landing.py not on main after merge: {err}'
         assert 'landed = True' in content
+        # The landing marker names the request's own ref, not a double-prefixed
+        # 'task/task/...' one, so a re-dispatch classifies as already_merged.
+        # Scan main directly: the lane's pre-merge already_merged probe built
+        # GitOps's marker index at the old main sha, and find_merge_marker may
+        # reuse that index for _MERGE_MARKER_INDEX_RECHECK_SECS after landing.
+        assert await git_ops.find_merge_marker_checked('task/orphan-merge-test') is not None
 
     async def test_misroute_worktree_head_on_main_still_unknown_branch(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -2185,6 +2239,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''
@@ -2226,6 +2281,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''
@@ -3322,7 +3378,7 @@ class TestSpeculativeMergeWorker:
         abandoned (cancelled) the request there is no workflow coroutine left
         to own that halt.  stash_failed must therefore join
         unmerged_state/pop_conflict_no_advance in the abandoned "skip the halt"
-        early-out — which pops cas/gate retries and returns WITHOUT calling
+        early-out — which returns WITHOUT calling
         _map_advance_failure — otherwise _map_advance_failure would engage an
         ownerless (orphan) halt that requires force_unhalt to clear.
 
@@ -3338,9 +3394,6 @@ class TestSpeculativeMergeWorker:
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
-        # Pre-seed retry counters so we can assert the early-out pops them.
-        worker._cas_retries['stashf-ab-1'] = 2
-        worker._gate_retries['stashf-ab-1'] = 1
         worker_task = asyncio.create_task(worker.run())
 
         advance_event = asyncio.Event()
@@ -3406,9 +3459,6 @@ class TestSpeculativeMergeWorker:
             '_map_advance_failure must NOT run on the abandoned halt-result '
             'early-out (it would engage the orphan halt)'
         )
-        # cas/gate retries popped, mirroring unmerged_state abandoned handling.
-        assert 'stashf-ab-1' not in worker._cas_retries
-        assert 'stashf-ab-1' not in worker._gate_retries
         # Abandoned request's future is dropped, never resolved.
         assert not req.result.done()
 
@@ -4365,25 +4415,24 @@ class TestSpeculativeMergeWorker:
             f'peer: expected blocked, got {peer_future.result().status!r}'
         )
 
-    async def test_retention_ring_populated_on_oob_conflict(
+    async def test_merge_finalized_emitted_on_oob_conflict(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        """Invariant-(b): α1/1628 merge_finalized retention callback fires on the
-        terminal outcome — including the task-1892 rebase-conflict bounce.
+        """Invariant-(b): α1/1628 merge_finalized callback fires on the terminal
+        outcome — including the task-1892 rebase-conflict bounce.
 
         The done-callback registered by enqueue_merge_request is scheduled via
         call_soon when req.result is set.  After the merger resolves the
         conflicting request (now 'blocked' via bounce_conflicting_suffix_items),
-        the retention ring must contain a record for the request with the terminal
-        state.
+        the event store must hold a merge_finalized row for the request with
+        the terminal state.
 
         Uses the real chokepoint: register_and_enqueue_merge_request with a
-        TerminalOutcomeRetention ring so the callback is wired identically to
-        the production workflow path.
+        real EventStore so the callback is wired identically to the production
+        workflow path.
         """
         db_path = tmp_path / 'events_ret_oob.db'
         event_store = EventStore(db_path=db_path, run_id='ret-oob-run')
-        retention = TerminalOutcomeRetention()
 
         wt = await _make_branch_with_files(
             git_ops, 'ret-oob-cfl', {'README.md': '# Branch ret side\n'}, 'Branch ret conflict',
@@ -4397,31 +4446,31 @@ class TestSpeculativeMergeWorker:
         worker_task = asyncio.create_task(worker.run())
 
         req = _make_request('ret-oob-cfl', 'ret-oob-cfl', wt, config)
-        await register_and_enqueue_merge_request(
-            queue, req, event_store, None, retention=retention,
-        )
+        try:
+            await register_and_enqueue_merge_request(
+                queue, req, event_store, None,
+            )
+            outcome = await wait_responsive(req.result, label='ret-oob-cfl: MergeOutcome')
+        finally:
+            await stop_merge_worker(worker, worker_task)
 
-        outcome = await wait_responsive(req.result, label='ret-oob-cfl: MergeOutcome')
         assert outcome.status == 'blocked'
         assert NEEDS_REBASE_REASON_PREFIX in outcome.reason, (
             f'Expected rebase-conflict escalation reason, got: {outcome.reason!r}'
         )
 
-        await worker.stop()
-        await asyncio.wait_for(worker_task, timeout=30)
-
         # Yield to the event loop so the add_done_callback scheduled by
         # set_result fires (call_soon semantics — one tick suffices).
         await asyncio.sleep(0)
 
-        stored = retention.get(req.request_id)
-        assert stored is not None, (
-            'TerminalOutcomeRetention must contain a record for the request '
+        row = event_store.latest_merge_finalized(request_id=req.request_id)
+        assert row is not None, (
+            'the event store must hold a merge_finalized row for the request '
             '(α1/1628 merge_finalized callback must fire on the terminal set_result)'
         )
-        assert stored.state == 'blocked', (
-            f'retention.state must be blocked (task-1892 rebase-conflict bounce), '
-            f'got: {stored.state!r}.'
+        assert row['state'] == 'blocked', (
+            f'merge_finalized state must be blocked (task-1892 rebase-conflict '
+            f'bounce), got: {row["state"]!r}.'
         )
 
     async def test_oob_deliver_status_guard_blocks_done_and_already_merged(
@@ -5969,6 +6018,7 @@ class TestMergeVerifyColdTimeout:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''
@@ -6473,6 +6523,7 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        verified_base = await git_ops.get_main_sha()
 
         REBASED_SHA = 'ab' * 20
         REBASED_FROM = 'ba' * 20
@@ -6524,14 +6575,16 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
             f'expected the deliberate not_descendant failure, not a swallowed '
             f'AssertionError; got reason={outcome.reason!r}'
         )
+        assert advance_calls[0][1]['expected_main'] == verified_base
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': verified_base,
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields, measured from the verified base rather than '
+            f'advance_main\'s rebased_from echo ({REBASED_FROM!r}, task 6232); '
+            f'got {captured_reverify_kwargs!r}'
         )
         assert len(advance_calls) == 2, (
             f'advance_main must be retried after the gate clears; got '
@@ -6690,7 +6743,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_threads_source_into_merge_queued(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """source='stranded-reaper' surfaces as data['source'] on merge_queued.
+        """A request routed by the stranded reaper surfaces as data['source'] on merge_queued.
 
         PRD leaf α §6α acceptance signal: reaper-submitted merges carry a
         source marker distinguishing them from workflow/MCP submissions.
@@ -6698,6 +6751,7 @@ class TestEnqueueMergeRequest:
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
+        from orchestrator.merge_lane.types import MergeRoute
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs.db'
@@ -6706,10 +6760,9 @@ class TestEnqueueMergeRequest:
         wt = tmp_path / 'wt'
         wt.mkdir()
         req = _make_request('42', 'task/42', wt, config)
+        req.route = MergeRoute.STRANDED_REAPER
 
-        await enqueue_merge_request(
-            queue, req, event_store, source='stranded-reaper',
-        )
+        await enqueue_merge_request(queue, req, event_store)
 
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
@@ -6726,7 +6779,7 @@ class TestEnqueueMergeRequest:
     async def test_enqueue_helper_omits_source_key_when_unset(
         self, tmp_path: Path, config: OrchestratorConfig,
     ):
-        """Existing callers (no source=) emit NO 'source' key — byte-identical."""
+        """A request with no route emits NO 'source' key — byte-identical."""
         import json
 
         from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -6854,16 +6907,15 @@ class TestEnqueueMergeRequest:
         assert rows[0][3] is None  # no merge_sha for abandoned
 
     @pytest.mark.asyncio
-    async def test_retention_records_resolved_outcome(
+    async def test_resolved_outcome_row_carries_terminal_fields(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
-        """When retention is passed, resolving the future populates the ring."""
+        """Resolving the future writes a merge_finalized row carrying its fields."""
         from orchestrator.merge_lane.intake import enqueue_merge_request
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs_ret.db'
         event_store = EventStore(db_path, 'run-retention')
-        retention = TerminalOutcomeRetention()
 
         wt = tmp_path / 'wt'
         wt.mkdir()
@@ -6881,44 +6933,18 @@ class TestEnqueueMergeRequest:
             snapshot_tip='tip-sha-0077',
         )
 
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        await enqueue_merge_request(queue, req, event_store)
 
         req.result.set_result(MergeOutcome(status='done', merge_sha='sha9'))
         await asyncio.sleep(0)
 
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'done'
-        assert stored.merge_sha == 'sha9'
-        assert stored.snapshot_tip == 'tip-sha-0077'
-        assert stored.branch == '77'
-        assert stored.task_id == '77'
-
-    @pytest.mark.asyncio
-    async def test_retention_records_abandoned_outcome(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """When retention is passed, cancelling the future records state=='abandoned'."""
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        db_path = tmp_path / 'runs_ret2.db'
-        event_store = EventStore(db_path, 'run-retention2')
-        retention = TerminalOutcomeRetention()
-
-        wt = tmp_path / 'wt2'
-        wt.mkdir()
-        req = _make_request('88', 'task/88', wt, config)
-
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
-
-        req.result.cancel()
-        await asyncio.sleep(0)
-
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'abandoned'
-        assert stored.merge_sha is None
+        row = event_store.latest_merge_finalized(request_id=req.request_id)
+        assert row is not None
+        assert row['state'] == 'done'
+        assert row['merge_sha'] == 'sha9'
+        assert row['snapshot_tip'] == 'tip-sha-0077'
+        assert row['branch'] == '77'
+        assert row['task_id'] == '77'
 
     @pytest.mark.asyncio
     async def test_exception_future_is_recorded_as_error(
@@ -6928,7 +6954,6 @@ class TestEnqueueMergeRequest:
 
         Covers the elif fut.exception() branch of _on_finalized.  Verifies:
         - merge_finalized row with state=='error' and merge_sha IS NULL
-        - retention record (when provided) also carries state=='error', merge_sha=None
         - fut.exception() is called inside the callback so asyncio never emits
           an 'exception was never retrieved' warning
         """
@@ -6937,20 +6962,18 @@ class TestEnqueueMergeRequest:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs_exc.db'
         event_store = EventStore(db_path, 'run-exc-test')
-        retention = TerminalOutcomeRetention()
 
         wt = tmp_path / 'wt_exc'
         wt.mkdir()
         req = _make_request('55', 'task/55', wt, config)
 
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        await enqueue_merge_request(queue, req, event_store)
 
         # Resolve with an exception — the callback must handle it without
         # raising into the event loop
         req.result.set_exception(RuntimeError('worker blew up'))
         await asyncio.sleep(0)  # yield so the callback runs
 
-        # --- durable tier assertion ------------------------------------------
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
             "SELECT event_type, task_id, "
@@ -6968,27 +6991,20 @@ class TestEnqueueMergeRequest:
         assert rows[0][3] == 'error'         # data.state
         assert rows[0][4] is None            # data.merge_sha must be NULL
 
-        # --- in-memory hot tier assertion ------------------------------------
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'error'
-        assert stored.merge_sha is None
-
     # γ2 step-05/06 — _on_finalized propagates supersession provenance
     @pytest.mark.asyncio
     async def test_on_finalized_propagates_superseded_by_and_generation(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
         """Resolving gen-1 future with MergeOutcome('superseded', superseded_by='mr-2')
-        causes _on_finalized to record superseded_by + generation in the retention ring
-        AND in the merge_finalized event data dict.
+        causes _on_finalized to record superseded_by + generation in the
+        merge_finalized event data dict.
         """
         from orchestrator.merge_lane.intake import enqueue_merge_request
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs_sup.db'
         event_store = EventStore(db_path, 'run-sup-test')
-        retention = TerminalOutcomeRetention()
 
         wt = tmp_path / 'wt-sup'
         wt.mkdir()
@@ -7005,7 +7021,7 @@ class TestEnqueueMergeRequest:
             generation=1,
         )
 
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        await enqueue_merge_request(queue, req, event_store)
 
         # Resolve the gen-1 future with a 'superseded' outcome
         req.result.set_result(MergeOutcome(
@@ -7015,14 +7031,7 @@ class TestEnqueueMergeRequest:
         ))
         await asyncio.sleep(0)  # yield so the callback runs
 
-        # --- in-memory ring: superseded_by + generation must be present ------
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'superseded'
-        assert stored.superseded_by == 'mr-gen2abc'
-        assert stored.generation == 1
-
-        # --- durable event: data dict must include superseded_by + generation --
+        # The merge_finalized data dict must include superseded_by + generation.
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
             "SELECT "
@@ -7044,27 +7053,21 @@ class TestEnqueueMergeRequest:
     async def test_on_finalized_blocked_outcome_superseded_by_null(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
-        """Blocked outcomes don't set superseded_by (None in both ring and event)."""
+        """Blocked outcomes don't set superseded_by (None in the event)."""
         from orchestrator.merge_lane.intake import enqueue_merge_request
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs_blk.db'
         event_store = EventStore(db_path, 'run-blk-test')
-        retention = TerminalOutcomeRetention()
 
         wt = tmp_path / 'wt-blk'
         wt.mkdir()
         req = _make_request('blk-task', 'task/blk-task', wt, config)
 
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        await enqueue_merge_request(queue, req, event_store)
 
         req.result.set_result(MergeOutcome(status='blocked', reason='oops'))
         await asyncio.sleep(0)
-
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.superseded_by is None
-        assert stored.generation == 1  # default
 
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
@@ -7083,9 +7086,9 @@ class TestEnqueueMergeRequest:
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
         """Resolving a future with MergeOutcome(reason=...) causes _on_finalized
-        to record reason in both the retention ring and the merge_finalized
-        event data.  A non-failure outcome with reason='' (the MergeOutcome
-        default) normalizes to reason=None in both places — closing the
+        to record reason in the merge_finalized event data.  A non-failure
+        outcome with reason='' (the MergeOutcome default) normalizes to
+        reason=None there — closing the
         durable-tier reason parity gap for FAILURES only, not newly surfacing
         an empty string on every terminal outcome.
         """
@@ -7094,39 +7097,28 @@ class TestEnqueueMergeRequest:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         db_path = tmp_path / 'runs_reason.db'
         event_store = EventStore(db_path, 'run-reason-test')
-        retention = TerminalOutcomeRetention()
 
         wt_blocked = tmp_path / 'wt-blocked'
         wt_blocked.mkdir()
         blocked_req = _make_request('blocked-task', 'task/blocked-task', wt_blocked, config)
 
-        await enqueue_merge_request(queue, blocked_req, event_store, retention=retention)
+        await enqueue_merge_request(queue, blocked_req, event_store)
         blocked_req.result.set_result(
             MergeOutcome(status='blocked', reason='verify failed: gui_tsc')
         )
         await asyncio.sleep(0)  # yield so the callback runs
 
-        # --- in-memory ring: reason must be present ---------------------------
-        stored_blocked = retention.get(blocked_req.request_id)
-        assert stored_blocked is not None
-        assert stored_blocked.reason == 'verify failed: gui_tsc'
-
         wt_done = tmp_path / 'wt-done'
         wt_done.mkdir()
         done_req = _make_request('done-task', 'task/done-task', wt_done, config)
 
-        await enqueue_merge_request(queue, done_req, event_store, retention=retention)
+        await enqueue_merge_request(queue, done_req, event_store)
         done_req.result.set_result(
             MergeOutcome(status='done', merge_sha='sha-done', reason='')
         )
         await asyncio.sleep(0)
 
-        # --- in-memory ring: empty reason normalizes to None -------------------
-        stored_done = retention.get(done_req.request_id)
-        assert stored_done is not None
-        assert stored_done.reason is None
-
-        # --- durable event: data dict must include reason (blocked) / None (done)
+        # The data dict must include reason (blocked) / None (done).
         conn = sqlite3.connect(str(db_path))
         rows = conn.execute(
             "SELECT "
@@ -7221,340 +7213,6 @@ class TestMergeRequestIdentity:
         )
         assert re.fullmatch(r'^mr-[0-9a-f]{8}$', greq.request_id)
         assert greq.snapshot_tip is None
-
-
-# ---------------------------------------------------------------------------
-# TestTerminalOutcomeRetention — step-5 RED / step-6 GREEN
-# ---------------------------------------------------------------------------
-
-
-class TestTerminalOutcomeRetention:
-    """Unit tests for the TerminalOutcomeRecord + TerminalOutcomeRetention ring."""
-
-    def _make_record(self, request_id: str, state: str = 'done') -> TerminalOutcomeRecord:
-        return TerminalOutcomeRecord(
-            request_id=request_id,
-            task_id=f'task-{request_id}',
-            branch=f'task/{request_id}',
-            state=state,
-            snapshot_tip=None,
-            merge_sha=None,
-        )
-
-    def test_record_and_get(self) -> None:
-        """record(rec) then get(req_id) returns the same record."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = self._make_record('mr-aabbccdd')
-        ring.record(rec)
-        result = ring.get('mr-aabbccdd')
-        assert result is not None
-        assert result is rec
-        assert result.state == 'done'
-        assert result.task_id == 'task-mr-aabbccdd'
-
-    def test_get_missing_returns_none(self) -> None:
-        """get() on an unknown request_id returns None."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        assert ring.get('mr-doesnotexist') is None
-
-    def test_eviction_syncs_index(self) -> None:
-        """Oldest entry is evicted from both ring and dict index when ring is full."""
-        ring = TerminalOutcomeRetention(maxlen=2)
-        rec_a = self._make_record('mr-aaaaaaaa')
-        rec_b = self._make_record('mr-bbbbbbbb')
-        rec_c = self._make_record('mr-cccccccc')
-
-        ring.record(rec_a)
-        ring.record(rec_b)
-        ring.record(rec_c)  # evicts rec_a
-
-        # Oldest (a) is evicted
-        assert ring.get('mr-aaaaaaaa') is None
-        # Two newest remain
-        assert ring.get('mr-bbbbbbbb') is rec_b
-        assert ring.get('mr-cccccccc') is rec_c
-
-    def test_snapshot_tip_and_merge_sha_are_stored(self) -> None:
-        """Fields snapshot_tip and merge_sha are preserved on the record."""
-        ring = TerminalOutcomeRetention(maxlen=5)
-        rec = TerminalOutcomeRecord(
-            request_id='mr-12345678',
-            task_id='42',
-            branch='task/42',
-            state='done',
-            snapshot_tip='sha-tip',
-            merge_sha='deadbeef',
-        )
-        ring.record(rec)
-        stored = ring.get('mr-12345678')
-        assert stored is not None
-        assert stored.snapshot_tip == 'sha-tip'
-        assert stored.merge_sha == 'deadbeef'
-
-    # γ2 step-03/04 — supersession provenance fields
-    def test_superseded_by_and_generation_stored_and_retrieved(self) -> None:
-        """TerminalOutcomeRecord with superseded_by + generation round-trips the ring."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = TerminalOutcomeRecord(
-            request_id='mr-alpha1',
-            task_id='t1',
-            branch='task/t1',
-            state='superseded',
-            snapshot_tip=None,
-            merge_sha='sha-adv',
-            superseded_by='mr-alpha2',
-            generation=1,
-        )
-        ring.record(rec)
-        stored = ring.get('mr-alpha1')
-        assert stored is not None
-        assert stored.superseded_by == 'mr-alpha2'
-        assert stored.generation == 1
-
-    def test_superseded_by_defaults_none_generation_defaults_1(self) -> None:
-        """Defaults: superseded_by is None, generation is 1 when omitted."""
-        rec = TerminalOutcomeRecord(
-            request_id='mr-defaults',
-            task_id='t2',
-            branch='task/t2',
-            state='done',
-        )
-        assert rec.superseded_by is None  # type: ignore[attr-defined]
-        assert rec.generation == 1  # type: ignore[attr-defined]
-
-    def test_generation_2_stored_correctly(self) -> None:
-        """Generation=2 is preserved through record/get."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = TerminalOutcomeRecord(
-            request_id='mr-gen2',
-            task_id='t3',
-            branch='task/t3',
-            state='done',
-            generation=2,
-        )
-        ring.record(rec)
-        stored = ring.get('mr-gen2')
-        assert stored is not None
-        assert stored.generation == 2
-
-    # ── step-1/2: secondary indexes (get_by_branch / get_by_task) ────────────
-
-    def test_get_by_branch_returns_recorded_record(self) -> None:
-        """get_by_branch(branch) returns the recorded TerminalOutcomeRecord."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = TerminalOutcomeRecord(
-            request_id='mr-b1',
-            task_id='task-b1',
-            branch='task/branch-one',
-            state='done',
-        )
-        ring.record(rec)
-        result = ring.get_by_branch('task/branch-one')
-        assert result is rec
-
-    def test_get_by_task_returns_recorded_record(self) -> None:
-        """get_by_task(task_id) returns the recorded TerminalOutcomeRecord."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = TerminalOutcomeRecord(
-            request_id='mr-t1',
-            task_id='task-T42',
-            branch='task/42',
-            state='blocked',
-        )
-        ring.record(rec)
-        result = ring.get_by_task('task-T42')
-        assert result is rec
-
-    def test_get_by_branch_miss_returns_none(self) -> None:
-        """get_by_branch on an unknown branch returns None."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        assert ring.get_by_branch('task/nonexistent') is None
-
-    def test_get_by_task_miss_returns_none(self) -> None:
-        """get_by_task on an unknown task_id returns None."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        assert ring.get_by_task('task-nonexistent') is None
-
-    def test_get_by_branch_newest_wins(self) -> None:
-        """When two records share the same branch, get_by_branch returns the newer one."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec_a = TerminalOutcomeRecord(
-            request_id='mr-ba1',
-            task_id='task-ba1',
-            branch='task/shared-branch',
-            state='blocked',
-        )
-        rec_b = TerminalOutcomeRecord(
-            request_id='mr-ba2',
-            task_id='task-ba2',
-            branch='task/shared-branch',
-            state='done',
-        )
-        ring.record(rec_a)
-        ring.record(rec_b)
-        result = ring.get_by_branch('task/shared-branch')
-        assert result is rec_b, f'Expected newest record rec_b, got {result!r}'
-
-    def test_get_by_task_newest_wins(self) -> None:
-        """When two records share the same task_id, get_by_task returns the newer one."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec_a = TerminalOutcomeRecord(
-            request_id='mr-ta1',
-            task_id='task-shared',
-            branch='task/ta1',
-            state='blocked',
-        )
-        rec_b = TerminalOutcomeRecord(
-            request_id='mr-ta2',
-            task_id='task-shared',
-            branch='task/ta2',
-            state='done',
-        )
-        ring.record(rec_a)
-        ring.record(rec_b)
-        result = ring.get_by_task('task-shared')
-        assert result is rec_b, f'Expected newest record rec_b, got {result!r}'
-
-    # ── step-3/4: eviction-discipline for secondary indexes ───────────────────
-
-    def test_eviction_drops_secondary_indexes_case_a(self) -> None:
-        """Case A: evicting an old record drops it from _by_branch/_by_task.
-
-        With maxlen=2: record rec_a(branch=A, task=ta), rec_b(branch=B, task=tb),
-        rec_c(branch=C, task=tc). After rec_c evicts rec_a, assert
-        get_by_branch(A) and get_by_task(ta) are None, while C/tc still resolve.
-        """
-        ring = TerminalOutcomeRetention(maxlen=2)
-        rec_a = TerminalOutcomeRecord(
-            request_id='mr-evict-a',
-            task_id='task-ta',
-            branch='task/branch-A',
-            state='done',
-        )
-        rec_b = TerminalOutcomeRecord(
-            request_id='mr-evict-b',
-            task_id='task-tb',
-            branch='task/branch-B',
-            state='done',
-        )
-        rec_c = TerminalOutcomeRecord(
-            request_id='mr-evict-c',
-            task_id='task-tc',
-            branch='task/branch-C',
-            state='blocked',
-        )
-        ring.record(rec_a)
-        ring.record(rec_b)
-        ring.record(rec_c)  # evicts rec_a
-
-        # Evicted record's secondary entries must be gone
-        assert ring.get_by_branch('task/branch-A') is None, (
-            'Expected None after eviction of rec_a from branch index'
-        )
-        assert ring.get_by_task('task-ta') is None, (
-            'Expected None after eviction of rec_a from task index'
-        )
-        # Still-live records must resolve correctly
-        assert ring.get_by_branch('task/branch-C') is rec_c
-        assert ring.get_by_task('task-tc') is rec_c
-
-    def test_eviction_identity_guard_preserves_newer_secondary_entry_case_b(self) -> None:
-        """Case B: identity guard must NOT drop a secondary entry owned by a newer record.
-
-        With maxlen=2: record rec_a(branch=A, task=ta), rec_b(branch=A, task=ta)
-        (same branch+task, newer), rec_c(branch=C, task=tc) which evicts rec_a.
-        Assert get_by_branch(A) is rec_b and get_by_task(ta) is rec_b (NOT None).
-        """
-        ring = TerminalOutcomeRetention(maxlen=2)
-        rec_a = TerminalOutcomeRecord(
-            request_id='mr-guard-a',
-            task_id='task-shared-guard',
-            branch='task/shared-guard',
-            state='blocked',
-        )
-        rec_b = TerminalOutcomeRecord(
-            request_id='mr-guard-b',
-            task_id='task-shared-guard',  # same task_id as rec_a
-            branch='task/shared-guard',   # same branch as rec_a
-            state='done',
-        )
-        rec_c = TerminalOutcomeRecord(
-            request_id='mr-guard-c',
-            task_id='task-guard-c',
-            branch='task/branch-guard-c',
-            state='done',
-        )
-        ring.record(rec_a)
-        ring.record(rec_b)   # rec_b now owns branch/task secondary entries
-        ring.record(rec_c)   # evicts rec_a; identity guard must NOT drop rec_b's entries
-
-        assert ring.get_by_branch('task/shared-guard') is rec_b, (
-            'Expected rec_b (newer) to survive eviction of rec_a via identity guard'
-        )
-        assert ring.get_by_task('task-shared-guard') is rec_b, (
-            'Expected rec_b (newer) to survive eviction of rec_a via identity guard'
-        )
-
-    # ── step-5/6: alias resolution ────────────────────────────────────────────
-
-    def test_alias_resolves_to_primary(self) -> None:
-        """record_alias(alias, primary_id) then get(alias) returns the primary record."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        primary = TerminalOutcomeRecord(
-            request_id='mr-primary-P',
-            task_id='task-P',
-            branch='task/P',
-            state='done',
-        )
-        ring.record(primary)
-        ring.record_alias('mr-coalesced', 'mr-primary-P')
-        result = ring.get('mr-coalesced')
-        assert result is primary, f'Expected primary record, got {result!r}'
-
-    def test_alias_order_independent(self) -> None:
-        """record_alias registered before the primary is recorded still resolves lazily."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        ring.record_alias('mr-c2', 'mr-primary-P2')  # registered before primary
-        primary2 = TerminalOutcomeRecord(
-            request_id='mr-primary-P2',
-            task_id='task-P2',
-            branch='task/P2',
-            state='done',
-        )
-        ring.record(primary2)
-        result = ring.get('mr-c2')
-        assert result is primary2, f'Expected lazy alias resolution after record, got {result!r}'
-
-    def test_dangling_alias_returns_none(self) -> None:
-        """An alias pointing to a never-recorded (or evicted) primary returns None."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        ring.record_alias('mr-dangling', 'mr-never-recorded')
-        result = ring.get('mr-dangling')
-        assert result is None, f'Expected None for dangling alias, got {result!r}'
-
-    def test_direct_index_takes_precedence_over_alias(self) -> None:
-        """A request_id with both a direct _index record and an alias uses direct record."""
-        ring = TerminalOutcomeRetention(maxlen=10)
-        direct = TerminalOutcomeRecord(
-            request_id='mr-both',
-            task_id='task-direct',
-            branch='task/direct',
-            state='done',
-        )
-        other = TerminalOutcomeRecord(
-            request_id='mr-other',
-            task_id='task-other',
-            branch='task/other',
-            state='blocked',
-        )
-        ring.record(direct)
-        ring.record(other)
-        # Register 'mr-both' as alias to 'mr-other' — direct index must win
-        ring.record_alias('mr-both', 'mr-other')
-        result = ring.get('mr-both')
-        assert result is direct, (
-            f'Expected direct _index entry to take precedence over alias, got {result!r}'
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -8959,7 +8617,9 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
         orphan, _ = await git_ops._create_merge_worktree()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue)
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, verifier=_verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)),
+        )
         worker_task = asyncio.create_task(worker.run())
 
         # Register keep_a / keep_b in the ledger; orphan is NOT registered.
@@ -8969,13 +8629,7 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
         passing = _real_pass(summary='', timed_out=False)
         mock_verify = AsyncMock(return_value=passing)
 
-        with (
-            patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify),
-            patch(
-                'orchestrator.merge_lane.worker.shutil.disk_usage',
-                side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-            ),
-        ):
+        with patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify):
             req = _make_request('e2e-prune', 'e2e-prune', wt, config)
             await queue.put(req)
             outcome = await wait_responsive(req.result, label='e2e-prune: MergeOutcome')
@@ -9686,14 +9340,13 @@ class TestMergedBranchTipCarryThroughRebuild:
 _GIB = 1024**3
 
 
-def _usage(free_bytes: int):
-    """Fake ``shutil.disk_usage`` return value exposing only ``.free``."""
-    return MagicMock(free=free_bytes)
+def _verifier_reading(probe: ScriptedFreeSpace) -> ProductionVerifier:
+    return dataclasses.replace(PRODUCTION_VERIFIER, free_space_probe=probe)
 
 
 @pytest.mark.asyncio
 class TestEnsureVerifyDiskSpace:
-    """Unit tests for the _ensure_verify_disk_space pre-verify guard helper."""
+    """The pre-verify disk guard, driven through ``ProductionVerifier.ensure_disk_space`` with a scripted probe."""
 
     def _git_ops(self, pruned: list[str] | None = None) -> MagicMock:
         gops = MagicMock()
@@ -9706,41 +9359,41 @@ class TestEnsureVerifyDiskSpace:
         self, tmp_path: Path,
     ):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            return_value=_usage(20 * _GIB),
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        probe = ScriptedFreeSpace(20 * _GIB)
+        outcome = await _verifier_reading(probe).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_not_called()
+        assert probe.probed == [tmp_path]
 
     async def test_low_then_prune_frees_enough_returns_none(
         self, tmp_path: Path,
     ):
         gops = self._git_ops(pruned=['/x/_merge-a'])
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_awaited_once()
+
+    async def test_the_probe_is_asked_about_the_merge_worktree_before_and_after_the_prune(
+        self, tmp_path: Path,
+    ):
+        gops = self._git_ops()
+        merge_wt = tmp_path / '_merge-active'
+        probe = ScriptedFreeSpace(2 * _GIB, 15 * _GIB)
+        await _verifier_reading(probe).ensure_disk_space(gops, merge_wt, 10 * _GIB, 't1')
+        assert probe.probed == [merge_wt, merge_wt]
 
     async def test_persistent_low_returns_transient_infra_reason(
         self, tmp_path: Path,
     ):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(1 * _GIB), _usage(1 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
+        outcome = await _verifier_reading(ScriptedFreeSpace(1 * _GIB, 1 * _GIB)).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        reason = outcome.reason
         assert reason is not None
         assert reason.startswith(f'{TRANSIENT_INFRA_REASON_PREFIX} (disk pressure): '), (
             f'expected the transient-infra reason naming disk pressure, got: {reason!r}'
@@ -9749,27 +9402,20 @@ class TestEnsureVerifyDiskSpace:
 
     async def test_oserror_on_first_stat_fails_open(self, tmp_path: Path):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=OSError('stat failed'),
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(OSError('stat failed'))).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_not_called()
 
     async def test_oserror_on_post_prune_stat_fails_open(self, tmp_path: Path):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(1 * _GIB), OSError('stat failed')],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
+        probe = ScriptedFreeSpace(1 * _GIB, OSError('stat failed'))
+        outcome = await _verifier_reading(probe).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
         # Pruned once (free was low), but the re-check stat failed → fail open.
-        assert reason is None
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_awaited_once()
 
     async def test_keep_worktrees_unioned_with_merge_wt_forwarded_to_prune(
@@ -9781,14 +9427,10 @@ class TestEnsureVerifyDiskSpace:
         merge_wt = tmp_path / '_merge-active'
         l1 = tmp_path / '_merge-l1'
         l2 = tmp_path / '_merge-l2'
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, merge_wt, 10 * _GIB, 't1', keep_worktrees={l1, l2},
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, merge_wt, 10 * _GIB, 't1', keep_worktrees={l1, l2},
+        )
+        assert outcome.reason is None
         call_kwargs = gops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt, l1, l2}
 
@@ -9798,14 +9440,10 @@ class TestEnsureVerifyDiskSpace:
         """Default keep_worktrees=None → keep-set == {merge_wt} (regression)."""
         gops = self._git_ops(pruned=[])
         merge_wt = tmp_path / '_merge-active'
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, merge_wt, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, merge_wt, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         call_kwargs = gops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt}
 
@@ -9821,16 +9459,14 @@ class TestPreVerifyDiskGuardWiring:
             git_ops, 'spec-disk-low', 'low.py', 'x = 1\n',
         )
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue)
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, verifier=_verifier_reading(ScriptedFreeSpace(1 * _GIB)),
+        )
         worker_task = asyncio.create_task(worker.run())
 
         mock_verify = _mock_verify_pass()
         with (
             patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify),
-            patch(
-                'orchestrator.merge_lane.worker.shutil.disk_usage',
-                return_value=_usage(1 * _GIB),
-            ),
             patch.object(
                 git_ops, 'prune_stale_merge_worktrees',
                 AsyncMock(return_value=[]),
@@ -10795,7 +10431,6 @@ class TestMergeFailureDiagnostic:
         misroute), carrying no failure_diagnostic; a valid branch still merges
         cleanly with no failure_diagnostic (byte-identical success shape).
         """
-        from escalation.queue import EscalationQueue
         from escalation.server import create_server
 
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -11085,7 +10720,7 @@ class TestInFlightMergeRegistryReleaseDetach:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueue — registry-only path (git_ops=None)
+# TestDedupeMergeRequest — registry-only path (git_ops=None)
 # ---------------------------------------------------------------------------
 
 
@@ -11103,8 +10738,8 @@ def _count_events(db_path, event_type: str) -> int:
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueRegistryOnly:
-    """Tests for coalesce_or_enqueue_merge_request with git_ops=None.
+class TestDedupeMergeRequestRegistryOnly:
+    """Tests for dedupe_merge_request with git_ops=None.
 
     Exercises the registry-only fast-path: no disk scan, no worktree
     creation needed.
@@ -11124,7 +10759,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('111', '111', tmp_path, config)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -11137,17 +10772,17 @@ class TestCoalesceOrEnqueueRegistryOnly:
         self, config: OrchestratorConfig, tmp_path: Path,
     ):
         """(b) Second call for same branch: in_flight=True, no duplicate enqueue,
-        merge_coalesced event emitted."""
+        merge_deduplicated event emitted."""
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
         event_store = self._make_event_store(tmp_path)
         req1 = _make_request('222', '222', tmp_path, config)
         req2 = _make_request('222', '222', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, event_store, registry, git_ops=None,
         )
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req2, event_store, registry, git_ops=None,
         )
 
@@ -11155,8 +10790,8 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result2.dispatched is False
         # No duplicate enqueue
         assert queue.qsize() == 1
-        # Exactly one merge_coalesced event
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        # Exactly one merge_deduplicated event
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
     async def test_third_call_dispatches_after_release(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11167,7 +10802,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         event_store = self._make_event_store(tmp_path)
         req1 = _make_request('333', '333', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, event_store, registry, git_ops=None,
         )
 
@@ -11177,7 +10812,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert registry.is_inflight('333') is False
 
         req3 = _make_request('333', '333', tmp_path, config)
-        result3 = await coalesce_or_enqueue_merge_request(
+        result3 = await dedupe_merge_request(
             queue, req3, event_store, registry, git_ops=None,
         )
 
@@ -11195,10 +10830,10 @@ class TestCoalesceOrEnqueueRegistryOnly:
         req_a = _make_request('A', 'branchA', tmp_path, config)
         req_b = _make_request('B', 'branchB', tmp_path, config)
 
-        result_a = await coalesce_or_enqueue_merge_request(
+        result_a = await dedupe_merge_request(
             queue, req_a, event_store, registry, git_ops=None,
         )
-        result_b = await coalesce_or_enqueue_merge_request(
+        result_b = await dedupe_merge_request(
             queue, req_b, event_store, registry, git_ops=None,
         )
 
@@ -11206,7 +10841,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
         assert result_b.dispatched is True
         assert queue.qsize() == 2
         # No coalesce events
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 0
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 0
 
     async def test_concurrent_acquire_during_scan_coalesces(
         self, config: OrchestratorConfig, tmp_path: Path,
@@ -11221,7 +10856,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         The original caller should observe acquire returning False and fall
         through to the race-fallback coalesce path: ``in_flight=True``,
-        ``source='registry'``, one ``merge_coalesced`` event, empty queue.
+        ``source='registry'``, one ``merge_deduplicated`` event, empty queue.
         """
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
@@ -11252,7 +10887,7 @@ class TestCoalesceOrEnqueueRegistryOnly:
 
         asyncio.create_task(_acquirer())
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=_SlowGitOps(),
         )
@@ -11263,102 +10898,68 @@ class TestCoalesceOrEnqueueRegistryOnly:
             f'Expected source=registry (race-fallback path), got {result.source!r}'
         )
         assert queue.qsize() == 0, 'No enqueue should happen on race-fallback coalesce'
-        assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+        assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         # Clean up the never-resolving future to avoid ResourceWarning
         other_future.cancel()
 
-    async def test_retention_forwarded_through_coalesce(
+    # ── step-7/8: coalesce path records the coalesced id ──────────────────────
+
+    async def test_coalesce_records_the_coalesced_id_as_absorbed(
         self, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
-        """coalesce_or_enqueue_merge_request forwards retention to enqueue chokepoint.
-
-        After a dispatched request's future resolves, the retention ring must
-        contain a record and a merge_finalized row must exist in the event store.
-        """
-        queue: asyncio.Queue = asyncio.Queue()
-        registry = InFlightMergeRegistry()
-        event_store = self._make_event_store(tmp_path)
-        retention = TerminalOutcomeRetention()
-
-        req = _make_request('777', '777', tmp_path, config)
-
-        result = await coalesce_or_enqueue_merge_request(
-            queue, req, event_store, registry, git_ops=None, retention=retention,
-        )
-        assert result.dispatched is True
-
-        # Resolve the future → done-callback fires
-        req.result.set_result(MergeOutcome(status='done', merge_sha='cf1'))
-        await asyncio.sleep(0)
-
-        # Ring must have the record
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'done'
-        assert stored.merge_sha == 'cf1'
-
-        # merge_finalized row must exist in the event store
-        assert _count_events(event_store.db_path, 'merge_finalized') == 1
-
-    # ── step-7/8: coalesce path records an alias ──────────────────────────────
-
-    async def test_coalesce_registers_alias_for_coalesced_id(
-        self, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        """coalesce_or_enqueue_merge_request registers an alias for the coalesced id.
+        """dedupe_merge_request records the coalesced id on the primary.
 
         After req2 (request_id=C) is coalesced onto in-flight req1 (request_id=P),
-        recording the primary's terminal record (P) into the retention ring must
-        allow resolution of C via get(C).
+        C is among the in-flight entry's absorbed_request_ids, and once P
+        resolves its merge_finalized row lists C in absorbed_request_ids (PRD
+        D7), so C resolves to P's outcome.
         """
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
         event_store = self._make_event_store(tmp_path)
-        retention = TerminalOutcomeRetention()
 
         # req1 acquires the slot (primary)
         req1 = _make_request('alias-primary', 'branch-alias', tmp_path, config)
-        result1 = await coalesce_or_enqueue_merge_request(
-            queue, req1, event_store, registry, git_ops=None, retention=retention,
+        result1 = await dedupe_merge_request(
+            queue, req1, event_store, registry, git_ops=None,
         )
         assert result1.dispatched is True, f'Expected dispatched=True for req1, got {result1}'
         primary_request_id = req1.request_id
 
         # req2 is a second request for the same branch — should coalesce
         req2 = _make_request('alias-coalesced', 'branch-alias', tmp_path, config)
-        result2 = await coalesce_or_enqueue_merge_request(
-            queue, req2, event_store, registry, git_ops=None, retention=retention,
+        result2 = await dedupe_merge_request(
+            queue, req2, event_store, registry, git_ops=None,
         )
         assert result2.in_flight is True, f'Expected in_flight=True (coalesced), got {result2}'
         coalesced_request_id = req2.request_id
 
-        # Now record the primary's terminal record — alias C→P must resolve it
-        primary_rec = TerminalOutcomeRecord(
-            request_id=primary_request_id,
-            task_id=req1.task_id,
-            branch=req1.branch.bare_id,
-            state='done',
+        entry = registry.entry('branch-alias')
+        assert entry is not None and entry.request_id == primary_request_id
+        assert coalesced_request_id in entry.absorbed_request_ids(), (
+            f'Expected coalesced id {coalesced_request_id!r} on primary '
+            f'{primary_request_id!r}, got {entry.absorbed_request_ids()!r}'
         )
-        retention.record(primary_rec)
 
-        resolved = retention.get(coalesced_request_id)
-        assert resolved is primary_rec, (
-            f'Expected coalesced id {coalesced_request_id!r} to alias to primary '
-            f'{primary_request_id!r}, got {resolved!r}'
-        )
+        # The primary resolves: its merge_finalized row publishes C as absorbed.
+        req1.result.set_result(MergeOutcome(status='done', merge_sha='cf1'))
+        await asyncio.sleep(0)
+        row = event_store.latest_merge_finalized(request_id=primary_request_id)
+        assert row is not None
+        assert coalesced_request_id in (row['absorbed_request_ids'] or []), row
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceSnapshotReconcile — 1756 step-3 RED
+# TestDedupeSnapshotReconcile — 1756 step-3 RED
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceSnapshotReconcile:
+class TestDedupeSnapshotReconcile:
     """1756 step-3 RED: coalesce gate reconciles stale registry slot with live snapshot.
 
-    RED until step-4 impl: coalesce_or_enqueue_merge_request has no
+    RED until step-4 impl: dedupe_merge_request has no
     live_snapshot keyword → TypeError on (a)-(c),(e).
     """
 
@@ -11383,7 +10984,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11410,7 +11011,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11433,7 +11034,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [{'branch': 'B', 'request_id': 'mr-live'}], 'depth': 1}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11451,7 +11052,7 @@ class TestCoalesceSnapshotReconcile:
     ):
         """(d) live_snapshot=None (default) → trust registry → coalesce (back-compat).
 
-        Matches existing TestCoalesceOrEnqueueRegistryOnly.test_second_call_coalesces
+        Matches existing TestDedupeMergeRequestRegistryOnly.test_second_call_coalesces
         — behavior unchanged when no provider is wired.
         """
         queue: asyncio.Queue = asyncio.Queue()
@@ -11463,7 +11064,7 @@ class TestCoalesceSnapshotReconcile:
 
         req = _make_request('B', 'B', tmp_path, config)
         # No live_snapshot kwarg → default None → reconcile skipped.
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -11488,7 +11089,7 @@ class TestCoalesceSnapshotReconcile:
             raise RuntimeError('worker unavailable')
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_raising_snap,
         )
 
@@ -11520,7 +11121,7 @@ class TestCoalesceSnapshotReconcile:
         def _no_entries_key() -> dict:
             return {'depth': 0}  # missing 'entries'
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_no_entries_key,
         )
         assert result.in_flight is True
@@ -11533,7 +11134,7 @@ class TestCoalesceSnapshotReconcile:
         def _non_dict_snap():
             return ['not', 'a', 'dict']  # type: ignore[return-value]
 
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=_non_dict_snap,  # type: ignore[arg-type]
         )
         assert result2.in_flight is True
@@ -11549,7 +11150,7 @@ class TestCoalesceSnapshotReconcile:
         """(g) 1756 step-7 RED: after stale-reap + re-acquire via coalesce gate, fresh slot
         survives one loop turn so a concurrent merge_request still coalesces correctly.
 
-        Sequence inside coalesce_or_enqueue_merge_request with an empty snapshot:
+        Sequence inside dedupe_merge_request with an empty snapshot:
           1. Detect stale slot (mr-dead absent from snapshot).
           2. release('B', detach_waiters=True) → cancels stale_fut, schedules its
              done-callback via loop.call_soon (fires on the NEXT loop turn).
@@ -11571,7 +11172,7 @@ class TestCoalesceSnapshotReconcile:
             return {'entries': [], 'depth': 0}
 
         req = _make_request('B', 'B', tmp_path, config)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None, live_snapshot=snap,
         )
 
@@ -11824,13 +11425,13 @@ class TestInflightWorktreeIsStale:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueueWorktreePath — disk-scan coalesces alive worktrees
+# TestDedupeMergeRequestWorktreePath — disk-scan coalesces alive worktrees
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueWorktreePath:
-    """Tests for coalesce_or_enqueue_merge_request disk-scan branch.
+class TestDedupeMergeRequestWorktreePath:
+    """Tests for dedupe_merge_request disk-scan branch.
 
     Uses a real GitOps and _merge-* worktree to simulate the cross-actor
     scenario where the in-memory registry is empty (e.g. after restart) but
@@ -11864,7 +11465,7 @@ class TestCoalesceOrEnqueueWorktreePath:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('wt-coalesce', branch, tmp_path, config)
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 liveness_secs=INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
@@ -11880,8 +11481,8 @@ class TestCoalesceOrEnqueueWorktreePath:
             # Worktree must NOT have been removed (it is alive)
             assert merge_wt.exists(), f'Alive worktree {merge_wt} was unexpectedly removed'
 
-            # merge_coalesced event must be emitted
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1
+            # merge_deduplicated event must be emitted
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1
 
         finally:
             # Clean up the merge worktree
@@ -11890,16 +11491,16 @@ class TestCoalesceOrEnqueueWorktreePath:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceOrEnqueueStaleWorktreeReap — reap abandoned worktree then dispatch
+# TestDedupeMergeRequestStaleWorktreeReap — reap abandoned worktree then dispatch
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceOrEnqueueStaleWorktreeReap:
+class TestDedupeMergeRequestStaleWorktreeReap:
     """Tests for the stale-worktree reap-then-dispatch path.
 
     When a _merge-* worktree exists on disk but is older than liveness_secs,
-    coalesce_or_enqueue_merge_request should reap it and dispatch a fresh merge.
+    dedupe_merge_request should reap it and dispatch a fresh merge.
     """
 
     def _make_event_store(self, tmp_path: Path) -> EventStore:
@@ -11931,7 +11532,7 @@ class TestCoalesceOrEnqueueStaleWorktreeReap:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('stale-reap', branch, tmp_path, config)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=git_ops,
             liveness_secs=1,  # tiny window so age=ancient >> 1
@@ -11957,12 +11558,12 @@ class TestCoalesceOrEnqueueStaleWorktreeReap:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceWorktreeCorpseReconcile — the 3148 incident regression
+# TestDedupeWorktreeCorpseReconcile — the 3148 incident regression
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceWorktreeCorpseReconcile:
+class TestDedupeWorktreeCorpseReconcile:
     """Disk-scan arm reconciles a HEARTBEAT-PINNED corpse against the snapshot.
 
     THE INCIDENT: a merge request finalized (as `blocked`) but its `_merge-*`
@@ -11970,12 +11571,12 @@ class TestCoalesceWorktreeCorpseReconcile:
     worktrees` then os.utime'd that worktree's ROOT inode every heartbeat tick,
     so the disk-scan arm's `age <= liveness_secs` test was permanently true and
     every resubmit for the branch coalesced onto the corpse.  Because the
-    disk-scan arm registers no retention alias and no waiter, the caller got a
+    disk-scan arm records no coalesced id and no waiter, the caller got a
     documented-durable `attached` response with `inflight_task_id=null` and an
     unpollable handle — the branch was wedged out of the merge queue until the
     orchestrator restarted.
 
-    CRITICAL INVERSION vs. TestCoalesceOrEnqueueStaleWorktreeReap: that class
+    CRITICAL INVERSION vs. TestDedupeMergeRequestStaleWorktreeReap: that class
     forces `os.utime(merge_wt, (0, 0))` with `liveness_secs=1` so the MTIME arm
     fires.  Here the mtime is left FRESH and `liveness_secs` is the DEFAULT —
     reproducing the heartbeat-pinned state, in which mtime says "alive" and the
@@ -12044,7 +11645,7 @@ class TestCoalesceWorktreeCorpseReconcile:
                     'owned_merge_worktrees': [str(merge_wt.resolve())],
                 }
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12120,7 +11721,7 @@ class TestCoalesceWorktreeCorpseReconcile:
             def _snap() -> dict:
                 return {'entries': [], 'owned_merge_worktrees': []}
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12165,7 +11766,7 @@ class TestCoalesceWorktreeCorpseReconcile:
                     'owned_merge_worktrees': [str(merge_wt.resolve())],
                 }
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry,
                 git_ops=git_ops,
                 live_snapshot=_snap,
@@ -12204,7 +11805,7 @@ class TestCoalesceWorktreeCorpseReconcile:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('corpse-legacy', branch, tmp_path, config)
 
-            result = await coalesce_or_enqueue_merge_request(
+            result = await dedupe_merge_request(
                 queue, req, event_store, registry, git_ops=git_ops,
             )
 
@@ -12239,8 +11840,8 @@ class TestReaperHeartbeatLivenessBoundary:
     These two methods focus on the heartbeat-specific delta: the os.utime
     mechanism and the event-count signals it produces.  The full coalesce/reap
     outcome assertions are regression-held by:
-      - TestCoalesceOrEnqueueWorktreePath (alive → coalesce)
-      - TestCoalesceOrEnqueueStaleWorktreeReap (stale → reap)
+      - TestDedupeMergeRequestWorktreePath (alive → coalesce)
+      - TestDedupeMergeRequestStaleWorktreeReap (stale → reap)
     """
 
     def _make_event_store(self, tmp_path: Path) -> EventStore:
@@ -12254,7 +11855,7 @@ class TestReaperHeartbeatLivenessBoundary:
 
         os.utime(root, (now, now)) reproduces the state α's per-tick
         _heartbeat_loop guarantees for a live owner.  The coalesce/no-enqueue
-        behavior is regression-held by TestCoalesceOrEnqueueWorktreePath;
+        behavior is regression-held by TestDedupeMergeRequestWorktreePath;
         this test focuses on the event-count signal.
         """
         branch = 'hb-live-owner-branch'
@@ -12275,7 +11876,7 @@ class TestReaperHeartbeatLivenessBoundary:
             event_store = self._make_event_store(tmp_path)
             req = _make_request('hb-live', branch, tmp_path, config)
 
-            await coalesce_or_enqueue_merge_request(
+            await dedupe_merge_request(
                 asyncio.Queue(), req, event_store, InFlightMergeRegistry(),
                 git_ops=git_ops,
                 liveness_secs=INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
@@ -12285,8 +11886,8 @@ class TestReaperHeartbeatLivenessBoundary:
             assert _count_events(event_store.db_path, 'worktree_reaped') == 0, (
                 'worktree_reaped must not fire when α heartbeat keeps the root fresh'
             )
-            assert _count_events(event_store.db_path, 'merge_coalesced') == 1, (
-                'merge_coalesced must fire once for the alive coalesce path'
+            assert _count_events(event_store.db_path, 'merge_deduplicated') == 1, (
+                'merge_deduplicated must fire once for the alive dedupe path'
             )
         finally:
             if merge_wt is not None and merge_wt.exists():
@@ -12299,7 +11900,7 @@ class TestReaperHeartbeatLivenessBoundary:
 
         os.utime(root, (0, 0)) reproduces the worktree left by a dead owner
         whose heartbeat loop has stopped.  The reap/re-dispatch behavior is
-        regression-held by TestCoalesceOrEnqueueStaleWorktreeReap; this test
+        regression-held by TestDedupeMergeRequestStaleWorktreeReap; this test
         focuses on the event-count signal framed in α's heartbeat semantics.
         """
         branch = 'hb-dead-owner-branch'
@@ -12317,7 +11918,7 @@ class TestReaperHeartbeatLivenessBoundary:
         event_store = self._make_event_store(tmp_path)
         req = _make_request('hb-dead', branch, tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             asyncio.Queue(), req, event_store, InFlightMergeRegistry(),
             git_ops=git_ops,
             liveness_secs=1,  # tight window so epoch-0 mtime is always stale
@@ -14947,7 +14548,7 @@ class TestFinalizeAdvancedMerge:
 
     async def _run_chaining_driver(
         self, tmp_path: Path, config: OrchestratorConfig,
-        retention: TerminalOutcomeRetention | None = None,
+        event_store: EventStore | None = None,
     ) -> tuple[asyncio.Queue[MergeRequest], dict[str, int], MergeRequest]:
         """Shared driver: run the SUPERSET chain path, return (queue, counts, gen_next).
 
@@ -14957,9 +14558,10 @@ class TestFinalizeAdvancedMerge:
         - queue.qsize() == 1 (gen_next request enqueued)
         - gen_next = queue.get_nowait() has its own result future
 
-        *retention* is forwarded to _GenerationChainContext so enqueue_merge_request
-        registers the _on_finalized callback with the same ring — enabling coexistence
-        tests that verify both callbacks fire on the same future.
+        *event_store* is the store _finalize_advanced_merge runs with, so the chain's
+        enqueue_merge_request registers its _on_finalized callback against it (and
+        emits merge_finalized there) — enabling coexistence tests that verify both
+        callbacks fire on the same future.
         """
         from orchestrator.merge_lane.tip_relation import TipRelation
         from orchestrator.merge_lane.worker import (
@@ -14986,7 +14588,7 @@ class TestFinalizeAdvancedMerge:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         counts: dict[str, int] = {}
         chain_ctx = _GenerationChainContext(
-            queue=queue, counts=counts, max_auto_generations=2, retention=retention,
+            queue=queue, counts=counts, max_auto_generations=2,
             maybe_auto_chain_generation=_maybe_auto_chain_generation,
         )
 
@@ -14999,7 +14601,7 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
-                git_ops, req, None,
+                git_ops, req, event_store,
                 merge_commit_fallback='fallback-sha',
                 base_sha='base-sha',
                 started_monotonic=0.0,
@@ -15083,25 +14685,25 @@ class TestFinalizeAdvancedMerge:
     async def test_both_callbacks_coexist_on_gen_next_result(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
-        """(g) COEXISTENCE: _cleanup_chain_counter and _on_finalized (retention) both fire.
+        """(g) COEXISTENCE: _cleanup_chain_counter and _on_finalized both fire.
 
         Both done-callbacks are registered on gen_next.result independently:
         - _cleanup_chain_counter pops counts[branch] on non-'superseded' terminals
-        - _on_finalized (from enqueue_merge_request) records the outcome into retention
+        - _on_finalized (from enqueue_merge_request) emits the merge_finalized row
 
         This test verifies they coexist on the same future — a regression that
         accidentally *replaced* rather than *added* the callback would leave
-        retention empty (or the counter un-popped) and be caught here.
+        no merge_finalized row (or the counter un-popped) and be caught here.
 
-        Strategy: pass a real TerminalOutcomeRetention into the driver so
-        enqueue_merge_request wires _on_finalized to it, then resolve gen_next
-        'blocked' and assert both side-effects are observed.
+        Strategy: give the driver a real EventStore so enqueue_merge_request wires
+        _on_finalized to it, then resolve gen_next 'blocked' and assert both
+        side-effects are observed.
         """
-        from orchestrator.merge_lane.worker import MergeOutcome, TerminalOutcomeRetention
+        from orchestrator.merge_lane.worker import MergeOutcome
 
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'runs.db', run_id='chain-run')
         _queue, counts, gen_next = await self._run_chaining_driver(
-            tmp_path, config, retention=retention,
+            tmp_path, config, event_store=event_store,
         )
 
         # Resolve gen_next with a non-'superseded' terminal so _cleanup fires.
@@ -15113,17 +14715,17 @@ class TestFinalizeAdvancedMerge:
         assert 't-chain' not in counts, (
             f'coexistence: _cleanup_chain_counter did not fire; counts={counts!r}'
         )
-        # _on_finalized must have fired: retention recorded the outcome.
-        rec = retention.get(gen_next.request_id)
-        assert rec is not None, (
-            f'coexistence: _on_finalized did not fire; '
-            f'retention ring is empty for request_id={gen_next.request_id!r}'
+        # _on_finalized must have fired: the merge_finalized row is durable.
+        row = event_store.latest_merge_finalized(request_id=gen_next.request_id)
+        assert row is not None, (
+            f'coexistence: _on_finalized did not fire; no merge_finalized row '
+            f'for request_id={gen_next.request_id!r}'
         )
-        assert rec.state == 'blocked', (
-            f'coexistence: retention recorded wrong state; got {rec.state!r}'
+        assert row['state'] == 'blocked', (
+            f'coexistence: merge_finalized carries wrong state; got {row["state"]!r}'
         )
-        assert rec.branch == 't-chain', (
-            f'coexistence: retention recorded wrong branch; got {rec.branch!r}'
+        assert row['branch'] == 't-chain', (
+            f'coexistence: merge_finalized carries wrong branch; got {row["branch"]!r}'
         )
 
     # step-9 RED — merged_tip forwarding and blocked-but-landed observability
@@ -17110,42 +16712,6 @@ class TestRegisterAndEnqueue:
         # The queue must be empty — the patched enqueue_merge_request never put.
         assert queue.qsize() == 0
 
-    async def test_retention_forwarded_through_register_and_enqueue(
-        self, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        """register_and_enqueue_merge_request forwards retention to the chokepoint.
-
-        After the dispatched request's future resolves, the retention ring must
-        contain a TerminalOutcomeRecord keyed by request_id, and a
-        merge_finalized row must exist in the event store.  Mirrors the
-        coalesce-path test (TestCoalesceOrEnqueueRegistryOnly) for the dominant
-        workflow path.
-        """
-        queue: asyncio.Queue = asyncio.Queue()
-        registry = InFlightMergeRegistry()
-        event_store = self._make_event_store(tmp_path)
-        retention = TerminalOutcomeRetention()
-        req = _make_request('rae-ret', 'rae-ret', tmp_path, config)
-
-        await register_and_enqueue_merge_request(
-            queue, req, event_store, registry, retention=retention,
-        )
-
-        # Resolve the future → done-callback fires
-        req.result.set_result(MergeOutcome(status='done', merge_sha='rae1'))
-        await asyncio.sleep(0)
-
-        # Ring must have the record
-        stored = retention.get(req.request_id)
-        assert stored is not None
-        assert stored.state == 'done'
-        assert stored.merge_sha == 'rae1'
-        assert stored.branch == req.branch.bare_id
-        assert stored.task_id == req.task_id
-
-        # merge_finalized row must exist in the event store
-        assert _count_events(event_store.db_path, 'merge_finalized') == 1
-
 
 # ---------------------------------------------------------------------------
 # TestSnapshotEntryRequestId — snapshot entry dict exposes request_id (task 1630)
@@ -17203,7 +16769,7 @@ class TestSnapshotOwnedMergeWorktrees:
     """`snapshot()` must expose this worker's merge-worktree liveness ledger.
 
     `live_snapshot` is the established, deliberately-narrow channel by which
-    the module-level `coalesce_or_enqueue_merge_request` gate learns about
+    the module-level `dedupe_merge_request` gate learns about
     worker state, so `_inflight_worktree_is_stale` reads ownership from an
     additive snapshot key rather than a second worker-coupling parameter.
 
@@ -17409,10 +16975,10 @@ class TestInFlightRegistryRequestId:
         req1 = _make_request('C', 'branchC', tmp_path, config)
         req2 = _make_request('C', 'branchC', tmp_path, config)
 
-        await coalesce_or_enqueue_merge_request(
+        await dedupe_merge_request(
             queue, req1, None, registry, git_ops=None,
         )
-        result2 = await coalesce_or_enqueue_merge_request(
+        result2 = await dedupe_merge_request(
             queue, req2, None, registry, git_ops=None,
         )
 
@@ -18315,6 +17881,41 @@ class TestMaybeAutoChainGeneration:
         # counts incremented
         assert counts[req.branch.bare_id] == 1
 
+    async def test_the_chained_request_is_queued_at_its_tasks_tier(
+        self, tmp_path: Path, git_repo: Path, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        """The gen-(n+1) request's merge_queued row carries the task's tier
+        (task 10118), driven by real git: HEAD advanced past the merged tip."""
+        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
+
+        req = self._make_req(git_repo, config, branch='task/t1', generation=1)
+        merged_tip = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=git_repo, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        subprocess.run(
+            ['git', 'commit', '--allow-empty', '-m', 'advance'], cwd=git_repo, check=True,
+            capture_output=True,
+        )
+        store = EventStore(tmp_path / 'events.db', 'run-10118')
+
+        outcome = await _maybe_auto_chain_generation(
+            req, 'sha-adv', git_ops, store,
+            merged_branch_tip=merged_tip,
+            counts={},
+            queue=asyncio.Queue(),
+            max_auto_generations=2,
+            task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
+        )
+
+        assert outcome is not None and outcome.status == 'superseded'
+        [row] = [
+            r.get('data') or {}
+            for r in store.fetch_events_by_type_all_runs(EventType.merge_queued)
+            if (r.get('data') or {}).get('request_id') == outcome.superseded_by
+        ]
+        assert (row.get('tier'), row.get('pinned')) == ('high', False)
+
     async def test_divergent_resolves_to_superset_chains(
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
@@ -18460,66 +18061,6 @@ class TestMaybeAutoChainGeneration:
             assert r3 is not None and r3.status == 'blocked'
             assert queue.empty()
             assert 't-seq' not in counts  # reset
-
-    async def test_retention_seam_chained_request_gets_recorded(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ) -> None:
-        """(γ2 step-21 RED) provenance retention seam: when _maybe_auto_chain_generation
-        receives a retention ring it passes it to enqueue_merge_request so the gen-(n+1)
-        terminal outcome is recorded (superseded_by pointer resolves)."""
-        from orchestrator.merge_lane.tip_relation import TipRelation
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-            TerminalOutcomeRetention,
-            _GenerationChainContext,
-            _maybe_auto_chain_generation,
-        )
-
-        # _GenerationChainContext must accept a retention kwarg and expose it.
-        ring = TerminalOutcomeRetention(maxlen=50)
-        queue: asyncio.Queue = asyncio.Queue()
-        ctx = _GenerationChainContext(
-            queue=queue,
-            counts={},
-            max_auto_generations=2,
-            retention=ring,
-            maybe_auto_chain_generation=_maybe_auto_chain_generation,
-        )
-        assert ctx.retention is ring
-
-        req = self._make_req(tmp_path, config, branch='task/t-ret', generation=1)
-        git_ops = MagicMock()
-        git_ops.project_root = tmp_path
-        event_store = MagicMock()
-        event_store.emit = MagicMock()
-
-        with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
-        ):
-            result = await _maybe_auto_chain_generation(
-                req, 'sha-adv', git_ops, event_store,
-                merged_branch_tip='oldtip',
-                counts={},
-                queue=queue,
-                max_auto_generations=2,
-                retention=ring,
-            )
-
-        assert result is not None and result.status == 'superseded'
-        gen_next = await queue.get()
-        assert gen_next.generation == 2
-
-        # Resolve the gen-(n+1) future so _on_finalized fires.
-        gen_next.result.set_result(MergeOutcome('done', merge_sha='advsha'))
-        await asyncio.sleep(0)  # let callbacks run
-
-        rec = ring.get(gen_next.request_id)
-        assert rec is not None, 'ring should contain the gen-(n+1) terminal record'
-        assert isinstance(rec, TerminalOutcomeRecord)
-        assert rec.state == 'done'
-        assert rec.generation == 2
 
 
 # ---------------------------------------------------------------------------
@@ -18716,8 +18257,9 @@ class TestTrainEquivalenceNeverAutoChains:
 
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        # The production verifier: the module patch below must reach the train's gates.
-        lane = SpeculativeMergeWorker(git_ops, queue)
+        # The patch below still reaches the train's equivalence gate under an
+        # injected verifier: gates.py calls _check_post_merge_equivalence directly.
+        lane = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
 
         with patch(
             'orchestrator.merge_lane.gates._check_post_merge_equivalence',
@@ -18911,7 +18453,7 @@ class TestBoundaryTableWorkerEntry:
         With AUTO_CHAIN_GENERATIONS_ENABLED=True: drive _finalize_advanced_merge
         through two SUPERSET advances (gen-1→superseded, gen-2→superseded),
         then assert a 3rd advance exceeds MAX_AUTO_CHAINED_GENERATIONS=2 and
-        returns 'blocked' (escalate_to_human).  Assert gen-1 retention record
+        returns 'blocked' (escalate_to_human).  Assert gen-1's outcome
         carries superseded_by == gen-2 request_id.
         Reuses TestMaybeAutoChainGeneration._make_req and the flag-flip pattern.
         """
@@ -19420,120 +18962,6 @@ class TestCheckMergeLivenessMarginInvariant:
 
 
 # ---------------------------------------------------------------------------
-# TestSpeculativeWorkerDequeueDepth — task-1675 step-5
-# ---------------------------------------------------------------------------
-
-
-class TestSpeculativeWorkerDequeueDepth:
-    """SpeculativeMergeWorker emits merge_dequeued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_speculative_worker_merge_dequeued_carries_queue_depth(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ):
-        """merge_dequeued emitted by SpeculativeMergeWorker must carry queue_depth.
-
-        Uses the immediate-conflict path (no real merge work) so the test is
-        fast.  queue_depth at dequeue time == remaining main-queue size (0
-        since only one request was enqueued).  We only assert it is not NULL.
-
-        Fails today because _merger_loop emit payload is only {branch}.
-        """
-        from orchestrator.git_ops import MergeResult
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        db_path = tmp_path / 'events.db'
-        event_store = EventStore(db_path=db_path, run_id='spec-depth-test')
-
-        wt = await _make_branch_with_file(
-            git_ops, 'spec-depth', 'spec_depth.py', 'x = 1\n',
-        )
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
-        worker._shutdown_timeout = 2.0
-
-        conflict_result = MergeResult(
-            success=False, conflicts=True, details='conflict',
-            merge_worktree=None, merge_commit=None, pre_merge_sha=None,
-        )
-
-        worker_task = asyncio.create_task(worker.run())
-        with patch.object(git_ops, 'merge_to_main', return_value=conflict_result):
-            req = _make_request('spec-depth', 'spec-depth', wt, config)
-            await enqueue_merge_request(queue, req, event_store)
-            outcome = await wait_responsive(req.result, label='spec-depth: MergeOutcome')
-
-        assert outcome.status == 'conflict'
-
-        conn = sqlite3.connect(str(db_path))
-        row = conn.execute(
-            "SELECT json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_dequeued'"
-        ).fetchone()
-        conn.close()
-
-        assert row is not None, 'No merge_dequeued row found'
-        assert row[0] is not None, (
-            'queue_depth must not be NULL on merge_dequeued from SpeculativeMergeWorker'
-        )
-
-        await worker.stop()
-        with contextlib.suppress(asyncio.CancelledError):
-            await worker_task
-
-
-# ---------------------------------------------------------------------------
-# TestEnqueueMergeQueuedDepth — task-1675 step-1
-# ---------------------------------------------------------------------------
-
-
-class TestEnqueueMergeQueuedDepth:
-    """enqueue_merge_request emits merge_queued with queue_depth in payload."""
-
-    @pytest.mark.asyncio
-    async def test_enqueue_emits_merge_queued_with_queue_depth(
-        self, tmp_path: Path, config: OrchestratorConfig,
-    ):
-        """merge_queued payload carries queue_depth == qsize after put.
-
-        Enqueue 3 requests without a consumer running; each merge_queued row
-        must report queue_depth equal to the queue size at that enqueue point
-        (1, 2, 3 respectively).  The last row's queue_depth must be 3.
-
-        Fails today because _emit_merge_queued payload is only {branch}.
-        """
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        db_path = tmp_path / 'runs.db'
-        event_store = EventStore(db_path, 'run-depth-1')
-
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        reqs = [
-            _make_request(str(i), f'task/{i}', wt, config)
-            for i in range(1, 4)
-        ]
-
-        for req in reqs:
-            await enqueue_merge_request(queue, req, event_store)
-
-        conn = sqlite3.connect(str(db_path))
-        rows = conn.execute(
-            "SELECT task_id, json_extract(data, '$.queue_depth') AS depth "
-            "FROM events WHERE event_type = 'merge_queued' ORDER BY id"
-        ).fetchall()
-        conn.close()
-
-        assert len(rows) == 3, f'Expected 3 merge_queued rows, got: {rows}'
-        depths = [r[1] for r in rows]
-        assert depths == [1, 2, 3], (
-            f'Expected queue_depth sequence [1, 2, 3], got: {depths}'
-        )
-
-
-# ---------------------------------------------------------------------------
 # TestMaybeLogQueueHeartbeat — task-1675 step-9
 # ---------------------------------------------------------------------------
 
@@ -19748,12 +19176,6 @@ class TestSoftCancelMidVerify:
 
     (C) Regression guard: normal sole-waiter happy path (no cancel) still
         advances main and resolves 'done'.
-
-    Note on retention: the _on_finalized done-callback registered by
-    enqueue_merge_request already records state='abandoned' when
-    req.result.cancelled() — so retention['abandoned'] is delivered by
-    existing code when detach() fires.  The genuinely-new behaviours are
-    the abandoned LOG on resolution paths and ABORTING the wasted verify.
     """
 
     async def test_advance_success_logs_abandoned_when_detached(
@@ -19761,6 +19183,7 @@ class TestSoftCancelMidVerify:
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
     ):
         """Scenario B (step-1 RED): advance-success resolution logs abandoned.
 
@@ -19785,9 +19208,9 @@ class TestSoftCancelMidVerify:
 
         req = _make_request('sc-b', 'sc-b', wt, config)
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'soft_cancel_events.db', run_id='soft-cancel')
         await register_and_enqueue_merge_request(
-            queue, req, None, registry, retention=retention,
+            queue, req, event_store, registry,
         )
 
         item = RealMergeItem(
@@ -19803,7 +19226,7 @@ class TestSoftCancelMidVerify:
 
             Sole-waiter → 0 waiters → pf.cancel() → req.result cancelled.
             One asyncio.sleep(0) tick ensures the done-callback fires so
-            retention records 'abandoned' before the mock returns.
+            merge_finalized records 'abandoned' before the mock returns.
             """
             registry.detach(req.branch.bare_id, req.request_id)
             # Yield one tick so the done-callback fires.
@@ -19830,14 +19253,13 @@ class TestSoftCancelMidVerify:
             'req.result must remain cancelled; _resolve_or_drop_abandoned must '
             'not call set_result on a cancelled future'
         )
-        # (c) Retention must already reflect "abandoned" (via existing callback).
-        stored = retention.get(req.request_id)
-        assert stored is not None, (
-            'TerminalOutcomeRetention must contain a record '
-            '(enqueue_merge_request _on_finalized callback)'
-        )
-        assert stored.state == 'abandoned', (
-            f'retention.state must be "abandoned", got {stored.state!r}'
+        # (c) merge_finalized must already record "abandoned" (via the
+        # enqueue_merge_request _on_finalized callback).
+        await asyncio.sleep(0)
+        row = event_store.latest_merge_finalized(request_id=req.request_id)
+        assert row is not None, 'a merge_finalized row must exist for the request'
+        assert row['state'] == 'abandoned', (
+            f'merge_finalized state must be "abandoned", got {row["state"]!r}'
         )
 
     async def test_mid_verify_cancel_aborts_verify(
@@ -19845,6 +19267,7 @@ class TestSoftCancelMidVerify:
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
     ):
         """Scenario A: a mid-verify cancel aborts the wasted verify.
 
@@ -19874,9 +19297,9 @@ class TestSoftCancelMidVerify:
 
         req = _make_request('sc-a', 'sc-a', wt, config)
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'soft_cancel_events.db', run_id='soft-cancel')
         await register_and_enqueue_merge_request(
-            queue, req, None, registry, retention=retention,
+            queue, req, event_store, registry,
         )
 
         item = RealMergeItem(
@@ -19938,12 +19361,12 @@ class TestSoftCancelMidVerify:
             f'main must NOT have advanced; expected {pre_merge_sha[:8]}, '
             f'got {current_main[:8]}'
         )
-        # (e) retention must reflect 'abandoned' (via existing _on_finalized callback).
+        # (e) merge_finalized must record 'abandoned' (via the _on_finalized callback).
         await asyncio.sleep(0)  # let callbacks drain
-        stored = retention.get(req.request_id)
-        assert stored is not None, 'TerminalOutcomeRetention must contain a record'
-        assert stored.state == 'abandoned', (
-            f'retention.state must be "abandoned", got {stored.state!r}'
+        row = event_store.latest_merge_finalized(request_id=req.request_id)
+        assert row is not None, 'a merge_finalized row must exist for the request'
+        assert row['state'] == 'abandoned', (
+            f'merge_finalized state must be "abandoned", got {row["state"]!r}'
         )
         # (f) merge worktree must have been cleaned up.
         assert not merge_wt_path.exists(), (
@@ -19955,6 +19378,7 @@ class TestSoftCancelMidVerify:
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
     ):
         """Scenario C (step-5): regression guard — normal sole-waiter happy path.
 
@@ -19974,12 +19398,12 @@ class TestSoftCancelMidVerify:
 
         req = _make_request('sc-c', 'sc-c', wt, config)
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'soft_cancel_events.db', run_id='soft-cancel')
 
         with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
             worker_task = asyncio.create_task(worker.run())
             await register_and_enqueue_merge_request(
-                queue, req, None, registry, retention=retention,
+                queue, req, event_store, registry,
             )
             outcome = await wait_responsive(
                 req.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='sc-c: MergeOutcome',
@@ -19994,14 +19418,14 @@ class TestSoftCancelMidVerify:
         assert current_main != pre_merge_sha, (
             'main must have advanced on the happy path'
         )
-        # (c) retention must reflect 'done'
+        # (c) merge_finalized must record 'done'
         await asyncio.sleep(0)  # ensure _on_finalized callback has fired
-        stored = retention.get(req.request_id)
-        assert stored is not None, (
-            'TerminalOutcomeRetention must contain a record on happy path'
+        row = event_store.latest_merge_finalized(request_id=req.request_id)
+        assert row is not None, (
+            'a merge_finalized row must exist on the happy path'
         )
-        assert stored.state == 'done', (
-            f'retention.state must be "done" on happy path, got {stored.state!r}'
+        assert row['state'] == 'done', (
+            f'merge_finalized state must be "done" on happy path, got {row["state"]!r}'
         )
         # (d) no 'abandoned by waiter' on the happy path
         assert 'abandoned by waiter' not in caplog.text, (
@@ -20017,6 +19441,7 @@ class TestSoftCancelMidVerify:
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
     ):
         """Compact B/verify-fail: _resolve_or_drop_abandoned logs at 5061.
 
@@ -20037,9 +19462,9 @@ class TestSoftCancelMidVerify:
 
         req = _make_request('sc-vf', 'sc-vf', wt, config)
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'soft_cancel_events.db', run_id='soft-cancel')
         await register_and_enqueue_merge_request(
-            queue, req, None, registry, retention=retention,
+            queue, req, event_store, registry,
         )
 
         item = RealMergeItem(
@@ -20050,13 +19475,13 @@ class TestSoftCancelMidVerify:
             speculative=False,
         )
 
-        # Pre-cancel via detach; _on_finalized callback records retention 'abandoned'.
+        # Pre-cancel via detach; _on_finalized records merge_finalized 'abandoned'.
         registry.detach(req.branch.bare_id, req.request_id)
         await asyncio.sleep(0)  # let _on_finalized fire
         assert req.result.cancelled()
-        _rec_b = retention.get(req.request_id)
+        _rec_b = event_store.latest_merge_finalized(request_id=req.request_id)
         assert _rec_b is not None
-        assert _rec_b.state == 'abandoned'
+        assert _rec_b['state'] == 'abandoned'
 
         with (
             patch(
@@ -20082,6 +19507,7 @@ class TestSoftCancelMidVerify:
         git_ops: GitOps,
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
+        tmp_path: Path,
     ):
         """Compact B/disk-skip: _resolve_or_drop_abandoned logs at 5053.
 
@@ -20102,9 +19528,9 @@ class TestSoftCancelMidVerify:
 
         req = _make_request('sc-ds', 'sc-ds', wt, config)
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
+        event_store = EventStore(db_path=tmp_path / 'soft_cancel_events.db', run_id='soft-cancel')
         await register_and_enqueue_merge_request(
-            queue, req, None, registry, retention=retention,
+            queue, req, event_store, registry,
         )
 
         item = RealMergeItem(
@@ -20115,13 +19541,13 @@ class TestSoftCancelMidVerify:
             speculative=False,
         )
 
-        # Pre-cancel via detach; _on_finalized callback records retention 'abandoned'.
+        # Pre-cancel via detach; _on_finalized records merge_finalized 'abandoned'.
         registry.detach(req.branch.bare_id, req.request_id)
         await asyncio.sleep(0)  # let _on_finalized fire
         assert req.result.cancelled()
-        _rec_d = retention.get(req.request_id)
+        _rec_d = event_store.latest_merge_finalized(request_id=req.request_id)
         assert _rec_d is not None
-        assert _rec_d.state == 'abandoned'
+        assert _rec_d['state'] == 'abandoned'
 
         with (
             patch(
@@ -23319,6 +22745,40 @@ class TestRefreshWarmBaseWiring:
         assert lane.name.startswith('_merge-')
         assert lane.name != '_merge-verify'
 
+    async def test_landings_whose_pin_keeps_failing_file_one_l1(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Each landing's promote decision reaches the worker's pin alarm: once
+        the pin has failed on enough consecutive landings, one L1 is pending.
+        """
+        esc_queue = EscalationQueue(tmp_path / 'esc')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier(), escalation_queue=esc_queue)
+
+        async def _pin_fails(_lane: Path, _built_commit: str | None) -> PromoteDecision:
+            return PromoteDecision(PromoteReason.PIN_FAILED, None)
+
+        monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _pin_fails)
+
+        outcomes: list[MergeOutcome] = []
+        worker_task = asyncio.create_task(worker.run())
+        try:
+            for i in range(WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE):
+                branch = f'rwb-pin-{i}'
+                wt = await _make_branch_with_file(git_ops, branch, f'rwb_pin_{i}.py', f'p = {i}\n')
+                req = _make_request(branch, branch, wt, config)
+                await queue.put(req)
+                outcomes.append(await wait_responsive(req.result, label=f'{branch}: MergeOutcome'))
+        finally:
+            await worker.stop()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
+
+        assert [o.status for o in outcomes] == ['done'] * len(outcomes), outcomes
+        [alarm] = esc_queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='pending', level=1)
+        assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
+
 
 # ---------------------------------------------------------------------------
 # TestResolveAttachAction — step-1/2: resolve_attach_action shared helper
@@ -23413,13 +22873,13 @@ class TestResolveAttachAction:
 
 
 # ---------------------------------------------------------------------------
-# TestCoalesceTipRecency — step-3/4: coalesce_or_enqueue recency check
+# TestDedupeTipRecency — step-3/4: dedupe_merge_request recency check
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-class TestCoalesceTipRecency:
-    """RED: coalesce_or_enqueue_merge_request refuses to coalesce a SUPERSET
+class TestDedupeTipRecency:
+    """RED: dedupe_merge_request refuses to coalesce a SUPERSET
     re-submission when classifier_git_ops is wired.
 
     Step-3 tests fail until step-4 adds the classifier_git_ops param.
@@ -23493,7 +22953,6 @@ class TestCoalesceTipRecency:
         queue: asyncio.Queue = asyncio.Queue()
         registry = InFlightMergeRegistry()
         event_store = self._make_event_store(tmp_path)
-        retention = TerminalOutcomeRetention()
 
         # Seed the registry: in-flight slot at OLD_TIP
         old_fut: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
@@ -23510,10 +22969,9 @@ class TestCoalesceTipRecency:
         classifier = self._make_superset_git_ops(old_tip=OLD_TIP, new_tip=NEW_TIP)
 
         # RED: classifier_git_ops kwarg does not exist yet → TypeError
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
-            retention=retention,
             classifier_git_ops=classifier,
         )
 
@@ -23523,9 +22981,13 @@ class TestCoalesceTipRecency:
         )
         assert result.in_flight is False
         assert queue.qsize() == 1, 'One new item enqueued'
-        # No alias registered (would be 'mr-new' → 'mr-old')
-        assert 'mr-new' not in retention._aliases, (
-            'SUPERSET dispatch must NOT register a coalesce alias'
+        # Not recorded as absorbed by any in-flight entry, and no coalesce event.
+        entry = registry.entry('B')
+        assert entry is None or 'mr-new' not in entry.absorbed_request_ids(), (
+            'SUPERSET dispatch must NOT record the request as coalesced'
+        )
+        assert _count_events(event_store.db_path, 'merge_coalesced') == 0, (
+            'SUPERSET dispatch must NOT emit merge_coalesced'
         )
 
     async def test_same_tip_coalesces_with_classifier(
@@ -23549,7 +23011,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_same_tip_git_ops()
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23582,7 +23044,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_subset_git_ops(old_tip=OLD_TIP, new_tip=NEW_TIP)
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23611,7 +23073,7 @@ class TestCoalesceTipRecency:
         req.snapshot_tip = 'snap-new-superset'  # type: ignore[attr-defined]
 
         # No classifier_git_ops → must coalesce unconditionally (back-compat)
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry, git_ops=None,
         )
 
@@ -23639,7 +23101,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_superset_git_ops(old_tip='snap-old-f', new_tip='snap-new-f')
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,
@@ -23667,7 +23129,7 @@ class TestCoalesceTipRecency:
 
         classifier = self._make_superset_git_ops(old_tip='NONE', new_tip='snap-new-g')
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, event_store, registry,
             git_ops=None,
             classifier_git_ops=classifier,

@@ -147,7 +147,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: CODEX_TERRA_MODEL = 'gpt-6\.[0-9]+-terra'
+      pattern: ^CODEX_(SOL|ASTRA)_MODEL = 'gpt-6\.[0-9]+-(sol|astra)'
       paths:
       - orchestrator/src/orchestrator/evals/configs.py
       expect: present

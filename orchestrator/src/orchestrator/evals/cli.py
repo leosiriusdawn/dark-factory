@@ -13,7 +13,7 @@ import click
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, CheckoutRootError, runs_db, tasks_db
 
 from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, pass_config
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, default_price_table
 from orchestrator.evals.paths import project_checkout
 from orchestrator.main_checkout_defaults import cli_default
 from orchestrator.routing import RoleDefaults, RouteInputs, RoutingDecision, resolve_route
@@ -480,8 +480,6 @@ def _eval_prices(base_config) -> dict[str, Any]:
     :func:`default_price_table` fallback. Single-sourced so every stage seeds its
     price table (individual or combined-name) from the same map.
     """
-    from orchestrator.config import default_price_table
-
     return base_config.prices or default_price_table()
 
 
@@ -1269,7 +1267,8 @@ def _run_plan_only(task_path: Path | None, base_config):
     Runs the architect against the pre-task commit for each task, on the
     route ``resolve_route`` gives role 'architect' under *base_config* and on
     that config's architect backend, and saves the resulting plan into the
-    task JSON file.
+    task JSON file. The architect's call goes through ``invoke_with_cap_retry``,
+    so a cap is waited out rather than ending the fixture as FAILED.
     """
     from orchestrator.evals.runner import load_task
     from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
@@ -1283,9 +1282,12 @@ def _run_plan_only(task_path: Path | None, base_config):
         sys.exit(1)
 
     async def _run():
+        from shared.cli_invoke import invoke_with_cap_retry
+
         from orchestrator.agents.invoke import invoke_agent
         from orchestrator.agents.roles import ARCHITECT
         from orchestrator.artifacts import TaskArtifacts
+        from orchestrator.evals.measurement import SpendTally
         from orchestrator.evals.replay_frame import (
             REPLAY_FRAME_ID,
             ReplayFramedBriefingAssembler,
@@ -1335,7 +1337,11 @@ def _run_plan_only(task_path: Path | None, base_config):
                     ),
                 ), base_config)
                 click.echo(_format_routing_decision(ARCHITECT.name, decision))
-                result = await invoke_agent(
+                spend = SpendTally()
+                result = await invoke_with_cap_retry(
+                    None, f'Plan-only architect {task_id}',
+                    invoke_fn=spend.counting(invoke_agent),
+                    backend=base_config.backends.architect,
                     prompt=prompt,
                     system_prompt=ARCHITECT.system_prompt,
                     cwd=worktree,
@@ -1345,7 +1351,6 @@ def _run_plan_only(task_path: Path | None, base_config):
                     allowed_tools=ARCHITECT.allowed_tools or None,
                     disallowed_tools=ARCHITECT.disallowed_tools or None,
                     effort=decision.effort,
-                    backend=base_config.backends.architect,
                 )
 
                 if not result.success:
@@ -1368,7 +1373,7 @@ def _run_plan_only(task_path: Path | None, base_config):
                 step_count = len(plan.get('steps', []))
                 click.echo(
                     f'    OK: {step_count} steps, '
-                    f'cost=${result.cost_usd:.2f}'
+                    f'cost=${spend.usd:.2f}'
                 )
 
             finally:

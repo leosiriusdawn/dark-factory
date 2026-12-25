@@ -890,8 +890,9 @@ Choose one of these based on the analysis:
   ```
   resolve_issue(escalation_id="<id>", resolution="<reason for restart>", action='restart', resolved_by="interactive", resolution_turns=<N>)
   ```
-  Then create or update tasks as needed. Task goes to `pending`. A plain restart reuses the branch, worktree and plan, so a recent plan can skip the architect entirely. When the plan or branch itself is wrong, add `recut=True`: the next dispatch parks the old incarnation (nothing is deleted) and re-plans on current main. See `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
+  Then create or update tasks as needed. Task goes to `pending`. A plain restart reuses the branch and worktree; a plan confirmed before this resolution is revalidated by the architect, which is shown your ruling. When your ruling changes the approach but committed branch work may still be reusable, add `replan=True`: the next dispatch archives the old plan as reference (nothing is deleted) and plans fresh on the same branch. When the branch itself is wrong, add `recut=True` instead: the next dispatch parks the old incarnation (nothing is deleted) and re-plans on current main. See `escalation/src/escalation/server.py::resolve_issue`, `orchestrator/src/orchestrator/superseded_plan.py` and `orchestrator/src/orchestrator/recut_ruling.py`.
   ```
+  resolve_issue(escalation_id="<id>", resolution="<the new approach>", action='restart', replan=True, resolved_by="interactive", resolution_turns=<N>)
   resolve_issue(escalation_id="<id>", resolution="<reason for re-cut>", action='restart', recut=True, resolved_by="interactive", resolution_turns=<N>)
   ```
 

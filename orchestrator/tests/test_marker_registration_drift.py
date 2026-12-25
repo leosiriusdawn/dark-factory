@@ -496,7 +496,6 @@ _WITNESS_MARKER_NAMES = frozenset({
     'timeout',
     'xdist_group',
     'parametrize',
-    'exercise_merge_verify',
 })
 
 #: Markers CONTRIBUTED BY OPTIONAL PLUGINS, keyed by the plugin name

@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
@@ -44,6 +45,7 @@ from shared.account_reserve import (
     ReserveEvent,
     ReserveRefusal,
     ReserveState,
+    ReserveWait,
     ReserveWaitEnd,
     WorkClass,
     WorkClassSource,
@@ -59,12 +61,12 @@ from shared.account_reserve import (
     wait_ended_details,
     wait_started_details,
 )
-from shared.account_state import ACCOUNT_POOL_BACKENDS, is_legal_edge
+from shared.account_state import ACCOUNT_POOL_BACKENDS, AccountSnapshot, is_legal_edge
 from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.config_models import UsageCapConfig
@@ -90,7 +92,7 @@ from shared.scope_caps import ScopeCaps
 from shared.wait_ledger import SpanKind, waiting
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Mapping
 
     from shared.cost_store import CostStore
 
@@ -189,8 +191,8 @@ _SPAWN_FAULT_THRESHOLD = 3
 _PROBE_TASK_ID_PREFIX = 'usage-gate-probe-'
 _PROBE_DIR_PREFIX = CONFIG_DIR_PREFIX + _PROBE_TASK_ID_PREFIX
 
-def _sweep_stale_probe_dirs_once() -> int:
-    """Reclaim dead-PID probe config dirs left by earlier processes.
+def _sweep_stale_probe_dirs_once(base_dir: Path) -> int:
+    """Reclaim dead-PID probe config dirs under *base_dir* left by earlier processes.
 
     Runs at most once per process. Returns the number of dirs removed (0 when
     already swept this process, or on failure).
@@ -214,11 +216,7 @@ def _sweep_stale_probe_dirs_once() -> int:
     """
     return sweep_stale_pid_dirs_once(
         _PROBE_DIR_PREFIX,
-        # Passed EXPLICITLY, resolved from this module's globals at call time,
-        # and deliberately not defaulted inside the helper: this name is the
-        # interception point every patch site in test_usage_gate.py relies on
-        # (pinned by test_the_module_level_sweep_name_is_still_the_interception_point).
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         # Silent on the zero case so the steady state stays quiet; loud when
         # there is something to say, so an operator can see the /tmp population
         # draining rather than rebuilding.
@@ -729,9 +727,12 @@ class UsageGate:
     # The configured reset whose drift was last recorded: PRD §6.2 inv. 5's
     # "at most once per week", without storing a calendar.
     _reserve_drift_noted_for: datetime | None = None
-    # Callers in a reserve wait right now, and the Event that wakes them;
-    # created on first use, so a gate without a reserve never allocates it.
-    _reserve_wait_count: int = 0
+    # Callers in a reserve wait right now, keyed by a token per wait, and the
+    # Event that wakes them (created on first use, so a gate without a reserve
+    # never allocates it). The mapping is immutable and replaced on each
+    # change, so the class default is safe to share for the same `__new__`
+    # reason as the park clock above; reserve_waits and reserve_waiters read it.
+    _reserve_waits: Mapping[object, ReserveWait] = MappingProxyType({})
     _reserve_wake: asyncio.Event | None = None
     # The reserve this process uses in place of the accounts file's, set only by
     # invalidate_reserve_if; read through _reserve().
@@ -747,6 +748,7 @@ class UsageGate:
         *,
         cost_store: CostStore | None = None,
         reserve_clock: Callable[[], datetime] | None = None,
+        scratch_root: Path | None = None,
     ):
         self._config: UsageCapConfig = config
         self._reserve_clock = reserve_clock
@@ -768,10 +770,11 @@ class UsageGate:
         self._probe_infra_fault: str | None = None
 
         self._accounts: list[AccountState] = self._init_accounts()
+        root = default_scratch_root() if scratch_root is None else scratch_root
         # Reclaim dead-PID probe dirs left behind by earlier processes BEFORE
         # creating this process's own, so our fresh dirs are never sweep
         # candidates (task 3086).
-        _sweep_stale_probe_dirs_once()
+        _sweep_stale_probe_dirs_once(root)
         # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5).
         # They hold no credential: each probe authenticates from its own
         # CLAUDE_CODE_OAUTH_TOKEN. The split remains so that concurrent probes
@@ -788,33 +791,21 @@ class UsageGate:
         # that never call shutdown() (orchestrator/evals/runner.py,
         # fused_memory/reconciliation/harness.py) — and the sweep above
         # reclaims whatever a SIGKILL left behind, which no hook can.
+        # The root is the caller's, defaulting to the system tempdir.
         self._probe_config_dirs: dict[str, TaskConfigDir] = {
             acct.name: TaskConfigDir(
                 f'{_PROBE_TASK_ID_PREFIX}{acct.name}-{os.getpid()}',
+                base_dir=root,
                 cleanup_at_exit=True,
             )
             for acct in self._accounts
         }
-        # Back-compat alias: several sibling test suites (test_probe_loop.py,
-        # test_usage_gate_exhaustive.py, orchestrator/tests/_orch_helpers.py)
-        # monkeypatch/assert against a single gate._probe_config_dir. In the
-        # common single-account case this is the same object as the sole
-        # dict entry, so those assertions keep holding.
-        self._probe_config_dir = next(
-            iter(self._probe_config_dirs.values()), None
-        ) or TaskConfigDir(f'{_PROBE_TASK_ID_PREFIX}{os.getpid()}', cleanup_at_exit=True)
         self._sighup_handler_installed: bool = False
         self.register_signal_handlers()
 
     def _config_dir_for(self, acct: AccountState) -> TaskConfigDir:
-        """Return the per-account probe config dir for ``acct``.
-
-        Falls back to the back-compat ``_probe_config_dir`` alias (mirroring
-        the file's ``getattr(self, '_shutting_down', False)`` defensive-read
-        idiom) so ``__new__``-built test fixtures that set only the alias
-        still work.
-        """
-        return getattr(self, '_probe_config_dirs', {}).get(acct.name) or self._probe_config_dir
+        """Return the per-account probe config dir for ``acct``."""
+        return self._probe_config_dirs[acct.name]
 
     def _init_accounts(self) -> list[AccountState]:
         """Resolve account tokens from env vars.
@@ -1389,19 +1380,14 @@ class UsageGate:
                 # legacy _open freeze path below — nothing is serviceable.
 
             # Still all capped after fresh check — wait on global gate.
-            # NOTE: this clear() is NOT redundant with _transition's centralized
-            # recompute, despite _transition being the sole writer of every
-            # PRODUCTION phase change. Out-of-scope sibling test suites (and any
-            # other caller of the retained legacy capped/probing/probe_in_flight/
-            # auth_failed shims — see AccountState) mutate `phase` directly
-            # through those property setters, bypassing _transition and its
-            # _open recompute entirely. This clear() is derived independently:
-            # the for-loop above just confirmed every account is non-AVAILABLE
-            # and non-PROBING, so clearing here is always correct regardless of
-            # how _open drifted. The walk withholds an open account from a caller
-            # in one case only, the reserve refusing it, and the reserve wait
-            # above has already diverted that case: the walk and the refusal
-            # test read one view.
+            # NOTE: this clear() re-derives _open from the walk's own finding
+            # rather than trusting _transition's centralized recompute: the
+            # for-loop above just confirmed every account is non-AVAILABLE and
+            # non-PROBING, so clearing here is correct whatever wrote `phase`
+            # and however _open drifted. The walk withholds an open account
+            # from a caller in one case only, the reserve refusing it, and the
+            # reserve wait above has already diverted that case: the walk and
+            # the refusal test read one view.
             park_left = _park_time_left(park_deadline)
             if park_left is not None and park_left <= 0:
                 raise self._pool_frozen(None)
@@ -1591,12 +1577,12 @@ class UsageGate:
 
         THE THROTTLE IS SEPARATE FROM THE WAIT PERIOD, and both are needed.
         The wait period alone would bound the log rate only while wakeups
-        come from the timeout; ``_open`` can also be set while the fleet is
-        still frozen (the caller's own comment above records that the
-        retained legacy phase setters mutate state without going through
-        ``_transition``'s ``_open`` recompute), and each such set wakes this
-        wait early. Gating on ``_park_last_logged_at`` keeps the rate bounded
-        by the interval however often that happens.
+        come from the timeout; ``_open`` can also be set while this caller
+        still finds nothing to take (one reopening wakes every parked caller
+        and only the first claims it; a test may set the event directly),
+        and each such set wakes this wait early. Gating on
+        ``_park_last_logged_at`` keeps the rate bounded by the interval
+        however often that happens.
 
         THE CLOCK IS INSTANCE STATE, NOT A LOCAL, and that is what makes the
         paragraph above true rather than merely intended. An early draft kept
@@ -1748,7 +1734,8 @@ class UsageGate:
         last_logged: float | None = None
         ended_by = ReserveWaitEnd.CANCELLED
         unclassified = source is None
-        self._reserve_wait_count += 1
+        token = object()
+        self._note_reserve_wait(token, ReserveWait(caller=view.caller, refused=refused))
         try:
             self._fire_reserve_event(
                 refused.account,
@@ -1776,6 +1763,7 @@ class UsageGate:
                     ended_by = end
                     return None
                 refused = ReserveRefusal(view.rule.account, view.rule.release_at(view.now))
+                self._note_reserve_wait(token, ReserveWait(caller=view.caller, refused=refused))
                 time_left = _park_time_left(deadline)
                 if time_left is not None and time_left <= 0:
                     ended_by = ReserveWaitEnd.DEADLINE
@@ -1801,7 +1789,7 @@ class UsageGate:
                 with waiting(SpanKind.LIMIT_WAIT), contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=sleep_for)
         finally:
-            self._reserve_wait_count -= 1
+            self._note_reserve_wait(token, None)
             self._fire_reserve_event(
                 refused.account,
                 ReserveEvent.WAIT_ENDED,
@@ -1834,10 +1822,24 @@ class UsageGate:
             self._reserve_wake = asyncio.Event()
         return self._reserve_wake
 
+    def _note_reserve_wait(self, token: object, wait: ReserveWait | None) -> None:
+        """Record *token*'s wait as *wait*, or drop it when None, replacing the mapping."""
+        waits = {**self._reserve_waits}
+        if wait is None:
+            waits.pop(token, None)
+        else:
+            waits[token] = wait
+        self._reserve_waits = MappingProxyType(waits)
+
+    @property
+    def reserve_waits(self) -> tuple[ReserveWait, ...]:
+        """Each caller in a reserve wait right now, with the refusal it waits under (PRD §6.3)."""
+        return tuple(self._reserve_waits.values())
+
     @property
     def reserve_waiters(self) -> int:
         """The number of callers in a reserve wait right now (PRD §6.3)."""
-        return self._reserve_wait_count
+        return len(self._reserve_waits)
 
     def _release_park_clock(self) -> None:
         """Clear the shared heartbeat clock as a parked caller leaves, unless a
@@ -2520,8 +2522,8 @@ class UsageGate:
 
     def _expire_probe_hold(self, acct: AccountState, claim_generation: int) -> None:
         acct.probe_hold_timer = None
-        # The legacy AccountState boolean setters write `phase` without
-        # `_transition`, so the claim this timer was armed for may be gone.
+        # Release only the claim this timer was armed for: a claim that ended
+        # and was re-taken carries a newer generation (task 9327).
         if acct.phase != AccountPhase.PROBE_IN_FLIGHT or acct.generation != claim_generation:
             return
         logger.info(
@@ -2775,7 +2777,17 @@ class UsageGate:
 
     async def _refresh_capped_accounts(self) -> bool:
         """Check reset times for all capped accounts. Return True if any uncapped."""
-        now = datetime.now(UTC)
+        return self.reopen_expired_caps()
+
+    def reopen_expired_caps(self, *, now: datetime | None = None) -> bool:
+        """Move every CAPPED account whose known reset is at or before *now* —
+        the wall clock when None — to PROBING; return whether any moved.
+
+        The clock's edge out of CAPPED. The gate itself passes no *now*; a test
+        passes one to stand in for the clock reaching a reset.
+        """
+        if now is None:
+            now = datetime.now(UTC)
         any_uncapped = False
         for acct in self._accounts:
             if not acct.capped:
@@ -3027,15 +3039,9 @@ class UsageGate:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-        # Clean up every per-account probe dir, deduped by object identity so
-        # the common single-account case (where the alias IS the sole dict
-        # entry) still calls cleanup() exactly once. getattr defaults keep
-        # this working on __new__-built fixtures that set only the alias.
-        dirs = set(getattr(self, '_probe_config_dirs', {}).values())
-        alias = getattr(self, '_probe_config_dir', None)
-        if alias is not None:
-            dirs.add(alias)
-        for d in dirs:
+        # Clean up every per-account probe dir. The getattr default keeps this
+        # working on __new__-built fixtures, which set none.
+        for d in getattr(self, '_probe_config_dirs', {}).values():
             d.cleanup()
 
     @property
@@ -3105,6 +3111,10 @@ class UsageGate:
         """Names of every resolved account, whatever its phase, in roster
         (failover) order."""
         return tuple(acct.name for acct in self._accounts)
+
+    def account_snapshot(self) -> tuple[AccountSnapshot, ...]:
+        """Every account's state now, as frozen copies in roster (failover) order."""
+        return tuple(AccountSnapshot.of(acct) for acct in self._accounts)
 
     @property
     def active_account_name(self) -> str | None:

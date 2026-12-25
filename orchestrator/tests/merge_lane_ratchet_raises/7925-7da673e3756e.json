@@ -1,0 +1,24 @@
+{
+  "task_id": "7925",
+  "reason": "Net-additive: a main_health_red merge_attempt row names the bare-main SHA it judged red (task 7925), so shared chain telemetry can attribute red mains to chain landings. _emit_merge_attempt gains one optional key, written only when given, in the same nested if-pattern as origin_host and probe_host (+2 for the nesting); the two main_health_probe.py emit sites only pass verdict.main_sha.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py",
+      "baseline": 424,
+      "current": 426
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt",
+      "baseline": 22,
+      "current": 24
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7264,
+      "current": 7266
+    }
+  ]
+}

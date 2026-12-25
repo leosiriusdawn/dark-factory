@@ -11,12 +11,13 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentResult,
-    invoke_claude_agent,
-    invoke_with_cap_retry,
-)
+from shared.cli_invoke import invoke_claude_agent, invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.testing import make_gate_mock
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
+from shared.usage_gate import AccountVerdict
+
+pytestmark = pytest.mark.security_invariant
 
 
 @pytest.fixture
@@ -145,9 +146,6 @@ async def test_invoke_with_cap_retry_forwards_sandbox_wrap_with_gate(tmp_path: P
     loop.  This test verifies sandbox_wrap is still forwarded to the invoke_fn
     in that path so that the Landlock wrap is not silently dropped on gated calls.
     """
-    import contextlib
-    from unittest.mock import MagicMock
-
     received_kwargs: dict = {}
 
     async def stub_invoke(**kwargs) -> AgentResult:
@@ -156,24 +154,9 @@ async def test_invoke_with_cap_retry_forwards_sandbox_wrap_with_gate(tmp_path: P
 
     sentinel_wrap = lambda cmd: ['WRAPPED'] + cmd  # noqa: E731
 
-    # Build a minimal UsageGate stub: usage_gate.invoke_slot() must be an async
-    # context manager that yields a slot with .account_name and .token attributes.
-    slot = MagicMock()
-    slot.account_name = 'test-account'
-    slot.token = None
-    # detect_cap_hit must return False so the retry loop exits after one iteration.
-    slot.detect_cap_hit = MagicMock(return_value=False)
-
-    class _FakeGate:
-        account_count = 1
-        soonest_resets_at = None
-
-        @contextlib.asynccontextmanager
-        async def invoke_slot(self, **_kw):
-            yield slot
-
+    # One served attempt, so the retry loop exits after one iteration.
     await invoke_with_cap_retry(
-        usage_gate=_FakeGate(),  # type: ignore[arg-type]
+        usage_gate=make_gate_mock(verdicts=[AccountVerdict.SERVED]),
         label='test-with-gate',
         invoke_fn=stub_invoke,
         prompt='hello',

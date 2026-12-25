@@ -18,10 +18,11 @@ import pytest
 from shared.psi import PsiSample
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import EvalConfig, codex_pi_candidates, get_config_by_name
 from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import ShadowSkipReason
 from orchestrator.shadow_open_policy import (
+    ARM_SKIP_REASONS,
     ArmInputs,
     BlockInputs,
     HostVerdict,
@@ -240,6 +241,10 @@ class TestArmGatePrecedence:
 
         assert decision is _R.NO_CREDENTIALS
 
+    def test_a_role_the_shape_does_not_admit_is_no_arm_gate_reason(self):
+        """A mis-roled name is no arm of the block, so the report never counts it as a missed block."""
+        assert ShadowSkipReason.ROLE_NOT_ADMITTED not in ARM_SKIP_REASONS
+
 
 def _consequence_inputs(**overrides) -> BlockInputs:
     return _block_inputs(**{
@@ -351,32 +356,47 @@ class TestHostVerdict:
 
 _MIMO_CANDIDATES = ['mimo-v2.6-pro-endpoint', 'mimo-v2.6-flash-endpoint']
 _MIMO_BASE_URL = 'https://token-plan-sgp.xiaomimimo.com/anthropic'
+_CODEX_CANDIDATES = [config for config in codex_pi_candidates() if config.backend == 'codex']
 
 
 class TestCandidateFacts:
     def test_a_blank_endpoint_token_is_no_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', '')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
-        assert candidate_has_credentials(config) is False
+        assert candidate_has_credentials(config, chatgpt_login=True) is False
 
     def test_a_populated_endpoint_token_is_credentials(self, monkeypatch):
         monkeypatch.setenv('ZAI_API_KEY', 'zai-test-key')
-        config = get_config_by_name('glm-5.3-endpoint')
+        config = get_config_by_name('glm-5.4-endpoint')
         assert config is not None
-        assert candidate_has_credentials(config) is True
+        assert candidate_has_credentials(config, chatgpt_login=True) is True
 
     def test_a_blank_api_key_is_no_credentials(self):
         config = EvalConfig('x', 'claude', 'm', 'high', env_overrides={'ANTHROPIC_API_KEY': ' '})
-        assert candidate_has_credentials(config) is False
+        assert candidate_has_credentials(config, chatgpt_login=True) is False
 
     @pytest.mark.parametrize('name', ['claude-sonnet-max', 'claude-opus-high'])
     def test_a_native_config_with_no_credential_key_has_credentials(self, name):
         config = get_config_by_name(name)
         assert config is not None
-        assert candidate_has_credentials(config) is True
+        assert candidate_has_credentials(config, chatgpt_login=True) is True
 
-    @pytest.mark.parametrize('name', ['glm-5.3-endpoint', 'glm-5.3-flash-endpoint'])
+    @pytest.mark.parametrize('candidate', _CODEX_CANDIDATES, ids=lambda config: config.name)
+    def test_a_codex_candidate_without_the_chatgpt_login_has_no_credentials(self, candidate):
+        assert candidate_has_credentials(candidate, chatgpt_login=False) is False
+
+    @pytest.mark.parametrize('candidate', _CODEX_CANDIDATES, ids=lambda config: config.name)
+    def test_a_codex_candidate_with_the_chatgpt_login_has_credentials(self, candidate):
+        assert candidate_has_credentials(candidate, chatgpt_login=True) is True
+
+    @pytest.mark.parametrize('name', ['pi-sonnet-control', 'claude-sonnet-max'])
+    def test_a_non_codex_candidate_ignores_the_chatgpt_login(self, name):
+        config = get_config_by_name(name)
+        assert config is not None
+        assert candidate_has_credentials(config, chatgpt_login=False) is True
+
+    @pytest.mark.parametrize('name', ['glm-5.4-endpoint', 'glm-5.3-flash-endpoint'])
     def test_glm_endpoint_candidates_are_subscription(self, name):
         config = get_config_by_name(name)
         assert config is not None
@@ -388,7 +408,7 @@ class TestCandidateFacts:
         monkeypatch.setenv('MIMO_API_KEY', '')
         config = get_config_by_name(name)
         assert config is not None
-        assert candidate_has_credentials(config) is False
+        assert candidate_has_credentials(config, chatgpt_login=True) is False
 
     @pytest.mark.parametrize('name', _MIMO_CANDIDATES)
     def test_an_unset_mimo_base_url_is_no_credentials(self, monkeypatch, name):
@@ -396,7 +416,7 @@ class TestCandidateFacts:
         monkeypatch.setenv('MIMO_API_KEY', 'tp-test')
         config = get_config_by_name(name)
         assert config is not None
-        assert candidate_has_credentials(config) is False
+        assert candidate_has_credentials(config, chatgpt_login=True) is False
 
     @pytest.mark.parametrize('name', _MIMO_CANDIDATES)
     def test_a_mimo_base_url_and_key_are_credentials(self, monkeypatch, name):
@@ -404,7 +424,7 @@ class TestCandidateFacts:
         monkeypatch.setenv('MIMO_API_KEY', 'tp-test')
         config = get_config_by_name(name)
         assert config is not None
-        assert candidate_has_credentials(config) is True
+        assert candidate_has_credentials(config, chatgpt_login=True) is True
 
     @pytest.mark.parametrize('name', _MIMO_CANDIDATES)
     def test_mimo_endpoint_candidates_are_subscription(self, name):

@@ -164,7 +164,9 @@ measured:
     ``evalmem_`` graphs on the scratch FalkorDB and never touches mem0 or Qdrant.
     Task 12459 added ``falkordb_soak_shapes`` on that footing too: it refuses
     production, deletes only graphs its own run created, and never touches
-    mem0 or Qdrant.
+    mem0 or Qdrant. Task 14521 added ``falkordb_soak_probes`` on the same
+    footing: it refuses production and the shared scratch server, deletes only
+    the scratch graph its own run created, and never touches mem0 or Qdrant.
 
 ``tests/test_store_mutation_conformance.py`` is that mechanism now, for the
 RULE. The three columns above are all still hand-written prose rather than
@@ -529,5 +531,26 @@ PREFLIGHT_EXEMPT_SCRIPTS: dict[str, str] = {
         'exemption: it dies the moment this script gains a MemoryService or a '
         'Qdrant client, its target can resolve to production, or it deletes a '
         'graph it did not create.'
+    ),
+    'falkordb_soak_probes.py': (
+        'Its unprobed mutations (production\'s index statements, one Entity '
+        'insert and graph.delete(), all in in-list --fresh) are FalkorDB-only '
+        'and bounded to a private soak server: require_soak_endpoint refuses '
+        'production and the shared scratch server before any connection is '
+        'made, and the fresh probe refuses to start when its scratch graph '
+        'name (INLIST_GRAPH) is already on the server, so its one '
+        'graph.delete() removes only the graph this run created. No other '
+        'subcommand writes: stopwords and in-list --graph read through '
+        'ro_query (GRAPH.RO_QUERY); relationship-reads issues GRAPH.RO_QUERY '
+        '--compact and ro_query through a BudgetedGraph; search-results issues '
+        "graphiti's read-only search Cypher, which graphiti's FalkorDriver "
+        'sends through GRAPH.QUERY; overlap and compare-reads connect to '
+        'nothing. It constructs no MemoryService and '
+        'no Qdrant client, so it writes no mem0 SQLite history and needs none '
+        'of the capability this probe tests for. Measured against this file '
+        'as it stands (task 14521), not a standing exemption: it dies the '
+        'moment this script gains a MemoryService or a Qdrant client, its '
+        'target can resolve to production or the shared scratch server, or it '
+        'deletes a graph it did not create.'
     ),
 }

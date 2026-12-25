@@ -49,8 +49,12 @@ from fused_memory.maintenance.link_heal_store import (
     LiveRecord,
     ToolCaller,
 )
-from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
-from fused_memory.server.grouped_read import AMENDMENT_KIND, CONTESTED_METADATA_KEY, PARENT_ID_KEY
+from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    PARENT_ID_KEY,
+    TRIAGE_CONTESTED_METADATA_KEY,
+)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     OUTCOME_AMENDED,

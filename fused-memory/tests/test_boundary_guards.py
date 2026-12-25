@@ -152,6 +152,8 @@ _EXPECTED_EXEMPT_PATHS = {
         ('metadata', 'done_provenance'),
         ('metadata', 'defects'),
         ('metadata', 'defect_test_retirements'),
+        ('metadata', 'deferral'),
+        ('metadata', 'cancel_reason'),
     }),
 }
 
@@ -339,6 +341,64 @@ class TestAStoredPassthroughValueIsNeverRepaired:
             assert stored['done_provenance'] == _STORED_PROVENANCE
             assert stored['retry_ledger'] == {'retry_count': 2}
             assert 'retry_count' not in stored
+            assert stored['x_audit_note'] == f'nested by task 7135; see {_OBSERVATION_FULL}'
+            assert [record['path'] for record in _repair(result)['substitutions']] == [
+                ['metadata', 'x_audit_note']
+            ]
+
+
+_STORED_CANCEL_REASON = {
+    'kind': 'moot',
+    'note': f'per Mem0 observation {_OBSERVATION}',
+    'stamped_at': '2026-12-15T00:00:00Z',
+    'stamped_by': 'claude-x',
+}
+
+
+class TestAStoredStatusOwnedValueIsNeverRepaired:
+    """A verbatim cancel_reason echo survives the guard (task 14074).
+
+    The stored note cites a bare prefix that resolves uniquely. Expanding it
+    would make the echo differ from the stored row, and update_task would
+    refuse the whole write as cancel_reason_write_authority.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_echo_lands_and_new_text_is_still_repaired(self, tmp_path):
+        root = str(tmp_path)
+        async with hermetic_task_stack(tmp_path) as (server, interceptor):
+            install_boundary_guards(
+                server,
+                known_projects={'scratch': root},
+                prefix_resolver=RecordingResolver(
+                    Resolution('unique', (Candidate('mem0', _OBSERVATION_FULL, ''),))
+                ),
+            )
+            backend = interceptor.taskmaster
+            assert isinstance(backend, SqliteTaskBackend)
+            created = await backend.add_task(
+                project_root=root, title='x', status='cancelled',
+                metadata=json.dumps({'cancel_reason': _STORED_CANCEL_REASON}),
+            )
+            task_id = str(created['id'])
+            seeded = (await backend.get_task(task_id, root))['metadata']
+            seeded = json.loads(seeded) if isinstance(seeded, str) else seeded
+            payload = {
+                'cancel_reason': dict(_STORED_CANCEL_REASON),
+                'x_audit_note': f'nested by task 7135; see {_OBSERVATION}',
+            }
+
+            result = await _wire(server, 'update_task', {
+                'id': task_id,
+                'project_root': root,
+                'metadata_mode': 'merge',
+                'metadata': payload,
+            })
+
+            assert 'error' not in _text_json(result), _text_json(result)
+            stored = (await backend.get_task(task_id, root))['metadata']
+            stored = json.loads(stored) if isinstance(stored, str) else stored
+            assert stored['cancel_reason'] == seeded['cancel_reason'] == _STORED_CANCEL_REASON
             assert stored['x_audit_note'] == f'nested by task 7135; see {_OBSERVATION_FULL}'
             assert [record['path'] for record in _repair(result)['substitutions']] == [
                 ['metadata', 'x_audit_note']
@@ -701,7 +761,7 @@ class TestTheUuidPrefixOverrideNeverReachesPersistence:
                 'id': '7',
                 'project_root': _PROJECT_ROOT,
                 'description': description,
-                'metadata': _overriding(as_json=as_json),
+                'metadata': _overriding(as_json=as_json), 'metadata_mode': 'merge',
             },
         )
 

@@ -67,11 +67,43 @@ _LANES = MappingProxyType({
 
 COST_CLASS_MARKERS = MappingProxyType({c.marker: c for c in CostClass if c.marker is not None})
 
-IMPLIED_COST_CLASSES = MappingProxyType({
-    'integration': CostClass.HOST,
-    'smoke': CostClass.HOST,
-    'warm_lane_bash': CostClass.LARGE,
+
+@dataclass(frozen=True)
+class OfflineLaneEntry:
+    """A ``git.offline_lane_commands`` entry, by its ``name`` and the ``cwd`` it runs in."""
+
+    name: str
+    cwd: str
+
+
+@dataclass(frozen=True)
+class _OffGateBucket:
+    implies: CostClass
+    run: str
+    lane_entry: OfflineLaneEntry | None = None
+
+    @property
+    def lane(self) -> str:
+        entry = self.lane_entry
+        return self.run if entry is None else f'{self.run} (for {entry.cwd}, the {entry.name} offline-lane entry)'
+
+
+_OFF_GATE_BUCKETS = MappingProxyType({
+    'integration': _OffGateBucket(
+        CostClass.HOST, 'an `-m integration` run', OfflineLaneEntry('qdrant-integration', 'fused-memory'),
+    ),
+    'smoke': _OffGateBucket(CostClass.HOST, 'a hand-run `-m smoke` on a live X11/tmux host'),
+    'warm_lane_bash': _OffGateBucket(
+        CostClass.LARGE, 'an `-m warm_lane_bash` run', OfflineLaneEntry('warm-lane-bash', 'orchestrator'),
+    ),
 })
+
+IMPLIED_COST_CLASSES = MappingProxyType({name: bucket.implies for name, bucket in _OFF_GATE_BUCKETS.items()})
+
+BUCKET_LANE_ENTRIES = MappingProxyType({
+    name: bucket.lane_entry for name, bucket in _OFF_GATE_BUCKETS.items() if bucket.lane_entry is not None
+})
+"""The offline-lane entry a gate refusal names for each off-gate bucket that has one."""
 
 
 _CLASS_BY_MARKER = MappingProxyType({**IMPLIED_COST_CLASSES, **COST_CLASS_MARKERS})
@@ -648,8 +680,9 @@ class Enforcement:
 
 
 class _Scope:
-    def __init__(self, observers: tuple[Observer, ...]) -> None:
+    def __init__(self, observers: tuple[Observer, ...], temp_root: Path) -> None:
         self.observers = observers
+        self.temp_root = temp_root
 
 
 _thread_state = threading.local()
@@ -662,10 +695,24 @@ def _scope_stack() -> list[_Scope]:
     return stack
 
 
+def _temp_root_now() -> Path:
+    """This process's temp dir as it reads now, resolved, because pytest resolves its basetemp."""
+    return Path(tempfile.gettempdir()).resolve()
+
+
+def _enclosing_temp_root() -> Path:
+    stack = _scope_stack()
+    return stack[-1].temp_root if stack else _temp_root_now()
+
+
 @contextlib.contextmanager
-def observing(*observers: Observer) -> Iterator[None]:
-    """Send this thread's costful calls to *observers* only, until exit; none discards them."""
-    scope = _Scope(observers)
+def observing(*observers: Observer, temp_root: Path | None = None) -> Iterator[None]:
+    """Send this thread's costful calls to *observers* only, until exit; none discards them.
+
+    The calls are classified against *temp_root*. None keeps the enclosing
+    scope's root, or reads the temp dir now when no scope encloses this one.
+    """
+    scope = _Scope(observers, _enclosing_temp_root() if temp_root is None else temp_root)
     stack = _scope_stack()
     stack.append(scope)
     try:
@@ -709,18 +756,13 @@ def _charge(scope: _Scope, call: CostfulCall | None) -> None:
             observer(located)
 
 
-# Read once, at import: a test may re-base tempfile.tempdir onto a private dir
-# (scripts/tests/conftest.py::private_tempdir), leaving its own tmp_path outside it.
-_SESSION_TEMP_ROOT = Path(tempfile.gettempdir())
-
-
 def _spawn_call(
-    argv: Sequence[str], *, executable: str | bytes | os.PathLike[str] | None = None,
+    argv: Sequence[str], *, temp_root: Path, executable: str | bytes | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None, cwd: str | bytes | os.PathLike[str] | None = None,
 ) -> CostfulCall:
     classified = [os.fsdecode(executable) if executable is not None else argv[0], *argv[1:]]
     required = classify_spawn(
-        classified, environ=os.environ if env is None else env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
+        classified, environ=os.environ if env is None else env, repo_root=REPO_ROOT, temp_root=temp_root,
         cwd=None if cwd is None else os.fsdecode(cwd),
     )
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
@@ -748,21 +790,21 @@ def _listener_here(port: int) -> Listener:
 _PREFIXES = tuple(Path(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix})
 
 
-def _walk_call_at(root: str) -> CostfulCall | None:
+def _walk_call_at(root: str, temp_root: Path) -> CostfulCall | None:
     required = classify_walk(
-        root, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT, prefixes=_PREFIXES, cwd=Path.cwd(),
+        root, repo_root=REPO_ROOT, temp_root=temp_root, prefixes=_PREFIXES, cwd=Path.cwd(),
     )
     return None if required is None else CostfulCall(CallKind.WALK, root, required)
 
 
-def _costful(call: interception.Call) -> CostfulCall | None:
-    """What *call* costs, or None for a call this module does not charge."""
+def _costful(call: interception.Call, temp_root: Path) -> CostfulCall | None:
+    """What *call* costs against *temp_root*, or None for a call this module does not charge."""
     match call:
         case interception.Spawn():
             argv = [call.args] if isinstance(call.args, str) else list(call.args)
             if call.shell:
                 argv = ['/bin/sh', '-c', *argv]
-            return _spawn_call(argv, executable=call.executable, env=call.env, cwd=call.cwd)
+            return _spawn_call(argv, temp_root=temp_root, executable=call.executable, env=call.env, cwd=call.cwd)
         case interception.Fork():
             return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
         case interception.Connect():
@@ -773,7 +815,7 @@ def _costful(call: interception.Call) -> CostfulCall | None:
             required = classify_sleep(call.seconds)
             return None if required is None else CostfulCall(CallKind.SLEEP, repr(call.seconds), required)
         case interception.Walk():
-            return _walk_call_at(call.root)
+            return _walk_call_at(call.root, temp_root)
         case _:
             return None
 
@@ -789,7 +831,7 @@ def _connect_detail(call: interception.Connect) -> str:
 def _on_call(call: interception.Call, frame: FrameType | None) -> None:
     scope = _charging_scope()
     if scope is not None:
-        _charge(scope, _costful(call))
+        _charge(scope, _costful(call, scope.temp_root))
 
 
 _COSTFUL_KINDS = frozenset({
@@ -815,9 +857,20 @@ def runs_off_gate(cost_class: CostClass) -> bool:
     return cost_class >= CostClass.LARGE
 
 
-def gate_refusal_message(nodeid: str, cost_class: CostClass, role: str) -> str:
+def _selecting_lanes(names: frozenset[str]) -> tuple[str, ...]:
+    """The lanes that select an item marked *names*: its large/host cost marks' lane, then each bucket's own."""
+    cost_lanes = (c.lane for c in CostClass if c.marker in names and runs_off_gate(c))
+    bucket_lanes = (_OFF_GATE_BUCKETS[name].lane for name in sorted(names) if name in _OFF_GATE_BUCKETS)
+    return tuple(dict.fromkeys((*cost_lanes, *bucket_lanes)))
+
+
+def gate_refusal_message(nodeid: str, marker_names: Iterable[str], role: str) -> str:
+    names = frozenset(marker_names)
+    lanes = ' and '.join(_selecting_lanes(names))
+    if not lanes:
+        raise ValueError(f'{nodeid} carries {sorted(names)!r}, which select no off-gate lane: nothing to refuse')
     return (
-        f'{nodeid} is {cost_class.label}: it belongs on {cost_class.lane}, and '
+        f'{nodeid} is {declared_cost_class(names).label}: it belongs on {lanes}, and '
         f'{VERIFY_ROLE_ENV}={role} is a gate role. See docs/test-cost-classes.md'
     )
 
@@ -921,8 +974,9 @@ class _FixtureCosts:
 
 
 class _CostClassPlugin:
-    def __init__(self, mode: Mode) -> None:
+    def __init__(self, mode: Mode, temp_root: Path) -> None:
         self.mode = mode
+        self.temp_root = temp_root
         self.item_observer_factories: tuple[ItemObserverFactory, ...] = ()
         self.fixture_costs = _FixtureCosts()
         self.running: _ItemCharge | None = None
@@ -945,9 +999,9 @@ class _CostClassPlugin:
         if role not in GATE_ROLES:
             return
         for item in items:
-            cost_class = item_cost_class(item)
-            if runs_off_gate(cost_class):
-                item.stash[_GATE_REFUSAL] = gate_refusal_message(item.nodeid, cost_class, role)
+            names = frozenset(mark.name for mark in item.iter_markers())
+            if runs_off_gate(declared_cost_class(names)):
+                item.stash[_GATE_REFUSAL] = gate_refusal_message(item.nodeid, names, role)
 
     @pytest.hookimpl(tryfirst=True, specname='pytest_runtest_setup')
     def pytest_runtest_setup_refusal(self, item: pytest.Item) -> None:
@@ -959,7 +1013,7 @@ class _CostClassPlugin:
     def pytest_runtest_setup(self, item: pytest.Item) -> Iterator[None]:
         charge = _ItemCharge.of(item, self.mode, self.item_observer_factories)
         item.stash[_ITEM_CHARGE] = self.running = charge
-        with observing(charge.observer('setup')):
+        with observing(charge.observer('setup'), temp_root=self.temp_root):
             result = yield
         for argname in item.fixturenames if isinstance(item, pytest.Function) else ():
             self.charge_fixture(charge, argname)
@@ -974,13 +1028,13 @@ class _CostClassPlugin:
             self.fixture_costs.calls_of(definition, None)
             return (yield)
         param_index = getattr(request, 'param_index', None) if hasattr(request, 'param') else None
-        with observing(_recorder(self.fixture_costs.calls_of(definition, param_index))):
+        with observing(_recorder(self.fixture_costs.calls_of(definition, param_index)), temp_root=self.temp_root):
             return (yield)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item: pytest.Item) -> Iterator[None]:
         charge = item.stash[_ITEM_CHARGE]
-        with observing(charge.observer('call')):
+        with observing(charge.observer('call'), temp_root=self.temp_root):
             result = yield
         if self.mode is Mode.RAISE and charge.enforcement.violations:
             raise charge.swallowed_violation()
@@ -989,7 +1043,7 @@ class _CostClassPlugin:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
         self.running = None
-        with observing():
+        with observing(temp_root=self.temp_root):
             return (yield)
 
 
@@ -1077,7 +1131,13 @@ def arm_cost_class_enforcement(config: pytest.Config) -> None:
     mode = resolve_mode(os.environ)
     install_interception()
     _install_fixture_value_interception()
-    config.pluginmanager.register(_CostClassPlugin(mode), _PLUGIN_NAME)
+    # The temp root is read here, when the session arms, and kept by this
+    # session's plugin: whatever pytest_configure selected before arming is
+    # what the classifier uses, a test re-basing tempfile.tempdir later
+    # (df_pytest_isolation.py::private_tempdir) still leaves its own
+    # tmp_path inside, and an in-process inner session's re-arm never
+    # re-points this one.
+    config.pluginmanager.register(_CostClassPlugin(mode, _temp_root_now()), _PLUGIN_NAME)
     census = os.environ.get(CENSUS_ENV)
     if census:
         census_dir = Path(census)
@@ -1126,4 +1186,4 @@ def charge_to_fixture(config: pytest.Config, argname: str) -> contextlib.Abstrac
     plugin = config.pluginmanager.get_plugin(_PLUGIN_NAME)
     if not isinstance(plugin, _CostClassPlugin):
         return contextlib.nullcontext()
-    return observing(_recorder(plugin.fixture_costs.prebuilt(argname)))
+    return observing(_recorder(plugin.fixture_costs.prebuilt(argname)), temp_root=plugin.temp_root)

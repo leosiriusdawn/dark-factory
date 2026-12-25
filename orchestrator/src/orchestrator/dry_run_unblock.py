@@ -6,7 +6,7 @@ under the OS sandbox: writable only <worktree>/.task, plan.json included, and
 /tmp), then persists a proposal entry to
 metadata.dry_run_proposals[] via scheduler.update_task(metadata_mode='additive')
 (list-union — preserves prior entries) and trims the list to keep_last entries
-via a separate update_task(default merge — overwrites dry_run_proposals wholesale
+via a separate update_task(metadata_mode='merge' — overwrites dry_run_proposals wholesale
 while preserving sibling keys like memory_hints/files).
 A re-block whose branch content (a rebase-stable ``git patch-id``) and reason
 match the latest entry skips the investigation and only re-stamps that entry.
@@ -28,6 +28,7 @@ from shared.cli_invoke import (
     BUDGET_EXHAUSTED_SUBTYPE,
     AgentFailureKind,
     AllAccountsCappedException,
+    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
@@ -36,8 +37,10 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.git_async import GitResult, run_git
 from shared.git_read_rules import git_read_rules
+from shared.roles import RoleName
 from shared.transcript_archive import archive_task_transcripts
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
 from orchestrator.agents.sandbox_dispatch import (
@@ -47,8 +50,10 @@ from orchestrator.agents.sandbox_dispatch import (
     resolve_backend_or_refuse,
 )
 from orchestrator.agents.skill_prompt import load_skill_system_prompt
+from orchestrator.agents.tool_surface import declare_surface
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.merge_lane.completion import merge_completion_eligible
 from orchestrator.reserve_work_class import task_work_class
 from orchestrator.routing import RoleDefaults
@@ -85,6 +90,8 @@ DRY_RUN_PROPOSAL_SCHEMA: dict[str, Any] = {
     'additionalProperties': False,
 }
 
+_ROLE: str = RoleName.UNBLOCK_AUTO.value
+
 _RISK_LABELS: frozenset[str] = frozenset({'low', 'medium', 'human-review-required'})
 _HUMAN_REVIEW_REQUIRED: str = 'human-review-required'
 _INFRA_FAILURE_STATUS: str = 'infra_failure'
@@ -118,14 +125,6 @@ _INFRA_FAILURE_KINDS: frozenset[AgentFailureKind] = frozenset({
     # verdict while the proposal text now carries the CLI's real cause.
     AgentFailureKind.CLI_INPUT_REJECTED,
 })
-
-# Outer wall-clock sanity bound for invoke_with_cap_retry's cap patience,
-# covering both its cap-retry loop and the gate's park on a pool frozen at
-# spawn. This is a fire-and-forget, best-effort block-time investigation — it
-# must NOT inherit the 14-day default, which would leave a background task
-# pending for weeks under a sustained cap storm.
-_DRY_RUN_CAP_WAIT_SANITY_SECS: float = 1800.0
-
 
 def _is_budget_exhausted(result: Any, budget_usd: float) -> bool:
     """Return True only when the agent's subtype explicitly signals budget exhaustion.
@@ -299,13 +298,16 @@ _ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_task',
     'mcp__fused-memory__get_tasks',
+    # Read-only: a misfiled task's diagnosis names the refile it would take (task 3124).
+    'mcp__fused-memory__refile_task_preview',
 ]
 
 # With no settings file read, these denies guard against allow rules from
 # managed policy settings (not a settings source, so still applied) and against
 # a future widening of _ALLOWED_TOOLS: a deny rule beats an allow rule wherever
-# it came from.
-_DISALLOWED_TOOLS: list[str] = [
+# it came from. Every catalogue tool _ALLOWED_TOOLS omits is denied after them
+# (orchestrator/src/orchestrator/agents/tool_surface.py).
+_DISALLOWED_TOOLS: list[str] = declare_surface('investigator', visible=_ALLOWED_TOOLS, declared=[
     'Edit',
     'Write',
     'NotebookEdit',
@@ -328,9 +330,11 @@ _DISALLOWED_TOOLS: list[str] = [
     # would falsify it.
     'mcp__fused-memory__consolidate_memories',
     'mcp__fused-memory__remove_task',
-    # Unscoped on purpose: removes the tool from the CLI registry, so no skill loads; SKILL.md invokes none.
-    'Skill',
-]
+    # Creating writes (task 3124): reify 5638's declared read-only dry run filed a
+    # task through submit_task, and refile_task creates one in another project.
+    'mcp__fused-memory__submit_task',
+    'mcp__fused-memory__refile_task',
+])
 
 _GRANTED_TOOLS_LINE: str = (
     f'**Granted tools:** {", ".join(_ALLOWED_TOOLS)}. '
@@ -513,12 +517,13 @@ async def _reaffirm_latest_proposal(
 
     ``_mark_blocked`` has just stamped ``last_blocked_at``, and the briefing
     hides an entry stamped before it. ``investigated_at``, the age b3_gate
-    reads, is left alone. The default merge mode overwrites only this key.
+    reads, is left alone. The 'merge' write overwrites only this key.
     """
     reaffirmed = {**proposals[-1], 'timestamp': _now_iso()}
     try:
         await scheduler.update_task(
             task_id, {'dry_run_proposals': [*proposals[:-1], reaffirmed]},
+            metadata_mode='merge',
         )
     except Exception as exc:
         logger.warning(
@@ -549,7 +554,7 @@ async def _skip_covered_reblock(
             EventType.phase_skipped,
             task_id=task_id,
             phase=WorkflowState.BLOCKED.value,
-            role='unblock_auto',
+            role=_ROLE,
             data={
                 'reason': 'dry_run_covered',
                 'block_reason': block_reason,
@@ -613,6 +618,7 @@ async def run_dry_run_unblock(
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
     task_priority: TaskPriorityLookup | None = None,
+    retry_clock: RetryClock | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -630,6 +636,9 @@ async def run_dry_run_unblock(
 
     *task_priority* is the scheduler's tier lookup for the allowance
     reserve's task class; without it the task's own tier is used.
+
+    *retry_clock* is the retry loop's time source, forwarded to
+    invoke_with_cap_retry; production callers pass nothing.
     """
     import time
 
@@ -753,7 +762,7 @@ async def run_dry_run_unblock(
         # so the single zero-output-timeout retry does not double-emit.
         # `md` comes from the single task fetch above the prompt build.
         decision = await resolve_and_record_route(
-            role_name='unblock_auto',
+            role_name=_ROLE,
             system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 ua_cfg.model, ua_cfg.effort, ua_cfg.budget_usd, ua_cfg.max_turns,
@@ -767,22 +776,22 @@ async def run_dry_run_unblock(
             phase=WorkflowState.BLOCKED,
         )
         work_class = task_work_class(
-            project_id=project_id or None, task_id=task_id, role='unblock_auto',
+            project_id=project_id or None, task_id=task_id, role=_ROLE,
             lookup=task_priority, own_priority=task_doc.get('priority') if task_doc else None,
         )
 
         async def _one_attempt(session_id: str) -> Any:
             return await invoke_with_cap_retry(
                 usage_gate=usage_gate,
-                label=f'Task {task_id} [unblock_auto]',
+                label=f'Task {task_id} [{_ROLE}]',
                 config_dir=config_dir,
                 cost_store=cost_store,
                 run_id=run_id,
                 task_id=task_id,
                 project_id=project_id,
-                role='unblock_auto',
+                role=_ROLE,
                 work_class=work_class,
-                cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
+                clock=retry_clock,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
                 resume_on_cap_hit=False,
@@ -800,7 +809,10 @@ async def run_dry_run_unblock(
                 allowed_tools=_ALLOWED_TOOLS,
                 disallowed_tools=_DISALLOWED_TOOLS,
                 setting_sources=[],
-                env_overrides=dict(_INVESTIGATION_ENV_OVERRIDES),
+                env_overrides={
+                    **_INVESTIGATION_ENV_OVERRIDES,
+                    ESCALATION_IDENTITY_ENV: caller_agent_id(task_id, _ROLE),
+                },
                 mcp_config=mcp_config,
                 output_schema=DRY_RUN_PROPOSAL_SCHEMA,
                 effort=decision.effort,
@@ -1086,14 +1098,14 @@ async def run_dry_run_unblock(
         await scheduler.update_task(
             task_id,
             {'dry_run_proposals': [entry]},
-            append=True,
+            metadata_mode='additive',
         )
     except Exception as exc:
         logger.error('dry_run_unblock: failed to persist proposal for task %s: %s', task_id, exc)
 
     # Best-effort keep-last-N trim: read the full metadata blob, slice
     # dry_run_proposals to the most recent keep_last entries, and rewrite the
-    # whole blob via the default merge mode (shallow last-write-wins).  Merge
+    # whole blob via a 'merge' write (shallow last-write-wins).  Merge
     # overwrites the dry_run_proposals list wholesale (achieving the trim) while
     # preserving sibling keys like memory_hints/files — strictly safer than
     # replace (which would delete-by-omission any sibling written concurrently).
@@ -1119,7 +1131,7 @@ async def run_dry_run_unblock(
                 proposals = metadata.get('dry_run_proposals') or []
                 if len(proposals) > keep_last:
                     metadata['dry_run_proposals'] = proposals[-keep_last:]
-                    await scheduler.update_task(task_id, metadata)
+                    await scheduler.update_task(task_id, metadata, metadata_mode='merge')
     except Exception as exc:
         logger.warning(
             'dry_run_unblock: trim failed for task %s (best-effort, continuing): %s',
@@ -1132,7 +1144,7 @@ async def run_dry_run_unblock(
                 EventType.invocation_end,
                 task_id=task_id,
                 phase=WorkflowState.BLOCKED.value,
-                role='unblock_auto',
+                role=_ROLE,
                 cost_usd=getattr(result, 'cost_usd', 0.0),
                 duration_ms=getattr(result, 'duration_ms', int((time.monotonic() - start_time) * 1000)),
                 data={
@@ -1249,7 +1261,8 @@ def _cap_exhausted_entry(
     """Build the retryable infra_failure entry for a cap-exhausted investigation.
 
     AllAccountsCappedException means invoke_with_cap_retry spent the
-    ``_DRY_RUN_CAP_WAIT_SANITY_SECS`` bound, retrying caps or parked on a
+    shared default cap patience
+    (shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS), retrying caps or parked on a
     frozen pool — no AgentResult was ever produced, so this reuses the
     None-safe ``_failure_diagnostics(None)`` shape rather than the
     AgentResult-derived one, matching the task-2020 infra_failure entry shape.

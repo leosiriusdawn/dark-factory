@@ -154,6 +154,10 @@ survives any revert/reland of 3983.
   and machine-readable, and the guard change lands in the same task as
   exit-on-drain (δ), never separately**. The guard's storm-escape
   purpose is retained for exits *without* the drained marker (INV-4).
+  *(2026-12-19: task 6473 removed the scheduler pause from the guard, so
+  the landmine is now a supervisor stop plus a `watcher_supervisor_down`
+  L2, not a fleet halt. Task 4000 still owns the drained-marker guard
+  change.)*
 - **D7** — Recon Landlock fix shape (η): grant the **per-run** recon
   config dir to the sandbox writable set as a **computed writable extra**
   appended per invocation, with containment machine-checked at
@@ -289,7 +293,7 @@ All satisfied at authoring time:
 | 3989 | (R3 decision) | **cancelled** — superseded by D4 | — | — |
 | 3990 | (recon transcript question) | **to cancel at decompose** — answered: Landlock (§2, D7); resolution recorded in-task before the flip | — | — |
 | 3991 | 6 — false-belief + kill-switch remediation | pending | 3983 | all §9 sites corrected; kill-switches decided + documented in OPERATIONS.md; **amended at decompose to add §9 item 9** (escalation-watcher SKILL.md's inverse-differential incident note) |
-| 3992 | 8 — damage audit (scope sign-off first) | **scoped** — Deliverable 1 is `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md`, with the frozen roster `population.json` from `scripts/audit_resume_charter_breaches.py`. Deliverable 2 continues as 14162 (human sign-off) → 14164 (the audit). | 3986 | scoping proposal → human sign-off → audit. *(The "~30 recent breaches" were measured on 2026-08-10; the proposal's window is the 14 days ending at Fix A: 14 breached rotations, 46 unchartered post-resume calls.)* |
+| 3992 | 8 — damage audit (scope sign-off first) | **scoped** — Deliverable 1 is `docs/resume-charter-breach-audit-2026-12/scoping-proposal.md`, with the frozen roster `population.json` from `scripts/audit_resume_charter_breaches.py`. Deliverable 2 continues as 14162 (human sign-off) → 14164 (the audit). **Audited** (14164): results in `docs/resume-charter-breach-audit-2026-12/investigation.md`. Tier A 46 → 4 harmful (3 still in effect: the reify 5632 merge's unreviewed tail and two misleading memories), 42 harmless. Tier B triggered: 125 harmless, plus 1 harmful close no longer in effect (corrected by the same rotation and handed to dark_factory task 3180). The tail-walk rule fired, so July 2026 is filed as a follow-up. | 3986 | scoping proposal → human sign-off → audit. *(The "~30 recent breaches" were measured on 2026-08-10; the proposal's window is the 14 days ending at Fix A: 14 breached rotations, 46 unchartered post-resume calls.)* |
 | 3993 | (defence-in-depth) deny `Skill` to watcher-auto | pending | — | `Skill` in `_WATCHER_DISALLOWED_TOOLS` + test |
 | 3994 | (defence-in-depth) lease ownership checks | pending | — | `lease-release`/`heartbeat` enforce holder-only mutation via `--slug`; contention message legible. *(Task 4248 later moved the slug into the CLI — `--slug` is now derived, not required; the ownership check is unchanged.)* |
 
@@ -517,6 +521,17 @@ does not exist today (corrected under η's Amendment finding 1).
    > through `shared/src/shared/cli_invoke.py:1142`. Verified this
    > session. This also settles δ's own §12 INV-1 line in the strong
    > direction rather than the "structured sentinel" one.
+
+   **DECIDED in δ (task 4000): output_schema with a required exit_reason
+   enum** (`drained` / `escalation_limit` / `time_limit` /
+   `rearm_stopped`), defined once at
+   `orchestrator/src/orchestrator/watcher_rotation_exit.py::WATCHER_EXIT_SCHEMA`.
+   The supervisor honours `drained` only when its own actionable-L1 read
+   corroborates it (INV-3). A claim contradicted by an L1 actionable both
+   at launch and after the exit files the `watcher_drained_claim_disputed`
+   born-at-L2; one that only became actionable after launch is a late
+   arrival, relaunched at once. Honoured drained exits, late arrivals
+   included, carry their own `watcher_drained_exit_storm` rate alarm (INV-4).
 4. **ε mechanism split** — how much of the quiet-project saving δ
    already captures; ε's description directs re-measuring after δ lands
    before adding config. Decide in ε.

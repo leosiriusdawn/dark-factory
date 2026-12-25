@@ -18,6 +18,7 @@ from typing import Final, TypeAlias
 from shared.junit_cases import is_pytest_timeout_message
 from shared.psi import parse_pressure_totals, read_pressure
 
+from orchestrator.offline_lane_nextest import is_nextest_timeout
 from orchestrator.offline_lane_records import RunRecord, WindowPressure
 
 STARVED_CPU_SOME_PERCENT: Final = 30.0
@@ -89,8 +90,15 @@ def starved(pressure: WindowPressure | None) -> bool:
 
 
 def is_harness_timeout(first_line: str) -> bool:
-    """Whether a failure's first line is a test-harness wall-clock bound firing, not a product timeout."""
-    return is_pytest_timeout_message(first_line) or _HARNESS_TIMEOUT_EXCEPTION.match(first_line) is not None
+    """Whether a failure's first line is a test-harness wall-clock bound firing, not a product timeout.
+
+    The numeric leg's bound is cargo-nextest's per-test terminate-after, its ``TIMEOUT`` status line.
+    """
+    return (
+        is_pytest_timeout_message(first_line)
+        or is_nextest_timeout(first_line)
+        or _HARNESS_TIMEOUT_EXCEPTION.match(first_line) is not None
+    )
 
 
 def _failure_lines(run: RunRecord, node: str) -> list[str]:

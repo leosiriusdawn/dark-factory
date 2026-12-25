@@ -226,7 +226,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "key=['\"]suggestion_hash['\"]"
-          paths: ["fused-memory/src/fused_memory/middleware/task_interceptor.py"]
+          paths: ["fused-memory/src/fused_memory/middleware/r4_idempotency.py"]
           expect: present
       - name: "unavailable-streams-census"
         binding: "capability→producer — ζ adds PoolWithheld.unavailable_streams in α's curator_types.py"

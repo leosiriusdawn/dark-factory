@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import DebuggerAttempt, ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.lane_lifecycle import LaneState
 from orchestrator.queued_work_view import QueuedWorkView
@@ -174,16 +174,21 @@ class _StartedFallbackCache:
 
 
 def _count_iterations(artifacts: TaskArtifacts) -> int:
-    """Number of entries in ``iterations.jsonl``; a corrupted line is a read
-    failure, not an entry to skip, so the count can never undercount silently.
+    """Number of agent rounds in ``iterations.jsonl``: its implementer and
+    debugger entries (``ImplementerIteration``, ``DebuggerAttempt``).
+
+    The orchestrator's own bookkeeping lines (rebases, re-derives, judge
+    early exits, execute skips, amendments) and lines an agent appended by
+    hand are not loops. A corrupted line is a read failure, not an entry to
+    skip, so the count can never undercount silently.
     """
-    entries, corrupted = artifacts.read_iteration_log()
+    entries, corrupted = artifacts.read_iteration_entries()
     if corrupted:
         raise ValueError(
             f'iterations.jsonl: {len(corrupted)} of {len(entries) + len(corrupted)} lines '
             f'are not valid JSON (first: {corrupted[0][:60]!r})'
         )
-    return len(entries)
+    return sum(isinstance(e, ImplementerIteration | DebuggerAttempt) for e in entries)
 
 
 def _read_task_entry(

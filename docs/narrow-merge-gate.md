@@ -42,6 +42,19 @@ file.
   - Direct-to-main docs commits ended when migration task 8260 landed: docs
     reach main through the merge queue, and a direct commit is for a red-main
     fix only (CLAUDE.md §"Working in the main checkout").
+- **Amended 2026-12-21 (task 14035; Leo's ruling 2026-12-14).** A docs-lane
+  request rides the code pipeline while it is busy: a chain link or batch
+  member, verified by the full gate on any leased host. Only a docs request
+  picked while the lane is idle lands inline on the docs gate (see
+  [The docs merge lane](#the-docs-merge-lane-task-10996)).
+- **Amended 2026-12-14/landed (task 14033; Leo's ruling 2026-12-14).** A narrow
+  decision runs on the host its verify leased, remote included. The plan rides
+  the wire spec, and a remote verdict counts only with per-command evidence of
+  the plan it was sent. That evidence replaces the local-only rule that guarded
+  incident 966f23a6 (see
+  [Where it sits in the merge lane](#where-it-sits-in-the-merge-lane)). The
+  idle docs landing takes the fastest free host instead of waiting for local,
+  and the task-6661 docs-delta check runs on the host the parked head holds.
 
 ## The two classes
 
@@ -190,20 +203,64 @@ ruff and pyright read `# noqa`.
   (`orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._merge_gate_decision`).
   Only the lane's in-flight verify offers it a base:
   `orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._launch`
-  passes `narrow_gate_base=item.base_sha`. A history-leg re-verify, and any
-  caller whose tree is not one merge onto a base, keeps the full gate.
-- **Execution.** A narrow decision always runs on the local host. The wire spec
-  carries no narrow plan, so a remote could never be the sole narrow verdict,
-  which was the incident 966f23a6 shape. It runs through
+  passes `narrow_gate_base=item.base_sha`. It offers none to a docs-lane
+  request (`inflight_verify.py::_narrow_gate_base`, task 14035): a docs
+  request in the pipeline rides the full gate. A history-leg re-verify, and
+  any caller whose tree is not one merge onto a base, keeps the full gate.
+- **Execution.** A narrow decision runs on the host its verify leased (task
+  14033). On the local host it runs through
   `verify.py::run_scoped_verification(narrow_gate=...)`, the same
   plan-to-execution bridge, verify-result cache and archive as any merge
-  verify. `orchestrator/src/orchestrator/verify_runner.py::LocalRunner` skips its
-  unscoped typecheck on a narrow verdict. At the merge role a narrow plan runs
-  ahead of the `merge_verify_workspace` override in
-  `verify.py::_run_scoped_verification_body`: that override guards against a
-  heuristic file-scoping, while a narrow decision is an explicit,
-  evidence-checked ruling. A full or absent decision leaves the override as it
-  was.
+  verify. A remote runs the same bridge on its own checkout:
+  - **The wire.** `orchestrator/src/orchestrator/narrow_gate_wire.py::NarrowGateWire`
+    rides `verify_runner.py::MergeVerifySpec.narrow_gate`. It carries the
+    resolution, the structured plan (a lossless codec of its own, because
+    `VerifyPlan.to_dict` drops a command's `tool_version`), the changed paths,
+    and the dispatcher's registry entries that the plan executes. A docs-only
+    task's spec carries no module commands of its own, so without those entries
+    the remote would find no command and silently run the full gate.
+  - **The remote's own check.** `verify_runner.py::run_merge_verify_on_worktree`
+    installs the wire's entries as the host's registry. Before running, it
+    checks with `orchestrator/src/orchestrator/narrow_gate_evidence.py::worktree_miss`
+    that its checkout's HEAD is the merge sha and that every planned target is
+    on disk. This is incident 83336a32's check, applied by the host that runs
+    the plan. On a miss it answers a verdict that carries no narrow gate.
+  - **The dispatcher's refusal.** `narrow_gate_evidence.py::remote_verdict_miss`
+    accepts the returned verdict only when it ran the resolution and plan it was
+    sent (plan identity, either colour). A pass must also carry a green unit per
+    planned command, and junit rows showing an executed case for each pytest
+    test leg that ran rather than replayed. A miss makes
+    `verify_runner.py::RemoteRunner.run_merge_verify` raise
+    `RunnerUnavailable(kind='no_verdict')` before any cache settlement. The
+    caller benches the host, then re-dispatches the verify or re-runs it on
+    local. An unevidenced verdict is never landed. Known residual: not every
+    miss is a host fault (a pytest leg that wrote no junit, a red produced
+    before the narrow gate attached its plan), yet every miss benches the host
+    under the same `no_verdict` kind as a host that answered nothing. A
+    systematic miss therefore benches each healthy remote in turn, and the
+    reprobe re-admits it only for the next miss to bench it again.
+  - **The size limit.** The spec travels as one shell-quoted argument of the
+    remote command, capped at `MAX_ARG_STRLEN`. Only the shipped cache view is
+    trimmed to fit. A narrow decision whose spec does not leave room for the
+    command wrapper and a minimal view
+    (`verify_runner.py::merge_spec_fits_one_remote_argument`) verifies on the
+    local host instead, with a warning; its `merge_gate_resolution` row names
+    `runner: local`. A dark_factory docs-only spec measured about 86 KB of the
+    128 KiB argument on 2026-12-23.
+  - **No remote cross-check.** The task-2822 cross-check re-runs a remote green
+    full gate on local. A narrow pass is not whole-tree evidence (see
+    [below](#a-narrow-pass-is-not-whole-tree-evidence)), so there is no full
+    suite to compare against. The per-command evidence above is what makes a
+    remote narrow verdict trustworthy.
+  - **The runner.** On either host,
+    `orchestrator/src/orchestrator/verify_runner.py::LocalRunner` skips its
+    unscoped typecheck on a narrow verdict.
+  - **The workspace override.** At the merge role a narrow plan runs
+    ahead of the `merge_verify_workspace` override in
+    `verify.py::_run_scoped_verification_body`: that override guards against a
+    heuristic file-scoping, while a narrow decision is an explicit,
+    evidence-checked ruling. A full or absent decision leaves the override as
+    it was.
 - **The screen.** The merge pre-verify screen (task 7919,
   `orchestrator/src/orchestrator/merge_lane/screen.py`, manifest
   `scripts/merge_screen.yaml`) still runs at the merger site before the
@@ -224,14 +281,18 @@ ruff and pyright read `# noqa`.
     (`narrow_gate_plan.py::planned_commands`), or null on the full gate. The
     verify-result cache may replay a unit rather than run its command;
   - whether it passed;
-  - `base_sha` and `merge_sha`.
+  - `base_sha` and `merge_sha`;
+  - `runner`, the host whose verdict it is: a remote's name, or `local`.
 
 ## What stays on the full gate by construction
 
 - **Evidence absence.** Both incidents behind task 2883 are on the full gate
   by construction:
-  - 966f23a6: a remote trivial pass was the sole verdict. Narrow decisions run
-    only on the local host.
+  - 966f23a6: a remote trivial pass was the sole verdict. A remote narrow
+    verdict now counts only with `narrow_gate_evidence.py::remote_verdict_miss`'s
+    evidence: the plan it was sent, a green unit per planned command, and
+    executed junit cases for each pytest test leg that ran. Anything less is
+    `RunnerUnavailable(kind='no_verdict')`, never a pass (task 14033).
   - 83336a32: a 0 ms local pass after a worktree was clobbered (ENOENT).
     `narrow_merge_gate_decision` requires the worktree's HEAD to be
     `merge_sha`, and every present changed path and every registered module's
@@ -255,12 +316,19 @@ for a narrow one. Every pass-tail consumer reads that one predicate:
   `TRIVIAL_PASS_MAIN_RED_REASON_PREFIX` and names the resolution, from
   `verify.py::VerifyResult.partial_evidence_label`.
 - **The remote cross-check** (`::_PostMergeVerify._cross_check_remote`). There
-  is no full suite to cross-check.
+  is no full suite to cross-check. This is unchanged now that a narrow verdict
+  can come from a remote (task 14033): per-command evidence, not a cross-check,
+  is what such a verdict must carry.
 - **Baseline seeding** (`::_PostMergeVerify._seed_main_baseline`). A partial run
   never records `merge_sha` as green.
 - **The shadow's warm map** (`on_result`). A narrow land stays map-less, so it
   remains in the population whose cold leg
   (`orchestrator/src/orchestrator/merge_lane/shadow.py`) runs the complete suite.
+- **Amended 2026-12-23 (task 12439).** A pass over a known-red main is not
+  withheld for a red the known-red book owns, and a pass over a known red or a
+  subset pass is never withheld. `verify.py::VerifyResult.ran_a_suite` is what
+  `on_result` and the cross-check read; `is_whole_tree_evidence` now gates only
+  baseline seeding.
 
 ## Trains and queue order
 
@@ -310,47 +378,68 @@ lanes in pick order, high, docs, normal.
     request into the docs lane only when intake found it docs-only and the lane
     has not returned it; any other move into docs is refused as
     `not_docs_only`.
-- **The landing.** A docs-lane request never joins the speculative chain:
-  nothing is stacked on it, and it is stacked on nothing.
-  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
-  does four things:
-  - it leases the local verify host, waiting for it when a code verify holds it
-    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
-    A narrow gate always runs on the local host, so this is the slot its checks
-    occupy: it never runs beside a local code verify, and no remote is held idle
-    while the checks run locally. A remote that frees during the wait stays free
-    for code verifies. While it waits, `get_merge_queue` shows the request as
-    `awaiting_host`;
-  - it merges onto the main tip;
-  - it decides the gate on that real merge with
-    `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
-    docs decision runs the docs command set, recorded on the
-    `merge_gate_resolution` row with `decided_by='docs_lane'`;
-  - it lands through its own CAS loop. When main moves under it, the docs gate
-    is decided again on the rebased tree against the new main tip, as a fresh
-    docs-lane merge onto that tip would be, and a docs decision re-runs the docs
-    checks there.
+- **The landing: two routes.** The busy/idle rule,
+  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::docs_route`, is
+  checked once, when the merger picks the request. Another request in flight,
+  or a high or normal request waiting in an unhalted lane, means PIPELINE;
+  otherwise INLINE.
+  - **PIPELINE (the pipeline is busy, task 14035).** The request takes the
+    ordinary speculative path: it is merged onto the speculative tip or main,
+    and it is a chain link or batch member like any code request
+    (`worker.py::SpeculativeMergeWorker.chain_snapshot` takes it as a
+    candidate). Its chain is verified by the full gate on whatever host it
+    leased: the in-flight verify offers a docs-lane request no narrow base.
+    It lands in pipeline order. A batch treats a docs member as a normal
+    member, with no docs defect rate of its own, and a red batch's culprit
+    scan or its no-scan fallback treats it like any member.
+  - **INLINE (the lane is idle).** The request never joins the speculative
+    chain: nothing is stacked on it, and it is stacked on nothing.
+    `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
+    does four things:
+    - it leases the fastest free host by `verify_host_policy`
+      (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire`),
+      and waits for the local host only when no host is free
+      (`HostAllocator.acquire_local_when_free`). Its docs checks run on the
+      host it holds, a remote included (task 14033). While it waits,
+      `get_merge_queue` shows the request as `awaiting_host`. A remote that
+      gives no usable verdict (`RunnerUnavailable`) is quarantine-released and
+      benched, and the landing re-runs the checks on local once, as a train
+      falls back, though the landing waits for the local slot rather than
+      running unleased
+      (`orchestrator/src/orchestrator/merge_lane/docs_landing.py::_LandingHost`);
+    - it merges onto the main tip;
+    - it decides the gate on that real merge with
+      `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
+      docs decision runs the docs command set, recorded on the
+      `merge_gate_resolution` row with `decided_by='docs_lane'`;
+    - it lands through its own CAS loop. When main moves under it, the docs
+      gate is decided again on the rebased tree against the new main tip, as a
+      fresh docs-lane merge onto that tip would be, and a docs decision re-runs
+      the docs checks there.
 
-  A raise or a cancel after the merge still removes the merge worktree.
-- **The cost to the merger.** The whole landing runs on the merger coroutine,
-  as a train's does: the wait for the local host (up to one code verify), the
-  merge, the docs checks and the CAS. Until it ends the merger picks nothing
-  else, not even a high-lane request, and builds no code merge ahead, so a host
-  that frees meanwhile serves only merges already built. A run of docs requests
-  lands one at a time. Docs requests are not rare: from 2026-12-04 to
-  2026-12-14 the docs lane landed about 12.5 a week. Its 25 `docs_gate`
-  verifies all ran on the local host, with a median of 74 minutes (34 to 151),
-  and 25.2 h of their 31.7 h of gate time went to the `scripts` and
-  `tests/scripts` runs, which ran serially until task 14032 kept their xdist
-  flags. How long a landing holds the merger after that fix is still to be
-  measured (task 12601). Moving the host wait off the merger is follow-up work,
-  for when `merge_heartbeat` occupancy shows the idle slot time is material.
-- **Overtaking.** A docs-lane request may therefore land ahead of code requests
-  dispatched before it. To each of them the landing is one more move of main,
-  which their re-verify gate meets as it meets any other. Where that gate
-  would run the full gate, its docs-class arm below (task 6661) runs only the
-  docs checks. Code requests still advance main in dispatch order among
-  themselves.
+    A raise or a cancel after the merge still removes the merge worktree. An
+    inline landing that has started finishes even if code arrives meanwhile.
+- **The cost to the merger.** Only an inline landing holds the merger: the
+  host lease, the merge, the docs checks and the CAS run on the merger
+  coroutine, as a train's do. Since task 14033 the lease waits only when every
+  host is busy, which is rare because the route starts only on an idle lane. It is taken only when nothing is in
+  flight and no high or normal request waits in an unhalted lane, so no code
+  waits behind it at the pick. Other docs-lane requests may wait behind it, and
+  so may code held in a halted lane; code submitted during it waits until it
+  ends. A rider costs the merger no more than a code request. Task 12601
+  measured this on 2026-12-24 and found it not material: since task 14035, a
+  docs request picked with work waiting rides the pipeline, so an inline
+  landing delays only code submitted while it runs (the measurement is in that
+  task's commit). So the inline landing stays on the merger coroutine, which
+  the "Halts" and "Overtaking" bullets rely on.
+- **Overtaking.** Neither route overtakes lane code. A rider lands in
+  pipeline order. An inline landing starts only when no lane request is in
+  flight, and the merger runs it itself, so no lane code is built or dispatched
+  while it runs. Main moves under an in-flight code request only from outside
+  the lane, for example a red-main commit; its re-verify gate meets that move
+  as it meets any other, and where that gate would run the full gate on a
+  docs-only move, its docs-class arm below (task 6661) runs only the docs
+  checks.
 - **Failing closed.** A decision other than docs on the request's own change,
   at the merge or on the rebased tree against the new main tip, returns the
   request to the normal lane at its original age. A main moved by code does not
@@ -358,24 +447,29 @@ lanes in pick order, high, docs, normal.
   the new tip. One
   `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
   `reason` and `path`. `merge_relane` will not move a returned request back
-  into the docs lane.
+  into the docs lane. This applies to the inline route. A rider is not
+  re-classified: the full gate is its safety.
 - **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
   and the docs lane stays empty. A journal-restored docs-lane request is placed
   in the normal lane.
-- **Halts.** The operator halt and the restart drain's admission halt hold a
-  docs landing at three points: once its host slot is granted, before each
+- **Halts.** The operator halt and the restart drain's admission halt hold an
+  inline docs landing at three points: once its host slot is granted, before each
   docs verify, and before each advance of main. A held request goes back to
   the docs lane and main does not move. A docs verify already running is not
   killed: its result is discarded at the next point. One window stays open.
   In-process advances of main take turns
   (`orchestrator/src/orchestrator/git_ops.py::GitOps.advance_main`), so the
-  last halt check can pass while the docs advance waits for a code request's
-  advance to finish. A halt that arrives in that wait does not stop the docs
-  advance, and neither does a WIP halt raised by the code request's advance.
-  The window is one advance of main long.
+  last halt check can pass while the docs advance waits for another advance
+  to finish. A halt that arrives in that wait does not stop the docs advance.
+  Since task 14035 the inline route starts only with no lane request in
+  flight, and the merger builds nothing while it runs, so no lane code
+  request's advance can be the one it waits for: the window stays open only
+  for an in-process advance from outside the pipeline. It is one advance of
+  main long. A rider follows the pipeline's halts like any code request.
 - **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
   the `merge_heartbeat` head of line, `get_merge_queue` entries and
-  `merge_status`'s live answer.
+  `merge_status`'s live answer. `merge_dequeued` records the route as
+  `docs_route` (`inline` or `pipeline`; null off the docs lane).
 
 The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
@@ -418,12 +512,15 @@ stacked on it.
     or a changed path or a registered module's test file is missing from disk;
   - a 2838 glob or reify's guard forces the full gate;
   - the command set is empty, or the decision faults.
-- **Inline, on the local host.** The docs checks run inside the parked gate,
-  through `orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher.gate_inline_verify`
+- **Inline, on the head's held host.** The docs checks run inside the parked
+  gate, through `orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher.gate_inline_verify`
   and `post_merge_verify.py::run_post_merge_verify(decided_gate=...)`, never as
-  a `ReverifyDispatch`, so no successor is torn down. Like every narrow
-  decision they run on the local host. A pass clears as
-  `GateClearance.docs_delta`. A red check is an ordinary failed re-verify.
+  a `ReverifyDispatch`, so no successor is torn down. The parked head keeps its
+  lease through the gate, and the check runs on that host, a remote included
+  (dispatch facts `gate_on_head_host`, task 14033). A remote that gives no
+  usable verdict is benched by name and the check re-runs on local, unleased;
+  finalize still releases the head's lease. A history leg runs on local, as
+  before. A pass clears as `GateClearance.docs_delta`. A red check is an ordinary failed re-verify.
   Trains run the same arm inline.
 - **The records.** The `merge_reverify_gate` row is written before the check
   runs. A docs-class row carries `reason: docs_delta`, `reverify: true`,
@@ -478,11 +575,20 @@ stacked on it.
 ## Accepted residual risk
 
 Docstrings count as comments, although `__doc__` is visible at runtime: MCP tool
-descriptions and argparse help are built from it. A comments-only merge can
-therefore change runtime text without any runtime test in the narrow set. The
-backstops are:
+descriptions and argparse help are built from it. The modules each MCP server
+serves its tool descriptions and instructions from are registered in
+`orchestrator/src/orchestrator/verify_artifact_consumers.py::BEHAVIOURAL_ARTIFACTS`,
+with that server's description-budget test as consumer. A comments-only change
+to one therefore runs that test, both in the narrow set and at the task leg
+(task 14408). What stays residual is argparse help, and any other test that
+pins a docstring's wording: a comments-only merge can change that text without
+the test that reads it in the narrow set. The backstops are:
 
-- the task-role verify the branch already passed;
+- the task-role verify the branch already passed. It runs only the touched
+  tests, the guard family and the registered consumers, not the importers:
+  task 10001's docstring-only change to fused-memory `tools.py` passed both
+  its task-role verify and `comments_gate` while overrunning its description
+  budget, and main stayed red until task 14405 shortened it;
 - the whole-tree guard family in the narrow set;
 - the main-tip sweep;
 - the shadow's cold leg over map-less lands.

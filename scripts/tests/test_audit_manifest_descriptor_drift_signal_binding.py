@@ -9,7 +9,6 @@ import json
 import pytest
 from audit_manifest_descriptor_drift import (
     _SIGNAL_BINDING_CAVEAT,
-    EXIT_DRIFT,
     StaleSignalBinding,
     _is_dirty,
     audit_project,
@@ -429,5 +428,5 @@ def test_main_exit_1_when_a_stale_signal_binding_is_the_only_issue(
 
     result = run_cli("--project-root", str(root))
 
-    assert result.returncode == EXIT_DRIFT, result.stdout
+    assert result.returncode == 1, result.stdout
     assert len(_row6_lines(result.stdout, label="zeta")) == 1

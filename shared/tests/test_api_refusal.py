@@ -24,14 +24,8 @@ import json
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    SubprocessResult,
-    build_failure_message,
-    classify_agent_failure,
-    parse_claude_output,
-)
+from shared.agent_failure import AgentFailureKind, build_failure_message, classify_agent_failure
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.invocation_outcome import CapHit, Failure, NearCap, classify_invocation
 
 SONNET_5_REFUSAL_TEXT = (

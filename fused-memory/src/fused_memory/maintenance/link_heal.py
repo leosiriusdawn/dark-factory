@@ -6,8 +6,8 @@ holds rows 0-5, and :data:`_VERDICT_TABLE` plus the half-link children guard in
 :func:`_verdict_row` hold the rest. Row 0 detaches an orchestrator completion
 record linked as a child. The orchestrator writes no link key, so triage
 stamped such a record's contest too, which is why row 0 outranks row 2. The
-kinds and the contested key are imported from ``server/grouped_read.py`` and
-never respelled.
+kinds are imported from ``memory_metadata.py`` and the contested key from
+``server/grouped_read.py``, never respelled.
 
 Row 2 protects a hand-declared contest only; a contest stamped by write triage
 (``TRIAGE_CONTESTED_METADATA_KEY``) is adjudicated and healed by detach only
@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from pathlib import Path
@@ -39,16 +39,14 @@ from fused_memory.maintenance.link_heal_store import (
     StoreReadFailed,
 )
 from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    CHILD_KINDS,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
     TRIAGE_CONTESTED_METADATA_KEY,
     is_orchestrator_completion_record,
 )
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CHILD_KINDS,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 KIND_KEY = 'kind'
 PEER_KIND = 'peer'
@@ -669,6 +667,10 @@ class RunCounts:
     calibration: a policy refusal, not a failure, so it leaves a run complete.
     ``superseded`` counts the pending heals a plan run retired because its own
     ruling on their link, at the texts they rest on, no longer plans them.
+    ``left_out_of_scope`` counts, by project, the pending heals of an apply run's
+    source in projects outside its scope: the scope at work, so a run stays complete.
+    ``left_dry_run_only`` counts, by project, the in-scope pending heals an
+    unattended apply left because only a ``--dry-run`` stands behind them; also policy.
     """
 
     links_total: int = 0
@@ -706,11 +708,12 @@ class RunCounts:
     caps_bit: tuple[str, ...] = ()
     stopped_by: str | None = None
     approved_plan_sha256: str | None = None
+    left_out_of_scope: Mapping[str, int] = field(default_factory=dict)
+    left_dry_run_only: Mapping[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, 'planned_by_action', MappingProxyType(dict(self.planned_by_action)),
-        )
+        for name in ('planned_by_action', 'left_out_of_scope', 'left_dry_run_only'):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         object.__setattr__(self, 'would_escape', tuple(self.would_escape))
         object.__setattr__(
             self, 'escaped', tuple(MappingProxyType(dict(entry)) for entry in self.escaped),
@@ -732,6 +735,8 @@ class RunCounts:
     def as_json(self) -> dict[str, Any]:
         document: dict[str, Any] = {item.name: getattr(self, item.name) for item in fields(self)}
         document['planned_by_action'] = dict(self.planned_by_action)
+        document['left_out_of_scope'] = dict(self.left_out_of_scope)
+        document['left_dry_run_only'] = dict(self.left_dry_run_only)
         document['would_escape'] = list(self.would_escape)
         document['escaped'] = [dict(entry) for entry in self.escaped]
         document['caps_bit'] = list(self.caps_bit)
@@ -854,9 +859,12 @@ async def read_links(
     created_in: CreatedWindow | None = None,
     *,
     presence_projects: Sequence[str] = (),
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> LinkReads:
     """Every live link of *projects*, only those whose child *created_in* admits
-    when it is given.
+    when it is given, then the children *revisit* names for each project, whatever
+    *created_in* says. Each child is read once; one that is no longer a link reads
+    as nothing, as a census child does.
 
     A parent missing from its child's project is looked for in *projects* and in
     *presence_projects*, so a subset run still reads a parent hosted elsewhere as
@@ -866,7 +874,8 @@ async def read_links(
     states: list[LinkState] = []
     unread: list[tuple[str, str]] = []
     for project_id in projects:
-        for child_id in await census.linked_ids(project_id, created_in):
+        census_ids = await census.linked_ids(project_id, created_in)
+        for child_id in dict.fromkeys((*census_ids, *revisit.get(project_id, ()))):
             try:
                 state = await read_link_state(store, project_id, child_id, universe)
             except StoreReadFailed:

@@ -40,10 +40,12 @@ from _stage1_report_fixtures import (
     child,
     child_read,
     commit_home_switch_guard,
+    memo_beside,
     observed_load,
     observed_pass,
     observed_test,
     path_access,
+    spent_budget,
 )
 from click.testing import CliRunner, Result
 from df_access_classes import Row
@@ -71,7 +73,7 @@ from orchestrator.verify_cache.defect_filing import (
     run_record_path,
 )
 from orchestrator.verify_cache.graph_parts import graph_parts_db_path
-from orchestrator.verify_cache.keyed_pairs import keyed_directory
+from orchestrator.verify_cache.keyed_pairs import keyed_directory, report_directory
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.landing_places import landings_path
 from orchestrator.verify_cache.observation_store import (
@@ -84,12 +86,14 @@ from orchestrator.verify_cache.observation_store import (
 )
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
 from orchestrator.verify_cache.registry import Registry, registry_db_path
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.capstone_anchor import (
     ANCHOR_AFTER_LIVE,
     CONFIG_FILE,
     NoAnchor,
 )
+from orchestrator.verify_cache.stage1.flagged_seconds import FLAGGED_SECONDS_DIRNAME
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 from orchestrator.verify_cache.stage1.keying_run import KeyingLimits, KeyingProgress
 from orchestrator.verify_cache.stage1.observing_cost import LOWER_BOUND, OBSERVING_COST_HEADING
@@ -147,6 +151,7 @@ from orchestrator.verify_cache.stage1_report_limits import (
     KEY_FILES_PER_MODULE_DEFAULT,
     KEY_UNITS_PER_RUN_DEFAULT,
     LANDINGS_PER_RUN_DEFAULT,
+    LANE_BOUND_SHARE,
 )
 from orchestrator.verify_cache.stage1_states import STATE_TEXT, SectionState, Unproduced
 from orchestrator.verify_evidence import UnitTier
@@ -223,7 +228,7 @@ def _main_ref(layout: Layout) -> str:
     return git(layout.checkout, 'symbolic-ref', '--short', 'HEAD')
 
 
-def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
+def _inputs(layout: Layout, url: str, *, now: datetime = NOW, budget: RunBudget | None = None) -> ReportInputs:
     return ReportInputs(
         tree=layout.lane,
         store=layout.store,
@@ -234,6 +239,7 @@ def _inputs(layout: Layout, url: str, *, now: datetime = NOW) -> ReportInputs:
         home=layout.home,
         runs_db=runs_db_of(layout.checkout),
         main_ref=_main_ref(layout),
+        budget=budget or RunBudget.unbounded(),
     )
 
 
@@ -354,6 +360,22 @@ class TestStates:
         assert any(str(path) in line for line in lines)
         assert fake.calls() == ()
 
+    async def test_a_budget_spent_before_the_tables_pass_is_read_exits_1_says_so_and_files_nothing(
+        self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T),)}))
+        budget = spent_budget()
+        status = await run_report(_inputs(layout, server_url, budget=budget))
+        lines = capsys.readouterr().out.splitlines()
+        assert status == EXIT_COULD_NOT_READ
+        ran_out = budget.ran_out('')
+        heading = next(index for index, line in enumerate(lines) if STATE_TEXT[SectionState.COULD_NOT_READ] in line)
+        assert any(ran_out in line for line in lines[heading + 1:]), lines
+        record = _last_run(layout)
+        assert any(ran_out in reason for reason in record['read']['failure'])
+        assert record['filing']['kind'] == 'not attempted'
+        assert fake.calls() == ()
+
     async def test_an_older_pass_s_unreadable_flagged_module_prints_its_seconds_unknown_exits_0_and_files(
         self, layout: Layout, server_url: str, fake: FakeTaskServer, capsys: pytest.CaptureFixture[str],
     ) -> None:
@@ -372,6 +394,21 @@ class TestStates:
         [unknown] = read['unknown_seconds']
         assert unknown['tests'] == [f'{MODULE}: {T2}']
         assert str(path) in unknown['reason']
+
+    async def test_a_flagged_seconds_memo_that_cannot_be_kept_is_named_under_table_3_and_exits_0(
+        self, layout: Layout, server_url: str, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        flags = Flags(failed_only_observed=frozenset({TestRef(MODULE, T2)}))
+        observed_pass(layout.store, PassSpec(observations={MODULE: (observed_test(T2),)}, flags=flags))
+        newer = PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: (observed_test(T),)})
+        observed_pass(layout.store, newer)
+        blocked = report_directory(layout.checkout) / FLAGGED_SECONDS_DIRNAME
+        blocked.parent.mkdir(parents=True, exist_ok=True)
+        blocked.write_text('a regular file where the memo directory belongs\n')
+        status, lines = await _report(layout, server_url, capsys)
+        assert status == 0
+        table_3 = _section(lines, 'Table 3')
+        assert any('flagged-seconds memo not kept' in line and str(blocked) in line for line in table_3), lines
 
 
 def _write_test_file(layout: Layout) -> None:
@@ -444,13 +481,15 @@ class TestRows:
         added: list[weakref.ref[object]] = []
         released: list[bool] = []
 
-        def watching_read(store: ObservationStore, each_module: Callable[[ModuleObservations], None]) -> StoreRead:
+        def watching_read(
+            store: ObservationStore, each_module: Callable[[ModuleObservations], None], **options: Any,
+        ) -> StoreRead:
             def watched(module: ModuleObservations) -> None:
                 each_module(module)
                 added.append(weakref.ref(module))
                 added.extend(weakref.ref(observed) for observed in module.files)
 
-            read = read_store(store, watched)
+            read = read_store(store, watched, **options)
             gc.collect()
             released.append(all(ref() is None for ref in added))
             return read
@@ -945,7 +984,9 @@ class TestRunRecord:
             PassSpec(started_at=STARTED + timedelta(hours=1), observations={MODULE: ()}, incomplete=frozenset({MODULE})),
         )
         inputs = _inputs(layout, 'http://127.0.0.1:1')
-        read = read_store(layout.store, lambda module: None)
+        read = read_store(
+            layout.store, lambda module: None, memo=memo_beside(layout.store), budget=RunBudget.unbounded(),
+        )
         assert isinstance(read, ReadPasses)
         figures = await asyncio.to_thread(
             measure_figures,
@@ -1012,7 +1053,7 @@ class TestRunRecord:
         incomplete = observed_pass(
             layout.store, PassSpec(observations={MODULE: (observed_test(T),)}, incomplete=frozenset({MODULE})),
         )
-        summary = ReadSummary.of(read_store(layout.store, lambda module: None))
+        summary = ReadSummary.of(read_store(layout.store, lambda module: None, memo=memo_beside(layout.store), budget=RunBudget.unbounded()))
         assert summary.tables_pass is None
         assert summary.to_json() == {
             'passes': [{'directory': str(incomplete), 'head': HEAD, 'started_at': STARTED.isoformat(), 'usable': False}],
@@ -1313,6 +1354,20 @@ class TestCli:
     def _invoke(self, config_path: Path, *options: str) -> Result:
         return CliRunner().invoke(main, ['verify-cache', 'report', '--config', str(config_path), *options])
 
+    def _reached_inputs(self, config_path: Path, monkeypatch: pytest.MonkeyPatch, *options: str) -> ReportInputs:
+        """The ReportInputs the command hands run_report, which is replaced so that nothing runs."""
+        reached: list[ReportInputs] = []
+
+        async def capturing(inputs: ReportInputs) -> int:
+            reached.append(inputs)
+            return 0
+
+        monkeypatch.setattr(stage1_report, 'run_report', capturing)
+        result = self._invoke(config_path, *options)
+        assert result.exit_code == 0, result.output
+        [inputs] = reached
+        return inputs
+
     def test_an_empty_store_exits_0_and_says_no_producer_has_written(self, config_path: Path) -> None:
         result = self._invoke(config_path)
         assert result.exit_code == 0, result.output
@@ -1382,19 +1437,23 @@ class TestCli:
         self, layout: Layout, config_path: Path, monkeypatch: pytest.MonkeyPatch,
         options: tuple[str, ...], limits: KeyingLimits,
     ) -> None:
-        reached: list[ReportInputs] = []
-
-        async def capturing(inputs: ReportInputs) -> int:
-            reached.append(inputs)
-            return 0
-
-        monkeypatch.setattr(stage1_report, 'run_report', capturing)
-        result = self._invoke(config_path, *options)
-        assert result.exit_code == 0, result.output
-        [inputs] = reached
+        inputs = self._reached_inputs(config_path, monkeypatch, *options)
         assert inputs.keying == limits
         assert inputs.runs_db == runs_db_of(layout.checkout)
         assert inputs.main_ref == _main_ref(layout)
+
+    def test_the_run_s_budget_ends_its_share_of_the_lane_s_bound_after_it_starts(
+        self, config_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        bound = 4000.0
+        config = yaml.safe_load(config_path.read_text())
+        config['git']['offline_lane_run_timeout_secs'] = bound
+        config_path.write_text(yaml.safe_dump(config))
+
+        inputs = self._reached_inputs(config_path, monkeypatch)
+
+        assert inputs.budget.deadline is not None
+        assert inputs.budget.deadline - inputs.now == timedelta(seconds=LANE_BOUND_SHARE * bound)
 
     @pytest.mark.parametrize('option', ['--key-units-per-run', '--landings-per-run', '--key-files-per-module'])
     def test_a_zero_keying_budget_is_refused(self, config_path: Path, option: str) -> None:

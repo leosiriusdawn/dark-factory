@@ -293,6 +293,75 @@ class TestAdmits:
         assert admits(reserve_config(), steward_on_a_low_task, PROTECTED) is False
 
 
+RECONCILIATION = WorkClass(kind=WorkKind.BACKGROUND, role='reconciliation')
+
+
+class TestAdmitBackgroundRoles:
+    """Background work is admitted in the protected window only by a role the block lists."""
+
+    @pytest.mark.parametrize(
+        ('work_class', 'admitted'),
+        [
+            pytest.param(RECONCILIATION, True, id='listed-background-role'),
+            pytest.param(
+                WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval'),
+                False,
+                id='unlisted-background-role',
+            ),
+            pytest.param(BACKGROUND, False, id='background-without-role'),
+            pytest.param(
+                WorkClass(
+                    kind=WorkKind.TASK, project_id='dark_factory', tier='low', role='reconciliation'
+                ),
+                False,
+                id='low-task-with-the-listed-role',
+            ),
+            pytest.param(ESSENTIAL, True, id='essential'),
+            pytest.param(task_work('high'), True, id='task-high'),
+        ],
+    )
+    def test_protected_window_with_a_listed_role(
+        self, work_class: WorkClass, admitted: bool
+    ) -> None:
+        config = reserve_config(admit_background_roles=['reconciliation'])
+
+        assert admits(config, work_class, PROTECTED) is admitted
+
+    def test_without_the_key_no_background_role_is_admitted(self) -> None:
+        config = reserve_config()
+
+        assert config.admit_background_roles == ()
+        assert admits(config, RECONCILIATION, PROTECTED) is False
+
+    def test_a_block_without_the_key_parses_with_no_roles(self) -> None:
+        reserve = parse_reserve(prd_block(), ROSTER)
+
+        assert isinstance(reserve, ActiveReserve)
+        assert reserve.config.admit_background_roles == ()
+
+    def test_a_listed_role_parses_into_an_active_reserve(self) -> None:
+        reserve = parse_reserve(prd_block(admit_background_roles=['reconciliation']), ROSTER)
+
+        assert isinstance(reserve, ActiveReserve)
+        assert reserve.config.admit_background_roles == ('reconciliation',)
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            pytest.param([''], id='empty-role'),
+            pytest.param('reconciliation', id='text-not-list'),
+            pytest.param([7], id='number-in-list'),
+            pytest.param({'reconciliation': True}, id='mapping'),
+            pytest.param(None, id='null'),
+        ],
+    )
+    def test_a_bad_role_list_is_an_invalid_reserve_naming_the_key(self, value: object) -> None:
+        reserve = parse_reserve(prd_block(admit_background_roles=value), ROSTER)
+
+        assert isinstance(reserve, InvalidReserve)
+        assert 'reserve.admit_background_roles' in reserve.reason
+
+
 class TestScheduleDrift:
     """PRD §6.2 config; the configured reset nearest these banners is Mon 2026-11-23 21:00 UTC."""
 
@@ -616,7 +685,16 @@ class TestConfigEventDetails:
             'next_reset': '2026-11-16T21:00:00+00:00',
             'release_at': '2026-11-15T09:00:00+00:00',
             'admit_tiers': {'default': ['critical', 'high']},
+            'admit_background_roles': [],
         }
+        assert json.loads(json.dumps(details)) == details
+
+    def test_an_active_reserve_names_the_background_roles_it_admits(self) -> None:
+        config = reserve_config(admit_background_roles=['reconciliation'])
+
+        details = config_event_details(ActiveReserve(config), GATE_WEDNESDAY)
+
+        assert details['admit_background_roles'] == ['reconciliation']
         assert json.loads(json.dumps(details)) == details
 
     def test_a_project_list_appears_under_its_project_id(self) -> None:
@@ -639,6 +717,7 @@ class TestConfigEventDetails:
             'next_reset': None,
             'release_at': None,
             'admit_tiers': None,
+            'admit_background_roles': None,
         }
 
 

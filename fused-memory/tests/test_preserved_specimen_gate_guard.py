@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from _preserved_specimen_fixtures import (
     OWN_NODE_ENTITY,
     SPECIMEN_EDGE_UUID,
@@ -27,6 +28,7 @@ from _preserved_specimen_fixtures import (
     corroboration_reads,
     reset_gate_description,
     reset_gate_metadata,
+    reset_gate_prompt,
     reset_gate_title,
     specimen_memory,
 )
@@ -64,6 +66,7 @@ async def _guard(
     agent_id: str | None = _RECON_AGENT,
     title: str | None = _RESET_TITLE,
     description: str | None = _RESET_DESCRIPTION,
+    prompt: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any] | None:
     from fused_memory.middleware.preserved_specimen_gate_guard import (
@@ -76,6 +79,7 @@ async def _guard(
         _DARK_FACTORY_ROOT,
         title=title,
         description=description,
+        prompt=prompt,
         memory_service=memory,
         **kwargs,
     )
@@ -106,6 +110,16 @@ class TestExemptions:
 
         assert await _guard(_reset_gate_metadata(), memory, agent_id=agent_id) is None
         assert corroboration_reads(memory) == 0
+
+    @pytest.mark.asyncio
+    async def test_alias_recon_spelling_is_not_exempt(self):
+        # 'reconciliation-stage-2' is a recon stage, so it is refused like one.
+        memory = specimen_memory()
+
+        err = await _guard(_reset_gate_metadata(), memory, agent_id='reconciliation-stage-2')
+
+        assert err is not None
+        assert err['error_type'] == 'PreservedSpecimenResetViolation'
 
     @pytest.mark.asyncio
     async def test_code_tdd_filing_is_not_a_gate(self):
@@ -338,7 +352,9 @@ class TestPreservedSpecimenRefused:
         assert err['error_type'] == 'PreservedSpecimenResetViolation'
 
     @pytest.mark.asyncio
-    async def test_mem0_citation_is_named_and_read_is_scoped(self):
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    async def test_mem0_citation_is_named_and_read_is_scoped(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         from fused_memory.models.scope import resolve_project_id
         from fused_memory.reconciliation.preservation_specimen_guard import (
             preservation_mem0_filters,
@@ -346,7 +362,7 @@ class TestPreservedSpecimenRefused:
 
         memory = specimen_memory()
 
-        err = await _guard(_reset_gate_metadata(), memory)
+        err = await _guard(_reset_gate_metadata(), memory, agent_id=agent_id)
 
         assert err is not None
         assert err['error_type'] == 'PreservedSpecimenResetViolation'
@@ -389,6 +405,166 @@ class TestPreservedSpecimenRefused:
         assert err['preservation_citation'] == SPECIMEN_EDGE_UUID
         assert memory.get_memories_by_metadata.await_count == 1
         assert memory.get_entity.await_count == 1
+
+
+_TITLED_GATE = 'GATE: stranded task 3105 needs a human ruling'
+_TITLED_GATE_RESET_PROMPT = 'Human action needed: reset task 3105 out of in-progress'
+
+#: (title, description, prompt) submissions whose gate, as persisted, asks for
+#: 3105's reset only in a text the prompt supplied.
+_RESET_WORDED_IN_THE_PROMPT = [
+    pytest.param(None, None, reset_gate_prompt(), id='prompt-only'),
+    pytest.param('', None, reset_gate_prompt(), id='empty-title-is-absent'),
+    pytest.param(
+        None,
+        None,
+        'Human action needed: stranded task 3105 needs a ruling\n\n'
+        'Reset task 3105 out of in-progress: it has had no claimant for over 5 weeks.',
+        id='prompt-only-reset-below-the-first-line-is-the-description',
+    ),
+    pytest.param(
+        None,
+        _RESET_DESCRIPTION,
+        'Human action needed: reset task 3105',
+        id='prompt-as-title-beside-a-description-across-fields',
+    ),
+]
+
+#: (title, description, prompt) submissions whose prompt mentions a reset that
+#: the gate, as persisted, does not request.
+_PROMPT_NOT_A_PERSISTED_RESET = [
+    pytest.param(
+        None,
+        None,
+        'Human action needed: reopen the escalation pinning task 3105 so it '
+        'is not reset out of in-progress',
+        id='prompt-only-protective-wording',
+    ),
+    pytest.param(
+        _TITLED_GATE,
+        _RESET_DESCRIPTION,
+        _TITLED_GATE_RESET_PROMPT,
+        id='titled-submission-prompt-is-not-read',
+    ),
+]
+
+
+class TestPromptStandsInForAnAbsentTitle:
+    """The prompt supplies a title-less gate's title and, with no description, its description.
+
+    That is how ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``
+    persists them; a titled submission's prompt is never persisted, so it is
+    not read.  :class:`TestPersistedTextsLockstep` holds the guard to that rule.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('title', 'description', 'prompt'), _RESET_WORDED_IN_THE_PROMPT)
+    async def test_reset_request_worded_in_the_prompt_is_refused(
+        self, title, description, prompt
+    ):
+        memory = specimen_memory()
+
+        err = await _guard(
+            _reset_gate_metadata(),
+            memory,
+            title=title,
+            description=description,
+            prompt=prompt,
+        )
+
+        assert err is not None
+        assert err['error_type'] == 'PreservedSpecimenResetViolation'
+        assert err['gate_subject'] == '3105'
+        assert err['preservation_citation'] == SPECIMEN_MEMORY_ID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('title', 'description', 'prompt'), _PROMPT_NOT_A_PERSISTED_RESET)
+    async def test_prompt_that_is_not_a_persisted_reset_request_is_not_enforced(
+        self, title, description, prompt
+    ):
+        memory = specimen_memory()
+
+        result = await _guard(
+            _reset_gate_metadata(),
+            memory,
+            title=title,
+            description=description,
+            prompt=prompt,
+        )
+
+        assert result is None
+        assert corroboration_reads(memory) == 0
+
+
+@pytest_asyncio.fixture
+async def task_backend(tmp_path):
+    """The real task backend, the one that decides which texts a submission persists."""
+    from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+    from fused_memory.config.schema import TaskmasterConfig
+
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+    await backend.start()
+    yield backend
+    await backend.close()
+
+
+async def _persisted(backend: Any, project_root: str, **fields: Any) -> dict[str, Any]:
+    added = await backend.add_task(project_root=project_root, **fields)
+    return await backend.get_task(added['id'], project_root=project_root)
+
+
+class TestPersistedTextsLockstep:
+    """The guard reads what the real backend persists, so the two cannot drift silently.
+
+    The guard copies, without importing it, the rule by which
+    ``fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend.add_task``
+    decides which slots a prompt fills.  Each case persists a submission
+    through the real backend.  If that rule changes, these cases fail
+    rather than leaving the guard reading texts the gate no longer carries.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('title', 'description', 'prompt'),
+        [*_RESET_WORDED_IN_THE_PROMPT, *_PROMPT_NOT_A_PERSISTED_RESET],
+    )
+    async def test_the_submission_reads_as_its_persisted_title_and_description(
+        self, task_backend, tmp_path, title, description, prompt
+    ):
+        from fused_memory.middleware.preserved_specimen_gate_guard import (
+            submission_requests_reset,
+        )
+
+        stored = await _persisted(
+            task_backend,
+            str(tmp_path / 'proj'),
+            title=title,
+            description=description,
+            prompt=prompt,
+        )
+
+        assert submission_requests_reset(title, description, prompt) == (
+            submission_requests_reset(stored['title'], stored['description'], None)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_titled_submissions_prompt_is_persisted_in_no_field(
+        self, task_backend, tmp_path
+    ):
+        stored = await _persisted(
+            task_backend,
+            str(tmp_path / 'proj'),
+            title=_TITLED_GATE,
+            description=_RESET_DESCRIPTION,
+            prompt=_TITLED_GATE_RESET_PROMPT,
+        )
+
+        carriers = [
+            field
+            for field, value in stored.items()
+            if _TITLED_GATE_RESET_PROMPT in json.dumps(value, default=str)
+        ]
+        assert carriers == []
 
 
 class TestCompositeSubject:

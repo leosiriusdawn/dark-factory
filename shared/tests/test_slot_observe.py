@@ -300,8 +300,8 @@ class TestProbeClaimReleased:
 class TestStaleLease:
     """observe on a lease whose account generation drifted: log, record, proceed.
 
-    test_cap_retry.py::TestReportStaleLease pins the same through ``report``,
-    which ο3 (task 9898) deletes.
+    The fail-safe never refuses a verdict: a stale lease still applies its
+    transition, and the drift is recorded as a ``lease_stale`` event.
     """
 
     async def test_records_lease_stale_and_still_applies_the_transition(self) -> None:
@@ -360,16 +360,6 @@ class TestOneObservePerSlot:
         assert "'a'" in message
         assert AccountVerdict.CAPPED.value in message
         assert gate.cumulative_cost == pytest.approx(0.25)
-
-    async def test_observe_after_a_pre_eta_settle_names_no_verdict(self) -> None:
-        gate = make_gate(['a'])
-        async with gate.invoke_slot() as slot:
-            slot.confirm(0.1)
-            with pytest.raises(SlotAlreadySettled) as excinfo:
-                slot.observe(_ok())
-        assert slot.verdict is None
-        assert excinfo.value.first_verdict is None
-        assert 'outside observe' in str(excinfo.value)
 
     async def test_decision_is_frozen(self) -> None:
         gate = make_gate(['a'])

@@ -54,17 +54,8 @@ MARKER = 'reads_git_history'
 HISTORY_SUBCOMMANDS = frozenset({'log', 'merge-base', 'rev-list', 'describe'})
 
 _SEEDS_ITS_OWN_REPO = 'every history call runs in a tmp_path repo or worktree the test seeds'
-_PARSES_CACHE_BUSTER_TEXT_ONLY = (
-    'imports only redux_cache_buster_versions from _cache_buster_helpers, a text parse; '
-    'no git runs'
-)
 
 READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
-    'dashboard/tests/test_cache_buster_freshness.py': (
-        'resolve_redux_base_state runs only on the repos _init_repo builds under tmp_path'
-    ),
-    'dashboard/tests/test_tab_tasks_deferral.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
-    'dashboard/tests/test_tab_tasks_invariant_chip.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
     'escalation/tests/_rebased_landing_git.py': (
         'every builder takes a caller-built repo root and caps discovery there'
     ),
@@ -80,6 +71,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/_landing_git_scenarios.py': 'LandingRepo wraps the tmp_path git_repo fixture',
     'orchestrator/tests/_lane_scene_reads.py': (
         "landed_task_files reads only the repo root its caller passes, a lane scene's tmp_path repo"
+    ),
+    'orchestrator/tests/_moved_main_scene.py': (
+        'every call runs in the repo seed_moved_main_repo seeds under tmp_path'
     ),
     'orchestrator/tests/_task_verify_red_scene.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_atomic_train_merge.py': _SEEDS_ITS_OWN_REPO,
@@ -129,7 +123,9 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_merge_queue_deep_reservation.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_queue_undead_speculative_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_speculation.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_own_work_replay.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_plan_tools_server.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_queued_work_settle.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_branch_reset_guard.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_drops.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_drops_wiring.py': _SEEDS_ITS_OWN_REPO,

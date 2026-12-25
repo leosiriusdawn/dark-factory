@@ -7,23 +7,31 @@ TDD pair 4: resolver_failed truth table (GREEN on impl step-8).
 TestToolErrorText / TestToolTextBlocks / TestParseToolResultTextBlockLocation:
 the quiet envelope readers and parse_tool_result share one text-block locator
 (task 6216).
+TestMcpErrorType / TestErrorEnvelope: wire ``error_type`` codes are declared,
+not derived from class names (task 6719, PRD review-all-s14 decision 9, I6, B8).
+TestToolPayload: the shared payload locator for a tools/call body, wrap_result-aware
+and open to any JSON type, which parse_tool_result builds on (task 6722).
 """
 from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from shared.mcp_envelope import (
     EnvelopeParseError,
     EnvelopeShape,
+    McpErrorType,
+    error_envelope,
     parse_tool_result,
     resolver_failed,
     tool_error_text,
+    tool_payload,
     tool_text_blocks,
     tool_write_failure,
+    wire_error_type,
     write_failure_reason,
 )
 
@@ -659,6 +667,94 @@ class TestParseToolResultTextBlockLocation:
 
 
 # ---------------------------------------------------------------------------
+# tool_payload — the shared locator of a tools/call body's payload (task 6722)
+# ---------------------------------------------------------------------------
+
+
+def _wrap_result_body(value, text: str | None = None) -> dict[str, Any]:
+    """A fastmcp 3.2.2 tools/call body for a tool whose return annotation is not a plain object.
+
+    fastmcp wraps such a value as ``structuredContent {'result': value}`` and
+    flags it with ``_meta.fastmcp.wrap_result``. An empty list carries no
+    content blocks at all.
+    """
+    if text is None:
+        text = json.dumps(value)
+    content = [] if value == [] else [{'type': 'text', 'text': text}]
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {
+            '_meta': {'fastmcp': {'wrap_result': True}},
+            'content': content,
+            'structuredContent': {'result': value},
+            'isError': False,
+        },
+    }
+
+
+class TestToolPayload:
+    """tool_payload(body) returns the tool's value as fastmcp 3.2.2 puts it on the wire."""
+
+    def test_wrap_result_list_returns_the_list(self, caplog):
+        body = _wrap_result_body([{'a': 1}], text='[{"a":1}]')
+        with caplog.at_level(logging.WARNING, logger="shared.mcp_envelope"):
+            assert tool_payload(body) == ([{'a': 1}], None)
+        assert _envelope_warnings(caplog) == []
+
+    def test_wrap_result_empty_list_returns_empty_list(self):
+        body = _wrap_result_body([])
+        assert body['result']['content'] == []
+        assert tool_payload(body) == ([], None)
+
+    def test_wrap_result_dict_returns_the_inner_dict(self):
+        body = _wrap_result_body({'k': 1})
+        assert tool_payload(body) == ({'k': 1}, None)
+
+    @pytest.mark.parametrize(
+        'structured',
+        [{'k': 1}, {'data': {'k': 1}}, {'result': [1]}],
+        ids=['plain', 'data-key-not-unwrapped', 'result-key-without-meta'],
+    )
+    def test_plain_structured_content_is_returned_as_is(self, structured):
+        body = {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [], 'structuredContent': structured}}
+        assert tool_payload(body) == (structured, None)
+
+    @pytest.mark.parametrize('payload', [{'k': 1}, [1, 2], 'text', 7], ids=repr)
+    def test_text_only_reply_decodes_the_first_text_block(self, payload):
+        assert tool_payload(_env(payload)) == (payload, None)
+
+    def test_json_null_payload_is_none_without_error(self):
+        assert tool_payload(_env(None)) == (None, None)
+
+    @pytest.mark.parametrize(
+        'body,shape',
+        [
+            (_is_error_env(), EnvelopeShape.IS_ERROR),
+            ({'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32602, 'message': 'bad'}}, EnvelopeShape.JSON_RPC_ERROR),
+            ({'result': {'content': []}}, EnvelopeShape.NO_TEXT_BLOCK),
+            ({'result': {'content': [{'type': 'text', 'text': 'not json'}]}}, EnvelopeShape.JSON_DECODE_ERROR),
+            ('not a dict', EnvelopeShape.NO_TEXT_BLOCK),
+            ({'result': 'not a dict'}, EnvelopeShape.NO_TEXT_BLOCK),
+        ],
+        ids=['is-error', 'json-rpc-error', 'empty-content', 'non-json-text', 'non-dict-body', 'non-dict-result'],
+    )
+    def test_refusals_name_the_shape_with_one_warning(self, body, shape, caplog):
+        with caplog.at_level(logging.WARNING, logger="shared.mcp_envelope"):
+            value, err = tool_payload(body)
+        assert value is None
+        assert isinstance(err, EnvelopeParseError)
+        assert err.shape == shape
+        assert err.key is None
+        assert len(_envelope_warnings(caplog)) == 1
+
+    def test_parse_tool_result_reads_a_wrap_result_dict_as_its_inner_dict(self):
+        body = _wrap_result_body({'k': 1})
+        assert parse_tool_result(body, None, dict) == ({'k': 1}, None)
+        assert parse_tool_result(body, 'k', int) == (1, None)
+
+
+# ---------------------------------------------------------------------------
 # write_failure_reason — the one write-success predicate
 # ---------------------------------------------------------------------------
 
@@ -745,3 +841,100 @@ class TestToolWriteFailure:
 
     def test_an_empty_reply_is_never_success(self):
         assert tool_write_failure(_env({})) is not None
+
+
+# ---------------------------------------------------------------------------
+# McpErrorType / wire_error_type / error_envelope — declared wire error codes
+# ---------------------------------------------------------------------------
+
+
+class Declared(Exception):
+    error_type: ClassVar[McpErrorType] = McpErrorType.TASK_NOT_FOUND
+
+
+class RenamedAbsence(Declared):
+    """A different class name and no declaration of its own."""
+
+
+class PlainStrAttribute(Exception):
+    """A plain-str class attribute, as in recon_state/backlog_policy.py."""
+
+    error_type = 'ReconciliationBacklogExceeded'
+
+
+class PropertyAttribute(Exception):
+    @property
+    def error_type(self) -> McpErrorType:
+        return McpErrorType.TASK_NOT_FOUND
+
+
+class InstanceAttribute(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.error_type = McpErrorType.TASK_NOT_FOUND
+
+
+class TestMcpErrorType:
+    def test_task_not_found_is_the_routed_wire_string(self):
+        assert McpErrorType.TASK_NOT_FOUND == 'TaskNotFoundError'
+
+    def test_taskmaster_is_the_routed_wire_string(self):
+        assert McpErrorType.TASKMASTER == 'TaskmasterError'
+
+    def test_lookup_by_wire_string_returns_the_member(self):
+        assert McpErrorType('TaskNotFoundError') is McpErrorType.TASK_NOT_FOUND
+
+
+class TestErrorEnvelope:
+    def test_a_declared_class_renders_its_declared_code(self):
+        assert error_envelope(Declared('gone')) == {
+            'error': 'gone',
+            'error_type': 'TaskNotFoundError',
+        }
+
+    def test_a_renamed_subclass_keeps_its_parents_declared_code(self):
+        exc = RenamedAbsence('gone')
+        assert error_envelope(exc) == {'error': 'gone', 'error_type': 'TaskNotFoundError'}
+        assert wire_error_type(exc) == 'TaskNotFoundError'
+
+    def test_an_undeclared_exception_keeps_its_class_name(self):
+        assert error_envelope(ValueError('x')) == {'error': 'x', 'error_type': 'ValueError'}
+        assert wire_error_type(ValueError('x')) == 'ValueError'
+
+    @pytest.mark.parametrize(
+        'cls', [PlainStrAttribute, PropertyAttribute], ids=['plain_str', 'property']
+    )
+    def test_a_non_member_error_type_attribute_falls_back_to_the_class_name(self, cls):
+        exc = cls('why')
+        assert wire_error_type(exc) == cls.__name__
+        assert error_envelope(exc) == {'error': 'why', 'error_type': cls.__name__}
+
+    def test_an_instance_attribute_is_not_a_declaration(self):
+        assert wire_error_type(InstanceAttribute('x')) == 'InstanceAttribute'
+
+    def test_a_base_exception_that_is_not_an_exception_is_accepted(self):
+        assert error_envelope(SystemExit('bye')) == {'error': 'bye', 'error_type': 'SystemExit'}
+
+    @pytest.mark.parametrize(
+        'exc', [Declared('gone'), RenamedAbsence('gone'), ValueError('x')], ids=repr
+    )
+    def test_the_rendered_code_is_a_plain_str_not_the_enum_member(self, exc):
+        env = error_envelope(exc)
+        assert type(env['error_type']) is str
+        assert type(env['error']) is str
+        assert type(wire_error_type(exc)) is str
+        assert json.loads(json.dumps(env)) == env
+
+    @pytest.mark.defect('review:9195:dc8d145063d2')
+    @pytest.mark.parametrize(
+        'exc',
+        [TimeoutError(), AssertionError(), NotImplementedError(), Declared()],
+        ids=lambda e: type(e).__name__,
+    )
+    def test_a_message_less_exception_renders_its_class_name_so_it_never_reads_as_success(
+        self, exc
+    ):
+        env = error_envelope(exc)
+        assert env['error'] == type(exc).__name__
+        assert env['error_type'] == wire_error_type(exc)
+        assert write_failure_reason(env) is not None

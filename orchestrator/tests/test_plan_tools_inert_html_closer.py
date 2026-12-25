@@ -33,6 +33,7 @@ from fastmcp.exceptions import ToolError
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, plan_markup_repair, plan_markup_stamp, plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 #: pytest finds a fixture by its name in the requesting module's namespace.
 isolate_the_refusal_memo = _plan_markup_fixtures.isolate_the_refusal_memo
@@ -65,11 +66,12 @@ class Harness:
     :meth:`journal_lines` reads it, and its escalation queue is absent.
     """
 
-    def __init__(self, monkeypatch, artifacts: TaskArtifacts) -> None:
-        monkeypatch.setattr(plan_tools, '_markup_project_root', lambda worktree: artifacts.worktree)
-        monkeypatch.setattr(plan_tools, '_escalation_channel', lambda root: None)
+    def __init__(self, artifacts: TaskArtifacts) -> None:
         self.artifacts = artifacts
-        self.server = plan_tools.create_server(artifacts)
+        self.server = plan_tools.create_server(artifacts, channels=MarkupChannels(
+            resolve_project_root=lambda _worktree: artifacts.worktree,
+            open_escalation_channel=lambda _root: None,
+        ))
 
     async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         async with Client(self.server) as client:
@@ -104,8 +106,8 @@ class Harness:
 
 
 @pytest.fixture()
-def harness(monkeypatch, plan_artifacts: TaskArtifacts) -> Harness:
-    return Harness(monkeypatch, plan_artifacts)
+def harness(plan_artifacts: TaskArtifacts) -> Harness:
+    return Harness(plan_artifacts)
 
 
 class TestTheWriteBoundaryStoresTheQuoteVerbatim:

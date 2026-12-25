@@ -25,6 +25,7 @@ from _audit_stall import AuditStall, stalling_first_audit_event
 from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 
+from orchestrator.build_cache_facts import BuildCacheFacts, CacheBackend, from_event
 from orchestrator.verify_categories import FailureCategory, IncompleteRunCause
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
@@ -77,6 +78,7 @@ POOL = 'run_all-pool.events.jsonl'
 SERIAL = 'run_all-serial.events.jsonl'
 SLOT_FATAL = 'slot_timeout-fatal.events.jsonl'
 SLOT_SOFT = 'slot_timeout-soft.events.jsonl'
+BUILD_CACHE = 'build_cache.events.jsonl'
 
 
 def test_env_var_name_is_reifys() -> None:
@@ -399,6 +401,56 @@ def test_an_unfinished_or_interrupted_run_is_run_interrupted(producer: bytes) ->
 )
 def test_a_completed_or_absent_run_has_no_incomplete_cause(data: bytes) -> None:
     assert parse(data).incomplete_run_cause() is None
+
+
+# (i) build_cache records (canonical-build-path PRD C6) -----------------------
+
+
+def build_cache_fact() -> BuildCacheFacts:
+    parsed = from_event(json.loads(fixture_bytes(BUILD_CACHE)))
+    assert parsed is not None
+    return parsed
+
+
+def test_header_plus_build_cache_record_carries_its_facts() -> None:
+    channel = parse(header('V') + fixture_bytes(BUILD_CACHE))
+
+    assert channel.build_cache == (build_cache_fact(),)
+    assert channel.skipped_lines == 0
+
+
+def test_two_build_cache_records_give_two_facts_in_order() -> None:
+    second = json.loads(fixture_bytes(BUILD_CACHE))
+    second['backend'] = 'local_fallback'
+    second['reason'] = 'store_unreachable'
+    channel = parse(header('V') + fixture_bytes(BUILD_CACHE) + fixture_bytes(BUILD_CACHE) + record(**second))
+
+    assert channel.build_cache == (build_cache_fact(), build_cache_fact(), from_event(second))
+    assert channel.build_cache[2].backend is CacheBackend.LOCAL_FALLBACK
+
+
+def test_build_cache_record_outside_the_vocabulary_is_dropped_but_not_skipped() -> None:
+    bad = json.loads(fixture_bytes(BUILD_CACHE))
+    bad['backend'] = 'bogus'
+    channel = parse(header('V') + record(**bad) + fixture_bytes(BUILD_CACHE))
+
+    assert channel.build_cache == (build_cache_fact(),)
+    assert channel.skipped_lines == 0
+
+
+@pytest.mark.parametrize('producer', [POOL, SERIAL])
+def test_build_cache_record_beside_run_all_changes_no_run_all_fact(producer: str) -> None:
+    without = parse(header('V') + fixture_bytes(producer))
+    with_it = parse(header('V') + fixture_bytes(producer) + fixture_bytes(BUILD_CACHE))
+
+    assert with_it.run_starts == without.run_starts
+    assert with_it.failed_run_all_members() == without.failed_run_all_members()
+    assert with_it.incomplete_run_cause() == without.incomplete_run_cause()
+
+
+def test_no_build_cache_record_gives_no_facts() -> None:
+    assert parse(header('V') + fixture_bytes(POOL)).build_cache == ()
+    assert VerifyEventChannel().build_cache == ()
 
 
 # allocator: VerifyEventLog / allocate_verify_event_log -----------------------

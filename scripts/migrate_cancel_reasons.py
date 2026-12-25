@@ -3,11 +3,17 @@
 Contract: plans/cancel-with-children-prd.md, the task-8264 amendment. The record is
 ``{kind: 'legacy', legacy_keys: [...]}``: it points at the reason-ish keys the row already
 carries, which stay in place, and guesses no more specific kind. A pre-gate cancel_reason that
-is not a record (free text, or a value that does not parse, kept as its JSON) is moved in the same
-write to x_cancel_reason, or to the first free x_cancel_reason_<n> when that holds other text, so
-the record can take its key and the old text survives. That rule is
-shared.cancel_dispositions::preserved_text_fields, which a reasoned cancel of a reopened row
-follows too. Dry run by default; ``--apply`` writes.
+is not a record is moved in the same write to x_cancel_reason (or the first free
+x_cancel_reason_<n>), so the record can take its key and the old text survives.
+
+Each row is stamped through the fused-memory stamp_legacy_cancel_reason seam, never update_task,
+whose write-authority floor refuses any change to cancel_reason (task 14074). The server computes
+the record and re-checks the row in the write, so this needs a fused-memory server that serves
+that tool. The dry-run report comes from the same planner the server writes with,
+shared.legacy_cancel_reason::plan_legacy_stamp. An apply reports as stamped only the rows the
+seam answered ``stamped: true``; a row that gained a record between the read and the write (a
+reopen then a reasoned re-cancel) is answered ``stamped: false`` and reported on its own line.
+Dry run by default; ``--apply`` writes.
 
     uv run --project shared python scripts/migrate_cancel_reasons.py [--project-root ROOT] [--apply]
 """
@@ -19,55 +25,22 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
+import _checkout as _checkout
 import mcp_servers
 import orchestrator_projects
 import project_report
 from mcp_servers import StoreUnreachable
 from orchestrator_projects import ProjectTarget
 from project_report import UnreadableProject
-from shared.cancel_dispositions import (
-    CANCEL_REASON_KEY,
-    PRESERVED_TEXT_KEY,
-    is_reason_record,
-    legacy_reason,
-    preserved_text_fields,
-    reason_record_to_json,
-)
+from shared.cancel_dispositions import PRESERVED_TEXT_KEY
+from shared.legacy_cancel_reason import LegacyStamp, plan_legacy_stamp
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
 
-LEGACY_REASON_KEYS: Final = frozenset({
-    PRESERVED_TEXT_KEY,
-    'cancellation_reason',
-    'cancelled_reason',
-    'x_cancelled_reason',
-    'cancellation_rationale',
-    'superseded_reason',
-    'x_superseded_reason',
-    'x_acceptance_reason',
-    'superseded_by',
-    'x_superseded_by',
-    'x_subsumed_by',
-    'subsumed_by',
-    'x_coalesced_into',
-    'x_replacement',
-    'duplicate_of',
-    'x_cancelled_as_duplicate_of',
-    'x_subsumed_reason',
-    'x_superseded_note',
-    'x_superseded_by_prd',
-    'x_superseded_by_task',
-    'x_superseded_by_label',
-    'superseded_by_ruling',
-    'x_superseded_by_ruling',
-    'x_cancel_ruling',
-    'duplicate_note',
-})
 MIGRATION_AGENT_ID: Final = 'migrate-cancel-reasons'
 _TOOL: Final = 'migrate_cancel_reasons'
 
@@ -94,6 +67,13 @@ def _rows(reply: Mapping[str, Any]) -> tuple[CancelledRow, ...]:
     return tuple(CancelledRow(str(task['id']), coerce_task_metadata(task.get('metadata'))) for task in tasks)
 
 
+def _stamped(reply: Mapping[str, Any]) -> bool:
+    stamped = reply.get('stamped')
+    if not isinstance(stamped, bool):
+        raise ValueError(f'stamped is {type(stamped).__name__}')
+    return stamped
+
+
 @dataclass(frozen=True)
 class CancelReasonStore:
     """The two calls the migration makes, over post(url, tool, arguments, *, timeout)."""
@@ -113,26 +93,13 @@ class CancelReasonStore:
         }
         return self._call('get_tasks', arguments, _rows)
 
-    def stamp(self, root: Path, task_id: str, metadata: dict[str, Any]) -> None:
-        self._call('update_task', {
+    def stamp(self, root: Path, task_id: str) -> bool:
+        """Whether the seam wrote a record; False when the row already held one at write time."""
+        return self._call('stamp_legacy_cancel_reason', {
             'project_root': str(root),
             'id': task_id,
-            'metadata': metadata,
-            'metadata_mode': 'merge',
             'agent_id': MIGRATION_AGENT_ID,
-        }, lambda reply: None)
-
-
-@dataclass(frozen=True)
-class LegacyStamp:
-    """One row's write: the keys its legacy record names, and any free text moved aside."""
-
-    legacy_keys: tuple[str, ...]
-    moved: Mapping[str, str] = field(default_factory=dict)
-
-    def metadata(self, *, now: datetime) -> dict[str, Any]:
-        record = legacy_reason(legacy_keys=self.legacy_keys, stamped_at=now, stamped_by=MIGRATION_AGENT_ID)
-        return {**self.moved, CANCEL_REASON_KEY: reason_record_to_json(record)}
+        }, _stamped)
 
 
 @dataclass(frozen=True)
@@ -143,18 +110,7 @@ class ProjectReport:
     unreadable_metadata: tuple[str, ...] = ()
     failed: str | None = None
     stamped: tuple[str, ...] = field(default=())
-
-
-def _legacy_keys(metadata: Mapping[str, Any]) -> tuple[str, ...]:
-    return tuple(sorted(LEGACY_REASON_KEYS.intersection(metadata)))
-
-
-def _row_outcome(metadata: Mapping[str, Any]) -> LegacyStamp | None:
-    """The row's legacy stamp, or None for a row already stamped."""
-    if is_reason_record(metadata.get(CANCEL_REASON_KEY)):
-        return None
-    moved = preserved_text_fields(metadata)
-    return LegacyStamp(tuple(sorted({*_legacy_keys(metadata), *moved})), moved=moved)
+    already_stamped: tuple[str, ...] = field(default=())
 
 
 def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], list[str]]:
@@ -163,13 +119,13 @@ def _classify(rows: Iterable[CancelledRow]) -> tuple[dict[str, LegacyStamp], lis
     for row in rows:
         if row.metadata is None:
             unreadable.append(row.task_id)
-        elif (outcome := _row_outcome(row.metadata)) is not None:
+        elif (outcome := plan_legacy_stamp(row.metadata)) is not None:
             to_stamp[row.task_id] = outcome
     return to_stamp, unreadable
 
 
 def migrate_project(
-    store: CancelReasonStore, target: ProjectTarget, *, apply: bool, now: datetime
+    store: CancelReasonStore, target: ProjectTarget, *, apply: bool
 ) -> ProjectReport | UnreadableProject:
     if (unknown := project_report.unknown_project(target)) is not None:
         return unknown
@@ -179,16 +135,19 @@ def migrate_project(
         return UnreadableProject(target, str(exc))
     to_stamp, unreadable = _classify(rows)
     stamped: list[str] = []
+    already_stamped: list[str] = []
     failed: str | None = None
     if apply:
-        for task_id, legacy_stamp in to_stamp.items():
+        for task_id in to_stamp:
             try:
-                store.stamp(target.root, task_id, legacy_stamp.metadata(now=now))
+                wrote = store.stamp(target.root, task_id)
             except StoreUnreachable as exc:
                 failed = str(exc)
                 break
-            stamped.append(task_id)
-    return ProjectReport(target, apply, to_stamp, tuple(unreadable), failed, tuple(stamped))
+            (stamped if wrote else already_stamped).append(task_id)
+    return ProjectReport(
+        target, apply, to_stamp, tuple(unreadable), failed, tuple(stamped), tuple(already_stamped),
+    )
 
 
 def _ids(task_ids: Iterable[str]) -> str:
@@ -199,11 +158,17 @@ def _report_lines(report: ProjectReport) -> list[str]:
     verb = 'stamped' if report.applied else 'would stamp'
     done = report.stamped if report.applied else tuple(report.to_stamp)
     lines = [f'{verb} legacy ({len(done)}): {_ids(done)}']
-    counts = Counter(key for legacy_stamp in report.to_stamp.values() for key in legacy_stamp.legacy_keys)
+    planned = [report.to_stamp[task_id] for task_id in done]
+    counts = Counter(key for legacy_stamp in planned for key in legacy_stamp.legacy_keys)
     lines += [f'  {key}: {count}' for key, count in sorted(counts.items())]
-    moved = [task_id for task_id, legacy_stamp in report.to_stamp.items() if legacy_stamp.moved]
+    moved = [task_id for task_id in done if report.to_stamp[task_id].moved]
     if moved:
         lines.append(f'  pre-gate cancel_reason moved aside to {PRESERVED_TEXT_KEY}[_<n>]: {_ids(moved)}')
+    if report.already_stamped:
+        lines.append(
+            f'already stamped at write time, not written ({len(report.already_stamped)}): '
+            f'{_ids(report.already_stamped)}'
+        )
     if report.unreadable_metadata:
         lines.append(f'unreadable metadata, not written: {_ids(report.unreadable_metadata)}')
     if report.failed is not None:
@@ -229,8 +194,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _migrate(post: mcp_servers.Post, url: str, targets: Sequence[ProjectTarget], *, apply: bool) -> MigrationExit:
     store = CancelReasonStore(url=url, post=post)
-    now = datetime.now(UTC)
-    results = tuple(migrate_project(store, target, apply=apply, now=now) for target in targets)
+    results = tuple(migrate_project(store, target, apply=apply) for target in targets)
     project_report.render(results, _report_lines, out=sys.stdout)
     return exit_code(results)
 

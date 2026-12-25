@@ -7,11 +7,19 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from _stage1_report_fixtures import STARTED, Flags, PassSpec, observed_pass, observed_test
+from _stage1_report_fixtures import (
+    STARTED,
+    Flags,
+    PassSpec,
+    memo_beside,
+    observed_pass,
+    observed_test,
+)
 
 from orchestrator.verify_cache.defect_filing import CodeSite, DefectTable
 from orchestrator.verify_cache.observation_store import ObservationStore, TestRef
 from orchestrator.verify_cache.observed_pass import NO_LONGER_OBSERVED_AFTER
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.stage1.flags_table import (
     FlagsTableRow,
     flags_table,
@@ -62,7 +70,7 @@ def _pass(
 
 
 def _read(store: ObservationStore) -> ReadPasses:
-    read = read_store(store, _drop)
+    read = read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded())
     assert isinstance(read, ReadPasses)
     return read
 
@@ -238,4 +246,4 @@ class TestUnobservedTooList:
         assert unobserved_too_list(_read(store)) == ()
 
     def test_an_empty_store_is_no_producer_not_an_empty_list(self, store: ObservationStore) -> None:
-        assert read_store(store, _drop) == NoProducer()
+        assert read_store(store, _drop, memo=memo_beside(store), budget=RunBudget.unbounded()) == NoProducer()

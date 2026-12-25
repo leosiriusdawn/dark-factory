@@ -254,10 +254,8 @@ class TestReverifyMemberSoloContract:
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.git.branch_prefix = 'task/'
 
-        with patch(
-            'orchestrator.merge_lane.worker.run_post_merge_verify',
-            new=AsyncMock(return_value=None),
-        ):
+        verify = AsyncMock(return_value=None)
+        with patch('orchestrator.merge_lane.worker.run_post_merge_verify', new=verify):
             result = await reverify_member_solo(
                 git_ops=git_ops,
                 member_id='b2',
@@ -277,6 +275,13 @@ class TestReverifyMemberSoloContract:
 
         # advance_main must NEVER be called (verify-only contract)
         git_ops.advance_main.assert_not_called()
+
+        # The solo branch is a real ref outside the task namespace, so the
+        # request names it as-is, never 'task/_solo-b2'.
+        assert verify.await_args is not None
+        solo_req = verify.await_args.args[1]
+        assert solo_req.branch.full_name == solo_branch
+        assert solo_req.branch.bare_id == solo_branch
 
     async def test_fail_returns_solo_verify_result_failed(self) -> None:
         """run_post_merge_verify → blocked MergeOutcome: SoloVerifyResult.passed=False."""

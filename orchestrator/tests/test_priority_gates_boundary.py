@@ -8,18 +8,25 @@ override store, age anchors from its first-eligible stamps; the lane and the
 admission gate write every row read back here. Row 5 is void (PRD §6.4, note
 of 2026-11-20): no fronted suspect list exists, and rows 1-4 cover the
 suspect-free pool order.
+
+``TestPinTierBoundary`` carries rows 15-20 and 24: a pin reaches its unfinished
+prerequisites at all three gates. Its lock contention comes only from holder
+tasks the scheduler itself dispatched, and its hold history only from their
+real dispatch-to-release spans.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
 import dataclasses
+import itertools
 import json
 import os
 import shlex
 import shutil
 import time
 from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -33,6 +40,16 @@ from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, make_merge_request
 from _orch_helpers import HermeticMcpSession, wait_responsive
 from _poll_responsive import poll_responsive
 from escalation.queue import EscalationQueue
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.middleware.ticket_store import TicketStore
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideStore, OverrideValidationError
+from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.config import (
     GitConfig,
@@ -52,7 +69,6 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane.types import MergeLaneName
 from orchestrator.merge_pool_config import MergePoolConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler
 from orchestrator.scheduler_priority_lookup import PAUSED_PIN_REFRESH_SECS
@@ -141,15 +157,18 @@ class _SchedulerRig:
 
     def __init__(
         self, root: Path, project_root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float,
+        watchdog: StarvationWatchdogConfig | None = None,
     ) -> None:
         self.now = datetime.now(UTC)
         self.root = root
         self.project_root = project_root
+        self.watchdog = watchdog or StarvationWatchdogConfig(enabled=False)
         self.store = _TaskStore(tasks)
         self._constructed_wall = self.now - timedelta(hours=starts_hours_ago)
         self.wall = [self._constructed_wall]
         self.mono = [_MONO_AT_CONSTRUCTION]
         self.overrides = OverrideStore(root / 'scheduler_overrides.db')
+        self.event_store = EventStore(root / 'runs.db', 'run-9940')
         self.scheduler = self._build()
         self.scheduler.finish_startup()
 
@@ -158,11 +177,11 @@ class _SchedulerRig:
             project_root=self.project_root,
             max_per_module=1,
             psi_admission=PsiAdmissionConfig(enabled=False),
-            starvation_watchdog=StarvationWatchdogConfig(enabled=False),
+            starvation_watchdog=self.watchdog,
         )
         return Scheduler(
             config,
-            event_store=EventStore(self.root / 'runs.db', 'run-9940'),
+            event_store=self.event_store,
             mcp_session=self.store,
             time_source=lambda: self.mono[0],
             wall_time_source=lambda: self.wall[0],
@@ -200,8 +219,30 @@ class _SchedulerRig:
         self.scheduler.release(task_id)
         self.store.set_status(task_id, status)
 
-    def pin(self, task_id: str) -> None:
-        self.overrides.set_override(str(self.project_root), task_id, pinned=True)
+    async def hold(self, task_id: str, file: str, secs: float) -> None:
+        """Dispatch a fresh task on *file*, hold it *secs*, then finish it: one real hold span."""
+        self.store.tasks.append(_task(task_id, 'medium', files=[file]))
+        assert await self.tick() == task_id
+        self.advance(secs)
+        self.finish(task_id)
+
+    def pin(self, task_id: str, *, pin_order: int | None = None) -> None:
+        self.overrides.set_override(str(self.project_root), task_id, pinned=True, pin_order=pin_order)
+
+    def unpin(self, task_id: str) -> None:
+        self.overrides.clear_override(str(self.project_root), task_id, 'pinned')
+
+    def reserve_now(self, task_id: str) -> None:
+        self.overrides.set_override(str(self.project_root), task_id, reserve_now=True)
+
+    def pin_order_of(self, task_id: str) -> int | None:
+        return self.overrides.get_overrides(str(self.project_root))[task_id].pin_order
+
+    def snapshot(self) -> SchedulerStateSnapshot:
+        return self.scheduler.get_state_snapshot()
+
+    def events(self, event_type: EventType) -> list[tuple[str, dict[str, Any]]]:
+        return [(event['task_id'], event['data']) for event in self.event_store.fetch_events_by_type(event_type)]
 
     async def restart(self) -> Scheduler:
         """Stop this Scheduler and build a second over the same stores and state file, as a restart does."""
@@ -404,10 +445,13 @@ class _Legs:
 class _Boundary:
     """One row's world: the lane scene, a scheduler over it, and an escalation queue."""
 
-    def __init__(self, root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float) -> None:
+    def __init__(
+        self, root: Path, tasks: list[dict[str, Any]], *, starts_hours_ago: float,
+        watchdog: StarvationWatchdogConfig | None = None,
+    ) -> None:
         self.root = root
         self.scene = _LaneScene(root)
-        self.rig = _SchedulerRig(root, self.scene.repo, tasks, starts_hours_ago=starts_hours_ago)
+        self.rig = _SchedulerRig(root, self.scene.repo, tasks, starts_hours_ago=starts_hours_ago, watchdog=watchdog)
         self.escalations = EscalationQueue(root / 'esc')
         self.merge_streak = _streak(PriorityGate.MERGE_POOL, self.escalations)
         self.verify_streak = _streak(PriorityGate.VERIFY_ADMISSION, self.escalations)
@@ -453,9 +497,12 @@ class _Worlds:
         self._root = root
         self._opened: list[_Boundary] = []
 
-    def open(self, tasks: list[dict[str, Any]], *, starts_hours_ago: float = 0.0) -> _Boundary:
+    def open(
+        self, tasks: list[dict[str, Any]], *, starts_hours_ago: float = 0.0,
+        watchdog: StarvationWatchdogConfig | None = None,
+    ) -> _Boundary:
         assert not self._opened, 'one world a row'
-        self._opened.append(_Boundary(self._root, tasks, starts_hours_ago=starts_hours_ago))
+        self._opened.append(_Boundary(self._root, tasks, starts_hours_ago=starts_hours_ago, watchdog=watchdog))
         return self._opened[-1]
 
     async def aclose(self) -> None:
@@ -828,3 +875,254 @@ class TestPriorityGatesBoundary:
         for tid in unknown:
             await legs.pass_through(tid, task_id=tid)
         assert _unknown_tier_l1s(world.escalations) == [_UNKNOWN_TIER_VERIFY_ADMISSION]
+
+
+def _ids(entries: tuple[PinQueueEntry, ...]) -> list[str]:
+    """The task ids of a snapshot's ``pin_queue``, in its order."""
+    return [entry.task_id for entry in entries]
+
+
+class TestPinTierBoundary:
+    """PRD §7 rows 15-20 and 24: a pin reaches its unfinished prerequisites at all three gates."""
+
+    async def test_row_15_a_pin_reaches_its_prerequisite_at_all_three_gates(self, worlds: _Worlds) -> None:
+        world = worlds.open([
+            _keeper(), _task('A', 'low'), _task('B', 'low', deps=('A',)), _task('C', 'critical'),
+        ])
+        world.rig.pin('B')
+        b_order = world.rig.pin_order_of('B')
+        assert b_order is not None
+
+        assert await world.rig.tick() == 'A'
+        assert await world.rig.tick() == 'C'
+        snapshot = world.rig.snapshot()
+        assert (snapshot.effective_priorities['A'], snapshot.base_tiers['A']) == ('pinned', 'low')
+        assert snapshot.pin_orders['A'] == b_order
+        assert _ids(snapshot.pin_queue) == ['B']
+        (acquired,) = [data for tid, data in world.rig.events(EventType.lock_acquired) if tid == 'A']
+        assert acquired['priority'] == 'low'
+
+        legs = world.legs('priority')
+        await legs.hold()
+        await legs.queue('C', task_id='C')
+        await legs.queue('A', task_id='A')
+        assert await legs.drain() == ['A', 'C']
+        reading = legs.grant('A').reading
+        assert reading is not None
+        priority = reading.priority
+        assert (priority.tier, priority.pinned, priority.base_tier, priority.pin_order) == (
+            'pinned', False, 'low', b_order,
+        )
+
+        reqs = [await world.scene.request('C'), await world.scene.request('A')]
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+        assert world.scene.picks()[0] == 'A'
+        queued = world.scene.queued('A')
+        assert (queued['tier'], queued['base_tier']) == ('pinned', 'low')
+
+    async def test_row_16_pin_order_inside_the_tier_holds_at_the_scheduler_and_both_later_gates(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open(
+            [_keeper(), _task('X', 'medium'), _task('AB', 'low'), _task('B', 'low', deps=('AB',))],
+            starts_hours_ago=2,
+        )
+        world.rig.at(hours_ago=2)
+        assert await world.rig.tick() == 'X', 'AB is first eligible here, two hours before AC'
+        world.rig.store.tasks.extend([_task('AC', 'low'), _task('C', 'low', deps=('AC',))])
+        world.rig.at(hours_ago=0)
+        world.rig.pin('C', pin_order=1)
+        world.rig.pin('B', pin_order=2)
+
+        assert [await world.rig.tick(), await world.rig.tick()] == ['AC', 'AB']
+        assert {tid: world.rig.snapshot().pin_orders[tid] for tid in ('AC', 'AB')} == {'AC': 1, 'AB': 2}
+
+        legs = world.legs('priority')
+        await legs.hold()
+        await legs.queue('AB', task_id='AB')
+        await legs.queue('AC', task_id='AC')
+        assert await legs.drain() == ['AC', 'AB']
+
+        reqs = [await world.scene.request('AB'), await world.scene.request('AC')]
+        await world.land_buffered(world.lane(_PRIORITY), reqs)
+        assert world.scene.picks() == ['AC', 'AB']
+        ab, ac = world.scene.queued('AB'), world.scene.queued('AC')
+        assert (ab['tier'], ac['tier']) == ('pinned', 'pinned')
+        assert ab['age_secs'] > ac['age_secs'] + _HOUR, 'age alone would put AB first'
+
+    async def test_row_17_three_lock_blocked_prerequisites_share_one_pin_reservation(
+        self, worlds: _Worlds,
+    ) -> None:
+        holders = {f'H{n}': f'h{n}.py' for n in (1, 2, 3)}
+        world = worlds.open([_keeper(), *(_task(tid, 'medium', files=[f]) for tid, f in holders.items())])
+        assert {await world.rig.tick() for _ in holders} == set(holders)
+        prerequisites = ('A1', 'A2', 'A3')
+        world.rig.store.tasks.extend([
+            _task('A1', 'high', files=['h1.py']), _task('A2', 'medium', files=['h2.py']),
+            _task('A3', 'low', files=['h3.py']), _task('B', 'low', deps=prerequisites),
+        ])
+        world.rig.pin('B')
+
+        assert await world.rig.tick() is None
+        snapshot = world.rig.snapshot()
+        assert len(snapshot.pin_reservations) == 1, snapshot.pin_reservations
+        assert set(snapshot.pin_reservations) <= set(prerequisites)
+        assert {tid: snapshot.pin_orders[tid] for tid in prerequisites} == dict.fromkeys(
+            prerequisites, world.rig.pin_order_of('B'),
+        )
+        assert {tid: snapshot.effective_priorities[tid] for tid in prerequisites} == dict.fromkeys(
+            prerequisites, 'pinned',
+        )
+
+    async def test_row_18_a_waiting_pin_does_not_stop_the_score_top_accruing_its_skips(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open([
+            _keeper(), _task('HA', 'medium', files=['a.py']), _task('HC', 'medium', files=['c.py']),
+        ])
+        assert {await world.rig.tick(), await world.rig.tick()} == {'HA', 'HC'}
+        b = _task('B', 'low', deps=('A',), files=['b.py'])
+        world.rig.store.tasks.extend([
+            _task('A', 'low', files=['a.py']), b, _task('C', 'critical', files=['c.py']), _task('L1', 'low'),
+        ])
+        world.rig.pin('B')
+
+        assert await world.rig.tick() == 'L1', 'a fresh low wins while the pinned-tier A waits for a.py'
+        world.rig.store.tasks.append(_task('A2', 'low'))
+        b['dependencies'].append('A2')
+        assert await world.rig.tick() == 'A2', 'a pinned-tier candidate wins'
+
+        snapshot = world.rig.snapshot()
+        assert snapshot.effective_priorities['A'] == 'pinned'
+        assert snapshot.effective_priorities['A2'] == 'pinned', 'A2 went out in the pinned tier, not the scored loop'
+        assert dict(snapshot.skip_counts) == {'C': 2}
+
+    async def test_row_19_a_recorded_pin_queue_is_tried_in_that_order(self, worlds: _Worlds) -> None:
+        tiers = {'P1': 'low', 'P2': 'critical', 'P3': 'polish', 'P4': 'high'}
+        world = worlds.open([_keeper(), *(_task(tid, tier) for tid, tier in tiers.items())])
+        for tid in tiers:
+            world.rig.pin(tid)
+        world.rig.overrides.reorder_pin_queue(str(world.rig.project_root), ['P3', 'P1', 'P4', 'P2'])
+        recorded = _ids(world.rig.snapshot().pin_queue)
+        assert recorded == ['P3', 'P1', 'P4', 'P2']
+
+        assert [await world.rig.tick() for _ in tiers] == recorded
+
+    async def test_row_19b_park_blocked_pins_borrow_in_pin_order(self, worlds: _Worlds) -> None:
+        world = worlds.open([_keeper()], starts_hours_ago=30)
+        for n in range(3):
+            await world.rig.hold(f'M{n}', 'm.py', 60)
+        for n in range(3):
+            await world.rig.hold(f'G{n}', 'g.py', _HOUR)
+        world.rig.store.tasks.append(_task('G', 'medium', files=['g.py']))
+        assert await world.rig.tick() == 'G'
+        world.rig.store.tasks.append(_task('Q', 'high', files=['m.py', 'g.py']))
+        world.rig.reserve_now('Q')
+        assert await world.rig.tick() is None
+        assert set(world.rig.snapshot().parks) == {'Q'}
+        world.rig.store.tasks.extend([
+            _task('P1', 'low', files=['m.py']), _task('P2', 'critical', files=['m.py']),
+        ])
+        world.rig.pin('P1', pin_order=1)
+        world.rig.pin('P2', pin_order=2)
+        world.rig.advance(30)
+
+        assert await world.rig.tick() == 'P1', 'pin order, not score order, decides which pin borrows'
+        (granted,) = world.rig.events(EventType.park_backfill_granted)
+        assert granted[0] == 'P1'
+        assert (granted[1]['park_owners'], granted[1]['predicted_hold']) == (['Q'], 60.0)
+
+    async def test_row_20_pinned_is_refused_by_every_store_that_could_hold_it(
+        self, worlds: _Worlds, tmp_path: Path,
+    ) -> None:
+        world = worlds.open([_keeper(), _task('T', 'low')])
+        assert await world.rig.tick() == 'T'
+        root = str(world.rig.project_root)
+        with pytest.raises(OverrideValidationError, match=r'pinned=True'):
+            world.rig.overrides.set_override(root, 'T', boost_tier='pinned')
+        assert 'T' not in world.rig.overrides.get_overrides(root)
+        assert await world.rig.tick() is None
+        snapshot = world.rig.snapshot()
+        assert (snapshot.effective_priorities['T'], snapshot.base_tiers['T']) == ('low', 'low')
+
+        store_root = str(tmp_path / 'task-store')
+        async with AsyncExitStack() as opened:
+            backend = SqliteTaskBackend(TaskmasterConfig(project_root=store_root), task_metadata_enforce=True)
+            await backend.start()
+            opened.push_async_callback(backend.close)
+            event_buffer = EventBuffer(db_path=tmp_path / 'task-events.db')
+            await event_buffer.initialize()
+            opened.push_async_callback(event_buffer.close)
+            ticket_store = TicketStore(tmp_path / 'tickets.db')
+            await ticket_store.initialize()
+            opened.push_async_callback(ticket_store.close)
+            interceptor = TaskInterceptor(
+                backend, None, event_buffer, ticket_store=ticket_store,
+                prefix_registry=ProjectPrefixRegistry(project_to_root={resolve_project_id(store_root): store_root}),
+            )
+            opened.push_async_callback(interceptor.close)
+
+            submitted = await interceptor.submit_task(
+                store_root, title='Pinned at birth', description='Stores the effective-only tier.', priority='pinned',
+            )
+            assert submitted['error'] == 'pinned_priority_refused', submitted
+            assert 'set_task_priority_override(pinned=True)' in submitted['hint']
+            assert (await backend.get_tasks(store_root))['tasks'] == []
+
+            created = await backend.add_task(
+                project_root=store_root, title='Low', description='A stored low tier.', priority='low',
+            )
+            task_id = str(created['id'])
+            updated = await interceptor.update_task(task_id, store_root, priority='pinned')
+            assert updated['error'] == 'pinned_priority_refused', updated
+            assert 'set_task_priority_override(pinned=True)' in updated['hint']
+            assert (await backend.get_task(task_id, store_root))['priority'] == 'low'
+
+    async def test_row_24_an_inherited_prerequisite_is_never_auto_pinned_and_its_refusals_are_not_counted(
+        self, worlds: _Worlds,
+    ) -> None:
+        world = worlds.open(
+            [
+                _task('H', 'critical', files=['x.py', 'a.py']), _task('X', 'medium', files=['x.py']),
+                _task('A', 'low', files=['a.py']), _task('B', 'low', deps=('A',), files=['b.py']),
+            ],
+            starts_hours_ago=80, watchdog=StarvationWatchdogConfig(skip_threshold=3),
+        )
+        rig = world.rig
+        rig.at(hours_ago=80)
+        assert await rig.tick() == 'H'
+        rig.at(hours_ago=0)
+        rig.pin('X', pin_order=1)
+        rig.pin('B', pin_order=2)
+        rig.store.tasks.append(_task('T', 'critical', files=['a.py']))
+        fresh = (f'L{n}' for n in itertools.count(1))
+
+        async def low_wins() -> None:
+            tid = next(fresh)
+            rig.store.tasks.append(_task(tid, 'low'))
+            assert await rig.tick() == tid
+            rig.finish(tid)
+
+        def detections_of_a() -> list[dict[str, Any]]:
+            return [data for tid, data in rig.events(EventType.starvation_detected) if tid == 'A']
+
+        threshold = rig.watchdog.skip_threshold
+        for _ in range(4 * threshold):
+            await low_wins()
+        snapshot = rig.snapshot()
+        assert snapshot.effective_priorities['A'] == 'pinned'
+        assert set(snapshot.pin_reservations) == {'X'}
+        assert detections_of_a() == []
+        assert 'A' not in rig.overrides.get_overrides(str(rig.project_root))
+        assert [
+            tid for tid, row in rig.overrides.get_pin_queue(str(rig.project_root))
+            if row.source is OverrideSource.STARVATION_WATCHDOG
+        ] == []
+
+        rig.unpin('B')
+        for _ in range(threshold):
+            await low_wins()
+        assert detections_of_a() == [], 'no refusal met in the pinned tier was counted'
+        await low_wins()
+        (detected,) = detections_of_a()
+        assert (detected['gate'], detected['lock_refusals']) == ('lock_refused', threshold)

@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.account_state import AccountPhase
 from shared.config_models import AccountConfig, UsageCapConfig
+from shared.testing import drive_to
 from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
@@ -90,10 +92,11 @@ class TestGetCuratorStateLiveGate:
             ):
                 gate = UsageGate(config, cost_store=store)
 
-            # Drive paused state directly: set the underlying attributes that
-            # is_paused, paused_reason, soonest_resets_at, and account_count read from.
+            # Cap the sole account through the gate's public edges, then pin the
+            # reset and reason the tool echoes (a cap banner carries only a
+            # future reset, so the fixed date is written after the drive).
             reset_dt = datetime(2026, 6, 1, tzinfo=UTC)
-            gate._accounts[0].capped = True
+            drive_to(gate, 'acct-a', AccountPhase.CAPPED)
             gate._accounts[0].resets_at = reset_dt
             gate._paused_reason = 'All accounts capped (last: synthetic cap)'
 

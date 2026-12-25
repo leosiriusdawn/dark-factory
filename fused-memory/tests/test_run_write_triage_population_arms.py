@@ -887,6 +887,15 @@ class TestThePublishCommand:
         assert not (tmp_path / 'pairs.jsonl').exists()
         assert list(tmp_path.glob('*.tmp')) == []
 
+    def test_an_operators_sibling_tmp_file_survives_a_publish(
+        self, published: _Published, tmp_path: Path,
+    ) -> None:
+        scratch = tmp_path / 'pairs.jsonl.tmp'
+        scratch.write_text('operator scratch\n', encoding='utf-8')
+        published.write_arm_files()
+        assert self._publish(published, tmp_path) == 0
+        assert scratch.read_bytes() == b'operator scratch\n'
+
 
 class TestTheSpend:
     def test_the_total_and_the_price_table_it_was_priced_at(self, published: _Published) -> None:

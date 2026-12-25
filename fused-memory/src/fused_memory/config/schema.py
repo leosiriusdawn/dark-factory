@@ -14,7 +14,11 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.config_models import UsageCapConfig
-from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
+from shared.project_layout import (
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
+)
 
 from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
@@ -30,6 +34,8 @@ from fused_memory.config.overlay import (
 from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.config.triage_audit import TriageAuditConfig
+from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
@@ -986,6 +992,26 @@ class FollowupHoldConfig(BaseModel):
     )
 
 
+class ManifestResyncConfig(BaseModel):
+    """The periodic capability-manifest re-sync sweep (fused_memory/server/manifest_resync.py)."""
+
+    enabled: bool = Field(
+        default=True,
+        description=(
+            'RESTART-ONLY: when True, fused-memory re-syncs, in every known project, each '
+            'capability-manifest sidecar edit that has landed on main into its non-terminal '
+            'producers\' metadata.delivered_checks, at startup and then every interval_seconds '
+            '(server/background_loops.py::start_manifest_resync_sweep). A pass skips every '
+            'sidecar whose blob at main is unchanged since its last clean pass.'
+        ),
+    )
+    interval_seconds: float = Field(
+        default=3600.0,
+        gt=0,
+        description='RESTART-ONLY: seconds between two passes of the manifest re-sync sweep.',
+    )
+
+
 # --- Mem0 metadata write-boundary validation (task 3195, leaf β) ---
 
 _RETIRED_MEMORY_METADATA_KEYS: frozenset[str] = frozenset({'enforce_kind_registry'})
@@ -1071,10 +1097,13 @@ class MemoryMetadataConfig(BaseModel):
 # --- Task status transition authority (task 2175, rho1b) ---
 
 class TaskStatusConfig(BaseModel):
-    """Governs the ``TaskInterceptor`` transition-legality gate (Table A).
+    """Governs the transition verdict of ``SqliteTaskBackend``'s status writers (Table A).
 
-    Backed by ``shared.task_transitions.is_legal_transition`` (the shared
-    (from, to, actor) legality table). This is a top-level config section —
+    ``SqliteTaskBackend.set_task_status`` / ``set_status_and_stamp_audit``
+    apply ``shared.task_transitions.transition_verdict`` (the shared
+    (from, to, actor) legality table) to every status write; this flag decides
+    only whether an edge outside the actor's table is refused or logged. A
+    terminal exit without a reopen_reason is refused either way (task 9248). This is a top-level config section —
     NOT nested under ``taskmaster`` — because it governs a schema shared with
     the orchestrator, mirroring ``TaskMetadataConfig``.
     """
@@ -1084,8 +1113,8 @@ class TaskStatusConfig(BaseModel):
         description=(
             "RED-TIER/restart-only log-mode gate: False (default) => an "
             "illegal (from,to,actor) transition emits an 'illegal_transition "
-            "would-reject' WARNING at the interceptor and the write "
-            "proceeds; True => a typed illegal_transition rejection. "
+            "would-reject' WARNING at the backend's status writers and the "
+            "write proceeds; True => a typed illegal_transition rejection. "
             "Flipped only after the Gamma soak; not hot-reloadable."
         ),
     )
@@ -1100,8 +1129,8 @@ class CancelReasonConfig(BaseModel):
             'Off: a cancel with no cancel_reason is allowed, while a supplied one is still '
             'validated and stamped. On: a cancel with no cancel_reason is refused as '
             'cancel_reason_required. Green-tier: read per call off the interceptor\'s '
-            'shared config. A follow-up turns it on once the fleet runs task 8264\'s '
-            'callers; task 13129 removes it.'
+            'shared config. The schema default stays off for code-default configs, '
+            'while the tracked config.yaml ships it on (task 14073); task 13129 removes it.'
         ),
     )
 
@@ -2331,7 +2360,7 @@ class ReconciliationConfig(BaseModel):
     # Escalation
     escalation_port: int = Field(default=8103)
     escalation_host: str = Field(default='127.0.0.1')
-    escalation_queue_dir: str = Field(default='./data/reconciliation/escalations')
+    escalation_queue_dir: str = Field(default=RECONCILIATION_ESCALATION_QUEUE_RELPATH)
 
     # Aggregate storm alarm for dead_owner_shielded suppression bursts (task 1755 / PRD β).
     # When >=threshold suppressions occur within a rolling window_seconds, a single loud
@@ -3069,27 +3098,6 @@ class CuratorConfig(BaseModel):
             "self-referential recon code-fix premises; matching candidates are "
             "dropped BEFORE any LLM call only while the live source/tests still "
             "refute the premise. None disables the guard."
-        ),
-    )
-
-    # Recon claim-verification backstop (task 2438): when True, specific
-    # code-level tokens a Stage 2 candidate attributes to a completed
-    # task/commit/ACTION (a metadata key, a stamp like foo=true, a named
-    # identifier) are verified against the live source tree + git history
-    # before the candidate is filed. Unlike recon_code_fix_premise_registry_path
-    # above, an unverified token is never dropped — it is only logged as an
-    # advisory recon_claim_verification.unverified WARNING for human review.
-    # False (default) disables the guard, keeping every existing caller
-    # byte-identical.
-    recon_claim_verification_enabled: bool = Field(
-        default=False,
-        description=(
-            "When True, the recon claim-verification backstop runs on filed "
-            "candidates: code-level tokens attributed to a completed "
-            "task/commit/ACTION are verified against the live tree + git "
-            "history, and unverified tokens are logged as "
-            "recon_claim_verification.unverified WARNINGs for human review. "
-            "False disables the guard."
         ),
     )
 
@@ -4608,6 +4616,7 @@ class FusedMemoryConfig(BaseSettings):
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
+    manifest_resync: ManifestResyncConfig = Field(default_factory=ManifestResyncConfig)
     # Restart-only: not in config/reload.py RELOADABLE_FIELDS, though the interceptor
     # reads it per call (docs/task-authoring.md §3.4).
     holders: HoldersConfig = Field(default_factory=HoldersConfig)
@@ -4619,6 +4628,10 @@ class FusedMemoryConfig(BaseSettings):
     # reload.py descends only into required submodels, so nullability here would
     # cost the section its per-leaf hot-reload.
     write_triage: WriteTriageConfig = Field(default_factory=WriteTriageConfig)
+    # Restart-only, read afresh by each audit run (config/triage_audit.py).
+    triage_audit: TriageAuditConfig = Field(default_factory=TriageAuditConfig)
+    # Restart-only but for one green-tier leaf (config/triage_rollout.py).
+    triage_rollout: TriageRolloutConfig = Field(default_factory=TriageRolloutConfig)
     # Top-level, NOT inside write_triage: calibrate_write_triage.py's pooled
     # writer owns that block's span, so a nested key would be re-emitted among
     # the hand-set knobs or dropped by a reify --write-config.

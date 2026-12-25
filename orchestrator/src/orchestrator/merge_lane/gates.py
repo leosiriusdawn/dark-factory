@@ -47,7 +47,7 @@ from orchestrator.merge_lane.branch_range import (
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence
+from orchestrator.merge_lane.outcome_facts import ConflictEvidence, conflict_event_payload
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
     GateClearance,
@@ -65,7 +65,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     OutcomeKind,
-    TerminalOutcomeRetention,
 )
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
@@ -78,6 +77,7 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -92,8 +92,7 @@ MUST remain False until the sole remaining γ3 precondition lands:
      of falling through to ``_mark_blocked`` with an empty reason.
   2. The gen-(n+1) registry slot handoff via ATTACH_AND_CHAIN (re-acquiring the
      branch slot in InFlightMergeRegistry for the chained request without tripping
-     the gen-1 done-callback double-release, and threading TerminalOutcomeRetention
-     from the harness into the workers — harness.py:3238 omits both today).
+     the gen-1 done-callback double-release).
 
 While False, _finalize_advanced_merge ignores chain_ctx on equivalence failures
 and returns 'blocked' exactly as before γ2, so no 'superseded' outcome can reach
@@ -264,6 +263,7 @@ def _emit_merge_attempt(
     gate_clearance: GateClearance | None = None,
     conflict_evidence: ConflictEvidence | None = None,
     post_landing_typecheck: PostLandingTypecheck | None = None,
+    main_sha: str | None = None,
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -332,6 +332,11 @@ def _emit_merge_attempt(
     ``'post_landing_typecheck'``.  When omitted (every other row), no key is
     added.
 
+    *main_sha* is the bare-main SHA a ``main_health_red`` row judged red (task
+    7925), written under ``'main_sha'``;
+    ``shared/src/shared/chain_telemetry.py`` reads it to attribute red mains to
+    chain landings.  When omitted (every other row), no key is added.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -355,6 +360,8 @@ def _emit_merge_attempt(
             data['gate_clearance'] = gate_clearance.value
         if post_landing_typecheck is not None:
             data['post_landing_typecheck'] = post_landing_typecheck.value
+        if main_sha is not None:
+            data['main_sha'] = main_sha
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -365,8 +372,7 @@ def _emit_merge_attempt(
                 # Recorded unconditionally: a reader never has to know the cap
                 # to tell a short citation from a truncated one.
                 data[f'{key}_total'] = len(items)
-        if conflict_evidence is not None:
-            data.update(conflict_evidence.to_event_payload())
+        data.update(conflict_event_payload(conflict_evidence))
         event_store.emit(
             EventType.merge_attempt, task_id=task_id, phase='merge',
             data=data, duration_ms=duration_ms,
@@ -798,9 +804,9 @@ class _GenerationChainContext:
     """Bundle passed from a worker into _finalize_advanced_merge for γ2 auto-chaining.
 
     Carries the worker's queue, the per-branch generation counter dict, the
-    configured maximum, and the worker's ``_maybe_auto_chain_generation`` so
+    configured maximum, the worker's ``_maybe_auto_chain_generation`` so
     _finalize_advanced_merge can delegate to it without a direct worker
-    reference.
+    reference, and the scheduler's tier lookup for the chained request.
 
     Defaulting to None in _finalize_advanced_merge preserves the function's
     behaviour for trains (_do_train_merge passes None, per PRD D9) and all
@@ -811,11 +817,8 @@ class _GenerationChainContext:
     counts: dict  # dict[str, int] — per-branch chain counter
     max_auto_generations: int
     maybe_auto_chain_generation: Callable[..., Awaitable[MergeOutcome | None]]
-    retention: TerminalOutcomeRetention | None = None
-    """Retention ring to pass to enqueue_merge_request for the chained gen-(n+1)
-    request so its terminal outcome is recorded (provenance: superseded_by resolves).
-    The in-flight-registry SLOT HANDOFF for gen-(n+1) belongs to γ3's ATTACH_AND_CHAIN
-    scope and is the second precondition guarded by AUTO_CHAIN_GENERATIONS_ENABLED."""
+    task_priority: TaskPriorityLookup | None = None
+    """The scheduler's tier lookup, recorded on the chained request's merge_queued row."""
 
 
 async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
@@ -1029,7 +1032,7 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
         counts=ctx.chain_ctx.counts,
         queue=ctx.chain_ctx.queue,
         max_auto_generations=ctx.chain_ctx.max_auto_generations,
-        retention=ctx.chain_ctx.retention,
+        task_priority=ctx.chain_ctx.task_priority,
     )
     if chained is None:
         return None
@@ -4102,8 +4105,9 @@ async def _reverify_rebased_tree(
     """Shared gate for the disjoint-delta re-verify check.
 
     Called by both CAS loops after ``advance_main`` returns
-    ``'rebased_pending_reverify'``: ``SpeculativeMergeWorker._finalize_inflight``
-    and ``worker.py::_advance_train``.  For a train's ``GroupMergeRequest``,
+    ``'rebased_pending_reverify'``, only through ``worker.py::_gate_rebased_tip``,
+    which takes its SHAs from a ``merge_lane/cas_cursor.py::GateSpan``: the
+    single-branch loop parks it on the head, the train loop awaits it inline.  For a train's ``GroupMergeRequest``,
     ``req.worktree`` is the TIP's worktree, whose stacked history carries
     every member's commits, so the branch-touched set is the train's union
     footprint, not the tip member's own diff.
@@ -4172,7 +4176,10 @@ async def _reverify_rebased_tree(
         The commit whose tree the lane already holds verified green: the
         verified merge commit, or the tip a previous gate cleared.
     rebased_from:
-        The original ``expected_main`` SHA (pre-churn main tip).
+        The main the verified tree's verification is anchored on
+        (``merge_lane/cas_cursor.py::CasCursor.verified_base``), not the main
+        the last advance expected: after a lost CAS that is the re-read main,
+        and a delta from it omits the drift that won the CAS (task 6232).
     rebased_onto:
         The current main SHA the branch was rebased onto.
     timeouts / enospc_retries / max_timeouts / max_enospc:

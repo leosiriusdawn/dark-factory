@@ -26,8 +26,8 @@ from fused_memory.maintenance.link_heal_store import (
     ToolCaller,
 )
 from fused_memory.maintenance.overtaken_claim_candidates import SOURCE, SOURCE_KEY
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY
 from fused_memory.models.enums import MEM0_PRIMARY, MemoryCategory
-from fused_memory.server.grouped_read import AMENDMENT_KIND, PARENT_ID_KEY
 from fused_memory.utils.canonical_labels import Referent, parse_node_name
 
 TASK_FACTS_TOOL = 'get_task_facts'

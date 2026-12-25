@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'MERGE_HALT_CATEGORIES',
     'MERGE_HALT_CATEGORY_BY_STATUS',
     'MERGE_HALT_STATUSES',
     'MergeHaltControl',
@@ -33,6 +34,9 @@ MERGE_HALT_CATEGORY_BY_STATUS: Mapping[str, str] = types.MappingProxyType({
 })
 
 MERGE_HALT_STATUSES: frozenset[str] = frozenset(MERGE_HALT_CATEGORY_BY_STATUS)
+
+MERGE_HALT_CATEGORIES: tuple[str, ...] = tuple(dict.fromkeys(MERGE_HALT_CATEGORY_BY_STATUS.values()))
+"""The escalation categories that own a merge-queue halt."""
 
 
 class MergeHaltEscalationText(NamedTuple):

@@ -3,7 +3,7 @@
 Several suites need the same mock-backed ``MemoryConsolidator``, among them
 behavioural payload/section rendering tests and the structural builder-parity
 guard (task 4708), which needs a real instance only to drive
-``_render_required_sections()``.
+``_render_required_sections(...)``.
 
 WHY A MODULE RATHER THAN A CROSS-SUITE IMPORT. The parity guard used to obtain the
 factory with ``from reconciliation.test_stage1 import _make_consolidator``. That
@@ -63,10 +63,10 @@ def make_consolidator(
 ) -> MemoryConsolidator:
     """Build a MemoryConsolidator with mocked deps through ``stage_builders.build_stage``.
 
-    ``recon_report_port`` is forwarded to the constructor only when given, so
-    ``BaseStage``'s own default stays the single point of truth for the port.
+    ``recon_report_port`` is forwarded only when given, so ServerConfig's
+    default (which ``build_stage`` applies) stays the single point of truth for the port.
     ``project_id`` names the stage's scope project. ``stage_kwargs`` are
-    forwarded to ``build_stage``: constructor kwargs, harness-set inputs
+    forwarded to ``build_stage``: collaborator keywords, Stage1Inputs keywords
     (overriding the ``episode_limit=5`` / ``memory_limit=10`` defaults), and
     ``escalation_url`` / ``escalation_queue``.
 
@@ -76,9 +76,9 @@ def make_consolidator(
     site — a required ``scope`` can no longer carry a falsy root. The former
     empty-root tests were removed accordingly (task 2146).
 
-    ``filtered_task_tree`` is left at its class default of ``None``, which
-    several callers rely on as the "no section applies" state — set it
-    it (a ``filtered_task_tree=`` kwarg) when a section must render.
+    ``filtered_task_tree`` is left at its Stage1Inputs default of ``None``,
+    which several callers rely on as the "no section applies" state — pass a
+    ``filtered_task_tree=`` kwarg when a section must render.
     """
     config = ReconciliationConfig()
     memory_mock = AsyncMock()

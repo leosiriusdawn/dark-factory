@@ -1,4 +1,4 @@
-"""The SQLite durability policy leaf: its declared values, its selection, and the WAL invariant."""
+"""The SQLite durability policy leaf: its declared values, the triad each selection applies, and the WAL invariant."""
 
 from __future__ import annotations
 
@@ -6,14 +6,13 @@ import sqlite3
 
 import pytest
 
+from shared.durability import Durability, use_durability
 from shared.sqlite_durability import (
     DURABILITY_TRIAD,
     SCRATCH_TRIAD,
-    Durability,
     SqlitePragma,
     active_triad,
     require_wal_journal_mode,
-    use_durability,
 )
 
 
@@ -59,17 +58,9 @@ def test_scratch_durability_differs_from_production_only_in_fsync():
     assert {p.name: p.value for p in scratch} == {**production, 'synchronous': 0}
 
 
-def test_a_nested_selection_restores_the_enclosing_one():
+def test_the_active_triad_follows_the_durability_selection():
     with use_durability(Durability.SCRATCH):
-        with use_durability(Durability.FULL):
-            assert active_triad() == DURABILITY_TRIAD
         assert active_triad() == SCRATCH_TRIAD
-    assert active_triad() == DURABILITY_TRIAD
-
-
-def test_a_raising_body_still_restores_the_selection():
-    with pytest.raises(ValueError, match='boom'), use_durability(Durability.SCRATCH):
-        raise ValueError('boom')
     assert active_triad() == DURABILITY_TRIAD
 
 

@@ -29,7 +29,6 @@ AsyncMock(return_value=[...])``, driving ``acquire_next()`` directly,
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import _psi_admission_yaml
@@ -41,7 +40,6 @@ from _scheduler_owner import schedulers as schedulers
 from shared.psi import PsiSample
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
-from orchestrator.event_store import EventStore
 from orchestrator.scheduler import Scheduler
 
 _nondefault_psi_admission_yaml = _psi_admission_yaml.nondefault_psi_admission_yaml
@@ -122,7 +120,7 @@ async def _sole_deferral_data(schedulers: Schedulers, sample: PsiSample, psi_cfg
     event_store = _RecordingEventStore()
     scheduler = schedulers.own(Scheduler(
         OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg),
-        event_store=cast(EventStore, event_store),
+        event_store=event_store,
     ))
     scheduler.finish_startup()
     scheduler._read_psi_sample = lambda: sample
@@ -140,7 +138,7 @@ async def _dispatches_undeferred(schedulers: Schedulers, sample: PsiSample, psi_
     event_store = _RecordingEventStore()
     scheduler = schedulers.own(Scheduler(
         OrchestratorConfig(max_per_module=1, psi_admission=psi_cfg),
-        event_store=cast(EventStore, event_store),
+        event_store=event_store,
     ))
     scheduler.finish_startup()
     scheduler._read_psi_sample = lambda: sample
@@ -168,7 +166,7 @@ class TestDispatchAdmissionThrottleDirection:
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
         ))
         scheduler.finish_startup()
         # cpu_some10=90 is OVER this file's explicit cpu_some_avg10=85.0 threshold.
@@ -232,7 +230,7 @@ class TestDispatchAdmissionWorkConserving:
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
         ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(read_ok=True)  # all metrics 0.0 — idle
@@ -266,7 +264,7 @@ class TestDispatchAdmissionFloorDeadlockFreedom:
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
         ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
@@ -288,7 +286,7 @@ class TestDispatchAdmissionFloorDeadlockFreedom:
             max_per_module=1,
             psi_admission=cpu_arm_cfg(min_inflight_floor=2),
         )
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
@@ -418,7 +416,7 @@ class TestDispatchAdmissionDisabledGate:
             max_per_module=1,
             psi_admission=cpu_arm_cfg(enabled=False),
         )
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         reader = Mock(return_value=_psi(cpu_some10=99.0, read_ok=True))
@@ -452,7 +450,7 @@ class TestDispatchAdmissionFailOpen:
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
         ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=99.0, read_ok=False)
@@ -595,7 +593,7 @@ class TestDispatchAdmissionOnceDedupAndRateLimit:
         event_store = _RecordingEventStore()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
         ))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: _psi(cpu_some10=90.0, read_ok=True)
@@ -620,7 +618,7 @@ class TestDispatchAdmissionOnceDedupAndRateLimit:
         clock = _FakeClock()
         scheduler = schedulers.own(Scheduler(
             OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg()),
-            event_store=cast(EventStore, event_store),
+            event_store=event_store,
             time_source=clock,
         ))
         scheduler.finish_startup()
@@ -661,14 +659,14 @@ class TestDispatchAdmissionPinnedLoopParity:
     async def test_pinned_heavy_deferred_nonpinned_deterministic_dispatches(
         self, schedulers: Schedulers, tmp_path
     ) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'Z', pinned=True)
 
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
 
         schedulers.own(scheduler)
         scheduler.finish_startup()
@@ -692,14 +690,14 @@ class TestDispatchAdmissionPinnedLoopParity:
         assert len(deferred_events) == 1
 
     async def test_pinned_deterministic_dispatches_under_saturation(self, schedulers: Schedulers, tmp_path) -> None:
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1, psi_admission=cpu_arm_cfg())
         store = OverrideStore(tmp_path / 'o.db')
         store.set_override('/proj', 'W', pinned=True)
 
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
 
         schedulers.own(scheduler)
         scheduler.finish_startup()

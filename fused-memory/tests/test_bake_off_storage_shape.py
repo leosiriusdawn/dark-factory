@@ -2565,12 +2565,10 @@ class TestTheCharProxyNameIsTrueOfItsArithmetic:
 
     def test_it_delegates_to_the_repos_one_chars_per_token_helper(self):
         """INV-5: a second literal `// 4` here could drift from
-        `context_assembler.estimate_tokens` with no test noticing.  Asserted
+        `token_estimate.estimate_tokens` with no test noticing.  Asserted
         by VALUE — introspecting the function object would only restate the
         import."""
-        from fused_memory.reconciliation.context_assembler import (
-            estimate_tokens,
-        )
+        from fused_memory.utils.token_estimate import estimate_tokens
 
         mod = _mod()
         for text in ('', 'x', 'x' * 40, 'mixed English/JSON {"a": 1}' * 7):
@@ -4451,7 +4449,7 @@ def _driver_config(recon_dir: Path) -> _FakeConfig:
         # The SHARED durable-write-queue path, as the schema yields it:
         # anchored at the checkout, so from every cwd it is the live server's
         # own queue DB.  The driver must repoint it at a per-run temp dir
-        # before `MemoryService.initialize()` can attach to it.
+        # before the MemoryService it opens is constructed over it.
         queue=types.SimpleNamespace(data_dir=QueueConfig().data_dir),
     )
 
@@ -4471,6 +4469,7 @@ class _FakeMem0:
         config,
         search_raises_on: int | None = None,
         add_returns_no_id_on: int | None = None,
+        add_raises_on: int | None = None,
         add_ticks: int = 1,
     ):
         self._config = config
@@ -4478,7 +4477,7 @@ class _FakeMem0:
         self.searches: list[tuple[str, str, int]] = []    # (project_id, query, limit)
         #: (project_id, config.mem0.persist_history) at every `add`, the moment
         #: a real Mem0Backend builds a project's instance from the config.
-        #: Snapshotted for the reason `queue_data_dir_at_initialize` is: the
+        #: Snapshotted for the reason `queue_data_dir_at_construction` is: the
         #: config is held by REFERENCE, so a post-run read cannot tell "turned
         #: off before seeding" from "turned off too late".
         self.persist_history_at_add: list[tuple[str, bool]] = []
@@ -4490,6 +4489,9 @@ class _FakeMem0:
         #: 1-based ordinal of an `add` that returns a result with no id — the
         #: shape that makes `seed_arm._write` raise SeedingError.
         self._add_returns_no_id_on = add_returns_no_id_on
+        #: 1-based ordinal of an `add` that raises the way an unreachable
+        #: Qdrant does, the first store contact of a run that opens nothing.
+        self._add_raises_on = add_raises_on
         #: Event-loop ticks a successful `add` parks for.  >1 keeps a sibling
         #: measurably in flight past the moment a failing peer raises, which
         #: is the only way to tell "awaited every write" from "propagated and
@@ -4508,6 +4510,8 @@ class _FakeMem0:
         self.inflight += 1
         self.max_inflight = max(self.max_inflight, self.inflight)
         try:
+            if ordinal == self._add_raises_on:
+                raise RuntimeError('qdrant unreachable')
             if ordinal == self._add_returns_no_id_on:
                 # Fails WITHOUT suspending, so its peers are still parked below
                 # when `seed_arm` sees the error.
@@ -4563,19 +4567,23 @@ class _FakeMemoryService:
     def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
         self.write_journal = write_journal
-        self.initialized = False
         self.closed = False
         # `config` is held by REFERENCE, so reading `config.queue.data_dir`
         # after the run cannot tell "repointed before the queue was built"
-        # apart from "repointed afterwards, too late".  Snapshot it at the
-        # moment the real `initialize()` constructs its `DurableWriteQueue` —
-        # that is when attaching to the shared path would do the damage.
-        self.queue_data_dir_at_initialize: str | None = None
+        # apart from "repointed afterwards, too late".  Snapshot it at
+        # construction, which is when the real MemoryService binds its
+        # `DurableWriteQueue` to that folder.
+        self.queue_data_dir_at_construction: str = config.queue.data_dir
+        #: Every opening the factory asked for, in order.  The driver opens
+        #: ServiceOpen.NONE, so a run leaves this empty.
+        self.openings: list[str] = []
         type(self).instances.append(self)
 
     async def initialize(self):
-        self.initialized = True
-        self.queue_data_dir_at_initialize = self.config.queue.data_dir
+        self.openings.append('initialize')
+
+    async def initialize_for_reads(self):
+        self.openings.append('initialize_for_reads')
 
     async def close(self):
         self.closed = True
@@ -4602,6 +4610,7 @@ def _install_driver_doubles(
     *,
     search_raises_on: int | None = None,
     add_returns_no_id_on: int | None = None,
+    add_raises_on: int | None = None,
     add_ticks: int = 1,
 ):
     """Patch the three seams the driver reaches through, at their source.
@@ -4629,6 +4638,7 @@ def _install_driver_doubles(
             config=config,
             search_raises_on=search_raises_on,
             add_returns_no_id_on=add_returns_no_id_on,
+            add_raises_on=add_raises_on,
             add_ticks=add_ticks,
         ),
     )
@@ -4679,6 +4689,10 @@ class _DriverRun:
     probe_hits: tuple[dict[str, list[str]], ...]
     injection_loads: tuple[tuple, ...]
     caller_config: _FakeConfig
+    #: The scratch root ``tempfile.gettempdir()`` answered during the run.  A
+    #: module-scoped recording runs before the autouse per-test
+    #: ``private_tempdir``, so the run gets a private root of its own.
+    scratch_root: Path
 
     @property
     def service(self) -> _FakeMemoryService:
@@ -4762,6 +4776,9 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
         mp.setattr(mod, 'run_arm', _record_run_arm)
         mp.setattr(mod, 'resolve_guard_threshold', _record_guard_read)
         mp.setattr(mod, 'load_regrowth_injections', _record_injection_load)
+        scratch_root = directory / 'tempdir'
+        scratch_root.mkdir()
+        mp.setattr(tempfile, 'tempdir', str(scratch_root))
         caller_config = _driver_config(directory / 'recon')
 
         report = asyncio.run(mod.run_bake_off(config=caller_config, **run_kwargs))
@@ -4781,6 +4798,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
             probe_hits=tuple(probe_hits),
             injection_loads=tuple(injection_loads),
             caller_config=caller_config,
+            scratch_root=scratch_root,
         )
 
 
@@ -5000,13 +5018,10 @@ class TestRunBakeOffWiring:
         """A failed bake-off must not hold the cron off — the case a TTL
         would exist to bound, and the reason none is needed."""
         mod = _mod()
-        _install_driver_doubles(monkeypatch, tmp_path)
+        # The run opens nothing, so its first store contact is the first seed
+        # write: that is where an unreachable Qdrant raises.
+        _install_driver_doubles(monkeypatch, tmp_path, add_raises_on=1)
         reaper = mod.load_cleanup_script()
-
-        async def _initialize_explodes(self):
-            raise RuntimeError('qdrant unreachable')
-
-        monkeypatch.setattr(_FakeMemoryService, 'initialize', _initialize_explodes)
 
         with pytest.raises(RuntimeError, match='qdrant unreachable'):
             await mod.run_bake_off(**_SMALL_RUN)
@@ -5099,15 +5114,20 @@ class TestRunBakeOffWiring:
         shared = _driver_config(tmp_path / 'recon').queue.data_dir
         runs = (small_run, six_arm_run)
 
-        # Read at `initialize()`, not after the run: the repoint has to have
+        # The run opens ServiceOpen.NONE: no queue store, journal or graph
+        # connection is ever opened, so there is nothing to attach through.
+        assert [run.service.openings for run in runs] == [[], []]
+
+        # Read at construction, not after the run: the repoint has to have
         # happened BEFORE the queue is built to be worth anything, and the
         # config is held by reference so an after-the-fact read cannot tell
-        # the two apart.
-        attached = [run.service.queue_data_dir_at_initialize for run in runs]
+        # the two apart.  The repoint stays under NONE so that a future FULL
+        # opening is refused with QueueNotServed instead of attaching to the
+        # live queue (plans/fm-cross-process-identity-exclusion-prd.md ζ).
+        attached = [run.service.queue_data_dir_at_construction for run in runs]
         assert [len(run.services) for run in runs] == [1, 1]
-        assert all(a is not None for a in attached)
 
-        for a in attached:
+        for run, a in zip(runs, attached, strict=True):
             assert a != shared, (
                 f'the run attached to the shared queue path {shared!r} — a '
                 f'real MemoryService would have recovered and drained the '
@@ -5119,7 +5139,7 @@ class TestRunBakeOffWiring:
                 f'{a!r} is relative, so it still resolves against whatever '
                 f'cwd the run happens to have — the exact failure mode'
             )
-            assert path.is_relative_to(Path(tempfile.gettempdir()))
+            assert path.is_relative_to(run.scratch_root)
             # Outside the checkout, so no run leaves queue state in a tree
             # nothing sweeps...
             assert not path.is_relative_to(SCRIPT_PATH.parent.parent)
@@ -5131,31 +5151,22 @@ class TestRunBakeOffWiring:
         assert attached[0] != attached[1]
 
     @pytest.mark.asyncio
-    async def test_a_failed_initialize_still_tears_the_run_down(self, monkeypatch, tmp_path):
-        """The queue temp dir and the service were acquired OUTSIDE the
-        `try:`/`finally:` that cleans them up, so the one failure mode the
-        temp dir exists for — `initialize()` raising, which is exactly what an
-        unreachable Qdrant, a missing key, or a durable-queue recovery failure
-        does — leaked the directory and skipped `close()`.
+    async def test_a_failed_run_is_still_torn_down(self, monkeypatch, tmp_path):
+        """The queue temp dir and the service were once acquired OUTSIDE the
+        `try:`/`finally:` that cleans them up, so a run failing on the store
+        (an unreachable Qdrant, a missing key) leaked the directory and
+        skipped `close()`.
+
+        The run opens ServiceOpen.NONE, so its first store contact, and the
+        first place that failure surfaces, is the first seed write.
 
         The test above proves the happy path removes the dir; that is the
         cheap half.  The module comment above the `mkdtemp` argues at length
         that this queue must never outlive the run, and a teardown that only
         holds when nothing goes wrong does not carry that argument.
-
-        `MemoryService.close()` is safe on a partially-initialised service —
-        every sub-close goes through `_safe_close`, which is time-boxed and
-        logs without re-raising (memory_service.py:1192) — so the finally can
-        call it unguarded rather than swallowing close failures on the happy
-        path too.
         """
         mod = _mod()
-        drops = _install_driver_doubles(monkeypatch, tmp_path)
-
-        async def _initialize_explodes(self):
-            raise RuntimeError('qdrant unreachable')
-
-        monkeypatch.setattr(_FakeMemoryService, 'initialize', _initialize_explodes)
+        drops = _install_driver_doubles(monkeypatch, tmp_path, add_raises_on=1)
 
         with pytest.raises(RuntimeError, match='qdrant unreachable'):
             await mod.run_bake_off(**_SMALL_RUN)
@@ -5173,13 +5184,16 @@ class TestRunBakeOffWiring:
             f'accumulates one directory per failed attempt'
         )
         assert service.closed, (
-            'close() was skipped, so whatever initialize() managed to build '
-            'before raising is never torn down'
+            'close() was skipped, so the service the failed run held is never '
+            'torn down'
         )
         # The ephemeral collections are dropped on the way out too: a failure
         # after the pre-clean drop must not leave a half-seeded arm behind for
-        # the next run to measure.
-        assert drops.calls, 'nothing was dropped on the failure path'
+        # the next run to measure.  Two drops: the pre-run sweep, then the
+        # teardown.
+        assert len(drops.calls) == 2, (
+            f'expected the pre-run sweep and the teardown drop, got {drops.calls}'
+        )
 
     def test_it_copies_the_config_rather_than_mutating_the_callers(
         self, small_run,

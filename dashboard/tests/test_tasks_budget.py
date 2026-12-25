@@ -32,7 +32,8 @@ from __future__ import annotations
 import pytest
 from _browser_abort import browser_abort_ms
 
-from dashboard.data import active_tasks, mcp_fanout, task_lookup, task_snapshot, tasks
+from dashboard.data import active_tasks, task_lookup, task_snapshot, tasks
+from dashboard.data.ttl_cache import TASK_LOOKUP_POLICY, TASK_SNAPSHOT_POLICY, CachePolicy
 
 # The tightest real caller of /api/v2/dashboard/tasks is the dashboard's own
 # poll loop, whose fetch wrapper aborts the request after the delay data.js
@@ -176,32 +177,36 @@ def test_tasks_budget_is_structurally_deliverable() -> None:
 
 
 @pytest.mark.parametrize(
-    'enclosing_deadline',
+    ('enclosing_deadline', 'policy'),
     [
         pytest.param(
             active_tasks.TASKS_BUDGET.per_project,
+            TASK_SNAPSHOT_POLICY,
             id='active_tasks.TASKS_BUDGET.per_project',
         ),
         pytest.param(
             task_lookup.LOOKUP_BUDGET_SECONDS,
+            TASK_LOOKUP_POLICY,
             id='task_lookup.LOOKUP_BUDGET_SECONDS',
         ),
     ],
 )
 def test_lock_acquire_bound_is_unreachable_under_each_bounded_caller(
-    enclosing_deadline: float,
+    enclosing_deadline: float, policy: CachePolicy,
 ) -> None:
-    """Each caller the reachability paragraph names must time out before the lock bound.
+    """A caller under one of these enclosing deadlines must stay under its cache's lock bound.
 
-    One param per enclosing deadline that the paragraph above
-    ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS`` calls unreachable; the
-    derivation lives there, not here.
+    Each param is a caller's enclosing deadline and the policy of the cache it
+    waits on. The deadline must be shorter than that policy's
+    ``lock_acquire_timeout_seconds``, so the caller is cancelled before the
+    cache's bounded wait can fire: a wedge then surfaces as that caller's
+    stale or unknown answer, never as a bypass.
     """
-    lock_bound = mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS
+    lock_bound = policy.lock_acquire_timeout_seconds
 
     assert lock_bound > enclosing_deadline, (
-        f'lock bound {lock_bound}s <= enclosing deadline {enclosing_deadline}s; '
-        'see the reachability paragraph above '
-        'mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS and update it deliberately '
-        'rather than retuning a constant just to pass'
+        f'enclosing deadline {enclosing_deadline}s must stay under its cache\'s lock '
+        f'bound ({lock_bound}s), so this caller is cancelled before the bounded wait '
+        'fires; change one of them deliberately rather than retuning a constant just '
+        'to pass'
     )

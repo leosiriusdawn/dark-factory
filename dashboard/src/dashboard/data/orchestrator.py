@@ -66,12 +66,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 
-from dashboard.config import _CANONICAL_CONFIG_NAME, DashboardConfig
+from dashboard.config import CANONICAL_CONFIG_NAME, DashboardConfig
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_project_root(prd: str, default_root: Path) -> Path:
+def resolve_project_root(prd: str, default_root: Path) -> Path:
     """Find the project root for an orchestrator by walking up from its PRD path.
 
     Looks for a ``.taskmaster/`` directory starting from the PRD's parent.
@@ -111,7 +111,7 @@ def _expand_env_placeholders(value: str) -> str:
     )
 
 
-def _read_project_root_from_config(config_path: str) -> Path | None:
+def read_project_root_from_config(config_path: str) -> Path | None:
     """Extract ``project_root`` from an orchestrator config YAML file.
 
     Handles ``${VAR:default}`` env-var expansion for the project_root value.
@@ -141,7 +141,7 @@ def _load_config_mapping(path: Path) -> Mapping[str, object] | None:
 
     The parse is cached on the file's ``(st_mtime_ns, st_size)``: this is
     reached from every ``/orchestrators`` request (via
-    :func:`_read_project_root_from_config`) as well as the burndown collector,
+    :func:`read_project_root_from_config`) as well as the burndown collector,
     and the pure-Python YAML parse is measurable on the event loop. An edited
     file is re-parsed on the next call. A file that cannot be stat-ed is never
     cached. Every caller shares the cached mapping, so it is returned as a
@@ -285,7 +285,7 @@ def read_run_slot_capacity(project_root: Path | str) -> int | None:
     dropping only a bad reserve would understate capacity and false-alarm.
     Never raises — see :func:`_load_config_mapping`.
     """
-    path = Path(project_root) / _CANONICAL_CONFIG_NAME
+    path = Path(project_root) / CANONICAL_CONFIG_NAME
     data = _load_config_mapping(path)
     if data is None:
         return None
@@ -397,9 +397,9 @@ async def discover_orchestrators(config: DashboardConfig) -> list[dict]:
         emitted in each result entry is canonical without further ``.resolve()``.
         """
         if proc.get('prd'):
-            return _resolve_project_root(proc['prd'], config.project_root)
+            return resolve_project_root(proc['prd'], config.project_root)
         if proc.get('config_path'):
-            root = _read_project_root_from_config(proc['config_path'])
+            root = read_project_root_from_config(proc['config_path'])
             if root is not None:
                 return root
         return config.project_root.resolve()

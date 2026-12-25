@@ -21,6 +21,7 @@ from df_pytest_cost_class import (
     DEFAULT_MODE,
     IMPLIED_COST_CLASSES,
     MODE_ENV,
+    VERIFY_ROLE_ENV,
     CostClass,
     Listener,
     Mode,
@@ -29,6 +30,7 @@ from df_pytest_cost_class import (
     classify_spawn,
     classify_walk,
     declared_cost_class,
+    gate_refusal_message,
     listener_on,
     loop_clock_is_virtual,
     resolve_mode,
@@ -71,6 +73,57 @@ class TestDeclaredCostClass:
     @pytest.mark.parametrize('name', ['slow', 'reads_git_history', 'timing'])
     def test_other_buckets_imply_nothing(self, name: str) -> None:
         assert declared_cost_class([name]) is CostClass.SMALL
+
+
+_OFF_GATE_ENTRY = 'cost-class-off-gate-<leg>'
+_NODEID = 'tests/test_x.py::test_y'
+
+
+class TestGateRefusalMessage:
+    @pytest.mark.defect('followup:8398:cost-class-tidyups-message-probes-docs')
+    @pytest.mark.parametrize('bucket', sorted(IMPLIED_COST_CLASSES))
+    def test_a_bucket_mark_alone_names_its_own_selection(self, bucket: str) -> None:
+        message = gate_refusal_message(_NODEID, [bucket], 'merge')
+        assert f'-m {bucket}' in message
+        assert 'cost-class-off-gate' not in message
+
+    @pytest.mark.parametrize('mark', ['large', 'host'])
+    def test_a_cost_mark_names_the_cost_class_entry(self, mark: str) -> None:
+        assert _OFF_GATE_ENTRY in gate_refusal_message(_NODEID, [mark], 'merge')
+
+    @pytest.mark.defect('followup:8398:cost-class-tidyups-message-probes-docs')
+    def test_a_cost_mark_and_a_bucket_name_both_lanes(self) -> None:
+        message = gate_refusal_message(_NODEID, ['large', 'warm_lane_bash'], 'task')
+        assert _OFF_GATE_ENTRY in message
+        assert '-m warm_lane_bash' in message
+
+    @pytest.mark.defect('followup:8398:cost-class-tidyups-message-probes-docs')
+    def test_a_medium_mark_adds_no_off_gate_lane(self) -> None:
+        message = gate_refusal_message(_NODEID, ['medium', 'integration'], 'merge')
+        assert f'{_NODEID} is host' in message
+        assert '-m integration' in message
+        assert 'cost-class-off-gate' not in message
+
+    @pytest.mark.parametrize(('marks', 'label'), [(['large'], 'large'), (['host'], 'host'), (['smoke'], 'host')])
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    def test_the_message_names_class_role_and_docs(self, marks: list[str], label: str, role: str) -> None:
+        message = gate_refusal_message(_NODEID, marks, role)
+        assert f'{_NODEID} is {label}' in message
+        assert f'{VERIFY_ROLE_ENV}={role}' in message
+        assert 'docs/test-cost-classes.md' in message
+
+    def test_marker_names_may_be_a_one_shot_iterable(self) -> None:
+        message = gate_refusal_message(_NODEID, iter(['host', 'integration']), 'merge')
+        assert f'{_NODEID} is host' in message
+        assert _OFF_GATE_ENTRY in message
+        assert '-m integration' in message
+
+    @pytest.mark.parametrize('marks', [[], ['medium'], ['slow', 'timing']])
+    def test_marks_that_select_no_off_gate_lane_are_refused(self, marks: list[str]) -> None:
+        with pytest.raises(ValueError, match='no off-gate lane') as refused:
+            gate_refusal_message(_NODEID, marks, 'merge')
+        assert _NODEID in str(refused.value)
+        assert repr(sorted(marks)) in str(refused.value)
 
 
 @pytest.fixture

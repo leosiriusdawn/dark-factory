@@ -83,11 +83,12 @@ SELF_RECOVERED = "self-recovered"
 # into 'self-recovered', which would tell a reader the loop resumed on its own.
 UNIT_DOWN = "unit-down"
 
-# scripts/orchestrator-watchdog.py::_fused_memory_liveness_verdict's own words,
-# reused verbatim so this output collates with its journal lines instead of
-# needing a translation step. 'wedged' is port-open-but-/alive-unanswered;
-# 'port-down' is the socket gone, which under socket activation is a deliberate
-# stop or disable rather than merely a down unit (see that function's docstring).
+# The watchdog probe's own words (scripts/_supervision.py::Verdict), reused
+# verbatim so this output collates with its journal lines instead of needing a
+# translation step. 'wedged' is port-open-but-/alive-unanswered; 'port-down' is
+# the socket gone, which under socket activation is a deliberate stop or
+# disable rather than merely a down unit (OPERATIONS.md §"fused-memory liveness
+# revive").
 WEDGED = "wedged"
 PORT_DOWN = "port-down"
 

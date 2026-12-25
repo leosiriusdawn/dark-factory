@@ -50,7 +50,9 @@ class ServiceOpen(StrEnum):
     * ``FULL`` opens the write journal, then awaits ``initialize()``: every
       backend and the durable queue's store, which is opened but runs no
       worker. It writes nothing to the graph: graph startup maintenance is the
-      server's (``MemoryService.run_startup_maintenance``).
+      server's (``MemoryService.run_startup_maintenance``). It refuses with
+      :class:`QueueNotServed`, before the caller's body runs, a queue folder no
+      server has ever started.
     * ``READS`` opens the write journal, then awaits ``initialize_for_reads()``:
       the stores a read-only run needs, and no queue store.
     * ``NONE`` opens nothing; only the backends that connect lazily on first
@@ -63,6 +65,23 @@ class ServiceOpen(StrEnum):
     FULL = 'full'
     READS = 'reads'
     NONE = 'none'
+
+
+class QueueNotServed(RuntimeError):
+    """A FULL opening found a queue folder no fused-memory server has ever served.
+
+    *data_dir* is the folder's realpath, the form a served stamp records.
+    """
+
+    def __init__(self, data_dir: str) -> None:
+        super().__init__(
+            f'refusing a FULL opening over the queue folder {data_dir}: no fused-memory '
+            f'server has ever served it (no served_by stamp in its queue_meta), so a '
+            f'Graphiti leg this run queued there would never be drained. Run from the '
+            f"environment of the checkout whose server serves this queue (normally the "
+            f"main checkout's .venv), or open ServiceOpen.READS for a read-only run."
+        )
+        self.data_dir = data_dir
 
 
 @contextlib.contextmanager
@@ -101,11 +120,17 @@ def override_config_path(config_path: str | None) -> Generator[None, None, None]
 
 async def _open(
     service: memory_service.MemoryService, journal: WriteJournal, open_as: ServiceOpen,
+    *, config: FusedMemoryConfig,
 ) -> None:
     match open_as:
         case ServiceOpen.FULL:
             await journal.initialize()
             await service.initialize()
+            if await service.durable_queue.served() is None:
+                # The folder is read from the config only here, to name it in
+                # the refusal; the other openings never touch config.queue.
+                raise QueueNotServed(
+                    await asyncio.to_thread(os.path.realpath, config.queue.data_dir))
         case ServiceOpen.READS:
             await journal.initialize()
             await service.initialize_for_reads()
@@ -172,7 +197,13 @@ async def maintenance_stores(
 
     The service is never started.  A script's queued Graphiti leg lands when
     the server next starts workers for that group, and ``get_queue_stats``'
-    ``oldest_pending_age_seconds`` reports the hold.
+    ``oldest_pending_age_seconds`` reports the hold.  A FULL opening therefore
+    requires a queue folder a server has served (its served stamp); over any
+    other folder it raises :class:`QueueNotServed`, naming the folder, with
+    the service already closed.  The check is made at opening, never at
+    enqueue, so legs queued across a server restart window stay durable and a
+    dual write is never split (plans/fm-cross-process-identity-exclusion-prd.md
+    ζ has the rationale).
 
     A caller that turns a failed opening into its own error maps the entry
     alone, never the body. Enter the factory on a ``contextlib.AsyncExitStack``
@@ -220,7 +251,7 @@ async def maintenance_stores(
                 known_projects=known_projects,
                 recon_ledger=recon_ledger,
             )
-            await _open(service, journal, open_as)
+            await _open(service, journal, open_as, config=config)
             yield MaintenanceStores(
                 config=config, service=service, graphiti=graphiti, mem0=mem0,
                 write_journal=journal,
@@ -267,7 +298,8 @@ async def maintenance_service(
 ) -> AsyncIterator[tuple[FusedMemoryConfig, memory_service.MemoryService]]:
     """:func:`maintenance_stores`, yielding only ``(config, service)``.
 
-    Same arguments, construction, opening and close; see that function.
+    Same arguments, construction, opening and close, and QueueNotServed as
+    there; see that function.
 
     Examples::
 

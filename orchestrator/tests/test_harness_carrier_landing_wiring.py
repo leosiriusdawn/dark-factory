@@ -54,7 +54,7 @@ async def _sink_handed_to_the_lane(
     the scheduler afresh, so it gets *sched*.
     """
     worker_cls = MagicMock()
-    monkeypatch.setattr('orchestrator.merge_lane.worker.SpeculativeMergeWorker', worker_cls)
+    monkeypatch.setattr('orchestrator.harness.SpeculativeMergeWorker', worker_cls)
     [service] = [s for s in harness.lifecycle_services() if s.name == 'merge-worker']
     assert isinstance(service, ManagedService)
     monkeypatch.setattr(harness, 'scheduler', sched)

@@ -1,0 +1,18 @@
+{
+  "task_id": "12439",
+  "reason": "known-red: flake gate and observation leave passed-over checks out; one spelling match for junit ids",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_pass.py",
+      "baseline": 23,
+      "current": 24
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7081,
+      "current": 7082
+    }
+  ]
+}

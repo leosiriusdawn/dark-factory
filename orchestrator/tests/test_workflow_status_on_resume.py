@@ -26,6 +26,7 @@ from _workflow_helpers import (
     FakeScheduler,
     _make_resolving_steward,
     _make_status_setting_steward,
+    built_prompt,
     fixed_prompt,
     same_module_siblings,
 )
@@ -33,7 +34,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.pin_reservation import Blocker, BlockerKind
@@ -1032,7 +1033,9 @@ class TestStatusPreservationOnResume:
         workflow._has_prior_implementation = MagicMock(  # type: ignore[method-assign]
             return_value=_PriorImplStatus(
                 has_work=True,
-                entries=[{'agent': 'implementer', 'steps_completed': ['step-1']}],
+                entries=[ImplementerIteration(
+                    iteration=1, steps_completed=('step-1',), summary='step-1',
+                )],
                 base_commit='base',
             ),
         )
@@ -1082,6 +1085,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = ['lib.py']
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         return workflow, scheduler
@@ -1172,6 +1176,7 @@ class TestSetTaskScope:
         plan = dict(PLAN)
         plan['files'] = [f1]
         workflow.artifacts.write_plan(plan)
+        workflow.artifacts.confirm_injected_plan()
         workflow.artifacts.stamp_plan_provenance(workflow.session_id)
         workflow.plan = workflow.artifacts.read_plan()
         workflow.modules = files_to_modules([f1], config.lock_depth)
@@ -1571,14 +1576,17 @@ class TestRealPromptPassedToCliInvokeOnResume:
     Before the fix, workflow.py:3753 overwrote invoke_prompt = 'continue' and
     passed that as prompt= to invoke_with_cap_retry.  cli_invoke then captured
     original_prompt = 'continue', so on fresh-fallback the agent started with
-    zero context.  After the fix, workflow always passes the real prompt and
-    cli_invoke owns the substitution.
+    zero context.  After the fix, workflow hands down a builder of the real
+    prompt (since task 6657 its only prompt source) and cli_invoke owns the
+    substitution.
     """
 
     async def test_invoke_passes_real_prompt_when_resuming_via_sidecar(
         self, config, git_ops, task_assignment,
     ):
-        """_invoke forwards the real task prompt to invoke_with_cap_retry alongside resume_session_id."""
+        """_invoke hands invoke_with_cap_retry the real task prompt's builder alongside
+        resume_session_id, so a fresh fallback is briefed with the real prompt, not the
+        continuation string (task 6657: the builder is the only prompt source)."""
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         cwd = wt_info.path
 
@@ -1604,9 +1612,10 @@ class TestRealPromptPassedToCliInvokeOnResume:
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must not be None'
         call_kwargs = mock_cap_retry.await_args.kwargs
-        assert call_kwargs.get('prompt') == 'REAL TASK PROMPT', (
-            f"Expected prompt='REAL TASK PROMPT' but got {call_kwargs.get('prompt')!r}. "
-            'workflow._invoke must pass the real task prompt, not the continuation string.'
+        assert 'prompt' not in call_kwargs
+        assert await built_prompt(call_kwargs) == 'REAL TASK PROMPT', (
+            'workflow._invoke must hand down a builder of the real task prompt, '
+            'not the continuation string.'
         )
         assert call_kwargs.get('resume_session_id') == 'sid-1', (
             f"Expected resume_session_id='sid-1' but got {call_kwargs.get('resume_session_id')!r}."

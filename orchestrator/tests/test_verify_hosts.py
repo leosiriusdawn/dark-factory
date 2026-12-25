@@ -15,9 +15,11 @@ from typing import Any
 
 import pytest
 from _gate_fixtures import TEST_CODE_CHECKOUT, TEST_DEPLOYED_SHA, gated_remote_runner
+from _loop_settle import settle
 
 from orchestrator import verify_hosts
-from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig, apply_reload
+from orchestrator.env_probe_seam import ProjectRoots
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import (
@@ -290,6 +292,45 @@ class TestReadmission:
             await waiter
 
 
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.asyncio
+class TestRedispatchAll:
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_queued_waiters_and_a_benched_host_none(
+        self, tmp_path,
+    ):
+        config = _config(tmp_path)
+        pool = _pool(('laptop', 'desk'), quarantine={'desk'})
+        laptop, desk = pool.gate('laptop'), pool.gate('desk')
+        release = asyncio.Event()
+
+        async def wait_turn(host: str, task_id: str) -> None:
+            request = AdmissionPlan.begin(role='task', task_id=task_id).request(
+                module=None, scope_kind=None,
+            )
+            async with pool.gate(host).admit(request, lambda: pool.policy(host, config)):
+                await release.wait()
+
+        legs = [asyncio.create_task(wait_turn('laptop', 'H'))]
+        await settle(lambda: len(laptop.snapshot().holders) == 1, label='H holds the laptop slot')
+        legs.append(asyncio.create_task(wait_turn('laptop', 'W')))
+        await settle(lambda: laptop.snapshot().depth == 1, label='W queues on the laptop')
+        benched = asyncio.create_task(wait_turn('desk', 'D'))
+        await settle(lambda: desk.snapshot().depth == 1, label='D queues on the benched desk')
+
+        apply_reload(config, _config(tmp_path, verify_admission_task_slots=2))
+        pool.redispatch_all(config)
+
+        assert [h.request.task_id for h in laptop.snapshot().holders] == ['H', 'W']
+        assert laptop.snapshot().depth == 0
+        assert desk.snapshot().holders == ()
+        release.set()
+        await asyncio.gather(*legs)
+        benched.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await benched
+
+
 class TestMarkUnavailable:
     def test_the_hook_is_called_once_with_the_host_and_error(self):
         hooks = _Hooks()
@@ -493,10 +534,36 @@ class TestRemoteRunnerFactory:
             'deployed_sha': TEST_DEPLOYED_SHA,
         }
 
-    def test_build_remote_runners_constructs_the_same_runner(self, tmp_path, monkeypatch):
+    def test_a_runners_project_checkout_is_built_into_its_project_roots(self, tmp_path, monkeypatch):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
+        laptop = _runner_config('laptop', project_checkout_path='/home/verify/src/p')
+        config = _runners_config(tmp_path, laptop)
+
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+        verify_hosts.remote_runner_for(
+            config, laptop, '/repo', deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
+        )
+
+        expected = ProjectRoots(local=str(config.project_root), remote='/home/verify/src/p')
+        assert [kwargs['project_roots'] for kwargs in spy.calls] == [expected, expected]
+
+    def test_a_runner_without_a_project_checkout_has_no_project_roots(self, tmp_path, monkeypatch):
         spy = _ConstructionSpy()
         monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
         config = _runners_config(tmp_path, _runner_config('laptop'))
+
+        verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
+
+        [kwargs] = spy.calls
+        assert kwargs['project_roots'] is None
+
+    def test_build_remote_runners_constructs_the_same_runner(self, tmp_path, monkeypatch):
+        spy = _ConstructionSpy()
+        monkeypatch.setattr(verify_hosts, 'RemoteRunner', spy)
+        config = _runners_config(
+            tmp_path, _runner_config('laptop', project_checkout_path='/home/verify/src/p'),
+        )
 
         verify_hosts.remote_runner_factory(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)('laptop')
         verify_hosts.build_remote_runners(config, '/repo', deployed_sha=TEST_DEPLOYED_SHA)
@@ -550,6 +617,17 @@ class TestRemoteRunnerFor:
         )
 
         assert runner.watchdog_heartbeat_timeout_secs == window
+
+    @pytest.mark.parametrize(
+        ('overrides', 'floor'), [({'min_free_disk_gib': 66}, 66 * 2**30), ({}, 0)], ids=['66-gib', 'unset'],
+    )
+    def test_the_runners_disk_floor_reaches_the_built_runner_in_bytes(self, tmp_path, overrides, floor):
+        runner = verify_hosts.remote_runner_for(
+            _config(tmp_path), _runner_config('laptop', **overrides), tmp_path,
+            deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
+        )
+
+        assert runner.min_free_disk_bytes == floor
 
 
 @pytest.mark.usefixtures('code_default_config')

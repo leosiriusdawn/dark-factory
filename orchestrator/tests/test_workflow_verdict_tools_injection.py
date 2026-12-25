@@ -5,7 +5,7 @@ the two genuinely new behaviors of _inject_verdict_tools_mcp():
 1. _inject_verdict_tools_mcp(None, worktree, role, task_root=...) creates an mcpServers dict
    with a 'verdict-tools' entry equal to
    verdict_tools_mcp_server(_ORCH_PROJECT_DIR, worktree, role.name,
-   python_executable=sys.executable, meta_root=_meta_root_for_worktree(worktree),
+   python_executable=sys.executable, meta_root=meta_root_for_worktree(worktree),
    task_root=task_root)
    (single source of truth — no-uv hot path guaranteed transitively). The
    'command' key must equal sys.executable (not 'uv'). role.name drives
@@ -24,12 +24,11 @@ import sys
 from pathlib import Path
 
 from orchestrator.agents.roles import AgentRole
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.mcp_lifecycle import verdict_tools_mcp_server
 from orchestrator.workflow import (
     _ORCH_PROJECT_DIR,
     _inject_verdict_tools_mcp,
-    _meta_root_for_worktree,
 )
 
 _TASK_ROOT = Path('/.task-meta/task-3155')
@@ -42,7 +41,7 @@ class TestInjectVerdictToolsMcp:
     def test_none_config_creates_verdict_tools_entry(self):
         """Given mcp_config=None, result has mcpServers['verdict-tools'] == helper
         output with python_executable=sys.executable (no-uv hot path) and
-        meta_root=_meta_root_for_worktree(wt)."""
+        meta_root=meta_root_for_worktree(wt)."""
 
         role = AgentRole(name='reviewer_comprehensive', system_prompt='x', allowed_tools=[])
         wt = Path('/wt')
@@ -51,7 +50,7 @@ class TestInjectVerdictToolsMcp:
         assert 'mcpServers' in out
         expected = verdict_tools_mcp_server(
             _ORCH_PROJECT_DIR, wt, role.name, python_executable=sys.executable,
-            meta_root=_meta_root_for_worktree(wt), task_root=_TASK_ROOT,
+            meta_root=meta_root_for_worktree(wt), task_root=_TASK_ROOT,
         )
         assert out['mcpServers']['verdict-tools'] == expected
         # Explicit command assertion: must be the venv interpreter, not 'uv'.

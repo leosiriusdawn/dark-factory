@@ -60,10 +60,17 @@ class TestBriefingScopeFromTask:
     def test_non_dict_metadata_is_tolerated(self):
         assert BriefingScope.from_task({'metadata': 'not-a-dict'}).files == ()
 
-    def test_a_bare_string_files_value_yields_no_files(self):
-        """A string is iterable, so a permissive ``tuple(...)`` would shred it
+    def test_a_bare_string_files_value_is_one_path(self):
+        """A str ``files`` value is one declared path (``shared.declared_files``).
+
+        A string is iterable, so a permissive ``tuple(...)`` would shred it
         into single characters and ask memory about the letter ``s``."""
-        assert BriefingScope.from_task({'metadata': {'files': 'a/b.py'}}).files == ()
+        assert BriefingScope.from_task({'metadata': {'files': 'a/b.py'}}).files == ('a/b.py',)
+
+    def test_the_retired_files_to_modify_key_contributes_no_files(self):
+        scope = BriefingScope.from_task({'metadata': {'files_to_modify': ['a.py']}})
+
+        assert scope.files == ()
 
     def test_non_string_file_entries_are_dropped(self):
         scope = BriefingScope.from_task({'metadata': {'files': ['a/b.py', None, 7]}})
@@ -349,3 +356,63 @@ class TestQueriesForScope:
                 assert '{' not in text and '}' not in text
                 assert text == text.strip()
                 assert '  ' not in text
+
+
+class TestBriefingScopeHintQueries:
+    """Task 3254: the scope carries the task's executed memory-hint queries.
+
+    Hints relay recon-authored text verbatim, so they ride on the scope but
+    never enter the templated table that the E1 registry pins.
+    """
+
+    _HINTS = ('recon hint one', 'recon hint two', 'recon hint three', 'recon hint four')
+
+    def _task(self) -> dict[str, object]:
+        return {
+            'id': 7,
+            'title': 't',
+            'metadata': {
+                'files': ['orchestrator/src/orchestrator/agents/briefing.py'],
+                'memory_hints': {'entities': ['Task 7'], 'queries': list(self._HINTS)},
+            },
+        }
+
+    def test_from_task_carries_the_executed_hint_prefix(self):
+        from shared.memory_hints import executed_hint_queries
+
+        task = self._task()
+        scope = BriefingScope.from_task(task)
+
+        assert scope.hint_queries == executed_hint_queries(task['metadata'])
+        assert scope.hint_queries == self._HINTS[:3]
+
+    def test_no_hints_yields_an_empty_tuple(self):
+        assert BriefingScope.from_task({'id': 7, 'metadata': {'files': ['a/b.py']}}).hint_queries == ()
+        assert BriefingScope().hint_queries == ()
+
+    def test_from_plan_carries_no_hints(self):
+        """plan.json holds no hints; a plan-scoped builder is handed them separately."""
+        scope = BriefingScope.from_plan({
+            'task_id': '7',
+            'title': 't',
+            'files': ['a/b.py'],
+            'memory_hints': {'queries': list(self._HINTS)},
+        })
+
+        assert scope.hint_queries == ()
+
+    def test_the_templated_table_never_relays_hints(self):
+        from shared.briefing_queries import queries_for
+
+        with_hints = BriefingScope.from_task(self._task())
+        without_hints = dataclasses.replace(with_hints, hint_queries=())
+
+        assert with_hints.hint_queries
+        assert queries_for(with_hints) == queries_for(without_hints)
+
+    def test_the_hint_spec_is_not_a_templated_registry_spec(self):
+        """A hint has no template to render and no phrasing to pin, so it is not that type."""
+        from shared.briefing_queries import QUERY_SPECS, TASK_HINT, BriefingQuerySpec
+
+        assert not isinstance(TASK_HINT, BriefingQuerySpec)
+        assert all(isinstance(spec, BriefingQuerySpec) for spec in QUERY_SPECS)

@@ -25,10 +25,10 @@ import pytest
 import verify_host_hygiene as hygiene
 from cli_subprocess_timeout import cli_timeout_from_env
 from committed_git_repo import committed_repo
-from dashboard.project_dbs import TASKS_DB_REL_PATH
 from git_repo_probe import git
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PROTECTED_PREFIXES, classify_worktree_entry
+from shared.project_layout import tasks_db
 from verify_host_hygiene import SERVICE_MANAGER_COMM, Kind, ScopeMember, scope_is_orphaned
 
 from orchestrator import verify_cancel
@@ -706,7 +706,7 @@ def test_host_mode_relays_ssh_failure(mirror):
     [], ["--class", "task-worktree"], ["--class", "merge-worktree"],
 ], ids=["default-classes", "task-worktree", "merge-worktree"])
 def test_orchestrator_project_root_refuses_the_worktree_classes(mirror, class_args, apply):
-    store = mirror.repo / TASKS_DB_REL_PATH
+    store = tasks_db(mirror.repo)
     store.parent.mkdir(parents=True)
     store.touch()
     plan = with_ignored_task_state(mirror)
@@ -725,7 +725,7 @@ def test_orchestrator_project_root_refuses_the_worktree_classes(mirror, class_ar
 
 
 def test_verify_scope_class_alone_ignores_the_task_store(mirror):
-    store = mirror.repo / TASKS_DB_REL_PATH
+    store = tasks_db(mirror.repo)
     store.parent.mkdir(parents=True)
     store.touch()
 
@@ -757,7 +757,7 @@ def test_task_store_appearing_mid_run_blocks_the_removal(mirror):
     assert real_git is not None
     plan = with_ignored_task_state(mirror)
     install_shim(mirror, GIT_PROGRAM, store_on_status_git(real_git))
-    store = mirror.repo / TASKS_DB_REL_PATH
+    store = tasks_db(mirror.repo)
 
     result = run(mirror, "--repo", str(mirror.repo), "--class", "task-worktree", "--apply",
                  STORE_ON_STATUS=str(store))
@@ -775,7 +775,7 @@ def test_mirrored_orchestrator_facts_match_their_homes(tmp_path):
     pgid_file = verify_cancel.pgid_file(base, "req1")
     lane = base / "_merge-abcdef12"
 
-    assert hygiene.TASK_STORE_REL_PATH == TASKS_DB_REL_PATH
+    assert tmp_path / hygiene.TASK_STORE_REL_PATH == tasks_db(tmp_path)
     assert GitConfig().worktree_dir == hygiene.WORKTREE_BASE_NAME
     assert verify_cancel.pgid_dir(base) == base / hygiene.PGID_DIR_NAME
     assert hygiene.worktree_record_path(pgid_file) == verify_cancel.worktree_path_file(pgid_file)

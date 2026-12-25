@@ -20,21 +20,12 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute -- same reasoning and same form as
-# coder.py and census.py (tasks 2881/2882/3329). An editable install puts the
-# MAIN checkout's shared/src on sys.path for a bare `python3`, so without this
-# a copy running from a worktree would build the MAIN checkout's gate.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from dotenv import load_dotenv  # noqa: E402
-from shared.config_models import UsageCapConfig  # noqa: E402
-from shared.usage_gate import UsageGate  # noqa: E402
+import _checkout as _checkout
+from dotenv import load_dotenv
+from shared.config_models import UsageCapConfig
+from shared.usage_gate import UsageGate
 
 logger = logging.getLogger("legibility.account_pool")
 
@@ -48,11 +39,12 @@ def default_accounts_file() -> Path:
     the pool (the orchestrator and fused-memory reconciliation both point
     ``usage_cap.accounts_file`` at it). Resolved ``__file__``-relatively and
     never as a hardcoded absolute, so a copy of this script running from a
-    worktree reads its own roster — same reasoning as coder.py's ``shared``
-    bootstrap (tasks 2881/2882/3329). ABSOLUTE by construction:
-    ``UsageCapConfig`` anchors a relative path at the checkout ``shared`` was
-    imported from, which the bootstrap above makes this one unless ``shared``
-    was imported first; an absolute path removes that dependency.
+    worktree reads its own roster, just as the ``import _checkout as
+    _checkout`` binding above (``scripts/_checkout.py``) makes it import its
+    own ``shared``. ABSOLUTE by construction: ``UsageCapConfig`` anchors a
+    relative path at the checkout ``shared`` was imported from, which that
+    binding makes this one unless ``shared`` was imported first; an absolute
+    path removes that dependency.
     """
     from shared.project_layout import usage_accounts_file
 

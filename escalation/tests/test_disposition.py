@@ -288,9 +288,6 @@ class TestPrecondition:
         with pytest.raises(ValueError, match=record.id):
             _route(record)
 
-    def test_severity_is_normalised_like_the_pin_chain(self):
-        assert isinstance(_route(info_l0_note(severity=' Info ')), ConvertViaCurator)
-
 
 class TestPurity:
     @pytest.mark.parametrize(

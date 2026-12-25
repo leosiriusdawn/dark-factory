@@ -22,6 +22,16 @@ from orchestrator.offline_lane_starvation import (
 )
 
 A = 'tests/test_a.py::test_one'
+NUMERIC = 'default_parallel_tolerance_equivalent_across_repeated_runs (debug profile)'
+NEXTEST_TIMEOUT_LINE = (
+    'TIMEOUT [2165.393s] (40/41) reify-solver-elastic::determinism '
+    'default_parallel_tolerance_equivalent_across_repeated_runs'
+)
+NEXTEST_FAIL_LINE = (
+    'FAIL [  12.194s] ( 63/134) reify-eval-core::eval_core '
+    'snapshot_function_wider::a_slow_node_read_by_a_cell_walked_with_a_fault'
+)
+NEXTEST_SIGNAL_LINE = 'SIGTERM [ 285.515s] (106/134) reify-eval-core::eval_core store_validity_wider::x'
 B = 'tests/test_b.py::test_two'
 T0 = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
 
@@ -40,9 +50,10 @@ def _run(
     phase: str,
     *,
     failing: dict[str, str] | None = None,
+    also: tuple[FailureRecord, ...] = (),
     pressure: WindowPressure | None = STARVED_WINDOW,
 ) -> RunRecord:
-    failures = tuple(FailureRecord(node, 'failed', line) for node, line in (failing or {}).items())
+    failures = tuple(FailureRecord(node, 'failed', line) for node, line in (failing or {}).items()) + also
     return RunRecord(
         command='integration',
         leg='generic',
@@ -150,8 +161,12 @@ class TestIsHarnessTimeout:
             _qualified(WallLimitExceeded(wall_limit=60.0, reading=_READING)),
             'textual.pilot.WaitForScreenTimeout: Timed out while waiting for widgets to process pending messages.',
             'textual.pilot.WaitForScreenTimeout',
+            NEXTEST_TIMEOUT_LINE,
         ],
-        ids=['pytest-timeout', 'pytest-timeout-teardown', 'own-time', 'wall-limit', 'screen-wait', 'bare-name'],
+        ids=[
+            'pytest-timeout', 'pytest-timeout-teardown', 'own-time', 'wall-limit', 'screen-wait', 'bare-name',
+            'nextest-timeout',
+        ],
     )
     def test_a_harness_wall_clock_bound_is_a_harness_timeout(self, line: str) -> None:
         assert is_harness_timeout(line)
@@ -166,6 +181,8 @@ class TestIsHarnessTimeout:
             f'AssertionError: child said {PYTEST_TIMEOUT_LINE}',
             'AssertionError: shared.testing_own_time.OwnTimeExceeded: after 4.00 s',
             'shared.testing_own_time.OwnTimeExceededElsewhere: x',
+            NEXTEST_FAIL_LINE,
+            NEXTEST_SIGNAL_LINE,
             '',
         ],
         ids=[
@@ -176,6 +193,8 @@ class TestIsHarnessTimeout:
             'quotes-pytest-timeout',
             'quotes-own-time',
             'longer-name',
+            'nextest-fail',
+            'nextest-signal',
             'empty',
         ],
     )
@@ -219,3 +238,15 @@ class TestExplainedByStarvation:
     def test_no_runs_explain_nothing(self) -> None:
         assert not explained_by_starvation(A, [])
         assert not explained_by_starvation(A, [None, None])
+
+    def test_a_numeric_nodes_starved_nextest_timeouts_the_confirm_never_names_are_explained(self) -> None:
+        detect = _run('detect', failing={NUMERIC: NEXTEST_TIMEOUT_LINE}, also=(
+            FailureRecord(NUMERIC, 'failed', NEXTEST_TIMEOUT_LINE.replace('2165.393s', '2166.001s')),
+        ))
+        assert explained_by_starvation(NUMERIC, [detect, _run('confirm')])
+
+    def test_a_numeric_node_that_also_failed_by_assertion_is_not_explained(self) -> None:
+        detect = _run('detect', failing={NUMERIC: NEXTEST_TIMEOUT_LINE}, also=(
+            FailureRecord(NUMERIC, 'failed', NEXTEST_FAIL_LINE),
+        ))
+        assert not explained_by_starvation(NUMERIC, [detect, _run('confirm')])

@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import types
 from datetime import UTC, datetime, timedelta
 from itertools import chain
@@ -1006,6 +1007,25 @@ def test_main_reports_a_failed_write_and_leaves_no_staged_file(
     assert str(cli.out) in err
     assert _written(cli) == [MATRIX_NAME]
     assert (cli.out / MATRIX_NAME).is_dir()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason='root ignores the directory mode chmod sets')
+def test_main_whose_bodies_cannot_be_written_replaces_neither_artifact(
+    cli: types.SimpleNamespace, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _main(cli) == 0
+    before = {name: (cli.out / name).read_bytes() for name in (MATRIX_NAME, BEST_NAME)}
+    capsys.readouterr()
+
+    cli.out.chmod(0o500)
+    try:
+        assert _main(cli) == 1
+    finally:
+        cli.out.chmod(0o700)
+
+    assert str(cli.out) in capsys.readouterr().err
+    assert {name: (cli.out / name).read_bytes() for name in (MATRIX_NAME, BEST_NAME)} == before
+    assert list(cli.out.glob('*.tmp')) == []
 
 
 # --- step 13: the committed artifacts ---------------------------------------------------

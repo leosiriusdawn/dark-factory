@@ -4,11 +4,12 @@ Additive Phase-4 candidate bundles, resolved by name by μ's OFAT/matrix
 driver via ``get_config_by_name`` (mirrors ν's ``claude_endpoint_candidates()``
 pattern, PRD §ξ):
 
-  - a two-arm codex slate, a price/capability ladder with effort held at
-    'xhigh' so only the model varies: GPT-6.2 "Sol" (the Rust implementer:
-    evaluate-only, no architect variant, no production wiring — RUST
-    CAUTION, PRD decision 14) and GPT-6.1 "Terra" (mid-price control).
-    Astra was removed by Leo's 2026-11-25 ruling.
+  - a two-arm codex slate with effort held at 'xhigh' so only the model
+    varies: GPT-6.2 "Sol" (the Rust implementer: evaluate-only, no architect
+    variant, no production wiring — RUST CAUTION, PRD decision 14) and
+    GPT-6.3 "Astra", readmitted by Leo at gate 5393 (about Opus's per-task
+    price, on a similarly subsidised subscription). Terra was dropped at the
+    same gate.
   - pi + Sonnet harness-isolating control: same model+effort as the
     claude-sonnet-max incumbent, backend swapped to 'pi' only — isolates
     harness effect from model effect.
@@ -28,12 +29,12 @@ from __future__ import annotations
 
 import pytest
 
-# The 2026-11-25 frontier codex slate as LITERALS (task 11726), deliberately
-# not read from the ``CODEX_*_MODEL`` constants: a pin that reads what it
-# protects guards nothing (INV-10).
+# The codex slate as LITERALS (task 11726), moved to the 2026-12-17 frontier
+# check by task 14532, deliberately not read from the ``CODEX_*_MODEL``
+# constants: a pin that reads what it protects guards nothing (INV-10).
 _CODEX_SLATE_MODELS_BY_NAME = {
     'codex-gpt6.2-sol': 'gpt-6.2-sol',
-    'codex-gpt6.1-terra': 'gpt-6.1-terra',
+    'codex-gpt6.3-astra': 'gpt-6.3-astra',
 }
 
 
@@ -134,13 +135,14 @@ class TestGetConfigByNameAndPropagation:
 
 
 class TestCodexSlatePin:
-    """The 2026-11-25 frontier codex slate, pinned by LITERAL ids and list
-    prices (task 5384, refreshed by tasks 8086 and 11726), so a stale id, a
-    drifted price, or an unnoticed addition or removal fails loudly.
+    """The codex slate, pinned by LITERAL ids and list prices (task 5384,
+    refreshed by tasks 8086, 11726 and 14532), so a stale id, a drifted
+    price, or an unnoticed addition or removal fails loudly.
 
     Two arms: GPT-6.2 "Sol" (the Rust implementer, evaluate-only — RUST
-    CAUTION, PRD decision 14) and GPT-6.1 "Terra" (mid-price control).
-    Astra was removed by Leo's 2026-11-25 ruling."""
+    CAUTION, PRD decision 14) and GPT-6.3 "Astra", readmitted by Leo at gate
+    5393 (about Opus's per-task price, on a similarly subsidised
+    subscription). Terra was dropped at the same gate."""
 
     def test_roster_is_exactly_the_codex_slate_plus_the_pi_control(self):
         from orchestrator.evals.configs import codex_pi_candidates
@@ -172,7 +174,7 @@ class TestCodexSlatePin:
     @pytest.mark.parametrize(
         ('model', 'input_per_1m', 'cached_input_per_1m', 'output_per_1m'), [
             ('gpt-6.2-sol', 2.00, 0.10, 10.00),
-            ('gpt-6.1-terra', 1.00, 0.05, 5.00),
+            ('gpt-6.3-astra', 8.00, 0.40, 40.00),
         ],
     )
     def test_list_prices_are_pinned(
@@ -186,10 +188,30 @@ class TestCodexSlatePin:
         assert entry['cached_input_per_1m'] == cached_input_per_1m
         assert entry['output_per_1m'] == output_per_1m
 
-    def test_sol_seeds_its_published_cache_write_rate(self):
+    @pytest.mark.parametrize(('model', 'cache_write_per_1m'), [
+        ('gpt-6.2-sol', 2.50),
+        ('gpt-6.3-astra', 10.00),
+    ])
+    def test_each_codex_arm_seeds_its_published_cache_write_rate(self, model, cache_write_per_1m):
         from orchestrator.config import default_price_table
 
-        assert default_price_table()['gpt-6.2-sol']['cache_write_per_1m'] == 2.50
+        assert default_price_table()[model]['cache_write_per_1m'] == cache_write_per_1m
+
+    def test_the_astra_arm_is_priced_from_the_price_table(self):
+        """Codex reports no native cost, so the Astra arm's cost resolves only through its price seed."""
+        from orchestrator.agents.token_pricing import TokenUsage
+        from orchestrator.config import default_price_table
+        from orchestrator.evals.metrics import resolve_cost_usd
+
+        resolved = resolve_cost_usd(
+            TokenUsage(input_tokens=10_000, output_tokens=2_000),
+            model='gpt-6.3-astra',
+            prices=default_price_table(),
+            cli_cost_usd=99999.0,
+            cli_cost_untrusted=True,
+        )
+
+        assert resolved == (pytest.approx(0.16), 'price_table')
 
     def test_retired_codex_names_resolve_to_none(self):
         """A retired candidate name never resolves to its line's newer model."""
@@ -199,6 +221,7 @@ class TestCodexSlatePin:
         assert get_config_by_name('codex-gpt5.6-terra') is None
         assert get_config_by_name('codex-gpt6.1-sol') is None
         assert get_config_by_name('codex-gpt6-astra') is None
+        assert get_config_by_name('codex-gpt6.1-terra') is None
 
     def test_every_codex_arm_has_a_price_seed_with_a_cached_rate(self):
         """Derived from the roster, so a future arm without a seed or a cached rate reddens.

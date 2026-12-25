@@ -3,6 +3,22 @@
 Also pre-imports the subproject packages so pytest's importlib-mode collection
 does not register them as namespace packages (which would shadow the real
 package and break `from <subproject>.foo import ...`).
+
+This file loads only when pytest's rootdir is the repo root: today tests/scripts/,
+scripts/tests/ and tests/repo_guards/ under `uv run --project shared`, a bare root
+`pytest`, or an arg set spanning members. Every member's pyproject.toml has its own
+[tool.pytest.ini_options], so a member-rooted run (`cd <member> && uv run pytest tests/`,
+the verify fan-out, or `pytest <member>/tests/...` from the root) never loads this file and
+takes its sys.path from `<member>/tests/conftest.py`. The one-inifile rule is the comment
+under [tool.pytest.ini_options] in the root pyproject.toml.
+
+The sys.path wiring here installs nothing. Third-party packages come from the uv
+environment, and `uv run --project <member>` syncs only that member's declared
+dependencies. That sync is not exact, so importing a member the importing member does not
+declare can pass in an `uv sync --all-packages` venv and fail where only the importing
+member was synced. Such an import needs the other member declared as a workspace
+dependency in the importing member's pyproject.toml. Pyright never reads a conftest: its
+import roots are each pyproject.toml's [tool.pyright] extraPaths plus the venv.
 """
 import contextlib
 import sys
@@ -25,6 +41,7 @@ from df_pytest_isolation import (
     arm_test_root_isolation,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -56,6 +73,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)

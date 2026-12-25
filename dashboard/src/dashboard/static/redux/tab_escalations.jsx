@@ -1,10 +1,11 @@
 /* Escalations tab — read-only queue view.
  *
- * Its render decisions are exercised in a jsdom window: the sidebar and the
+ * Its render decisions are exercised in a jsdom window: the table, the stat
+ * strip, the queue pills and the focus notices by
+ * dashboard/tests/js/render_escalation_tabs.test.mjs, the sidebar and the
  * cross-tab focus handoff by dashboard/tests/js/jsx_render_escalations.test.mjs,
- * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions lifted OUT of
- * this file are covered by `node --test` under dashboard/tests/js/, and the
- * remaining wiring contracts by dashboard/tests/test_tab_escalations.py.
+ * its pinning tile by dashboard/tests/js/jsx_render.test.mjs; the pure decisions
+ * lifted OUT of this file are covered by `node --test` under dashboard/tests/js/.
  *
  * Load order: tabs.jsx → tab_escalations.jsx → app.jsx
  * Export:     window.DF_TABS.EscalationsTab  (additive mutation of the object
@@ -174,12 +175,17 @@ function SkippedNotice({ skipped }) {
 //    clock — never Date.now(), so the window stays consistent with the
 //    server's clock and immune to browser-clock skew; same discipline as
 //    tab_escalation_analytics.jsx) ──
+//
+// Named for the strip, not windowCutoffDate / sliceRowsByWindow: Babel turns
+// every top-level function of a text/babel tag into a global, so a same-named
+// function in tab_escalation_analytics.jsx (loaded later) replaced these and
+// left the strip unwindowed.
 
 // Returns the inclusive cutoff date (YYYY-MM-DD) `days` before `generatedAt`,
 // or null when generatedAt is missing/unparseable (callers fall back to all
 // rows via the slice helpers below — no crash before the first poll
 // resolves).
-function windowCutoffDate(generatedAt, days = 7) {
+function stripCutoffDate(generatedAt, days = 7) {
   if (!generatedAt) return null;
   const end = new Date(generatedAt);
   if (isNaN(end.getTime())) return null;
@@ -189,14 +195,14 @@ function windowCutoffDate(generatedAt, days = 7) {
 // Filters an array of `{date, ...}` rows (flow_daily / esc_per_done_daily)
 // down to rows on/after the window cutoff. A null cutoff (unresolvable
 // generatedAt) returns rows unchanged.
-function sliceRowsByWindow(rows, cutoff) {
+function stripRowsInWindow(rows, cutoff) {
   if (!cutoff || !rows) return rows || [];
   return rows.filter(row => row.date >= cutoff);
 }
 
 // Filters a `{date: value}` object (churn_daily) down to keys on/after the
 // window cutoff. A null cutoff returns the object unchanged.
-function sliceDailyByWindow(dailyObj, cutoff) {
+function stripDailyInWindow(dailyObj, cutoff) {
   if (!cutoff || !dailyObj) return dailyObj || {};
   const out = {};
   for (const date of Object.keys(dailyObj)) {
@@ -220,13 +226,13 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   // Trailing-7d window anchored to the payload's own generated_at clock. A
   // null cutoff (generated_at missing/unparseable, e.g. pre-first-poll)
   // falls back to all rows via the slice helpers' pass-through.
-  const cutoff = windowCutoffDate(a.generated_at, 7);
+  const cutoff = stripCutoffDate(a.generated_at, 7);
 
   // (a) benign rate — every filtered project's WINDOWED workflow.flow_daily
   // rows, split by class over ALL of them (escalation_views.js). The daily
   // series has a point only for dates the payload reported.
   const classSplit = windowedClassSplit(
-    projects.flatMap(p => sliceRowsByWindow((p.workflow || {}).flow_daily || [], cutoff)),
+    projects.flatMap(p => stripRowsInWindow((p.workflow || {}).flow_daily || [], cutoff)),
   );
 
   // Stamped-share hint — NO per-day provenance series exists in the payload,
@@ -265,7 +271,7 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   const escPerDone = windowedEscPerDone(projects.map(p => ({
     project: p.project,
     doneCountsRead: (p.workflow || {}).done_counts_read,
-    rows: sliceRowsByWindow((p.workflow || {}).esc_per_done_daily || [], cutoff),
+    rows: stripRowsInWindow((p.workflow || {}).esc_per_done_daily || [], cutoff),
   })));
 
   // (d) churn-24h rate — sum(WINDOWED churn_daily)/sum(WINDOWED
@@ -275,7 +281,7 @@ function EscalationStatStrip({ analytics, projectFilter }) {
   let churnSum = 0;
   const churnByDate = {};
   for (const p of projects) {
-    const churnDaily = sliceDailyByWindow((p.workflow || {}).churn_daily || {}, cutoff);
+    const churnDaily = stripDailyInWindow((p.workflow || {}).churn_daily || {}, cutoff);
     for (const [d, n] of Object.entries(churnDaily)) {
       churnSum += n;
       churnByDate[d] = (churnByDate[d] || 0) + n;

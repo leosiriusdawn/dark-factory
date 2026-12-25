@@ -9,6 +9,7 @@ channel DF hands them.
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 import tempfile
 import threading
@@ -30,6 +31,14 @@ from _verify_leg_scripts import (
     write_leg,
 )
 
+from orchestrator.build_cache_facts import (
+    BuildCacheFacts,
+    BuildMode,
+    CacheBackend,
+    CachePolicy,
+    from_event,
+)
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
@@ -251,3 +260,71 @@ async def test_a_multi_module_verify_takes_run_all_members_from_the_module_that_
 
     assert not result.passed
     assert result.run_all_failed_members == expected
+
+
+# build_cache facts on the verify result (canonical-build-path PRD C9, row 22) --
+
+BUILD_CACHE_SAMPLE = FIXTURES / 'build_cache.events.jsonl'
+EMITS_BUILD_CACHE = f'cat {shlex.quote(str(BUILD_CACHE_SAMPLE))} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 0\n'
+
+
+def _sample_facts() -> BuildCacheFacts:
+    parsed = from_event(json.loads(BUILD_CACHE_SAMPLE.read_text()))
+    assert parsed is not None
+    return parsed
+
+
+@pytest.mark.asyncio
+async def test_a_two_leg_run_sums_its_build_cache_events(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', EMITS_BUILD_CACHE)
+    write_leg(tmp_path, 'lint_leg.sh', EMITS_BUILD_CACHE)
+
+    result = await verify(tmp_path, lint=True)
+
+    sample = _sample_facts()
+    assert result.passed
+    assert result.build_cache == BuildCacheFacts(
+        mode=BuildMode.CANON,
+        backend=CacheBackend.SHARED,
+        policy=CachePolicy.SHARED,
+        reason=sample.reason,
+        hits=2300,
+        misses=0,
+        write_errors=0,
+        uncached_machine_flags=0,
+        detached_server=0,
+        wall_secs=2 * sample.wall_secs,
+        cpu_secs=2 * sample.cpu_secs,
+        expect_canon=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_executing_hosts_expect_canon_is_stamped_on_the_facts(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', EMITS_BUILD_CACHE)
+
+    result = await verify(tmp_path, build_canon=BuildCanonConfig(expect_canon=True))
+
+    assert result.build_cache is not None
+    assert result.build_cache.expect_canon is True
+    assert result.build_cache.hits == 1150
+
+
+@pytest.mark.asyncio
+async def test_legs_writing_no_build_cache_record_give_no_facts(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', f'cat {POOL} >> "${VERIFY_EVENT_LOG_ENV}"\nexit 0\n')
+    write_leg(tmp_path, 'lint_leg.sh', 'exit 0\n')
+
+    result = await verify(tmp_path, lint=True)
+
+    assert result.build_cache is None
+
+
+@pytest.mark.asyncio
+async def test_a_multi_module_verify_folds_each_modules_build_cache(tmp_path: Path) -> None:
+    result = await verify_modules(tmp_path, {'a': EMITS_BUILD_CACHE, 'b': EMITS_BUILD_CACHE})
+
+    assert result.passed
+    assert result.build_cache is not None
+    assert result.build_cache.hits == 2300
+    assert result.build_cache.cpu_secs == 2 * _sample_facts().cpu_secs

@@ -1,0 +1,24 @@
+{
+  "task_id": "14033",
+  "reason": "Net-additive: a decided docs gate's inline check now runs on the remote the parked head holds, benching it and re-checking on local when it gives no verdict (verify_dispatch.py::VerifyDispatcher.gate_inline_verify)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 64,
+      "current": 67
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher::gate_inline_verify",
+      "baseline": 0,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6986,
+      "current": 6989
+    }
+  ]
+}

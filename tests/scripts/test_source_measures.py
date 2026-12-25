@@ -276,6 +276,27 @@ class TestImportStatements:
         assert source_measures.function_local_imports_in_tree(tree) == len(deferred)
 
 
+class TestAbsoluteImportFrom:
+    @pytest.mark.parametrize(
+        ('statement', 'importer', 'is_package', 'expected'),
+        [
+            ('from a.b import c', 'pkg.mod', False, 'a.b'),
+            ('from a.b import c', 'pkg', True, 'a.b'),
+            ('from . import x', 'pkg.mod', False, 'pkg'),
+            ('from .b import x', 'pkg.mod', False, 'pkg.b'),
+            ('from .b import x', 'pkg', True, 'pkg.b'),
+            ('from ..b import x', 'pkg.sub.mod', False, 'pkg.b'),
+            ('from ... import x', 'pkg.mod', False, None),
+        ],
+    )
+    def test_resolves_the_module_a_from_import_names(
+        self, statement: str, importer: str, is_package: bool, expected: str | None
+    ) -> None:
+        node = ast.parse(statement).body[0]
+        assert isinstance(node, ast.ImportFrom)
+        assert source_measures.absolute_import_from(node, importer, is_package=is_package) == expected
+
+
 class TestReexportNames:
     def test_unreferenced_module_level_import_from_names_are_reexports(self) -> None:
         source = 'from a import (B, C)\n'

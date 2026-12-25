@@ -1,0 +1,24 @@
+{
+  "task_id": "6269",
+  "reason": "net-additive: LandingCandidate now enforces item.base_sha == cursor.expected_main in __post_init__ and owns the conditional item re-anchor that two worker.py sites wrote by hand (types.py +2); the single path gains an exhaustion-at-rebase arm and the task 6232 verified-base gate anchor; the two loops' duplicated retry/emit code moved into merge_lane/cas_loop.py and merge_lane/cas_cursor.py, for a net cluster rise of 1",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 120,
+      "current": 122
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::LandingCandidate::reanchored",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6026,
+      "current": 6027
+    }
+  ]
+}

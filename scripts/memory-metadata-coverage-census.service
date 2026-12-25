@@ -14,7 +14,7 @@ Documentation=file:///home/leo/src/dark-factory/OPERATIONS.md
 Type=oneshot
 # All logic lives in the committed wrapper script -- the unit itself is a thin
 # systemd shell around it (mirrors
-# scripts/reclaim-orphaned-worktrees.service). The wrapper runs the census,
+# scripts/fused-memory-flag-marker-sweep.service). The wrapper runs the census,
 # then a DRY-RUN of 3201's retro stamp, then lands the regenerated artifacts
 # through the merge queue, in sequence, and always exits 0: a recurring
 # `oneshot` that can fail enters systemd `failed` state and STAYS there,

@@ -42,6 +42,7 @@ REVIEWED_FUSED_MEMORY_STAGE_SAFE = frozenset(
         'get_entity_by_uuid',
         'get_edge_by_uuid',
         'get_episodes',
+        'get_episode_by_uuid',
         'get_status',
         'get_queue_stats',
         'get_curator_state',
@@ -64,6 +65,7 @@ REVIEWED_FUSED_MEMORY_STAGE_SAFE = frozenset(
         'get_pin_queue',
         'get_scheduler_state',
         'get_scheduler_events',
+        'refile_task_preview',
     )
 )
 

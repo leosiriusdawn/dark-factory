@@ -563,9 +563,9 @@ class TestFingerprintExceptionFallback:
 
         outcome = _block_at_the_verify_call_site(
             workflow,
-            # Patched at its source: workflow imports it lazily at call time.
+            # Patched at workflow's own module-level binding.
             patch(
-                'escalation.dedupe.compute_content_fingerprint',
+                'orchestrator.workflow.compute_content_fingerprint',
                 side_effect=RuntimeError('fingerprint computation failed'),
             ),
         )

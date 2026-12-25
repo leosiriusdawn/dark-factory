@@ -32,7 +32,7 @@ Signal leaf: Gate.
 - `tick-phase-order` → `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._TICK_PHASE_ORDER` the single source of start order; the new phase goes ahead of select_start_first. **PASS**.
 - `start-first-step` → `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_select_start_first` producer:task-13821 (done). **PASS**.
 - `shared-dispatch-loop` → `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._dispatch_first_admitted` the loop the new phase calls; no fifth copy. **PASS**.
-- `main-health-fix-predicate` → `grep:orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix` `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.pin_main_health_fix` who the fix is and how it is pinned. **PASS**.
+- `main-health-fix-predicate` → `grep:orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix` `grep:shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix` who the fix is and how it is pinned. **PASS**.
 - `main-health-fix-phase` → built here; one phase ahead of select_start_first. **PASS**.
   - delivered_check: grep present, pattern `'select_main_health_fix'`, paths `orchestrator/src/orchestrator/scheduler.py`
 

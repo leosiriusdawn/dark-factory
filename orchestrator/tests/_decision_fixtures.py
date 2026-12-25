@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.session import decisions as dr
+from shared.session import records as session_records
 
-from orchestrator import decision_registry as dr
-from orchestrator import session_records
 from orchestrator import session_registry as sr
 
 

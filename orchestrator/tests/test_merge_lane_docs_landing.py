@@ -1,6 +1,8 @@
-"""How a docs-lane request lands: verified alone on the main tip, landed through its own CAS (task 10996).
+"""How a docs-lane request lands: down the code pipeline when it is busy (task 14035), else inline (task 10996).
 
-``docs_landing.land_docs_request`` is driven through a recording ``DocsLandingPorts``
+``docs_landing.docs_route`` is the busy/idle rule. The inline landing,
+``docs_landing.land_docs_request``, verified alone on the main tip and landed
+through its own CAS, is driven through a recording ``DocsLandingPorts``
 whose merge is a real merge worktree on a seeded repo, so the gate decision reads
 real git. The last classes drive the same landing through a real running lane with
 two verify hosts, submitting through the intake chokepoint.
@@ -24,10 +26,12 @@ from _narrow_gate_fixtures import (
     NarrowGateRecorder,
     scene_config_with_registry,
 )
+from _narrow_remote_host import RUNNABLE_MODULE, NarrowRemoteHost
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
+from _verify_cache_fixtures import put_pytest_on_path
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
 from orchestrator.event_store import EventType
@@ -38,14 +42,16 @@ from orchestrator.merge_lane.docs_landing import (
     DocsHeld,
     DocsMerge,
     DocsReturned,
+    DocsRoute,
     DocsSettled,
+    docs_route,
     land_docs_request,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeRequest
+from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
-from orchestrator.verify_runner import HostLease
+from orchestrator.verify_runner import HostLease, RunnerUnavailable, VerifyRunner
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -57,6 +63,7 @@ _SEED = RepoSeed(
 _DOCS_PATHS = ['docs/**', '*.md']
 _DOCS_CHANGE = {'docs/a.md': 'reworded\n'}
 _LEASE = HostLease(name='local', runner=object(), is_local=True)
+_REMOTE_LEASE = HostLease(name='remote-docs', runner=object(), is_local=False)
 
 Advance = Callable[[DocsMerge, str], Awaitable[AdvanceOutcome]]
 
@@ -83,11 +90,13 @@ class _Ports:
     repo: Path
     git_ops: GitOps
     branch_change: dict[str, str] = dataclasses.field(default_factory=lambda: dict(_DOCS_CHANGE))
-    verdicts: list[MergeOutcome | None] = dataclasses.field(default_factory=list)
+    verdicts: list[MergeOutcome | BaseException | None] = dataclasses.field(default_factory=list)
+    leased: HostLease = _LEASE
     advances: list[Advance] = dataclasses.field(default_factory=list)
     decided: Decided | None = None
     abandon: bool = False
     stall_verify: bool = False
+    stall_fall_back: bool = False
     halt_after: str | None = None
     halt_after_nth: int = 1
     calls: list[tuple[Any, ...]] = dataclasses.field(default_factory=list)
@@ -96,8 +105,14 @@ class _Ports:
     def names(self) -> list[str]:
         return [call[0] for call in self.calls]
 
-    async def lease_local_host(self) -> HostLease:
-        self.calls.append(('lease_local_host',))
+    async def lease_host(self) -> HostLease:
+        self.calls.append(('lease_host',))
+        return self.leased
+
+    async def fall_back_to_local(self, lease: HostLease, exc: RunnerUnavailable) -> HostLease:
+        self.calls.append(('fall_back_to_local', lease, exc))
+        if self.stall_fall_back:
+            await asyncio.Event().wait()
         return _LEASE
 
     async def release_host(self, lease: HostLease) -> None:
@@ -129,7 +144,10 @@ class _Ports:
         self.calls.append(('verify', merge.merge_sha, gate, lease))
         if self.stall_verify:
             await asyncio.Event().wait()
-        return self.verdicts.pop(0) if self.verdicts else None
+        verdict = self.verdicts.pop(0) if self.verdicts else None
+        if isinstance(verdict, BaseException):
+            raise verdict
+        return verdict
 
     async def advance(self, req: MergeRequest, merge: DocsMerge, expected_main: str) -> AdvanceOutcome:
         self.calls.append(('advance', merge.merge_sha, expected_main))
@@ -224,7 +242,7 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         [merge] = ports.merges
         assert result == DocsSettled(MergeOutcome('done', merge_sha=merge.merge_sha))
         assert ports.names() == [
-            'lease_local_host', 'main_sha', 'merge_onto', 'verify', 'advance', 'settle', 'release_host',
+            'lease_host', 'main_sha', 'merge_onto', 'verify', 'advance', 'settle', 'release_host',
         ]
         assert ports.calls[2] == ('merge_onto', main)
         [gate] = _verified_gates(ports)
@@ -239,7 +257,7 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
         assert result == DocsSettled(MergeOutcome('already_merged'))
-        assert ports.names() == ['lease_local_host', 'main_sha', 'merge_onto', 'release_host']
+        assert ports.names() == ['lease_host', 'main_sha', 'merge_onto', 'release_host']
 
     async def test_a_red_docs_verify_settles_red_with_no_advance(self, scene: _Scene) -> None:
         red = MergeOutcome('blocked', reason='docs checks failed')
@@ -395,15 +413,77 @@ class TestALandingThatRaisesDiscardsItsMerge:
         assert not merge.merge_wt.exists()
 
 
+def _verified_leases(ports: _Ports) -> list[HostLease]:
+    return [call[3] for call in ports.calls if call[0] == 'verify']
+
+
+class TestARemoteThatGivesNoVerdictFallsBackToLocal:
+    """The landing holds the host it leased; a remote with no usable verdict is swapped for local once (task 14033)."""
+
+    async def test_the_verify_re_runs_on_the_local_lease_and_lands(self, scene: _Scene) -> None:
+        unavailable = RunnerUnavailable('no evidence', kind='no_verdict')
+        ports = scene.ports(leased=_REMOTE_LEASE, verdicts=[unavailable])
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        [merge] = ports.merges
+        assert result == DocsSettled(MergeOutcome('done', merge_sha=merge.merge_sha))
+        assert ports.names() == [
+            'lease_host', 'main_sha', 'merge_onto', 'verify', 'fall_back_to_local', 'verify',
+            'advance', 'settle', 'release_host',
+        ]
+        assert ('fall_back_to_local', _REMOTE_LEASE, unavailable) in ports.calls
+        assert _verified_leases(ports) == [_REMOTE_LEASE, _LEASE]
+        assert [call for call in ports.calls if call[0] == 'release_host'] == [('release_host', _LEASE)]
+
+    async def test_a_runner_unavailable_on_the_local_lease_propagates(self, scene: _Scene) -> None:
+        ports = scene.ports(verdicts=[RunnerUnavailable('local raised', kind='transport')])
+
+        with pytest.raises(RunnerUnavailable, match='local raised'):
+            await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        assert 'fall_back_to_local' not in ports.names()
+        assert ports.names()[-2:] == ['discard', 'release_host']
+        assert ports.calls[-1] == ('release_host', _LEASE)
+
+    async def test_the_rebased_re_verify_after_a_fallback_runs_on_the_local_lease(self, scene: _Scene) -> None:
+        ports = scene.ports(leased=_REMOTE_LEASE, verdicts=[RunnerUnavailable('gone', kind='transport')])
+        ports.advances = [ports.rebase_after_main_moves({'docs/n.md': 'n\n'})]
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'done', result
+        assert ports.names().count('fall_back_to_local') == 1
+        assert _verified_leases(ports) == [_REMOTE_LEASE, _LEASE, _LEASE]
+        assert ports.calls[-1] == ('release_host', _LEASE)
+
+    async def test_a_landing_cancelled_while_waiting_for_local_releases_no_host_twice(self, scene: _Scene) -> None:
+        # The port released the benched remote before it waited; the landing holds nothing to release.
+        ports = scene.ports(
+            leased=_REMOTE_LEASE, verdicts=[RunnerUnavailable('gone', kind='transport')], stall_fall_back=True,
+        )
+        landing = asyncio.ensure_future(land_docs_request(ports, scene.request(), max_cas_retries=3))
+        await poll_responsive(
+            lambda: 'fall_back_to_local' in ports.names(), timeout=_SETTLE_SECS, label='the wait for local',
+        )
+
+        landing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await landing
+
+        assert 'release_host' not in ports.names()
+        assert ports.names()[-1] == 'discard'
+
+
 class TestAHaltHoldsTheLanding:
 
     async def test_a_halt_once_the_host_is_granted_holds_it_before_any_git_work(self, scene: _Scene) -> None:
-        ports = scene.ports(halt_after='lease_local_host')
+        ports = scene.ports(halt_after='lease_host')
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
         assert result == DocsHeld()
-        assert ports.names() == ['lease_local_host', 'release_host']
+        assert ports.names() == ['lease_host', 'release_host']
 
     async def test_a_halt_after_the_merge_holds_it_before_the_verify(self, scene: _Scene) -> None:
         ports = scene.ports(halt_after='merge_onto')
@@ -447,6 +527,53 @@ class TestAHaltHoldsTheLanding:
         assert 'advance' not in ports.names()
 
 
+# ── the busy/idle rule ──────────────────────────────────────────────────────
+
+_PICKED = 'req-d'
+
+
+def _route(
+    *, in_flight: tuple[str, ...] = (), waiting: dict[MergeLaneName, int] | None = None,
+    halted: frozenset[MergeLaneName] = frozenset(),
+) -> DocsRoute:
+    return docs_route(
+        picked_id=_PICKED, in_flight_ids=in_flight, waiting_by_lane=waiting or {},
+        lane_halted=lambda lane: lane in halted,
+    )
+
+
+class TestTheDocsRouteRule:
+    """A picked docs-lane request rides the pipeline while it is busy, and lands inline when it is idle (task 14035)."""
+
+    async def test_the_route_values_are_inline_and_pipeline(self) -> None:
+        assert [str(route) for route in DocsRoute] == ['inline', 'pipeline']
+
+    @pytest.mark.parametrize(('in_flight', 'waiting'), [
+        pytest.param((), {}, id='nothing-in-flight-nothing-waiting'),
+        pytest.param((_PICKED,), {}, id='only-the-picked-request-in-flight'),
+        pytest.param((), {'docs': 2, 'high': 0, 'normal': 0}, id='only-docs-waiting'),
+    ])
+    async def test_an_idle_lane_lands_it_inline(self, in_flight: tuple[str, ...], waiting: dict[MergeLaneName, int]) -> None:
+        assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.INLINE
+
+    @pytest.mark.parametrize(('in_flight', 'waiting'), [
+        pytest.param(('req-a',), {}, id='another-request-in-flight'),
+        pytest.param((_PICKED, 'req-a'), {}, id='the-picked-and-another-in-flight'),
+        pytest.param((), {'normal': 1}, id='a-normal-request-waiting'),
+        pytest.param((), {'high': 1}, id='a-high-request-waiting'),
+    ])
+    async def test_a_busy_lane_sends_it_down_the_pipeline(
+        self, in_flight: tuple[str, ...], waiting: dict[MergeLaneName, int],
+    ) -> None:
+        assert _route(in_flight=in_flight, waiting=waiting) is DocsRoute.PIPELINE
+
+    async def test_a_request_waiting_in_a_halted_lane_does_not_make_it_busy(self) -> None:
+        assert _route(waiting={'normal': 1}, halted=frozenset({'normal'})) is DocsRoute.INLINE
+
+    async def test_an_unhalted_lane_waiting_beside_a_halted_one_still_makes_it_busy(self) -> None:
+        assert _route(waiting={'normal': 1, 'high': 1}, halted=frozenset({'normal'})) is DocsRoute.PIPELINE
+
+
 # ── through the real worker ─────────────────────────────────────────────────
 
 _SETTLE_SECS = 30.0
@@ -469,11 +596,18 @@ class _Lane:
     recorder: NarrowGateRecorder
     entered: dict[str, asyncio.Event]
 
-    async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+    async def prepare(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+        """A request for *task_id*'s branch carrying *files*, not yet submitted."""
         worktree = (await self.git_ops.create_worktree(task_id)).path
         _commit(worktree, files, f'task {task_id}')
-        req = merge_request(self.config, task_id, worktree)
+        return merge_request(self.config, task_id, worktree)
+
+    async def enqueue(self, req: MergeRequest) -> None:
         await intake.enqueue_merge_request(self.queue, req, self.store)
+
+    async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+        req = await self.prepare(task_id, files)
+        await self.enqueue(req)
         return req
 
     def rows(self, kind: EventType, req: MergeRequest) -> list[dict[str, Any]]:
@@ -486,29 +620,29 @@ class _Lane:
         states = [e['state'] for e in self.lane.snapshot()['entries'] if e['request_id'] == req.request_id]
         return states[0] if states else None
 
-    def chained_ids(self) -> list[str]:
-        return [req.request_id for req in self.lane.chain_snapshot()]
-
     async def outcome(self, req: MergeRequest) -> MergeOutcome:
         return await wait_responsive(req.result, timeout=_SETTLE_SECS, label=f'{req.task_id} outcome')
 
-    async def docs_waiting_for_a_host(self) -> tuple[MergeRequest, MergeRequest, MergeRequest]:
-        """Code requests A (local) and B (remote) verifying, held, and docs-only D waiting for the local host."""
-        req_a = await self.submit('dl-a', _CODE_CHANGE)
-        await poll_responsive(lambda: self.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
-        req_b = await self.submit('dl-b', {'pkg/src/pkg/second.py': 'second = 1\n'})
-        await poll_responsive(
-            lambda: self.state_of(req_b) == 'verifying', timeout=_SETTLE_SECS, label='B to verify, held on the remote',
-        )
+    async def docs_waiting_for_the_local_host(self) -> tuple[MergeRequest, HostLease]:
+        """Docs-only D submitted into an idle lane whose every host the test already holds.
+
+        Nothing is in flight or waiting, so D takes the inline route; with no host
+        free it waits for the local host (task 14033). The returned local lease is
+        the test's, to release; the remote stays held.
+        """
+        allocator = self.lane.ensure_host_allocator(self.config)
+        lease = allocator.acquire_local(object)
+        assert lease is not None, 'the local host was not free'
+        assert allocator.acquire_remote() is not None, 'the remote host was not free'
         req_d = await self.submit('dl-d', _DOCS_CHANGE)
         assert req_d.lane == 'docs'
         await poll_responsive(
             lambda: self.state_of(req_d) == 'awaiting_host', timeout=_SETTLE_SECS, label='D to wait for a host',
         )
-        assert self.rows(EventType.merge_verify, req_b) == [], (
-            'B already verified: it must stay held on the remote, so pass remote_release to _running_lane'
-        )
-        return req_a, req_b, req_d
+        return req_d, lease
+
+    def docs_routes(self, req: MergeRequest) -> list[str | None]:
+        return [row['docs_route'] for row in self.rows(EventType.merge_dequeued, req)]
 
     async def held_back(self, req: MergeRequest) -> None:
         """Wait until *req*'s landing ends: requeued, or (wrongly) settled."""
@@ -546,15 +680,32 @@ class _AdvanceHeldGitOps(GitOps):
         )
 
 
+class _MainReadHookGitOps(GitOps):
+    """GitOps that runs *hook* once, at the first main read made while *armed* holds."""
+
+    def __init__(self, config: GitConfig, repo: Path) -> None:
+        super().__init__(config, repo)
+        self.armed: Callable[[], bool] = lambda: False
+        self.hook: Callable[[], Awaitable[None]] | None = None
+
+    async def get_main_sha(self) -> str:
+        hook = self.hook
+        if hook is not None and self.armed():
+            self.hook = None
+            await hook()
+        return await super().get_main_sha()
+
+
 @contextlib.asynccontextmanager
 async def _running_lane(
     scene: _Scene, *, enabled: bool = True, held: dict[str, asyncio.Event] | None = None,
     verify_host_policy: VerifyHostPolicy = 'prefer_local', remote_release: asyncio.Event | None = None,
-    **lane_options: Any,
+    remote: Callable[[OrchestratorConfig], VerifyRunner] | None = None, **lane_options: Any,
 ) -> AsyncIterator[_Lane]:
     """The lane running over *scene*'s repo; each task in *held* verifies locally only once its event is set.
 
-    The remote verifies at once, or, given *remote_release*, only once that is set.
+    The remote verifies at once, or, given *remote_release*, only once that is set; *remote*
+    builds a different remote host from the lane's config instead.
     *lane_options* go to the ``MergeLane`` constructor.
     """
     recorder = NarrowGateRecorder()
@@ -566,15 +717,17 @@ async def _running_lane(
         )
         for task_id, release in held.items()
     })
-    remote = FakeRemoteRunner('remote-docs-lane', release=remote_release)
-    store = _RecordingEventStore()
-    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    lane = MergeLane(
-        scene.git_ops, queue, verifier=verifier, event_store=store, remote_runners=[remote], **lane_options,
-    )
     config = scene.config(
         enabled=enabled, merge_deep=MergeDeepConfig(chain_cap=0), merge_verify_breadth='full',
     ).model_copy(update={'verify_host_policy': verify_host_policy})
+    remote_host = (
+        FakeRemoteRunner('remote-docs-lane', release=remote_release) if remote is None else remote(config)
+    )
+    store = _RecordingEventStore()
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    lane = MergeLane(
+        scene.git_ops, queue, verifier=verifier, event_store=store, remote_runners=[remote_host], **lane_options,
+    )
     running = asyncio.ensure_future(lane.run())
     try:
         yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, entered)
@@ -590,31 +743,47 @@ async def _running_lane(
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
-class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
+class TestADocsLaneRequestRidesBehindAVerifyingCodeRequest:
+    """A docs-lane request picked while code verifies rides the pipeline, stacked on it (task 14035)."""
 
-    async def test_it_lands_first_and_the_code_request_clears_the_docs_delta_gate(self, scene: _Scene) -> None:
+    async def test_it_is_stacked_on_the_code_request_and_lands_after_it(self, scene: _Scene) -> None:
         remote_release = asyncio.Event()
-        async with _running_lane(scene, verify_host_policy='prefer_remote', remote_release=remote_release) as run:
+        release_d = asyncio.Event()
+        async with _running_lane(
+            scene, held={'dl-d': release_d}, verify_host_policy='prefer_remote', remote_release=remote_release,
+        ) as run:
+            seed = git(run.repo, 'rev-parse', 'main')
             req_a = await run.submit('dl-a', _CODE_CHANGE)
             await poll_responsive(lambda: run.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             assert req_d.lane == 'docs'
+            await wait_responsive(
+                run.entered['dl-d'].wait(), timeout=_SETTLE_SECS,
+                label='D verifying on local while A is held on the remote',
+            )
 
-            outcome_d = await run.outcome(req_d)
-
-            assert outcome_d.status == 'done', outcome_d
-            assert not req_a.result.done()
-            assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
-            [gate] = run.rows(EventType.merge_gate_resolution, req_d)
-            assert (gate['resolution'], gate['decided'], gate['decided_by']) == ('docs_gate', 'docs_gate', 'docs_lane')
+            assert not req_d.result.done()
+            assert git(run.repo, 'rev-parse', 'main') == seed
 
             remote_release.set()
             outcome_a = await run.outcome(req_a)
 
-        assert outcome_a.status == 'done', outcome_a
-        [a_gate] = run.rows(EventType.merge_reverify_gate, req_a)
-        assert (a_gate['reason'], a_gate['full_gate']) == ('docs_delta', False), a_gate
-        assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['docs']
+            assert not req_d.result.done()
+            assert outcome_a.vouched_by is None, outcome_a
+            assert git(run.repo, 'rev-parse', 'main') == outcome_a.merge_sha
+
+            release_d.set()
+            outcome_d = await run.outcome(req_d)
+
+        assert (outcome_a.status, outcome_d.status) == ('done', 'done'), (outcome_a, outcome_d)
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert run.docs_routes(req_a) == [None]
+        [a_verify] = run.rows(EventType.merge_verify, req_a)
+        assert a_verify['runner'] == 'remote-docs-lane'
+        assert [row['base_sha'] for row in run.rows(EventType.speculative_merge, req_d)] == [a_verify['merge_sha']]
+        assert 'docs_delta' not in [row['reason'] for row in run.rows(EventType.merge_reverify_gate, req_a)]
+        assert run.docs_lane_gates(req_d) == []
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
@@ -688,25 +857,146 @@ class TestADocsLaneRequestWhoseMergeIsNotDocsOnlyIsReturned:
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
-class TestADocsLaneRequestIsNeverAChainLink:
+class TestADocsLaneRequestPickedWithCodeWaitingIsStackedOn:
+    """A docs-lane request picked while code waits rides the pipeline, and the code is stacked on it (task 14035)."""
 
-    async def test_it_is_never_chained_nor_stacked_on(self, scene: _Scene) -> None:
-        async with _running_lane(scene) as run:
+    async def test_the_code_request_is_merged_onto_its_merge_commit(self, scene: _Scene) -> None:
+        release_d = asyncio.Event()
+        async with _running_lane(scene, held={'dl-d': release_d}) as run:
             run.lane.halt_admission('buffer both requests')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             req_b = await run.submit('dl-b', _CODE_CHANGE)
-            await poll_responsive(lambda: req_b.request_id in run.chained_ids(), timeout=_SETTLE_SECS, label='B to be buffered')
-            await poll_responsive(lambda: run.state_of(req_d) is not None, timeout=_SETTLE_SECS, label='D to be buffered')
-
-            chained = run.chained_ids()
+            assert req_d.lane == 'docs'
+            await poll_responsive(
+                lambda: {req_d.request_id, req_b.request_id} <= set(run.lane.unfrozen_suffix()),
+                timeout=_SETTLE_SECS, label='D and B to be buffered',
+            )
             run.lane.resume_admission()
+            await poll_responsive(
+                lambda: run.rows(EventType.speculative_merge, req_b) != [],
+                timeout=_SETTLE_SECS, label='B merged onto D while D verifies',
+            )
+            release_d.set()
             outcome_d = await run.outcome(req_d)
             outcome_b = await run.outcome(req_b)
 
-        assert req_d.request_id not in chained
-        assert (outcome_d.status, outcome_b.status) == ('done', 'done')
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert run.docs_routes(req_b) == [None]
         stacked_on = [row['base_sha'] for row in run.rows(EventType.speculative_merge, req_b)]
-        assert outcome_d.merge_sha not in stacked_on
+        assert outcome_d.merge_sha in stacked_on
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsRiderIsVerifiedByTheFullGateOnItsLeasedHost:
+    """A docs-lane request in the pipeline is offered no narrow base, so it runs the full gate where it leased (task 14035)."""
+
+    async def test_it_verifies_on_the_remote_with_no_narrow_gate_decision(self, scene: _Scene) -> None:
+        release_a = asyncio.Event()
+        async with _running_lane(scene, held={'dl-a': release_a}) as run:
+            req_a = await run.submit('dl-a', _CODE_CHANGE)
+            await wait_responsive(run.entered['dl-a'].wait(), timeout=_SETTLE_SECS, label='A to verify on local')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            await poll_responsive(
+                lambda: run.rows(EventType.merge_verify, req_d) != [],
+                timeout=_SETTLE_SECS, label='D verified on the remote while A holds local',
+            )
+
+            assert [row['runner'] for row in run.rows(EventType.merge_verify, req_d)] == ['remote-docs-lane']
+            assert run.rows(EventType.merge_gate_resolution, req_d) == []
+
+            release_a.set()
+            outcome_a = await run.outcome(req_a)
+            outcome_d = await run.outcome(req_d)
+
+        assert (outcome_a.status, outcome_d.status) == ('done', 'done'), (outcome_a, outcome_d)
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestAnIdleLaneLandsADocsRequestInline:
+    """With nothing in flight and nothing waiting, a docs-lane request lands inline on the docs gate (task 10996)."""
+
+    async def test_it_lands_with_one_docs_gate_decided_by_the_docs_lane(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+
+        assert outcome_d.status == 'done', outcome_d
+        assert run.docs_routes(req_d) == ['inline']
+        [gate] = run.docs_lane_gates(req_d)
+        assert gate['resolution'] == 'docs_gate'
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestACodeArrivalNotYetDrainedMakesTheLaneBusy:
+    """Code submitted after the merger drained the queue, but before it picked the docs request, still counts (task 14035)."""
+
+    async def test_the_docs_request_rides_the_pipeline(self, scene: _Scene) -> None:
+        hooked = _MainReadHookGitOps(GIT_CONFIG, scene.repo)
+        async with _running_lane(dataclasses.replace(scene, git_ops=hooked)) as run:
+            req_d = await run.prepare('dl-d', _DOCS_CHANGE)
+            req_b = await run.prepare('dl-b', _CODE_CHANGE)
+            # The merger reads main between its queue drain and its pick: B arrives there.
+            hooked.armed = lambda: req_d.request_id in run.lane.unfrozen_suffix()
+            hooked.hook = lambda: run.enqueue(req_b)
+            await run.enqueue(req_d)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            outcome_b = await run.outcome(req_b)
+
+        assert hooked.hook is None, 'B was never submitted between the drain and the pick'
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['pipeline']
+        assert run.docs_lane_gates(req_d) == []
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestAnInlineLandingThatHasStartedIsNotSwitched:
+    """Code arriving while an inline landing waits does not switch it: it lands on the docs gate first (task 14035)."""
+
+    async def test_the_docs_request_lands_first_and_the_code_is_merged_onto_it(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            req_d, lease = await run.docs_waiting_for_the_local_host()
+            req_b = await run.submit('dl-b', _CODE_CHANGE)
+            await run.lane.ensure_host_allocator(run.config).release(lease)
+            outcome_d = await run.outcome(req_d)
+            outcome_b = await run.outcome(req_b)
+
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['inline']
+        assert len(run.docs_lane_gates(req_d)) == 1
+        assert run.docs_routes(req_b) == [None]
+        assert git(run.repo, 'rev-parse', 'main') == outcome_b.merge_sha
+        assert git(run.repo, 'rev-parse', 'main^1') == outcome_d.merge_sha
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestCodeWaitingInAHaltedLaneLeavesTheLaneIdle:
+    """The worker reads its own lane halts into the rule: code held by a halt does not make the lane busy (task 14035)."""
+
+    async def test_the_docs_request_lands_inline_and_the_code_lands_once_unhalted(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            run.lane.halt_lane('normal', 'hold the code request')
+            req_b = await run.submit('dl-b', _CODE_CHANGE)
+            await poll_responsive(
+                lambda: req_b.request_id in run.lane.unfrozen_suffix(),
+                timeout=_SETTLE_SECS, label='B to be buffered in the halted lane',
+            )
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            assert not req_b.result.done()
+            run.lane.unhalt_lane('normal', 'release the code request')
+            outcome_b = await run.outcome(req_b)
+
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done'), (outcome_d, outcome_b)
+        assert run.docs_routes(req_d) == ['inline']
+        assert len(run.docs_lane_gates(req_d)) == 1
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
@@ -747,24 +1037,17 @@ class TestWithTheNarrowGateOffThereIsNoDocsLane:
         assert run.rows(EventType.merge_gate_resolution, req_d) == []
 
 
-_RELEASES = ('dl-a', 'dl-b')
-#: Two speculation permits, so the merger still picks D while A verifies and B verifies stacked on it.
-_TWO_IN_FLIGHT = 2
-
-
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestAHaltHoldsADocsLandingWaitingForAHost:
+    """The inline route waits for the local host; a halt that arrives meanwhile holds it back once granted (task 10996)."""
 
     async def test_an_operator_halt_sends_it_back_to_the_docs_lane_with_main_unmoved(self, scene: _Scene) -> None:
-        held = {task_id: asyncio.Event() for task_id in _RELEASES}
-        remote_release = asyncio.Event()
-        async with _running_lane(
-            scene, held=held, remote_release=remote_release, speculation_depth=_TWO_IN_FLIGHT,
-        ) as run:
+        async with _running_lane(scene) as run:
             seed = git(run.repo, 'rev-parse', 'main')
-            _req_a, _req_b, req_d = await run.docs_waiting_for_a_host()
+            req_d, lease = await run.docs_waiting_for_the_local_host()
 
             run.lane.operator_halt('main broke')
+            await run.lane.ensure_host_allocator(run.config).release(lease)
             await run.held_back(req_d)
 
             assert not req_d.result.done()
@@ -773,32 +1056,115 @@ class TestAHaltHoldsADocsLandingWaitingForAHost:
             assert run.docs_lane_gates(req_d) == []
 
             run.lane.unhalt_all_lanes('main fixed')
-            for release in (*held.values(), remote_release):
-                release.set()
             outcome_d = await run.outcome(req_d)
 
         assert outcome_d.status == 'done', outcome_d
 
-    async def test_an_admission_halt_sends_it_back_while_the_code_verify_lands(self, scene: _Scene) -> None:
-        held = {task_id: asyncio.Event() for task_id in _RELEASES}
-        remote_release = asyncio.Event()
-        async with _running_lane(
-            scene, held=held, remote_release=remote_release, speculation_depth=_TWO_IN_FLIGHT,
-        ) as run:
-            req_a, _req_b, req_d = await run.docs_waiting_for_a_host()
+    async def test_an_admission_halt_sends_it_back_with_main_unmoved(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            seed = git(run.repo, 'rev-parse', 'main')
+            req_d, lease = await run.docs_waiting_for_the_local_host()
 
             run.lane.halt_admission('restart drain')
-            held['dl-a'].set()
-            outcome_a = await run.outcome(req_a)
+            await run.lane.ensure_host_allocator(run.config).release(lease)
             await run.held_back(req_d)
 
-            assert outcome_a.status == 'done', outcome_a
             assert not req_d.result.done()
             assert req_d.lane == 'docs'
-            assert git(run.repo, 'rev-parse', 'main') == outcome_a.merge_sha
+            assert git(run.repo, 'rev-parse', 'main') == seed
             assert run.docs_lane_gates(req_d) == []
 
             run.lane.resume_admission()
             outcome_d = await run.outcome(req_d)
 
         assert outcome_d.status == 'done', outcome_d
+
+
+@pytest.fixture
+def runnable_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+    """A scene whose registered module's docs plan really runs: one whole-tree guard test under a bare pytest."""
+    repo = seed_repo(tmp_path / 'repo', RepoSeed(
+        files=(
+            ('.gitignore', '.task/\n.pytest_cache/\n__pycache__/\ndata/\n'),
+            ('README.md', '# Test\n'), ('docs/a.md', 'a\n'), *RUNNABLE_MODULE.items(),
+        ),
+        message='Initial commit',
+    ))
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(repo))
+    put_pytest_on_path(tmp_path, monkeypatch)
+    return _Scene(tmp_path=tmp_path, repo=repo, git_ops=GitOps(GIT_CONFIG, repo))
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestAnIdleLaneLandsADocsRequestOnTheFastestFreeHost:
+    """Task 14033 PROOF row 3: the inline landing takes the fastest free host, a real remote, not waiting for local."""
+
+    async def test_with_local_held_it_lands_on_the_remote_without_waiting(self, runnable_scene: _Scene) -> None:
+        hosts: list[NarrowRemoteHost] = []
+
+        def remote(config: OrchestratorConfig) -> VerifyRunner:
+            hosts.append(NarrowRemoteHost(runnable_scene.repo, config, name='verify-trial'))
+            return hosts[0].runner
+
+        async with _running_lane(runnable_scene, remote=remote, verify_host_policy='prefer_remote') as run:
+            allocator = run.lane.ensure_host_allocator(run.config)
+            local = allocator.acquire_local(object)
+            assert local is not None, 'the local host was not free'
+            # With local held, a landing that waited for local would never settle.
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            assert allocator.is_busy(local.name), 'the held local lease was released under the test'
+            await allocator.release(local)
+
+        assert outcome_d.status == 'done', outcome_d
+        assert run.docs_routes(req_d) == ['inline']
+        [gate] = run.docs_lane_gates(req_d)
+        assert (gate['resolution'], gate['runner']) == ('docs_gate', 'verify-trial')
+        [host] = hosts
+        [spec] = host.specs
+        assert spec.narrow_gate is not None and spec.narrow_gate.resolution is MergeGateResolution.DOCS
+        assert run.recorder.decisions == []
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+    async def test_a_remote_verdict_without_its_evidence_benches_the_host_and_lands_on_local(
+        self, runnable_scene: _Scene,
+    ) -> None:
+        hosts: list[NarrowRemoteHost] = []
+
+        def remote(config: OrchestratorConfig) -> VerifyRunner:
+            # The host runs the plan but answers without its per-command units.
+            hosts.append(NarrowRemoteHost(
+                runnable_scene.repo, config, name='verify-trial',
+                answer=lambda verdict: dataclasses.replace(verdict, units=None),
+            ))
+            return hosts[0].runner
+
+        async with _running_lane(runnable_scene, remote=remote, verify_host_policy='prefer_remote') as run:
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            outcome_d = await run.outcome(req_d)
+            allocator = run.lane.ensure_host_allocator(run.config)
+            [benched] = [row for row in run.lane.snapshot()['hosts'] if row['name'] == 'verify-trial']
+
+        assert outcome_d.status == 'done', outcome_d
+        [host] = hosts
+        assert len(host.verdicts) == 1 and host.verdicts[0].passed, 'the remote ran the plan once'
+        assert allocator.is_quarantined('verify-trial')
+        assert not allocator.is_busy('verify-trial'), 'the benched remote kept its slot'
+        assert (benched['kind'], benched['quarantined']) == ('no_verdict', True)
+        assert 'narrow plan' in benched['reason']
+        [gate] = run.docs_lane_gates(req_d)
+        assert (gate['resolution'], gate['runner']) == ('docs_gate', 'local')
+        assert len(run.recorder.decisions) == 1, 'the docs checks re-ran once on local'
+        assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+
+    async def test_with_every_host_held_it_waits_for_local(self, scene: _Scene) -> None:
+        async with _running_lane(scene, verify_host_policy='prefer_remote') as run:
+            req_d, lease = await run.docs_waiting_for_the_local_host()
+            await run.lane.ensure_host_allocator(run.config).release(lease)
+            outcome_d = await run.outcome(req_d)
+
+        assert outcome_d.status == 'done', outcome_d
+        [gate] = run.docs_lane_gates(req_d)
+        assert (gate['resolution'], gate['runner']) == ('docs_gate', 'local')

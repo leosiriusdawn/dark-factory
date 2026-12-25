@@ -14,6 +14,7 @@ from typing import TypedDict
 
 import pytest
 from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
+from shared.run_events import IDEMPOTENT_EVENT_TYPES, IdempotentEvent
 
 from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
 
@@ -1531,6 +1532,61 @@ class TestFetchEventsByTypeAllRuns:
             EventType.workflow_verify, task_id='does-not-exist'
         ) == []
 
+    def test_after_id_returns_only_newer_rows_across_runs_oldest_first(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        store_a = EventStore(db_path, run_id='run-A')
+        for n in range(2):
+            store_a.emit(EventType.merge_verify, task_id=f'a{n}', data={'n': n})
+        store_b = EventStore(db_path, run_id='run-B')
+        for n in range(2, 4):
+            store_b.emit(EventType.merge_verify, task_id=f'b{n}', data={'n': n})
+        every = store_b.fetch_events_by_type_all_runs(EventType.merge_verify)
+        floor = every[0]['id']
+
+        rows = store_b.fetch_events_by_type_all_runs(EventType.merge_verify, after_id=floor)
+
+        assert [row['data']['n'] for row in rows] == [1, 2, 3]
+        assert [row['run_id'] for row in rows] == ['run-A', 'run-B', 'run-B']
+        assert all(row['id'] > floor for row in rows)
+        assert [row['data']['n'] for row in every] == [0, 1, 2, 3]
+        assert store_b.fetch_events_by_type_all_runs(EventType.merge_verify, after_id=0) == every
+
+    def test_an_unreadable_store_raises_when_not_fire_safe(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+        caplog.set_level(logging.WARNING, logger='orchestrator.event_store')
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_events_by_type_all_runs(EventType.merge_finalized, fire_safe=False)
+
+        assert 'event_store.fetch_events_by_type_all_runs failed' not in caplog.messages
+
+    def test_an_unreadable_store_reads_as_empty_by_default(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+        caplog.set_level(logging.WARNING, logger='orchestrator.event_store')
+
+        assert store.fetch_events_by_type_all_runs(EventType.merge_finalized) == []
+        assert 'event_store.fetch_events_by_type_all_runs failed' in caplog.messages
+
+    def test_a_review_checkpoint_run_row_round_trips(self, tmp_path: Path) -> None:
+        assert EventType.review_checkpoint_run.value == 'review_checkpoint_run'
+        db_path = tmp_path / 'runs.db'
+        EventStore(db_path, run_id='run-A').emit(
+            EventType.review_checkpoint_run, data={'review_id': 'r1', 'mode': 'full'},
+        )
+
+        rows = EventStore(db_path, run_id='run-B').fetch_events_by_type_all_runs(
+            EventType.review_checkpoint_run, fire_safe=False,
+        )
+
+        assert [row['data'] for row in rows] == [{'review_id': 'r1', 'mode': 'full'}]
+        assert rows[0]['event_type'] == 'review_checkpoint_run'
+
 
 class TestFetchRecentEventsByType:
     """``fetch_recent_events_by_type`` reads the newest rows of one type across runs (task 8528)."""
@@ -1803,3 +1859,191 @@ class TestBatchStateReads:
 
         with pytest.raises(sqlite3.DatabaseError):
             store.fetch_newest(EventType.merge_batch_state_checkpoint)
+
+
+class TestMainProbeEventType:
+    """``EventType.main_probe`` and the windowed cross-run read (task 12045)."""
+
+    def test_main_probe_round_trips_through_emit(self, tmp_path: Path) -> None:
+        db_path = tmp_path / 'runs.db'
+        store = EventStore(db_path, 'run-a')
+
+        store.emit(
+            EventType.main_probe, task_id='7', phase='verify', role='task',
+            data={'path': 'legacy_probe'}, duration_ms=1234,
+        )
+
+        assert EventType.main_probe == 'main_probe'
+        [row] = _query_all(db_path)
+        assert (row['event_type'], row['task_id'], row['phase'], row['role'], row['duration_ms']) == (
+            'main_probe', '7', 'verify', 'task', 1234,
+        )
+        assert json.loads(row['data']) == {'path': 'legacy_probe'}
+
+
+def _set_timestamp(db_path: Path, row_id: int | None, timestamp: str) -> None:
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.execute('UPDATE events SET timestamp = ? WHERE id = ?', (timestamp, row_id))
+        conn.commit()
+
+
+class TestFetchEventsSince:
+    """``fetch_events_since`` reads one type's rows at or after a moment, across runs (task 12045)."""
+
+    def test_returns_rows_of_the_type_at_or_after_since_oldest_first_across_runs(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        store_a = EventStore(db_path, 'run-A')
+        store_b = EventStore(db_path, 'run-B')
+        old = store_a.emit(EventType.main_probe, task_id='old', data={'n': 0})
+        edge = store_a.emit(EventType.main_probe, task_id='edge', data={'n': 1})
+        store_a.emit(EventType.merge_verify, task_id='other-type', data={'n': 9})
+        store_b.emit(EventType.main_probe, task_id='new', data={'n': 2})
+        since = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+        _set_timestamp(db_path, old, '2026-12-19T11:59:59+00:00')
+        _set_timestamp(db_path, edge, since.isoformat())
+
+        rows = store_b.fetch_events_since(EventType.main_probe, since)
+
+        assert [row['task_id'] for row in rows] == ['edge', 'new']
+        assert [row['run_id'] for row in rows] == ['run-A', 'run-B']
+        assert [row['data'] for row in rows] == [{'n': 1}, {'n': 2}]
+        assert set(rows[0]) == set(store_b.fetch_events_by_type_all_runs(EventType.main_probe)[0])
+
+    def test_exclude_task_id_drops_only_that_tasks_rows(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.emit(EventType.main_probe, task_id='7', data={'n': 1})
+        store.emit(EventType.main_probe, task_id='8', data={'n': 2})
+        store.emit(EventType.main_probe, task_id=None, data={'n': 3})
+        since = datetime(2000, 1, 1, tzinfo=UTC)
+
+        rows = store.fetch_events_since(EventType.main_probe, since, exclude_task_id='7')
+
+        assert [row['data']['n'] for row in rows] == [2, 3]
+        assert len(store.fetch_events_since(EventType.main_probe, since)) == 3
+
+    def test_since_in_another_timezone_is_compared_in_utc(self, tmp_path: Path) -> None:
+        from datetime import timedelta, timezone
+
+        db_path = tmp_path / 'runs.db'
+        store = EventStore(db_path, 'run-A')
+        row = store.emit(EventType.main_probe, task_id='t', data={'n': 1})
+        _set_timestamp(db_path, row, '2026-12-19T12:30:00+00:00')
+        plus_two = timezone(timedelta(hours=2))
+
+        assert store.fetch_events_since(EventType.main_probe, datetime(2026, 12, 19, 14, 0, tzinfo=plus_two))
+        assert store.fetch_events_since(EventType.main_probe, datetime(2026, 12, 19, 15, 0, tzinfo=plus_two)) == []
+
+    def test_an_unopenable_db_answers_empty_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.db_path = tmp_path  # a directory where the file should be
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.event_store'):
+            rows = store.fetch_events_since(EventType.main_probe, datetime.now(UTC))
+
+        assert rows == []
+        assert any('fetch_events_since' in r.getMessage() for r in caplog.records)
+
+    def test_a_store_that_skipped_init_answers_empty(self) -> None:
+        store = EventStore.__new__(EventStore)
+
+        assert store.fetch_events_since(EventType.main_probe, datetime.now(UTC)) == []
+
+    def test_fire_safe_false_re_raises_a_failed_read(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-A')
+        store.db_path = tmp_path  # a directory where the file should be
+
+        with pytest.raises(sqlite3.OperationalError):
+            store.fetch_events_since(EventType.main_probe, datetime.now(UTC), fire_safe=False)
+
+
+def _pin_event(mutation_id: str, at: datetime, task_id: str = 'T') -> IdempotentEvent:
+    return IdempotentEvent(
+        EventType.task_pinned, at, task_id,
+        {'mutation_id': mutation_id, 'schema_version': 2},
+    )
+
+
+class TestEmitIdempotent:
+    _T1 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    _T2 = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
+
+    def test_writes_each_event_at_its_own_timestamp(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        written = store.emit_idempotent([_pin_event('m1', self._T1), _pin_event('m2', self._T2, 'U')])
+        assert written == 2
+        rows = store.fetch_events_by_type(EventType.task_pinned)
+        assert [(r['timestamp'], r['task_id'], r['data']['mutation_id']) for r in rows] == [
+            (self._T1.isoformat(), 'T', 'm1'),
+            (self._T2.isoformat(), 'U', 'm2'),
+        ]
+
+    def test_replaying_a_batch_writes_nothing(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        batch = [_pin_event('m1', self._T1), _pin_event('m2', self._T2)]
+        store.emit_idempotent(batch)
+        assert store.emit_idempotent(batch) == 0
+        assert len(_query_all(store.db_path)) == 2
+
+    def test_replay_is_deduplicated_across_runs(self, tmp_path: Path) -> None:
+        EventStore(tmp_path / 'runs.db', 'run-1').emit_idempotent([_pin_event('m1', self._T1)])
+        later = EventStore(tmp_path / 'runs.db', 'run-2')
+        assert later.emit_idempotent([_pin_event('m1', self._T1)]) == 0
+
+    def test_a_mixed_batch_writes_only_the_new_event(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        store.emit_idempotent([_pin_event('m1', self._T1)])
+        assert store.emit_idempotent([_pin_event('m1', self._T1), _pin_event('m2', self._T2)]) == 1
+        assert [r['data']['mutation_id'] for r in _query_all_data(store.db_path)] == ['m1', 'm2']
+
+    def test_a_non_idempotent_type_cannot_be_constructed(self) -> None:
+        with pytest.raises(ValueError, match='invocation_end'):
+            IdempotentEvent(EventType.invocation_end, self._T1, None, {'mutation_id': 'm'})
+
+    def test_a_failed_write_raises_unlike_emit(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.execute(
+                'CREATE TRIGGER events_down BEFORE INSERT ON events '
+                "BEGIN SELECT RAISE(ABORT, 'events down'); END"
+            )
+            conn.commit()
+        assert store.emit(EventType.invocation_end, task_id='T') is None
+        with pytest.raises(sqlite3.IntegrityError, match='events down'):
+            store.emit_idempotent([_pin_event('m1', self._T1)])
+
+    def test_the_mutation_id_index_exists(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        assert 'idx_events_pin_mutation_id' in _index_names(store.db_path)
+
+    def test_legacy_rows_without_a_mutation_id_all_persist(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.executemany(
+                'INSERT INTO events (timestamp, run_id, task_id, event_type, data) '
+                "VALUES (?, 'run-1', ?, 'task_pinned', ?)",
+                [
+                    (self._T1.isoformat(), 'A', json.dumps({'pin_order': 1})),
+                    (self._T2.isoformat(), 'B', json.dumps({'pin_order': 2})),
+                ],
+            )
+            conn.commit()
+        assert len(store.fetch_events_by_type(EventType.task_pinned)) == 2
+
+    @pytest.mark.parametrize('event_type', sorted(IDEMPOTENT_EVENT_TYPES))
+    def test_emit_refuses_an_idempotent_type(
+        self, tmp_path: Path, event_type: EventType, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        with caplog.at_level(logging.ERROR, logger='orchestrator.event_store'):
+            assert store.emit(event_type, task_id='A', data={'pin_order': 1}) is None
+            assert store.emit_checked(event_type, task_id='A') is False
+        assert _query_all(store.db_path) == []
+        assert 'emit_idempotent' in caplog.text
+
+
+def _query_all_data(db_path: Path) -> list[dict]:
+    return [{**row, 'data': json.loads(row['data'])} for row in _query_all(db_path)]

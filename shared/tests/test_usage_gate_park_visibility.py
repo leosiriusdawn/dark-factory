@@ -42,7 +42,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 import time
@@ -51,16 +50,22 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, make_gate
+from _usage_gate_seam import reset_ahead
+from _usage_gate_test_helpers import (
+    GATE_LOGGER,
+    SCOPE,
+    cap_banner,
+    cap_result,
+    make_gate,
+    observed_reset,
+    park_records,
+)
 
 from shared import usage_gate as usage_gate_mod
-from shared.invocation_outcome import AuthFailed, CapHit
+from shared.account_state import AccountPhase, PoolFrozen
+from shared.testing import drive_to
 
 pytestmark = pytest.mark.medium
-
-LOGGER_NAME = 'shared.usage_gate'
-
-PARK_EVENT = 'all_capped_park'
 
 SCOPE_PARK_EVENT = 'scoped_park'
 
@@ -76,29 +81,12 @@ _LOOP_STALL_MARGIN_SECS = 0.1
 _PARK_VALVE_SECS = 10.0
 
 
-def _park_records(
-    caplog, event: str = PARK_EVENT
-) -> list[tuple[logging.LogRecord, dict]]:
-    """Every structured *event* record, with its decoded payload."""
-    found = []
-    for rec in caplog.records:
-        if rec.name != LOGGER_NAME:
-            continue
-        try:
-            payload = json.loads(rec.getMessage())
-        except (ValueError, TypeError):
-            continue  # the co-occurring plain-string logs are expected
-        if isinstance(payload, dict) and payload.get('event') == event:
-            found.append((rec, payload))
-    return found
-
-
 def _loop_passes(caplog) -> int:
     """How many times the selection loop reached the all-capped branch."""
     return sum(
         1
         for rec in caplog.records
-        if rec.name == LOGGER_NAME and ONE_SHOT_PARK_MESSAGE in rec.getMessage()
+        if rec.name == GATE_LOGGER and ONE_SHOT_PARK_MESSAGE in rec.getMessage()
     )
 
 
@@ -106,7 +94,7 @@ def _all_capped_gate(names: tuple[str, ...] = ('a', 'b')):
     """A gate whose every account is capped until well past any test's runtime."""
     gate = make_gate(list(names), wait_for_reset=False)
     for acct in gate._accounts:
-        acct.capped = True
+        drive_to(gate, acct.name, AccountPhase.CAPPED)
         acct.resets_at = datetime.now(UTC) + timedelta(hours=5)
     assert gate.is_paused, 'fixture must actually be parked, or every assertion is vacuous'
     return gate
@@ -119,14 +107,13 @@ async def _scope_exhausted_gate(
 
     Capped through the public slot API: each scoped slot lands on the next
     account with headroom, so the first delta goes to a and the next to b.
-    Returns the gate and the soonest reset it reported.
+    Returns the gate and the soonest reset its observed caps carry.
     """
     gate = make_gate(['a', 'b'], wait_for_reset=False)
-    now = datetime.now(UTC)
-    resets = [now + delta for delta in resets_in]
-    for resets_at in resets:
+    resets = []
+    for delta in resets_in:
         async with gate.invoke_slot(model=SCOPE) as slot:
-            slot.report(CapHit(resets_at=resets_at, reason='test cap'))
+            resets.append(observed_reset(slot.observe(cap_result(cap_banner(delta)))))
     assert not gate.is_paused, (
         'fixture must leave the fleet open, or this is the all-capped park'
     )
@@ -213,7 +200,7 @@ async def _interval_ticks(interval: float) -> AsyncIterator[Callable[[], int]]:
 @pytest.fixture(autouse=True)
 def _capture_gate_logs(caplog):
     """Capture at DEBUG so the level of each record can itself be asserted."""
-    caplog.set_level(logging.DEBUG, logger=LOGGER_NAME)
+    caplog.set_level(logging.DEBUG, logger=GATE_LOGGER)
     return caplog
 
 
@@ -303,11 +290,11 @@ class TestAllCappedParkIsVisible:
 
         await _park_for(gate, 0.2)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, (
             'a fully-capped park emitted no all_capped_park record, so it is '
             'still indistinguishable from a hung run. Captured from '
-            f'{LOGGER_NAME}: {[r.getMessage() for r in caplog.records]!r}'
+            f'{GATE_LOGGER}: {[r.getMessage() for r in caplog.records]!r}'
         )
         _, payload = records[0]
         assert payload['account_count'] == 2, (
@@ -333,7 +320,7 @@ class TestAllCappedParkIsVisible:
 
         await _park_for(gate, 0.1)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, 'no heartbeat emitted — cannot assert its level'
         assert all(rec.levelno == logging.WARNING for rec, _ in records), (
             'the heartbeat must be WARNING so it survives default fleet log '
@@ -369,7 +356,7 @@ class TestAllCappedParkIsVisible:
             stall_the_loop(outlasting=interval * heartbeat_chances)
             await _park_for(gate, 0.0, until=lambda: ticks() >= heartbeat_chances)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert len(records) >= 2, (
             'the park emitted at most one heartbeat across the whole park, '
             'which is the ONE-SHOT behaviour this task replaces: a single line '
@@ -434,7 +421,7 @@ class TestAllCappedParkIsVisible:
             await asyncio.gather(waker, return_exceptions=True)
         duration = time.monotonic() - started
 
-        heartbeats = len(_park_records(caplog))
+        heartbeats = len(park_records(caplog))
         passes = _loop_passes(caplog)
         heartbeat_budget = math.ceil(duration / interval) + 2
 
@@ -463,11 +450,11 @@ class TestAllCappedParkIsVisible:
         lease = await asyncio.wait_for(gate.before_invoke(), timeout=1.0)
 
         assert lease is not None
-        assert not _park_records(caplog), (
+        assert not park_records(caplog), (
             'a gate that served a lease without parking emitted an '
             'all_capped_park record. A heartbeat that fires when nothing is '
             'wrong trains readers to ignore it: '
-            f'{[p for _, p in _park_records(caplog)]!r}'
+            f'{[p for _, p in park_records(caplog)]!r}'
         )
 
     async def test_the_heartbeat_names_which_accounts_are_capped_and_which_auth_failed(
@@ -477,12 +464,8 @@ class TestAllCappedParkIsVisible:
         without an operator. Counted together they read the same."""
         gate = make_gate(['a', 'b'], auth_reprobe_enabled=False)
         try:
-            async with gate.invoke_slot() as slot:
-                slot.report(CapHit(
-                    resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-                ))
-            async with gate.invoke_slot() as slot:
-                slot.report(AuthFailed(status=401))
+            drive_to(gate, 'a', AccountPhase.CAPPED, resets_at=reset_ahead(timedelta(hours=5)))
+            drive_to(gate, 'b', AccountPhase.AUTH_FAILED)
             assert gate.is_paused, 'fixture must actually be parked'
             fast_heartbeat(0.02)
 
@@ -490,7 +473,7 @@ class TestAllCappedParkIsVisible:
         finally:
             await gate.shutdown()
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, 'no heartbeat emitted — cannot assert what it names'
         _, payload = records[0]
         assert payload.get('capped_accounts') == ['a'], payload
@@ -518,7 +501,7 @@ class TestAllCappedParkIsVisible:
 
         await _park_for(gate, 0.1)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, (
             'no heartbeat survived a non-serialisable soonest_resets_at — '
             'json.dumps must be called with default=str so a bad value is '
@@ -544,11 +527,11 @@ class TestScopedParkIsVisible:
 
         await _park_for(gate, 0.2, scope=SCOPE)
 
-        records = _park_records(caplog, SCOPE_PARK_EVENT)
+        records = park_records(caplog, SCOPE_PARK_EVENT)
         assert records, (
             'a caller parked on an exhausted scope emitted no scoped_park '
             'record, so it is still indistinguishable from a hung run. Captured '
-            f'from {LOGGER_NAME}: {[r.getMessage() for r in caplog.records]!r}'
+            f'from {GATE_LOGGER}: {[r.getMessage() for r in caplog.records]!r}'
         )
         assert all(rec.levelno == logging.WARNING for rec, _ in records), (
             'the scoped heartbeat must be WARNING so it survives default fleet '
@@ -574,10 +557,10 @@ class TestScopedParkIsVisible:
             f'fleet log consumers parse one schema: missing {base_keys - payload.keys()}'
         )
         assert payload['account_count'] == 2, payload
-        assert not _park_records(caplog), (
+        assert not park_records(caplog), (
             'a scope exhaustion emitted all_capped_park records while the fleet '
             'was open, misreporting an exhausted scope as a frozen pool: '
-            f'{[p for _, p in _park_records(caplog)]!r}'
+            f'{[p for _, p in park_records(caplog)]!r}'
         )
 
     async def test_a_scoped_caller_with_headroom_emits_no_scope_park_record(
@@ -588,10 +571,10 @@ class TestScopedParkIsVisible:
         lease = await asyncio.wait_for(gate.before_invoke(scope=SCOPE), 1.0)
 
         assert lease is not None
-        assert not _park_records(caplog, SCOPE_PARK_EVENT), (
+        assert not park_records(caplog, SCOPE_PARK_EVENT), (
             'a scoped caller served at once emitted a scoped_park '
             'record; a heartbeat that fires when nothing is wrong trains '
-            f'readers to ignore it: {[p for _, p in _park_records(caplog, SCOPE_PARK_EVENT)]!r}'
+            f'readers to ignore it: {[p for _, p in park_records(caplog, SCOPE_PARK_EVENT)]!r}'
         )
 
     async def test_the_scoped_heartbeat_is_throttled_under_fast_repolls(
@@ -602,18 +585,17 @@ class TestScopedParkIsVisible:
         NOT a hypothetical: while any account is probe_in_flight the scoped
         park re-polls every ``_SCOPE_WAIT_REPOLL_CEIL_SECS``, one loop pass per
         re-poll for as long as the probe is outstanding. Here b stays mid-probe
-        (the legacy setter arms no probe-hold timer) and a is scope-capped, so
-        the park re-polls every 2ms with the fleet open.
+        (its claim's hold timer runs for ``probe_slot_hold_secs``, 300s by
+        default, far past this test) and a is scope-capped, so the park
+        re-polls every 2ms with the fleet open.
         """
         interval = fast_scope_heartbeat(0.5)
         repoll_secs = 0.002
         monkeypatch.setattr(usage_gate_mod, '_SCOPE_WAIT_REPOLL_CEIL_SECS', repoll_secs)
         gate = make_gate(['a', 'b'], wait_for_reset=False)
         async with gate.invoke_slot(model=SCOPE) as slot:
-            slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-            ))
-        gate._accounts[1].probe_in_flight = True
+            slot.observe(cap_result(cap_banner(timedelta(hours=5))))
+        drive_to(gate, 'b', AccountPhase.PROBE_IN_FLIGHT)
         assert not gate.is_paused, (
             'fixture must leave the fleet open, or this is the all-capped park'
         )
@@ -632,7 +614,7 @@ class TestScopedParkIsVisible:
             )
         duration = time.monotonic() - started
 
-        heartbeats = len(_park_records(caplog, SCOPE_PARK_EVENT))
+        heartbeats = len(park_records(caplog, SCOPE_PARK_EVENT))
         chances = ticks()
         heartbeat_budget = math.ceil(duration / interval) + 2
 
@@ -669,7 +651,7 @@ class TestScopedParkIsVisible:
                 gate, 0.0, scope=SCOPE, until=lambda: ticks() >= heartbeat_chances
             )
 
-        records = _park_records(caplog, SCOPE_PARK_EVENT)
+        records = park_records(caplog, SCOPE_PARK_EVENT)
         assert len(records) >= 2, (
             f'the scoped park emitted {len(records)} heartbeat(s) across the whole '
             'park: a park that announces itself once and then sleeps toward a '
@@ -697,7 +679,7 @@ class TestScopedParkIsVisible:
         gate, _ = await _scope_exhausted_gate()
 
         await _park_for(gate, interval * 2.4, scope=SCOPE)
-        assert _park_records(caplog, SCOPE_PARK_EVENT), (
+        assert park_records(caplog, SCOPE_PARK_EVENT), (
             'the first scoped park logged nothing, so this test cannot show that '
             'its clock was or was not inherited'
         )
@@ -705,7 +687,7 @@ class TestScopedParkIsVisible:
         caplog.clear()
         await _park_for(gate, interval * 1.5, scope=SCOPE)
 
-        records = _park_records(caplog, SCOPE_PARK_EVENT)
+        records = park_records(caplog, SCOPE_PARK_EVENT)
         assert records, (
             'the second scoped park emitted no heartbeat: its first line was '
             'throttled against a park that had already been abandoned'
@@ -717,34 +699,41 @@ class TestScopedParkIsVisible:
         )
 
     async def test_an_account_reset_is_served_within_one_interval_not_at_the_scope_deadline(
-        self, fast_scope_heartbeat
+        self, caplog, fast_scope_heartbeat
     ) -> None:
         """The wait cap's one effect on what a caller receives.
 
-        c is account-capped, resetting a few intervals out, and a and b are
-        capped for SCOPE for hours. c's reset sets no scope waiter, so only
-        the capped wait re-runs the sweep that serves c: an uncapped wait
-        sleeps toward the scope deadline hours away.
+        c is account-capped, resetting a minute out, and a and b are capped
+        for SCOPE for hours. Once the scoped caller has parked, the test
+        stands in for the clock reaching c's reset with
+        ``reopen_expired_caps``. c's reopen sets no scope waiter, so only the
+        capped wait re-runs the sweep that serves c: an uncapped wait sleeps
+        toward the scope deadline hours away.
         """
-        interval = fast_scope_heartbeat(0.05)
+        fast_scope_heartbeat(0.05)
         gate = make_gate(['c', 'a', 'b'], wait_for_reset=False)
         async with gate.invoke_slot() as slot:
-            slot.report(CapHit(
-                resets_at=datetime.now(UTC) + timedelta(seconds=interval * 4),
-                reason='test cap',
-            ))
+            c_cap = slot.observe(cap_result(cap_banner(timedelta(minutes=1))))
         for _ in range(2):
             async with gate.invoke_slot(model=SCOPE) as slot:
-                slot.report(CapHit(
-                    resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap',
-                ))
+                slot.observe(cap_result(cap_banner(timedelta(hours=5))))
         assert gate.capped_account_names == ('c',) and not gate.is_paused, (
             'fixture must account-cap c alone and leave the fleet open'
         )
 
+        parked = asyncio.create_task(gate.before_invoke(scope=SCOPE))
         try:
-            lease = await asyncio.wait_for(gate.before_invoke(scope=SCOPE), 5.0)
+            await _until(lambda: parked.done() or bool(park_records(caplog, SCOPE_PARK_EVENT)))
+            assert not parked.done() and park_records(caplog, SCOPE_PARK_EVENT), (
+                "the scoped caller must be parked before the clock reaches c's "
+                'reset, or the reopen serves a caller that never waited'
+            )
+            gate.reopen_expired_caps(now=observed_reset(c_cap))
+            lease = await asyncio.wait_for(parked, 5.0)
         finally:
+            parked.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await parked
             await gate.shutdown()
 
         assert lease is not None and lease.name == 'c', lease
@@ -772,7 +761,7 @@ class TestAnAbandonedParkIsNotInherited:
 
         # A park that runs for a couple of intervals and is then abandoned.
         await _park_for(gate, interval * 2.4)
-        assert _park_records(caplog), (
+        assert park_records(caplog), (
             'the first park logged nothing, so this test cannot show that its '
             'clock was or was not inherited'
         )
@@ -780,7 +769,7 @@ class TestAnAbandonedParkIsNotInherited:
         caplog.clear()
         await _park_for(gate, interval * 1.5)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, (
             'the second park emitted no heartbeat at all: the abandoned park '
             "left `_park_last_logged_at` set, so the new park's first "
@@ -801,11 +790,11 @@ class TestAnAbandonedParkIsNotInherited:
         interval = fast_heartbeat(0.05)
         gate = _all_capped_gate()
 
-        with pytest.raises(usage_gate_mod.PoolFrozen):
+        with pytest.raises(PoolFrozen):
             await asyncio.wait_for(
                 gate.before_invoke(max_wait_secs=interval * 2.4), _PARK_VALVE_SECS,
             )
-        assert _park_records(caplog), (
+        assert park_records(caplog), (
             'the bounded park logged nothing, so this test cannot show that its '
             'clock was or was not inherited'
         )
@@ -813,7 +802,7 @@ class TestAnAbandonedParkIsNotInherited:
         caplog.clear()
         await _park_for(gate, interval * 1.5)
 
-        records = _park_records(caplog)
+        records = park_records(caplog)
         assert records, (
             'the next park emitted no heartbeat: the park that ended at its '
             "deadline left `_park_last_logged_at` set and throttled it"
@@ -851,7 +840,7 @@ class TestAnAbandonedParkIsNotInherited:
                 with pytest.raises(asyncio.CancelledError):
                     await doomed
 
-                before = [payload['elapsed_s'] for _, payload in _park_records(caplog)]
+                before = [payload['elapsed_s'] for _, payload in park_records(caplog)]
                 assert before and before[-1] > 0, (
                     f'the shared park clock never advanced before the cancellation '
                     f'({before!r}), so a reset afterwards would be undetectable'
@@ -862,7 +851,7 @@ class TestAnAbandonedParkIsNotInherited:
                 await _until(
                     lambda: ticks() >= cancelled_at + heartbeat_chances_per_window
                 )
-                after = [payload['elapsed_s'] for _, payload in _park_records(caplog)]
+                after = [payload['elapsed_s'] for _, payload in park_records(caplog)]
                 assert not survivor.done(), (
                     'the surviving park ended while every account was still '
                     'capped: it must stay parked until an account reopens'
@@ -898,8 +887,7 @@ class TestParkSemanticsAreUnchanged:
         # ...and still returns the account the moment one reopens.
         async def _reopen() -> None:
             await asyncio.sleep(interval)
-            gate._accounts[0].capped = False
-            gate._open.set()
+            drive_to(gate, 'a', AccountPhase.AVAILABLE)
 
         reopener = asyncio.create_task(_reopen())
         lease = await asyncio.wait_for(gate.before_invoke(), timeout=2.0)

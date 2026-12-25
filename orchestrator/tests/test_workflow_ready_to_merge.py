@@ -24,6 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -39,6 +40,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import WorkflowState
 
@@ -108,6 +110,7 @@ def _make(
     metadata: dict | None = None,
     with_merge_queue: bool = True,
     set_task_status_side_effect: object = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> _Fixture:
     """Build a TaskWorkflow with fakes wired for the desync predicate.
 
@@ -170,6 +173,7 @@ def _make(
         scheduler=scheduler,
         briefing=MagicMock(),
         mcp=MagicMock(),
+        task_priority=task_priority,
     )
 
     worktree.mkdir(parents=True, exist_ok=True)
@@ -254,6 +258,43 @@ class TestReadyToMergeHappyPath:
         )
         assert len(rows) == 1
         assert (rows[0].get('data') or {}).get('source') == 'architect-desync'
+
+    async def test_queues_the_merge_at_the_tasks_tier(self, tmp_path: Path):
+        """The architect-desync submit records the task's tier and pin on
+        merge_queued (task 10118)."""
+        f = _make(
+            tmp_path=tmp_path,
+            task_priority=lambda task_id: TaskPriority(
+                tier='critical', pinned=False, base_tier='critical',
+            ),
+        )
+        await _report(f, _TIP)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        data = row.get('data') or {}
+        assert (data.get('tier'), data.get('pinned')) == ('critical', False)
+
+    async def test_the_merge_queued_row_records_the_worker_s_depth(self, tmp_path: Path):
+        """The architect-desync submit hands the merge worker's pipeline depth
+        to merge_queued (task 5622)."""
+        f = _make(tmp_path=tmp_path)
+        f.wf.merge_worker = SimpleNamespace(pipeline_depth=lambda: 6)
+        await _report(f, _TIP)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert (row.get('data') or {}).get('queue_depth') == 6
+
+    async def test_without_a_worker_the_row_omits_the_depth(self, tmp_path: Path):
+        f = await self._run(tmp_path)
+
+        [row] = f.event_store.fetch_events_by_type_all_runs(
+            EventType.merge_queued, task_id=_TASK_ID,
+        )
+        assert 'queue_depth' not in (row.get('data') or {})
 
     async def test_stamps_the_idempotency_marker(self, tmp_path: Path):
         f = await self._run(tmp_path)
@@ -1168,7 +1209,7 @@ class TestReadyToMergeDispatch:
         of the live exit chain fired — not either handler's behaviour (covered
         exhaustively above).
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         f = _make(tmp_path=tmp_path)
         worktree = f.wf.worktree

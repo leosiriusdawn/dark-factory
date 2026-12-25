@@ -32,7 +32,12 @@ Measured verbatim 2026-08-06 against the installed **graphiti-core 0.28.2**
     FT-edge  CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.name, e.fact, e.group_id)
 
 No FalkorDB form carries ``IF NOT EXISTS`` (it is a FalkorDB syntax error) and
-none carries an index-name token.
+none carries an index-name token.  The parser also reads the node fulltext form
+:func:`plan_index_statements` issues in place of FT-node, which FalkorDB 6.x
+refuses (task 14520)::
+
+    CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.summary, n.group_id)
+        OPTIONS {stopwords: [...]}
 
 Why the strict parse is load-bearing
 ------------------------------------
@@ -93,15 +98,16 @@ and a ``RELATES_TO(uuid)`` range index already present):
   already indexed``.  One already-present property loses all four.  Worse, that
   rejection is swallowed by ``falkordb_driver.py``'s ``execute_query``, so the
   loss is silent — this is the defect the whole PRD exists to remove.
-* The same trap state provisioned per-property: 24 RANGE + 4 verbatim FULLTEXT =
+* The same trap state provisioned per-property: 24 RANGE + 4 FULLTEXT =
   28 statements, **0 failures**, and all 11 previously-lost range fields present
   afterwards (``Entity`` uuid/group_id/name/created_at and ``RELATES_TO``
   uuid/group_id/name/created_at/expired_at/valid_at/invalid_at).  Per-property
   converges to an identical index state while degrading one property at a time.
-* The 4 FULLTEXT statements were measured to succeed VERBATIM against that same
-  trap state, so decomposing them would be unmeasured churn against a form that
-  already works.  Hence: RANGE is synthesized per-property, FULLTEXT is issued
-  exactly as upstream emits it.
+* The 4 FULLTEXT statements, then issued verbatim from upstream, succeeded
+  against that same trap state.  Since task 14520 they are built per label from
+  the missing specs instead (PRD ``plans/falkordb-replica-route-resoak-prd.md``
+  D5): FalkorDB 6.x refuses upstream's node procedure, and no whole-label form
+  can repair a label that already has some fulltext properties.
 * Virgin graph: 26 RANGE + 4 FULLTEXT = **30 statements** creating
   ``len(created) == 38 == expected_total`` specs (26 RANGE + 12 FULLTEXT — the 4
   fulltext statements cover 12 specs between them, which is why statement and
@@ -129,6 +135,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb import STOPWORDS
 from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 
 # The PRD normal form: (label, entity_type, field, index_type).
@@ -165,21 +172,23 @@ class UnparsedIndexStatementError(ValueError):
 #
 # Neither admits an index-name token between INDEX and FOR, nor `IF NOT EXISTS`.
 # That rejection is the tripwire documented in the module docstring; it is not
-# an oversight.
+# an oversight.  Text after `ON (...)` is captured and checked by _check_tail.
 
 _RANGE_OR_FULLTEXT_NODE_RE = re.compile(
     r'^\s*CREATE\s+(?P<fulltext>FULLTEXT\s+)?INDEX\s+'
     r'FOR\s*\(\s*(?P<var>\w+)\s*:\s*(?P<label>\w+)\s*\)\s*'
-    r'ON\s*\((?P<props>[^)]*)\)\s*$',
+    r'ON\s*\((?P<props>[^)]*)\)(?P<tail>.*)$',
     re.IGNORECASE | re.DOTALL,
 )
 
 _RANGE_OR_FULLTEXT_EDGE_RE = re.compile(
     r'^\s*CREATE\s+(?P<fulltext>FULLTEXT\s+)?INDEX\s+'
     r'FOR\s*\(\s*\)\s*-\s*\[\s*(?P<var>\w+)\s*:\s*(?P<label>\w+)\s*\]\s*-\s*\(\s*\)\s*'
-    r'ON\s*\((?P<props>[^)]*)\)\s*$',
+    r'ON\s*\((?P<props>[^)]*)\)(?P<tail>.*)$',
     re.IGNORECASE | re.DOTALL,
 )
+
+_OPTIONS_KEYWORD_RE = re.compile(r'\s*OPTIONS\s*', re.IGNORECASE)
 
 
 def _fail(statement: str, why: str) -> UnparsedIndexStatementError:
@@ -201,6 +210,19 @@ _CONFIG_LABEL_RE = re.compile(r"\blabel\s*:\s*'(?P<label>[^']*)'")
 _QUOTED_ARG_RE = re.compile(r"'([^']*)'")
 
 
+def _closing_brace(text: str, open_idx: int) -> int:
+    """The index of the ``}`` that closes the map opening at ``text[open_idx]``, or -1 if none does."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _parse_fulltext_call(statement: str) -> list[IndexSpec]:
     """Parse ``CALL db.idx.fulltext.createNodeIndex(<config-map>, 'p1', 'p2', ...)``.
 
@@ -215,16 +237,7 @@ def _parse_fulltext_call(statement: str) -> list[IndexSpec]:
     if open_idx == -1:
         raise _fail(statement, 'fulltext CALL has no { config map')
 
-    depth = 0
-    close_idx = -1
-    for i in range(open_idx, len(statement)):
-        if statement[i] == '{':
-            depth += 1
-        elif statement[i] == '}':
-            depth -= 1
-            if depth == 0:
-                close_idx = i
-                break
+    close_idx = _closing_brace(statement, open_idx)
     if close_idx == -1:
         raise _fail(statement, 'fulltext CALL config map has unbalanced braces')
 
@@ -262,6 +275,25 @@ def _split_properties(statement: str, var: str, props: str) -> list[str]:
     return names
 
 
+def _check_tail(statement: str, tail: str, index_type: str) -> None:
+    """Accept what follows ``ON (...)``: nothing, or on a FULLTEXT index one ``OPTIONS {...}`` map.
+
+    The map is located by brace matching, as in :func:`_parse_fulltext_call`,
+    because it holds a quoted, comma-separated stopword list; properties are
+    read only from the ``ON (...)`` clause, never from the map.
+    """
+    if not tail.strip():
+        return
+    keyword = _OPTIONS_KEYWORD_RE.match(tail)
+    if index_type != 'FULLTEXT' or keyword is None or not tail.startswith('{', keyword.end()):
+        raise _fail(statement, 'unexpected text after the ON (...) clause')
+    close_idx = _closing_brace(tail, keyword.end())
+    if close_idx == -1:
+        raise _fail(statement, 'the OPTIONS map has unbalanced braces')
+    if tail[close_idx + 1:].strip():
+        raise _fail(statement, 'unexpected text after the OPTIONS map')
+
+
 def parse_index_statement(statement: str) -> list[IndexSpec]:
     """Fan one graphiti index statement out to one :data:`IndexSpec` per property.
 
@@ -290,6 +322,7 @@ def parse_index_statement(statement: str) -> list[IndexSpec]:
         if match is None:
             continue
         index_type = 'FULLTEXT' if match.group('fulltext') else 'RANGE'
+        _check_tail(statement, match.group('tail'), index_type)
         label = match.group('label')
         props = _split_properties(statement, match.group('var'), match.group('props'))
         return [(label, entity_type, prop, index_type) for prop in props]
@@ -442,7 +475,15 @@ def index_records_from_rows(header, rows) -> list[dict]:
 #: "why the two sides differ in strictness".
 _REPRESENTABLE_INDEX_TYPES = frozenset({'RANGE', 'FULLTEXT'})
 
-_VALID_ENTITY_TYPES = frozenset({'NODE', 'RELATIONSHIP'})
+#: How each entity type is written in a CREATE INDEX statement: its variable and
+#: pattern.  Its keys are the single home of the valid entity types, read by the
+#: record reader (:data:`_VALID_ENTITY_TYPES`) and the statement builders alike.
+_INDEX_TARGETS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    'NODE': ('n', '(n:{label})'),
+    'RELATIONSHIP': ('e', '()-[e:{label}]-()'),
+})
+
+_VALID_ENTITY_TYPES = frozenset(_INDEX_TARGETS)
 
 
 class IndexRecordShapeError(ValueError):
@@ -815,6 +856,33 @@ async def await_index_catalog_settled(
         await asyncio.sleep(interval)
 
 
+# --- Which graphs may be provisioned at all (task 10125, FalkorDB#3348) -----
+#
+# Not part of the planner below: this decides whether a graph may be provisioned
+# at all, before any spec is compared or any statement planned.
+
+
+class StopwordGraphNameError(ValueError):
+    """A graph whose name is a FalkorDB stopword was refused index provisioning."""
+
+    def __init__(self, group_id: str) -> None:
+        self.group_id = group_id
+        super().__init__(
+            f'Graph {group_id!r} is named after a FalkorDB stopword. Graphiti\'s '
+            'node fulltext indices carry FalkorDB\'s stopword list, and a group_id '
+            'IN-list read on such a graph segfaults FalkorDB 4.18.0, taking the '
+            'server down for every project (FalkorDB#3348). The graph is refused '
+            'rather than provisioned; rename the project. See '
+            'plans/falkordb-stopword-in-list-audit.md.'
+        )
+
+
+def reject_stopword_graph_name(group_id: str) -> None:
+    """Raise :class:`StopwordGraphNameError` if *group_id* is a stopword, case-insensitively as RediSearch matches."""
+    if group_id.lower() in STOPWORDS:
+        raise StopwordGraphNameError(group_id)
+
+
 # --- β: the PURE provisioning planner (task 3707) --------------------------
 #
 # Everything below is zero-I/O by construction: it turns a set of MISSING specs
@@ -831,15 +899,14 @@ class IndexProvisionResult:
     two obligations need it and neither is served by the other four.  Boundary
     test 1 asserts that no COMPOSITE statement appears in the issued-statement
     log, and D7 requires the WARNING to name each failed STATEMENT — which cannot
-    be reconstructed from an ``IndexSpec``, since a fulltext spec's statement is
-    upstream's verbatim ``CALL db.idx.fulltext.createNodeIndex(...)`` string.
+    be reconstructed from an ``IndexSpec``, since one fulltext statement covers
+    several specs and its form depends on what the label already carries.
     Carrying it is also straight INV-2: emit the facts the caller actually has.
 
     Invariants, all exact rather than approximate:
 
     * ``created`` ⊆ ``missing`` — a statement is paired with only the specs it was
-      issued FOR, so a fulltext statement re-covering already-present properties
-      on a partially-provisioned graph does not inflate ``created``.
+      issued FOR.
     * ``len(created) + len(failed) == len(missing)`` — every missing spec ends up
       in exactly one of the two.
     * ``already_present + len(missing) == expected_total``.
@@ -882,6 +949,20 @@ class IndexProvisionResult:
         return bool(self.created or self.failed)
 
 
+def _index_target(spec: IndexSpec, builder: str) -> tuple[str, str]:
+    """``(variable, pattern)`` for *spec*'s label, for the statement *builder* is writing."""
+    label, entity_type, _field, _index_type = spec
+    if entity_type not in _INDEX_TARGETS:
+        raise ValueError(
+            f'{builder}() got entity_type {entity_type!r} for {spec!r}, '
+            f'expected one of {sorted(_VALID_ENTITY_TYPES)}. Refusing to guess the '
+            'statement shape: a wrong guess creates an index on the wrong thing, '
+            'which the diff then reports as permanently missing.'
+        )
+    var, pattern = _INDEX_TARGETS[entity_type]
+    return var, pattern.format(label=label)
+
+
 def range_create_statement(spec: IndexSpec) -> str:
     """Build the D1 PER-PROPERTY range CREATE statement for one spec.
 
@@ -907,32 +988,65 @@ def range_create_statement(spec: IndexSpec) -> str:
         form cannot drift away from α's parser.
 
     Raises:
-        ValueError: *spec* is not a RANGE index. FULLTEXT is never synthesized
-            here — D1 issues it byte-verbatim from
-            ``get_fulltext_indices(GraphProvider.FALKORDB)``, a form measured to
-            succeed against the same trap state that rejects the composite range.
+        ValueError: *spec* is not a RANGE index (fulltext is built per label by
+            :func:`fulltext_create_statement`), or its entity type is unknown.
     """
     label, entity_type, prop, index_type = spec
     if index_type != 'RANGE':
         raise ValueError(
             f'range_create_statement() got index_type {index_type!r} for {spec!r}, '
-            'but only RANGE is synthesized here. FULLTEXT statements are issued '
-            'byte-verbatim from get_fulltext_indices(GraphProvider.FALKORDB) '
-            '(PRD D1): the node-side form is a CALL carrying a 33-word stopwords '
-            'map, and it was measured to succeed as-is against the trap state '
-            'that rejects the composite range form. Rebuilding it here would be '
-            'unmeasured churn against a form that already works.'
+            'but only RANGE is built here. FULLTEXT statements are built per '
+            'label by fulltext_create_statement().'
         )
-    if entity_type == 'NODE':
-        return f'CREATE INDEX FOR (n:{label}) ON (n.{prop})'
-    if entity_type == 'RELATIONSHIP':
-        return f'CREATE INDEX FOR ()-[e:{label}]-() ON (e.{prop})'
-    raise ValueError(
-        f'range_create_statement() got entity_type {entity_type!r} for {spec!r}, '
-        f'expected one of {sorted(_VALID_ENTITY_TYPES)}. Refusing to guess the '
-        'statement shape: a wrong guess creates an index on the wrong thing, '
-        'which the diff then reports as permanently missing.'
-    )
+    var, pattern = _index_target(spec, 'range_create_statement')
+    return f'CREATE INDEX FOR {pattern} ON ({var}.{prop})'
+
+
+_STOPWORD_RE = re.compile(r'\w+')
+
+
+def fulltext_create_statement(specs: Sequence[IndexSpec], *, stopwords: Sequence[str]) -> str:
+    """Build one ``CREATE FULLTEXT INDEX`` over *specs*: FULLTEXT specs of one label, in the order given.
+
+    A non-empty *stopwords* adds ``OPTIONS {stopwords: [...]}``.  Without it
+    FalkorDB applies no stopwords at all, and a label takes its list only from
+    the statement that creates its first fulltext property (measured on 4.18
+    and 6.2.1, PRD ``plans/falkordb-replica-route-resoak-prd.md`` D5).  Each
+    stopword must be one word of letters, digits or underscores, so it needs no
+    escaping inside its quotes and the statement round-trips through
+    :func:`parse_index_statement`.
+
+    Raises:
+        ValueError: *specs* is empty, spans more than one label, holds a
+            non-FULLTEXT spec or an unknown entity type, *stopwords* is a bare
+            string, or a stopword is not a single word.
+    """
+    targets = {(label, entity_type, index_type) for label, entity_type, _field, index_type in specs}
+    if len(targets) != 1 or next(iter(targets))[2] != 'FULLTEXT':
+        raise ValueError(
+            'fulltext_create_statement() needs FULLTEXT specs of exactly one '
+            f'label, got {list(specs)!r}'
+        )
+    # A str is a Sequence[str] of its characters: 'the' would pass the word
+    # check one letter at a time and write OPTIONS {stopwords: ['t', 'h', 'e']}.
+    if isinstance(stopwords, str):
+        raise ValueError(
+            f'fulltext_create_statement() got stopwords {stopwords!r}, a bare '
+            'string; pass a sequence of words, e.g. [word] or ().'
+        )
+    not_words = [word for word in stopwords if not _STOPWORD_RE.fullmatch(word)]
+    if not_words:
+        raise ValueError(
+            f'fulltext_create_statement() got stopwords {not_words!r} that are not '
+            'single words; they cannot be written into the OPTIONS list unescaped.'
+        )
+    var, pattern = _index_target(specs[0], 'fulltext_create_statement')
+    props = ', '.join(f'{var}.{field}' for _label, _entity_type, field, _index_type in specs)
+    statement = f'CREATE FULLTEXT INDEX FOR {pattern} ON ({props})'
+    if stopwords:
+        words = ', '.join(f"'{word}'" for word in stopwords)
+        statement += f' OPTIONS {{stopwords: [{words}]}}'
+    return statement
 
 
 def plan_index_statements(
@@ -940,50 +1054,61 @@ def plan_index_statements(
 ) -> list[tuple[str, tuple[IndexSpec, ...]]]:
     """Turn a diff into the statements that would close it, each with what it covers.
 
-    The two halves are deliberately ASYMMETRIC, on measured grounds:
+    FULLTEXT comes first, one statement per label graphiti indexes, over that
+    label's MISSING properties in graphiti's order
+    (:func:`fulltext_create_statement`):
 
-    * RANGE is SYNTHESIZED per-property.  Upstream's composite form is rejected
-      wholesale when any listed property is already indexed (measured:
-      ``Attribute 'uuid' is already indexed``), and ``falkordb_driver.py``'s
-      ``execute_query`` swallows that rejection — so the ``Entity`` statement
-      loses all 4 of its properties and the ``RELATES_TO`` one all 7, silently.
-      That is the exact failure this PRD exists to remove.
-    * FULLTEXT is issued BYTE-VERBATIM from
-      ``get_fulltext_indices(GraphProvider.FALKORDB)``.  Measured against the same
-      trap state, all 4 fulltext statements succeeded as-is, so decomposing them
-      would be unmeasured churn against a form that already works — and the
-      node-side form is a ``CALL`` carrying a 33-word stopwords map that would
-      have to be re-derived to synthesize.
+    * A NODE label whose whole fulltext set is missing gets graphiti's
+      ``STOPWORDS`` as ``OPTIONS``: without them FalkorDB applies none.
+    * Any other label gets a bare statement over its missing properties only.
+      On a label that already has fulltext properties every whole-label form
+      is refused (``already indexed``, ``Can not override index
+      configuration``), and the bare one keeps the label's stopwords
+      (measured, PRD D5).  Relationship labels never get a list: graphiti's own
+      edge statement carries none.
 
-    Each statement is paired with only the MISSING specs it was issued for, never
-    with every spec it happens to touch.  On a partially-provisioned graph a
-    fulltext statement legitimately re-covers already-present properties; claiming
-    those would inflate ``created`` past ``missing`` and break
-    :class:`IndexProvisionResult`'s ``len(created) + len(failed) == len(missing)``.
+    "Whole set missing" stands in for "no fulltext index yet", because the
+    caller plans ``expected - actual``.  The two differ only on a label whose
+    fulltext properties are all outside the expected set; there the OPTIONS
+    statement is refused, and lands in ``failed`` at WARNING rather than
+    silently.
 
-    RESIDUAL, deliberately absorbed: a PARTIALLY-provisioned fulltext index could
-    still be rejected wholesale, exactly as the composite range form is.  That
-    lands in ``failed`` and is logged at WARNING rather than raised — β's
-    obligation is to be loud at its own boundary; detecting that such a failure
-    PERSISTS across cycles is task δ's drift detector.
+    RANGE comes second, synthesized per-property (:func:`range_create_statement`),
+    never as upstream's composite, which is rejected wholesale when any listed
+    property is already indexed, and that rejection is swallowed by
+    ``falkordb_driver.py``'s ``execute_query``.  The order matters on 6.2.1,
+    where a node label's stopwords applied only when its fulltext index came
+    before its range index; on 4.18 it makes no difference.
+
+    Each statement is paired with exactly the missing specs it creates, so
+    :class:`IndexProvisionResult`'s ``len(created) + len(failed) ==
+    len(missing)`` holds.
 
     Args:
         missing: ``expected_index_set() - normalize_index_records(list_indices())``.
 
     Returns:
-        ``[(statement, specs_covered), ...]`` in a deterministic order (RANGE
-        first, sorted; then fulltext in upstream order), so the issued-statement
-        log is stable and diffable across runs.  Empty when nothing is missing —
+        ``[(statement, specs_covered), ...]`` in a deterministic order (fulltext
+        in graphiti's label order, then RANGE sorted), so the issued-statement
+        log is stable and diffable across runs.  Empty when nothing is missing:
         idempotence is structural here, not a tolerated re-create (D2).
     """
     plan: list[tuple[str, tuple[IndexSpec, ...]]] = []
 
+    for upstream in get_fulltext_indices(GraphProvider.FALKORDB):
+        label_specs = parse_index_statement(upstream)
+        covered = [spec for spec in label_specs if spec in missing]
+        if covered:
+            stopwords = _fulltext_stopwords(label_specs, covered)
+            plan.append((fulltext_create_statement(covered, stopwords=stopwords), tuple(sorted(covered))))
+
     for spec in sorted(s for s in missing if s[3] == 'RANGE'):
         plan.append((range_create_statement(spec), (spec,)))
 
-    for statement in get_fulltext_indices(GraphProvider.FALKORDB):
-        covered = set(parse_index_statement(statement)) & missing
-        if covered:
-            plan.append((statement, tuple(sorted(covered))))
-
     return plan
+
+
+def _fulltext_stopwords(label_specs: Sequence[IndexSpec], covered: Sequence[IndexSpec]) -> Sequence[str]:
+    """graphiti's stopword list when a NODE label gets its whole fulltext set; none otherwise."""
+    whole_label = len(covered) == len(label_specs)
+    return STOPWORDS if whole_label and label_specs[0][1] == 'NODE' else ()

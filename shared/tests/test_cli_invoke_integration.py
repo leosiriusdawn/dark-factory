@@ -128,12 +128,9 @@ from _cross_account_evidence import (
 from _oauth_accounts import available_tokens
 
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
-from shared.cli_invoke import (
-    invoke_claude_agent,
-    read_transcript_records,
-    transcript_exists,
-)
+from shared.cli_invoke import invoke_claude_agent
 from shared.config_dir import TaskConfigDir
+from shared.transcript import read_transcript_records, transcript_exists
 
 # MODULE-LEVEL, not merely the two @pytest.mark.integration class decorators
 # below (which it deliberately duplicates rather than replaces).

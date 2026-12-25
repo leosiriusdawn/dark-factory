@@ -481,11 +481,13 @@ async def test_the_operator_clear_lifts_a_sticky_bench(scene: _Scene):
     await scene.tick()
     scene.bench('gate')
     assert scene.host()['sticky'] is True
+    since = scene.host()['unavailable_since']
 
     outcome = await scene.worker.clear_host_quarantine(_HOST)
 
     assert outcome == {
         'host': _HOST, 'cleared': True, 'quarantine_class': 'skew', 'was_sticky': True,
+        'bench_reason': 'boom', 'benched_since': since,
     }
     assert scene.in_pool()
     assert scene.open_l1s() == []

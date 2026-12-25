@@ -284,14 +284,18 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
         }
 
     @classmethod
-    def _wire_children(cls, service) -> None:
+    def _wire_children(cls, service, canonical: dict | None = None) -> None:
         """Dispatch the two backend reads by FILTER, not by call order.
 
         The anchor lookup and the amendment-digest scroll both land on
         ``scroll_by_metadata``, and grouping issues its counts concurrently, so
         a positional ``side_effect`` list would bind the wrong answer to the
         wrong question the moment either call order changed.
+
+        *canonical* replaces the anchor lookup's answer (default
+        :func:`_canonical_payload`).
         """
+        canonical_answer = _canonical_payload() if canonical is None else canonical
         injected_backends(service).mem0.search = AsyncMock(return_value={'results': [
             _sibling(1),
             cls._amendment_child_hit(),
@@ -299,7 +303,7 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
 
         async def _scroll(_scope, filters, _limit):
             if filters.get('canonical') is True:
-                return [_canonical_payload()]
+                return [canonical_answer]
             if filters.get('parent_id') == _CANONICAL_ID:
                 return [{
                     'id': _CHILD_ID,
@@ -348,6 +352,36 @@ class TestPinnedCanonicalWithChildrenInTheWindow:
         # Pinned in full by _pin_matched_child: a swallowed child's text must
         # never be less reachable than it was before grouping ran.
         assert grouped['amendments'][0]['content'] == _CHILD_BODY
+
+    @pytest.mark.asyncio
+    async def test_a_non_str_kind_canonical_is_pinned_and_still_groups_its_child(self, service):
+        """A non-str kind is a non-child to BOTH topic anchoring and grouped read.
+
+        One malformed row must neither be refused by the pin nor make grouping
+        raise, which would send the whole reply out ungrouped.
+        """
+        self._wire_children(
+            service, _canonical_payload(kind=['amendment'], parent_id='parent-uuid-0001'),
+        )
+        server = create_mcp_server(service)
+
+        response = await server._tool_manager.call_tool('search', {
+            'query': 'which harness layout does the gate decision rule accept',
+            'project_id': _PROJECT_ID,
+            'categories': ['procedural_knowledge'],
+            'stores': ['mem0'],
+            'limit': 5,
+        })
+
+        results = response['results']
+        ids = [r['id'] for r in results]
+        first = results[0]
+        assert first['id'] == _CANONICAL_ID
+        assert first['topic_anchored'] is True
+        assert 'grouped' in first, first
+        assert [a['id'] for a in first['grouped']['amendments']] == [_CHILD_ID]
+        assert _CHILD_ID not in ids
+        assert 'parent-uuid-0001' not in ids
 
     @pytest.mark.asyncio
     async def test_dedup_keeps_the_higher_score_without_moving_the_pin(self, service):

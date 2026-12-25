@@ -19,12 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from shared.cli_invoke import (
-    SubprocessResult,
-    TranscriptWatch,
-    parse_claude_output,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult, parse_claude_output
 
 pytestmark = pytest.mark.medium
 
@@ -122,7 +118,7 @@ _UNKNOWN_COUNT_WARNING = 'agentic_turns unknown for session'
 
 class TestSpawnPathStampsAgenticTurns:
     async def test_counts_only_this_processs_round_trips(self, tmp_path, caplog):
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             sub = await _run_child(tmp_path, watch_session=True)
 
         assert sub.returncode == 0, sub.stderr
@@ -138,7 +134,7 @@ class TestSpawnPathStampsAgenticTurns:
         sid = str(uuid.uuid4())
         id_less = {'type': 'assistant', 'timestamp': '2026-01-05T09:00:00.000Z',
                    'message': {'model': 'claude-opus-5', 'content': []}}
-        with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+        with caplog.at_level(logging.WARNING, logger='shared.claude_runner'):
             sub = await _run_child(
                 tmp_path, watch_session=True, sid=sid, earlier_records=[id_less]
             )

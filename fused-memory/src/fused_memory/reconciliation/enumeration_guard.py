@@ -47,8 +47,8 @@ as bare 8-char fragments with no full id anywhere beside them.
 5. *Scope required.* Filing a gate that carries an enumeration without
    ``x_enumeration_scope`` is rejected: a gate cannot be filed with an
    unqualified "these are the N entries" claim. A gate is any filing
-   ``operational_routing_guard.inject_operational_routing`` stores as
-   always-escalating, so ``decision`` filings count as well as
+   ``recurring_gate_guard.is_gate_submission`` classifies as one after the
+   submit-time coercion, so ``decision`` filings count as well as
    ``operational`` ones.
 6. *Stamp.* ``x_liveness_reverified_at`` and ``x_liveness_exceptions`` are
    gate-owned: set from this write's own evidence, incoming copies overwritten
@@ -88,7 +88,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, NamedTuple
 
-from fused_memory.middleware.operational_routing_guard import inject_operational_routing
+from shared.agent_identity import parse_agent_identity
+
+from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.citation_verifier import (
@@ -170,10 +172,6 @@ _UUID_FRAGMENT = _strict_uuid_prefix_pattern()
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
-
-
-def _is_recon_stage(agent_id: Any) -> bool:
-    return isinstance(agent_id, str) and agent_id.startswith('recon-stage-')
 
 
 def _metadata_as_dict(metadata: Any) -> dict[str, Any] | None:
@@ -300,42 +298,36 @@ def _missing_scope_rejection(enumerations: list[str]) -> dict[str, Any]:
     }
 
 
-def _overwrites_top_level_keys(metadata_mode: str | None, append: bool | None) -> bool:
+def _overwrites_top_level_keys(metadata_mode: str | None) -> bool:
     """Whether the backend's merge lets every incoming top-level key replace
-    the stored one. The authority is
-    ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_resolve_metadata_mode``;
-    this is a fail-closed allowlist of its overwriting outcomes, so a mode the
-    backend adds later is classified non-overwriting and rejected loudly, never
-    silently misreported as landed. ``('merge', True)`` passes here only
-    because the backend refuses that pair itself, so nothing lands."""
-    if metadata_mode in _OVERWRITING_MODES:
-        return True
-    return metadata_mode is None and append is None
+    the stored one: a fail-closed allowlist of the
+    ``shared.task_metadata_wire::MetadataMode`` values that overwrite, so a
+    mode added later, or a missing one, is rejected loudly, never silently
+    misreported as landed."""
+    return metadata_mode in _OVERWRITING_MODES
 
 
 def _not_overwriting_rejection(
-    enumerations: list[str], metadata_mode: str | None, append: bool | None,
+    enumerations: list[str], metadata_mode: str | None,
 ) -> dict[str, Any]:
     return {
         'error': (
             f'an update re-asserting the Mem0 enumeration(s) {enumerations} '
-            f'under metadata_mode={metadata_mode!r}, append={append!r} does not '
+            f'under metadata_mode={metadata_mode!r} does not '
             f'resolve to one of {list(_OVERWRITING_MODES)}, the only merges under '
             "which the gate's drops and fresh stamp replace the stored list and stamp"
         ),
         'error_type': ENUMERATION_UPDATE_NOT_OVERWRITING,
         'enumerations': enumerations,
         'metadata_mode': metadata_mode,
-        'append': append,
         'accepted_modes': list(_OVERWRITING_MODES),
         'hint': (
             'Read the task with get_task, then re-send the COMPLETE enumeration '
-            "with metadata_mode='merge' (the default when both flags are "
-            "omitted). 'merge' replaces each supplied top-level key wholesale, "
-            'so a list holding only the ids being added erases every other '
-            "stored member. 'replace' swaps in the whole metadata blob, so it "
-            'must carry every stored key. Attach memory_hints in a separate '
-            'append=True update.'
+            "with metadata_mode='merge'. 'merge' replaces each supplied "
+            'top-level key wholesale, so a list holding only the ids being added '
+            "erases every other stored member. 'replace' swaps in the whole "
+            'metadata blob, so it must carry every stored key. Attach '
+            "memory_hints in a separate metadata_mode='additive' update."
         ),
     }
 
@@ -634,19 +626,11 @@ def _rejection_before_lookup(
     return _malformed_scope_rejection(problems) if problems else None
 
 
-def _files_an_escalating_gate(parsed: dict[str, Any]) -> bool:
-    """Judged on the metadata the filing is stored as: the operational
-    routing coerces an ``operational`` or ``decision`` declaration into an
-    always-escalating gate, and is idempotent on one already coerced."""
-    routed = inject_operational_routing(parsed)
-    return isinstance(routed, dict) and routed.get('always_escalates') is True
-
-
 def _scope_required(parsed: dict[str, Any], liveness: _LivenessPass) -> bool:
     return (
         bool(liveness.enumerations)
         and X_ENUMERATION_SCOPE_KEY not in parsed
-        and _files_an_escalating_gate(parsed)
+        and is_gate_submission(parsed)
     )
 
 
@@ -716,9 +700,8 @@ def render_enumeration_guard_section() -> str:
         f'`{X_LIVENESS_EXCEPTIONS_KEY}` back as `get_task` returned it, so the '
         'gate can carry forward the records for ids this write did not '
         're-check.\n'
-        "4. Update an enumeration with `metadata_mode='merge'` (the default when "
-        "both flags are omitted) or `'replace'`, never with `append=True` or "
-        "`metadata_mode='additive'`. The additive union keeps every stored member "
+        "4. Update an enumeration with `metadata_mode='merge'` or `'replace'`, "
+        "never with `metadata_mode='additive'`. The additive union keeps every stored member "
         'and the stored stamp, so the gate could neither drop an absent id nor '
         'refresh the stamp; such an update is rejected '
         f'(`{ENUMERATION_UPDATE_NOT_OVERWRITING}`). Both allowed modes replace '
@@ -726,7 +709,7 @@ def render_enumeration_guard_section() -> str:
         'supply, so read the task with `get_task` and send the COMPLETE list, '
         "never only the ids being added; `'replace'` replaces the whole metadata "
         'blob, so send every stored key. If the same update also attaches '
-        '`memory_hints`, send the hints in a separate `append=True` update.\n'
+        "`memory_hints`, send the hints in a separate `metadata_mode='additive'` update.\n"
         '5. Filing a GATE that carries a Mem0 enumeration requires '
         f'`{X_ENUMERATION_SCOPE_KEY}`, a structured object stating what was '
         f'searched: `stores` (from {stores}), `categories` (from {categories}), '
@@ -762,8 +745,7 @@ async def enumeration_gate_for_filing(
         project_root=project_root,
         now=now,
         is_filing=True,
-        metadata_mode=None,
-        append=None,
+        metadata_mode='merge',
     )
 
 
@@ -775,12 +757,11 @@ async def enumeration_gate_for_update(
     memory_service: Any,
     project_root: str,
     metadata_mode: str | None,
-    append: bool | None,
     now: Callable[[], datetime] = _utc_now,
 ) -> EnumerationGateResult:
     """Shape-check, re-resolve and stamp the memory ids a recon ``update_task``
-    enumerates, judged against the merge its ``metadata_mode`` / ``append``
-    flags make the backend apply. A fragment is recorded, never rejected.
+    enumerates, judged against the merge its ``metadata_mode`` makes the
+    backend apply. A fragment is recorded, never rejected.
     Never raises: a failed lookup is an inconclusive verdict, not an error."""
     return await _enumeration_gate(
         agent_id=agent_id,
@@ -791,7 +772,6 @@ async def enumeration_gate_for_update(
         now=now,
         is_filing=False,
         metadata_mode=metadata_mode,
-        append=append,
     )
 
 
@@ -805,10 +785,9 @@ async def _enumeration_gate(
     now: Callable[[], datetime],
     is_filing: bool,
     metadata_mode: str | None,
-    append: bool | None,
 ) -> EnumerationGateResult:
     passthrough = EnumerationGateResult(None, description, metadata, None)
-    if not _is_recon_stage(agent_id):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return passthrough
     parsed = _metadata_as_dict(metadata)
     if parsed is None:
@@ -820,9 +799,9 @@ async def _enumeration_gate(
         return passthrough._replace(rejection=rejection)
 
     liveness = await _liveness_pass(parsed, memory_service, project_root)
-    if liveness.enumerations and not _overwrites_top_level_keys(metadata_mode, append):
+    if liveness.enumerations and not _overwrites_top_level_keys(metadata_mode):
         return passthrough._replace(rejection=_not_overwriting_rejection(
-            list(liveness.enumerations), metadata_mode, append,
+            list(liveness.enumerations), metadata_mode,
         ))
     if is_filing and _scope_required(parsed, liveness):
         return passthrough._replace(

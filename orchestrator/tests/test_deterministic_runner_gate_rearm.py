@@ -22,6 +22,7 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_metadata import parse_metadata
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE, DeterministicRunner
 from orchestrator.gate_preconditions import GATE_ESCALATED_PRECONDITIONS_KEY
@@ -43,12 +44,10 @@ class _SchedulerDouble:
         return self.task
 
     async def update_task(
-        self, task_id: str, metadata: dict, *, metadata_mode: str | None = None,
-        append: bool = False,
-    ) -> bool:
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
+    ) -> None:
         self.writes.append(('update_task', {'metadata': dict(metadata), 'mode': metadata_mode}))
         self.task['metadata'].update(metadata)
-        return True
 
     async def set_task_status(self, task_id: str, status: str, **kwargs: Any) -> None:
         self.writes.append(('set_task_status', {'status': status, **kwargs}))

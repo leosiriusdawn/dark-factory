@@ -1,6 +1,7 @@
 // The served bundle as node sees it: index.html's script tags, the CDN builds
-// it pins, how the browser compiles a text/babel tag, and the top-level
-// bindings each served script declares.
+// it pins, how the browser runs the classic scripts in one shared scope, how
+// it compiles a text/babel tag, and the top-level bindings each served script
+// declares.
 //
 // A helper module, not a test: the `*.test.mjs` glob skips it. It imports node
 // built-ins only and does no work at import time, because
@@ -12,6 +13,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const TESTS_JS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(TESTS_JS_DIR, '../../..');
@@ -22,7 +24,7 @@ export function readIndexHtml() {
   return fs.readFileSync(INDEX_HTML, 'utf8');
 }
 
-// Matches ONLY the local classic tags — `<script src="/static/redux/<name>.js?v=NN"></script>`.
+// Matches ONLY the local classic tags — `<script src="/static/redux/<name>.js"></script>`.
 // Excluded by construction:
 //   - the `https://unpkg.com/...` CDN tags (path does not start with /static/redux/);
 //   - the `type="text/babel"` .jsx tags (an attribute sits between `<script`
@@ -33,13 +35,41 @@ export function classicScriptSrcs(html) {
   return [...html.matchAll(CLASSIC_SCRIPT_RE)].map(m => m[1]);
 }
 
-// Matches `<script type="text/babel" src="/static/redux/<name>.jsx?v=NN"></script>`,
+// Matches `<script type="text/babel" src="/static/redux/<name>.jsx"></script>`,
 // and the `text/jsx` spelling, which Babel-standalone executes too.
 const BABEL_SCRIPT_RE =
   /<script\s+type="text\/(?:babel|jsx)"\s+src="\/static\/redux\/([A-Za-z0-9_.-]+\.jsx)(?:\?[^"]*)?"\s*><\/script>/g;
 
 export function babelScriptSrcs(html) {
   return [...html.matchAll(BABEL_SCRIPT_RE)].map(m => m[1]);
+}
+
+// A fresh browser-like global scope for the classic scripts. No `document`
+// shim, deliberately: data.js starts polling only when both `window` and
+// `document` exist, so without `document` it stays inert instead of firing
+// real fetches and leaving a live setInterval that hangs the test runner.
+export function freshClassicScope() {
+  return vm.createContext({ window: {} });
+}
+
+// Every classic script index.html tags, run in document order in ONE
+// freshClassicScope() — the browser's actual arrangement. Errors are collected
+// rather than thrown, so a failure can name every offending script at once.
+export function loadClassicScripts() {
+  const ctx = freshClassicScope();
+  const srcs = classicScriptSrcs(readIndexHtml());
+  const failures = [];
+
+  for (const src of srcs) {
+    const source = fs.readFileSync(path.join(REDUX_DIR, src), 'utf8');
+    try {
+      new vm.Script(source, { filename: src }).runInContext(ctx);
+    } catch (err) {
+      failures.push({ src, err });
+    }
+  }
+
+  return { ctx, srcs, failures };
 }
 
 // A vendored copy of the exact Babel build index.html loads, so no suite

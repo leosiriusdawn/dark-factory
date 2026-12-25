@@ -12,20 +12,29 @@ the report could not be written, 2 when the run was refused before it began.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import functools
 import json
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
+from _invocation_ledger import invocation_rows
+from _invocation_tokens import agent_result_with_tokens
 from _overtaken_claims_harness import (
     OTHER_PROJECT,
     PROJECT,
     ScriptedAsker,
     overtaken_claims_harness,
 )
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.config_models import UsageCapConfig
+from shared.testing_reserve import fake_tokens, write_reserve_accounts_file
 
 from fused_memory.config.schema import (
     FusedMemoryConfig,
@@ -35,8 +44,9 @@ from fused_memory.config.schema import (
 from fused_memory.maintenance.link_heal_store import CensusFailed, ToolCaller
 from fused_memory.maintenance.overtaken_claim_adjudicator import configured_claim_adjudicator
 from fused_memory.maintenance.overtaken_claim_file_history import GitFileHistory
-from fused_memory.maintenance.overtaken_claim_ledger import SweepLock
+from fused_memory.maintenance.overtaken_claim_ledger import LEDGER_FILENAME, SweepLock
 from fused_memory.maintenance.overtaken_claim_sweep import REPORT_FILENAME
+from fused_memory.models.invocation_ledger import invocations_ledger_path
 from fused_memory.models.scope import resolve_project_id
 
 pytestmark = pytest.mark.medium
@@ -49,9 +59,21 @@ NOW = datetime(2026, 12, 1, 3, tzinfo=UTC)
 T0 = datetime(2026, 11, 1, 12, tzinfo=UTC)
 
 
-def _config(**overtaken: Any) -> FusedMemoryConfig:
+POOL_ACCOUNTS = ('max-t',)
+
+
+@pytest.fixture(autouse=True)
+def pool_tokens(monkeypatch):
+    """The test roster's fake tokens, so every sweep opens the production pool over it."""
+    for name, token in fake_tokens(POOL_ACCOUNTS).items():
+        monkeypatch.setenv(name, token)
+
+
+def _config(roster: Path, **overtaken: Any) -> FusedMemoryConfig:
     block = OvertakenClaimsConfig(**{'projects': [PROJECT], **overtaken})
-    return FusedMemoryConfig().model_copy(update={'overtaken_claims': block})
+    return FusedMemoryConfig().model_copy(update={
+        'overtaken_claims': block, 'usage_cap': UsageCapConfig(accounts_file=str(roster)),
+    })
 
 
 class FailingCensus:
@@ -74,6 +96,9 @@ class Rig:
         self.home_root.mkdir()
         self.calibration_path = tmp_path / 'overtaken_claims_calibration.json'
         self.asker = ScriptedAsker()
+        pool_dir = tmp_path / 'pool'
+        pool_dir.mkdir()
+        self.roster = write_reserve_accounts_file(pool_dir, POOL_ACCOUNTS, block=None)
 
     def env(
         self,
@@ -87,7 +112,7 @@ class Rig:
             config_loader=lambda _path: config,
             tool_caller_for=lambda _url: contextlib.nullcontext(caller or self.harness.tool_caller()),
             census_for=lambda _config: contextlib.nullcontext(census or self.harness.census()),
-            adjudicator_for=lambda loaded, _ledger: configured_claim_adjudicator(
+            adjudicator_for=lambda loaded, _ledger, _gate: configured_claim_adjudicator(
                 loaded.overtaken_claims, ask=self.asker,
             ),
             history=GitFileHistory(),
@@ -141,7 +166,7 @@ class TestSweep:
     async def test_a_complete_shadow_run_prints_its_document_and_exits_0(self, rig, capsys):
         await rig.blocker_on_done_task()
 
-        code, document, _err = await _run(['sweep'], rig.env(_config()), capsys)
+        code, document, _err = await _run(['sweep'], rig.env(_config(rig.roster)), capsys)
 
         assert code == cli.EXIT_OK == 0
         assert isinstance(document, dict)
@@ -156,7 +181,7 @@ class TestSweep:
         await rig.blocker_on_done_task()
         rig.asker = ScriptedAsker(fail=True)
 
-        code, document, _err = await _run(['sweep'], rig.env(_config()), capsys)
+        code, document, _err = await _run(['sweep'], rig.env(_config(rig.roster)), capsys)
 
         assert code == cli.EXIT_FAILED == 1
         assert isinstance(document, dict)
@@ -169,7 +194,7 @@ class TestSweep:
         blocker.write_text('not a directory')
 
         code, document, _err = await _run(
-            ['sweep'], rig.env(_config(), report_path=blocker / 'reports' / REPORT_FILENAME), capsys,
+            ['sweep'], rig.env(_config(rig.roster), report_path=blocker / 'reports' / REPORT_FILENAME), capsys,
         )
 
         assert code == cli.EXIT_FAILED
@@ -179,7 +204,7 @@ class TestSweep:
     @pytest.mark.asyncio
     async def test_a_dry_run_writes_nothing_though_writes_are_on_and_calibrated(self, rig, capsys):
         await rig.blocker_on_done_task()
-        config = _config(writes=OvertakenClaimsWrites(task_link=True))
+        config = _config(rig.roster, writes=OvertakenClaimsWrites(task_link=True))
         rig.write_matching_calibration(config)
 
         code, document, _err = await _run(['sweep', '--dry-run'], rig.env(config), capsys)
@@ -190,11 +215,57 @@ class TestSweep:
         assert rig.harness.mem0.added == []
 
 
+class TestThePool:
+    """The judge's calls run on the fleet account pool, never the host login (task 10768)."""
+
+    @pytest.mark.asyncio
+    async def test_the_judges_calls_land_under_a_pool_account(self, rig, capsys):
+        await rig.blocker_on_done_task()
+        served = agent_result_with_tokens(success=True, structured_output={'verdicts': [
+            {'id': 'c1', 'verdict': 'holds', 'sentence': 'It holds.'},
+        ]})
+        # The production adjudicator_for, with only the CLI subprocess replaced.
+        env = dataclasses.replace(
+            rig.env(_config(rig.roster, shard_size=1)),
+            adjudicator_for=functools.partial(
+                cli.config_adjudicator,
+                invoke=functools.partial(
+                    invoke_with_cap_retry, invoke_fn=AsyncMock(return_value=served),
+                ),
+            ),
+        )
+
+        code, document, _err = await _run(['sweep'], env, capsys)
+
+        assert code == cli.EXIT_OK
+        assert isinstance(document, dict)
+        assert document['counts']['judged'] == 1
+        assert document['counts']['failed_judgments'] == 0
+        rows = await invocation_rows(invocations_ledger_path(rig.ledger_dir))
+        assert rows
+        assert {row['account_name'] for row in rows} == {'max-t'}
+
+    @pytest.mark.asyncio
+    async def test_no_pool_account_is_refused_before_any_run(self, rig, capsys, monkeypatch):
+        await rig.blocker_on_done_task()
+        for name in fake_tokens(POOL_ACCOUNTS):
+            monkeypatch.delenv(name)
+
+        code, _out, err = await _run(['sweep'], rig.env(_config(rig.roster)), capsys)
+
+        assert code == cli.EXIT_REFUSED
+        assert 'refused' in err
+        assert 'max-t' in err
+        assert rig.asker.shards == []
+        with contextlib.closing(sqlite3.connect(rig.ledger_dir / LEDGER_FILENAME)) as db:
+            assert db.execute('SELECT COUNT(*) FROM runs').fetchone() == (0,)
+
+
 class TestProjects:
     @pytest.mark.asyncio
     async def test_a_named_project_restricts_the_run(self, rig, capsys):
         code, document, _err = await _run(
-            ['sweep', '--project', OTHER_PROJECT], rig.env(_config()), capsys,
+            ['sweep', '--project', OTHER_PROJECT], rig.env(_config(rig.roster)), capsys,
         )
 
         assert code == cli.EXIT_OK
@@ -203,7 +274,7 @@ class TestProjects:
 
     @pytest.mark.asyncio
     async def test_the_default_is_the_configured_projects(self, rig, capsys):
-        config = _config(projects=[PROJECT, OTHER_PROJECT])
+        config = _config(rig.roster, projects=[PROJECT, OTHER_PROJECT])
 
         _code, document, _err = await _run(['sweep'], rig.env(config), capsys)
 
@@ -212,7 +283,7 @@ class TestProjects:
 
     @pytest.mark.asyncio
     async def test_with_none_configured_it_is_the_home_project(self, rig, capsys):
-        _code, document, _err = await _run(['sweep'], rig.env(_config(projects=[])), capsys)
+        _code, document, _err = await _run(['sweep'], rig.env(_config(rig.roster, projects=[])), capsys)
 
         assert isinstance(document, dict)
         assert document['projects'] == [resolve_project_id(str(rig.home_root))]
@@ -224,21 +295,21 @@ class TestRefusals:
         rig.ledger_dir.mkdir()
 
         with SweepLock(rig.ledger_dir):
-            code, _out, err = await _run(['sweep'], rig.env(_config()), capsys)
+            code, _out, err = await _run(['sweep'], rig.env(_config(rig.roster)), capsys)
 
         assert code == cli.EXIT_REFUSED == 2
         assert 'lock' in err
 
     @pytest.mark.asyncio
     async def test_an_unreachable_server(self, rig, capsys):
-        code, _out, err = await _run(['sweep'], rig.env(_config(), caller=_unreachable), capsys)
+        code, _out, err = await _run(['sweep'], rig.env(_config(rig.roster), caller=_unreachable), capsys)
 
         assert code == cli.EXIT_REFUSED
         assert 'ConnectionRefusedError' in err
 
     @pytest.mark.asyncio
     async def test_a_failed_census(self, rig, capsys):
-        code, _out, err = await _run(['sweep'], rig.env(_config(), census=FailingCensus()), capsys)
+        code, _out, err = await _run(['sweep'], rig.env(_config(rig.roster), census=FailingCensus()), capsys)
 
         assert code == cli.EXIT_REFUSED
         assert 'qdrant is down' in err
@@ -247,7 +318,7 @@ class TestRefusals:
     async def test_an_invalid_calibration_file(self, rig, capsys):
         rig.calibration_path.write_text('{"records": [{"kind": "task_link"}]}')
 
-        code, _out, err = await _run(['sweep'], rig.env(_config()), capsys)
+        code, _out, err = await _run(['sweep'], rig.env(_config(rig.roster)), capsys)
 
         assert code == cli.EXIT_REFUSED
         assert str(rig.calibration_path) in err
@@ -256,7 +327,7 @@ class TestRefusals:
 class TestRoots:
     @pytest.mark.asyncio
     async def test_it_prints_each_covered_root_and_names_the_rootless(self, rig, capsys):
-        config = _config(projects=[PROJECT, OTHER_PROJECT, 'ghost'])
+        config = _config(rig.roster, projects=[PROJECT, OTHER_PROJECT, 'ghost'])
 
         code, out, err = await _run(['roots'], rig.env(config), capsys)
 

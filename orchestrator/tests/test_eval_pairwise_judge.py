@@ -1,7 +1,7 @@
 """The one blinded pairwise judge (evals/judge.py): its case, prompt, seats and answer.
 
 Each seat is built with a recording ``invoke`` that answers with
-``_eval_refusal.answered`` or ``refused_agent_result``; no real CLI runs.
+``_eval_refusal.answered`` or ``server_refused_agent_result``; no real CLI runs.
 """
 
 from __future__ import annotations
@@ -13,9 +13,11 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import RecordingRunner, pairwise_sections
-from _eval_refusal import answered, refused_agent_result
-from shared.cli_invoke import AgentResult, no_mcp_servers_config
+from _eval_refusal import answered, server_refused_agent_result
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_result import AgentResult
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.evals import judge
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.judge import (
@@ -132,12 +134,8 @@ async def test_codex_judge_runs_sol_on_the_chatgpt_login_in_an_empty_repo():
     ((is_repo, head_rc),) = seen
     assert is_repo and head_rc != 0
     assert not Path(call['cwd']).exists()
-    await call['runner'](
-        ['codex'], Path('/x'), {'OPENAI_API_KEY': 'k1', 'CODEX_API_KEY': 'k2', 'CODEX_ACCESS_TOKEN': 'k3', 'KEEP': '1'},
-        backend='codex', model='m',
-    )
-    ((_cmd, _cwd, env), _kwargs) = inner.calls[0]
-    assert env == {'KEEP': '1'}
+    assert call['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+    assert call['runner'] is inner
     assert outcome == Scored(PairwiseAnswer('tie', 0.4, 'same'), cost_usd=0.0)
 
 
@@ -175,7 +173,7 @@ def _codex_seat(invoke: Callable[..., Awaitable[AgentResult]]) -> CodexJudge:
 @pytest.mark.parametrize('seat', [_claude_seat, _codex_seat], ids=['claude', 'codex'])
 @pytest.mark.parametrize(
     'result',
-    [refused_agent_result(), answered({'winner': 'C', 'confidence': 0.5, 'reasoning': 'r'})],
+    [server_refused_agent_result(), answered({'winner': 'C', 'confidence': 0.5, 'reasoning': 'r'})],
     ids=['refused', 'off-vocabulary-winner'],
 )
 async def test_a_refused_or_unparseable_judge_answer_is_unmeasured_at_the_pairwise_stage(seat, result):

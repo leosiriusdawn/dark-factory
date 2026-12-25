@@ -16,7 +16,6 @@ from typing import Any, NamedTuple
 
 from fused_memory.middleware.recall_annotation import (
     BoundTask,
-    Reading,
     ResultLink,
     TaskBindings,
     bind_tasks,
@@ -33,6 +32,7 @@ from fused_memory.middleware.task_facts import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.referent_resolution import parse_declaration
+from fused_memory.utils.relation_reading import Reading
 
 logger = logging.getLogger(__name__)
 

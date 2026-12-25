@@ -18,7 +18,10 @@ from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
+from shared.pure_gate_provenance import is_pure_gate_shape
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
@@ -324,6 +327,55 @@ async def test_a_planned_followup_of_a_done_parent_is_born_with_no_dependencies(
     assert await _edges(stack, child) == set()
 
 
+def _memory_curation_followup(parent: object) -> dict[str, Any]:
+    """The curator-sitting filing orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE renders."""
+    return _followup(parent, files=[], **CURATION_GATE_METADATA)
+
+
+_CURATION_TITLE = 'Curator sitting: amend memory 6403e96b, no repository file changes'
+
+
+@pytest.mark.asyncio
+async def test_a_low_memory_curation_followup_is_born_an_unheld_gate_waiting_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    """Low priority is the case reify task 11258 was held in, filed as a normal task."""
+    parent = await _seed_task(stack)
+
+    gate = await _file(stack, _CURATION_TITLE, _memory_curation_followup(parent), priority='low')
+
+    metadata = await stack.metadata(gate)
+    assert is_pure_gate_shape(metadata), metadata
+    assert metadata[HUMAN_CURATOR_GATE_KEY] is True, metadata
+    assert FOLLOWUP_HOLD_METADATA_KEY not in metadata, metadata
+    assert await _edges(stack, gate) == {parent}
+
+
+@pytest.mark.asyncio
+async def test_a_memory_curation_followup_waits_on_a_named_trigger_beside_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+    trigger = await _seed_task(stack, 'pending', title='Land the retry budget fix')
+
+    gate = await _file(stack, _CURATION_TITLE, _memory_curation_followup(parent), dependencies=trigger)
+
+    assert is_pure_gate_shape(await stack.metadata(gate))
+    assert await _edges(stack, gate) == {parent, trigger}
+
+
+@pytest.mark.asyncio
+async def test_a_planned_memory_curation_followup_is_born_a_gate_waiting_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    parent = await _seed_task(stack)
+
+    gate = await _file_planned(stack, _CURATION_TITLE, _memory_curation_followup(parent))
+
+    assert is_pure_gate_shape(await stack.metadata(gate))
+    assert await _edges(stack, gate) == {parent}
+
+
 def _fail_reads_of(stack: Stack, monkeypatch: pytest.MonkeyPatch, task_id: str) -> None:
     """Every read of *task_id* fails with a backend outage; every other read answers as before."""
     read = stack.backend.get_task
@@ -462,7 +514,7 @@ async def test_a_followup_the_curator_combines_into_an_existing_task_is_not_reco
         action='combine', target_id=target, target_fingerprint=target_title,
         rewritten_task=RewrittenTask(
             title=target_title, description='Fold the retry follow-ups into one task.',
-            details='- retry timeout', files_to_modify=[_FILE], priority='medium',
+            details='- retry timeout', files=[_FILE], priority='medium',
         ),
         justification='the same retry loop',
     ))

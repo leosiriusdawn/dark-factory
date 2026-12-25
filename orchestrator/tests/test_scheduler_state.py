@@ -15,13 +15,14 @@ import pytest
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from pydantic import ValidationError
+from shared.pin_vocab import OverrideSource
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.config import OrchestratorConfig, UnlimitedHolderLocksConfig
 from orchestrator.event_store import EventType
 from orchestrator.lock_table import UNLIMITED_HOLDERS, ModuleLockTable, one_holder_per_key
-from orchestrator.overrides import OverrideStore
 from orchestrator.pin_reservation import PinOrder
 from orchestrator.scheduler import Scheduler
 
@@ -88,7 +89,7 @@ class TestReserveNowArmedDiffEmit:
         Tick 1: no override → no event (seeds _overrides_initialized).
         Tick 2: set reserve_now=True on X → exactly one reserve_now_armed with task_id='X'.
         """
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -125,7 +126,7 @@ class TestReserveNowArmedDiffEmit:
     @pytest.mark.asyncio
     async def test_boost_only_change_does_not_emit_reserve_now_armed(self, schedulers: Schedulers, tmp_path):
         """A boost_tier change with no reserve_now transition must not emit reserve_now_armed."""
-        from orchestrator.overrides import OverrideStore
+        from shared.scheduler_overrides import OverrideStore
 
         config = OrchestratorConfig(max_per_module=1)
         event_store = _RecordingEventStore()
@@ -561,6 +562,7 @@ _SNAPSHOT_KEYS = frozenset({
     'is_paused', 'pause_reason', 'pause_class', 'requeue_cooldowns',
     'pin_reservations', 'held_by_task', 'holder_limits', 'successor_of',
     'holder_roles', 'built_on', 'start_first_queue', 'active_holds',
+    'pin_orders', 'base_tiers', 'passed_over_counts',
 })
 
 
@@ -582,11 +584,30 @@ class TestGetStateSnapshotShape:
         assert isinstance(snap, SchedulerStateSnapshot)
         assert set(snap.to_json()) == _SNAPSHOT_KEYS
 
+    def test_snapshot_carries_each_pin_source_and_order(self, tmp_path: Path):
+        store = OverrideStore(tmp_path / 'o.db')
+        config = OrchestratorConfig(project_root=tmp_path, max_per_module=1)
+        root = str(config.project_root)
+        store.set_override(root, 'OP', pinned=True)
+        store.pin_main_health_fix(root, 'FIX')
+        scheduler = Scheduler(config, override_store=store)
+        scheduler.finish_startup()
+
+        snap = scheduler.get_state_snapshot()
+
+        assert snap.pin_queue == (
+            PinQueueEntry(task_id='FIX', order=1, source=OverrideSource.MAIN_HEALTH_FIX),
+            PinQueueEntry(task_id='OP', order=2, source=OverrideSource.OPERATOR),
+        )
+        fix = snap.overrides['FIX']
+        assert (fix.source, fix.pin_order) == (OverrideSource.MAIN_HEALTH_FIX, 1)
+
     def test_snapshot_empty_scheduler_returns_empty_collections(self):
         scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         scheduler.finish_startup()
         snap = scheduler.get_state_snapshot()
         assert snap.skip_counts == {}
+        assert snap.passed_over_counts == {}
         assert snap.parks == {}
         assert snap.park_stacks == {}
         assert snap.effective_priorities == {}
@@ -819,7 +840,9 @@ class TestGetStateSnapshotPopulated:
         )
 
         # --- pin_queue ---
-        assert snap.pin_queue == (PinQueueEntry(task_id='T2', order=1),), (
+        assert snap.pin_queue == (
+            PinQueueEntry(task_id='T2', order=1, source=OverrideSource.OPERATOR),
+        ), (
             f'Expected pin_queue=(T2 at order 1,), got {snap.pin_queue}'
         )
 
@@ -829,6 +852,7 @@ class TestGetStateSnapshotPopulated:
         assert ov_t1.boost_tier == 'high', f"Expected boost_tier='high', got {ov_t1}"
         assert ov_t1.pinned is False, f'Expected pinned=False, got {ov_t1}'
         assert ov_t1.ttl_until is None, f'Expected ttl_until=None, got {ov_t1}'
+        assert (ov_t1.source, ov_t1.pin_order) == (OverrideSource.OPERATOR, None)
 
         # --- current_holders ---
         ch = snap.current_holders

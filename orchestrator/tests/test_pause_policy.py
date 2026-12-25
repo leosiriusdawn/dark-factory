@@ -104,7 +104,13 @@ class TestPolicyTable:
                 released_by_pause_escalation=True,
             ),
             _policy(
-                PauseClass.WATCHER_GUARD, Retestability.NO, released_by_pause_escalation=True,
+                PauseClass.WATCHER_GUARD,
+                Retestability.NO,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
             ),
             _policy(PauseClass.OPERATOR, Retestability.NOT_APPLICABLE),
         ],
@@ -121,13 +127,13 @@ class TestPolicyTable:
             if policy_for(c).may_halt
             and policy_for(c).predicate_retestable is Retestability.NO
         }
-        assert blind_halters == {PauseClass.WATCHER_GUARD}
+        assert blind_halters == set()
 
 
 class TestClassesReleasedByPauseEscalation:
     def test_is_exactly_the_rows_whose_column_is_true(self):
         assert classes_released_by_pause_escalation() == (
-            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS, PauseClass.WATCHER_GUARD,
+            PauseClass.COST_CEILING, PauseClass.NO_LANDINGS,
         )
 
     def test_never_includes_operator(self):
@@ -157,6 +163,16 @@ class TestRequireMayHalt:
         with pytest.raises(HaltNotPermittedError, match='park_stop'):
             policy_for(PauseClass.PARK_STOP).require_may_halt()
 
+    def test_watcher_guard_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: a watcher-guard trip stops only the supervisor.
+
+        Leo's ruling of 2026-10-07 on task 4721, implemented by task 6473: the
+        crashloop or misconfigured guard files the born-at-L2 watcher-outage
+        escalation and never halts dispatch.
+        """
+        with pytest.raises(HaltNotPermittedError, match='watcher_guard'):
+            policy_for(PauseClass.WATCHER_GUARD).require_may_halt()
+
 
 class TestStoredPauseClass:
     def test_null_reads_as_operator(self):
@@ -167,3 +183,7 @@ class TestStoredPauseClass:
 
     def test_unrecognised_value_reads_as_operator(self):
         assert stored_pause_class('not-a-class') is PauseClass.OPERATOR
+
+    def test_a_legacy_watcher_guard_row_reads_as_its_own_class(self):
+        """Keeping the member keeps a legacy row declinable, not a permanent operator hold."""
+        assert stored_pause_class('watcher_guard') is PauseClass.WATCHER_GUARD

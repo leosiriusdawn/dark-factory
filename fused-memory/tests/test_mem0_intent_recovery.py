@@ -771,6 +771,49 @@ class TestRecoverMem0Intents:
         assert summary['dead_lettered'] == 0
 
     @pytest.mark.asyncio
+    async def test_a_reissue_stamps_its_landed_ids(self, recovery_service, recovery_journal):
+        """Task 14596: a startup re-issue is a durable receipt naming what it stored."""
+        intent_id = str(uuid.uuid4())
+        write_op_id = str(uuid.uuid4())
+        await _seed_pending_intent(
+            recovery_journal, write_op_id=write_op_id, intent_id=intent_id,
+        )
+        await recovery_journal.log_backend_op(
+            write_op_id=write_op_id, backend='mem0', operation='add', success=False,
+            error='timeout',
+        )
+        injected_backends(recovery_service).mem0.add.return_value = {
+            'results': [{'id': 'reissued-ids-1'}],
+        }
+
+        await recovery_service.recover_mem0_intents()
+
+        receipt = await recovery_journal.mem0_receipt(write_op_id)
+        assert [(i.status, i.memory_ids) for i in receipt.intents] == [
+            (Mem0IntentStatus.COMPLETED, ('reissued-ids-1',)),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_backend_op_confirmed_reconcile_stamps_no_ids(
+        self, recovery_service, recovery_journal,
+    ):
+        intent_id = str(uuid.uuid4())
+        write_op_id = str(uuid.uuid4())
+        await _seed_pending_intent(
+            recovery_journal, write_op_id=write_op_id, intent_id=intent_id,
+        )
+        await recovery_journal.log_backend_op(
+            write_op_id=write_op_id, backend='mem0', operation='add', success=True,
+        )
+
+        await recovery_service.recover_mem0_intents()
+
+        receipt = await recovery_journal.mem0_receipt(write_op_id)
+        assert [(i.status, i.memory_ids) for i in receipt.intents] == [
+            (Mem0IntentStatus.COMPLETED, None),
+        ]
+
+    @pytest.mark.asyncio
     async def test_no_beop_dead_letters_headline(self, recovery_service):
         """HEADLINE: NO backend_op → outcome UNKNOWN → dead-letter, never a silent orphan."""
         svc = recovery_service

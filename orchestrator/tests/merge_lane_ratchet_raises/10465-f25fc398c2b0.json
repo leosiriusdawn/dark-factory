@@ -1,0 +1,12 @@
+{
+  "task_id": "10465",
+  "reason": "workflow-internal seam read: TaskWorkflow._submit_to_merge_queue, the submit seam the task acceptance names, read once through the file's single _submitting helper; no merge-lane private reads",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6237,
+      "current": 6238
+    }
+  ]
+}

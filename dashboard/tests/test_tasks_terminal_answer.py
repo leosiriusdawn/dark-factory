@@ -10,7 +10,7 @@ patched at ``dashboard.data.tasks.mcp_tool_call``, so the real
 underneath and every read is asserted at the wire. Most drive the real
 handler; ``TestAcquireTerminalWindow`` drives ``acquire_terminal_window``
 directly, with an explicit window size. The tab's half of the contract, which
-projects it asks for, is ``test_tab_tasks_terminal_window.py``.
+projects it asks for, is rendered by ``dashboard/tests/js/render_tasks_tab.test.mjs``.
 """
 
 from __future__ import annotations

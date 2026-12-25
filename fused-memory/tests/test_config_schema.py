@@ -2543,9 +2543,9 @@ class TestTaskStatusConfig:
     """Task 2175 (rho1b): ``task_status.enforce_transitions`` — RED-TIER, restart-only.
 
     Log-mode (default, ``enforce_transitions=False``): an illegal
-    ``(from, to, actor)`` status transition at the interceptor's
-    ``_apply_status_transition`` chokepoint emits an ``illegal_transition
-    would-reject`` warning and the write proceeds. Enforce-mode (``True``):
+    ``(from, to, actor)`` status transition at ``SqliteTaskBackend``'s status
+    writers (task 9248) emits an ``illegal_transition would-reject`` warning
+    and the write proceeds. Enforce-mode (``True``):
     the same write is rejected with a typed ``illegal_transition`` error.
     Flipped only after the Gamma soak proves the transition table clean; not
     hot-reloadable. See ``plans/task-status-authority-prd.md`` C3/D5/D6.
@@ -4510,9 +4510,11 @@ class TestMemoryMetadataConfig:
         assert 'memory_metadata' not in TaskmasterConfig.model_fields
         assert 'memory_metadata' not in ReconciliationConfig.model_fields
 
+    @pytest.mark.usefixtures('code_default_config')
     def test_defaults_are_warn_mode(self):
-        """The ``enforce`` flag defaults OFF: a fatal shape violation censuses
-        and the write proceeds until the corpus is normalized (PRD §9 ε)."""
+        """The CODE default of ``enforce`` is OFF: a fatal shape violation censuses
+        and the write proceeds until the corpus is normalized (PRD §9 ε). The
+        shipped config.yaml turns it on (task 14414), so read the schema alone."""
         cfg = FusedMemoryConfig().memory_metadata
         assert cfg.enforce is False
         assert cfg.unknown_key_storm_threshold == 50

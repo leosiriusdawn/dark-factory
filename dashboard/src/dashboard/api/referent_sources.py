@@ -15,8 +15,8 @@ from fastapi.responses import JSONResponse
 
 from dashboard.api.clock import app_clock
 from dashboard.config import DashboardConfig
+from dashboard.data import mcp_client, redux_api
 from dashboard.data import memory as memory_data
-from dashboard.data import redux_api
 from dashboard.data.datum import Datum, unknown_datum
 from dashboard.data.mcp_fanout import describe_exc
 
@@ -41,7 +41,7 @@ async def api_referent_sources(request: Request) -> JSONResponse:
             memory_data.get_referent_source_counts(
                 http_client, config, timeout=REFERENT_SOURCES_TIMEOUT_SECONDS, hours=_WINDOW_HOURS,
             ),
-            timeout=memory_data.enclosing_deadline(REFERENT_SOURCES_TIMEOUT_SECONDS),
+            timeout=mcp_client.enclosing_deadline(REFERENT_SOURCES_TIMEOUT_SECONDS),
         )
     except Exception as exc:
         logger.warning('get_referent_source_counts leg failed; serving unknown', exc_info=True)

@@ -56,14 +56,15 @@ from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
     FakeScheduler,
+    built_prompt,
     fixed_prompt,
     parking_usage_gate,
     start_session,
 )
 from shared.account_reserve import resolve_work_class
-from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.project_id import project_id_for_root
+from shared.transcript import transcript_exists
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -552,7 +553,7 @@ def _filed(harness: Harness) -> list:
 
 def _streak(harness: Harness) -> int:
     """The current run of genuine session-resume failures."""
-    return harness._session_resume_fallback_streak
+    return harness._session_resume_failures.value(None)
 
 
 # ── B1: clean SIGTERM mid-implementer, warm lane ─────────────────────────────
@@ -1718,7 +1719,7 @@ async def test_b4c_foreign_config_dir_is_signalled_not_silently_stashed(
     assert 'no_transcript' in kwargs['data']['reasons']
 
     # ── D7 end-to-end: the boot-time signal never feeds the dispatch streak ──
-    assert harness._session_resume_fallback_streak == 0
+    assert harness._session_resume_failures.value(None) == 0
     filed_under = [
         c.args[0].task_id for c in queue.submit.call_args_list
     ]
@@ -2552,17 +2553,19 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
     harness.config.session_resume = SessionResumeConfig()
     rec = await _recover(harness, task_id)
 
-    def _stable(cap, repo: Path) -> dict:
+    def _stable(cap, repo: Path, prompt: str) -> dict:
         """The iwcr kwargs with the per-drive values neutralised.
 
         Each drive builds its OWN tmp repo and mints its OWN fresh session
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
-        config-dir handle, the prompt builder, the session-start callback and
-        the reserve's work-class function (objects with no value equality) and
-        everything derived from the session id, the spawn parent slug included.
+        config-dir handle, the session-start callback and the reserve's
+        work-class function (objects with no value equality) and everything
+        derived from the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
-        and a real drift in any of them still shows up.
+        and a real drift in any of them still shows up. The prompt builder is
+        the call's only prompt source, so it is compared by the *prompt* it
+        builds, with the per-drive repo path neutralised as in ``mcp_config``.
         """
         out = dict(cap.kwargs)
         out['cwd'] = Path(out['cwd']).relative_to(repo)
@@ -2580,7 +2583,7 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         spawn['CLAUDE_SPAWN_PARENT_ID'] = f'{parent.rsplit("-", 1)[0]}-<slug>'
         out['spawn_env'] = spawn
         out['session_id'] = '<sid>'
-        out['rebuild_prompt'] = callable(out['rebuild_prompt'])
+        out['build_prompt'] = prompt.replace(str(repo), '<repo>')
         out['on_session_start'] = callable(out['on_session_start'])
         out['work_class'] = dataclasses.replace(
             resolve_work_class(out['work_class']), project_id='<project>',
@@ -2596,7 +2599,9 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
             resume_outcome_sink=sink, slug=f'nosink-{label}',
             restore_fault=OSError(errno.ENOSPC, 'No space left on device'),
         )
-        stable.append(_stable(cap, tmp_path / f'resume-repo-nosink-{label}'))
+        stable.append(_stable(
+            cap, tmp_path / f'resume-repo-nosink-{label}', await built_prompt(cap.kwargs),
+        ))
         emits.append(store.emits)
 
     assert stable[0] == stable[1]

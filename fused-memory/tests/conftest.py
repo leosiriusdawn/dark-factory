@@ -48,10 +48,11 @@ if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 
@@ -113,15 +114,15 @@ from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV  # noqa: E402
 
 
 def pytest_configure(config):
-    """Session-start hooks: basetemp safety, the suite-wide defences, UsageGate sweep confinement, async-httpx leak tracking.
+    """Session-start hooks: basetemp safety, the suite-wide defences, the private per-test tempdir, async-httpx leak tracking.
 
     ``track_async_httpx_clients()`` runs HERE — at session start, before
     collection — rather than lazily from a fixture, so clients constructed at
     module import time are tracked too and can be reaped like any other
     (task 4412).
 
-    ``shared.usage_gate`` here, and ``_fm_httpx_leaks`` here and in the two
-    httpx-reaping fixtures, are imported function-locally because a
+    ``_fm_httpx_leaks``, here and in the two httpx-reaping fixtures, is
+    imported function-locally because a
     module-level import after this file's ``sys.path`` setup would need a new
     ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
 
@@ -132,13 +133,13 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
-    from shared import usage_gate
 
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
     track_async_httpx_clients()
     _aim_falkordb_at_scratch()
 
@@ -1014,6 +1015,9 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     process-shared, xdist-contended, sandbox-read-only
     ``$MEM0_DIR/history.db`` rather than a private in-memory DB; a test of the
     persisted default opts in on its own config.
+    ``memory_metadata.enforce`` is pinned off as well: the tracked YAML ships it
+    on (task 14414, gate 6326), while the write-seam tests assert the
+    warn-and-proceed default and turn enforcement on explicitly where they need it.
     """
     config = FusedMemoryConfig(
         llm=LLMConfig(
@@ -1047,6 +1051,7 @@ def mock_config(tmp_path) -> FusedMemoryConfig:
     config.write_triage.enabled = False
     config.overreach_guard.shadow_enabled = False
     config.mem0.persist_history = False
+    config.memory_metadata.enforce = False
     return config
 
 

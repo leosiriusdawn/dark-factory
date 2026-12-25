@@ -152,7 +152,13 @@ class TestScanInputFromATestedTree:
             checks=(T, U),
             complete=False,
             red_test_modules=frozenset({'pkg'}),
+            tree_task_ids=frozenset({'a', 'b'}),
         )
+
+    def test_a_stacked_batch_names_the_built_on_task_beside_its_own(self) -> None:
+        failing = FailingChecks(checks=(T,), complete=True, blocker=None)
+
+        assert scan_input('obs-9', _tested_tree(stacked=True), failing).tree_task_ids == frozenset({'x', 'a', 'b'})
 
     def test_a_stacked_batch_gives_no_member_its_own_tree(self) -> None:
         failing = FailingChecks(checks=(T,), complete=True, blocker=None)

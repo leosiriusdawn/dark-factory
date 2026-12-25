@@ -45,6 +45,9 @@ from _fake_t3_server import (
     ToolSuccess,
     replies_in_turn,
 )
+from _t3_catalogue import NON_CLAUDE_EFFORT_PROVIDERS
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # `_load_scaled_grace` lives in df_pytest_isolation (task 4890 promoted it out
@@ -56,8 +59,6 @@ from df_pytest_isolation import (
 )
 from orchestrator import (
     session_hooks,  # pyright: ignore[reportAttributeAccessIssue]
-    session_reaper,
-    session_records,
     session_registry,  # pyright: ignore[reportAttributeAccessIssue]
     spawn_effort,
 )
@@ -3134,6 +3135,22 @@ def test_t3_lane_sends_the_effort_inside_the_model_selection(t3_lane: _T3Lane) -
     assert launch["modelSelection"] == {
         "instanceId": "claudeAgent", "model": "fable", "options": [{"id": "effort", "value": "xhigh"}],
     }
+
+
+def test_t3_lane_sends_a_codex_models_effort_under_its_own_option_id(t3_lane: _T3Lane) -> None:
+    lane = _t3_sibling_with_effort(t3_lane, "xhigh", model="gpt-6.3-astra")
+    lane.env["CLAUDE_SPAWN_T3_PROVIDER"] = "codex"
+    lane.server.tool_replies["orchestrator_capabilities"] = ToolSuccess({"providers": NON_CLAUDE_EFFORT_PROVIDERS})
+
+    result = lane.run()
+
+    assert result.returncode == 0, f"stderr: {result.stderr.decode()}"
+    (launch,) = lane.started_threads()
+    assert launch["modelSelection"] == {
+        "instanceId": "codex", "model": "gpt-6.3-astra", "options": [{"id": "reasoningEffort", "value": "xhigh"}],
+    }
+    display = lane.record().display
+    assert display is not None and display.t3_thread_id == _T3_THREAD_ID
 
 
 def test_t3_lane_refuses_an_effort_without_a_model_and_writes_no_record(t3_lane: _T3Lane) -> None:

@@ -1968,7 +1968,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         fake_eq = MagicMock()
         h._escalation_queue = fake_eq
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()):
@@ -2029,7 +2029,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # _escalation_queue is None by default (set in Harness.__init__)
         assert h._escalation_queue is None
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()):

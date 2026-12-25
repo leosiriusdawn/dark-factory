@@ -1,0 +1,256 @@
+# Machine-readable twin of dashboard-tasks-pin-queue-overhaul-prd.capability-manifest.md
+prd: plans/dashboard-tasks-pin-queue-overhaul-prd.md
+schema_version: 1
+signal_leaves: ["ω"]
+tasks:
+  - label: "α1"
+    task_id: 14553
+    title: "Shared pin vocabulary, journal sync, runs_read/pin_history and single-emitter cutover"
+    capabilities:
+      - name: "pin-vocab-and-pin-history-modules-exist"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "shared/src/shared/pin_vocab.py"
+            - "shared/src/shared/runs_read/pin_history.py"
+          expect: present
+      - name: "override-store-writes-pin-transitions"
+        binding: "built here; the writers are on `grep:shared/src/shared/scheduler_overrides.py::OverrideStore`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "pin_transitions"
+          paths: ["shared/src/shared/scheduler_overrides.py"]
+          expect: present
+      - name: "fused-memory-pin-tools-write-pin-transitions"
+        binding: "built here; the pin tools in `grep:fused-memory/src/fused_memory/server/tools.py` write through the shared store `grep:shared/src/shared/scheduler_overrides.py::OverrideStore` (task 6718 I3)"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "transition_rows"
+          paths: ["shared/src/shared/scheduler_overrides.py"]
+          expect: present
+      - name: "journal-checkpoint-event-type"
+        binding: "built here; extends `grep:shared/src/shared/run_events.py::EventType`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "pin_journal_checkpoint"
+          paths: ["shared/src/shared/run_events.py"]
+          expect: present
+      - name: "single-emitter-cutover"
+        binding: "`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._emit_override_diff_events` loses its pin branches; sync runs from `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next`"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "zero duplicate emission is proved by alpha1's replay test, not by a text match"
+  - label: "α2"
+    task_id: 14554
+    title: "Extract pure prd_attribution_core and unfinished_dep_predicate"
+    capabilities:
+      - name: "prd-attribution-core-exists"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["shared/src/shared/prd_attribution_core.py"]
+          expect: present
+      - name: "dashboard-attribution-delegates-to-core"
+        binding: "built here; the resolver extracted is `grep:dashboard/src/dashboard/data/prd_attribution.py::attribute`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "prd_attribution_core"
+          paths: ["dashboard/src/dashboard/data/prd_attribution.py"]
+          expect: present
+  - label: "γ"
+    task_id: 14555
+    title: "Nullable Pinned Burndown sampler, api/pin_queue.py and GET /pin-queue"
+    capabilities:
+      - name: "pin-queue-read-modules-exist"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/src/dashboard/data/pin_queue.py"
+            - "dashboard/src/dashboard/api/pin_queue.py"
+          expect: present
+      - name: "nullable-pinned-burndown-columns"
+        binding: "built here; extends `grep:dashboard/src/dashboard/data/burndown.py::collect_snapshot` and `grep:dashboard/src/dashboard/data/burndown.py::ensure_snapshot_columns`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "pinned_operator_remaining"
+          paths: ["dashboard/src/dashboard/data/burndown.py"]
+          expect: present
+      - name: "pin-throughput-served"
+        binding: "built here; builder from PRD 1 alpha upstream, completions from `grep:shared/src/shared/runs_read/task_results.py::task_results_in_window`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "PIN_THROUGHPUT"
+          paths: ["dashboard/src/dashboard/data/"]
+          expect: present
+  - label: "β"
+    task_id: 14556
+    title: "Atomic mutate_pin_queue MCP tool and POST /pin-queue/change proxy"
+    capabilities:
+      - name: "mutation-module-exists"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["fused-memory/src/fused_memory/server/pin_queue_mutations.py"]
+          expect: present
+      - name: "mutate-pin-queue-tool-registered"
+        binding: "built here; registered in `grep:fused-memory/src/fused_memory/server/tools.py`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "mutate_pin_queue"
+          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          expect: present
+      - name: "tool-budgeted-and-operator-only"
+        binding: "`grep:fused-memory/tests/test_fused_memory_tool_description_budget.py::FUSED_MEMORY_BUDGET` checked by `grep:shared/src/shared/tool_description_budget.py::budget_breaches`; OPERATOR_ONLY from task 14137 upstream"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "mutate_pin_queue"
+          paths: ["shared/src/shared/"]
+          expect: present
+      - name: "change-endpoint-semantics"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "preview/apply, CAS 409s and task-10399 tombstones are proved by beta's API tests"
+  - label: "δ"
+    task_id: 14557
+    title: "Pure JS Mode A layout, edges, anti-thrash collapse, halo, selection and writes"
+    capabilities:
+      - name: "mode-a-pure-modules-exist"
+        binding: "built here; topologicalStrategy wraps `grep:dashboard/src/dashboard/static/redux/graph_layout.js`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/src/dashboard/static/redux/pin_lane_layout.js"
+            - "dashboard/src/dashboard/static/redux/pin_lane_edges.js"
+            - "dashboard/src/dashboard/static/redux/pin_lane_collapse.js"
+            - "dashboard/src/dashboard/static/redux/pin_halo.js"
+            - "dashboard/src/dashboard/static/redux/pin_lanes_model.js"
+            - "dashboard/src/dashboard/static/redux/pin_selection.js"
+            - "dashboard/src/dashboard/static/redux/pin_queue_writes.js"
+          expect: present
+  - label: "ε0"
+    task_id: 14558
+    title: "Pure downward extraction of TaskNode, TaskGraph and TaskDetail"
+    capabilities:
+      - name: "extracted-task-modules-exist"
+        binding: "built here from `grep:dashboard/src/dashboard/static/redux/tab_tasks.jsx`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/src/dashboard/static/redux/task_node.jsx"
+            - "dashboard/src/dashboard/static/redux/task_graph.jsx"
+            - "dashboard/src/dashboard/static/redux/task_detail.jsx"
+          expect: present
+  - label: "ε1"
+    task_id: 14559
+    title: "TasksTab Pinned lens, Mode A canvas, Flow Cards and lens-aware polling"
+    capabilities:
+      - name: "pinned-lens-jsx-modules-exist"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/src/dashboard/static/redux/pin_lanes.jsx"
+            - "dashboard/src/dashboard/static/redux/pin_controls.jsx"
+            - "dashboard/src/dashboard/static/redux/pin_flow_cards.jsx"
+          expect: present
+      - name: "pin-queue-on-demand-key"
+        binding: "built here; extends `grep:dashboard/src/dashboard/static/redux/data.js`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "pinQueue"
+          paths: ["dashboard/src/dashboard/static/redux/data.js"]
+          expect: present
+      - name: "per-project-tasks-lens"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "tasksLens"
+          paths: ["dashboard/src/dashboard/static/redux/tab_tasks.jsx"]
+          expect: present
+  - label: "ε2"
+    task_id: 14560
+    title: "Retire Scheduler pill wall, extract override_actions.jsx and typed handoff"
+    capabilities:
+      - name: "active-pins-strip-retired"
+        binding: "built here; the strip is in `grep:dashboard/src/dashboard/static/redux/tab_scheduler.jsx`"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "ActivePinsStrip"
+          paths: ["dashboard/src/dashboard/static/redux/tab_scheduler.jsx"]
+          expect: absent
+      - name: "pins-summary-line"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "PinsSummaryLine"
+          paths: ["dashboard/src/dashboard/static/redux/tab_scheduler.jsx"]
+          expect: present
+      - name: "override-actions-extracted"
+        binding: "built here; handoff generalises navigate in `grep:dashboard/src/dashboard/static/redux/app.jsx`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["dashboard/src/dashboard/static/redux/override_actions.jsx"]
+          expect: present
+  - label: "ζ"
+    task_id: 14561
+    title: "Right-hand entity inspector (Task/PRD/Untagged), drawer controls and Esc"
+    capabilities:
+      - name: "inspector-module-exists"
+        binding: "built here"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["dashboard/src/dashboard/static/redux/pin_inspector.jsx"]
+          expect: present
+      - name: "inspector-exposes-rearm-auto"
+        binding: "built here; the write path is beta's, upstream"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "rearm_auto"
+          paths: ["dashboard/src/dashboard/static/redux/"]
+          expect: present
+  - label: "ω"
+    task_id: 14562
+    title: "B+H integration gate: Tasks and Pin Queue boundary suite and SQL guard"
+    capabilities:
+      - name: "boundary-suite-exists"
+        binding: "built here; harness `grep:dashboard/tests/js/dom_harness.mjs`, fixtures `grep:shared/src/shared/runs_read/fixture.py::write_runs_db_fixture`"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "dashboard/tests/test_pin_queue_boundary.py"
+            - "dashboard/tests/boundary_js/pin_queue.test.mjs"
+          expect: present
+      - name: "all-eight-sketch-rows-pass"
+        binding: "built here; S22 omega (9903) supplies the SQL guard, PRD 1 omega precedes, both upstream"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "the eight PRD section 6 scenarios pass in the merge gate; a text match cannot prove that"

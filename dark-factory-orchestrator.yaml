@@ -232,7 +232,7 @@ unlimited_holder_locks:
 # ``_build_fallback_config``, which ``run_scoped_verification``
 # (orchestrator/verify.py) reaches only past its ``if module_configs:``
 # check — i.e. only when NO module config is discovered at all.
-# ``_discover_module_configs`` DOES register a ``scripts`` module config,
+# ``discover_module_configs`` DOES register a ``scripts`` module config,
 # and ``derive_modules`` -> ``OrchestratorConfig.for_module``'s
 # longest-prefix walk resolves every scripts/** path
 # (scripts/legibility/digest.py, scripts/census_trigger.py,
@@ -327,7 +327,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # change meaning later.
 #
 # WHY THE ROOT COMMAND IS THE ONLY LEVER FOR THE TWO ROOT FILES.
-# _discover_module_configs SKIPS a root-level config (prefix == '.'), so
+# discover_module_configs SKIPS a root-level config (prefix == '.'), so
 # conftest.py and df_pytest_isolation.py can never belong to a module config,
 # no matter what orchestrator.yaml is added where. Widening this head is
 # therefore mandatory for them; once made, it covers `skills` through the same
@@ -382,7 +382,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # was load-bearing in the original rationale.
 #
 # RESIDUAL GAP, stated plainly rather than left invisible: because
-# _discover_module_configs skips prefix == '.', NO lever available today lints
+# discover_module_configs skips prefix == '.', NO lever available today lints
 # conftest.py / df_pytest_isolation.py on the diffs that change them. Filed as
 # follow-up ticket tkt_0RS0K2EAS12A8A3G0JXMAVYD0P (a curator ticket from task
 # 3485, not yet a task id). The widening is KEPT regardless: drift detection on
@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -423,7 +423,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # cannot tell the premise moved.
 #
 # STILL TRUE FROM 3485, restated because the decision depends on it.
-# _discover_module_configs registers a module iff the directory DIRECTLY
+# discover_module_configs registers a module iff the directory DIRECTLY
 # contains an `orchestrator.yaml` carrying at least one overridable field, and
 # it SKIPS prefix == '.'. A skills/orchestrator.yaml (prefix `skills`, depth 1)
 # is inside lock_depth at EVERY layer the config can resolve — the pydantic
@@ -1503,14 +1503,8 @@ routing:
 # Trailing-24h spend ceiling. Default $200 was a backstop from before the
 # multi-account failover landed — with Anthropic's per-account caps as the
 # real spend governor, the orch-level dollar guard just trips during normal
-# operation. Raised to effectively-disabled. The watcher ceiling
-# (watcher_daily_cost_ceiling_usd, default $50) was tripping on the L1
-# auto-watcher's normal ~$50/24h Opus burn (esc-__scheduler__-4, 2026-07-14 —
-# 28 opus invocations = $50.34), pausing dispatch. Raised to $150 to give
-# ~3 days of headroom while keeping an early-warning guard well below the
-# orch-wide net.
+# operation. Raised to effectively-disabled.
 orch_daily_cost_ceiling_usd: 10000.0
-watcher_daily_cost_ceiling_usd: 150.0
 
 # Usage cap / multi-account failover
 usage_cap:
@@ -1534,7 +1528,8 @@ usage_cap:
 # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke) and do not
 # set CLAUDE_CODE_PROMPT_CACHE_TTL, which would shorten the role prefix too.
 # Leo 2026-12-15: MCP_TIMEOUT is the Claude CLI's MCP connect limit (ms) for the
-# roles that start a per-session plan-tools or verdict-tools server. The built-in
+# roles that start a per-session plan-tools or verdict-tools server (reviewer_comprehensive,
+# architect, debugger, simple_task, implementer, leaf_owner). The built-in
 # 30 s was missed under CPU load. Keep it well below timeouts.startup_grace_secs.
 # Restart tier. `judge` and `merger` are left on the built-in 30 s for now: six
 # tests in orchestrator/tests/test_workflow_e2e.py (TestBuildAgentEnv*) read this
@@ -1554,6 +1549,10 @@ role_env_overrides:
     CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: "5m"
     MCP_TIMEOUT: "90000"
   implementer:
+    MCP_TIMEOUT: "90000"
+  # No CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL here: gate 10453's ruling names its
+  # roles, and leaf_owner is not one of them.
+  leaf_owner:
     MCP_TIMEOUT: "90000"
 
 # Project root (absolute path)
@@ -1583,11 +1582,23 @@ sandbox:
 # next orchestrator restart.
 strict_mcp_config: true
 
-# Leo 2026-12-13, gate 10455: the reviewer's system prompt carries CLAUDE.md
-# (task 10454), so its prefix and the CLAUDE.md tokens are read from cache across
-# worktrees instead of being written again per dispatch. One role first; a
-# one-week read of its sessions gates the rest. Hot-reloadable (green tier).
-claude_md_in_system_prompt: [reviewer_comprehensive]
+# These roles' system prompts carry CLAUDE.md (task 10454), so the CLAUDE.md
+# tokens are read from cache across worktrees instead of being written again per
+# dispatch. Leo 2026-12-13, gate 10455: the reviewer first. Leo 2026-12-23,
+# gate 13884 (reviewer week-read: write -13k tokens, behaviour unchanged): the
+# five below join it; merger stays off. Gate 15171 reads their first week.
+# Hot-reloadable (green tier).
+claude_md_in_system_prompt: [reviewer_comprehensive, architect, implementer, debugger, steward, simple_task]
+
+# The blocker severity check (task 12182; Leo's ruling 2026-11-29): after each review
+# with a blocking finding, one claude-fable-5-2 call (high, 60 turns, $8) demotes the
+# blockers it judges not real or suggestion-worthy to suggestions, and never drops one.
+# Pilot (plans/fable-evidence-package-2026-09-10/campaign-d2-r2/fable-filter/RESULTS.md):
+# demote-only scored BETTER at m +0.048; it demoted 68% of opus's needless blocks and 17%
+# of its real blockers. Expected spend about $0.55 per review, counted against the
+# claude-fable-5-2 ceiling above. Watch gate: task 12183. Hot-reloadable (green tier),
+# so setting false is a live kill switch.
+review_blocker_severity_check: true
 
 # Post-merge staleness hook — U2 restart-on-merge for the orchestrator fleet
 # itself. Flips the (previously dormant, enabled=False-by-default) coordinator
@@ -1606,21 +1617,22 @@ claude_md_in_system_prompt: [reviewer_comprehensive]
 # orchestrator restart — these knobs are not in the config hot-reload
 # allowlist. Activation is a separate deterministic capstone task.
 #
-# WATCH-PREFIX CONVENTION: every entry below must be a full, existing path
-# (directory or file) relative to the repo root — enforced by
-# tests/scripts/test_orchestrator_restart_config_drift.py. This is stricter
-# than the runtime matcher (service_restart.diff_touches_watched_paths does
-# plain boundary-safe string-prefix matching against changed file paths with
-# no filesystem check), chosen deliberately so a typo'd prefix fails CI
-# instead of silently never matching a changed file at fire time.
+# WATCH-PREFIX CONVENTION: the watched set is the code default,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# the orchestrator's import closure that the watchdog's staleness pass also
+# reads. This file deliberately does not set orchestrator_restart_watch_prefixes
+# (S24 W2), so the coordinator and the watchdog cannot drift apart;
+# tests/scripts/test_orchestrator_restart_config_drift.py pins that.
 orchestrator_restart_on_merge_enabled: true
 orchestrator_restart_script: "scripts/restart-all-orchestrators.sh"
-orchestrator_restart_watch_prefixes:
-  - "orchestrator/src/"
-  - "escalation/src/"
-  - "orchestrator/pyproject.toml"
-  - "orchestrator/uv.lock"
-  - "escalation/pyproject.toml"
+
+# fused-memory on-merge restart: drain-restarts fused-memory after any merge
+# into its import closure (WATCH_CLOSURE[Tier.FUSED_MEMORY]), at most once per
+# fused_memory_restart_min_interval_secs (4h default). Off by default; only
+# dark-factory's merges change fused-memory, so only this orchestrator runs
+# the coordinator (S24 decision 16). Restart-only: inert until the next
+# orchestrator restart.
+fused_memory_restart_on_merge_enabled: true
 
 # Merge-landed redeploy cadence: at most one coordinator-fired fleet restart
 # per 72h, not the 8h it was (Leo, 2026-10-19). Measured at 8h: DF's own
@@ -1631,7 +1643,7 @@ orchestrator_restart_watch_prefixes:
 #
 # To put landed code live sooner, file an explicit deploy task:
 # task_kind='deterministic' with before_done
-# scripts/restart-all-orchestrators.sh --drain (the pattern of tasks
+# scripts/restart-all-orchestrators.sh --drain --lease-wait 14400 (the pattern of tasks
 # 2776/5049; task 7175 is the first under this ruling).
 #
 # Red tier like its siblings: inert until the next orchestrator restart.
@@ -1697,11 +1709,16 @@ recovery_emission:
 # (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so this edit
 # is inert in the running daemon until the next orchestrator restart. Unlike
 # most restart-only edits, this one is NOT auto-covered by the U2 coordinator
-# either: orchestrator/config.yaml itself is not listed in
-# orchestrator_restart_watch_prefixes above (config.yaml:122-127), so a merge
-# of this file alone does not auto-fire a fleet restart. Activation is the
+# either: this file is not in the watched set,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# so a merge of this file alone does not auto-fire a fleet restart. Activation is the
 # separate τ deterministic-deploy capstone task.
 merge_verify_breadth: "full"
+# Rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md, leaf A6):
+# record-only. mode: log makes the merge gate plan and record what the schedule would
+# have left out while still running every test. Every other key keeps its code default.
+merge_test_schedule:
+  mode: log
 # Same-tree gate (tasks 6647, 7248). The pytest marker reads_git_history
 # selects every gate test that reads the checkout's git history; on a rebase
 # whose tree is byte-identical to the verified one, only those tests re-run,
@@ -1749,6 +1766,14 @@ merge_verify_max_concurrent_modules: 1
 # plans/verify-oversubscription-control-prd.md §10.
 deferred_main_probe_max_concurrent: 1
 
+# Known-red path in log mode, so a root control's real time is measured before any
+# control holds a host (D8). 'on' is leaf B6.
+# Mode semantics: orchestrator/src/orchestrator/merge_known_red_config.py::KnownRedMode.
+# Which starts write a control_run row: orchestrator/src/orchestrator/merge_lane/known_red_arm.py::MAX_RUNNING_CONTROLS.
+# plans/rotating-merge-test-schedule-prd.md §6.7, §6.11, D8.
+merge_known_red:
+  mode: log
+
 # Verify-result cache in log mode for both roles: plans/verify-result-cache-prd.md § Modes and rollout, A3.
 # The code default stays off; merge 'on' waits for epsilon (task 5655).
 # Remote replay logs first (A5.2); 'on' is an operator action after three days in log, and remote_merge_mode on also waits for epsilon (task 5655).
@@ -1779,6 +1804,8 @@ verify_cache:
 # task 6106) is the field that replaces the host's per-scope systemd drop-ins; moving
 # the host onto it, with the ruled values, and removing the drop-ins is task 8384.
 # A memory-killed leg is a no-verdict that falls back to local (task 6667).
+# The per-runner disk floor (min_free_disk_gib) lives in the roster's project entry, not
+# here; a host below it is benched as 'disk' (OPERATIONS.md §"Reading a verify-host bench").
 # TRUST-ANCHOR TRADE-OFF, EYES OPEN: prefer-local existed because local is the trust
 # anchor (a laptop false green landed a red commit, #5120). Under prefer_remote nearly
 # every verdict is a REMOTE verdict, so verify_drift_check_every_n_lands is the
@@ -1792,8 +1819,8 @@ verify_cache:
 # esc-5416-2 to shorten the parity window to one day and pre-approved the OFF step. The
 # window ran 2026-10-01T05:01Z to 2026-10-02T05:01Z on the code default TRUE (a blocking
 # local re-verify of every non-trivial remote green): dark_factory verdict_parity_ok x13,
-# zero mismatch or inconclusive. reload_config re-reads this file and takes no arguments,
-# so OFF needs this key; deleting it restores TRUE on the next reload.
+# zero mismatch or inconclusive. Since task 5291 the code default is False, so deleting
+# this key keeps the cross-check off; only `true` here turns it on.
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
@@ -1977,6 +2004,21 @@ git:
       fix_task_priority: "high"
       confirm_appends_ids: true
       enabled: false
+    # The rotating merge test schedule's subset replay (plans/rotating-merge-test-schedule-prd.md
+    # section 6.4, leaf A6): replays the newest log-mode main move on its own commit with the
+    # files the schedule would have left out really out. It runs only while the schedule's
+    # effective mode is `log` (merge_test_schedule.mode above) and otherwise exits the lane's
+    # no-verdict status (77) at once, as it does at the daily cap, so a replay that did not run
+    # never clears a held red; it runs at most replay_runs_per_day times a day. A red pass's
+    # confirm reruns only the detect's failing tests, as
+    # `merge-test-schedule replay <module>::<node id> ...`, so nothing may follow --config in
+    # the command.
+    - name: merge-schedule-replay
+      command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator merge-test-schedule replay --config dark-factory-orchestrator.yaml'
+      cwd: "."
+      fix_task_priority: "high"
+      confirm_appends_ids: true
+    # names_tests: false keeps a command naming no failing test out of the flake ledger (config.py::LaneCommand.names_tests; task 14537, Leo's ruling of 2026-12-18, option A).
     # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
     # task 13326): every module's test suite run with the observer on. The command itself
     # starts a pass at most once every 24 hours and otherwise exits at once. It reports to
@@ -1986,6 +2028,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      names_tests: false
     # Stage 1's report (plans/verify-result-cache-prd-a7-per-test.md A7.4, A7.21, task 13335):
     # the defect tables, key figures and observing cost read from the observation store,
     # run after the observed pass so a lane pass that observed also reports on it. It runs
@@ -1996,6 +2039,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache report --config dark-factory-orchestrator.yaml --file-every-hours 24'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
@@ -2007,6 +2051,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
       enabled: false
     # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
     # which tests fail only with both test-environment switches on. It exits 0 unless it
@@ -2018,6 +2063,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # The weekly cost-class cadence (task 13851; Leo's ruling of 2026-12-13 on gate 8399:
     # report only, no landing refused). It measures at most once a week (--every-days 7)
     # and otherwise exits at once, unless growth from an earlier run is not yet settled,
@@ -2031,6 +2077,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "low"
+      names_tests: false
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
@@ -2114,11 +2161,12 @@ merge_evidence:
 # request below 'high' rises one tier per promote_after_secs waited since its own
 # enqueue. That period is what scripts/merge_pool_promotion_period.py printed for
 # 2026-11-28..2026-12-12: n=402 merge requests, p95 33947 s, rounded up to the
-# hour. Order stays arrival until gate ι2 (the human gate of D14) flips it; picks
-# still record the promoted rank. Both leaves are green tier: they apply at the
-# next mcp__escalation__reload_config.
+# hour. Leo's 2026-12-17 ruling on gate 9937 flipped order to priority (task
+# 14414) on a 14-day readout of 153 picks: 35 would differ, 0 overtakes across a
+# confirmed conflict. Picks record the promoted rank. Both leaves are green tier:
+# they apply at the next mcp__escalation__reload_config.
 merge_pool:
-  order: arrival
+  order: priority
   promote_after_secs: 36000
 
 # Merge pre-verify screen (task 7919). Kill switch: a hot reload of manifest: null.
@@ -2148,3 +2196,32 @@ narrow_merge_gate:
     - "README*"
     - "plans/*.capability-manifest.yaml"
     - "skills/**/*.md"
+
+# First live shadow-eval campaign (Leo's ruling at dark_factory gate 5393, esc-5393-1,
+# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). It samples 5% of tasks, and a
+# shape runs only the arms of its own role
+# (orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits). The implementer
+# shape runs the implementer arms, with Opus as the control. The architect shape runs
+# architect-codex-gpt6.3-astra (Leo's 2026-12-23 ruling on gate 14742, PRD decision 12)
+# and has no architect control: its cells are paired against production's own plan. The
+# architect-consequence shape is left out: its leg 2 spends the capped Claude pool and
+# needs its own ruling. daily_budget_usd is set high
+# by hand while the budget still counts list dollars on this host (no private price
+# sheet yet, dark_factory task 14285). A tripped guard pauses the campaign and files one
+# shadow_eval_storm L1; resolving that escalation with action='resume' lifts the pause
+# on the running orchestrator (the act's text is
+# orchestrator/src/orchestrator/shadow_storm_escalation.py::STORM_LIFT_ACT). To stop the
+# campaign set enabled: false and apply it with reload_config. Green tier: no restart.
+shadow_eval:
+  enabled: true
+  sample_rate: 0.05
+  shapes: [implementer, architect]
+  candidates:
+    - implementer-opus-xhigh-control
+    - implementer-fable52-high
+    - mimo-v2.6-flash-endpoint
+    - mimo-v2.6-pro-endpoint
+    - glm-5.3-flash-endpoint
+    - architect-codex-gpt6.3-astra
+  control: implementer-opus-xhigh-control
+  daily_budget_usd: 300.0

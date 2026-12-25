@@ -418,6 +418,13 @@ write_journal_growth_alarm:
 task_metadata:
   enforce: true
 
+# memory_metadata.enforce — RESTART-ONLY (task 14414). true rejects a memory write
+# whose reserved metadata is malformed. Leo's 2026-12-17 ruling on gate 6326 turned
+# it on, on a ~1.5-day census sample of 555 warnings, all unknown_key (never fatal),
+# and 0 fatal violations. See fused-memory/src/fused_memory/memory_metadata.py.
+memory_metadata:
+  enforce: true
+
 # task_status.enforce_transitions — RED-TIER / restart-only (Γ gate; tasks 2214/2215/2216 +
 # τ2 table task 2614). Default false = LOG-MODE: an illegal (from,to,actor) transition logs an
 # 'illegal_transition would-reject' WARNING and the write proceeds. true = a typed
@@ -427,10 +434,11 @@ task_metadata:
 task_status:
   enforce_transitions: true
 
-# cancel_reason.enforce — green-tier flag for the cancel-reason gate; see docs/task-authoring.md
-# §9. The flip follow-up turns it on once the fleet runs task 8264's callers; task 13129 removes it.
+# cancel_reason.enforce — the cancel-reason gate's switch; see docs/task-authoring.md §9. On, a
+# cancel with no cancel_reason is refused. Shipped on since task 14073; it stays a hot-reloadable
+# kill switch until task 13129 removes it.
 cancel_reason:
-  enforce: false
+  enforce: true
 
 # holders — RESTART-ONLY (task 11766; docs/task-authoring.md §3.4). markers lists the task-metadata
 # keys, besides the built-in followup_holder, that make a task a registered holder with the
@@ -617,17 +625,6 @@ curator:
   # fused-memory/config/recon_code_fix_premise_registry.yaml for the schema.
   recon_code_fix_premise_registry_path: "fused-memory/config/recon_code_fix_premise_registry.yaml"
 
-  # Recon claim-verification backstop (task 2438): when true, specific
-  # code-level tokens a Stage 2 candidate attributes to a completed
-  # task/commit/ACTION (a metadata key, a stamp like foo=true, a named
-  # identifier) are verified against the live source tree + git history
-  # before the candidate is filed. Unlike recon_code_fix_premise_registry_path
-  # above, an unverified token is never dropped — it is only logged as an
-  # advisory recon_claim_verification.unverified WARNING for human review.
-  # Schema default is false (byte-identical for other deployments); enabled
-  # here for dark_factory.
-  recon_claim_verification_enabled: true
-
   # Operational-ask registry: YAML file listing recurring operational
   # live-data/live-mutation asks (already-built+unit-tested scripts whose
   # remaining work is dry-run -> human-review -> apply against live external
@@ -726,12 +723,21 @@ summary_rebuild:
 # commented values are the shipped defaults, shown so the knobs are
 # discoverable. Uncomment to change one.
 link_heal:
-  # The projects with write-triage children in the 2026-10-19 soak.
-  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake]
+  # The projects with write-triage children in the 2026-10-19 soak, plus know_live,
+  # pump_web_ui and stream_touch, where the 2026-12-02 hand sweep (task 10524) found
+  # triage children too (Leo 2026-12-17, esc-link-heal-backlog-2).
+  projects: [dark_factory, reify, solar_challenge, solar_challenge_platform, scoping_intake,
+             know_live, pump_web_ui, stream_touch]
   # Writes stay off until gate θ (task 6191, the report-mode week) and task ξ (6192) turn them on;
   # a writing sweep also needs a passing calibration (INV-12 owned hold; runbook: OPERATIONS.md).
-  # Flipped on 2026-11-16 by Leo (esc-9407-1, step 4) after calibration 44579c3c passed and dry-run backlog 62c63cc6.
+  # Leo ruled the flip on 2026-11-16 (esc-9407-1, step 4) after calibration 44579c3c passed and
+  # dry-run backlog 62c63cc6. It has been live since 2026-12-16 (task 6192); the first writing
+  # sweep ran on 2026-12-17.
   writes: true
+  # Re-based from the shipped 25 (Leo 2026-12-17, esc-link-heal-backlog-2): the nightly sweeps
+  # of 2026-11-16 to 12-17 staged 36 new heals a night on average, 55 at most
+  # (plans/write-triage-link-healing-prd.md section 9).
+  max_actions_per_run: 100
   # Re-based 2026-12-07 from the hand links to the triage population the sweep adjudicates
   # (plans/write-triage-link-healing-prd.md section 9, "Threshold home and re-bases").
   misfile_share_ceiling: 0.50

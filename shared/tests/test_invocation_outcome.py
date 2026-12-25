@@ -14,9 +14,10 @@ from shared import cli_invoke as cli_invoke_module
 from shared import cli_result as cli_result_module
 from shared import invocation_outcome as invocation_outcome_module
 from shared import usage_gate as usage_gate_module
-from shared.cli_invoke import AgentResult
-from shared.cli_result import parse_claude_output
+from shared.cli_result import AgentResult, parse_claude_output
 from shared.invocation_outcome import (
+    CAP_HIT_PREFIXES,
+    NEAR_CAP_PREFIXES,
     OK,
     AuthFailed,
     CapHit,
@@ -1002,6 +1003,66 @@ class TestClassifyInvocationClaudeCap:
         outcome = classify_invocation(result, strict_confirm=True)
         assert isinstance(outcome, Failure)
 
+    @pytest.mark.parametrize('prefix', CAP_HIT_PREFIXES)
+    def test_every_cap_hit_prefix_with_a_confirm_keyword_is_a_cap(self, prefix):
+        result = AgentResult(success=False, output=f'{prefix} usage limit. Your plan resets in 5h.')
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize('prefix', NEAR_CAP_PREFIXES)
+    def test_every_near_cap_prefix_with_a_confirm_keyword_is_a_near_cap(self, prefix):
+        result = AgentResult(
+            success=False, output=f'{prefix} your usage limit. Your plan resets in 2h.',
+        )
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, NearCap)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "YOU'VE HIT YOUR usage limit resets in 3h",
+            "you've hit your usage limit resets in 3h",
+            "You'Ve HiT yOuR usage limit resets in 3h",
+        ],
+        ids=['upper', 'lower', 'mixed'],
+    )
+    def test_a_claude_prefix_matches_in_any_case(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    def test_a_banner_in_stderr_only_is_a_cap(self):
+        result = AgentResult(
+            success=False, output='', stderr="You've hit your usage limit. resets in 3h",
+        )
+        outcome = classify_invocation(result, strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "You've hit your quota. resets in 3h.",
+            "You've hit your usage limit",
+            "You've used all credits. Upgrade your subscription for more.",
+        ],
+        ids=['resets', 'usage limit', 'upgrade your subscription'],
+    )
+    def test_each_confirm_keyword_alone_confirms_a_prefix(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, CapHit)
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            "You've used the --verbose flag incorrectly",
+            "You've used the CLI. Upgrade to v2 for more features.",
+            'Your test run resets the state and the upgrade worked',
+        ],
+        ids=['prefix-in-ordinary-prose', 'prefix-and-bare-upgrade', 'keyword-without-prefix'],
+    )
+    def test_a_prefix_or_a_keyword_alone_is_a_failure(self, text):
+        outcome = classify_invocation(AgentResult(success=False, output=text), strict_confirm=True)
+        assert isinstance(outcome, Failure)
+
 
 class TestClassifyInvocationStructuredUsageLimit:
     """B20: the CLI's structured ``api_error: usage_limit_reached`` names a cap by itself.
@@ -1160,6 +1221,22 @@ class TestClassifyInvocationBackends:
         outcome = classify_invocation(result, strict_confirm=True, backend='codex')
         assert isinstance(outcome, CapHit)
 
+    @pytest.mark.parametrize(
+        ('backend', 'text'),
+        [('gemini', 'insufficient_quota'), ('codex', 'RESOURCE_EXHAUSTED')],
+    )
+    def test_one_backends_pattern_is_not_a_cap_for_the_other(self, backend, text):
+        """Neither a cap nor a near-cap: a plain failure, which touches no account."""
+        result = AgentResult(success=False, output='', stderr=text)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert isinstance(outcome, Failure)
+
+    @pytest.mark.parametrize('backend', ['codex', 'gemini'])
+    def test_a_claude_cap_banner_is_a_cap_for_every_backend(self, backend):
+        result = AgentResult(success=False, output="You've hit your usage limit. resets in 3h")
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert isinstance(outcome, CapHit)
+
     @pytest.mark.parametrize('backend', ['codex', 'gemini'])
     @pytest.mark.parametrize('text', ['Error: rate limit', 'Error: quota exceeded'])
     def test_generic_phrase_without_confirm_keyword_is_not_a_cap(self, backend, text):
@@ -1230,6 +1307,126 @@ class TestClassifyInvocationBackends:
         assert isinstance(outcome, CapHit)
         assert outcome.reason.startswith('Codex cap hit')
         assert outcome.resets_at is not None
+
+
+_CODEX_1_07_PM_WINDOW = (
+    "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+    'visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 1:07 PM.'
+)
+
+_NON_POOL_BACKENDS = ('zcode', 'mimo', 'codex', 'gemini')
+
+
+class TestClassifyInvocationStructured429:
+    """A non-pool backend's HTTP 429 is a cap its retry loop waits out (task 14767).
+
+    A pool backend (claude, pi) keeps the banner-only rule: its CapHit fails
+    an account over, and a bare 429 is no evidence the account is capped.
+    """
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_non_pool_429_is_a_cap_hit(self, backend):
+        result = AgentResult(success=False, output='', stderr='', api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == CapHit(resets_at=None, reason=f'{backend} cap hit: HTTP 429')
+
+    @pytest.mark.parametrize('backend', ['claude', 'pi'])
+    def test_a_pool_429_without_banner_text_stays_a_failure(self, backend):
+        result = AgentResult(success=False, output='', stderr='', api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == Failure(kind='unclassified')
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_successful_run_carrying_429_is_ok(self, backend):
+        result = AgentResult(success=True, output='done', api_error_status=429)
+        assert classify_invocation(result, strict_confirm=True, backend=backend) == OK()
+
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_an_auth_rejection_is_still_auth_failed(self, backend, status):
+        result = AgentResult(success=False, output='', api_error_status=status)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert isinstance(outcome, AuthFailed)
+        assert outcome.status == status
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_local_cli_error_outranks_the_429(self, backend):
+        result = AgentResult(
+            success=False, output='', stderr='Error: permission denied', api_error_status=429,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == CliLocalError(marker='permission denied')
+
+    def test_a_text_cap_keeps_its_reason_and_reset(self):
+        result = AgentResult(success=False, output=_CODEX_1_07_PM_WINDOW, api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+        assert outcome.reason.startswith('Codex cap hit')
+        assert outcome.resets_at is not None
+
+    def test_a_zcode_503_is_still_a_server_error(self):
+        result = AgentResult(success=False, output='', api_error_status=503)
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == ServerError(status=503)
+
+
+_PROVIDER_RETRY_AT = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+
+class TestClassifyInvocationProviderRetryAt:
+    """A CapHit takes the provider's own structured retry time as its reset (task 14767)."""
+
+    def test_a_bare_429_takes_the_provider_retry_time(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=_PROVIDER_RETRY_AT, reason='zcode cap hit: HTTP 429')
+
+    def test_a_text_cap_keeps_its_reason_and_takes_the_structured_time(self):
+        result = AgentResult(
+            success=False,
+            output=(
+                'RESOURCE_EXHAUSTED: the Antigravity plan refused '
+                '(gemini-5h at 0, resets 2026-12-21T06:00:00Z)'
+            ),
+            api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert outcome == CapHit(
+            resets_at=_PROVIDER_RETRY_AT, reason='Gemini cap hit: RESOURCE_EXHAUSTED',
+        )
+
+    def test_the_structured_time_outranks_a_parsed_one(self):
+        result = AgentResult(
+            success=False, output=_CODEX_1_07_PM_WINDOW, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+        assert outcome.reason.startswith('Codex cap hit')
+        assert outcome.resets_at == _PROVIDER_RETRY_AT
+
+    def test_a_naive_provider_retry_time_is_ignored(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT.replace(tzinfo=None),
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
+
+    def test_a_server_error_is_unchanged_by_the_field(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=503, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == ServerError(status=503)
+
+    def test_without_the_field_a_bare_429_names_no_reset(self):
+        result = AgentResult(success=False, output='', api_error_status=429)
+        assert result.provider_retry_at is None
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
 
 
 class TestClassifyInvocationWedgeOkFailure:

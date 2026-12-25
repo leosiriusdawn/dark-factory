@@ -19,6 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from shared.built_on_edge import EdgeKind
+from shared.pin_vocab import OverrideSource
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     BuiltOnRecord,
@@ -38,10 +39,13 @@ from shared.scheduler_state import (
 
 _SNAPSHOT_KEYS = {
     'skip_counts',
+    'passed_over_counts',
     'parks',
     'park_stacks',
     'pin_reservations',
     'effective_priorities',
+    'pin_orders',
+    'base_tiers',
     'pin_queue',
     'start_first_queue',
     'overrides',
@@ -83,11 +87,12 @@ _FAIRNESS_STACK_ENTRY = {
 def _populated() -> SchedulerStateSnapshot:
     return SchedulerStateSnapshot(
         skip_counts={'T3': 2},
+        passed_over_counts={'T5': 3},
         parks={'P': ParkRecord(modules=('pin/mod',), installed_at=_INSTALLED_AT)},
         park_stacks={'pin/mod': (_FAIRNESS_STACK_ENTRY, _PIN_STACK_ENTRY)},
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
         effective_priorities={'T3': 'high'},
-        pin_queue=(PinQueueEntry(task_id='P', order=1),),
+        pin_queue=(PinQueueEntry(task_id='P', order=1, source=OverrideSource.OPERATOR),),
         start_first_queue=(
             StartFirstEntry(task_id='R', kind='waiting_for_start', waiting_since=_INSTALLED_AT),
         ),
@@ -97,6 +102,8 @@ def _populated() -> SchedulerStateSnapshot:
                 pinned=True,
                 reserve_now=True,
                 ttl_until='2026-10-16T00:00:00+00:00',
+                source=OverrideSource.MAIN_HEALTH_FIX,
+                pin_order=1,
             ),
         },
         current_holders={'mod/a': 'T7'},
@@ -137,10 +144,13 @@ class TestEmpty:
     def test_wire_form_values_are_empty(self) -> None:
         assert SchedulerStateSnapshot.empty().to_json() == {
             'skip_counts': {},
+            'passed_over_counts': {},
             'parks': {},
             'park_stacks': {},
             'pin_reservations': {},
             'effective_priorities': {},
+            'pin_orders': {},
+            'base_tiers': {},
             'pin_queue': [],
             'start_first_queue': [],
             'overrides': {},
@@ -191,7 +201,9 @@ class TestWireShape:
         }
 
     def test_pin_queue(self) -> None:
-        assert _populated().to_json()['pin_queue'] == [{'task_id': 'P', 'order': 1}]
+        assert _populated().to_json()['pin_queue'] == [
+            {'task_id': 'P', 'order': 1, 'source': 'operator'},
+        ]
 
     def test_start_first_queue(self) -> None:
         assert _populated().to_json()['start_first_queue'] == [
@@ -205,6 +217,8 @@ class TestWireShape:
                 'pinned': True,
                 'reserve_now': True,
                 'ttl_until': '2026-10-16T00:00:00+00:00',
+                'source': 'main_health_fix',
+                'pin_order': 1,
             },
         }
 
@@ -253,6 +267,76 @@ class TestWireShape:
             ),
         )
         assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+
+class TestPinSourceFields:
+    def test_pin_queue_entry_round_trips_its_source(self) -> None:
+        entry = PinQueueEntry(task_id='P', order=1, source=OverrideSource.OPERATOR)
+        snap = SchedulerStateSnapshot(pin_queue=(entry,))
+        (back,) = SchedulerStateSnapshot.from_json(snap.to_json()).pin_queue
+        assert back == entry
+        assert back.source is OverrideSource.OPERATOR
+
+    def test_override_record_round_trips_source_and_pin_order(self) -> None:
+        record = OverrideRecord(pinned=True, source=OverrideSource.STARVATION_WATCHDOG, pin_order=4)
+        snap = SchedulerStateSnapshot(overrides={'T': record})
+        assert SchedulerStateSnapshot.from_json(snap.to_json()).overrides['T'] == record
+
+    def test_an_unrecognised_stored_source_reads_unknown(self) -> None:
+        body = SchedulerStateSnapshot().to_json()
+        body['pin_queue'] = [{'task_id': 'P', 'order': 1, 'source': 'bogus'}]
+        body['overrides'] = {'P': {'pinned': True, 'source': 'bogus', 'pin_order': 1}}
+        snap = SchedulerStateSnapshot.from_json(body)
+        assert snap.pin_queue[0].source == 'unknown'
+        assert snap.overrides['P'].source == 'unknown'
+
+    def test_an_older_body_reads_none(self) -> None:
+        body = SchedulerStateSnapshot().to_json()
+        body['pin_queue'] = [{'task_id': 'P', 'order': 1}]
+        body['overrides'] = {'P': {'pinned': True}}
+        snap = SchedulerStateSnapshot.from_json(body)
+        assert snap.pin_queue[0].source is None
+        assert (snap.overrides['P'].source, snap.overrides['P'].pin_order) == (None, None)
+
+
+class TestPinnedTier:
+    """Each pinned-tier task's pin order and each ranked task's base tier (task 9939)."""
+
+    def test_pin_orders_and_base_tiers_round_trip(self) -> None:
+        snap = SchedulerStateSnapshot(
+            effective_priorities={'A': 'pinned', 'B': 'pinned'},
+            pin_orders={'A': 2, 'B': 2},
+            base_tiers={'A': 'low', 'B': 'medium'},
+        )
+        wire = snap.to_json()
+        assert wire['pin_orders'] == {'A': 2, 'B': 2}
+        assert wire['base_tiers'] == {'A': 'low', 'B': 'medium'}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))) == snap
+
+    def test_an_older_producers_wire_form_parses_with_both_empty(self) -> None:
+        wire = SchedulerStateSnapshot(effective_priorities={'A': 'low'}).to_json()
+        del wire['pin_orders']
+        del wire['base_tiers']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.pin_orders == {}
+        assert snap.base_tiers == {}
+        assert snap.effective_priorities == {'A': 'low'}
+
+
+class TestPassedOverCounts:
+    """Each task's scans that dispatched a lower-ranked candidate while it waited (task 3825, PRD C8)."""
+
+    def test_the_counts_reach_the_wire_and_round_trip(self) -> None:
+        wire = _populated().to_json()
+        assert wire['passed_over_counts'] == {'T5': 3}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))).passed_over_counts == {'T5': 3}
+
+    def test_an_older_producers_wire_form_parses_with_no_counts(self) -> None:
+        wire = SchedulerStateSnapshot(skip_counts={'A': 1}).to_json()
+        del wire['passed_over_counts']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.passed_over_counts == {}
+        assert snap.skip_counts == {'A': 1}
 
 
 class TestHolderRolesAndBuiltOn:

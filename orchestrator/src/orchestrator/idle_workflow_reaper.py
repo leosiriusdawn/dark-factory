@@ -7,7 +7,9 @@ that stays registered and in-progress while it records nothing therefore holds
 its slot and module locks until a restart.
 
 "Silent" means what ``progress_age.py`` measures: the time since the task's
-newest runs.db event, floored at its slot grant and the fleet's last resume.
+newest runs.db event, floored at its slot grant and the fleet's last resume,
+and floored also at the latest instant an allowance-reserve wait excused it,
+never later than the reserve's release.
 It never means the claimant heartbeat, which stays fresh while the body waits
 forever. The reaper evicts only once that age passes the phase threshold PLUS
 ``idle_workflow_reaper.evict_grace_secs``, so a human has had the
@@ -22,6 +24,10 @@ It leaves alone a wait the system owns: a SEALED attempt, and a merge-phase wait
 on a live attempt the task is built on (plans/start-on-queued-work-prd.md 5.2
 and 5.6, where time alone never ends that wait). It also leaves a task with a
 pending escalation that only a human can dispose of (``escalation.pins.needs_human``).
+An allowance-reserve wait is owned by the usage gate until the reserve's
+release, so the task keeps its slot and module locks for that wait, as
+plans/allowance-reserve-by-account-prd.md §9 rules; a wait overrunning its
+release by the threshold plus the grace is evicted as usual.
 """
 
 from __future__ import annotations
@@ -41,12 +47,14 @@ from orchestrator.lock_table import Edge
 from orchestrator.pause_floor import PauseFloor
 from orchestrator.progress_age import HeldSlot, ProgressAge, measure, read_slot_events
 from orchestrator.queued_work_view import merge_entry_waits
+from orchestrator.reserve_wait_floor import ReserveWaitFloor
 from orchestrator.strict_event_reads import EventReadError
 from orchestrator.workflow_eviction import EvictionResult, EvictionTarget
 from orchestrator.workflow_types import WorkflowState
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
+    from shared.account_reserve import ReserveRefusal
 
     from orchestrator.event_store import EventStore
 
@@ -102,7 +110,8 @@ class IdleWorkflowReaper:
     """Each pass evicts every held slot overdue past its threshold plus the grace, unless exempt.
 
     Collaborators are read when a pass runs, as in ``ProgressAgeDetector``. The
-    instance keeps only its fleet-pause floor and its eviction ledger.
+    instance keeps only its pause floor, its reserve-wait floor and its eviction
+    ledger.
     """
 
     def __init__(
@@ -114,6 +123,7 @@ class IdleWorkflowReaper:
         attempts: Callable[[], AttemptView],
         edges: Callable[[str], Sequence[Edge]],
         fleet_paused: Callable[[], bool],
+        reserve_waits: Callable[[], Mapping[str, ReserveRefusal]],
         thresholds: Callable[[], ProgressAgeConfig],
         settings: Callable[[], IdleWorkflowReaperConfig],
         clock: Callable[[], datetime],
@@ -125,11 +135,13 @@ class IdleWorkflowReaper:
         self._attempts = attempts
         self._edges = edges
         self._fleet_paused = fleet_paused
+        self._reserve_waits = reserve_waits
         self._thresholds = thresholds
         self._settings = settings
         self._clock = clock
         self._evict = evict
         self._pause_floor = PauseFloor()
+        self._reserve_floor = ReserveWaitFloor()
         self._ledger = IdleEvictionLedger()
 
     async def run_pass(self) -> None:
@@ -141,6 +153,7 @@ class IdleWorkflowReaper:
             return
         store = self._event_store()
         slots = dict(self._slots())
+        excuses = self._reserve_floor.observe(self._reserve_waits(), held=slots.keys(), now=now)
         if store is None or not slots:
             return
         try:
@@ -149,16 +162,14 @@ class IdleWorkflowReaper:
             logger.warning('idle-workflow-reaper: runs.db unreadable, evicting nothing: %s', exc)
             return
         cfg = self._thresholds()
-        candidates = [
-            age
-            for task_id, slot in slots.items()
-            if overdue(
-                age := measure(
-                    task_id, slot, events[task_id], resumed_at=self._pause_floor.resumed_at, now=now, cfg=cfg
-                ),
-                settings.evict_grace_secs,
+        ages = (
+            measure(
+                task_id, slot, events[task_id], resumed_at=self._pause_floor.resumed_at, now=now, cfg=cfg,
+                reserve=excuses.get(task_id),
             )
-        ]
+            for task_id, slot in slots.items()
+        )
+        candidates = [age for age in ages if overdue(age, settings.evict_grace_secs)]
         evictable = [age for age in candidates if self._evictable(age)]
         if not evictable:
             return

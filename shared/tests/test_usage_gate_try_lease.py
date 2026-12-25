@@ -26,7 +26,8 @@ from __future__ import annotations
 import pytest
 from _usage_gate_test_helpers import make_gate
 
-from shared.usage_gate import AccountLease
+from shared.account_state import AccountLease, AccountPhase
+from shared.testing import drive_to
 
 
 def test_try_lease_returns_the_first_admissible_account():
@@ -45,7 +46,7 @@ def test_try_lease_returns_the_first_admissible_account():
 
 def test_try_lease_skips_a_capped_account():
     gate = make_gate(['acct-1', 'acct-2', 'acct-3'])
-    gate._accounts[0].capped = True
+    drive_to(gate, 'acct-1', AccountPhase.CAPPED)
 
     lease = gate.try_lease()
 
@@ -57,8 +58,8 @@ def test_try_lease_skips_auth_failed_and_probe_in_flight_too():
     """The skip predicate is `capped or probe_in_flight or auth_failed` —
     all three, because all three mean "this account cannot serve a turn"."""
     gate = make_gate(['acct-1', 'acct-2', 'acct-3'])
-    gate._accounts[0].auth_failed = True
-    gate._accounts[1].probe_in_flight = True
+    drive_to(gate, 'acct-1', AccountPhase.AUTH_FAILED)
+    drive_to(gate, 'acct-2', AccountPhase.PROBE_IN_FLIGHT)
 
     lease = gate.try_lease()
 
@@ -78,8 +79,8 @@ def test_try_lease_returns_none_immediately_when_everything_is_capped():
     thing instead.
     """
     gate = make_gate(['acct-1', 'acct-2'])
-    gate._accounts[0].capped = True
-    gate._accounts[1].auth_failed = True
+    drive_to(gate, 'acct-1', AccountPhase.CAPPED)
+    drive_to(gate, 'acct-2', AccountPhase.AUTH_FAILED)
 
     assert gate.try_lease() is None
 
@@ -111,8 +112,8 @@ def test_try_lease_claims_the_probe_slot_like_before_invoke_does():
     second caller does not pile onto an account still being tested. Carried
     over from before_invoke's walk verbatim — not reimplemented."""
     gate = make_gate(['acct-1', 'acct-2'])
-    gate._accounts[0].capped = True
-    gate._accounts[1].probing = True
+    drive_to(gate, 'acct-1', AccountPhase.CAPPED)
+    drive_to(gate, 'acct-2', AccountPhase.PROBING)
 
     lease = gate.try_lease()
 
@@ -140,8 +141,8 @@ async def test_before_invoke_still_selects_what_try_lease_selects():
         gate_a = make_gate(['acct-1', 'acct-2', 'acct-3'])
         gate_b = make_gate(['acct-1', 'acct-2', 'acct-3'])
         for i in capped_indices:
-            gate_a._accounts[i].capped = True
-            gate_b._accounts[i].capped = True
+            drive_to(gate_a, gate_a.account_names[i], AccountPhase.CAPPED)
+            drive_to(gate_b, gate_b.account_names[i], AccountPhase.CAPPED)
 
         sync_lease = gate_a.try_lease()
         async_lease = await gate_b.before_invoke()
@@ -275,7 +276,7 @@ def test_try_lease_does_not_claim_the_probe_slot_of_an_excluded_account():
     silently making the pool less available the harder the caller tried.
     """
     gate = make_gate(['acct-1', 'acct-2'])
-    gate._accounts[0].probing = True
+    drive_to(gate, 'acct-1', AccountPhase.PROBING)
 
     lease = gate.try_lease(exclude={'acct-1'})
 

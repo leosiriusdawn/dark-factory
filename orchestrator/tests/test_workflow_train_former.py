@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,6 +25,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import TrainStackResult
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -118,7 +120,7 @@ def _make(
     )
 
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path(f'/tmp/wt-{task_id}')
     wf.event_store = None
 
@@ -489,7 +491,7 @@ class TestMaybeFormTrainFormation:
         Asserts:
         - returns True
         - scheduler.update_task called once per member with metadata={'train': {...}}
-          carrying a shared id, ascending order, members list, and append=True
+          carrying a shared id, ascending order, members list, and metadata_mode='additive'
         - self.task['metadata']['train'] set in-memory (self._train is truthy)
         - event_store.emit called with EventType.train_formed containing train_id + members
         """
@@ -517,11 +519,13 @@ class TestMaybeFormTrainFormation:
         # update_task called once per member (anchor + candidate = 2 calls).
         assert fix.scheduler.update_task.call_count == 2
 
-        # Inspect calls — each must carry append=True and a valid train shape.
+        # Inspect calls — each must carry metadata_mode='additive' and a valid train shape.
         calls = fix.scheduler.update_task.call_args_list
         by_id = {}
         for c in calls:
-            assert c.kwargs.get('append') is True, 'update_task must use append=True'
+            assert c.kwargs.get('metadata_mode') == 'additive', (
+                "update_task must use metadata_mode='additive'"
+            )
             m_id = c.args[0]
             payload = c.args[1]
             assert isinstance(payload, dict), 'metadata payload must be a dict'
@@ -548,6 +552,67 @@ class TestMaybeFormTrainFormation:
         data = emit_call.kwargs.get('data', {})
         assert 'train_id' in data
         assert sorted(data['members']) == ['200', '201']
+
+    @pytest.mark.asyncio
+    async def test_a_refused_member_write_leaves_a_half_formed_train_logged(self, caplog):
+        """One member's train write refused: the others are still written, and one warning names all."""
+        fix = _make(
+            task_id='200',
+            former_enabled=True,
+            max_members=3,
+            get_tasks_return=[_ip_task('201'), _ip_task('202')],
+        )
+
+        async def _update_task(task_id, metadata, *, metadata_mode):
+            if task_id == '201':
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
+
+        fix.scheduler.update_task = AsyncMock(side_effect=_update_task)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await fix.wf._maybe_form_train()
+
+        written = [c.args[0] for c in fix.scheduler.update_task.call_args_list]
+        assert written == ['200', '201', '202']
+        train_id = fix.scheduler.update_task.call_args_list[0].args[1]['train']['id']
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        [half_formed] = [w for w in warnings if train_id in w]
+        assert "['200', '202']" in half_formed
+        assert "'201': " in half_formed
+        assert 'LockCharterViolation' in half_formed
+
+    @pytest.mark.asyncio
+    async def test_a_refused_anchor_write_abandons_the_train_before_any_member(self, caplog):
+        """The anchor's own order-0 write refused: no member is written, nothing in
+        memory claims a train, no train_formed event, and the anchor merges solo."""
+        fix = _make(
+            task_id='200',
+            former_enabled=True,
+            max_members=3,
+            get_tasks_return=[_ip_task('201')],
+        )
+        event_store = MagicMock()
+        fix.wf.event_store = event_store
+
+        async def _update_task(task_id, metadata, *, metadata_mode):
+            if task_id == '200':
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
+
+        fix.scheduler.update_task = AsyncMock(side_effect=_update_task)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            result = await fix.wf._maybe_form_train()
+
+        assert result is False
+        assert [c.args[0] for c in fix.scheduler.update_task.call_args_list] == ['200']
+        assert fix.wf._train is None
+        event_store.emit.assert_not_called()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('abandoned' in w and 'LockCharterViolation' in w for w in warnings)
 
     @pytest.mark.asyncio
     async def test_no_train_when_candidate_overlaps_self(self):

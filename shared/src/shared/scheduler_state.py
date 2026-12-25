@@ -27,11 +27,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictInt,
@@ -40,6 +41,7 @@ from pydantic import (
 )
 
 from shared.built_on_edge import EdgeKind
+from shared.pin_vocab import SourceReading, read_optional_source
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 from shared.runs_read.query import Absent, Unreadable, read_runs_db
 from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_state_rows
@@ -80,11 +82,16 @@ class ParkRecord(BaseModel):
     installed_at: str = ''
 
 
+_PinSource = Annotated[SourceReading | None, BeforeValidator(read_optional_source)]
+"""A pin's stored source; one this reader does not know reads 'unknown', and None means the producer predates the field."""
+
+
 class PinQueueEntry(BaseModel):
     model_config = _RECORD_CONFIG
 
     task_id: str
     order: int | None = None
+    source: _PinSource = None
 
 
 class StartFirstEntry(BaseModel):
@@ -106,6 +113,8 @@ class OverrideRecord(BaseModel):
     pinned: bool = False
     reserve_now: bool = False
     ttl_until: str | None = None
+    source: _PinSource = None
+    pin_order: int | None = None
 
 
 class RequeueCooldown(BaseModel):
@@ -178,6 +187,15 @@ class SchedulerStateSnapshot(BaseModel):
     dependency edge to that attempt's task. ``start_first_queue`` lists the
     restored holds that wait for a start, in the order the start-first phase
     tries them; a member the next pass's gates refuse is still listed.
+    ``effective_priorities`` reads ``'pinned'`` exactly for the tasks in
+    ``pin_orders``, which maps each pinned-tier task to its pin order: its own
+    pin, or the smallest among its unfinished dependents'. ``base_tiers`` is
+    each ranked task's tier with pins ignored, and ``pin_queue`` lists stored
+    pins only. ``passed_over_counts`` maps each task to the scans that
+    dispatched a lower-ranked candidate while it waited above the winner, since
+    it last dispatched or entered the candidates; observability only, never a
+    dispatch-policy input (plans/scheduler-dispatch-scoring-and-lock-layer-prd.md
+    C8).
 
     Frozen means no field can be reassigned. The mappings are plain dicts that
     validation copies from its input, so a snapshot never aliases its producer's
@@ -187,10 +205,13 @@ class SchedulerStateSnapshot(BaseModel):
     model_config = _RECORD_CONFIG
 
     skip_counts: Mapping[str, int] = Field(default_factory=dict)
+    passed_over_counts: Mapping[str, int] = Field(default_factory=dict)
     parks: Mapping[str, ParkRecord] = Field(default_factory=dict)
     park_stacks: Mapping[str, tuple[Mapping[str, Any], ...]] = Field(default_factory=dict)
     pin_reservations: Mapping[str, ParkRecord] = Field(default_factory=dict)
     effective_priorities: Mapping[str, str] = Field(default_factory=dict)
+    pin_orders: Mapping[str, StrictInt] = Field(default_factory=dict)
+    base_tiers: Mapping[str, str] = Field(default_factory=dict)
     pin_queue: tuple[PinQueueEntry, ...] = ()
     start_first_queue: tuple[StartFirstEntry, ...] = ()
     overrides: Mapping[str, OverrideRecord] = Field(default_factory=dict)

@@ -21,11 +21,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _usage_gate_test_helpers import SCOPE, make_gate
+from _usage_gate_test_helpers import SCOPE, cap_banner, cap_result, make_gate, observed_reset
 
 from shared.account_state import AccountPhase
 from shared.cost_store import CostStore
-from shared.invocation_outcome import CapHit
+from shared.testing import observe_alone
 from shared.usage_gate import InvokeSlot, UsageGate
 
 pytestmark = pytest.mark.medium
@@ -53,14 +53,6 @@ def _of(rows: list[dict], event_type: str, account: str | None = None) -> list[d
     ]
 
 
-def _report_on(gate: UsageGate, name: str, outcome: CapHit) -> None:
-    """Lease exactly *name* and report *outcome* through its slot."""
-    others = [a.name for a in gate._accounts if a.name != name]
-    lease = gate.try_lease(exclude=others)
-    assert lease is not None and lease.name == name
-    InvokeSlot(gate, lease).report(outcome)
-
-
 def _account(gate: UsageGate, name: str):
     return next(a for a in gate._accounts if a.name == name)
 
@@ -72,37 +64,36 @@ class TestOneCapEventWriterAndItsResumedDual:
         async with CostStore(tmp_path / 'runs.db') as store:
             gate = make_gate(['a', 'b', 'c', 'd'], cost_store=store, scoped_cap_models=[MODEL])
             try:
+                # A second caller's lease on a, taken while a is still open:
+                # its attempt ends after step 1 has capped a.
+                late_on_a = gate.try_lease(exclude=['b', 'c', 'd'])
+                assert late_on_a is not None and late_on_a.name == 'a'
+
                 # 1. an unscoped cap on a, through the slot.
-                r1 = datetime.now(UTC) + timedelta(hours=1)
                 async with gate.invoke_slot() as slot:
                     assert slot.account_name == 'a'
-                    slot.report(CapHit(resets_at=r1, reason='You hit your limit (R1)'))
+                    r1 = observed_reset(slot.observe(cap_result(cap_banner(timedelta(hours=1)))))
                 assert _account(gate, 'a').phase is AccountPhase.CAPPED
 
                 # 2. a repeat detection on the CAPPED a moves its reset only.
-                assert gate.detect_cap_hit(
-                    "You've hit your usage limit. Your limit resets in 5h.", '',
-                    oauth_token='fake-token-a',
-                )
+                InvokeSlot(gate, late_on_a).observe(cap_result(cap_banner(timedelta(hours=5))))
                 r2 = _account(gate, 'a').resets_at
                 assert r2 is not None and r2 - r1 > timedelta(hours=3)
 
                 # 3. a scoped cap on b leaves b's phase alone.
                 async with gate.invoke_slot(model=MODEL) as slot:
                     assert slot.account_name == 'b'
-                    slot.report(CapHit(resets_at=None, reason='scoped limit'))
+                    slot.observe(cap_result(cap_banner()))
                 assert _account(gate, 'b').phase is AccountPhase.AVAILABLE
 
                 # 4. c leaves CAPPED by the clock.
-                _report_on(gate, 'c', CapHit(
-                    resets_at=datetime.now(UTC) + timedelta(hours=1), reason='c limit',
-                ))
+                observe_alone(gate, 'c', cap_result(cap_banner(timedelta(hours=1))))
                 _account(gate, 'c').resets_at = datetime.now(UTC) - timedelta(seconds=1)
                 assert await gate._refresh_capped_accounts() is True
                 assert _account(gate, 'c').phase is AccountPhase.PROBING
 
                 # 5. d (reset unknown) and a leave CAPPED by SIGHUP.
-                _report_on(gate, 'd', CapHit(resets_at=None, reason='d limit'))
+                observe_alone(gate, 'd', cap_result(cap_banner()))
                 with patch('shared.usage_gate.load_dotenv'):
                     await gate._on_sighup_async()
                 assert _account(gate, 'a').phase is AccountPhase.AVAILABLE
@@ -140,7 +131,7 @@ class TestOneCapEventWriterAndItsResumedDual:
         async with CostStore(tmp_path / 'runs.db') as store:
             gate = make_gate(['a'], cost_store=store)
             try:
-                _report_on(gate, 'a', CapHit(resets_at=None, reason='a limit'))
+                observe_alone(gate, 'a', cap_result(cap_banner()))
                 acct = _account(gate, 'a')
                 # make_gate's wait_for_reset=False starts no loop of its own;
                 # drive one to a confirmed probe from a reset already passed.

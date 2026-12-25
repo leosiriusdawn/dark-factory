@@ -23,10 +23,13 @@ from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    LocatedPytestConfig,
+    NoPytestConfig,
+    PytestConfigLookup,
     _module_scope_statements,
     addopts_tokens,
     deselecting_expression_for_targets,
-    locate_pytest_config,
+    lookup_pytest_config,
 )
 from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
 from orchestrator.verify_artifact_consumers import (
@@ -50,6 +53,7 @@ from orchestrator.verify_cmd import (
     strip_cwd,
 )
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_exclusion import LeftOut, exclude
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
@@ -183,12 +187,13 @@ def _is_test_file(path: str) -> bool:
 
 
 class ScopeKind(StrEnum):
-    """The four outcomes ``derive_verify_plan`` can assign a (module, tool) slot."""
+    """The five outcomes ``derive_verify_plan`` can assign a (module, tool) slot."""
 
     FULL_SUITE = 'full_suite'
     FILE_SCOPED = 'file_scoped'
     SKIPPED = 'skipped'
     TRIVIAL = 'trivial'
+    SCHEDULED = 'scheduled'
 
 
 def _verify_cmd_to_dict(cmd: VerifyCmd) -> dict:
@@ -282,7 +287,14 @@ class PlannedRun:
     pinned by tests for the reason above. It is provenance, so
     ``verify_evidence.plan_hash`` ignores it like ``reason``.
     ``widened_to_full_suite`` is the one way to unscope a run, and it clears
-    both ``scoped_targets`` and ``kept_by``.
+    ``scoped_targets``, ``kept_by`` and both exclusion fields below.
+
+    ``excluded_targets`` are the repo-relative files the run's command leaves
+    out with ``--ignore``, and ``trimmed_exclusions`` how many left-out files
+    were dropped so the command fits one argument; both empty unless SCHEDULED.
+    A rewrite away from SCHEDULED (``widened_to_full_suite``,
+    ``PytestSlotRewrite.applied_to``) clears them; its caller supplies the
+    rewritten ``cmd``, as verify.py::_executed_fallback_plan does.
     """
 
     module_prefix: str
@@ -291,10 +303,12 @@ class PlannedRun:
     reason: str
     scoped_targets: tuple[str, ...] = ()
     kept_by: tuple[tuple[str, SelectionReason], ...] = ()
+    excluded_targets: tuple[str, ...] = ()
+    trimmed_exclusions: int = 0
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — see ``_verify_cmd_to_dict``."""
-        return {
+        record = {
             'module_prefix': self.module_prefix,
             'cmd': _verify_cmd_to_dict(self.cmd) if self.cmd is not None else None,
             'scope_kind': str(self.scope_kind),
@@ -302,10 +316,17 @@ class PlannedRun:
             'scoped_targets': list(self.scoped_targets),
             'kept_by': [[target, str(reason)] for target, reason in self.kept_by],
         }
+        if self.scope_kind is ScopeKind.SCHEDULED:
+            record['excluded_targets'] = list(self.excluded_targets)
+            record['trimmed_exclusions'] = self.trimmed_exclusions
+        return record
 
     def widened_to_full_suite(self, reason: str) -> PlannedRun:
         """This run unscoped to its full suite, so it names and keeps no targets."""
-        return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
+        return replace(
+            self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=(),
+            excluded_targets=(), trimmed_exclusions=0,
+        )
 
 
 _PYTEST_REASON_PREFIX = 'pytest:'
@@ -334,7 +355,7 @@ class PytestSlotRewrite:
             return run.widened_to_full_suite(self.reason)
         return replace(
             run, scope_kind=ScopeKind.FILE_SCOPED, reason=self.reason,
-            scoped_targets=self.scoped_targets, kept_by=self.kept_by,
+            scoped_targets=self.scoped_targets, kept_by=self.kept_by, excluded_targets=(), trimmed_exclusions=0,
         )
 
 
@@ -610,7 +631,16 @@ def pytest_config_path_for_command(
     cmd: VerifyCmd,
     worktree_reader: Callable[[str], str | None],
 ) -> str | None:
-    """The worktree-relative config file pytest reads for *cmd*, else None.
+    """The path projection of :func:`pytest_config_lookup_for_command`: the config's path, else None."""
+    found = pytest_config_lookup_for_command(cmd, worktree_reader)
+    return found.path if isinstance(found, LocatedPytestConfig) else None
+
+
+def pytest_config_lookup_for_command(
+    cmd: VerifyCmd,
+    worktree_reader: Callable[[str], str | None],
+) -> PytestConfigLookup:
+    """The worktree-relative config file pytest reads for *cmd*, as a structured outcome.
 
     THE one answer to "where is the ini file", shared by the marker-deselection
     probe (:func:`deselecting_expression_for_command`) and the serial-recovery
@@ -636,10 +666,12 @@ def pytest_config_path_for_command(
     the root's.
 
     BOUNDED at the reader's root: the walk never looks above it, so any config
-    it finds is the same one pytest finds first, and finding none refuses —
-    correct-or-None (``pytest_markers.py::locate_pytest_config``).
+    it finds is the same one pytest finds first, and the walk's other outcomes
+    (NONE_IN_TREE, MALFORMED) say why it found none
+    (``pytest_markers.py::lookup_pytest_config``).
 
-    REFUSES rather than guesses, each fail-safe for every consumer:
+    Answers ``NoPytestConfig.REFUSED`` rather than guesses, without a read,
+    each fail-safe for every consumer:
 
     1. a *cmd* that is not PYTEST at all (``npm test``, a shell script): a
        pyproject's ``addopts`` describe a suite this command never invokes;
@@ -652,19 +684,19 @@ def pytest_config_path_for_command(
     4. a target or cwd that is absolute or escapes the reader's root.
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
-        return None
+        return NoPytestConfig.REFUSED
     if any(names_a_config_file(flag) for flag in cmd.base_flags):
-        return None
+        return NoPytestConfig.REFUSED
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)
     if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
-        return None
+        return NoPytestConfig.REFUSED
     start_dirs = [
         posixpath.dirname(path) if worktree_reader(path) is not None else path
         for path in paths
     ]
     start = posixpath.commonpath(start_dirs) if start_dirs else cwd
-    return locate_pytest_config(start, worktree_reader)
+    return lookup_pytest_config(start, worktree_reader)
 
 
 def _governing_pyproject(
@@ -1374,6 +1406,7 @@ def with_demanded_modules(
 def _derive_full_suite_runs(
     mc: ModuleConfig,
     role: Literal['merge', 'task'] = 'merge',
+    selection: LeftOut | None = None,
 ) -> list[PlannedRun]:
     """One ModuleConfig's PlannedRuns under the broad ``merge_verify_breadth='full'``
     gate (λ, task 2589, R1).
@@ -1395,7 +1428,9 @@ def _derive_full_suite_runs(
         ('pytest', 'test_command'),
     ):
         cmd_str: str | None = getattr(mc, attr)
-        if cmd_str:
+        if cmd_str and tool_word == 'pytest' and selection is not None:
+            runs.append(_scheduled_pytest_run(mc, cmd_str, role, selection))
+        elif cmd_str:
             runs.append(PlannedRun(
                 mc.prefix, parse_config_command(cmd_str), ScopeKind.FULL_SUITE,
                 f'{tool_word}: {role} role, full breadth — registered-module full suite',
@@ -1405,6 +1440,20 @@ def _derive_full_suite_runs(
                 mc.prefix, None, ScopeKind.SKIPPED, f'{tool_word}: no {attr} configured',
             ))
     return runs
+
+
+def _scheduled_pytest_run(
+    mc: ModuleConfig, cmd_str: str, role: Literal['merge', 'task'], selection: LeftOut,
+) -> PlannedRun:
+    """*mc*'s full-breadth pytest run leaving out *selection*'s files it collects."""
+    exclusion = exclude(parse_config_command(cmd_str), _collection_roots(mc), selection)
+    trimmed = f', {exclusion.trimmed} dropped to fit one argument' if exclusion.trimmed else ''
+    return PlannedRun(
+        mc.prefix, exclusion.cmd, ScopeKind.SCHEDULED,
+        f'pytest: {role} role, full breadth — registered-module suite with '
+        f'{len(exclusion.excluded)} scheduled file(s) left out{trimmed}',
+        excluded_targets=exclusion.excluded, trimmed_exclusions=exclusion.trimmed,
+    )
 
 
 # THE fallback module prefix: the no-module_configs branch here,
@@ -2198,6 +2247,7 @@ def derive_verify_plan(
     list_py_under: Callable[[str], list[str]] | None = None,
     fallback_test_floor: bool = True,
     screen: TaskScreen | None = None,
+    selection: LeftOut | None = None,
 ) -> VerifyPlan:
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
@@ -2286,6 +2336,10 @@ def derive_verify_plan(
     plan, never a failing run, and so is a runnable check whose module
     *module_configs* lacks. When the predicate is False the plan carries no
     screen, whatever *screen* was passed.
+
+    With a *selection*, the full-breadth merge plan's pytest runs become
+    SCHEDULED, leaving out the selection's files with ``--ignore``; it
+    reshapes nothing else.
     """
     present = {mc.prefix for mc in module_configs}
     if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
@@ -2320,7 +2374,7 @@ def derive_verify_plan(
         )
         for mc in module_configs:
             if merge_full:
-                runs.extend(_derive_full_suite_runs(mc, role))
+                runs.extend(_derive_full_suite_runs(mc, role, selection))
             else:
                 module_runs = _derive_module_runs(
                     mc, existing_files, worktree_reader, role=role,

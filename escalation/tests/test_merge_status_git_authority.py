@@ -156,7 +156,6 @@ def _stub_harness(
     """
     harness = types.SimpleNamespace(
         _merge_worker=None,
-        _terminal_retention=None,
         git_ops=git_ops,
     )
     if faulty_read_task is not None:
@@ -334,7 +333,7 @@ class TestMergeStatusGitAuthority:
         """When branch ref is gone (tip=None), find_merge_marker finds the merge commit.
 
         This is the canonical 4352 lost-record shape: task merged to main,
-        branch+worktree deleted, retention ring/event store record lost —
+        branch+worktree deleted, event store record lost —
         but the merge commit is findable on main via git log.
 
         Verifies:
@@ -476,7 +475,6 @@ class TestMergeStatusGitAuthority:
         )
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=stub_git,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -497,7 +495,6 @@ class TestMergeStatusGitAuthority:
         # Harness with NO git_ops attribute at all
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         config = OrchestratorConfig(
@@ -1155,10 +1152,9 @@ class TestMergeStatusGitAuthorityIntegration:
         )
         assert rc != 0, f'Branch should be gone (non-zero rc) but rc={rc}, sha={sha_out!r}'
 
-        # --- Step 4: server with NO event_store (ring/event-store miss) ---
+        # --- Step 4: server with NO event_store (event-store miss) ---
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -1386,7 +1382,6 @@ class TestMergeStatusGitAuthorityIntegration:
         # --- Step 5: server with NO event_store ---
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -1485,7 +1480,6 @@ class TestMergeStatusGitAuthorityIntegration:
 
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -1595,6 +1589,41 @@ class TestMergeStatusGitAuthorityIntegration:
 
         assert result.get('state') == 'no_record', f'got: {result}'
         assert result.get('reason') == MergeReason.landing_unattributable, f'got: {result}'
+
+    @pytest.mark.usefixtures('fresh_landing_tally')
+    @pytest.mark.parametrize('delete_ref', [False, True], ids=['retained', 'deleted'])
+    async def test_a_landed_prd_branch_answers_done_by_branch(
+        self, tmp_path: Path, delete_ref: bool,
+    ) -> None:
+        """A branch outside ``task/`` is probed by its own name (task 7657).
+
+        ``prd/foo`` merged ``--no-ff`` leaves ``Merge prd/foo into main``;
+        before the key was resolved against the live refs, the tier probed
+        ``task/prd/foo`` and answered ``never_submitted``.
+        """
+        repo = tmp_path / 'repo'
+        new_repo(repo)
+        landing_git(repo, 'checkout', '-b', 'prd/foo')
+        (repo / 'prd.md').write_text('the prd\n')
+        landing_git(repo, 'add', 'prd.md')
+        landing_git(repo, 'commit', '-m', 'docs: add the prd')
+        landing_git(repo, 'checkout', 'main')
+        landing_git(repo, 'merge', '--no-ff', '-m', 'Merge prd/foo into main', 'prd/foo')
+        merge_sha = landing_git(repo, 'rev-parse', 'main')
+        if delete_ref:
+            landing_git(repo, 'branch', '-D', 'prd/foo')
+        config = _make_config(repo)
+        server = create_server(
+            EscalationQueue(tmp_path / 'esc'),
+            harness=_stub_harness(GitOps(config.git, repo)), orch_config=config,
+        )
+
+        result = await call_merge_status(server, branch='prd/foo')
+
+        assert result.get('state') == 'done', f'got: {result}'
+        assert result.get('kind') == 'found_on_main', f'got: {result}'
+        assert result.get('source') == 'git', f'got: {result}'
+        assert result.get('merge_sha') == merge_sha, f'got: {result}'
 
 
 # ---------------------------------------------------------------------------

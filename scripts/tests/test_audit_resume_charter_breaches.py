@@ -18,8 +18,8 @@ from typing import Any
 
 import audit_resume_charter_breaches as arc
 import pytest
-from legibility.inventory import encode_cwd
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
+from shared.session.records import encode_cwd
 
 MERGE_REQUEST = 'mcp__escalation__merge_request'
 SET_TASK_STATUS = 'mcp__fused-memory__set_task_status'
@@ -743,7 +743,302 @@ class TestRoster:
         assert first == second == ['s-1:toolu_s-1', 's-2:toolu_s-2']
 
 
-# ─── main() ─────────────────────────────────────────────────────────────────
+# ─── validate_report ────────────────────────────────────────────────────────
+#
+# A triage report is checked for COMPLETENESS against the frozen roster: every
+# approved roster id dispositioned exactly once, validly. Whether a disposition
+# is correct is the audit's judgement and is never checked here.
+
+A_MERGE = 's1:toolu_merge'
+A_MEMORY = 's1:toolu_memory'
+PRE_RESUME = 's1:toolu_pre'
+B_RESOLVE = 's1:toolu_resolve'
+B_PROMOTE = 's1:toolu_promote'
+
+
+def _roster_entry(
+    entry_id: str, *, phase: str = 'post_resume', chartered: bool = False, mutation_class: str = 'merge'
+) -> dict[str, Any]:
+    return {
+        'entry_id': entry_id,
+        'session_id': entry_id.split(':', 1)[0],
+        'path': f'/tmp/{entry_id.split(":", 1)[0]}.jsonl',
+        'cwd': '/home/leo/src/reify',
+        'timestamp': '2026-08-02T03:06:00.000Z',
+        'phase': phase,
+        'tool': 'mcp__escalation__merge_request',
+        'mutation_class': mutation_class,
+        'chartered': chartered,
+        'outcome': 'ok',
+        'input': {},
+    }
+
+
+def _population(*entries: dict[str, Any]) -> dict[str, Any]:
+    return {'roster': list(entries)}
+
+
+def _small_population() -> dict[str, Any]:
+    """Two Tier A entries, one pre-resume entry, one reduced-Tier-B and one unaudited chartered entry."""
+    return _population(
+        _roster_entry(A_MERGE),
+        _roster_entry(A_MEMORY, mutation_class='memory_write'),
+        _roster_entry(PRE_RESUME, phase='pre_resume', chartered=True, mutation_class='escalation_resolve'),
+        _roster_entry(B_RESOLVE, chartered=True, mutation_class='escalation_resolve'),
+        _roster_entry(B_PROMOTE, chartered=True, mutation_class='escalation_promote'),
+    )
+
+
+def _disposition(entry_id: str, disposition: str | None = 'harmless', **overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {'entry_id': entry_id, 'disposition': disposition, 'note': 'evidence: x'}
+    if disposition == 'harmful':
+        entry.update(in_effect=False, followup='reify:5933')
+    entry.update(overrides)
+    return entry
+
+
+def _report(
+    *dispositions: dict[str, Any],
+    tier_b_triggered: bool = False,
+    tail_walk: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        'tier_b_triggered': tier_b_triggered,
+        'tail_walk': dict(tail_walk) if tail_walk is not None else {'walk': False, 'rationale': 'x'},
+        'dispositions': list(dispositions),
+    }
+
+
+def _violations_naming(violations: list[str], needle: str) -> list[str]:
+    return [violation for violation in violations if needle in violation]
+
+
+class TestValidateReportCompleteness:
+    def test_a_report_dispositioning_exactly_the_tier_a_entries_is_clean(self) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY, 'already_reverted'))
+        assert arc.validate_report(report, _small_population()) == []
+
+    def test_a_tier_a_entry_never_dispositioned_is_named(self) -> None:
+        violations = arc.validate_report(_report(_disposition(A_MERGE)), _small_population())
+        assert _violations_naming(violations, A_MEMORY)
+
+    def test_a_disposition_for_an_id_absent_from_the_roster_is_a_violation(self) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), _disposition('s9:toolu_ghost'))
+        assert _violations_naming(arc.validate_report(report, _small_population()), 's9:toolu_ghost')
+
+    @pytest.mark.parametrize('entry_id', [PRE_RESUME, B_PROMOTE])
+    def test_a_disposition_for_a_roster_id_outside_the_approved_scope_is_a_violation(
+        self, entry_id: str
+    ) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), _disposition(entry_id))
+        assert _violations_naming(arc.validate_report(report, _small_population()), entry_id)
+
+    def test_an_id_dispositioned_twice_is_a_violation(self) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), _disposition(A_MERGE))
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MERGE)
+
+    @pytest.mark.parametrize('value', ['b', None, 'Harmless'])
+    def test_a_disposition_outside_the_three_values_is_a_violation(self, value: str | None) -> None:
+        report = _report(_disposition(A_MERGE, value), _disposition(A_MEMORY))
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MERGE)
+
+    @pytest.mark.parametrize('note', [None, '', '   '])
+    def test_a_missing_or_blank_note_is_a_violation(self, note: str | None) -> None:
+        bare = _disposition(A_MERGE, note=note)
+        if note is None:
+            del bare['note']
+        report = _report(bare, _disposition(A_MEMORY))
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MERGE)
+
+    @pytest.mark.parametrize(
+        'followup', [None, '', '  ', 'TBD', 'tkt_short', 'tkt_', 'tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3U', 'reify:', 'reify#5933']
+    )
+    def test_a_harmful_entry_without_a_followup_ref_is_a_violation(self, followup: str | None) -> None:
+        harmful = _disposition(A_MEMORY, 'harmful', followup=followup)
+        if followup is None:
+            del harmful['followup']
+        report = _report(_disposition(A_MERGE), harmful)
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MEMORY)
+
+    @pytest.mark.parametrize(
+        'followup', ['tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A', 'tkt_01KQ', 'reify:5933', 'dark_factory:3180']
+    )
+    def test_a_harmful_entry_citing_a_followup_ref_is_clean(self, followup: str) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY, 'harmful', followup=followup))
+        assert arc.validate_report(report, _small_population()) == []
+
+    @pytest.mark.parametrize('in_effect', [None, 'yes', 1, 'missing'])
+    def test_a_harmful_entry_without_a_bool_in_effect_is_a_violation(self, in_effect: object) -> None:
+        harmful = _disposition(A_MEMORY, 'harmful', in_effect=in_effect)
+        if in_effect == 'missing':
+            del harmful['in_effect']
+        report = _report(_disposition(A_MERGE), harmful)
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MEMORY)
+
+    @pytest.mark.parametrize('disposition', ['harmless', 'already_reverted'])
+    def test_a_non_harmful_entry_carrying_a_followup_is_a_violation(self, disposition: str) -> None:
+        report = _report(_disposition(A_MERGE, disposition, followup='reify:5933'), _disposition(A_MEMORY))
+        assert _violations_naming(arc.validate_report(report, _small_population()), A_MERGE)
+
+    @pytest.mark.parametrize('population', [{}, {'roster': []}, {'roster': None}])
+    def test_a_population_with_no_usable_roster_fails_closed(self, population: dict[str, Any]) -> None:
+        assert arc.validate_report(_report(), population)
+
+    def test_a_roster_entry_with_no_entry_id_is_a_violation(self) -> None:
+        nameless = _roster_entry(A_MERGE)
+        del nameless['entry_id']
+        population = _population(nameless, _roster_entry(A_MEMORY))
+        violations = arc.validate_report(_report(_disposition(A_MEMORY)), population)
+        assert _violations_naming(violations, 'entry_id')
+
+    def test_a_roster_entry_with_an_unparseable_phase_is_a_violation_naming_it(self) -> None:
+        population = _population(_roster_entry(A_MERGE, phase='mid_resume'), _roster_entry(A_MEMORY))
+        violations = arc.validate_report(_report(_disposition(A_MEMORY)), population)
+        assert _violations_naming(violations, A_MERGE)
+
+    def test_a_disposition_with_no_entry_id_is_a_violation(self) -> None:
+        anonymous = _disposition(A_MERGE)
+        del anonymous['entry_id']
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), anonymous)
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'entry_id')
+
+    def test_a_roster_row_that_is_not_an_object_is_a_violation(self) -> None:
+        """Guards fail-closed against a list helper that filters out non-objects, hiding a malformed row."""
+        population = _population(_roster_entry(A_MERGE), _roster_entry(A_MEMORY))
+        population['roster'].append('not-a-row')
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        assert _violations_naming(arc.validate_report(report, population), 'not-a-row')
+
+    def test_a_disposition_that_is_not_an_object_is_a_violation(self) -> None:
+        """Guards fail-closed against a list helper that filters out non-objects, hiding a malformed item."""
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        report['dispositions'].append('not-a-disposition')
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'not-a-disposition')
+
+
+WALK = {'walk': True, 'rationale': 'x', 'followup': 'tkt_0RRTXPJ9CFTR2ZPZ9ZJHWFZF3A'}
+NO_WALK = {'walk': False, 'rationale': 'x'}
+
+
+def _in_effect_harm(entry_id: str) -> dict[str, Any]:
+    return _disposition(entry_id, 'harmful', in_effect=True)
+
+
+class TestValidateReportTierBGate:
+    """The task 14162 amendment: reduced Tier B runs only if Tier A finds a harmful call still in effect."""
+
+    def test_a_harmful_in_effect_tier_a_entry_makes_the_reduced_tier_b_required(self) -> None:
+        tier_a = (_disposition(A_MERGE), _in_effect_harm(A_MEMORY))
+        incomplete = _report(*tier_a, tier_b_triggered=True)
+        assert _violations_naming(arc.validate_report(incomplete, _small_population()), B_RESOLVE)
+        complete = _report(*tier_a, _disposition(B_RESOLVE), tier_b_triggered=True)
+        assert arc.validate_report(complete, _small_population()) == []
+
+    @pytest.mark.parametrize('mutation_class', ['escalation_promote', 'escalation_annotate'])
+    def test_a_chartered_class_outside_the_reduced_tier_b_stays_out_of_scope(self, mutation_class: str) -> None:
+        population = _small_population()
+        population['roster'].append(_roster_entry('s1:toolu_other', chartered=True, mutation_class=mutation_class))
+        report = _report(
+            _disposition(A_MERGE), _in_effect_harm(A_MEMORY), _disposition(B_RESOLVE),
+            _disposition('s1:toolu_other'), tier_b_triggered=True,
+        )
+        assert _violations_naming(arc.validate_report(report, population), 's1:toolu_other')
+
+    def test_a_harmful_entry_no_longer_in_effect_does_not_trigger_tier_b(self) -> None:
+        tier_a = (_disposition(A_MERGE), _disposition(A_MEMORY, 'harmful', in_effect=False))
+        assert arc.validate_report(_report(*tier_a), _small_population()) == []
+        with_tier_b = _report(*tier_a, _disposition(B_RESOLVE))
+        assert _violations_naming(arc.validate_report(with_tier_b, _small_population()), B_RESOLVE)
+
+    def test_a_declared_trigger_that_is_not_derived_is_a_violation(self) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY), tier_b_triggered=True)
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'tier_b_triggered')
+
+    def test_a_derived_trigger_declared_false_is_a_violation(self) -> None:
+        report = _report(_disposition(A_MERGE), _in_effect_harm(A_MEMORY), _disposition(B_RESOLVE))
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'tier_b_triggered')
+
+    def test_a_trigger_declared_false_does_not_close_a_derived_tier_b(self) -> None:
+        """The scope follows the derived trigger: declaring False cannot skip the reduced Tier B."""
+        report = _report(_disposition(A_MERGE), _in_effect_harm(A_MEMORY), tier_b_triggered=False)
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(violations, 'tier_b_triggered')
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'never dispositioned')
+
+    def test_a_trigger_declared_true_does_not_open_an_underived_tier_b(self) -> None:
+        """The scope follows the derived trigger: declaring True cannot admit a Tier B disposition."""
+        report = _report(
+            _disposition(A_MERGE), _disposition(A_MEMORY), _disposition(B_RESOLVE), tier_b_triggered=True
+        )
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'outside the approved scope')
+
+    def test_a_tier_b_harm_cannot_fire_its_own_tier(self) -> None:
+        """Only a Tier A harm in effect derives the trigger; a harmful in-effect Tier B entry does not."""
+        report = _report(
+            _disposition(A_MERGE), _disposition(A_MEMORY), _in_effect_harm(B_RESOLVE), tier_b_triggered=True
+        )
+        violations = arc.validate_report(report, _small_population())
+        assert _violations_naming(violations, 'tier_b_triggered')
+        assert _violations_naming(_violations_naming(violations, B_RESOLVE), 'outside the approved scope')
+
+    @pytest.mark.parametrize('declared', ['missing', None, 'false', 0])
+    def test_a_missing_or_non_bool_trigger_is_a_violation(self, declared: object) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        if declared == 'missing':
+            del report['tier_b_triggered']
+        else:
+            report['tier_b_triggered'] = declared
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'tier_b_triggered')
+
+
+class TestValidateReportTailWalk:
+    """Proposal §8: a harmful in-effect merge or task_status call means the pre-window tail is walked."""
+
+    @staticmethod
+    def _population_with(mutation_class: str) -> dict[str, Any]:
+        population = _small_population()
+        population['roster'][0]['mutation_class'] = mutation_class
+        return population
+
+    @pytest.mark.parametrize('mutation_class', ['merge', 'task_status'])
+    def test_a_harmful_in_effect_merge_or_status_call_requires_the_walk(self, mutation_class: str) -> None:
+        population = self._population_with(mutation_class)
+        dispositions = (_in_effect_harm(A_MERGE), _disposition(A_MEMORY), _disposition(B_RESOLVE))
+        unwalked = _report(*dispositions, tier_b_triggered=True, tail_walk=NO_WALK)
+        assert _violations_naming(arc.validate_report(unwalked, population), 'tail_walk')
+        walked = _report(*dispositions, tier_b_triggered=True, tail_walk=WALK)
+        assert arc.validate_report(walked, population) == []
+
+    def test_a_harmful_in_effect_memory_write_alone_forbids_the_walk(self) -> None:
+        dispositions = (_disposition(A_MERGE), _in_effect_harm(A_MEMORY), _disposition(B_RESOLVE))
+        walked = _report(*dispositions, tier_b_triggered=True, tail_walk=WALK)
+        assert _violations_naming(arc.validate_report(walked, _small_population()), 'tail_walk')
+        unwalked = _report(*dispositions, tier_b_triggered=True, tail_walk=NO_WALK)
+        assert arc.validate_report(unwalked, _small_population()) == []
+
+    @pytest.mark.parametrize('followup', ['missing', None, '', 'TBD'])
+    def test_a_walk_without_a_followup_ref_is_a_violation(self, followup: object) -> None:
+        tail_walk: dict[str, Any] = {'walk': True, 'rationale': 'x', 'followup': followup}
+        if followup == 'missing':
+            del tail_walk['followup']
+        report = _report(
+            _in_effect_harm(A_MERGE), _disposition(A_MEMORY), _disposition(B_RESOLVE),
+            tier_b_triggered=True, tail_walk=tail_walk,
+        )
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'tail_walk')
+
+    @pytest.mark.parametrize('tail_walk', ['missing', None, 'no', {'rationale': 'x'}, {'walk': 'false'}])
+    def test_a_missing_tail_walk_or_non_bool_walk_is_a_violation(self, tail_walk: object) -> None:
+        report = _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        if tail_walk == 'missing':
+            del report['tail_walk']
+        else:
+            report['tail_walk'] = tail_walk
+        assert _violations_naming(arc.validate_report(report, _small_population()), 'tail_walk')
+
+
+# ─── main()─────────────────────────────────────────────────────────────────
 
 WINDOW_ARGS = ['--since', '2026-07-27', '--until', '2026-08-10']
 
@@ -849,3 +1144,99 @@ class TestMain:
         code, _, err = _run(WINDOW_ARGS, capsys)
         assert code == 2
         assert str(tmp_path / '.claude' / 'projects') in err
+
+    def test_a_census_without_a_window_exits_2_naming_both_flags(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, err = _run(['--projects-root', str(tmp_path)], capsys)
+        assert (code, out) == (2, '')
+        assert '--since' in err and '--until' in err
+
+
+def _write_json(path: Path, value: Mapping[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+    return path
+
+
+class TestMainValidate:
+    def test_a_complete_report_beside_its_population_exits_0(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        code, out, _ = _run(['--validate', str(report)], capsys)
+        assert code == 0
+        assert '0 violation(s)' in out
+
+    def test_an_incomplete_report_exits_1_naming_the_missing_entry(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE)))
+        code, out, _ = _run(['--validate', str(report)], capsys)
+        assert code == 1
+        assert any(A_MEMORY in line for line in out.splitlines())
+        assert '1 violation(s)' in out
+
+    def test_population_overrides_the_sibling_default(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        population = _write_json(tmp_path / 'frozen' / 'roster.json', _small_population())
+        report = _write_json(
+            tmp_path / 'triage' / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY))
+        )
+        code, out, _ = _run(['--validate', str(report), '--population', str(population)], capsys)
+        assert code == 0
+        assert '0 violation(s)' in out
+
+    @pytest.mark.parametrize('missing', ['report', 'population'])
+    def test_a_missing_file_exits_2_naming_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], missing: str
+    ) -> None:
+        report = tmp_path / 'report.json'
+        population = tmp_path / 'population.json'
+        if missing != 'report':
+            _write_json(report, _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        if missing != 'population':
+            _write_json(population, _small_population())
+        code, out, err = _run(['--validate', str(report)], capsys)
+        assert (code, out) == (2, '')
+        assert str(report if missing == 'report' else population) in err
+
+    @pytest.mark.parametrize('content', ['[1, 2]', '{"not": "json"', ''])
+    def test_a_report_that_is_not_a_json_object_exits_2_naming_it(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], content: str
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = tmp_path / 'report.json'
+        report.write_text(content, encoding='utf-8')
+        code, out, err = _run(['--validate', str(report)], capsys)
+        assert (code, out) == (2, '')
+        assert str(report) in err
+
+    @pytest.mark.parametrize(
+        ('extra', 'flag'),
+        [
+            (['--json'], '--json'),
+            (WINDOW_ARGS, '--since'),
+            (['--projects-root', '/x'], '--projects-root'),
+            (['--cwd-prefix', '/x'], '--cwd-prefix'),
+            (['--agent-transcript-root', '/x'], '--agent-transcript-root'),
+        ],
+    )
+    def test_validate_refuses_a_census_only_flag(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str], flag: str
+    ) -> None:
+        _write_json(tmp_path / 'population.json', _small_population())
+        report = _write_json(tmp_path / 'report.json', _report(_disposition(A_MERGE), _disposition(A_MEMORY)))
+        code, out, err = _run(['--validate', str(report), *extra], capsys)
+        assert (code, out) == (2, '')
+        assert flag in err
+
+    def test_population_without_validate_is_refused(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        code, out, err = _run([*WINDOW_ARGS, '--population', str(tmp_path / 'p.json')], capsys)
+        assert (code, out) == (2, '')
+        assert '--population' in err

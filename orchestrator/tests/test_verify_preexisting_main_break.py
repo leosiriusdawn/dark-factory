@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from pathlib import Path
-from typing import Literal
-from unittest.mock import AsyncMock, patch
+from typing import Any, Literal
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
 
 from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.flake_ledger import FlakeVerdict
+from orchestrator.git_ops import EphemeralWorktreeError, GitOps, WorktreeKind
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
@@ -353,6 +355,106 @@ class TestVerifyFailureIsPreexistingLifecycle:
 
 
 # ---------------------------------------------------------------------------
+# The typed probe tells a dropped probe from an answer (review:12427:62f66a42cf8f)
+# ---------------------------------------------------------------------------
+
+
+def _main_sha_raises() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(side_effect=RuntimeError('main sha unreadable'))}
+
+
+def _main_sha_empty() -> dict[str, Any]:
+    return {'get_main_sha': AsyncMock(return_value='')}
+
+
+def _probe_worktree_unavailable() -> dict[str, Any]:
+    return {'ephemeral_worktree': MagicMock(side_effect=EphemeralWorktreeError('worktree add failed'))}
+
+
+async def _raising_verify(*args, **kwargs) -> VerifyResult:
+    raise RuntimeError('simulated probe crash')
+
+
+class TestMainProbeVerdictTellsADropFromAnAnswer:
+    """``main_probe_verdict`` answers PREEXISTING, NOT_MAIN or DROPPED; the (bool, sha) wrapper is unchanged."""
+
+    def _git_ops(self, config: OrchestratorConfig) -> GitOps:
+        git_ops = GitOps(config.git, config.project_root)
+        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        return git_ops
+
+    def _ask(
+        self, tmp_path: Path, failing: VerifyResult, *, drop=None, main_verify=None,
+    ) -> tuple[MainProbeVerdict, tuple[bool, str]]:
+        config = _make_config(tmp_path)
+        worktree = tmp_path / 'task-wt'
+        worktree.mkdir(exist_ok=True)
+        git_ops = self._git_ops(config)
+        overrides: dict[str, Any] = {'get_main_sha': AsyncMock(return_value=MAIN_SHA)}
+        if drop is not None:
+            overrides.update(drop())
+
+        async def _fake_run(cmd, **kwargs):
+            return (0, '', '')
+
+        async def ask() -> tuple[MainProbeVerdict, tuple[bool, str]]:
+            args = (worktree, config, [], ['src/foo.tsx'], failing, git_ops)
+            verdict = await verify_module.main_probe_verdict(*args, role='task')
+            pair = await verify_module.verify_failure_is_preexisting_on_main(*args, role='task')
+            return verdict, pair
+
+        with (
+            patch.object(
+                verify_module, 'run_scoped_verification',
+                side_effect=main_verify or AsyncMock(return_value=PASSING_RESULT),
+            ),
+            patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch.multiple(git_ops, **overrides),
+        ):
+            return asyncio.run(ask())
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @pytest.mark.parametrize(
+        ('drop', 'main_verify'),
+        [
+            pytest.param(_main_sha_raises, None, id='main sha raises'),
+            pytest.param(_main_sha_empty, None, id='main sha empty'),
+            pytest.param(_probe_worktree_unavailable, None, id='probe worktree add fails'),
+            pytest.param(None, _raising_verify, id='signature probe verify raises'),
+        ],
+    )
+    def test_a_probe_that_cannot_answer_is_dropped(self, tmp_path: Path, drop, main_verify) -> None:
+        verdict, pair = self._ask(tmp_path, FAILING_RESULT, drop=drop, main_verify=main_verify)
+
+        assert verdict.answer is MainProbeAnswer.DROPPED
+        assert verdict.main_sha == ''
+        assert pair == (False, '')
+
+    def test_main_passing_is_not_main(self, tmp_path: Path) -> None:
+        verdict, _ = self._ask(tmp_path, FAILING_RESULT, main_verify=AsyncMock(return_value=PASSING_RESULT))
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
+
+    def test_a_seeded_match_is_preexisting(self, tmp_path: Path) -> None:
+        _seed_probe_verdict(FAILING_RESULT, True, role='task')
+
+        verdict, pair = self._ask(tmp_path, FAILING_RESULT)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+        assert pair == (True, MAIN_SHA)
+
+    def test_no_tests_ran_is_never_main(self, tmp_path: Path) -> None:
+        failing = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='', summary='no tests ran',
+            category=NO_TESTS_RAN_CATEGORY, cause_hint='no_tests_ran: src/foo.tsx',
+        )
+
+        verdict, _ = self._ask(tmp_path, failing)
+
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
+
+
+# ---------------------------------------------------------------------------
 # Test 4 — step-17: probe worktree is created under git_ops.worktree_base,
 #           NOT the system temp dir (environment-parity invariant)
 # ---------------------------------------------------------------------------
@@ -616,7 +718,7 @@ class TestVerifyFailureProbeWarmSeed:
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
-        captured: dict[str, object] = {}
+        captured: dict[str, Any] = {}
 
         async def _fake_run(cmd, **kwargs):
             return (0, '', '')
@@ -1571,15 +1673,16 @@ class TestVerifyFailureIsPreexistingBaselineDiffFork:
 # task 3597: _main_probe_failure_is_isolated_flake — main-probe confirm gate
 #
 # verify._main_probe_failure_is_isolated_flake(probe_worktree, config,
-# module_configs, main_result) -> list[str] | None
+# module_configs, main_result) -> FlakeSuppression
 #
 # Before verify_failure_is_preexisting_on_main returns (True, main_sha), this
 # gate re-runs JUST the node-ids named in the MAIN PROBE's own failing output,
 # in isolation (scoped + forced-serial + generous-timeout), inside the
-# ALREADY-OPEN probe worktree pinned at main. A returned list[str] means every
+# ALREADY-OPEN probe worktree pinned at main. passes_in_isolation means every
 # named test demonstrably passed in isolation — the caller MAY downgrade to
-# (False, ''). None means every other (fail-safe) path — the caller keeps
-# today's (True, main_sha) verdict.
+# (False, ''). Every other verdict is a fail-safe path — the caller keeps
+# today's (True, main_sha) verdict. Task 15275 widened the return from
+# list[str] | None to the discriminator's observation, unchanged.
 # ---------------------------------------------------------------------------
 
 PROBE_NODE_ID = 'tests/test_concurrent_verify_boundary.py::test_concurrent_verify_boundary'
@@ -1617,8 +1720,8 @@ class TestMainProbeIsolatedFlakeConfirmGate:
     # -- step-1: POSITIVE path ---------------------------------------------
 
     def test_returns_node_ids_when_isolated_rerun_passes(self, tmp_path: Path) -> None:
-        """All named failing tests pass on isolated re-run -> the confirmed
-        node-id list, run against the SAME probe worktree (no second `git
+        """All named failing tests pass on isolated re-run -> passes_in_isolation
+        naming the confirmed node-ids, run against the SAME probe worktree (no second `git
         worktree add`).
 
         RED today: _main_probe_failure_is_isolated_flake does not exist.
@@ -1660,7 +1763,7 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result == [PROBE_NODE_ID], f'Expected [{PROBE_NODE_ID!r}], got {result!r}'
+        assert (result.verdict, result.test_ids) == (FlakeVerdict.passes_in_isolation, (PROBE_NODE_ID,)), result
 
         rv.assert_awaited_once()
         assert rv.call_args.args[0] == probe_worktree, (
@@ -1675,11 +1778,11 @@ class TestMainProbeIsolatedFlakeConfirmGate:
         assert called_mc.lint_command is None, called_mc.lint_command
         assert called_mc.type_check_command is None, called_mc.type_check_command
 
-    # -- step-3: FAIL-SAFE (None) paths --------------------------------------
+    # -- step-3: FAIL-SAFE paths: every verdict but passes_in_isolation -------
 
-    def test_returns_none_when_isolated_rerun_still_fails(self, tmp_path: Path) -> None:
-        """(a) Isolated re-run FAILS on every attempt -> None (fail-safe: the
-        caller keeps today's preexisting verdict), and run_verification was
+    def test_fails_in_isolation_when_isolated_rerun_still_fails(self, tmp_path: Path) -> None:
+        """(a) Isolated re-run FAILS on every attempt -> fails_in_isolation
+        (fail-safe: the caller keeps today's preexisting verdict), and run_verification was
         awaited exactly _SWEEP_CONFIRM_MAX_ATTEMPTS times — the bounded retry
         from _run_isolated_confirm_group."""
         from orchestrator import verify as verify_module
@@ -1719,14 +1822,14 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, f'Expected None when isolated re-run still fails, got {result!r}'
+        assert result.verdict is FlakeVerdict.fails_in_isolation, result
         assert rv.await_count == verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS, (
             f'Expected exactly {verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS} attempts, '
             f'got {rv.await_count}'
         )
 
-    def test_returns_none_when_no_recoverable_node_id(self, tmp_path: Path) -> None:
-        """(b) main_result.test_output='' -> no extractable node-id -> None,
+    def test_unconfirmable_when_no_recoverable_node_id(self, tmp_path: Path) -> None:
+        """(b) main_result.test_output='' -> no extractable node-id -> unconfirmable,
         and run_verification is NEVER awaited (the cheap early-out pays no
         subprocess)."""
         from orchestrator import verify as verify_module
@@ -1766,12 +1869,12 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, f'Expected None (no recoverable node-id), got {result!r}'
+        assert result.verdict is FlakeVerdict.unconfirmable, result
         rv.assert_not_awaited()
 
-    def test_returns_none_when_no_recoverable_node_id_lint_shaped(self, tmp_path: Path) -> None:
+    def test_unconfirmable_when_no_recoverable_node_id_lint_shaped(self, tmp_path: Path) -> None:
         """(b) variant: a lint/type-shaped failure (test_output='', a
-        type_output naming a TS error) -> no extractable node-id -> None, and
+        type_output naming a TS error) -> no extractable node-id -> unconfirmable, and
         run_verification is NEVER awaited."""
         from orchestrator import verify as verify_module
         from orchestrator.config import ModuleConfig
@@ -1810,13 +1913,13 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, f'Expected None (no recoverable node-id), got {result!r}'
+        assert result.verdict is FlakeVerdict.unconfirmable, result
         rv.assert_not_awaited()
 
-    def test_returns_none_when_node_id_unmappable(self, tmp_path: Path) -> None:
+    def test_unconfirmable_when_node_id_unmappable(self, tmp_path: Path) -> None:
         """(c) node-id present in the output but module_configs=[] (no
         discovered subproject can own it — the shape every existing test in
-        this file uses) -> None, and run_verification is never awaited."""
+        this file uses) -> unconfirmable, and run_verification is never awaited."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
@@ -1834,13 +1937,13 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, f'Expected None (unmappable node-id), got {result!r}'
+        assert result.verdict is FlakeVerdict.unconfirmable, result
         rv.assert_not_awaited()
 
-    def test_returns_none_when_isolated_rerun_is_internalerror(self, tmp_path: Path) -> None:
+    def test_unconfirmable_when_isolated_rerun_is_internalerror(self, tmp_path: Path) -> None:
         """(d) run_verification -> passed=True, category='pytest_internalerror'
         (deliberately paired with passed=True to pin that the category check
-        is FIRST and independent of the passed flag) -> None."""
+        is FIRST and independent of the passed flag) -> unconfirmable."""
         from orchestrator import verify as verify_module
         from orchestrator.config import ModuleConfig
 
@@ -1881,12 +1984,10 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, (
-            f'Expected None on pytest_internalerror (unconfirmable), got {result!r}'
-        )
+        assert result.verdict is FlakeVerdict.unconfirmable, result
 
-    def test_returns_none_when_isolated_rerun_raises(self, tmp_path: Path) -> None:
-        """(e) run_verification raises RuntimeError on every attempt -> None,
+    def test_unconfirmable_when_isolated_rerun_raises(self, tmp_path: Path) -> None:
+        """(e) run_verification raises RuntimeError on every attempt -> unconfirmable,
         and the helper does NOT propagate (never raises)."""
         from orchestrator import verify as verify_module
         from orchestrator.config import ModuleConfig
@@ -1916,14 +2017,14 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, f'Expected None (never raises), got {result!r}'
+        assert result.verdict is FlakeVerdict.unconfirmable, result
 
     # -- amendment: reviewer_comprehensive finding 1 (co-occurring lint/type
     # break precondition) ----------------------------------------------------
 
-    def test_returns_none_when_main_result_has_lint_output(self, tmp_path: Path) -> None:
+    def test_unconfirmable_when_main_result_has_lint_output(self, tmp_path: Path) -> None:
         """A genuine, co-occurring lint break on main (main_result.lint_output
-        non-empty) alongside an otherwise-recoverable test node-id -> None,
+        non-empty) alongside an otherwise-recoverable test node-id -> unconfirmable,
         and run_verification is NEVER awaited. The gate may only downgrade a
         PURELY test-leg failure — downgrading here would silently absolve a
         real lint break on main by re-running just the flaky tests."""
@@ -1964,13 +2065,13 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, (
-            f'Expected None: a co-occurring lint break on main must not be '
-            f'masked by a green test-only isolated re-run; got {result!r}'
+        assert (result.verdict, result.unconfirmable_reason) == (FlakeVerdict.unconfirmable, 'other_leg_failed'), (
+            f'a co-occurring lint break on main must not be masked by a green '
+            f'test-only isolated re-run; got {result!r}'
         )
         rv.assert_not_awaited()
 
-    def test_returns_none_when_main_result_has_type_output(self, tmp_path: Path) -> None:
+    def test_unconfirmable_when_main_result_has_type_output(self, tmp_path: Path) -> None:
         """Same as above for a co-occurring type-check break
         (main_result.type_output non-empty)."""
         from orchestrator import verify as verify_module
@@ -2010,15 +2111,15 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, (
-            f'Expected None: a co-occurring type-check break on main must not '
-            f'be masked by a green test-only isolated re-run; got {result!r}'
+        assert (result.verdict, result.unconfirmable_reason) == (FlakeVerdict.unconfirmable, 'other_leg_failed'), (
+            f'a co-occurring type-check break on main must not be masked by a '
+            f'green test-only isolated re-run; got {result!r}'
         )
         rv.assert_not_awaited()
 
     # -- amendment: reviewer_comprehensive finding 6 (multi-group coverage) --
 
-    def test_second_group_still_failing_returns_none_after_first_group_confirms(
+    def test_second_group_still_failing_fails_in_isolation_after_first_group_confirms(
         self, tmp_path: Path,
     ) -> None:
         """Two subproject groups: the FIRST group's isolated re-run confirms
@@ -2085,9 +2186,9 @@ class TestMainProbeIsolatedFlakeConfirmGate:
                 )
             )
 
-        assert result is None, (
-            f'Expected None: the second group still fails in isolation even '
-            f'though the first group confirmed green; got {result!r}'
+        assert result.verdict is FlakeVerdict.fails_in_isolation, (
+            f'the second group still fails in isolation even though the first '
+            f'group confirmed green; got {result!r}'
         )
         called_commands = [c.args[2].test_command for c in rv.await_args_list]
         assert any(PROBE_NODE_ID in cmd for cmd in called_commands), (

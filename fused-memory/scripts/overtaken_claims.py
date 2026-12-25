@@ -23,10 +23,14 @@ Usage:
         and name on stderr any covered project with no known root. The timer's
         wrapper rebuilds each root's landed-files index before the sweep.
 
+The judge's calls run on the fleet account pool that ``usage_cap`` names,
+never on the host login (task 10768); the pool's tokens come from the
+checkout's .env.
+
 Exit codes: 0 when the run is complete; 1 when a judgment, read or write
 failed, or the report could not be written; 2 when the run was refused before
 it began (the sweep lock is held, the server or the census did not answer, the
-calibration file is invalid).
+calibration file is invalid, no pool account resolved).
 """
 
 from __future__ import annotations
@@ -43,12 +47,18 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from shared.cli_invoke import invoke_with_cap_retry
 from shared.cost_store import CostStore
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.maintenance.adjudicator_pool import (
+    NoPoolAccount,
+    load_checkout_env,
+    maintenance_pool,
+)
 from fused_memory.maintenance.link_heal_defaults import (
     config_ledger_dir,
     home_project_root,
@@ -97,6 +107,11 @@ from fused_memory.models.invocation_ledger import (
 )
 from fused_memory.models.scope import build_known_projects_map, resolve_project_id
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
+    from fused_memory.maintenance.overtaken_claim_adjudicator import Invoke
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_REFUSED = 2
@@ -112,8 +127,21 @@ async def declaring_notes_census(config: FusedMemoryConfig) -> AsyncIterator[Dec
         await backend.close()
 
 
-def config_adjudicator(config: FusedMemoryConfig, ledger: InvocationLedger) -> ClaimAdjudicator:
-    return configured_claim_adjudicator(config.overtaken_claims, ledger=ledger)
+def config_adjudicator(
+    config: FusedMemoryConfig,
+    ledger: InvocationLedger,
+    gate: UsageGate,
+    *,
+    invoke: Invoke = invoke_with_cap_retry,
+) -> ClaimAdjudicator:
+    """The production judge, its CLI calls on the pool *gate* through *invoke*.
+
+    A test passes an *invoke* whose subprocess is replaced, so it drives this
+    very seam and sees the account each call ran on.
+    """
+    return configured_claim_adjudicator(
+        config.overtaken_claims, ledger=ledger, usage_gate=gate, invoke=invoke,
+    )
 
 
 def config_report_path(config: FusedMemoryConfig) -> Path:
@@ -139,9 +167,9 @@ class OvertakenClaimsEnv:
     census_for: Callable[
         [FusedMemoryConfig], AbstractAsyncContextManager[DeclaringNotesCensus]
     ] = declaring_notes_census
-    adjudicator_for: Callable[[FusedMemoryConfig, InvocationLedger], ClaimAdjudicator] = (
-        config_adjudicator
-    )
+    adjudicator_for: Callable[
+        [FusedMemoryConfig, InvocationLedger, UsageGate], ClaimAdjudicator
+    ] = config_adjudicator
     history: FileHistory = field(default_factory=GitFileHistory)
     ledger_dir_for: Callable[[FusedMemoryConfig], Path] = config_ledger_dir
     report_path_for: Callable[[FusedMemoryConfig], Path] = config_report_path
@@ -155,7 +183,7 @@ class Refused(Exception):
     """A command refused before any run started."""
 
 
-REFUSALS = (Refused, SweepLockHeld, CensusFailed, CalibrationFileInvalid)
+REFUSALS = (Refused, SweepLockHeld, CensusFailed, CalibrationFileInvalid, NoPoolAccount)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -223,14 +251,17 @@ class _Sweep:
 
     @contextlib.asynccontextmanager
     async def adjudicator(self, ledger_dir: Path) -> AsyncIterator[ClaimAdjudicator]:
-        """The run's judge, each call it makes landing a row in the invocations ledger."""
+        """The run's judge on the account pool, each call it makes landing a row in the
+        invocations ledger. The pool's gate shuts down before the ledger's store closes."""
         async with CostStore(invocations_ledger_path(ledger_dir)) as cost_store:
-            yield self.env.adjudicator_for(self.config, InvocationLedger(
+            ledger = InvocationLedger(
                 cost_store,
                 LedgerRole.OVERTAKEN_CLAIM_ADJUDICATOR,
                 run_id=f'overtaken-claims-sweep-{self.now:%Y%m%dT%H%M%SZ}-{os.getpid()}',
                 project_id=resolve_project_id(str(self.home_root)),
-            ))
+            )
+            async with maintenance_pool(self.config.usage_cap, ledger) as gate:
+                yield self.env.adjudicator_for(self.config, ledger, gate)
 
     async def probe(self, tool_caller: ToolCaller) -> None:
         """Refuse unless the server reads the sweep's first project."""
@@ -313,6 +344,7 @@ async def run(argv: Sequence[str], env: OvertakenClaimsEnv) -> int:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    load_checkout_env()
     return asyncio.run(run(sys.argv[1:], OvertakenClaimsEnv()))
 
 

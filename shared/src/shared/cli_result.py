@@ -19,9 +19,11 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypeGuard
 
+from shared.cgroup_placement import AttemptResources
 from shared.cost_store import CapReason
 from shared.mcp_connect_status import FailedMcpServer
 from shared.process_cost import ProcessCostBasis, derive_process_cost
@@ -36,6 +38,7 @@ __all__ = [
     'AgentResult',
     'CliSubtype',
     'classify_cap_kill',
+    'is_aware',
     'is_cli_invocation_rejected',
     'is_server_error_status',
     'is_timed_out_with_progress',
@@ -71,6 +74,12 @@ class CliSubtype(StrEnum):
     ERROR_CLI_INPUT_REJECTED = 'error_cli_input_rejected'
     ERROR_TIMEOUT_KILLED_WITH_PROGRESS = 'error_timeout_killed_with_progress'
     TEXT_OUTPUT = 'text_output'
+    # Minted by non-claude backends when the session store has no usable session.
+    ERROR_NO_SESSION = 'error_no_session'
+    ERROR_NO_ROOT_SESSION = 'error_no_root_session'
+    # Minted by a backend restricted to one login: it refused to spawn because
+    # that login is absent.
+    ERROR_CHATGPT_LOGIN_ABSENT = 'error_chatgpt_login_absent'
 
     def __repr__(self) -> str:
         return repr(self.value)
@@ -141,6 +150,14 @@ CLI_INPUT_REQUIRED_MARKERS = [
 RESUME_REJECTED_MARKERS = [
     'no conversation found with session id',
 ]
+
+
+def is_aware(moment: datetime | None) -> bool:
+    """Whether *moment* is a tz-aware datetime: the invariant of
+    ``AgentResult.provider_retry_at``, and the only reset the retry loop can
+    subtract its aware clock from (a naive one raises TypeError mid-wait)."""
+    return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
+
 
 @dataclass
 class AgentResult:
@@ -276,6 +293,12 @@ class AgentResult:
     ``'usage_limit_reached'`` marks an account usage cap, which
     ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
     carries no reset time."""
+    provider_retry_at: datetime | None = None
+    """When the provider said its refusal lifts, UTC-aware (``is_aware``): an HTTP retry-after
+    taken against the run's completion, or a plan bucket's named reset. None
+    when it named none. A CapHit from
+    ``shared/src/shared/invocation_outcome.py::classify_invocation`` takes it
+    as ``resets_at``."""
     proc_tree: str = ''
     resume_fallbacks: int = 0
     resume_fallback_session_ids: tuple[str, ...] = ()
@@ -311,9 +334,14 @@ class AgentResult:
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
     unregistered_mcp_servers: frozenset[str] = frozenset()
-    """Per-invocation MCP servers the caller required that the session's
-    transcript shows never registered. Stamped by the orchestrator; empty means
-    none missing or not checked."""
+    """Per-invocation MCP servers the caller required that never registered.
+    Three sources stamp it: the session transcript for the Claude CLI;
+    ZCode's run-home log for the zcode backend
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::unregistered_mcp_servers``);
+    and, with no log at all because zcode was never launched, a prestarted
+    server that never answered its readiness ping
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::mcp_not_ready_result``).
+    Empty means none missing or not checked."""
     failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
     """The required MCP servers this process's transcript reported failed to
     connect. Set only when the watchdog ended the run for that reason
@@ -342,6 +370,8 @@ class AgentResult:
     never dispatched is absent.  ``shared`` has no event store, so this is the
     carrier the orchestrator reads to emit ``cap_hit_resume``.  Stamped only
     by ``invoke_with_cap_retry``, at its single exit."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 @dataclass(frozen=True)
@@ -373,6 +403,8 @@ class SubprocessResult:
     """The required MCP servers this process's transcript reported failed to
     connect. Only an ``MCP_CONNECT_FAILED`` watchdog kill sets it
     (``shared/src/shared/watchdog_bounds.py::KillRegime``)."""
+    cgroup_resources: AttemptResources | None = None
+    """This attempt's C5 cgroup reading; None when no placement was attempted."""
 
 
 def is_zero_output_timeout(result: AgentResult) -> bool:
@@ -755,8 +787,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns, model_id and agentic_turns are propagated
-    directly from result on every return path.  So is failed_mcp_servers, and
+    timed_out, transcript_turns, model_id, agentic_turns and cgroup_resources
+    are propagated directly from result on every return path.  So is failed_mcp_servers, and
     a run carrying it is never a success, whatever its output says.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
@@ -804,6 +836,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     try:
@@ -824,6 +857,7 @@ def parse_claude_output(
             model_id=result.model_id,
             agentic_turns=result.agentic_turns,
             resumed=resumed,
+            cgroup_resources=result.cgroup_resources,
         )
 
     process_cost = derive_process_cost(
@@ -929,6 +963,7 @@ def parse_claude_output(
         model_id=result.model_id,
         agentic_turns=result.agentic_turns,
         resumed=resumed,
+        cgroup_resources=result.cgroup_resources,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,

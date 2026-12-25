@@ -1,0 +1,24 @@
+{
+  "task_id": "15254",
+  "reason": "Defect fix followup:15225:ec36ee048080aa07: arm_from_probe now filters the bound checks to those main was seen failing (K1), a net-added comprehension filter, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py",
+      "baseline": 70,
+      "current": 72
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py::arm_from_probe",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7232,
+      "current": 7234
+    }
+  ]
+}

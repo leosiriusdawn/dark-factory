@@ -15,9 +15,9 @@ from pathlib import Path
 
 import aiosqlite
 import pytest
-from _quality_fixture import GitRepo, append_events, build_quality_project, routing_decision
+from _project_runs_db import EventRow, append_events, write_project_runs_db
+from _quality_fixture import GitRepo, build_quality_project, routing_decision
 from _quality_snapshots import default_params, placed_point, snapshot_doc, write_snapshot
-from _runs_db_fixture import EventRow, write_runs_db
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.runs_read.query import open_runs_db
@@ -51,7 +51,7 @@ from dashboard.data.quality_sampler import (
 )
 from dashboard.data.quality_snapshots import BASELINE_HOME, RootScan, SnapshotCache, scan_root
 from dashboard.data.quality_store import read_marker_state, write_snapshot_scan
-from dashboard.loops import _quality_loop, _QualityStore
+from dashboard.loops import QualityStore, quality_loop
 
 pytestmark = pytest.mark.medium
 
@@ -97,7 +97,7 @@ class Root:
 
 def _checkout(path: Path, events: Sequence[EventRow] = REVIEWER_FLIP) -> Root:
     GitRepo(path).init()
-    write_runs_db(path, events)
+    write_project_runs_db(path, events)
     return Root(path, project_id_for_root(path))
 
 
@@ -116,7 +116,7 @@ def factory(tmp_path: Path) -> Path:
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    async with _QualityStore(tmp_path / 'quality.db') as store:
+    async with QualityStore(tmp_path / 'quality.db') as store:
         yield store.connection
 
 
@@ -231,7 +231,7 @@ async def test_a_root_that_is_not_a_git_checkout_gets_no_state(
     conn: aiosqlite.Connection, project: Root, factory: Path, no_curated: Path, tmp_path: Path,
 ) -> None:
     plain = tmp_path / 'not-a-checkout'
-    write_runs_db(plain, REVIEWER_FLIP)
+    write_project_runs_db(plain, REVIEWER_FLIP)
 
     await _tick(conn, [plain, project.root], factory, no_curated)
 
@@ -484,10 +484,10 @@ async def test_the_quality_loop_stores_marker_state_within_its_first_tick(
     append_events(runs_db(project.root), REVIEWER_FLIP)
     pid = project_id_for_root(project.root)
     path = tmp_path / 'quality.db'
-    store = _QualityStore(path)
+    store = QualityStore(path)
     await store.open()
     pool = DbPool()
-    loop = asyncio.create_task(_quality_loop(store, DashboardConfig(project_root=project.root)))
+    loop = asyncio.create_task(quality_loop(store, DashboardConfig(project_root=project.root)))
     try:
         reader = await pool.get(path)
         assert reader is not None

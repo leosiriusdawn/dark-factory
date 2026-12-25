@@ -60,6 +60,12 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    ReconReportSink,
+    RunContext,
+    Stage2Inputs,
+)
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -86,6 +92,7 @@ from fused_memory.reconciliation.task_filter import (
     render_active_section,
     render_retained_done_tasks,
     select_done_since_boundary,
+    status_rank,
     tree_unavailable_notice,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
@@ -188,7 +195,7 @@ async def _acknowledge_resolved_stage1_markers(
     project_id: str,
     run_id: str,
     flag_deleted_records: object,
-    rendered_flags: object,
+    rendered_flags: Sequence[dict],
 ) -> int:
     """Best-effort: tag Channel-1 ``stage1_flag_marker``(s) for flags Stage 2 resolved.
 
@@ -207,9 +214,9 @@ async def _acknowledge_resolved_stage1_markers(
     (no ``rendered_flags`` entry with that ``flag_id``, or a match missing
     ``task_id``/``flag_type``) are skipped.
 
-    Best-effort and non-raising: a malformed/absent *flag_deleted_records* or
-    *rendered_flags* (not a non-empty list) short-circuits to ``0`` with no
-    I/O; any exception raised while acknowledging is caught and logged at
+    Best-effort and non-raising: a malformed/absent *flag_deleted_records*
+    (not a non-empty list) or an empty *rendered_flags* short-circuits to
+    ``0`` with no I/O; any exception raised while acknowledging is caught and logged at
     WARNING, returning ``0``.
 
     Args:
@@ -218,14 +225,16 @@ async def _acknowledge_resolved_stage1_markers(
         run_id: Current reconciliation run identifier.
         flag_deleted_records: ``report.stats['flag_deleted_records']`` from
             this Stage 2 run.
-        rendered_flags: The ``combined_flags`` Stage 2 rendered this run.
+        rendered_flags: The ``combined_flags`` Stage 2 rendered this run, as
+            any sequence (the payload carry is a tuple); entries that are not
+            dicts carrying a ``flag_id`` are skipped.
 
     Returns:
         Count of Channel-1 markers acknowledged (0 on no-op/failure).
     """
     if not isinstance(flag_deleted_records, list) or not flag_deleted_records:
         return 0
-    if not isinstance(rendered_flags, list) or not rendered_flags:
+    if not rendered_flags:
         return 0
 
     by_flag_id = {
@@ -438,7 +447,7 @@ async def _query_stage2_flags(
         The partition check requires ``metadata.run_id`` to be **truthy**
         before comparing — an empty-string ``run_id`` is treated as absent and
         placed in the stale partition even when ``current_run_id`` is also
-        empty.  This prevents a falsy ``_current_run_id`` from silently
+        empty.  This prevents a falsy current run id from silently
         classifying all empty-string markers as "current".
 
     .. warning::
@@ -608,7 +617,7 @@ async def _query_stage2_flags(
 
 
 def _query_recon_report_findings(
-    recon_report_state: Any,
+    recon_report_state: ReconReportSink | None,
     run_id: str,
     *,
     categories: frozenset[str] = frozenset({'systemic_pattern'}),
@@ -637,9 +646,8 @@ def _query_recon_report_findings(
     the TAIL at a fixed char budget, so a retained-but-dead row can also push
     the live one off the end.
 
-    Reached via duck-typed method call (no import of ``ReconReportState`` —
-    mirrors ``base.py``'s ``_active_rrs.get_assembled_report`` usage, avoiding
-    a server←reconciliation import).
+    Typed by the ``ReconReportSink`` protocol, not ``ReconReportState``,
+    avoiding a server←reconciliation import.
 
     Best-effort, mirrors :func:`_query_stage2_flags`: returns ``[]`` when
     *recon_report_state* is ``None`` (recon_report channel not configured for
@@ -2544,7 +2552,7 @@ async def _write_escalation_markers(
             )
 
 
-class TaskKnowledgeSync(BaseStage):
+class TaskKnowledgeSync(BaseStage[Stage2Inputs]):
     """Stage 2: Reconcile tasks against memory, attach hints, fix inconsistencies."""
 
     # ── Inference-bearing payload sections (task 5113) ──────────────────────
@@ -2561,13 +2569,8 @@ class TaskKnowledgeSync(BaseStage):
         RequiredSection('### Live-Workflow Signals', '_build_live_workflow_section'),
     )
 
-    # Remediation support — set by harness for second pass
-    remediation_mode: bool = False
-
-    # Active task tree — set by harness before run() (task 455)
-    filtered_task_tree: FilteredTaskTree | None = None
-    # Set with filtered_task_tree: the instant that tree, and every heartbeat_at in it, was read.
-    filtered_task_tree_fetched_at: datetime | None = None
+    # FIX D's escalate_blocker is the one sanctioned escalation action in any stage.
+    CONNECTS_ESCALATION_SERVER = True
 
     # Minimum number of tasks to proactively spot-check each run
     MIN_TASK_SAMPLE: int = 5
@@ -2582,59 +2585,6 @@ class TaskKnowledgeSync(BaseStage):
     # no-silent-caps principle.
     MAX_DONE_AUDIT_RENDERED: int = 60
 
-    # Current reconciliation run_id — set by run() so assemble_payload can use
-    # it for stale-flag persistence markers (FIX D).
-    # Sentinel None means run() has not yet been called; assemble_payload raises
-    # loudly in that case so test authors are reminded to set this attribute.
-    _current_run_id: str | None = None
-
-    # Count of Stage 2 markers with absent/empty metadata.run_id that were routed
-    # to the stale_missing_run_id bucket in the current assemble_payload() call
-    # (task 1257).  Non-zero indicates Stage 1 producer drift from a PRIOR cycle —
-    # the LLM omitted the required run_id field.  Reset to 0 at the top of run()
-    # and injected into report.stats after super().run() returns (same per-run
-    # counter reset-then-inject pattern used throughout this class).
-    # Note (task-1369): same-cycle markers with absent run_id whose Mem0 created_at
-    # is within the current run window are rescued to partition.current by
-    # _query_stage2_flags and are NOT counted here.
-    _stale_missing_run_id_markers: int = 0
-
-    # Count of Stage 2 markers rescued to partition.current by the run-window guard
-    # in _query_stage2_flags (task 1369).  Non-zero indicates Stage 1 producer drift
-    # within the CURRENT cycle — the LLM omitted or mis-stamped metadata.run_id on a
-    # flag it wrote during this run.  The marker was still surfaced to the Stage 2 LLM
-    # (not swept), but the drift is recorded here for operator observability.  Reset
-    # to 0 at the top of run() and injected into report.stats after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout this
-    # class).
-    _rescued_in_window_markers: int = 0
-
-    # Count of prior-run markers carried forward because their run's Stage 2
-    # agent did not complete (task 5984); same reset-then-inject pattern.
-    _markers_carried_forward: int = 0
-
-    # Count of systemic_pattern findings polled from the recon_report channel
-    # (task-1966) that were newly APPENDED to combined_flags in the current
-    # assemble_payload() call — i.e. survived compute_flag_signature dedup
-    # against the Mem0/Stage-1 channel.  A finding whose signature already
-    # exists in combined_flags is deduped and does NOT increment this counter.
-    # Reset to 0 at the top of run() and injected into
-    # report.stats['stage2_recon_report_systemic_polled'] after super().run()
-    # returns (same per-run counter reset-then-inject pattern used throughout
-    # this class).
-    _recon_report_systemic_polled: int = 0
-
-    # Combined Stage 2 flags (Stage 1 items + surviving Mem0 active-query flags)
-    # assembled by assemble_payload() during the current run (task-2029 scenario
-    # b).  Read via getattr(self, '_stage2_combined_flags', []) by the post-run
-    # guard flow to join report.stats['flag_deleted_records'] on flag_id and
-    # recover (task_id, flag_type) for Channel-1 tagging.  Reset to [] at the
-    # top of run() (amendment round 2, reviewer finding: robustness) so that a
-    # run whose assembly is skipped/short-circuited can never leave a PRIOR
-    # run's flags visible to the join — the getattr default only covers the
-    # never-set case, not the stale-from-a-prior-run case.
-    _stage2_combined_flags: list[dict] | None = None
-
     def get_system_prompt(self) -> str:
         return build_stage2_system_prompt(self.project_id)
 
@@ -2646,13 +2596,35 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
-        """Capture run_id, run briefing-refresh hook, delegate to BaseStage.run(), then
-        apply the same-run Stage 1 human_operator_required dedup post-processor.
+        """Run the pre-agent briefing-refresh hook, then delegate to BaseStage.run().
 
-        Post-processing: after ``super().run()`` returns, any Stage 2 items whose
+        The run inputs are checked first, so a wrong context or watermark is
+        refused before the hook queues any task.
+        """
+        self._check_run_inputs(watermark, run)
+        await run_briefing_refresh(
+            self.taskmaster,
+            self.scope,
+            filtered_task_tree=self.inputs.filtered_task_tree,
+            run_id=run.run_id,
+        )
+        return await super().run(events, watermark, prior_reports, run)
+
+    async def after_report(
+        self,
+        report: StageReport,
+        payload: PayloadResult[tuple[dict[str, Any], ...]],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Apply the same-run Stage 1 human_operator_required dedup post-processor, then
+        the post-flight guards, cycle summary and sweeps.
+
+        Post-processing: after BaseStage.run's agent turn, any Stage 2 items whose
         ``(task_id, flag_type, resolution_status='human_operator_required')`` 3-tuple
         matches a Stage 1 item flagged ``human_operator_required`` in the same run are
         dropped from ``report.items_flagged``.  An INFO log
@@ -2663,43 +2635,6 @@ class TaskKnowledgeSync(BaseStage):
         ``prior_reports`` is empty, ``prior_reports[0].stage`` is not
         ``memory_consolidator``, or Stage 1's ``items_flagged`` is empty.
         """
-        self._current_run_id = run_id
-        # Reset per-run counters so cross-invocation contamination is impossible
-        # (mirrors _current_run_id overwrite pattern).
-        self._stale_missing_run_id_markers = 0
-        self._rescued_in_window_markers = 0
-        self._markers_carried_forward = 0
-        self._recon_report_systemic_polled = 0
-        # Amendment round 2 (reviewer finding: robustness): reset BEFORE
-        # super().run() so a run whose assemble_payload call is skipped or
-        # short-circuited can never leave a PRIOR run's combined_flags visible
-        # to the post-flight guard's flag_deleted_records join.
-        self._stage2_combined_flags = []
-        await run_briefing_refresh(
-            self.taskmaster,
-            self.scope,
-            filtered_task_tree=self.filtered_task_tree,
-            run_id=run_id,
-        )
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
-
-        # --- missing-run_id marker stat (task 1257) ---
-        # Explicit zero is required so downstream consumers never need
-        # .get(..., 0) fallbacks.
-        report.stats['stale_missing_run_id_markers'] = self._stale_missing_run_id_markers
-        # --- rescued-in-window marker stat (task-1369 amendment) ---
-        # Non-zero when the run-window guard rescued same-cycle Stage-1 markers
-        # whose run_id was omitted/mis-stamped.  They reached Stage 2 fine (not
-        # swept), but the count is observable here for operator diagnostics.
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['rescued_in_window_markers'] = self._rescued_in_window_markers
-        report.stats['stage2_markers_carried_forward'] = self._markers_carried_forward
-        # --- recon_report systemic_pattern channel poll stat (task-1966) ---
-        # Explicit zero so downstream consumers never need .get(..., 0) fallbacks.
-        report.stats['stage2_recon_report_systemic_polled'] = self._recon_report_systemic_polled
-
         # --- same-run Stage 1 human_operator_required dedup (task 1154) ---
         # Guard on stage identity so a future reorder of prior_reports doesn't
         # accidentally dedup against the wrong stage (suggestion 3).
@@ -2716,7 +2651,7 @@ class TaskKnowledgeSync(BaseStage):
                 logger.info(
                     'reconciliation.stage2_suppressed_stage1_dup_flags',
                     extra={
-                        'run_id': run_id,
+                        'run_id': run.run_id,
                         'project_id': self.project_id,
                         'suppressed_count': len(suppressed),
                     },
@@ -2728,7 +2663,7 @@ class TaskKnowledgeSync(BaseStage):
                 report.stats['stage2_stage1_dups_suppressed'] = len(suppressed)
 
         # --- post-flight guards (task 1137) ---
-        await self._apply_post_flight_guards(report, run_id)
+        await self._apply_post_flight_guards(report, run.run_id, rendered_flags=payload.carry or ())
 
         # --- deterministic per-cycle summary write (task 2229 W5-λ) ---
         # Python writes the authoritative cycle_summary ledger row directly
@@ -2758,7 +2693,7 @@ class TaskKnowledgeSync(BaseStage):
         # the general semantics) — it documents what the upsert does WHEN a
         # run_id collides, not a claim that a remediation pass and its parent
         # cycle actually share a run_id in production; they don't.
-        # remediation=self.remediation_mode (task 2652): lets Stage 3
+        # remediation=self.inputs.remediation_mode (task 2652): lets Stage 3
         # distinguish a remediation pass's expected missing Stage 1
         # (memory_consolidator) cycle_summary — Stage 1 still runs a focused
         # turn and may emit findings on such a pass, but early-returns before
@@ -2775,8 +2710,8 @@ class TaskKnowledgeSync(BaseStage):
             self.memory,
             self.project_id,
             report,
-            run_id,
-            remediation=self.remediation_mode,
+            run.run_id,
+            remediation=self.inputs.remediation_mode,
         )
         # Named "..._ledger_written", not "..._written" (reviewer finding
         # observability, task 2229 amendment pass round 2): this reflects
@@ -2812,7 +2747,7 @@ class TaskKnowledgeSync(BaseStage):
         # the Mem0 arm. It is fail-safe to [] (see that helper), which the
         # Mem0 sweep reads as "gate active, nothing terminal" => full KEEP.
         terminal_task_ids = await _resolve_terminal_task_ids(
-            self.taskmaster, self.scope, run_id,
+            self.taskmaster, self.scope, run.run_id,
         )
 
         # WARNING — this stat counts SQLite recon_ledger ROWS ONLY. It never
@@ -2827,7 +2762,7 @@ class TaskKnowledgeSync(BaseStage):
         # reporting green. See RCA §4.3,
         # plans/reify-flag-marker-backlog-rca-2026-07-22.md.
         report.stats['recon_markers_gc_swept'] = await _gc_recon_markers(
-            self.memory, self.taskmaster, self.scope, run_id,
+            self.memory, self.taskmaster, self.scope, run.run_id,
             terminal_task_ids=terminal_task_ids,
         )
 
@@ -2841,7 +2776,7 @@ class TaskKnowledgeSync(BaseStage):
         # cycle alongside the ledger gc() pass; explicit zero for the same
         # reason as above.
         report.stats['stale_persistence_markers_gc_swept'] = await _sweep_stale_persistence_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Legacy Mem0 stage1_flag_marker pool (task 2853): task 2406 retired
@@ -2864,7 +2799,7 @@ class TaskKnowledgeSync(BaseStage):
         # self-heals its own legacy pool; explicit zero for the same reason
         # as the two GC stats above.
         report.stats['stale_mem0_flag_markers_gc_swept'] = await _sweep_stale_mem0_flag_markers(
-            self.memory, self.project_id, run_id,
+            self.memory, self.project_id, run.run_id,
         )
 
         # Mem0-only flag_for_stage2 relay pool (task 2966): its only writer is
@@ -2881,7 +2816,7 @@ class TaskKnowledgeSync(BaseStage):
         # 4995); _sweep_stale_mem0_flag_for_stage2_markers' docstring owns the rule.
         report.stats['stale_mem0_flag_for_stage2_markers_gc_swept'] = (
             await _sweep_stale_mem0_flag_for_stage2_markers(
-                self.memory, self.project_id, run_id,
+                self.memory, self.project_id, run.run_id,
                 terminal_task_ids=terminal_task_ids,
             )
         )
@@ -2892,9 +2827,7 @@ class TaskKnowledgeSync(BaseStage):
         # decision's decision-time edge-count snapshot against the live graph and
         # expires grown rows (reason='growth'); records explicit-zero stats and,
         # on a full non-remediation cycle, evaluates the failure-streak escalation.
-        await self._run_entity_standing_decision_growth_sweep(report, run_id)
-
-        return report
+        await self._run_entity_standing_decision_growth_sweep(report, run.run_id)
 
     async def _run_entity_standing_decision_growth_sweep(
         self,
@@ -2923,16 +2856,18 @@ class TaskKnowledgeSync(BaseStage):
         )
         report.stats[ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY] = result['expired']
 
-        if not self.remediation_mode and self._escalation_queue is not None:
+        if not self.inputs.remediation_mode and self.escalation_queue is not None:
             await maybe_escalate_growth_sweep_failures(
-                self._escalation_queue,
+                self.escalation_queue,
                 self.journal,
                 self.project_id,
                 run_id,
                 result['failed'],
             )
 
-    async def _apply_post_flight_guards(self, report: StageReport, run_id: str) -> None:
+    async def _apply_post_flight_guards(
+        self, report: StageReport, run_id: str, *, rendered_flags: Sequence[dict] = (),
+    ) -> None:
         """Acknowledge resolved Stage 1 flag markers and ground Stage 2's counters.
 
         The flag-processing counters ``stage1_analytical_findings_processed``
@@ -2949,14 +2884,18 @@ class TaskKnowledgeSync(BaseStage):
         a counter UPWARD only.
 
         Args:
-            report: The ``StageReport`` returned by ``super().run()``.
-                Mutated in place.
+            report: The ``StageReport`` from BaseStage.run's agent turn, with
+                the payload stats already merged in. Mutated in place.
             run_id: Current reconciliation run identifier.
+            rendered_flags: The combined flags this run's assemble_payload
+                rendered, i.e. its ``PayloadResult.carry``. The acknowledgment
+                joins resolved flags against them.
         """
         # ── Stage-1 flag-marker acknowledgment (task-2029 scenario b) ──────────
         # flag_deleted_records names the flags Stage 2 resolved via FIX C
-        # deletion this run.  Join those against the
-        # combined_flags rendered by assemble_payload (stashed on self) to
+        # deletion this run.  Join those against *rendered_flags*, the
+        # combined_flags this run's assemble_payload rendered (its
+        # PayloadResult.carry), to
         # recover each resolved flag's (task_id, flag_type), then tag the
         # originating Channel-1 stage1_flag_marker addressed_by=run_id so it
         # no longer needs manual per-cycle disambiguation.  Additive and
@@ -2966,7 +2905,7 @@ class TaskKnowledgeSync(BaseStage):
             self.project_id,
             run_id,
             report.stats.get('flag_deleted_records', []),
-            getattr(self, '_stage2_combined_flags', []) or [],
+            rendered_flags,
         )
 
         report.stats.setdefault('stage1_analytical_findings_processed', 0)
@@ -2984,19 +2923,19 @@ class TaskKnowledgeSync(BaseStage):
             journal=journal,
         ))
 
-    async def _resolve_task_tree(self) -> tuple[FilteredTaskTree, datetime]:
+    async def _resolve_task_tree(self, run_id: str) -> tuple[FilteredTaskTree, datetime]:
         """The task tree this payload renders, paired with the instant it was read.
 
-        Uses the harness-injected tree when there is one (task 455); otherwise
+        Uses the tree its Stage2Inputs carries when there is one (task 455); otherwise
         self-fetches from taskmaster and stamps the instant after the fetch.
         """
-        if self.filtered_task_tree is not None:
+        if self.inputs.filtered_task_tree is not None:
             read_at = resolve_tree_read_instant(
-                self.filtered_task_tree_fetched_at,
+                self.inputs.filtered_task_tree_fetched_at,
                 event='reconciliation.task_tree_read_instant_missing',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run_id},
             )
-            return self.filtered_task_tree, read_at
+            return self.inputs.filtered_task_tree, read_at
 
         # filter_task_tree accepts `object`; either GetTasksResult or {} is fine.
         tasks_data: object = {}
@@ -3012,28 +2951,11 @@ class TaskKnowledgeSync(BaseStage):
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
-        # Guard: reject calls without a run_id before any I/O.  With an empty
-        # run_id, _query_stage2_flags would classify ALL existing Mem0 markers
-        # as stale (the partition treats an empty-string run_id as absent — see
-        # its docstring), so every marker would be excluded from what's shown
-        # to the Stage 2 LLM even though no flags are actually stale this
-        # cycle.  Raising here short-circuits before any filter_task_tree /
-        # Mem0 / Taskmaster I/O, ensuring _track_flag_persistence and
-        # _write_escalation_markers never write records stamped with an empty
-        # run_id.
-        if not self._current_run_id:
-            raise RuntimeError(
-                'TaskKnowledgeSync.assemble_payload() called without a run_id: '
-                '_current_run_id is not set.  In production this is set '
-                'automatically by run().  In tests, assign '
-                'stage._current_run_id = "test-run" before calling '
-                'assemble_payload() directly.'
-            )
-
+        run: RunContext,
+    ) -> PayloadResult[tuple[dict[str, Any], ...]]:
         stage1_report = prior_reports[0] if prior_reports else None
 
-        filtered, tree_read_at = await self._resolve_task_tree()
+        filtered, tree_read_at = await self._resolve_task_tree(run.run_id)
         unavailable_notice = tree_unavailable_notice(filtered)
 
         # Defensive invariant check (task-782): see _check_filtered_tree_invariant.
@@ -3051,7 +2973,7 @@ class TaskKnowledgeSync(BaseStage):
         )
 
         remediation_note = ''
-        if self.remediation_mode:
+        if self.inputs.remediation_mode:
             remediation_note = (
                 '### Remediation Mode\n'
                 'This is a focused remediation run. Address remaining task-level issues '
@@ -3059,7 +2981,7 @@ class TaskKnowledgeSync(BaseStage):
             )
 
         proactive_sample_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             if unavailable_notice is not None:
                 proactive_sample_section = (
                     f'\n### Proactive Task Sample\n{unavailable_notice}\n'
@@ -3086,10 +3008,10 @@ class TaskKnowledgeSync(BaseStage):
         # 5-item Proactive Task Sample for done-task completion-memory coverage,
         # which systematically missed done tasks as throughput grew (the sample
         # sorts done tasks last, so they rarely survive the top-5 cut).  Gated on
-        # `not self.remediation_mode` — mirrors proactive_sample_section
+        # `not self.inputs.remediation_mode` — mirrors proactive_sample_section
         # (remediation is a focused second pass, not general sync).
         done_audit_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             if unavailable_notice is not None:
                 done_audit_section = (
                     f'\n### Done-Task Completion-Memory Audit\n{unavailable_notice}\n'
@@ -3114,7 +3036,7 @@ class TaskKnowledgeSync(BaseStage):
                     log_event='reconciliation.done_task_audit_render_capped',
                     log_extra={
                         'project_id': self.project_id,
-                        'run_id': self._current_run_id,
+                        'run_id': run.run_id,
                         'total_since_boundary': total_audit,
                         'boundary': boundary_label,
                     },
@@ -3130,9 +3052,9 @@ class TaskKnowledgeSync(BaseStage):
         # sort ahead of blocked ones and evict them from the sample. Remediation-gated
         # like its siblings; selection and cap live in blocked_gate_audit_section.
         gate_audit_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             gate_audit_section = render_blocked_gate_audit_section(
-                filtered.active_tasks, project_id=self.project_id, run_id=self._current_run_id
+                filtered.active_tasks, project_id=self.project_id, run_id=run.run_id
             )
 
         # Inference-bearing sections (see REQUIRED_SECTIONS), bound here so their probes run first.
@@ -3149,14 +3071,14 @@ class TaskKnowledgeSync(BaseStage):
         # Compute the hint-attention section: active tasks whose memory_hints
         # need conversion from legacy list format (or are missing entirely), less
         # any task live-claimed when the tree was read (task 5093).
-        # Gated on `if not self.remediation_mode:` — mirrors proactive_sample_section
+        # Gated on `if not self.inputs.remediation_mode:` — mirrors proactive_sample_section
         # (above) because hint conversion is a general-sync activity, not a Stage 1
         # remediation task. Rendered conditionally within that gate — omitted on the
         # steady-state case where every active task already has valid dict-format hints.
         # Note: visible_active is only consumed inside the gate; active_tree_text is
         # always used for the prompt template slot regardless of remediation_mode.
         hint_conversion_section = ''
-        if not self.remediation_mode:
+        if not self.inputs.remediation_mode:
             tasks_needing_hint_attention = select_tasks_needing_hint_attention(
                 visible_active, claims_read_at=tree_read_at
             )
@@ -3190,10 +3112,10 @@ class TaskKnowledgeSync(BaseStage):
         # same-cycle Stage-1 markers whose run_id was omitted/mis-stamped by the LLM
         # producer are rescued (routed to current) rather than swept.  Best-effort:
         # any failure leaves run_window_start=None (window guard dormant this cycle).
-        run_id_for_markers = self._current_run_id
+        run_id_for_markers = run.run_id
         run_window_start: datetime | None = None
         try:
-            _run = await self.journal.get_run(self._current_run_id)
+            _run = await self.journal.get_run(run.run_id)
             _sa = getattr(_run, 'started_at', None)
             if isinstance(_sa, datetime):
                 if _sa.tzinfo is None:
@@ -3202,14 +3124,14 @@ class TaskKnowledgeSync(BaseStage):
                         'naive datetime (tzinfo=None) — journal contract requires a tz-aware '
                         'UTC datetime; normalizing to UTC here and in _marker_is_within_run_window '
                         'as defence-in-depth so the run-window sweep guard remains active',
-                        extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                        extra={'project_id': self.project_id, 'run_id': run.run_id},
                     )
                 run_window_start = _assume_utc(_sa)
         except Exception:
             logger.warning(
                 'reconciliation.assemble_payload: journal.get_run failed; '
                 'run-window sweep guard disabled this cycle',
-                extra={'project_id': self.project_id, 'run_id': self._current_run_id},
+                extra={'project_id': self.project_id, 'run_id': run.run_id},
             )
         carry_forward_run_ids = await trailing_incomplete_agent_run_ids(
             getattr(self.memory, 'recon_ledger', None),
@@ -3222,21 +3144,26 @@ class TaskKnowledgeSync(BaseStage):
             carry_forward_run_ids=carry_forward_run_ids,
         )
         active_flags = partition.current
-        self._stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
+        # Missing-run_id markers (task 1257): non-zero means Stage 1 producer drift
+        # from a PRIOR cycle. Same-cycle ones in the run window are rescued instead
+        # (task 1369) and counted below.
+        stale_missing_run_id_markers = len(partition.stale_missing_run_id_ids)
         # Single source of truth for the rescued count: read directly from
         # partition.rescued_ids, which is populated exclusively by the run-window
         # guard branches inside _query_stage2_flags (task-1381).  Avoids re-deriving
         # the partition predicate here, so any future change to the guard logic
         # automatically flows through to this counter without drift.
-        self._rescued_in_window_markers = len(partition.rescued_ids)
-        self._markers_carried_forward = len(partition.carried_forward_ids)
-        if self._markers_carried_forward:
+        rescued_in_window_markers = len(partition.rescued_ids)
+        # Prior-run markers carried forward because their run's Stage 2 agent did
+        # not complete (task 5984).
+        markers_carried_forward = len(partition.carried_forward_ids)
+        if markers_carried_forward:
             logger.info(
                 'reconciliation.stage2_markers_carried_forward',
                 extra={
                     'project_id': self.project_id,
                     'run_id': run_id_for_markers,
-                    'count': self._markers_carried_forward,
+                    'count': markers_carried_forward,
                     'owed_run_ids': sorted(carry_forward_run_ids),
                 },
             )
@@ -3344,7 +3271,7 @@ class TaskKnowledgeSync(BaseStage):
             if (fp := _flag_content_fingerprint(flag)) is not None
         }
         polled_systemic_findings = _query_recon_report_findings(
-            self._recon_report_state, self._current_run_id
+            self.collaborators.recon_report.state, run.run_id
         )
         appended = 0
         for finding in polled_systemic_findings:
@@ -3377,16 +3304,9 @@ class TaskKnowledgeSync(BaseStage):
             if fp is not None:
                 existing_content_fps.add(fp)
             appended += 1
-        self._recon_report_systemic_polled = appended
 
         flagged_text = format_flagged_items(combined_flags, run_stage='stage2')
 
-        # Stash for the post-run guard flow (task-2029 scenario b): run()'s
-        # _apply_post_flight_guards joins report.stats['flag_deleted_records']
-        # against this list on flag_id to recover (task_id, flag_type) for
-        # each FIX-C-deleted flag, so the originating Channel-1
-        # stage1_flag_marker can be tagged addressed_by=<run_id>.
-        self._stage2_combined_flags = combined_flags
 
         # Emit per-flag warnings and build the stale-flag section.
         stale_section = ''
@@ -3436,7 +3356,7 @@ class TaskKnowledgeSync(BaseStage):
         )
 
         # Step 5 in the Your Task block below prescribes a PLAIN ADDITIVE
-        # attach (append=True, metadata_mode OMITTED) for every task in the
+        # attach (metadata_mode='additive') for every task in the
         # hint-attention section, legacy-list rows included.  That is
         # sufficient because the additive branch of _merge_metadata
         # (sqlite_task_backend.py) runs apply_migrations over memory_hints on
@@ -3455,15 +3375,22 @@ class TaskKnowledgeSync(BaseStage):
         # 197893d5-90ad-4c9d-8da9-9706d85d5921, which supersedes the earlier
         # record that grounded the obsolete instruction.
         #
-        # Two guards remain, and item 5 / item 4 still carry them: a bare
-        # append=False is rejected by the task-2180 metadata-wipe guard in
-        # _resolve_metadata_mode, and metadata_mode='merge' alongside
-        # append=True is rejected too (task 3581) because honouring 'merge'
-        # shallow-overwrote a task's whole memory_hints key.  The memory
+        # Items 4 and 5 say metadata_mode='additive', never 'merge', because
+        # 'merge' shallow-overwrites a task's whole memory_hints key (task
+        # 3581); every metadata write states its mode.  The memory
         # id is kept here rather than in the prompt string so the LLM is not
         # burdened with an opaque reference it cannot look up, and the
         # traceability survives prompt rewording.
-        return f"""## Stage 2: Task-Knowledge Sync
+        # Each count is explicit, zero included, so a consumer never needs .get(..., 0).
+        stats = {
+            'stale_missing_run_id_markers': stale_missing_run_id_markers,
+            'rescued_in_window_markers': rescued_in_window_markers,
+            'stage2_markers_carried_forward': markers_carried_forward,
+            # systemic_pattern findings polled from the recon_report channel
+            # (task 1966) that survived dedup and were appended.
+            'stage2_recon_report_systemic_polled': appended,
+        }
+        return PayloadResult(text=f"""## Stage 2: Task-Knowledge Sync
 ## Project: {self.project_id}
 
 {remediation_note}### Stage 1 Report Summary
@@ -3488,16 +3415,15 @@ then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
-passing `append=True` ALONE or the equivalent `metadata_mode='additive'` — never `append=True` \
-together with `metadata_mode='merge'`, which is a contradiction the backend now rejects.
+passing `metadata_mode='additive'` — never `metadata_mode='merge'`, which would overwrite the \
+task's whole `memory_hints` key.
 5. For tasks listed in **Tasks Needing Memory Hint Attention**: attach hints with the plain \
 additive call from step 4 — \
-`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, append=True)` \
-with `metadata_mode` OMITTED. That one call serves every task in the section, whether it has no \
+`update_task(metadata={{'memory_hints': {{'entities': [...], 'queries': [...]}}}}, metadata_mode='additive')`. \
+That one call serves every task in the section, whether it has no \
 hints yet or stores them in the LEGACY list format: the backend unions your entries with any \
 hints already on the row, preserves all sibling metadata keys, and auto-converts a legacy \
-list-format row to the canonical `{{entities, queries}}` dict shape. Do NOT use a bare \
-`append=False` (the task-2180 metadata-wipe guard rejects it).
+list-format row to the canonical `{{entities, queries}}` dict shape.
 6. Proactively review the **Proactive Task Sample** regardless of Stage 1 findings: check \
 in-progress tasks for completion knowledge to capture, blocked tasks for unblock conditions \
 that may now be met, and done tasks for missing knowledge capture. **For each done task, \
@@ -3509,16 +3435,16 @@ FIRST** — if count > 0, skip the task entirely (no search, no write, no findin
 {PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
 Use project_root="{self.project_root}" for tasks scoped to this project.
 For cross-project routing see "Known Projects" above.
-"""
+""", stats=stats, carry=tuple(combined_flags))
 
     async def _build_live_workflow_section(
         self, filtered: FilteredTaskTree, tree_read_at: datetime,
     ) -> str:
         """Return the Live-Workflow Signals section for *filtered*, or ``''``.
 
-        Takes the payload's RESOLVED tree — harness-injected or self-fetched by
+        Takes the payload's RESOLVED tree — from the inputs or self-fetched by
         :meth:`assemble_payload` — and the instant it was read, which is why it
-        is not a zero-arg reader of ``self.filtered_task_tree`` like Stage 1's
+        is not a zero-arg reader of ``self.inputs.filtered_task_tree`` like Stage 1's
         same-named renderer. Claimant heartbeats are aged at *tree_read_at*,
         not at render time (task 6027). An empty active list renders ``''``
         with no I/O.
@@ -3539,12 +3465,12 @@ For cross-project routing see "Known Projects" above.
         :attr:`REQUIRED_SECTIONS` for which sections qualify.
 
         Renderers receive the payload's resolved *filtered* tree AND
-        *tree_read_at*, the instant it was read (harness-injected, or stamped
+        *tree_read_at*, the instant it was read (from the inputs, or stamped
         after the self-fetch), because :meth:`assemble_payload` may self-fetch
-        the tree rather than use the harness-injected attribute. Each renderer
+        the tree rather than use the inputs' tree. Each renderer
         keeps its own conditional-empty contract, so ``''`` is a normal result
         and no separator is added. The sections render on remediation passes
-        too: the harness sets the tree there as well.
+        too: a remediation pass's Stage2Inputs carries the tree as well.
         """
         return ''.join(
             [
@@ -3887,13 +3813,8 @@ def _select_proactive_sample(tasks: Iterable[dict], n: int) -> list[dict]:
     FilteredTaskTree.active_tasks/done_tasks/cancelled_tasks fields, which
     filter_task_tree already pre-validates to be dict-only.
     """
-    # Import from task_filter — the single source of truth for status priority
-    from fused_memory.reconciliation.task_filter import _STATUS_PRIORITY
-
     def sort_key(t: dict) -> tuple[int, int]:
-        status = t.get('status', 'pending')
-        priority = _STATUS_PRIORITY.get(status, len(_STATUS_PRIORITY))
-        return (priority, -id_key(t))
+        return (status_rank(t.get('status', 'pending')), -id_key(t))
 
     return heapq.nsmallest(n, tasks, key=sort_key)
 
@@ -3913,17 +3834,16 @@ def _needs_hint_attention(task: dict) -> bool:
        already-converted — narrowing to dict is a separable robustness change.
 
     ONE action serves BOTH True branches: a plain additive attach —
-    ``update_task(metadata={'memory_hints': ...}, append=True)`` with
-    ``metadata_mode`` OMITTED. No reshape read-modify-write is required, because
+    ``update_task(metadata={'memory_hints': ...}, metadata_mode='additive')``.
+    No reshape read-modify-write is required, because
     the additive branch runs ``apply_migrations`` over ``memory_hints`` on BOTH
     sides before merging (``sqlite_task_backend.py::_merge_metadata``), so a legacy
     list-format row is normalised to the canonical dict shape and unioned with the
     incoming hints automatically, siblings intact. ``metadata_mode='replace'`` is
     deliberately NOT prescribed here: it returns the incoming blob verbatim and
-    bypasses the corrupt-blob guard that 'merge'/'additive' enforce. (A bare
-    ``append=False`` is rejected by the task-2180 metadata-wipe guard, and
-    ``metadata_mode='merge'`` alongside ``append=True`` by the task-3581
-    nested-clobber guard.) Canonical norm: Mem0 memory
+    bypasses the corrupt-blob guard that 'merge'/'additive' enforce, and
+    'merge' would shallow-overwrite the whole ``memory_hints`` key (task 3581).
+    Canonical norm: Mem0 memory
     ``197893d5-90ad-4c9d-8da9-9706d85d5921``, which supersedes the earlier record
     whose discard premise this docstring used to carry and which the migration
     above falsifies.

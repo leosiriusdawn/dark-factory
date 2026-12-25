@@ -1,8 +1,9 @@
 """Append-only SQLite event store for orchestrator observability.
 
 Captures structured events throughout execution — agent invocations, phase
-transitions, escalations, waste, and infrastructure events.  All writes are
+transitions, escalations, waste, and infrastructure events.  ``emit`` is
 fire-and-forget: failures are logged but never propagate to callers.
+``emit_idempotent`` is the checked writer for projections: it raises.
 
 Modeled on fused-memory's WriteJournal pattern.
 """
@@ -19,7 +20,7 @@ from enum import Enum, StrEnum, unique
 from pathlib import Path
 from typing import Any
 
-from shared.run_events import EventType
+from shared.run_events import IDEMPOTENT_EVENT_TYPES, EventType, IdempotentEvent
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class ShadowSkipReason(StrEnum):
     PAUSED = 'paused'
     UNKNOWN_CANDIDATE = 'unknown_candidate'
     NO_BASE_SHA = 'no_base_sha'
+    ROLE_NOT_ADMITTED = 'role_not_admitted'
 
 
 _MERGE_FINALIZED_ROWS = f"event_type = '{EventType.merge_finalized.value}'"
@@ -151,6 +153,17 @@ class MergeFinalizedKey(Enum):
 
 
 _MERGE_FINALIZED_INDEXES = '\n'.join(key.index_ddl for key in MergeFinalizedKey)
+
+_IDEMPOTENT_TYPE_LIST = ', '.join(f"'{t.value}'" for t in sorted(IDEMPOTENT_EVENT_TYPES))
+
+# The dedup key of every projected row: replaying an already-written event is
+# a no-op.  Rows without a mutation_id (legacy) index NULL, and NULLs never
+# conflict.
+_MUTATION_ID_INDEX = (
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_events_pin_mutation_id '
+    "ON events(json_extract(data, '$.mutation_id')) "
+    f'WHERE event_type IN ({_IDEMPOTENT_TYPE_LIST});'
+)
 
 
 
@@ -228,6 +241,8 @@ class EventStore:
     One instance per orchestrator run, created in the harness and propagated
     to workflows, merge worker, steward, and scheduler.  Every ``emit()``
     call is fire-and-forget — failures log a warning but never raise.
+    :meth:`emit_idempotent` is the checked writer for projections: it
+    deduplicates by ``data.mutation_id`` and raises on failure.
     """
 
     def __init__(self, db_path: Path, run_id: str):
@@ -261,7 +276,7 @@ class EventStore:
         try:
             conn = self._connect()
             try:
-                conn.executescript(_SCHEMA + _MERGE_FINALIZED_INDEXES)
+                conn.executescript(_SCHEMA + _MERGE_FINALIZED_INDEXES + _MUTATION_ID_INDEX)
             finally:
                 conn.close()
         except Exception:
@@ -280,8 +295,15 @@ class EventStore:
     ) -> int | None:
         """Write a single event row.  Never raises.
 
-        Returns the inserted row's id, or None when the write failed.
+        Returns the inserted row's id, or None when the write failed.  A type
+        in IDEMPOTENT_EVENT_TYPES is refused and logged: it is written only by
+        :meth:`emit_idempotent`, whose mutation_id makes a replay a no-op.
         """
+        if event_type in IDEMPOTENT_EVENT_TYPES:
+            logger.error(
+                'event_store.emit refused %s: write it with emit_idempotent', event_type.value,
+            )
+            return None
         try:
             conn = self._connect()
             try:
@@ -309,6 +331,41 @@ class EventStore:
         except Exception:
             logger.warning('event_store.emit failed', exc_info=True)
             return None
+
+    def emit_idempotent(self, events: Sequence[IdempotentEvent]) -> int:
+        """Write *events* in one transaction, skipping any whose mutation_id is already written.
+
+        Each row is stamped with its event's own timestamp.  Returns the
+        number of rows newly written; a failure raises, so a caller can tell
+        an already-projected replay (0) from a write that did not happen.
+        """
+        for event in events:
+            if event.event_type not in IDEMPOTENT_EVENT_TYPES:
+                raise ValueError(
+                    f'emit_idempotent: event type {event.event_type!r} is not one '
+                    f'of IDEMPOTENT_EVENT_TYPES'
+                )
+        conn = self._connect()
+        try:
+            before = conn.total_changes
+            with conn:
+                conn.executemany(
+                    'INSERT INTO events (timestamp, run_id, task_id, event_type, data) '
+                    'VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING',
+                    [
+                        (
+                            event.timestamp.astimezone(UTC).isoformat(),
+                            self.run_id,
+                            event.task_id,
+                            event.event_type.value,
+                            json.dumps(dict(event.data)),
+                        )
+                        for event in events
+                    ],
+                )
+            return conn.total_changes - before
+        finally:
+            conn.close()
 
     def emit_checked(
         self,
@@ -445,10 +502,9 @@ class EventStore:
 
         Resolves an attach or door-coalesced loser, which never gets a row of
         its own, to the primary's outcome: the durable, restart-surviving
-        replacement for TerminalOutcomeRetention.record_alias
-        (plans/merge-status-durable-non-landed-prd.md D6/D7).  Kept apart from
-        latest_merge_finalized so a caller can tell an alias hit from a direct
-        one.  Whole-id match; same projection, run scope and read-failure
+        alias lookup (plans/merge-status-durable-non-landed-prd.md D6/D7).
+        Kept apart from latest_merge_finalized so a caller can tell an alias
+        hit from a direct one.  Whole-id match; same projection, run scope and read-failure
         policy as latest_merge_finalized.
         """
         if not request_id:
@@ -609,8 +665,52 @@ class EventStore:
             logger.warning('event_store.fetch_recent_events_by_type failed', exc_info=True)
             return []
 
+    def fetch_events_since(
+        self,
+        event_type: EventType,
+        since: datetime,
+        *,
+        exclude_task_id: str | None = None,
+        fire_safe: bool = True,
+    ) -> list[dict]:
+        """Return every *event_type* row timestamped at or after *since*, across ALL runs, oldest first.
+
+        Rows are shaped as :meth:`fetch_events_by_type_all_runs` returns them.
+        *since* is compared in UTC, the zone every row's timestamp is written
+        in.  *exclude_task_id* drops that task's rows in SQL, before any row's
+        data is parsed; rows with no task are kept.  Fire-safe: any failure, a
+        store whose ``__init__`` never ran included, logs a WARNING and returns
+        [].  ``fire_safe=False`` re-raises instead, so a caller can tell a
+        failed read from no rows.
+        """
+        try:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                    '       data, cost_usd, duration_ms '
+                    'FROM events '
+                    'WHERE event_type = ? AND timestamp >= ? '
+                    '  AND (? IS NULL OR task_id IS NULL OR task_id != ?) '
+                    'ORDER BY id',
+                    (event_type.value, since.astimezone(UTC).isoformat(), exclude_task_id, exclude_task_id),
+                ).fetchall()
+            finally:
+                conn.close()
+            return [_event_row_dict(row) for row in rows]
+        except Exception:
+            if not fire_safe:
+                raise
+            logger.warning('event_store.fetch_events_since failed', exc_info=True)
+            return []
+
     def fetch_events_by_type_all_runs(
-        self, event_type: str | EventType, *, task_id: str | None = None, fire_safe: bool = True,
+        self,
+        event_type: str | EventType,
+        *,
+        task_id: str | None = None,
+        after_id: int = 0,
+        fire_safe: bool = True,
     ) -> list[dict]:
         """Return all events of *event_type* across ALL runs, ordered by id.
 
@@ -623,7 +723,9 @@ class EventStore:
 
         When *task_id* is given, an additional ``task_id = ?`` predicate bounds
         the result set to that one task's rows (a handful, not the whole
-        cross-run history).  The ``data`` column of every returned row is
+        cross-run history).  *after_id* keeps only rows whose events-table id
+        is greater than it, so a caller holding a durable watermark reads just
+        what came after.  The ``data`` column of every returned row is
         parsed from JSON back to a dict.  Returns an empty list when no rows
         match.  Errors are logged and return [] (read path is fire-safe);
         ``fire_safe=False`` re-raises instead, so a caller can tell a failed
@@ -641,6 +743,9 @@ class EventStore:
             if task_id is not None:
                 sql += ' AND task_id = ?'
                 params.append(task_id)
+            if after_id:
+                sql += ' AND id > ?'
+                params.append(after_id)
             sql += ' ORDER BY id'
             conn = self._connect()
             try:

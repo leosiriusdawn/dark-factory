@@ -10,7 +10,7 @@ a parked carrier task done; this file pins only what the lane reports.
 
 Only public seams are driven: a real ``SpeculativeMergeWorker`` over a real
 repository, requests submitted through
-``merge_lane/intake.py::coalesce_or_enqueue_merge_request``, and the request
+``merge_lane/intake.py::dedupe_merge_request``, and the request
 futures.
 """
 

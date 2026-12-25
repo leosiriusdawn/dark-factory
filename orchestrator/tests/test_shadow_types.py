@@ -295,7 +295,7 @@ class TestSingleCopy:
     """The sibling modules consume these exact enums, never a second copy."""
 
     @pytest.mark.parametrize(
-        'model', ['glm-5.3', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'],
+        'model', ['glm-5.4', 'glm-5.3-flash', 'mimo-v2.6-pro', 'mimo-v2.6-flash'],
     )
     def test_candidate_prices_use_the_shadow_types_cost_basis(self, model):
         assert CANDIDATE_ENDPOINT_PRICES[model].cost_basis is CostBasis.SUBSCRIPTION

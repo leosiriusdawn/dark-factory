@@ -1,4 +1,11 @@
-"""Restores at start-up the file hold of each task whose recovered merge request (task 10093) or rejoin stamp (plans/one-merge-request-per-task-prd.md D19) owns it, and ends each hold when its owner does."""
+"""Holds the files of a task no workflow runs while its merge request or rejoin stamp owns them, and ends each hold when its owner does.
+
+At start-up it restores the hold of each task whose recovered merge request
+(task 10093) or rejoin stamp (plans/one-merge-request-per-task-prd.md D19)
+owns it. When a merge is submitted for a task no workflow holds, it takes the
+task's free keys for that request (:meth:`RecoveredMergeHolds.take_for_merge`,
+task 10214); a contested key is named, never waited for.
+"""
 
 from __future__ import annotations
 
@@ -32,6 +39,7 @@ __all__ = [
     'RecoveredMergeHolds',
     'RestorableRequest',
     'STAMP_HOLD_STATUSES',
+    'SubmittedRequest',
 ]
 
 
@@ -40,6 +48,7 @@ class LockRestoreReason(enum.StrEnum):
 
     RECOVERED_MERGE = 'recovered_merge'
     REJOIN_STAMP = 'rejoin_stamp'
+    SUBMITTED_MERGE = 'submitted_merge'
 
 
 class HoldShortfall(enum.StrEnum):
@@ -65,6 +74,17 @@ class _RequestOwner:
 
 
 @dataclass(frozen=True)
+class _SubmittedOwner:
+    """A merge request submitted for a task no workflow held: a sealed hand carry."""
+
+    request_id: str
+
+    kind = RestoredHoldKind.SUBMITTED_REQUEST
+    attempt_origin = AttemptOrigin.HAND_CARRY
+    waiting_since = None
+
+
+@dataclass(frozen=True)
 class _StampOwner:
     stamp: RejoinStamp
 
@@ -80,7 +100,7 @@ class _StampOwner:
         return datetime.fromisoformat(self.stamp.stamped_at)
 
 
-_Owner = _RequestOwner | _StampOwner
+_Owner = _RequestOwner | _SubmittedOwner | _StampOwner
 
 
 @dataclass(frozen=True)
@@ -111,11 +131,34 @@ class RestorableRequest(Protocol):
     @property
     def task_files(self) -> list[str] | None: ...
     @property
+    def held_lock_keys(self) -> tuple[str, ...]:
+        """The lock keys the request recorded as taken for its task at intake (task 10214); empty when none."""
+        ...
+    @property
     def result(self) -> _Outcome: ...
+
+
+@dataclass(frozen=True)
+class _Wanted:
+    """A recovered request, the keys its hold restores, and whether the request recorded them."""
+
+    request: RestorableRequest
+    keys: list[str]
+    recorded: bool
+
+
+class SubmittedRequest(Protocol):
+    @property
+    def task_id(self) -> str: ...
+    @property
+    def request_id(self) -> str: ...
 
 
 class HoldTasks(Protocol):
     """What restoring and ending a hold needs of the task store; the Scheduler is one."""
+
+    def is_dispatched(self, tid: str, /) -> bool: ...
+    def held_lock_keys(self, tid: str, /) -> frozenset[str]: ...
 
     async def get_statuses(
         self, ids: list[str] | None = ...,
@@ -144,9 +187,66 @@ class RecoveredMergeHolds:
     def holds(self, task_id: str, request_id: str) -> bool:
         """True while *task_id*'s locks are this request's restored hold, never again once it was dispatched."""
         return (
-            self._owners.get(task_id) == _RequestOwner(request_id)
+            self._owned_by_request(task_id, request_id)
             and self._tasks.restored_hold(task_id) is not None
         )
+
+    def keys_for(self, task_id: str, files: list[str]) -> list[str]:
+        """The lock keys of *task_id*'s *files*: the one home of a hold's key derivation."""
+        return list(derive_modules(files, self._lock_depth, task_id=task_id))
+
+    def may_take_for_merge(self, task_id: str) -> bool:
+        """True when a submitted merge may take or inherit *task_id*'s hold: the task is
+        not dispatched, and it holds nothing or only another merge request's live hold.
+
+        Not the negation of ``Scheduler.is_workflow_held``: a hold a rejoin stamp
+        owns is no workflow's, yet is owed a start, so a merge may not take it
+        (False here); and a task whose workflow was cancelled recently but holds
+        no keys may be taken (True here) though ``is_workflow_held`` is True.
+        """
+        if self._tasks.is_dispatched(task_id):
+            return False
+        if not self._tasks.held_lock_keys(task_id):
+            return True
+        return (
+            isinstance(self._owners.get(task_id), _RequestOwner | _SubmittedOwner)
+            and self._tasks.restored_hold(task_id) is not None
+        )
+
+    def take_for_merge(self, request: SubmittedRequest, keys: list[str]) -> UncontestedAcquisition:
+        """Take *keys*' free ones for *request*'s task until the request resolves; name the rest.
+
+        The hold is a sealed hand-carry attempt created before the keys are
+        counted (``Scheduler.restore_hold``). A hold the task already has from
+        an earlier request passes to *request*, so the earlier one's release
+        is a no-op. Synchronous: the caller's :meth:`may_take_for_merge` check
+        and this take cannot interleave. A contested key is logged, not
+        reported as a restore shortfall: nothing was promised for it.
+        """
+        tid = request.task_id
+        acquisition = self._tasks.restore_hold(
+            tid, keys, reason=LockRestoreReason.SUBMITTED_MERGE,
+            kind=RestoredHoldKind.SUBMITTED_REQUEST, attempt_origin=AttemptOrigin.HAND_CARRY,
+        )
+        if self._tasks.restored_hold(tid) is not None:
+            self._owners[tid] = _SubmittedOwner(request.request_id)
+        if acquisition.acquired:
+            logger.info(
+                'Task %s took %s for submitted merge request %s',
+                tid, list(acquisition.acquired), request.request_id,
+            )
+        if acquisition.contested:
+            logger.info(
+                'Task %s did not take %s for submitted merge request %s: held by %s',
+                tid, [blocker.module for blocker in acquisition.contested], request.request_id,
+                sorted({blocker.owner for blocker in acquisition.contested}),
+            )
+        return acquisition
+
+    def _owned_by_request(self, task_id: str, request_id: str) -> bool:
+        """True when a merge request, recovered or submitted, of *request_id* owns *task_id*'s hold."""
+        owner = self._owners.get(task_id)
+        return isinstance(owner, _RequestOwner | _SubmittedOwner) and owner.request_id == request_id
 
     def release(self, task_id: str, request_id: str) -> None:
         """End this request's restored hold; a task dispatched since keeps whatever its workflows left.
@@ -154,7 +254,7 @@ class RecoveredMergeHolds:
         Under a claim still being confirmed, the hold ends at the first
         :meth:`release_settled` after that claim is refused.
         """
-        if self._owners.get(task_id) != _RequestOwner(request_id):
+        if not self._owned_by_request(task_id, request_id):
             return
         if not self._release_owned(task_id) and task_id in self._owners:
             self._owners[task_id] = _SettledRequest(request_id)
@@ -170,7 +270,7 @@ class RecoveredMergeHolds:
 
     def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
         """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""
-        if self._owners.get(task_id) != _RequestOwner(request_id):
+        if not self._owned_by_request(task_id, request_id):
             return
         owner = _StampOwner(stamp)
         self._owners[task_id] = owner
@@ -268,7 +368,7 @@ class RecoveredMergeHolds:
     def _derive(self, task_id: str, request_id: str, files: list[str]) -> list[str] | None:
         """*files*' lock keys, or None when there are none or deriving them raised."""
         try:
-            keys = derive_modules(files, self._lock_depth, task_id=task_id)
+            keys = self.keys_for(task_id, files)
         except Exception as exc:
             logger.warning(
                 'Task %s: deriving the lock keys for %s raised; no hold restored',
@@ -279,7 +379,14 @@ class RecoveredMergeHolds:
         return keys or None
 
     async def restore(self, requests: Iterable[RestorableRequest]) -> None:
-        """Re-take each in-progress task's journalled files for its unfinished request.
+        """Re-take, for each unfinished request, the files its hold owns.
+
+        A request that recorded the keys it held at intake (``held_lock_keys``,
+        task 10214) restores exactly those, whatever its task's status: it was
+        submitted for a task no workflow held, so the status says nothing about
+        who holds the files. Any other request restores its journalled task
+        files' keys only for an in-progress task (task 10093), so only those
+        requests' statuses are read, and a failed read costs only them.
 
         Never raises: a failure restores less, so start-up goes on, and emits a
         ``recovered_merge_hold_incomplete`` naming its cause for each request it cost.
@@ -287,32 +394,39 @@ class RecoveredMergeHolds:
         wanted = self._wanted(requests)
         if not wanted:
             return
-        statuses, unread = await self._read_statuses([request.task_id for request, _keys in wanted])
-        if unread is not None:
-            for request, keys in wanted:
+        unrecorded = [w.request.task_id for w in wanted if not w.recorded]
+        statuses, unread = await self._read_statuses(unrecorded) if unrecorded else ({}, None)
+        restored = False
+        for w in wanted:
+            request = w.request
+            if not w.recorded and unread is not None:
                 self._report_shortfall(
                     request.task_id, request.request_id, HoldShortfall.STATUS_UNREAD,
-                    unheld=keys, error=unread,
+                    unheld=w.keys, error=unread,
                 )
-            return
-        restored = False
-        for request, keys in wanted:
-            if self._restorable(request, statuses.get(request.task_id)):
+                continue
+            restorable = (
+                self._unfinished(request) if w.recorded
+                else self._restorable(request, statuses.get(request.task_id))
+            )
+            if restorable:
                 restored |= self._take_contained(
-                    request.task_id, _RequestOwner(request.request_id), keys,
+                    request.task_id, _RequestOwner(request.request_id), w.keys,
                     LockRestoreReason.RECOVERED_MERGE,
                 )
         if restored:
             await self._flush_snapshot()
 
-    def _wanted(
-        self, requests: Iterable[RestorableRequest],
-    ) -> list[tuple[RestorableRequest, list[str]]]:
-        wanted: list[tuple[RestorableRequest, list[str]]] = []
+    def _wanted(self, requests: Iterable[RestorableRequest]) -> list[_Wanted]:
+        """Each unfinished request with its keys: the recorded ones verbatim, else its task files' keys."""
+        wanted: list[_Wanted] = []
         for request in requests:
-            keys = self._derive(request.task_id, request.request_id, request.task_files or [])
-            if keys is not None and not request.result.done():
-                wanted.append((request, keys))
+            recorded = list(request.held_lock_keys)
+            keys = recorded or self._derive(
+                request.task_id, request.request_id, request.task_files or [],
+            )
+            if keys and not request.result.done():
+                wanted.append(_Wanted(request, keys, recorded=bool(recorded)))
         return wanted
 
     async def _read_statuses(self, ids: list[str]) -> tuple[dict[str, str], str | None]:
@@ -334,17 +448,20 @@ class RecoveredMergeHolds:
         return statuses, None
 
     def _restorable(self, request: RestorableRequest, status: str | None) -> bool:
-        tid = request.task_id
+        """True for an in-progress task's unfinished request that recorded no keys."""
         if status != TaskStatus.IN_PROGRESS:
             logger.info(
                 'Task %s is %s, not in progress: recovered merge request %s '
-                'restores no hold', tid, status, request.request_id,
+                'restores no hold', request.task_id, status, request.request_id,
             )
             return False
+        return self._unfinished(request)
+
+    def _unfinished(self, request: RestorableRequest) -> bool:
         if request.result.done():
             logger.info(
                 'Recovered merge request %s finalized while statuses were read: '
-                'task %s restores no hold', request.request_id, tid,
+                'task %s restores no hold', request.request_id, request.task_id,
             )
             return False
         return True

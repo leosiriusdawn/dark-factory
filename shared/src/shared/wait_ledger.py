@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from enum import StrEnum
 
@@ -75,13 +75,13 @@ class TimeLedger:
         return self._verifies.total()
 
 
-_bound: ContextVar[TimeLedger | None] = ContextVar('shared.wait_ledger.bound', default=None)
+_bound: ContextVar[tuple[TimeLedger, ...]] = ContextVar('shared.wait_ledger.bound', default=())
 
 
 @contextmanager
 def bound_ledger(ledger: TimeLedger) -> Iterator[TimeLedger]:
-    """Make *ledger* the one ``waiting`` records on, in this context and the tasks it creates."""
-    token = _bound.set(ledger)
+    """Add *ledger* to the ledgers ``waiting`` records on, in this context and the tasks it creates."""
+    token = _bound.set((*_bound.get(), ledger))
     try:
         yield ledger
     finally:
@@ -90,12 +90,10 @@ def bound_ledger(ledger: TimeLedger) -> Iterator[TimeLedger]:
 
 @contextmanager
 def waiting(kind: SpanKind) -> Iterator[None]:
-    """A wait span of *kind* on the bound ledger; nothing when no ledger is bound."""
+    """A wait span of *kind* on every bound ledger; nothing when no ledger is bound."""
     if kind not in WAIT_KINDS:
         raise ValueError(f'waiting() takes a wait kind {sorted(WAIT_KINDS)}, not {kind!r}')
-    ledger = _bound.get()
-    if ledger is None:
-        yield
-        return
-    with ledger.span(kind):
+    with ExitStack() as spans:
+        for ledger in _bound.get():
+            spans.enter_context(ledger.span(kind))
         yield

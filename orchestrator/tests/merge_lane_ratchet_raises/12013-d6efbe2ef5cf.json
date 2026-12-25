@@ -1,0 +1,24 @@
+{
+  "task_id": "12013",
+  "reason": "Net-additive: task 12013 adds MergeIntake.halted_lane_waiter (a new read naming a task's undecided request buffered in a halted lane, +5 cognitive in intake_buffers.py) and a harness wiring test that joins the lane-importing test cluster with one private read (Harness._merge_worker, which has no public setter).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 79,
+      "current": 84
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6520,
+      "current": 6525
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6109,
+      "current": 6110
+    }
+  ]
+}

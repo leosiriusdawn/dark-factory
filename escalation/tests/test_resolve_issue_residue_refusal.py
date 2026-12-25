@@ -9,11 +9,11 @@ holding it used to cascade-close the record with its children undecided.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
 import pytest
-from _escalation_http import escalation_http_call
+from _close_refusal_http import served_queue
+from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
@@ -24,22 +24,18 @@ from escalation.queue import EscalationQueue
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _REFUSED = 'cancel_children_residue_requires_late_disposition'
-_WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 _STALE = 'stale_task_scoped'
 _PARENT = '91001'
 _CANCELLED = f'get_task {_PARENT}: status=cancelled'
 
 
-@pytest.fixture
-def served(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
-    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
-    return base_url, queue
+served = pytest.fixture(served_queue)
 
 
 async def _promote_alone(base_url: str, member: Escalation) -> str:
     """The id of the 1-member L2 the auto skill's residue recipe mints for *member*."""
     result = await escalation_http_call(
-        base_url, 'promote_to_l2', **_WATCHER_HEADERS,
+        base_url, 'promote_to_l2', **WATCHER_CAPABILITY,
         task_id=member.task_id, agent_role='escalation-watcher-auto', member_ids=[member.id],
         root_cause=f'cancel-children-residue:{member.task_id}',
         evidence=f'Undispositioned children of cancelled task {member.task_id}.',
@@ -52,10 +48,10 @@ async def _promote_alone(base_url: str, member: Escalation) -> str:
 
 
 async def _resolve(
-    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: str | None,
+    base_url: str, escalation_id: str, *, action: str = 'close_only', **capability: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
     return await escalation_http_call(
-        base_url, 'resolve_issue', **headers,
+        base_url, 'resolve_issue', **capability,
         escalation_id=escalation_id, action=action, resolution=_CANCELLED,
         resolution_class='benign',
     )
@@ -73,7 +69,7 @@ async def test_the_watcher_cannot_stale_close_the_l2_holding_a_residue(served):
     residue = seed_cancel_children_residue(queue, _PARENT)
     l2_id = await _promote_alone(base_url, residue)
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert result.get('code') == _REFUSED, result
     assert result['cancel_children_residue'] == [{'escalation_id': residue.id, 'task_id': _PARENT}]
@@ -86,7 +82,7 @@ async def test_the_watcher_cannot_archive_the_residue_record_itself(served, acti
     base_url, queue = served
     residue = seed_cancel_children_residue(queue, _PARENT)
 
-    result = await _resolve(base_url, residue.id, action=action, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, residue.id, action=action, **WATCHER_CAPABILITY)
 
     assert result.get('code') == _REFUSED, result
     assert _status(queue, residue.id) == (1, 'pending')
@@ -138,7 +134,7 @@ async def test_the_watcher_may_still_park_a_residue_record(served):
     base_url, queue = served
     residue = seed_cancel_children_residue(queue, _PARENT)
 
-    result = await _resolve(base_url, residue.id, action='park', **_WATCHER_HEADERS)
+    result = await _resolve(base_url, residue.id, action='park', **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     parked = queue.get(residue.id)
@@ -164,7 +160,7 @@ async def test_the_gate_keys_on_cancel_children_not_on_the_category(served):
     ordinary = seed_escalation(queue, level=1, task_id=_PARENT, category='scope_violation')
     l2_id = await _promote_alone(base_url, ordinary)
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     assert _status(queue, l2_id)[1] != 'pending'
@@ -177,7 +173,7 @@ async def test_an_already_closed_residue_no_longer_blocks_its_l2(served):
     closed = await _resolve(base_url, residue.id)
     assert 'error' not in closed, closed
 
-    result = await _resolve(base_url, l2_id, **_WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     assert _status(queue, l2_id)[1] != 'pending'

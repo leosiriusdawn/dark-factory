@@ -21,6 +21,8 @@ from shared.sandbox.backends import (
 )
 from shared.testing_sandbox import fake_sandbox_probes, forbid_sandbox_probes
 
+pytestmark = pytest.mark.security_invariant
+
 _COLUMNS = ((False, False), (False, True), (True, False), (True, True))
 
 #: preferred -> resolved backend per (landlock_ok, bwrap_ok) column FF/FT/TF/TT.

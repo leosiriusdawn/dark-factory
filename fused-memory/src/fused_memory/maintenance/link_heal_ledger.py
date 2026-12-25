@@ -9,9 +9,13 @@ distinct state. Every plan run records one examination per link it decided,
 committed with its planned rows; :meth:`LinkHealLedger.run_records` joins them
 into the run's :class:`CandidateRecord` view. A calibration of the adjudicator
 is kept per model and prompt version, so the gate on writes asks for exactly the
-adjudicator it would write with. Each sweep run records the creation window it
+adjudicator it would write with. A run row records whether the run was a dry run
+and the project scope it covered. Each sweep run records the creation window it
 examined for each project it covered; a project's next sweep starts where its
-unbroken run of complete windows ends. Nothing here is ever pruned.
+unbroken run of complete windows ends, a dry run's windows left out. A
+sweep heal that ended withheld, stale or failed is revisited until the project's
+next complete sweep without ``--dry-run`` has re-read its link
+(:meth:`LinkHealLedger.sweep_revisits`). Nothing here is ever pruned.
 
 :class:`RunLock` keeps runs one at a time: an exclusive ``flock`` plus a JSON
 record of its holder. The kernel drops a crashed holder's ``flock``, which is
@@ -27,7 +31,7 @@ import os
 import re
 import sqlite3
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -107,6 +111,11 @@ class ActionState(StrEnum):
 
 
 PENDING_STATES = frozenset({ActionState.PLANNED, ActionState.SKIPPED_CAP})
+#: The terminal states of a heal that left its link unwritten for a reason a later
+#: examination can change: a sweep re-reads such a heal's link (task 9602).
+REVISIT_STATES = frozenset({
+    ActionState.WITHHELD_UNCALIBRATED, ActionState.SKIPPED_STALE, ActionState.FAILED,
+})
 #: The states of a heal that applied: an undo marks a heal undone only after it applied,
 #: and keeps the run that applied it and the after-state that run read.
 APPLIED_STATES = frozenset({ActionState.APPLIED, ActionState.UNDONE})
@@ -128,6 +137,7 @@ _DECISIONS: Mapping[str, HealAction | Report] = MappingProxyType({
     **{report.value: report for report in Report},
 })
 _PENDING_VALUES = tuple(sorted(state.value for state in PENDING_STATES))
+_REVISIT_VALUES = tuple(sorted(state.value for state in REVISIT_STATES))
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -211,6 +221,8 @@ CREATE TABLE IF NOT EXISTS examinations (
     at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS examinations_by_run ON examinations (run_id);
+CREATE INDEX IF NOT EXISTS examinations_by_action ON examinations (action_id);
+CREATE INDEX IF NOT EXISTS examinations_by_link ON examinations (project_id, child_id, parent_id);
 CREATE TABLE IF NOT EXISTS calibrations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -242,13 +254,27 @@ _ADDED_COLUMNS = (
     ('actions', 'before_parent_snapshot_id', 'INTEGER'),
     ('actions', 'after_child_snapshot_id', 'INTEGER'),
     ('runs', 'invocation_run_id', 'TEXT'),
+    ('runs', 'dry_run', 'INTEGER NOT NULL DEFAULT 0'),
+    ('runs', 'projects_json', 'TEXT'),
+)
+
+#: Whether a heal is dry-run only: its staging run was a dry run and no examination by
+#: a non-dry-run run of the same source stands behind it (PRD H1 "Caps and storm escapes").
+_DRY_RUN_ONLY_SQL = (
+    '(SELECT staging.dry_run = 1 AND NOT EXISTS ('
+    'SELECT 1 FROM examinations JOIN runs AS examining '
+    'ON examining.run_id = examinations.run_id '
+    'WHERE examinations.action_id = actions.id AND examining.dry_run = 0 '
+    'AND examining.source = staging.source) '
+    'FROM runs AS staging WHERE staging.run_id = actions.run_id)'
 )
 
 _ACTION_COLUMNS = (
     'actions.id, actions.run_id, project_id, child_id, action, pre_image_json, '
     'post_image_json, basis_source, basis_key, child_sha256, parent_sha256, state, '
     'detail, executed_run_id, undone_run_id, before_child_snapshot_id, '
-    'before_parent_snapshot_id, after_child_snapshot_id'
+    'before_parent_snapshot_id, after_child_snapshot_id, '
+    f'{_DRY_RUN_ONLY_SQL} AS dry_run_only'
 )
 _HEALS_ONLY = f"basis_source != '{BasisSource.UNDO}'"
 _RUN_PREFIX = re.compile(r'[0-9a-f]{8,32}')
@@ -287,6 +313,10 @@ class UnknownRun(LookupError):
     """No run has that id or prefix."""
 
 
+class LedgerOutdated(LookupError):
+    """A ledger opened read-only lacks columns a run command would add in place."""
+
+
 class UnknownSnapshot(LookupError):
     """No snapshot has that id."""
 
@@ -300,7 +330,9 @@ class RunRow:
     """One run; ``invocation_run_id`` is the invocations-ledger run id its adjudicator wrote
     under (``models/invocation_ledger.py::invocations_ledger_path``), which can hold no rows,
     as when every verdict was reused; None for a run with no adjudicator, or one whose calls
-    are written nowhere."""
+    are written nowhere. ``dry_run`` is whether the run was a ``--dry-run``; ``projects`` the
+    project scope the run covered (a plan run's projects, an apply run's drain scope), None
+    on a run that recorded none."""
 
     run_id: str
     source: RunSource
@@ -311,6 +343,8 @@ class RunRow:
     plan_sha256: str | None
     plan_path: Path | None
     invocation_run_id: str | None
+    dry_run: bool = False
+    projects: tuple[str, ...] | None = None
 
     @property
     def kind(self) -> RunKind:
@@ -342,7 +376,9 @@ class WriteRecords:
 @dataclass(frozen=True)
 class ActionRow:
     """A planned heal and what became of it, with the snapshots of the records its
-    last outcome was decided on (see :class:`WriteRecords`)."""
+    last outcome was decided on (see :class:`WriteRecords`). ``dry_run_only`` is
+    derived, never stored: a dry run staged the heal and no non-dry-run run of its
+    source has examined it since."""
 
     action_id: int
     run_id: str
@@ -354,6 +390,7 @@ class ActionRow:
     before_child_snapshot_id: int | None = None
     before_parent_snapshot_id: int | None = None
     after_child_snapshot_id: int | None = None
+    dry_run_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -558,10 +595,16 @@ class LinkHealLedger:
     """``link_heal.db``: runs, adjudications and actions.
 
     One connection, in WAL under the shared durability triad; a commit per operation.
+    *read_only* opens the file as SQLite's ``mode=ro`` and changes nothing in it: no
+    pragma that writes, no DDL, no migration. It raises :class:`LedgerOutdated` when
+    the file lacks a column a run command would add.
     """
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
+        if read_only:
+            self._conn = open_read_only(db_path)
+            return
         self._conn = sqlite3.connect(db_path)
         apply_full_durability_pragmas_sync(self._conn, busy_timeout_ms=_BUSY_TIMEOUT_MS)
         self._conn.row_factory = sqlite3.Row
@@ -578,14 +621,23 @@ class LinkHealLedger:
         return CheckpointResult.from_pragma_rows(self._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)'))
 
     def start_run(
-        self, source: RunSource, *, writes: bool, invocation_run_id: str | None = None,
+        self,
+        source: RunSource,
+        *,
+        writes: bool,
+        invocation_run_id: str | None = None,
+        dry_run: bool = False,
+        projects: Sequence[str] | None = None,
     ) -> str:
         run_id = new_run_id()
         with self._conn:
             self._conn.execute(
-                'INSERT INTO runs (run_id, source, writes, started_at, invocation_run_id) '
-                'VALUES (?, ?, ?, ?, ?)',
-                (run_id, source.value, int(writes), _now(), invocation_run_id),
+                'INSERT INTO runs (run_id, source, writes, started_at, invocation_run_id, '
+                'dry_run, projects_json) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    run_id, source.value, int(writes), _now(), invocation_run_id,
+                    int(dry_run), None if projects is None else json.dumps(list(projects)),
+                ),
             )
         return run_id
 
@@ -644,12 +696,16 @@ class LinkHealLedger:
 
     @contextlib.contextmanager
     def publishing_planned(
-        self, run_id: str, examinations: Sequence[ExaminationRecord], source: RunSource,
+        self,
+        run_id: str,
+        examinations: Sequence[ExaminationRecord],
+        source: RunSource,
+        projects: Collection[str] | None = None,
     ) -> Iterator[list[ActionRow]]:
         """Record *examinations* as *run_id*'s, adding each staged heal as a planned row
         and retiring each pending row an examination supersedes, and yield *source*'s
-        pending rows, the new ones included. Everything commits when the body returns
-        and is rolled back when it raises."""
+        pending rows in *projects*, the new ones included. Everything commits when the
+        body returns and is rolled back when it raises."""
         with self._conn:
             at = _now()
             for examination in examinations:
@@ -660,7 +716,7 @@ class LinkHealLedger:
                 )
                 examination_id = self._insert_examination(run_id, examination, action_id, at)
                 self._supersede(run_id, examination, examination_id, at)
-            yield self.pending_actions(source)
+            yield self.pending_actions(source, projects)
 
     def _supersede(
         self, run_id: str, examination: ExaminationRecord, examination_id: int, at: str,
@@ -785,12 +841,61 @@ class LinkHealLedger:
         )
         return _lastrowid(cursor)
 
-    def pending_actions(self, source: RunSource) -> list[ActionRow]:
-        """Planned or cap-skipped heals planned by runs of *source*, oldest first."""
+    def pending_actions(
+        self, source: RunSource, projects: Collection[str] | None = None,
+    ) -> list[ActionRow]:
+        """Planned or cap-skipped heals planned by runs of *source* in *projects*,
+        oldest first; *projects* None means every project."""
+        scope, scope_params = '', ()
+        if projects is not None:
+            wanted = tuple(projects)
+            scope = f" AND project_id IN ({', '.join('?' for _ in wanted)})"
+            scope_params = wanted
         return self._action_rows(
             f'SELECT {_ACTION_COLUMNS} FROM actions JOIN runs ON runs.run_id = actions.run_id '
-            f'WHERE runs.source = ? AND state IN (?, ?) AND {_HEALS_ONLY} ORDER BY actions.id',
-            (source.value, *_PENDING_VALUES),
+            f'WHERE runs.source = ? AND state IN (?, ?) AND {_HEALS_ONLY}{scope} '
+            'ORDER BY actions.id',
+            (source.value, *_PENDING_VALUES, *scope_params),
+        )
+
+    def sweep_revisits(self, projects: Collection[str]) -> list[ActionRow]:
+        """The heals sweep runs staged in *projects* that ended withheld, stale or
+        failed (:data:`REVISIT_STATES`) and that no complete sweep without
+        ``--dry-run`` has re-read since, oldest first: the links a sweep re-reads
+        whatever its window admits.
+
+        Each such outcome is revisited until one complete sweep without
+        ``--dry-run`` of its project has re-read it: a heal is kept while the run
+        that left it in that state is no older than the project's latest such sweep
+        (every one is kept before there is any). A dry run or an incomplete run
+        settles nothing. Runs are ordered by their ledger id, never by clock. The
+        set is read before a sweep's plan run exists, so outcomes that run makes
+        itself carry a later id and are revisited by the next sweep.
+        """
+        wanted = tuple(projects)
+        if not wanted:
+            return []
+        return self._action_rows(
+            f'SELECT {_ACTION_COLUMNS} FROM actions '
+            'JOIN runs AS staged_by ON staged_by.run_id = actions.run_id '
+            'JOIN runs AS executed_by ON executed_by.run_id = actions.executed_run_id '
+            f"WHERE staged_by.source = ? AND state IN ({', '.join('?' for _ in REVISIT_STATES)}) "
+            f"AND {_HEALS_ONLY} AND project_id IN ({', '.join('?' for _ in wanted)}) "
+            'AND executed_by.id >= COALESCE(('
+            'SELECT MAX(swept.id) FROM sweep_windows AS w '
+            'JOIN runs AS swept ON swept.run_id = w.run_id '
+            'WHERE w.project_id = actions.project_id AND w.complete = 1 '
+            'AND swept.dry_run = 0), 0) '
+            'ORDER BY actions.id',
+            (RunSource.SWEEP.value, *_REVISIT_VALUES, *wanted),
+        )
+
+    def executed_actions(self, executed_run_id: str) -> list[ActionRow]:
+        """Every heal run *executed_run_id* executed, in whatever state it left it."""
+        return self._action_rows(
+            f'SELECT {_ACTION_COLUMNS} FROM actions WHERE executed_run_id = ? '
+            f'AND {_HEALS_ONLY} ORDER BY id',
+            (executed_run_id,),
         )
 
     def run_actions(self, run_id: str) -> list[ActionRow]:
@@ -1087,9 +1192,13 @@ class LinkHealLedger:
     def sweep_watermark(self, project_id: str) -> datetime | None:
         """Where *project_id*'s next sweep starts: the end of the unbroken run of
         complete sweep windows from its first sweep, or that first window's start
-        when it was incomplete; ``None`` before any sweep."""
+        when it was incomplete; ``None`` before any sweep. A ``--dry-run`` sweep's window
+        is left out: its heals are released only when a sweep without ``--dry-run``
+        re-examines their links, so the next such sweep must start no later than it."""
         rows = self._conn.execute(
-            'SELECT since, until, complete FROM sweep_windows WHERE project_id = ? ORDER BY id',
+            'SELECT w.since, w.until, w.complete FROM sweep_windows w '
+            'JOIN runs r ON r.run_id = w.run_id '
+            'WHERE w.project_id = ? AND r.dry_run = 0 ORDER BY w.id',
             (project_id,),
         )
         return _contiguous_end(
@@ -1153,6 +1262,26 @@ _RECORD_SELECT = (
     'LEFT JOIN adjudications ON examinations.basis_source = ? '
     'AND adjudications.id = CAST(examinations.basis_key AS INTEGER)'
 )
+
+def open_read_only(db_path: Path) -> sqlite3.Connection:
+    """*db_path* opened read-only, refused with :class:`LedgerOutdated` when it lacks
+    any column of ``_ADDED_COLUMNS``."""
+    conn = sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f'PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}')
+    missing = [
+        f'{table}.{column}'
+        for table, column, _ddl in _ADDED_COLUMNS
+        if column not in {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
+    ]
+    if missing:
+        conn.close()
+        raise LedgerOutdated(
+            f'link-heal ledger {db_path} lacks {", ".join(missing)}; any link-heal run '
+            'command (plan, apply, sweep, undo, calibrate) adds them in place',
+        )
+    return conn
+
 
 def _contiguous_end(windows: Iterable[tuple[CreatedWindow, bool]]) -> datetime | None:
     """The end of the unbroken run of complete *windows*, each paired with whether it
@@ -1219,6 +1348,10 @@ def _run_row(row: sqlite3.Row) -> RunRow:
         plan_sha256=row['plan_sha256'],
         plan_path=None if row['plan_path'] is None else Path(row['plan_path']),
         invocation_run_id=row['invocation_run_id'],
+        dry_run=bool(row['dry_run']),
+        projects=(
+            None if row['projects_json'] is None else tuple(json.loads(row['projects_json']))
+        ),
     )
 
 
@@ -1244,6 +1377,7 @@ def _action_row(row: sqlite3.Row) -> ActionRow:
         before_child_snapshot_id=row['before_child_snapshot_id'],
         before_parent_snapshot_id=row['before_parent_snapshot_id'],
         after_child_snapshot_id=row['after_child_snapshot_id'],
+        dry_run_only=bool(row['dry_run_only']),
     )
 
 

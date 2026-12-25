@@ -33,6 +33,7 @@ from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
+from orchestrator.agent_cgroups import AgentCgroups
 from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
@@ -1351,6 +1352,8 @@ def _init_harness_state_for_test(h: Harness) -> None:
     # gate starts at the package-default thresholds and the policy retunes it
     # from the late-bound config at each report, as it does in production.
     h._api_health = ApiHealthPolicy(ApiHealthGate(), lambda: h.config.api_health)
+    # Unprepared, so it never reads the config it holds: fixtures set h.config later.
+    h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
 
 
 _LANE_TIMING_INPUTS = (
@@ -1543,6 +1546,7 @@ _GATE_PROPERTY_DEFAULTS: dict[str, object] = {
     'is_paused': False,
     'project_id': None,
     'run_id': None,
+    'reserve_waits': (),
 }
 # Guard: catch stale keys in _GATE_PROPERTY_DEFAULTS (e.g. renamed @property).
 # Runs at import time so a typo or post-rename ghost key surfaces immediately.
@@ -1759,7 +1763,6 @@ def build_usage_gate(
     gate._run_id = None
     gate._last_account_name = None
     gate._background_tasks = set()
-    gate._probe_config_dir = MagicMock()
     gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)

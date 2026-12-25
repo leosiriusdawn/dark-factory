@@ -17,7 +17,7 @@ import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import Plan, PlanState, TaskArtifacts
 from orchestrator.config import SessionResumeConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
@@ -112,13 +112,14 @@ def _make_plan(
     task_id: str = 'test',
     *,
     session_id: str | None = None,
+    confirmed_at: str | None = None,
 ) -> dict:
     """Build a plan dict with the given step completion counts.
 
-    When ``session_id`` is provided, the plan is provenance-stamped (mirrors
-    artifacts.stamp_plan_provenance), which signals the recovery path that
-    the architect already produced this plan and the worktree should be
-    preserved for revalidation rather than wiped.
+    ``confirmed_at`` writes ``_finalized_at`` (the plan was confirmed) and
+    ``session_id`` writes ``_session_id`` (a session stamped it). A plan with
+    steps and both is STAMPED; with steps and neither it is PARTIAL; with no
+    steps it is a SHELL whatever it carries.
     """
     steps = []
     for i in range(steps_total):
@@ -133,9 +134,14 @@ def _make_plan(
         'title': 'Test Task',
         'steps': steps,
     }
+    if confirmed_at is not None:
+        plan['_finalized_at'] = confirmed_at
     if session_id is not None:
         plan['_session_id'] = session_id
     return plan
+
+
+_CONFIRMED_AT = '2026-12-01T00:00:00+00:00'
 
 
 def _setup_worktree(base: Path, task_id: str, plan: dict | None = None):
@@ -277,7 +283,13 @@ def _reasons_for(
 
 def _streak(harness: Harness) -> int:
     """The current run of genuine session-resume failures."""
-    return harness._session_resume_fallback_streak
+    return harness._session_resume_failures.value(None)
+
+
+def _seed_streak(harness: Harness, n: int) -> None:
+    """Put a run of *n* genuine session-resume failures in progress."""
+    for _ in range(n):
+        harness._session_resume_failures.bump(None)
 
 
 def _chain_stamp(harness: Harness) -> float | None:
@@ -424,18 +436,14 @@ class TestRecoverCrashedTasks:
         harness.git_ops.cleanup_worktree.assert_called_once_with(wt, '36')  # type: ignore[attr-defined]
 
     async def test_recover_plan_no_progress_cleaned_up(self, harness: Harness):
-        """Unstamped plan with all steps pending -> cleaned up.
+        """A confirmed but unowned plan with all steps pending -> cleaned up.
 
-        The predicate is ``_session_id`` presence rather than step-count alone:
-        an unstamped plan represents a half-written architect output (the
-        stamp is applied AFTER successful create_plan), so there is nothing
-        worth preserving.
+        ``_plan`` plans such a plan afresh (only its proposals carry over),
+        so the worktree holds nothing a resumed dispatch would reuse.
         """
-        plan = _make_plan(steps_done=0, steps_total=4)
-        # Predicate-shape lock: this scenario must hit the "unstamped" branch.
-        assert '_session_id' not in plan, (
-            '_make_plan default must produce an unstamped plan'
-        )
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='37', confirmed_at=_CONFIRMED_AT)
+        # Predicate-shape lock: this scenario must be CONFIRMED, not STAMPED.
+        assert Plan.from_json(plan).state is PlanState.CONFIRMED
         wt = _setup_worktree(harness.git_ops.worktree_base, '37', plan)
 
         await harness._recover_crashed_tasks()
@@ -456,7 +464,7 @@ class TestRecoverCrashedTasks:
         """
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='38',
-            session_id='38-deadbeefcafe',
+            session_id='38-deadbeefcafe', confirmed_at=_CONFIRMED_AT,
         )
         wt = _setup_worktree(harness.git_ops.worktree_base, '38', plan)
         # Seed a stale plan.lock to verify it's unlinked on preservation.
@@ -474,6 +482,43 @@ class TestRecoverCrashedTasks:
         assert '38' in harness._preserved_worktrees
         # Stale lock cleared.
         assert not lock_path.exists()
+
+    async def test_recover_partial_no_done_preserved_for_the_completion_pass(self, harness: Harness):
+        """A PARTIAL zero-done plan (steps, never confirmed, never stamped) is preserved.
+
+        Open question 1 of the S9 PRD, decided: ``_plan`` finishes a PARTIAL
+        plan with its completion pass, so wiping the worktree would cost an
+        architect re-plan.
+        """
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='39')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        wt = _setup_worktree(harness.git_ops.worktree_base, '39', plan)
+        lock_path = wt / '.task' / 'plan.lock'
+        lock_path.write_text(json.dumps({'session_id': 'old', 'owner_pid': 1}))
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
+
+        await harness._recover_crashed_tasks()
+
+        cleanup.assert_not_awaited()
+        assert wt.exists()
+        assert '39' not in harness._recovered_plans
+        assert '39' in harness._preserved_worktrees
+        assert not lock_path.exists()
+
+    async def test_recover_shell_plan_carrying_a_session_is_cleaned_up(self, harness: Harness):
+        """A stepless plan is a SHELL whatever markers it carries: a bare ``_session_id`` preserves nothing."""
+        plan = _make_plan(steps_done=0, steps_total=0, task_id='40', session_id='40-deadbeefcafe')
+        assert Plan.from_json(plan).state is PlanState.SHELL
+        wt = _setup_worktree(harness.git_ops.worktree_base, '40', plan)
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
+
+        await harness._recover_crashed_tasks()
+
+        assert '40' not in harness._recovered_plans
+        assert '40' not in harness._preserved_worktrees
+        cleanup.assert_awaited_once_with(wt, '40')
 
     async def test_recover_corrupt_plan_cleaned_up(self, harness: Harness):
         """Invalid JSON in plan.json -> cleaned up with warning."""
@@ -611,6 +656,43 @@ class TestRecoverCrashedTasks:
         # the next reconcile sweep should not see the task as preserved.
         assert '77' not in harness._preserved_worktrees
 
+    async def test_a_recovered_partial_plan_with_a_done_step_is_handed_in_as_recovered(self, harness: Harness):
+        """Row 5b, harness half: a recovered plan reaches the workflow marked 'recovered', never confirmed here.
+
+        The plan's step-1 was pre-satisfied at authoring time and the
+        architect died before confirm_plan, so it is PARTIAL. The workflow,
+        not the harness, decides what to do with it: origin 'recovered'
+        keeps it from being confirmed INJECTED.
+        """
+        plan = _make_plan(steps_done=1, steps_total=2, task_id='77')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        harness._recovered_plans['77'] = plan
+
+        assignment = MagicMock()
+        assignment.task_id = '77'
+        assignment.task = {'title': 'Recovered task'}
+
+        sem = MagicMock()
+        sem.release = MagicMock()
+
+        with patch('orchestrator.harness.build_workflow') as MockWorkflow:
+            mock_wf = AsyncMock()
+            mock_wf.artifacts = None
+            mock_wf.run.return_value = MagicMock(value='done')
+            mock_wf.metrics = MagicMock(
+                total_cost_usd=0.0,
+                total_duration_ms=0,
+                agent_invocations=0,
+            )
+            MockWorkflow.return_value = mock_wf
+
+            await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
+
+        call_kwargs = MockWorkflow.call_args.kwargs
+        assert call_kwargs['initial_plan'] is plan
+        assert call_kwargs['initial_plan_origin'] == 'recovered'
+        assert '_finalized_at' not in plan
+
     async def test_recover_plan_task_id_mismatch_cleaned_up(self, harness: Harness):
         """Plan whose task_id doesn't match the worktree dir -> cleaned up."""
         plan = _make_plan(steps_done=3, steps_total=5, task_id='216')
@@ -715,7 +797,7 @@ class TestRecoverCrashedTasks:
         """A stamped plan path takes precedence; any sidecar is stale and cleared."""
         plan = _make_plan(
             steps_done=0, steps_total=2, task_id='66',
-            session_id='66-aaaabbbbcccc',
+            session_id='66-aaaabbbbcccc', confirmed_at=_CONFIRMED_AT,
         )
         wt = _setup_worktree(harness.git_ops.worktree_base, '66', plan)
         sidecar_path = wt / '.task' / 'agent_session.json'
@@ -742,8 +824,8 @@ class TestRecoverCrashedTasks:
         # Task with no plan — should be cleaned
         wt_noplan = _setup_worktree(base, '51')
 
-        # Task with no progress — should be cleaned
-        plan_empty = _make_plan(steps_done=0, steps_total=3)
+        # Task with no progress (a stepless SHELL plan) — should be cleaned
+        plan_empty = _make_plan(steps_done=0, steps_total=0, task_id='52')
         wt_noprog = _setup_worktree(base, '52', plan_empty)
 
         await harness._recover_crashed_tasks()
@@ -1329,7 +1411,7 @@ class TestAdoptFilesConfigDirAmbiguousL1:
         wt = self._ambiguous_worktree(harness)
         # A ``time.monotonic()`` reading, matching what _run_slot stamps.
         seeded_at = time.monotonic()
-        harness._session_resume_fallback_streak = 7
+        _seed_streak(harness, 7)
         harness._last_session_resume_fallback_at = seeded_at
 
         _adopt(harness, wt, '3464')
@@ -1984,7 +2066,7 @@ class TestRecoverCrashedTasksWarmLaneEdgeCases:
         base = harness.git_ops.worktree_base
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='77',
-            session_id='77-aabbccddeeff',
+            session_id='77-aabbccddeeff', confirmed_at=_CONFIRMED_AT,
         )
         lane_path = _setup_lane(base, '_lane-1', plan)
         lock_path = TaskArtifacts.task_root_for(base, '77') / 'plan.lock'
@@ -2602,6 +2684,7 @@ class TestRecordDrivenRecovery:
         base = harness.git_ops.worktree_base
         plan = _make_plan(
             steps_done=0, steps_total=4, task_id='42', session_id='sess-abc',
+            confirmed_at=_CONFIRMED_AT,
         )
         lane = _setup_lane(base, '_lane-0', plan)
         lifecycle = harness.git_ops._lane_lifecycle
@@ -2630,6 +2713,40 @@ class TestRecordDrivenRecovery:
 
         harness.git_ops.quarantine_worktree.assert_not_called()  # type: ignore[attr-defined]
         harness.git_ops.cleanup_worktree.assert_not_called()  # type: ignore[attr-defined]
+
+    async def test_adopt_partial_zero_completed_preserves_for_the_completion_pass(
+        self, harness: Harness,
+    ):
+        """ADOPT + a PARTIAL zero-done plan (never confirmed, never stamped) is preserved, not pre-loaded.
+
+        ``_plan`` finishes a PARTIAL plan with its completion pass, so it is
+        kept exactly as a STAMPED one is; its stale plan.lock is cleared.
+        """
+        pool = _attach_pool(harness, size=2)
+        base = harness.git_ops.worktree_base
+        plan = _make_plan(steps_done=0, steps_total=4, task_id='42')
+        assert Plan.from_json(plan).state is PlanState.PARTIAL
+        lane = _setup_lane(base, '_lane-0', plan)
+        lock_path = TaskArtifacts.task_root_for(base, '42') / 'plan.lock'
+        lock_path.write_text(json.dumps({'session_id': 'old', 'owner_pid': 1}))
+        lifecycle = harness.git_ops._lane_lifecycle
+        _seed_lane_record(lifecycle, lane, task_id='42', branch='task/42')
+
+        harness.git_ops._is_registered_worktree = AsyncMock(return_value=True)
+        harness.git_ops.lane_branch_checkouts = AsyncMock(
+            return_value={'42': lane},
+        )
+        harness.scheduler.get_status = AsyncMock(return_value=None)  # non-terminal
+        cleanup = AsyncMock()
+        harness.git_ops.cleanup_worktree = cleanup
+
+        await harness._recover_crashed_tasks()
+
+        assert pool.assignment_for('42') == lane
+        assert '42' not in harness._recovered_plans
+        assert '42' in harness._preserved_worktrees
+        assert not lock_path.exists()
+        cleanup.assert_not_awaited()
 
 
 # ===========================================================================
@@ -2788,6 +2905,7 @@ class TestRecoveryReadsTheTaskRoot:
         _setup_worktree(base, '38')
         task_root = _setup_task_plan(base, '38', _make_plan(
             steps_done=0, steps_total=4, task_id='38', session_id='38-deadbeefcafe',
+            confirmed_at=_CONFIRMED_AT,
         ))
         lock_path = _stale_lock(task_root)
 
@@ -3799,7 +3917,7 @@ class TestSessionResumeGuard:
             'resume_count': 0,
         }
         _make_archive(harness.config.project_root, 'dz1', 'uuid-delta-e2e')
-        harness._session_resume_fallback_streak = 2  # a run in progress
+        _seed_streak(harness, 2)  # a run in progress
 
         resume_id = await _drive_session_slot(harness, 'dz1', session)  # no config_dir
 
@@ -4746,6 +4864,39 @@ class TestSessionResumeStorm:
         assert _streak(harness) == 4
         assert q.submit.call_count == 1
 
+    async def test_one_storm_l1_per_run_and_a_survival_rearms_the_next_run(
+        self, harness: Harness,
+    ):
+        """Genuine failures inside the window file exactly one storm L1 however
+        many follow (the dedup holds); one surviving resume retires the run, so
+        the next run reaches the threshold again from 1."""
+        # The window is not under test, and note_resume_failed reads the real
+        # monotonic clock, so make it one no run of this test can outlast
+        # (storm_window_secs has no upper bound).
+        harness.config.session_resume = SessionResumeConfig(
+            fallback_storm_threshold=3, storm_window_secs=10**9,
+        )
+        q = self._queue()
+        q.has_open_l1 = MagicMock(side_effect=lambda _s: q.submit.call_count > 0)
+        harness._escalation_queue = q
+
+        for i in range(6):
+            harness.note_resume_failed(self._report(i))
+        assert q.submit.call_count == 1
+
+        harness.note_resume_succeeded()
+        # The operator resolved the first storm L1: the dedup no longer holds.
+        q.has_open_l1 = MagicMock(side_effect=lambda _s: q.submit.call_count > 1)
+        harness.note_resume_failed(self._report(10))
+        assert _streak(harness) == 1
+        harness.note_resume_failed(self._report(11))
+        assert q.submit.call_count == 1, 'the survival must have ended the run'
+        harness.note_resume_failed(self._report(12))
+        assert q.submit.call_count == 2
+        for i in range(13, 16):
+            harness.note_resume_failed(self._report(i))
+        assert q.submit.call_count == 2
+
     @pytest.mark.parametrize('outcome', ['miss', 'disabled'])
     async def test_sink_ignores_by_design_restore_outcomes(
         self, harness: Harness, outcome: str,
@@ -4941,7 +5092,7 @@ class TestSessionResumeStorm:
         harness.note_resume_failed(self._report(0))
         assert _streak(harness) == 1
 
-        for field in ('_session_resume_fallback_streak',
+        for field in ('_session_resume_failures',
                       '_last_session_resume_fallback_at',
                       '_eligible_but_failed_resumes'):
             assert field in vars(harness), f'{field} must be per-instance state'
@@ -5347,9 +5498,9 @@ class TestCrashRecoveryPromptNote:
         """
         from shared.cli_invoke import (
             CRASH_RECOVERY_RESUME_PROMPT,
-            AgentResult,
             invoke_with_cap_retry,
         )
+        from shared.cli_result import AgentResult
 
         seen: dict = {}
 
@@ -5377,9 +5528,9 @@ class TestCrashRecoveryPromptNote:
         """
         from shared.cli_invoke import (
             CRASH_RECOVERY_RESUME_PROMPT,
-            AgentResult,
             invoke_with_cap_retry,
         )
+        from shared.cli_result import AgentResult
 
         seen: dict = {}
 

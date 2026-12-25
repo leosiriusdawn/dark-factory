@@ -117,9 +117,9 @@ class TestComputePreexistingMainBreakFingerprint:
 
     def test_returns_empty_on_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """When compute_content_fingerprint raises, helper returns '' (fail-safe)."""
-        import escalation.dedupe as dedupe_mod
+        import orchestrator.workflow as workflow_mod
         monkeypatch.setattr(
-            dedupe_mod, 'compute_content_fingerprint',
+            workflow_mod, 'compute_content_fingerprint',
             lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('injected')),
         )
         from orchestrator.workflow import compute_preexisting_main_break_fingerprint
@@ -243,3 +243,142 @@ class TestSubmitToMergeQueueMainHealthRouting:
         assert call_kwargs.get('dedupe_fingerprint') is None, (
             f'Generic path must not set dedupe_fingerprint; got {call_kwargs}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 6658: a declared train's group merge comes back main-health-red
+# ---------------------------------------------------------------------------
+
+
+_TRAIN_MEMBERS = [
+    {'id': '101', 'status': 'merge-deferred', 'metadata': {'train': {'id': 'T1', 'order': 0}}},
+    {'id': '102', 'status': 'merge-deferred', 'metadata': {'train': {'id': 'T1', 'order': 1}}},
+    {'id': '103', 'status': 'merge-deferred', 'metadata': {'train': {'id': 'T1', 'order': 2}}},
+]
+
+
+def _make_train_tip_workflow(tmp_path: Path) -> tuple[TaskWorkflow, MagicMock, asyncio.Queue]:
+    """A declared-train tip (task 103) ready for ``_maybe_enqueue_group_merge``.
+
+    Follows the consumer-fixture pattern of
+    test_workflow_train_halt_owner.py::_make_consumer_fixture, built locally
+    and without a merge worker, so the deterministic no-fix-owner branch of
+    the main-health handling runs, as in the solo test above.
+    """
+    config = _make_config(tmp_path)
+    # Off: the queue's docs-lane classification would read git for task/103.
+    config.narrow_merge_gate.enabled = False
+    assignment = TaskAssignment(
+        task_id='103',
+        task={
+            'id': '103', 'title': 'X', 'description': '',
+            'status': 'merge-deferred',
+            'metadata': {'files': ['lib'], 'train': {'id': 'T1', 'order': 2}},
+            'dependencies': [],
+        },
+        modules=['lib'],
+    )
+    git_ops = MagicMock(spec=GitOps)
+    git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)
+    git_ops.config = MagicMock(branch_prefix='task/', main_branch='main')
+    scheduler = MagicMock()
+    scheduler.set_task_status = AsyncMock()
+    scheduler.mark_done = AsyncMock()
+    scheduler.update_task = AsyncMock(return_value=True)
+    scheduler.tasks_by_train = AsyncMock(return_value=[dict(m) for m in _TRAIN_MEMBERS])
+    scheduler.get_statuses = AsyncMock(return_value=(
+        {'101': 'merge-deferred', '102': 'merge-deferred', '103': 'merge-deferred'}, None,
+    ))
+    merge_queue: asyncio.Queue = asyncio.Queue()
+    workflow = TaskWorkflow(
+        assignment=assignment,
+        config=config,
+        git_ops=git_ops,
+        scheduler=scheduler,
+        briefing=MagicMock(),
+        mcp=MagicMock(),
+        escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+        merge_queue=merge_queue,
+        merge_worker=None,
+    )
+    worktree = tmp_path / 'task-wt'
+    worktree.mkdir()
+    workflow.worktree = worktree
+    artifacts = TaskArtifacts(worktree)
+    artifacts.init('103', 'X', 'desc', base_commit='base-sha')
+    workflow.artifacts = artifacts
+    workflow.plan = {'task_id': '103', 'steps': []}
+    workflow.event_store = None
+    return workflow, scheduler, merge_queue
+
+
+class TestTrainGroupMergeMainHealthRouting:
+    """A declared train's main-health-red group merge takes the solo routing.
+
+    The train verify can classify main as red (``classify_main_health_red``),
+    and the tip's consumer must then route it through the same shared,
+    dedup'd ``preexisting_main_break`` L1 handling as a solo merge, rather
+    than filing its own generic 'Group merge for train ... failed' human L1.
+    """
+
+    @pytest.mark.asyncio
+    async def test_main_health_red_routes_to_the_shared_l1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from _merge_lane_fakes import drive_merge
+
+        workflow, scheduler, merge_queue = _make_train_tip_workflow(tmp_path)
+        mark_blocked_mock = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        monkeypatch.setattr(workflow, '_mark_blocked', mark_blocked_mock)
+        monkeypatch.setattr(workflow, '_write_merge_failure_review', MagicMock())
+
+        outcome = MergeOutcome(
+            'blocked',
+            reason=f'{MAIN_HEALTH_RED_REASON_PREFIX} (category=compile_error): error TS2322',
+            failure_category='compile_error',
+            failure_cause_hint='error TS2322',
+            dedupe_fingerprint='fp-train-1',
+        )
+        driven = await drive_merge(workflow._maybe_enqueue_group_merge(), merge_queue, outcome)
+
+        assert driven.result == WorkflowOutcome.BLOCKED
+        assert workflow.escalation_queue is not None
+        [esc] = workflow.escalation_queue.get_pending()
+        assert esc.category == 'preexisting_main_break'
+        assert esc.level == 1
+        assert esc.dedupe_fingerprint == 'fp-train-1'
+
+        mark_blocked_mock.assert_awaited_once()
+        assert mark_blocked_mock.await_args is not None
+        args, kwargs = mark_blocked_mock.await_args
+        assert kwargs.get('skip_escalation') is True, kwargs
+        assert kwargs.get('escalate_to_human') is not True, kwargs
+        reason = args[0] if args else kwargs.get('reason', '')
+        assert not reason.startswith('Group merge for train'), reason
+
+        touched = {call.args[0] for call in scheduler.set_task_status.await_args_list}
+        assert not touched & {'101', '102'}, scheduler.set_task_status.await_args_list
+        scheduler.mark_done.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_non_main_health_blocked_keeps_the_generic_train_arm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from _merge_lane_fakes import drive_merge
+
+        workflow, _scheduler, merge_queue = _make_train_tip_workflow(tmp_path)
+        mark_blocked_mock = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        monkeypatch.setattr(workflow, '_mark_blocked', mark_blocked_mock)
+        monkeypatch.setattr(workflow, '_write_merge_failure_review', MagicMock())
+
+        outcome = MergeOutcome(
+            'blocked', reason='Train merge rejected: tip branch rebase conflict on main',
+        )
+        driven = await drive_merge(workflow._maybe_enqueue_group_merge(), merge_queue, outcome)
+
+        assert driven.result == WorkflowOutcome.BLOCKED
+        mark_blocked_mock.assert_awaited_once()
+        assert mark_blocked_mock.await_args is not None
+        args, kwargs = mark_blocked_mock.await_args
+        assert kwargs.get('escalate_to_human') is True, kwargs
+        assert args[0].startswith('Group merge for train'), args

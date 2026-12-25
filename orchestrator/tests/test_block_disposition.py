@@ -183,7 +183,7 @@ class TestClassifyFailureKnownRows:
         assert disp.category is FailureCategory.NONE
 
     def test_session_budget_exhausted_blocks_non_escalating(self):
-        from shared.usage_gate import SessionBudgetExhausted
+        from shared.account_state import SessionBudgetExhausted
 
         from orchestrator.verify_categories import FailureCategory
         from orchestrator.workflow_types import RequeueKind, classify_failure

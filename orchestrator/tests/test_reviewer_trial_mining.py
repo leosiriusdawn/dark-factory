@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _eval_refusal import REFUSAL_COST_USD, answered, refused_agent_result
+from _eval_refusal import REFUSAL_COST_USD, answered, server_refused_agent_result
 from _reviewer_trial_mining_fixtures import (
     build_synthetic_runs_db,
     make_git_repo_with_merge,
@@ -23,7 +23,7 @@ from _reviewer_trial_mining_fixtures import (
     write_sample_escalations,
 )
 from click.testing import CliRunner
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.evals.measurement import MeasurementStage, Scored, Unmeasured, UnmeasuredCause
 from orchestrator.evals.reviewer_trial.__main__ import cli
@@ -389,10 +389,10 @@ class TestProposeLabelsFrontier:
 
     @pytest.mark.asyncio
     async def test_a_refused_call_is_unmeasured_not_clean(self) -> None:
-        outcome, _ = await _propose(refused_agent_result())
+        outcome, _ = await _propose(server_refused_agent_result())
 
         assert isinstance(outcome, Unmeasured)
-        assert (outcome.stage, outcome.cause) == (MeasurementStage.LABEL_PROPOSER, UnmeasuredCause.CAP_HIT)
+        assert (outcome.stage, outcome.cause) == (MeasurementStage.LABEL_PROPOSER, UnmeasuredCause.SERVER_ERROR)
         assert outcome.cost_usd == pytest.approx(REFUSAL_COST_USD)
 
     @pytest.mark.asyncio

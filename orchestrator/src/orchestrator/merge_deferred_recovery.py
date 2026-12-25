@@ -12,15 +12,17 @@ of the sweep, including how to hold a member by hand, is OPERATIONS.md
 
 from __future__ import annotations
 
+import asyncio
 import enum
 import logging
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from escalation.models import Escalation
+from escalation.categories import EscalationCategory
+from escalation.filing import EscalationDraft, EscalationFiler, FilingPolicy, TaskSubject
 from shared.merge_carrier_hold import carrier_held
 from shared.task_claimant import is_stranded_any_status
 from shared.task_statuses import ACTIVE
@@ -31,11 +33,12 @@ from orchestrator.scheduler import train_order_key
 from orchestrator.task_status import TaskStatus
 
 if TYPE_CHECKING:
+    from escalation.models import Escalation
     from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
-MERGE_DEFERRED_ABANDONED_CATEGORY = 'merge_deferred_abandoned'
+MERGE_DEFERRED_ABANDONED_CATEGORY: Final[str] = EscalationCategory.MERGE_DEFERRED_ABANDONED.value
 
 _AGENT_ROLE = 'harness-merge-deferred-recovery'
 _RUNBOOK = 'OPERATIONS.md § "Abandoned merge-deferred members (task 4737)"'
@@ -292,7 +295,7 @@ class AbandonedMemberSweep:
             if target.redrive_id in previous and not _submitted_since_view(requests, target):
                 target_outcomes = await _recover(lane, target)
                 outcomes.update(target_outcomes)
-                _file_escalation(escalations, target, target_outcomes)
+                await _file_escalation(escalations, target, target_outcomes)
         counts = Counter(owners.values())
         report = SweepReport(
             owners={owner: counts[owner] for owner in ParkedOwner},
@@ -420,7 +423,7 @@ async def _redrive(
 
 @dataclass(frozen=True)
 class _Filing:
-    level: int
+    level: Literal[0, 1]
     severity: str
     suggested_action: str
     verdict: str
@@ -435,7 +438,7 @@ _STRANDED = _Filing(
 )
 
 
-def _file_escalation(
+async def _file_escalation(
     escalations: EscalationQueue | None,
     target: RecoveryTarget,
     outcomes: Mapping[str, MemberRedriveOutcome],
@@ -452,9 +455,11 @@ def _file_escalation(
         )
         return
     try:
-        if _already_filed(escalations, task_id, filing):
+        if await asyncio.to_thread(_already_filed, escalations, task_id, filing):
             return
-        escalations.submit(_escalation(escalations.make_id(task_id), target, acted, filing))
+        await EscalationFiler(escalations).file(
+            _draft(target, acted, filing), FilingPolicy.none(level=filing.level),
+        )
     except Exception:
         logger.warning(
             'Abandoned merge-deferred sweep: filing the escalation for %s failed',
@@ -474,23 +479,20 @@ def _render(outcomes: Mapping[str, MemberRedriveOutcome]) -> str:
     return ', '.join(f'{mid} {outcome}' for mid, outcome in outcomes.items())
 
 
-def _escalation(
-    escalation_id: str,
+def _draft(
     target: RecoveryTarget,
     outcomes: Mapping[str, MemberRedriveOutcome],
     filing: _Filing,
-) -> Escalation:
+) -> EscalationDraft:
     train = (
         f' (declared train {target.declared_train_id}: re-driven through its tip '
         f'{target.redrive_id}, not un-stacked)'
         if target.declared_train_id is not None else ''
     )
-    return Escalation(
-        id=escalation_id,
-        task_id=target.redrive_id,
+    return EscalationDraft(
+        subject=TaskSubject(target.redrive_id),
         agent_role=_AGENT_ROLE,
-        category=MERGE_DEFERRED_ABANDONED_CATEGORY,
-        level=filing.level,
+        category=EscalationCategory.MERGE_DEFERRED_ABANDONED,
         severity=filing.severity,
         suggested_action=filing.suggested_action,
         summary=(

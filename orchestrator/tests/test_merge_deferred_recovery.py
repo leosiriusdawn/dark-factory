@@ -13,6 +13,7 @@ callbacks.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -324,6 +325,18 @@ class _FakeTasks:
         return tid in self.held
 
 
+class _ThreadRecordingQueue(EscalationQueue):
+    """A real queue that records the thread each submit ran on."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submit_threads: list[int] = []
+
+    def submit(self, escalation: Escalation) -> str:
+        self.submit_threads.append(threading.get_ident())
+        return super().submit(escalation)
+
+
 class _UnreadableQueue(EscalationQueue):
     def get_by_task(self, task_id: str, status: str | None = None, level: int | None = None,
                     agent_role: str | None = None) -> list[Escalation]:
@@ -541,6 +554,30 @@ class TestEscalation:
         assert report.outcomes['b'] is MemberRedriveOutcome.ERRORED
         assert [esc.severity for esc in sweep.filed('b')] == ['blocking']
         assert [esc.severity for esc in sweep.filed('c')] == ['info']
+
+    @pytest.mark.parametrize(('outcome', 'filed'), [
+        (MemberRedriveOutcome.NOT_ON_MAIN, (0, 'info', 'close_only')),
+        (MemberRedriveOutcome.ERRORED, (1, 'blocking', 'investigate_stranded_merge_deferred')),
+    ])
+    async def test_the_filing_is_written_off_the_event_loop_thread_unchanged(
+        self, tmp_path: Path, outcome: MemberRedriveOutcome, filed: tuple[int, str, str],
+    ) -> None:
+        loop_thread = threading.get_ident()
+        queue = _ThreadRecordingQueue(tmp_path / 'esc')
+        sweep = _Sweep(
+            lane=_FakeLane(outcomes={'a': outcome}), tasks=_FakeTasks(rows=[_row('a')]),
+            queue=queue, config=OrchestratorConfig(project_root=tmp_path),
+        )
+        await sweep.run()
+        await sweep.run()
+
+        (esc,) = sweep.filed('a')
+        assert (esc.level, esc.severity, esc.suggested_action) == filed
+        assert (esc.category, esc.agent_role, esc.task_id) == (
+            MERGE_DEFERRED_ABANDONED_CATEGORY, 'harness-merge-deferred-recovery', 'a',
+        )
+        assert len(queue.submit_threads) == 1
+        assert queue.submit_threads[0] != loop_thread
 
     async def test_no_queue_still_recovers(self, sweep: _Sweep) -> None:
         sweep.queue = None

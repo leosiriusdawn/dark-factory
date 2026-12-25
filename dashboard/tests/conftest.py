@@ -56,11 +56,14 @@ from df_pytest_isolation import (
     arm_test_root_isolation,
     reject_unsafe_basetemp,
 )
+from df_pytest_stable_ids import arm_stable_node_id_guard
 from df_test_environment import arm_test_environment
 from df_verify_cache_plugin import arm_verify_cache_plugin
 from shared.pytest_fake_clock import fake_clock as fake_clock
 from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 from starlette.testclient import TestClient
+
+from dashboard.data.ttl_cache import CacheRegistry, install_caches
 
 
 def pytest_configure(config):
@@ -68,6 +71,7 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_stable_node_id_guard(config)
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
@@ -109,6 +113,34 @@ def _isolated_project_root(tmp_path_factory):
     with pytest.MonkeyPatch.context() as mp:
         apply_isolated_env(mp, root)
         yield root
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _session_cache_registry():
+    """Install a CacheRegistry before any module- or session-scoped fixture runs a reader.
+
+    Session scope for the reason ``_isolated_project_root`` gives: pytest sets
+    up higher-scoped fixtures first, so this precedes every module-scoped
+    ``TestClient(app)`` and every ``forget_served_reads`` caller, which
+    would otherwise find no registry installed (``caches()`` raises).
+    """
+    install_caches(CacheRegistry.build())
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache_registry(_session_cache_registry):
+    """A fresh ``CacheRegistry.build()`` installed for each test, so no test reads another's caches.
+
+    ORDERING. A ``TestClient`` lifespan installs a registry of its own on
+    entry, replacing this one, and a client fixture is set up after this
+    autouse one. So a test that needs a cache policy under a client, e.g.
+    ``install_caches(CacheRegistry.build({'task_snapshot': CachePolicy(...)}))``,
+    installs it in the test body, after the client is up. Without a client,
+    installing it anywhere in the test works.
+    """
+    registry = CacheRegistry.build()
+    install_caches(registry)
+    return registry
 
 
 @pytest.fixture()

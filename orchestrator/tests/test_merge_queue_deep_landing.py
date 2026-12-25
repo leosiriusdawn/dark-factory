@@ -158,7 +158,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeResult,
     RealMergeItem,
-    TerminalOutcomeRetention,
 )
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
@@ -514,7 +513,7 @@ class TestLandedViaChainCarrier:
         assert set(rows[0]) == {
             'request_id', 'branch', 'state', 'snapshot_tip', 'merge_sha',
             'superseded_by', 'generation', 'reason', 'landed_via_chain', 'lane',
-            'absorbed_request_ids', 'queue_to_land_secs',
+            'source', 'absorbed_request_ids', 'queue_to_land_secs',
             'vouching_request_id', 'vouching_merge_sha', 'vouching_host',
         }
         assert rows[0]['absorbed_request_ids'] == []
@@ -527,55 +526,18 @@ class TestLandedViaChainCarrier:
         assert rows[0]['generation'] == req.generation
         assert rows[0]['reason'] == 'nope'
 
-    async def test_terminal_outcome_record_mirrors_the_payload(
+    async def test_a_landing_on_another_verdict_names_it_on_the_row(
         self, tmp_path: Path,
     ) -> None:
-        """The hot tier stays in lockstep with the durable tier.
-
-        ``TerminalOutcomeRecord`` (merge_types.py:146) is the in-memory mirror
-        of exactly the payload the emit site writes, and the ring is documented
-        as LOSSLESS on eviction precisely because an evicted id falls through to
-        the `merge_finalized` row.  A hot-tier record missing a field the
-        durable row carries would silently break that equivalence, so the new
-        field rides both or neither.
-        """
-        from orchestrator.event_store import EventStore
-        from orchestrator.merge_lane.intake import enqueue_merge_request
-        from orchestrator.merge_lane.types import MergeOutcome, TerminalOutcomeRetention
-
-        config = self._config(tmp_path)
-        db_path = tmp_path / 'runs.db'
-        event_store = EventStore(db_path, 'run-delta-step1-ring')
-        retention = TerminalOutcomeRetention()
-        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        req = _make_req('104', '104', config, tmp_path)
-
-        await enqueue_merge_request(
-            queue, req, event_store, retention=retention,
-        )
-        req.result.set_result(
-            MergeOutcome(status='done', merge_sha='cafe01', landed_via_chain=1),
-        )
-        await asyncio.sleep(0)
-
-        record = retention.get(req.request_id)
-        assert record is not None
-        assert record.landed_via_chain == 1
-
-    async def test_a_landing_on_another_verdict_names_it_in_both_tiers(
-        self, tmp_path: Path,
-    ) -> None:
-        """Task 7810: whose verify a request landed on reaches the durable row
-        and the retention ring alike."""
+        """Task 7810: whose verify a request landed on reaches the durable row."""
         config = self._config(tmp_path)
         db_path = tmp_path / 'runs.db'
         event_store = EventStore(db_path, 'run-7810-vouched')
-        retention = TerminalOutcomeRetention()
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         req = _make_req('105', '105', config, tmp_path)
         verdict = VouchingVerdict(request_id='mr-tip', merge_sha='tipsha', host='laptop')
 
-        await enqueue_merge_request(queue, req, event_store, retention=retention)
+        await enqueue_merge_request(queue, req, event_store)
         req.result.set_result(
             MergeOutcome(status='done', merge_sha='abc123', landed_via_chain=1).landed_on(verdict),
         )
@@ -588,9 +550,6 @@ class TestLandedViaChainCarrier:
             rows[0]['vouching_merge_sha'],
             rows[0]['vouching_host'],
         ) == ('mr-tip', 'tipsha', 'laptop')
-        record = retention.get(req.request_id)
-        assert record is not None
-        assert record.vouched_by == verdict
 
     async def test_a_landing_on_its_own_verify_carries_null_vouching_keys(
         self, tmp_path: Path,

@@ -30,13 +30,15 @@ PROJECT_ID_GUIDELINE = (
 # ---------------------------------------------------------------------------
 # Shared memory-amend / episode-mutation tool listing (esc-3391-1)
 # ---------------------------------------------------------------------------
-# Stage 1 and Stage 2 can already call all three of these tools today — neither
+# Stage 1 and Stage 2 can already call every tool listed here — neither
 # STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES
 # (cli_stage_runner.py) — but until now neither stage's "## Available Tools"
 # block named them, so the agent never learned they exist. `--disallowed-tools`
 # OMITS a denied tool rather than rejecting a call (cli_stage_runner.py:96-104),
 # so an unadvertised-but-held tool is just as invisible to the agent by the
-# mirror-image failure: nothing in its prompt ever mentions it.
+# mirror-image failure: nothing in its prompt ever mentions it. It also lists
+# the read-only by-uuid episode read a redaction starts from (task 4119):
+# get_episodes is a recency read and cannot reach an aged episode.
 #
 # MUST NOT contain the literal '## Available Tools' — build_stage2_system_prompt
 # raises RuntimeError unless that sentinel appears exactly once in
@@ -52,6 +54,8 @@ new UUID and strands any task metadata citing the old one. Call with `store="mem
 whenever you pass `content`; the record payload goes in `metadata_patch` — `metadata` is \
 the causation envelope and is never stored on the record. """ + PARENT_CONTENT_FROZEN_NOTE + """ \
 Pass `redaction=true` only to cut a secret or a leaked fragment out of the stored text.
+- `mcp__fused-memory__get_episode_by_uuid` — read ONE episode by uuid, whatever its age; \
+the current text a redaction copies forward.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
 - `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
@@ -386,10 +390,13 @@ correctly resolves it — in this order:
 `search` returns EDGES, not raw episode prose — a superseding edge is the annotation that \
 is actually RETRIEVABLE; an annotation buried in episode text is not.
 (b) **Episode text wrong ON ITS FACE**: use `mcp__fused-memory__redact_episode_content` \
-ONLY for this case. In BOTH sub-cases below, first call `get_episodes` and copy the \
-episode's CURRENT content verbatim — `new_content` REPLACES the stored text in full and \
-the original is not recoverable; if you cannot retrieve the full current text, do not \
-redact. Leave the surrounding narrative untouched. The two sub-cases need DIFFERENT \
+ONLY for this case. In BOTH sub-cases below, first call \
+`mcp__fused-memory__get_episode_by_uuid` with the same `episode_uuid` and copy its \
+CURRENT `content` verbatim — `new_content` REPLACES the stored text in full and the \
+original is not recoverable. `get_episodes` returns only the most recent episodes and \
+cannot reach an aged one. If you cannot retrieve the full current text (the read replies \
+with an error: a `NodeNotFoundError` miss or a backend failure), do not redact. Leave \
+the surrounding narrative untouched. The two sub-cases need DIFFERENT \
 edits, and confusing them gets your call refused:
   - **Wrong claim** (a premature past-tense completion claim, a superseded assertion): \
 keep the text as-is and prefix a dated `[SUPERSEDED: ...]` marker. The wrong prose stays \
@@ -457,10 +464,7 @@ value.\
 # rather than pasted: only Stage 2 holds the FIX D escalate_blocker path.
 #
 # The companion mechanisms are DISALLOW_ESCALATION_READS in cli_stage_runner.py,
-# which denies the escalation READ tools in every stage, and
-# DISALLOW_ESCALATION_RUNTIME_READS, which denies every stage the orchestrator
-# runtime snapshot the harness-less recon server can only answer as "online,
-# nothing running" (task 6553); the write-side counterpart
+# which denies the escalation READ tools in every stage; the write-side counterpart
 # DISALLOW_ESCALATION_WRITES denies the filing tools to Stage 1 and Stage 3 (the
 # stages handed the no-action clause below). This paragraph is not
 # decorative: `--disallowed-tools` OMITS a denied tool from the agent's listing
@@ -474,18 +478,15 @@ value.\
 # f-string, so its own text needs no {{/}} escaping.
 ESCALATION_BOUNDARY_NOTE = """\
 ## Escalation Store Boundary
-Your `mcp__escalation__*` connection serves the RECONCILIATION escalation store \
-only — never a project's escalation queue. A question of the form "was an \
+Any `mcp__escalation__*` connection you have serves the RECONCILIATION \
+escalation store only — never a project's escalation queue. A question of the form "was an \
 escalation ever filed for task X?" CANNOT be answered from this stage: the \
 escalation READ tools are not available to you here, and any empty or missing \
 escalation result you encounter is NOT evidence that no escalation exists. It \
 means only that you are looking in the wrong store. Never report, infer, or \
 flag "no escalation was filed for task X" on the strength of this connection; \
 if a finding depends on that question, record what you actually observed and \
-hand the question on rather than asserting an absence. The orchestrator's live \
-task-runtime snapshot (`get_task_runtime_state`) is withheld from this stage too: \
-no orchestrator is attached to this connection, so that snapshot could only ever \
-claim "online, nothing running", whatever is actually in flight. A task's current \
+hand the question on rather than asserting an absence. A task's current \
 status comes from the task record (`mcp__fused-memory__get_task`), a read you do hold.\
 """
 
@@ -498,8 +499,8 @@ _ESCALATION_BOUNDARY_SANCTIONED_WRITE = (
 )
 
 _ESCALATION_BOUNDARY_NO_ACTION = (
-    'No escalation action is sanctioned in this stage: do not file escalations '
-    'here. Record what you actually observed through the recon_report channel '
+    'This stage has no `mcp__escalation__*` connection, and no escalation action '
+    'is sanctioned in it: do not file escalations here. Record what you actually observed through the recon_report channel '
     '(`mcp__recon-report__add_finding`) and let the reconciliation harness route '
     'it from there.'
 )
@@ -706,7 +707,8 @@ def render_escalation_boundary_note(*, can_escalate: bool) -> str:
     its flag-relay driver in stages/task_knowledge_sync.py, inside
     ``class TaskKnowledgeSync``, not ``class IntegrityCheck``. Stage 1 and
     Stage 3 have no FIX D path and no other sanctioned escalation write, so
-    they get the no-action variant.
+    they get the no-action variant; they are also not connected to the
+    escalation server at all (stages/base.py::BaseStage.CONNECTS_ESCALATION_SERVER).
 
     The mechanism agrees (task 3250): ``escalate_blocker`` is denied to Stage 1
     and Stage 3 by ``cli_stage_runner.py::DISALLOW_ESCALATION_WRITES`` and is

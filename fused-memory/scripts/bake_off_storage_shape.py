@@ -193,17 +193,16 @@ a standing exemption for whatever it becomes:
     ``fused_memory/config/schema.py::Mem0BackendConfig.persist_history``).  So
     the capability the preflight probes for is not one the seeding path needs.
 
-NO RESIDUAL FROM ``initialize()``.  On the LIVE path (absent
-``--replay-fetches``) ``run_bake_off`` opens a real ``MemoryService`` through
-``maintenance_stores``, whose FULL opening awaits ``memory.initialize()``.
-That used to run Graphiti startup maintenance — index creation plus the W6-ε
-dup-uuid-edge scan-and-REPAIR — against the production FalkorDB, under no
-prefix bound, before any ``run()``-level guard could dominate it: a systemic
-gap tasks 4318 and 4350 tracked.  Since PRD ε
-(plans/fm-cross-process-identity-exclusion-prd.md R3) ``initialize()``
-performs no graph write: graph startup maintenance runs only in the server
-(``MemoryService.run_startup_maintenance``, called by
-``server/main.py::run_server``), so that gap is closed.  A replay never gets
+NO RESIDUAL FROM AN OPENING.  On the LIVE path (absent ``--replay-fetches``)
+``run_bake_off`` builds a real ``MemoryService`` through ``maintenance_stores``
+but opens it as ``ServiceOpen.NONE``: no ``initialize()`` is awaited, so no
+queue store, write journal or graph connection is ever opened.  The run
+reaches only ``stores.mem0``, which connects lazily, and the service's config.
+A FULL opening once ran Graphiti startup maintenance — index creation plus
+the W6-ε dup-uuid-edge scan-and-REPAIR — against the production FalkorDB,
+under no prefix bound: a systemic gap tasks 4318 and 4350 tracked, closed
+since PRD ε moved graph startup maintenance into the server alone
+(plans/fm-cross-process-identity-exclusion-prd.md R3).  A replay never gets
 that far anyway: ``run_bake_off`` returns via
 ``bake_off_storage_shape.py::_replay_bake_off`` BEFORE ``MemoryService`` is
 ever constructed.
@@ -1514,7 +1513,7 @@ CHAR_PROXY_ESTIMATOR_NAME = 'char-proxy:4-chars-per-token'
 def character_proxy_tokens(text: str) -> int:
     """Estimate tokens from character count — the no-tiktoken fallback.
 
-    Delegates to ``fused_memory.reconciliation.context_assembler.estimate_tokens``
+    Delegates to ``fused_memory.utils.token_estimate.estimate_tokens``
     (``len(text) // 4``, "~4 chars per token for mixed English/JSON") rather
     than restating the divisor.  That helper is the repo's ONE chars-per-token
     constant and it already budgets exactly this domain — memory payload text
@@ -1525,9 +1524,7 @@ def character_proxy_tokens(text: str) -> int:
     The import is function-local so importing this script costs nothing until
     a token is actually counted.
     """
-    from fused_memory.reconciliation.context_assembler import (
-        estimate_tokens,
-    )
+    from fused_memory.utils.token_estimate import estimate_tokens
 
     return estimate_tokens(text)
 
@@ -5550,7 +5547,7 @@ async def run_bake_off(
     report it returned looked perfect.
     """
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_stores
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     clusters = load_calibration_clusters(alpha_fixture)
     topics = load_registry_topics(registry)
@@ -5642,20 +5639,27 @@ async def run_bake_off(
 
     # NEVER let this run attach to the shared durable write queue.
     #
-    # `MemoryService.initialize()` is not a mem0-only spin-up: it builds a
-    # `DurableWriteQueue` on `config.queue.data_dir`, which the schema anchors
-    # at the checkout (fused_memory/config/checkout_anchor.py), so from EVERY
-    # cwd that is the very queue DB the live fused-memory server is using.
-    # Initialising it would run `_recover_in_flight()`, flipping the other
-    # process's in-flight rows back to pending, and start workers that drain
-    # real user writes through the stores' Mem0 backend — the one whose
-    # `collection_prefix` was just repointed at `_test_e2_bakeoff_*`.  Those
-    # writes would land in this experiment's ephemeral collections, be marked
-    # completed in the shared queue, and then be destroyed by the
-    # `drop_collections` in the `finally` below: silent data loss on the
-    # production memory store, invisible in the artifact and the logs.
+    # A `MemoryService` binds a `DurableWriteQueue` to `config.queue.data_dir`,
+    # which the schema anchors at the checkout
+    # (fused_memory/config/checkout_anchor.py), so from EVERY cwd that is the
+    # very queue DB the live fused-memory server is using.  A queue there that
+    # recovered and drained would flip the other process's in-flight rows back
+    # to pending and drain real user writes through the stores' Mem0 backend —
+    # the one whose `collection_prefix` was just repointed at
+    # `_test_e2_bakeoff_*`.  Those writes would land in this experiment's
+    # ephemeral collections, be marked completed in the shared queue, and then
+    # be destroyed by the `drop_collections` in the `finally` below: silent
+    # data loss on the production memory store, invisible in the artifact and
+    # the logs.
     #
-    # A per-run temp dir is used rather than dropping to a bare `Mem0Backend`
+    # So the run opens `ServiceOpen.NONE`: no queue store, write journal or
+    # graph connection is opened, and only the lazily-connecting `stores.mem0`
+    # and the service's config are reached.  The per-run temp folder stays
+    # anyway, so that a future FULL opening here is refused with
+    # `QueueNotServed` (no server has served that folder) instead of attaching
+    # to the live queue (plans/fm-cross-process-identity-exclusion-prd.md ζ).
+    #
+    # A service is built at all, rather than dropping to a bare `Mem0Backend`,
     # because `resolve_guard_threshold` navigates the SERVICE to find the
     # threshold production would really run at, and hard-coding or defaulting
     # that number is what its docstring exists to forbid.
@@ -5675,12 +5679,13 @@ async def run_bake_off(
     config.queue.data_dir = queue_dir
 
     # Everything acquired above is released in the `finally` below, so the
-    # service is opened INSIDE the try: its opening raising — an unreachable
-    # Qdrant, a missing key, a durable-queue recovery failure — is precisely
-    # the case where the argument above about this queue never outliving the
-    # run has to hold, and a teardown that only ran on success leaked the
-    # directory.  `maintenance_stores` closes the service, half-opened or
-    # not, before that `finally` drops the collections.
+    # service is built INSIDE the try: a run failing on the store — an
+    # unreachable Qdrant or a missing key, which first surfaces at the first
+    # seed write because nothing is opened — is precisely the case where the
+    # argument above about this queue folder never outliving the run has to
+    # hold, and a teardown that only ran on success leaked the directory.
+    # `maintenance_stores` closes the service before that `finally` drops the
+    # collections.
     arms: dict[str, Any] = {}
     fetched_by_shape: dict[str, dict[str, dict[str, list[ScoredHit]]]] = {}
     records_by_shape: dict[str, list[ArmRecord]] = {}
@@ -5706,7 +5711,9 @@ async def run_bake_off(
     with reaper.hold_lease(owner=f'bake_off_storage_shape {worker_suffix()}'):
         try:
             drop_collections(collections.values(), qdrant_url=qdrant_url)
-            async with maintenance_stores(config=config) as stores:
+            async with maintenance_stores(
+                config=config, open_as=ServiceOpen.NONE,
+            ) as stores:
                 guard_threshold = resolve_guard_threshold(stores.service)
                 base_records: list[ArmRecord] = []
                 for shape in ARM_SHAPES:

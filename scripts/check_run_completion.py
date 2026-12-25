@@ -24,6 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Final, NamedTuple, NoReturn, TypeGuard
 
+import _checkout as _checkout
 import mcp_servers
 from _task_db_scan import discover_project_roots
 from mcp_servers import fused_memory_url
@@ -31,12 +32,12 @@ from orchestrator.predicate_recheck import PredicateRecheck
 from pydantic import ValidationError
 from shared.mcp_session import McpCallError, McpFailureKind
 from shared.task_metadata import TRIGGER_CHAIN_KEY, TriggerChain
+from shared.task_priorities import DEFAULT_TIER, tier_table
 from shared.task_statuses import ACTIVE, TaskStatus
 
-PRIORITY_WEIGHTS: Final[Mapping[str, int]] = MappingProxyType(
-    {'critical': 4, 'high': 3, 'medium': 2, 'low': 1, 'polish': 1}
+PRIORITY_WEIGHTS: Final[Mapping[str, int]] = tier_table(
+    'PRIORITY_WEIGHTS', {'critical': 4, 'high': 3, 'medium': 2, 'low': 1, 'polish': 1}
 )
-MISSING_PRIORITY: Final = 'medium'
 SHARE_DIGITS: Final = 4
 
 
@@ -193,7 +194,7 @@ class CompletionVerdict:
 def _tier(row: Mapping[str, object]) -> str:
     value = row.get('priority')
     if value is None:
-        return MISSING_PRIORITY
+        return DEFAULT_TIER
     if not isinstance(value, str) or value not in PRIORITY_WEIGHTS:
         raise UnknownPriority(row.get('task_id'), value)
     return value

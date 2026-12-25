@@ -156,6 +156,35 @@ class TestWatchdogHeartbeatTimeout:
         assert repr(value) in message
 
 
+class TestProjectCheckoutPath:
+    @pytest.mark.parametrize('bad', ['rel/p', '/', '//'])
+    def test_a_relative_or_root_project_checkout_path_is_refused_naming_the_runner(
+        self, bad,
+    ):
+        with pytest.raises(ValidationError) as caught:
+            VerifyRunnerConfig(
+                name='box-p', ssh_host='s', git_remote='r', df_checkout_path='/df',
+                project_checkout_path=bad,
+            )
+
+        message = str(caught.value)
+        assert 'box-p' in message
+        assert 'project_checkout_path' in message
+        assert repr(bad) in message
+
+
+class TestMinFreeDiskGib:
+    def test_an_unset_floor_is_zero(self):
+        assert _runner('box').min_free_disk_gib == 0
+
+    def test_a_negative_floor_is_refused(self):
+        with pytest.raises(ValidationError, match='min_free_disk_gib'):
+            VerifyRunnerConfig(
+                name='box-d', ssh_host='s', git_remote='r', df_checkout_path='/df',
+                min_free_disk_gib=-1,
+            )
+
+
 @pytest.fixture(autouse=True)
 def _project_root_named_after_the_roster_project(tmp_path: Path, monkeypatch) -> None:
     project_root = tmp_path / PROJECT
@@ -250,6 +279,38 @@ class TestRosterFileIsRead:
 
         assert runner.watchdog_heartbeat_timeout_secs == 600.0
 
+    def test_a_roster_projects_disk_floor_reaches_its_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-d', project_keys={'min_free_disk_gib': 66},
+        ))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.min_free_disk_gib == 66
+
+    def test_a_roster_projects_host_project_root_is_its_runners_checkout(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-c', project_keys={'host_config': {'project_root': '/srv/x/p'}},
+        ))
+
+        (runner,) = load_config(_write_yaml(tmp_path, 'roster-only.yaml')).verify_runners
+
+        assert runner.project_checkout_path == '/srv/x/p'
+
+    def test_a_relative_host_project_root_fails_the_load_naming_file_and_runner(self, tmp_path, monkeypatch):
+        monkeypatch.setenv('ORCH_VERIFY_RUNNERS', '[]')
+        roster_path = _write_roster(tmp_path, monkeypatch, _roster_with_one_host(
+            'box-rel-p', project_keys={'host_config': {'project_root': 'src/p'}},
+        ))
+
+        with pytest.raises(RosterFileError) as caught:
+            load_config(_write_yaml(tmp_path, 'roster-only.yaml'))
+
+        assert str(roster_path) in str(caught.value)
+        assert 'box-rel-p' in str(caught.value)
+
     @pytest.mark.parametrize(
         'roster_text',
         [
@@ -278,7 +339,12 @@ class TestRosterFileIsRead:
 
 
 def _roster_with_one_host(
-    name: str, *, df_checkout_path: str = '/srv/x/dark-factory', enabled: bool = True, **host_keys: object,
+    name: str,
+    *,
+    df_checkout_path: str = '/srv/x/dark-factory',
+    enabled: bool = True,
+    project_keys: dict[str, object] | None = None,
+    **host_keys: object,
 ) -> str:
     return yaml.safe_dump({
         'hosts': {
@@ -287,7 +353,7 @@ def _roster_with_one_host(
                 'df_checkout_path': df_checkout_path,
                 'enabled': enabled,
                 **host_keys,
-                'projects': {PROJECT: {'git_remote': f'{name}-p'}},
+                'projects': {PROJECT: {'git_remote': f'{name}-p', **(project_keys or {})}},
             },
         },
     })

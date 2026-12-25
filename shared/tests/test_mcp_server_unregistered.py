@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import dataclasses
 
-from shared.cli_invoke import AgentFailureKind, AgentResult, classify_agent_failure
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import AgentResult
 
 
 def _unregistered(**overrides: object) -> AgentResult:

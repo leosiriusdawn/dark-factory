@@ -18,10 +18,14 @@ import pathlib
 import subprocess
 import time
 import types
+import urllib.request
 from collections.abc import Callable
 
 import _watchdog_dashboard_parity as parity
 import pytest
+from fake_watchdog_host import FakeHost, offline_urlopen
+from shared.fleet_coordination import SUPERVISION_STATE, resolve
+from systemd_doubles import recording_journal
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -523,14 +527,14 @@ def test_unit_parity_clock_is_none_of_the_watchdogs_clocks(
     So a redeploy never resets the parity cadence and a parity check never
     moves a deploy gate.
     """
-    for env in ("ORCH_FLEET_DEPLOY_CLOCK", "FM_DEPLOY_CLOCK", "FM_LIVENESS_RESTART_CLOCK"):
+    for env in ("ORCH_FLEET_DEPLOY_CLOCK", "FM_DEPLOY_CLOCK", "FM_WATCHDOG_STATE"):
         monkeypatch.delenv(env, raising=False)
     wdog = _load_watchdog()
 
     assert parity.unit_parity_clock_path(wdog.REPO_DIR) not in {
         wdog.FLEET_DEPLOY_CLOCK_PATH,
         wdog.FM_DEPLOY_CLOCK_PATH,
-        wdog.FM_LIVENESS_RESTART_CLOCK_PATH,
+        str(resolve(SUPERVISION_STATE["fused-memory"])),
     }
 
 
@@ -682,10 +686,10 @@ def test_cli_report_exit_code_is_unchanged_by_a_drifted_parity_row(
     """
     wdog = _load_watchdog()
     monkeypatch.setattr(wdog, "report", lambda: report_rc)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("drift", _DRIFT_REPORT))
 
-    assert wdog._cli(["--report"]) == report_rc
+    assert wdog._cli(["--report"], host=FakeHost()) == report_rc
     assert "drift" in _parity_row(capsys.readouterr().out)
 
 
@@ -699,13 +703,11 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
     """
     wdog = _load_watchdog()
     monkeypatch.setattr(wdog, "report", lambda: 0)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("parity", ""))
     for name in (
         "main",
-        "fused_memory_liveness_pass",
         "staleness_pass",
-        "fused_memory_staleness_pass",
         "unit_parity_pass",
     ):
         monkeypatch.setattr(
@@ -714,7 +716,7 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
             lambda *_, name=name: pytest.fail(f"{name}() must not run under --report"),
         )
 
-    assert wdog._cli(["--report"]) == 0
+    assert wdog._cli(["--report"], host=FakeHost()) == 0
     assert _row_verdict(_parity_row(capsys.readouterr().out)) == "parity"
 
 
@@ -728,15 +730,15 @@ def test_print_unit_parity_degrades_to_unknown_on_an_unexpected_failure(
     """
     wdog = _load_watchdog()
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(wdog, "report", lambda: 0)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
 
     def boom(_repo_dir: str) -> tuple[str, str]:
         raise RuntimeError("parity checker exploded")
 
     monkeypatch.setattr(parity, "unit_parity_verdict", boom)
 
-    assert wdog._cli(["--report"]) == 0
+    assert wdog._cli(["--report"], host=FakeHost()) == 0
     assert "unknown" in _parity_row(capsys.readouterr().out)
     assert any("parity checker exploded" in line for line in logged), logged

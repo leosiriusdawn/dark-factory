@@ -110,9 +110,10 @@ class _WorkflowFactory:
         task_id = assignment.task_id
         if kwargs.get('steward_factory') is not None:
             self.steward_factories[task_id] = kwargs['steward_factory']
-        wf = real_build_workflow(
-            **{**kwargs, 'steward_factory': None, 'initial_plan': one_step_plan(task_id)},
-        )
+        wf = real_build_workflow(**{
+            **kwargs, 'steward_factory': None,
+            'initial_plan': one_step_plan(task_id), 'initial_plan_origin': 'injected',
+        })
         lane = self._root / f'{next(self._sequence):03d}-{task_id}' / 'lane'
 
         async def setup_worktree_and_artifacts(branch_name: str) -> None:

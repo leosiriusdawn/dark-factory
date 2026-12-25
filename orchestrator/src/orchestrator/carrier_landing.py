@@ -8,10 +8,12 @@ tells :class:`CarrierLandingCloser` about each such landing through its
 and the closer writes the done the waiting workflow would have written.
 
 The closer acts only on a task that is merge-deferred and that no workflow
-holds (``Scheduler.is_actively_held``). That keeps it apart from three other
+holds (``Scheduler.is_workflow_held``). That keeps it apart from three other
 done-writers: a workflow, which owns its own outcome; a train's callbacks; and
-``recovered_merge_owner.py::RecoveredMergeOwner``, which acts on in-progress and
-pending rows. Once the closer marks a task done, the abandoned merge-deferred
+``recovered_merge_owner.py::RecoveredMergeOwner``, which marks only in-progress
+and pending rows done. The file hold a merge submitted for the carrier takes
+(task 10214) is no workflow, so it does not stop the close; that owner ends
+the hold. Once the closer marks a task done, the abandoned merge-deferred
 sweep (``merge_deferred_recovery.py``) no longer lists it.
 """
 
@@ -82,7 +84,7 @@ class CarrierTasks(Protocol):
 
     async def get_status(self, task_id: str, /) -> str | None: ...
     async def get_task(self, task_id: str, /) -> dict | None: ...
-    def is_actively_held(self, task_id: str, /) -> bool: ...
+    def is_workflow_held(self, task_id: str, /) -> bool: ...
     async def mark_done(
         self, task_id: str, /, *, kind: str, sha: str, note: str | None = ...,
     ) -> None: ...
@@ -174,7 +176,7 @@ class CarrierLandingCloser:
             return CarrierSettled.STATUS_UNREADABLE
         if status != TaskStatus.MERGE_DEFERRED:
             return CarrierSettled.NOT_PARKED
-        if self.tasks.is_actively_held(tid):
+        if self.tasks.is_workflow_held(tid):
             return CarrierSettled.WORKFLOW_HELD
         if landing.kind is UnawaitedLandingKind.ALREADY_ON_MAIN:
             return await self._found_on_main(landing)

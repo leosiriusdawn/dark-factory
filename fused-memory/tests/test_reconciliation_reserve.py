@@ -12,7 +12,7 @@ import contextlib
 import logging
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,18 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
+from shared.account_reserve import (
+    ActiveReserve,
+    ReserveRefusal,
+    ReserveState,
+    WorkClass,
+    WorkKind,
+    admits,
+)
+from shared.config_models import UsageCapConfig
+from shared.project_layout import source_checkout, usage_accounts_file
 from shared.testing_reserve import (
+    DEFAULT_RESERVE_BLOCK,
     PROTECTED,
     RELEASE_AT,
     RESERVE_ACCOUNT,
@@ -50,9 +61,11 @@ from fused_memory.models.reconciliation import (
 from fused_memory.reconciliation.harness import BacklogIterator, ReconciliationHarness
 from fused_memory.reconciliation.reserve_step_aside import (
     DEFERRAL_LOG_INTERVAL_SECS,
+    RECONCILIATION_WORK_CLASS,
     ReserveStepAside,
     StepAsideSite,
 )
+from fused_memory.reconciliation.run_context import RunRequest
 
 pytestmark = pytest.mark.medium
 
@@ -74,8 +87,10 @@ class MonotonicClock:
         self.now += seconds
 
 
-def b2_gate(tmp_path: Path, clock: ReserveClock) -> UsageGate:
-    gate = reserve_gate(tmp_path, clock=clock)
+def b2_gate(
+    tmp_path: Path, clock: ReserveClock, *, block: Mapping[str, object] = DEFAULT_RESERVE_BLOCK,
+) -> UsageGate:
+    gate = reserve_gate(tmp_path, clock=clock, block=block)
     cap_all_but_reserve(gate)
     return gate
 
@@ -222,9 +237,9 @@ def record_stage_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     entered: list[str] = []
 
     async def fake_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ) -> StageReport:
-        entered.append(run_id)
+        entered.append(run.run_id)
         now = datetime.now(UTC)
         return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
@@ -318,7 +333,7 @@ class TestDrainSitesStepAside:
             await buffer_events(harness, 3)
             with (
                 patch(_ASSEMBLER_PATH, side_effect=one_event_per_chunk_assembler),
-                patch.object(harness, 'run_full_cycle', new=AsyncMock()) as run_full_cycle,
+                patch.object(harness, 'drive', new=AsyncMock()) as drive,
             ):
                 await BacklogIterator(
                     harness.config, harness.journal, harness.buffer, harness,
@@ -326,7 +341,7 @@ class TestDrainSitesStepAside:
 
             assert await harness.journal.get_recent_runs('test-project') == []
             assert (await harness.buffer.get_buffer_stats('test-project'))['size'] == 3
-        run_full_cycle.assert_not_awaited()
+        drive.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_refusal_between_chunks_stops_the_backlog_before_its_consolidation(
@@ -337,13 +352,17 @@ class TestDrainSitesStepAside:
             await buffer_events(harness, 3)
             reasons: list[str] = []
 
-            async def first_chunk_caps_the_pool(project_id: str, trigger_reason: str, **_: Any) -> None:
-                reasons.append(trigger_reason)
+            async def first_chunk_caps_the_pool(request: RunRequest) -> None:
+                # Models the driver's own drain: the chunk's ids, under its run id.
+                reasons.append(request.trigger_reason)
+                await harness.buffer.drain_by_ids(
+                    request.project_id, list(request.events.ids), run_id=request.run_id,
+                )
                 cap_all_but_reserve(gate)
 
             with (
                 patch(_ASSEMBLER_PATH, side_effect=one_event_per_chunk_assembler),
-                patch.object(harness, 'run_full_cycle', side_effect=first_chunk_caps_the_pool),
+                patch.object(harness, 'drive', side_effect=first_chunk_caps_the_pool),
             ):
                 await BacklogIterator(
                     harness.config, harness.journal, harness.buffer, harness,
@@ -351,6 +370,88 @@ class TestDrainSitesStepAside:
 
             assert reasons == ['backlog_chunk:1:1']
             assert await harness.buffer.count_buffered('test-project') == 2
+
+
+_ADMITTING_BLOCK = {**DEFAULT_RESERVE_BLOCK, 'admit_background_roles': ['reconciliation']}
+_LOW_TASK = WorkClass(
+    kind=WorkKind.TASK, project_id='dark_factory', tier='low', task_id='7', role='implementer',
+)
+
+
+def assert_the_reserve_still_protects(gate: UsageGate) -> None:
+    """The block was read and still refuses a low task: without this, an inert block (one the
+    gate could not read) would admit reconciliation vacuously."""
+    assert gate.reserve_state is ReserveState.ACTIVE
+    assert gate.reserve_refusal(_LOW_TASK) == ReserveRefusal(RESERVE_ACCOUNT, RELEASE_AT)
+
+
+class TestAdmittedReconciliation:
+    """Leo's ruling of 2026-12-17: a block listing reconciliation's role admits it in the window."""
+
+    def test_the_step_aside_check_is_not_refused_and_logs_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
+
+        checks = [
+            ReserveStepAside(gate, clock=MonotonicClock()).check('p', site=site)
+            for site in StepAsideSite
+        ]
+
+        assert [(c.refused, c.refusal, c.refusal_ended) for c in checks] == [(False, None, False)] * 3
+        assert deferral_records(caplog) == []
+        assert_the_reserve_still_protects(gate)
+
+    @pytest.mark.asyncio
+    async def test_a_recon_call_is_served_by_the_reserve(self, tmp_path: Path) -> None:
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
+        try:
+            async with gate.invoke_slot(park=False, work_class=RECONCILIATION_WORK_CLASS) as slot:
+                leased = slot.account_name
+            assert_the_reserve_still_protects(gate)
+        finally:
+            await gate.shutdown()
+
+        assert leased == RESERVE_ACCOUNT
+
+    @pytest.mark.asyncio
+    async def test_the_project_loop_runs_a_cycle_in_the_protected_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.INFO, logger=_STEP_ASIDE_LOGGER)
+        entered = record_stage_runs(monkeypatch)
+        gate = b2_gate(tmp_path, ReserveClock(PROTECTED), block=_ADMITTING_BLOCK)
+        async with open_reserve_harness(tmp_path, gate) as harness:
+            await buffer_events(harness, 3)
+            assert (await harness.buffer.should_trigger('test-project'))[0]
+
+            with patch('fused_memory.reconciliation.harness._sleep', yield_once):
+                await drive_one_project_loop_cycle(harness)
+
+            runs = await harness.journal.get_recent_runs('test-project')
+            assert_the_reserve_still_protects(gate)
+        assert len(runs) == 1
+        assert entered and set(entered) == {runs[0].id}
+        assert deferral_records(caplog) == []
+
+
+def test_the_shipped_accounts_file_admits_reconciliation_and_no_other_new_work() -> None:
+    """Leo's ruling of 2026-12-17, pinned to the tracked file: a misspelt role, or a second
+    background role added beside reconciliation, fails here."""
+    reserve = UsageCapConfig(accounts_file=str(usage_accounts_file(source_checkout()))).reserve
+    assert isinstance(reserve, ActiveReserve)
+    config = reserve.config
+    protected = config.next_reset(datetime.now(UTC)) + timedelta(hours=1)
+    assert not config.in_release_window(protected)
+
+    assert config.admit_background_roles == (RECONCILIATION_WORK_CLASS.role,)
+    assert admits(config, RECONCILIATION_WORK_CLASS, protected)
+    for tier in ('low', 'medium'):
+        task = WorkClass(kind=WorkKind.TASK, project_id='dark_factory', tier=tier)
+        assert not admits(config, task, protected), tier
+    for role in (None, 'architect_eval', 'legibility'):
+        assert not admits(config, WorkClass(kind=WorkKind.BACKGROUND, role=role), protected), role
 
 
 async def wait_until(holds: Callable[[], Awaitable[bool]]) -> None:

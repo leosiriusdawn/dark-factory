@@ -11,21 +11,22 @@ import dataclasses
 import inspect
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.pin_vocab import OverrideSource
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload
 from orchestrator.delivered_checks import ChecksAtCommit
 from orchestrator.event_store import EventStore
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.pause_policy import PauseClass
+from orchestrator.pinned_tier import PinReach
 from orchestrator.scheduler import _CONTINUE, PsiHold, Scheduler, TickContext, TickOutcome
 from orchestrator.tip_checks import TipChecks
 
@@ -87,7 +88,7 @@ class TestHygienePhases:
     @pytest.mark.asyncio
     async def test_phase_park_gc_evicts_terminal_owner(self, scheduler: Scheduler):
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.lock_table.install_parks('A', ['backend'], priority='medium')
         assert scheduler.lock_table.has_parks('A')
 
@@ -104,7 +105,8 @@ class TestHygienePhases:
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_runs_registry_gc(self, scheduler: Scheduler):
         scheduler._skip_count['A'] = 3
-        scheduler._streak_local_backfill.counts[('A', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('A', '9'))
 
         ctx = TickContext(tasks=[], status_map={'A': 'cancelled'}, tasks_by_id={})
         result = await scheduler._phase_stale_sweep(ctx)
@@ -114,7 +116,7 @@ class TestHygienePhases:
         assert 'A' not in scheduler._skip_count
         # Proves _streak_registry.gc (StreakRegistry.gc, task 2124) was
         # actually consumed — not a re-collapsed hand loop.
-        assert ('A', '9') not in scheduler._streak_local_backfill.counts
+        assert scheduler._streak_local_backfill.value(('A', '9')) == 0
 
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_protects_delivered_streaks_on_transient_absence(
@@ -127,10 +129,13 @@ class TestHygienePhases:
         still GCs on absence, and the bookkeeping cleanup is unchanged.
         """
         # Delivered-check streaks for dependent '10' (dep '20').
-        scheduler._streak_delivered_fail.counts[('10', '20')] = 2
-        scheduler._streak_delivered_hold.counts['10'] = 2
+        for _ in range(2):
+            scheduler._streak_delivered_fail.bump(('10', '20'))
+        for _ in range(2):
+            scheduler._streak_delivered_hold.bump('10')
         # A non-delivered streak for the same dependent — must STILL be GC'd.
-        scheduler._streak_local_backfill.counts[('10', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('10', '9'))
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
         scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
@@ -158,7 +163,8 @@ class TestHygienePhases:
         """A genuinely-terminal dependent's delivered-check streak IS still
         GC'd — the protection is narrowed to non-terminal transient absence,
         not a blanket exemption (task 2743)."""
-        scheduler._streak_delivered_fail.counts[('11', '21')] = 2
+        for _ in range(2):
+            scheduler._streak_delivered_fail.bump(('11', '21'))
         scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
@@ -187,12 +193,16 @@ class TestHygienePhases:
         stale_ids sweep and still GC on absence (over-narrowing guard).
         """
         # The two escalating external-dep streaks for dependent '10'.
-        scheduler._streak_external_unresolved.counts[('10', 'dark_factory:5')] = 2
-        scheduler._streak_resolver_degraded.counts['10'] = 2
+        for _ in range(2):
+            scheduler._streak_external_unresolved.bump(('10', 'dark_factory:5'))
+        for _ in range(2):
+            scheduler._streak_resolver_degraded.bump('10')
         # Over-narrowing guards: the two non-escalating streaks for the same
         # dependent — these must STILL be swept on the base stale_ids path.
-        scheduler._streak_hold.counts['10'] = 2
-        scheduler._streak_local_backfill.counts[('10', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_hold.bump('10')
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('10', '9'))
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
         scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
@@ -222,8 +232,10 @@ class TestHygienePhases:
         still GC'd — the protection is narrowed to non-terminal transient
         absence, not a blanket exemption, so there's no leak on real completion
         (task 2746)."""
-        scheduler._streak_external_unresolved.counts[('11', 'dark_factory:5')] = 2
-        scheduler._streak_resolver_degraded.counts['11'] = 2
+        for _ in range(2):
+            scheduler._streak_external_unresolved.bump(('11', 'dark_factory:5'))
+        for _ in range(2):
+            scheduler._streak_resolver_degraded.bump('11')
         scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
@@ -273,7 +285,7 @@ class TestBackfillDepStatusPhase:
         # Only producible by iterating `_iter_pending_deps_in(ctx.tasks, missing_dep_ids)`
         # over the pending (task, dep) pairs — proves the shared helper is consumed,
         # not a re-collapsed hand loop.
-        assert scheduler._streak_local_backfill.counts[('T', '9')] == 1
+        assert scheduler._streak_local_backfill.value(('T', '9')) == 1
 
 
 class TestUnfinishedDepGraphPhase:
@@ -535,7 +547,7 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_seeds_without_emitting_on_first_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         assert scheduler._overrides_initialized is False
@@ -563,7 +575,7 @@ class TestPolicySelectionPrepPhases:
     async def test_phase_override_diff_emits_on_subsequent_tick(self, schedulers: Schedulers):
         event_store = _RecordingEventStore()
         config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         # Simulate "already past the first tick": initialized, with an empty
@@ -748,6 +760,8 @@ class TestSelectionPhases:
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
             ttl_until=None, source=OverrideSource.OPERATOR,
         )
+        # A pinned-tier candidate reaches the pin phase through ctx.candidates
+        # and ctx.pin_reach (task 9939), not through the override rows.
         ctx = TickContext(
             tasks=[task],
             status_map={'A': 'pending'},
@@ -755,6 +769,7 @@ class TestSelectionPhases:
             candidates=[task],
             overrides={'A': pinned_row},
             effective_priorities={'A': 'medium'},
+            pin_reach=PinReach(orders={'A': 0}, own={'A': 0}),
         )
 
         result = await scheduler._phase_select_pins(ctx)
@@ -810,7 +825,7 @@ class TestSelectionPhases:
             max_per_module=1, psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0),
         )
         store = OverrideStore(tmp_path / 'o.db')
-        scheduler = Scheduler(config, event_store=event_store, override_store=store)  # type: ignore[arg-type]
+        scheduler = Scheduler(config, event_store=event_store, override_store=store)
         schedulers.own(scheduler)
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
@@ -827,13 +842,16 @@ class TestSelectionPhases:
             boost_tier=None, pinned=True, pin_order=0, reserve_now=False,
             ttl_until=None, source=OverrideSource.OPERATOR,
         )
+        # A pinned-tier candidate reaches the pin phase through ctx.candidates
+        # and ctx.pin_reach (task 9939), not through the override rows.
         ctx = TickContext(
             tasks=[pinned_task, scored_task],
             status_map={'P': 'pending', 'S': 'pending'},
             tasks_by_id={'P': pinned_task, 'S': scored_task},
-            candidates=[scored_task],
+            candidates=[pinned_task, scored_task],
             overrides={'P': pinned_row},
             effective_priorities={'P': 'medium', 'S': 'medium'},
+            pin_reach=PinReach(orders={'P': 0}, own={'P': 0}),
             psi_hold=PsiHold(
                 metric='cpu_some_avg10',
                 sample=PsiSample(
@@ -902,7 +920,7 @@ class TestSelectionPhases:
             max_per_module=1,
             psi_admission=PsiAdmissionConfig(cpu_some_avg10=85.0, min_inflight_floor=1),
         )
-        scheduler = schedulers.own(Scheduler(config, event_store=cast(EventStore, event_store)))
+        scheduler = schedulers.own(Scheduler(config, event_store=event_store))
         scheduler.finish_startup()
         scheduler._read_psi_sample = lambda: PsiSample(
             cpu_some10=90.0, mem_some10=0.0, mem_full10=0.0, io_some10=0.0, read_ok=True,
@@ -1087,7 +1105,7 @@ class TestTickTelemetry:
         self, scheduler: Scheduler,
     ):
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         task = {
             'id': 'A', 'title': 'Task A', 'status': 'pending', 'dependencies': [],
             'metadata': {'files': ['backend']}, 'priority': 'medium',
@@ -1174,7 +1192,7 @@ class TestTickTelemetry:
         ``'no_active_tasks'`` pseudo-label rather than emitting nothing.
         """
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.get_tasks = AsyncMock(return_value=[])
 
         result = await scheduler.acquire_next()
@@ -1197,7 +1215,7 @@ class TestTickTelemetry:
         ``idle_poll_secs`` for its whole duration.
         """
         event_store = _RecordingEventStore()
-        scheduler.event_store = event_store  # type: ignore[assignment]
+        scheduler.event_store = event_store
         scheduler.pause('test-pause', PauseClass.OPERATOR)
         scheduler.get_tasks = AsyncMock(return_value=[])
 

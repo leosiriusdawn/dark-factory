@@ -18,12 +18,16 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, looks_like_capacity_banner
+from shared.claude_argv import no_mcp_servers_config
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_proxy import CLIENT_ENV_PATH, proxy_endpoint
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.neutral_cwd import neutral_cli_cwd
+from shared.testing_reserve import ReserveClock, reserve_gate
 
 from fused_memory.config.schema import LinkHealConfig
 from fused_memory.maintenance import link_adjudicator
@@ -558,13 +562,80 @@ class TestClaudeShardAsker:
         assert call['system_prompt'] == render_system_prompt(FIXED_BRIEF)
 
     @pytest.mark.asyncio
+    async def test_a_given_gate_is_the_one_it_dispatches_on_as_background_work(
+        self, brief, tmp_path,
+    ):
+        invoke = FakeInvoke(_ok())
+        gate = reserve_gate(tmp_path, clock=ReserveClock(), account_names=('max-t',), block=None)
+        try:
+            await ClaudeShardAsker(brief_path=brief, invoke=invoke, usage_gate=gate)(_SHARD)
+        finally:
+            await gate.shutdown()
+
+        (call,) = invoke.calls
+        assert call['usage_gate'] is gate
+        assert call['work_class'] == WorkClass(kind=WorkKind.BACKGROUND, role='link_adjudicator')
+
+    @pytest.mark.asyncio
     async def test_an_invoke_that_raises_is_a_failed_reply(self, brief):
-        invoke = FakeInvoke(RuntimeError('all accounts capped'))
+        invoke = FakeInvoke(RuntimeError('cli crashed'))
 
         reply = await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
 
         assert reply.success is False
-        assert reply.detail == 'RuntimeError: all accounts capped'
+        assert reply.detail == 'RuntimeError: cli crashed'
+
+
+def _capped() -> AllAccountsCappedException:
+    return AllAccountsCappedException(retries=3, elapsed_secs=14 * 86400.0, label='link-adjudicator')
+
+
+class TestACapIsWaitedOutNeverAFailedShard:
+    """Task 14768, Leo's rule (shared/src/shared/cli_invoke.py): a usage cap is
+    waited out by invoke_with_cap_retry with its default patience and is never
+    a failed shard; only the 14-day sanity bound ends the run, by propagating."""
+
+    @pytest.mark.asyncio
+    async def test_the_asker_narrows_no_cap_patience(self, brief):
+        invoke = FakeInvoke(_ok())
+
+        await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_the_configured_asker_narrows_no_cap_patience(self):
+        invoke = FakeInvoke(_ok(structured_output=_ONE_SAME_ANSWER))
+        adjudicate = configured_adjudicator(
+            LinkHealConfig(shard_size=1), brief_text=FIXED_BRIEF, invoke=invoke,
+        )
+
+        await adjudicate(_pairs(1))
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_asker(self, brief):
+        invoke = FakeInvoke(_capped())
+
+        with pytest.raises(AllAccountsCappedException):
+            await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_run_and_raises_no_storm(self):
+        def capped(shard: Shard) -> ShardReply:
+            raise _capped()
+
+        storms: list[Mapping[str, Any]] = []
+        with pytest.raises(AllAccountsCappedException):
+            await _adjudicate(
+                _pairs(3), FakeAsker(_on_call(0, capped)),
+                failure_streak=1, on_failure_storm=storms.append,
+            )
+
+        assert storms == []
 
 
 FIXED_BRIEF = '# A fixed brief\n\nJudge each pair, once.\n'
@@ -696,6 +767,33 @@ class TestAdjudicatorInvocationLedger:
             assert row['run_id'] == 'lh-run'
             assert row['project_id'] == 'proj-h'
             assert {key: row[key] for key in LEDGER_TOKENS} == LEDGER_TOKENS
+
+    @pytest.mark.asyncio
+    async def test_on_a_pool_gate_every_call_and_row_is_the_pool_accounts(self, tmp_path):
+        """Never the host login: each call carries the pool account's token (task 10768)."""
+        served = agent_result_with_tokens(success=True, structured_output=_ONE_SAME_ANSWER)
+        invoke_fn = AsyncMock(return_value=served)
+        db_path = tmp_path / 'curator_events.db'
+        gate = reserve_gate(tmp_path, clock=ReserveClock(), account_names=('max-t',), block=None)
+        try:
+            async with CostStore(db_path) as store:
+                adjudicate = configured_adjudicator(
+                    LinkHealConfig(shard_size=1),
+                    brief_text=FIXED_BRIEF,
+                    ledger=InvocationLedger(store, LedgerRole.LINK_ADJUDICATOR, 'lh-run', 'proj-h'),
+                    usage_gate=gate,
+                    invoke=functools.partial(invoke_with_cap_retry, invoke_fn=invoke_fn),
+                )
+                verdicts = await adjudicate(_pairs(2))
+        finally:
+            await gate.shutdown()
+
+        assert [verdict.verdict for verdict in verdicts] == [Verdict.SAME, Verdict.SAME]
+        assert [call.kwargs.get('oauth_token') for call in invoke_fn.await_args_list] == [
+            'fake-token-max-t',
+        ] * 2
+        rows = await invocation_rows(db_path)
+        assert [row['account_name'] for row in rows] == ['max-t'] * 2
 
     @pytest.mark.asyncio
     async def test_a_failed_shard_still_lands_a_row(self, tmp_path):

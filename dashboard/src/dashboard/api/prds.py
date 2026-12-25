@@ -37,6 +37,7 @@ import aiosqlite
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from shared.project_layout import runs_db
 
 from dashboard.api.clock import app_clock
 from dashboard.config import DashboardConfig
@@ -74,12 +75,11 @@ from dashboard.data.scheduler import SCHEDULER_STATE_REQUEST_WAIT_SECONDS, acqui
 from dashboard.data.served_read import wait_shielded
 from dashboard.data.task_activity import (
     ACTIVITY_REQUEST_WAIT_SECONDS,
-    RUNS_DB,
     acquire_activity,
 )
 from dashboard.data.task_lineage import acquire_lineage
 from dashboard.data.task_snapshot import acquire_snapshot
-from dashboard.project_dbs import _project_scoped_dbs_labeled
+from dashboard.project_dbs import project_scoped_dbs_labeled
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ async def _open_run_ledgers(
     wait = REQUEST_READS_WAIT_SECONDS
     try:
         labeled = await wait_shielded(
-            _project_scoped_dbs_labeled(config, pool, RUNS_DB), wait, what='the run-ledger walk',
+            project_scoped_dbs_labeled(config, pool, runs_db), wait, what='the run-ledger walk',
         )
     except TimeoutError:
         logger.warning(

@@ -22,8 +22,8 @@ import pytest
 from _cockpit_queue_settle import await_queue_settled, resize_terminal_and_settle
 from _cockpit_session_records import make_record
 from _cockpit_tree_snapshot import snapshot_tree
-from orchestrator import decision_registry as dr
-from orchestrator import session_records
+from shared.session import decisions as dr
+from shared.session import records as session_records
 from textual.coordinate import Coordinate
 
 from cockpit.app import CockpitApp

@@ -8,6 +8,7 @@ Test layout (mirrors the plan):
 
 from __future__ import annotations
 
+import functools
 import logging
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -65,7 +66,7 @@ def _agent_result(
     turns: int = 0,
 ):
     """Build a minimal AgentResult for patching."""
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     return AgentResult(
         success=success,
@@ -259,8 +260,22 @@ class TestFailSafeOnLLMTrouble:
 
         assert verdict.should_allow_creation is False
 
+    async def test_runtime_error_is_not_a_capped_verdict(self, tmp_path):
+        """A non-cap exception is a plain failure, not a cap the caller should defer."""
+        adj = _make_adjudicator(tmp_path=tmp_path)
+        with patch(_INVOKE_PATH, side_effect=RuntimeError('boom')):
+            verdict = await _do_adjudicate(adj)
+
+        assert verdict.failed is True
+        assert verdict.capped is False
+
     async def test_all_accounts_capped_returns_fail_safe_no_propagation(self, tmp_path):
-        """AllAccountsCappedException → fail-safe verdict (not allow), no propagation."""
+        """AllAccountsCappedException → a capped, failed verdict the caller defers; no propagation.
+
+        Task 14768: the cap patience ran out, so no verdict was measured.
+        ``capped`` tells the soft-scope caller to re-adjudicate in the
+        background rather than census an unmeasured failure.
+        """
         from shared.cli_invoke import AllAccountsCappedException
 
         adj = _make_adjudicator(tmp_path=tmp_path)
@@ -268,7 +283,39 @@ class TestFailSafeOnLLMTrouble:
         with patch(_INVOKE_PATH, side_effect=exc):
             verdict = await _do_adjudicate(adj)  # must not raise
 
+        assert verdict.capped is True
+        assert verdict.failed is True
         assert verdict.should_allow_creation is False
+        assert verdict.is_confirmed_misroute is False
+
+
+@pytest.mark.asyncio
+class TestAdjudicateCapPatience:
+    """adjudicate() takes its cap patience as a parameter (task 14768).
+
+    The inline call keeps the module's INLINE_CAP_WAIT_SANITY_SECS; the
+    soft-scope branch's background re-run passes the shared 14-day default.
+    """
+
+    async def test_forwards_given_cap_wait_sanity_secs(self, tmp_path):
+        adj = _make_adjudicator(tmp_path=tmp_path)
+        with patch(_INVOKE_PATH, new=AsyncMock(return_value=_OK)) as mock_invoke:
+            await _do_adjudicate(adj, cap_wait_sanity_secs=12345.0)
+
+        assert mock_invoke.await_args is not None
+        assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == 12345.0
+
+    async def test_defaults_to_the_inline_bound(self, tmp_path):
+        from fused_memory.middleware.path_scope_adjudicator import (
+            INLINE_CAP_WAIT_SANITY_SECS,
+        )
+
+        adj = _make_adjudicator(tmp_path=tmp_path)
+        with patch(_INVOKE_PATH, new=AsyncMock(return_value=_OK)) as mock_invoke:
+            await _do_adjudicate(adj)
+
+        assert mock_invoke.await_args is not None
+        assert mock_invoke.await_args.kwargs['cap_wait_sanity_secs'] == INLINE_CAP_WAIT_SANITY_SECS
 
 
 # ===========================================================================
@@ -632,7 +679,8 @@ class TestAdjudicatorInvocationLedger:
         assert kwargs['role'] == 'path_scope_adjudicator'
 
     async def test_one_adjudicate_call_lands_one_invocations_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
@@ -646,9 +694,13 @@ class TestAdjudicatorInvocationLedger:
         )
         async with CostStore(db_path) as store:
             adj = PathScopeAdjudicator(config, usage_gate=None, cost_store=store)
-            with patch('shared.cli_invoke.invoke_claude_agent',
-                       new=AsyncMock(return_value=served)):
+            # The REAL loop runs and writes the row; only its dispatcher is stubbed.
+            dispatch = AsyncMock(return_value=served)
+            with patch(_INVOKE_PATH,
+                       new=functools.partial(invoke_with_cap_retry, invoke_fn=dispatch)):
                 verdict = await _do_adjudicate(adj, project_id='proj-x')
+
+        dispatch.assert_awaited_once()
 
         assert verdict.should_allow_creation is True
         rows = await invocation_rows(db_path)
@@ -661,7 +713,8 @@ class TestAdjudicatorInvocationLedger:
         assert row['capped'] == 0
 
     async def test_failed_call_still_lands_a_row(self, tmp_path):
-        from shared.cli_invoke import AgentResult
+        from shared.cli_invoke import invoke_with_cap_retry
+        from shared.cli_result import AgentResult
         from shared.cost_store import CostStore
 
         from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
@@ -675,10 +728,13 @@ class TestAdjudicatorInvocationLedger:
             adj = PathScopeAdjudicator(
                 PathScopeAdjudicatorConfig(), usage_gate=None, cost_store=store,
             )
-            with patch('shared.cli_invoke.invoke_claude_agent',
-                       new=AsyncMock(return_value=hung)):
+            # The REAL loop runs and writes the row; only its dispatcher is stubbed.
+            dispatch = AsyncMock(return_value=hung)
+            with patch(_INVOKE_PATH,
+                       new=functools.partial(invoke_with_cap_retry, invoke_fn=dispatch)):
                 verdict = await _do_adjudicate(adj)
 
+        dispatch.assert_awaited_once()
         assert verdict.failed is True
         assert verdict.should_allow_creation is False
         rows = await invocation_rows(db_path)

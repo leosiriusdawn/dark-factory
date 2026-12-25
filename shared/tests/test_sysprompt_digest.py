@@ -6,7 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from shared.cli_invoke import build_claude_argv
+from shared.claude_argv import build_claude_argv
 from shared.sysprompt_digest import sysprompt_sha
 
 

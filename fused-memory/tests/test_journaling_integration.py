@@ -20,9 +20,9 @@ from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
-from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
+from fused_memory.services import dead_letter_escalator
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import InputValidationError
@@ -1361,3 +1361,37 @@ async def test_a_failed_mem0_add_row_lives_under_its_carried_id(
     assert row['success'] == 0
     journaled = await terminal_journal.get_stored_ops_since('2000-01-01T00:00:00')
     assert [op['id'] for op in journaled] == ['W-mem0']
+
+
+@pytest.mark.asyncio
+async def test_add_memory_journals_under_a_caller_chosen_write_op_id(service, write_journal):
+    """Task 14596: the tool pre-mints one write_op_id the write, its intent and its receipt share."""
+    from fused_memory.services.write_journal import Mem0IntentStatus
+
+    await service.add_memory(
+        content='Test fact', category='preferences_and_norms', project_id='test',
+        write_op_id='op-x',
+    )
+
+    row = await write_journal.get_write_op('op-x')
+    assert row is not None
+    assert row['operation'] == 'add_memory'
+    receipt = await write_journal.mem0_receipt('op-x')
+    assert [(i.status, i.memory_ids) for i in receipt.intents] == [
+        (Mem0IntentStatus.COMPLETED, ('mem0-1',)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_add_memory_without_a_write_op_id_mints_a_fresh_one(service, write_journal):
+    cid = str(uuid.uuid4())
+    await service.add_memory(
+        content='Test fact', category='preferences_and_norms', project_id='test',
+        causation_id=cid,
+    )
+    (write_op,) = [
+        o for o in await write_journal.get_ops_by_causation(cid) if o['layer'] == 'write_op'
+    ]
+    uuid.UUID(write_op['id'])
+    receipt = await write_journal.mem0_receipt(write_op['id'])
+    assert [i.memory_ids for i in receipt.intents] == [('mem0-1',)]

@@ -30,6 +30,7 @@ from fused_memory.middleware.path_scope_guard import (
     local_attesting_signals,
 )
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
+from fused_memory.models.scope import resolve_project_id_for_root
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -53,14 +54,14 @@ def _candidate(
     title: str = '',
     description: str = '',
     details: str = '',
-    files_to_modify: list[str] | None = None,
+    files: list[str] | None = None,
 ) -> CandidateTask:
     """Build a real CandidateTask with only the fields the guard reads."""
     return CandidateTask(
         title=title,
         description=description,
         details=details,
-        files_to_modify=files_to_modify or [],
+        files=files or [],
         priority='medium',
     )
 
@@ -602,11 +603,11 @@ class TestCheckCandidateForScope:
         assert set(v.matched_paths) == {'fused-memory/', 'crates/'}
         assert v.suggested_project is None  # ambiguous
 
-    def test_files_to_modify_scanned(self, tmp_path):
+    def test_files_scanned(self, tmp_path):
         registry = _two_project_registry(tmp_path)
         c = _candidate(
             title='generic title',
-            files_to_modify=['fused-memory/src/x.py'],
+            files=['fused-memory/src/x.py'],
         )
         v = check_candidate_for_scope(c, 'reify', registry)
         assert v.outcome == 'rejection'
@@ -1041,15 +1042,13 @@ class TestLocalDeliverableAttested:
         ) is True
 
     def test_mixed_local_and_foreign_does_not_attest(self, tmp_path):
-        """A FOREIGN entry anywhere in the union vetoes attestation.
+        """A FOREIGN entry anywhere in the declared signals vetoes attestation.
 
-        The caller's upstream check_files_for_scope classifies a NARROWER
-        list — only ``files``, or (when absent) ``files_to_modify``, never a
-        ``files_to_modify`` entry shadowed by ``files`` — so a foreign entry
-        in the union's non-overlapping remainder was never seen by the hard
-        reject. Declining to attest
-        keeps such a mixed declaration on the unchanged advisory path
-        instead of letting one local entry buy silence for it.
+        The signals are the one declared_files list the caller's upstream
+        check_files_for_scope also classifies, so the veto is redundant with
+        the hard reject; it is kept because it errs in the safe direction.
+        Declining to attest keeps such a mixed declaration on the unchanged
+        advisory path instead of letting one local entry buy silence for it.
         """
         from fused_memory.middleware.path_scope_guard import local_deliverable_attested
 
@@ -1433,6 +1432,20 @@ class TestVerdictErrorDict:
         assert d['suggested_project'] == 'dark_factory'
         assert 'dark_factory' in d['error']
 
+    def test_rejection_without_a_root_offers_no_resubmit_action(self):
+        # A verdict built directly, with an owner but no root, has no
+        # project_root to fill a resubmission with, so it offers none.
+        v = PathGuardVerdict(
+            outcome='rejection',
+            project_id='reify',
+            matched_paths=('fused-memory/',),
+            suggested_project='dark_factory',
+        )
+        assert [r['remedy'] for r in v.to_error_dict()['remedies']] == [
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
+
     def test_rejection_without_suggested_project(self):
         v = PathGuardVerdict(
             outcome='rejection',
@@ -1445,23 +1458,75 @@ class TestVerdictErrorDict:
         # Error message should hint at manual routing.
         assert 'manually' in d['error'] or 'manual' in d['error']
 
-    @pytest.mark.parametrize('suggested_project', ['dark_factory', None])
-    def test_rejection_names_the_override_and_the_non_bypassing_alternative(
-        self, suggested_project
+    _MIXED_FILES = ['crates/local_widget.rs', 'fused-memory/src/x.py']
+
+    def test_mixed_single_owner_rejection_carries_condition_keyed_remedies(
+        self, tmp_path,
     ):
-        v = PathGuardVerdict(
-            outcome='rejection',
-            project_id='reify',
-            matched_paths=('fused-memory/',),
-            suggested_project=suggested_project,
+        registry = _two_project_registry(tmp_path)
+        owner_root = registry.root_for_project('dark_factory')
+        assert owner_root is not None
+
+        d = check_files_for_scope(self._MIXED_FILES, 'reify', registry).to_error_dict()
+
+        assert 'hint' not in d
+        remedies = d['remedies']
+        assert isinstance(remedies, list) and remedies
+        assert [r['remedy'] for r in remedies] == [
+            'resubmit_to_suggested_project',
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
+        for r in remedies:
+            assert isinstance(r['when'], str) and r['when'].strip()
+            assert isinstance(r['action'], str) and r['action'].strip()
+        by_id = {r['remedy']: r for r in remedies}
+        assert by_id['resubmit_to_suggested_project']['project_root'] == owner_root
+        assert d['suggested_project_root'] == owner_root
+        assert (
+            by_id['correct_metadata_files']['remove_from_metadata_files']
+            == d['matched_paths']
+        )
+        assert (
+            by_id['resubmit_with_routing_override_reason']['parameter']
+            == 'routing_override_reason'
         )
 
-        hint = v.to_error_dict()['hint']
+    def test_applying_each_non_bypass_remedy_clears_the_guard(self, tmp_path):
+        registry = _two_project_registry(tmp_path)
+        d = check_files_for_scope(self._MIXED_FILES, 'reify', registry).to_error_dict()
+        by_id = {r['remedy']: r for r in d['remedies']}
 
-        assert 'routing_override_reason' in hint
-        assert 'top-level' in hint.lower()
-        assert 'escalation' in hint.lower()
-        assert 'metadata.files' in hint
+        removed = set(by_id['correct_metadata_files']['remove_from_metadata_files'])
+        corrected = [f for f in self._MIXED_FILES if f not in removed]
+        assert not check_files_for_scope(corrected, 'reify', registry).is_rejection
+
+        target = resolve_project_id_for_root(
+            by_id['resubmit_to_suggested_project']['project_root'],
+        )
+        assert target == d['suggested_project']
+        assert not check_files_for_scope(
+            d['matched_paths'], target, registry,
+        ).is_rejection
+        # Resubmitting the ORIGINAL mixed set to the owner bounces: the
+        # filer's own files become the foreign ones there.
+        assert check_files_for_scope(self._MIXED_FILES, target, registry).is_rejection
+
+    def test_multi_owner_rejection_offers_no_resubmit_target(self, tmp_path):
+        registry = _two_project_registry(tmp_path)
+
+        v = check_files_for_scope(
+            ['crates/a.rs', 'fused-memory/src/x.py'], 'elsewhere', registry,
+        )
+        d = v.to_error_dict()
+
+        assert v.is_rejection
+        assert v.suggested_project is None
+        assert v.suggested_project_root is None
+        assert [r['remedy'] for r in d['remedies']] == [
+            'correct_metadata_files',
+            'resubmit_with_routing_override_reason',
+        ]
 
 
 # ---------------------------------------------------------------------------

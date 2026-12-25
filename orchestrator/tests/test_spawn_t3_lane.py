@@ -42,10 +42,13 @@ from _fake_t3_server import (
 )
 from _process_identity_variants import own_identity
 from _process_tree_fakes import claude_process_tree
+from _t3_catalogue import CODEX_PROVIDER, NEON_LEVELS, NON_CLAUDE_EFFORT_PROVIDERS
 from _t3_host_isolation import path_without_t3, write_server_runtime
 from shared.process_identity import ProcessIdentity
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import session_hooks, session_reaper, session_records, t3_mcp_client
+from orchestrator import session_hooks, t3_mcp_client
 from orchestrator import spawn_t3_lane as lane
 from orchestrator.session_ownership_probes import ProcessTree
 
@@ -315,7 +318,7 @@ def sweep_line_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
     return [
         record.levelno
         for record in caplog.records
-        if record.name == 'orchestrator.session_reaper'
+        if record.name == 'shared.session.reaper'
         and record.getMessage().startswith('mark_t3_sessions_exited: marked')
     ]
 
@@ -790,7 +793,7 @@ class TestLaunch:
         capsys: pytest.CaptureFixture[str],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             launch_line(capsys, tmp_path, env.project)
 
         assert sweep_line_levels(caplog) == [logging.INFO]
@@ -940,6 +943,106 @@ class TestEffortVet:
         word, fields = verdict_tokens(line)
         assert (word, fields['reason']) == ('refused', 'effort-needs-model')
         assert t3.tool_calls('t3_thread_launch') == []
+
+
+class TestNonClaudeEffort:
+    """A non-Claude model's effort is checked, sent and read back under the option id T3's catalogue lists for it."""
+
+    @pytest.fixture(autouse=True)
+    def _non_claude_host(self, env: Env, t3: FakeT3Server) -> None:
+        write_settings(env, {
+            **PROXY_SETTINGS,
+            'providerInstances': {
+                **PROXY_SETTINGS['providerInstances'],
+                'codex': {'driver': 'codex', 'enabled': True},
+                'antigravity': {'driver': 'antigravity', 'enabled': True},
+            },
+        })
+        t3.tool_replies['t3_thread_launch'] = echoing_launch()
+        t3.tool_replies['orchestrator_capabilities'] = ToolSuccess(
+            {**CAPABILITIES_JSON, 'providers': NON_CLAUDE_EFFORT_PROVIDERS}
+        )
+
+    @pytest.mark.parametrize(
+        ('instance', 'model', 'option_id'),
+        [('codex', 'gpt-6.3-astra', 'reasoningEffort'), ('antigravity', 'gemini-4-neon', 'thought_level')],
+        ids=['codex', 'antigravity'],
+    )
+    def test_an_offered_level_is_sent_under_the_providers_option_id(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        instance: str, model: str, option_id: str,
+    ) -> None:
+        line = launch_line(
+            capsys, tmp_path, env.project, '--provider', instance, '--model', model, '--effort', 'xhigh'
+        )
+
+        assert line.split()[0] == 'started'
+        assert sent_launch(t3)['modelSelection'] == {
+            'instanceId': instance, 'model': model, 'options': [{'id': option_id, 'value': 'xhigh'}],
+        }
+
+    def test_a_level_the_providers_option_does_not_list_is_launch_failed_naming_it(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        line = launch_line(
+            capsys, tmp_path, env.project, '--provider', 'antigravity', '--model', 'gemini-4-neon', '--effort', 'max'
+        )
+
+        word, fields = verdict_tokens(line)
+        assert word == 'launch-failed'
+        assert all(
+            name in fields['detail'] for name in ('thought_level', ', '.join(NEON_LEVELS), 'gemini-4-neon', 'antigravity')
+        )
+        assert t3.tool_calls('t3_thread_launch') == []
+
+    @pytest.mark.parametrize(
+        ('model', 'codex_models'),
+        [
+            ('gpt-6.3-astra', []),
+            ('astra', [{**CODEX_PROVIDER['models'][0], 'id': f'gpt-6.{minor}-astra'} for minor in (2, 3)]),
+        ],
+        ids=['model-unlisted', 'alias-ambiguous'],
+    )
+    def test_a_non_claude_model_with_no_listed_effort_is_launch_failed_not_sent_under_claudes_id(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        model: str, codex_models: list[dict[str, Any]],
+    ) -> None:
+        t3.tool_replies['orchestrator_capabilities'] = ToolSuccess(
+            {**CAPABILITIES_JSON, 'providers': [{**CODEX_PROVIDER, 'models': codex_models}]}
+        )
+
+        line = launch_line(
+            capsys, tmp_path, env.project, '--provider', 'codex', '--model', model, '--effort', 'xhigh'
+        )
+
+        word, fields = verdict_tokens(line)
+        assert word == 'launch-failed'
+        assert all(name in fields['detail'] for name in (model, 'instance codex', 'codex driver'))
+        assert t3.tool_calls('t3_thread_launch') == []
+
+    def test_the_held_level_is_read_back_under_the_providers_option_id(
+        self, env: Env, t3: FakeT3Server, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        t3.tool_replies['t3_thread_launch'] = ToolSuccess({
+            **THREAD_LAUNCH_JSON,
+            'modelSelection': {
+                'instanceId': 'codex', 'model': 'gpt-6.3-astra', 'options': [{'id': 'effort', 'value': 'xhigh'}],
+            },
+        })
+        record_dir = spawn_record(env)
+
+        line = launch_line(
+            capsys, tmp_path, env.project, '--provider', 'codex', '--model', 'gpt-6.3-astra', '--effort', 'xhigh',
+            record=record_dir,
+        )
+
+        word, fields = verdict_tokens(line)
+        assert (word, fields['thread_id'], fields['asked'], fields['got']) == (
+            'effort-unconfirmed', THREAD_ID, 'xhigh', 'none'
+        )
+        record = session_records.read_record(Path(record_dir).name, root=env.fleet)
+        assert record.status == session_records.Status.RUNNING
+        assert record.display is not None and record.display.t3_thread_id == THREAD_ID
 
 
 @dataclass
@@ -1179,7 +1282,7 @@ class TestSweepT3Sessions:
         stale_dir = stale_t3_record(env)
         t3.tool_replies['t3_thread_read'] = ToolFailure('thread_not_found', 'Thread th-vanished was not found.')
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             verdict = lane.sweep_t3_sessions(os.environ)
 
         assert verdict == f'swept environment_id={ENVIRONMENT_ID} marked=1'
@@ -1839,7 +1942,7 @@ class TestWait:
     ) -> None:
         t3.tool_replies['t3_thread_read'] = thread_read(archived=True)
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             assert wait_for(env, '', FakeClock()) == 'finished code=0'
 
         assert sweep_line_levels(caplog) == [logging.DEBUG]

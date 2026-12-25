@@ -12,14 +12,15 @@ from pathlib import Path
 
 import pytest
 from escalation.models import RESOLUTION_CLASSES, Escalation
-from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
-from orchestrator.session_records import SessionRecord, Status
 from shared.project_id import fold_project_token
+from shared.session.decisions import DecisionRecord, normalize_escalations_dir
+from shared.session.records import SessionRecord, Status
 from shared.task_statuses import TERMINAL
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import ledger as ledger_mod
 from sitting import preparation as prep_mod
 from sitting import prepare_sitting as mod
+from sitting.gates import MemberOutcome, evaluate_carveout
 from sitting.inventory import (
     AUDIT_KIND,
     ItemKey,
@@ -31,6 +32,7 @@ from sitting.inventory import (
 )
 from sitting.ownership import ProbeResult
 from sitting.preparation import Manual, Standing
+from sitting_escalation_records import write_escalation
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -93,18 +95,9 @@ class Env:
 
 
 def _esc(queue: Path, *, subdir: str = '', **fields) -> Escalation:
-    fields.setdefault('task_id', fields['id'].split('-')[1])
-    fields.setdefault('agent_role', 'escalation-watcher-auto')
-    fields.setdefault('severity', 'blocking')
-    fields.setdefault('category', 'design_concern')
-    fields.setdefault('summary', f"summary of {fields['id']}")
     fields.setdefault('level', 2)
     fields.setdefault('options', ['close it', 'hold it'])
-    esc = Escalation(**fields)
-    target = queue / subdir if subdir else queue
-    target.mkdir(parents=True, exist_ok=True)
-    (target / f'{esc.id}.json').write_text(esc.to_json())
-    return esc
+    return write_escalation(queue, fields.pop('id'), subdir=subdir, **fields)
 
 
 def _options() -> list[dict]:
@@ -884,6 +877,104 @@ class TestHandoverPerProject:
 
         assert exited.value.code == 2
         assert f'--handover takes PROJECT=PATH, got {str(elsewhere)!r}' in capsys.readouterr().err
+
+
+def _facts_for(env: Env, esc_id: str):
+    sources = _sources(env, [env.df])
+    item = next(i for i in sources.inventory.items if i.escalation_id == esc_id)
+    return mod.gather_facts(item, sources, None)
+
+
+class TestMemberChainReadsDuplicateOf:
+    """B10: the member chain is classified from duplicate_of, read through the member's cascade parent."""
+
+    def test_a_member_closed_by_a_dismissed_duplicates_cascade_is_a_dedup_survivor(self, env):
+        _esc(env.queue, id='esc-800-1', members=['esc-800-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-800-0', level=1, status='dismissed',
+             cascade_parent_id='esc-800-2', resolution='folded into esc-800-1')
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-800-2', status='dismissed',
+             duplicate_of='esc-800-1', resolution='duplicate')
+
+        facts = _facts_for(env, 'esc-800-1')
+
+        assert facts.members == (MemberOutcome('esc-800-0', 'dismissed', 'dedup_survivor'),)
+        assert 'sideways_check_ran' in evaluate_carveout(facts, recommend_only=True).missed_gates
+
+    def test_marker_text_without_the_field_is_a_ruled_member(self, env):
+        _esc(env.queue, id='esc-810-1', members=['esc-810-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-810-0', level=1, status='dismissed',
+             resolution='DUPLICATE of esc-810-1 (survivor, stays open)')
+
+        facts = _facts_for(env, 'esc-810-1')
+
+        assert facts.members == (MemberOutcome('esc-810-0', 'dismissed', 'ruled'),)
+
+    def test_a_member_whose_cascade_parent_is_missing_keeps_the_item_live(self, env, capsys):
+        _esc(env.queue, id='esc-820-1', members=['esc-820-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-820-0', level=1, status='dismissed',
+             cascade_parent_id='esc-820-9', resolution='closed by a cascade')
+        _esc(env.queue, id='esc-821-1', members=['esc-821-0'])
+        _esc(env.queue, subdir='archive/2026-09-11', id='esc-821-0', level=1, status='resolved',
+             resolution='ruled')
+
+        data = _classify(capsys, env)
+
+        assert 'esc-820-1' in _rows(data, 'live')
+        assert 'esc-821-1' in _rows(data, 'report_only')
+
+    def test_an_unreadable_member_is_an_unknown_outcome(self, env):
+        _esc(env.queue, id='esc-830-1', members=['esc-830-0'])
+        archive = env.queue / 'archive/2026-09-11'
+        archive.mkdir(parents=True, exist_ok=True)
+        (archive / 'esc-830-0.json').write_text('{not json')
+
+        facts = _facts_for(env, 'esc-830-1')
+
+        assert facts.members == (MemberOutcome('esc-830-0', 'unreadable', 'unknown'),)
+        assert facts.sideways.held is None
+        assert 'sideways_check_ran' in evaluate_carveout(facts, recommend_only=True).missed_gates
+
+
+class TestPinReadsPinDeclaredByOnly:
+    """D11: the sitting reads a pin, and a DO-NOT-CLOSE companion, from pin_declared_by alone."""
+
+    def test_a_migrated_pin_stands_as_a_pin_owned_by_its_declaration(self, env, capsys):
+        _esc(env.queue, id='esc-3169-2', root_cause='veto-pin-do-not-close:3169',
+             pin_declared_by=['veto-pin-do-not-close:3169'])
+
+        row = _rows(_classify(capsys, env), 'standing')['esc-3169-2']
+
+        assert row['source'] == 'pin'
+        assert row['standing']['kind'] == 'pin'
+        assert row['standing']['owner'] == 'veto-pin-do-not-close:3169'
+
+    def test_a_prefixed_root_cause_without_a_declaration_is_not_a_pin(self, env, capsys):
+        _esc(env.queue, id='esc-3170-1', root_cause='veto-pin-do-not-close:3170')
+
+        data = _classify(capsys, env)
+
+        assert 'esc-3170-1' not in _rows(data, 'standing')
+        assert 'esc-3170-1' in _rows(data, 'live')
+
+    def test_a_companion_is_a_pending_sibling_carrying_pin_declared_by(self, env):
+        _esc(env.queue, id='esc-3171-1')
+        _esc(env.queue, id='esc-3171-2', level=1, pin_declared_by=['task-3171-deviation-notice'])
+
+        facts = _facts_for(env, 'esc-3171-1')
+
+        assert facts.do_not_close_companions == ('esc-3171-2',)
+
+    def test_a_sibling_with_only_the_prefixed_root_cause_is_no_companion(self, env):
+        _esc(env.queue, id='esc-3172-1')
+        _esc(env.queue, id='esc-3172-2', level=1, root_cause='veto-pin-do-not-close:3172')
+        prep_mod.record(env.preparation, [_prep_payload(env, 'esc-3172-1', gate_facts={'pins_recovery': []})])
+        sources = _sources(env, [env.df])
+        item = next(i for i in sources.inventory.items if i.escalation_id == 'esc-3172-1')
+
+        facts = mod.gather_facts(item, sources, sources.preparations.get(item.key))
+
+        assert facts.do_not_close_companions == ()
+        assert evaluate_carveout(facts, recommend_only=True).gate('record_is_not_a_pin').held
 
 
 class TestMachineOutputs:

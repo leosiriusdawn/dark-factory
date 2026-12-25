@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections import deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +20,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from shared.agent_identity import parse_agent_identity
+from shared.external_dep import ExternalDep
 from shared.followup_hold_records import (
     FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -31,12 +32,13 @@ from shared.followup_hold_records import (
     PromotionCause,
     PromotionRecord,
 )
+from shared.mcp_envelope import McpErrorType
 from shared.project_id import normalize_project_id
-from shared.task_metadata import ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
-from shared.task_transitions import ActorClass, derive_actor_class
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.task_backend_errors import (
     TASKMASTER_TOOL_ERROR,
     TaskmasterError,
@@ -358,6 +360,8 @@ class DuplicateFollowupHolderError(TaskmasterError):
     Every filing the hold rule matches fails while this lasts, and so does the project's backfill.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DUPLICATE_FOLLOWUP_HOLDER
+
     def __init__(self, project_id: str, holder_ids: Sequence[int]) -> None:
         self.project_id = project_id
         self.holder_ids = tuple(holder_ids)
@@ -493,7 +497,7 @@ def releases_holder(task: Mapping[str, object], status: str, *, release_holder: 
 
 def may_strip_holder_edge(agent_id: str | None) -> bool:
     """Open question 2: only a human may drop a held task's holder edge through a dependency replacement."""
-    return derive_actor_class(agent_id) is ActorClass.HUMAN
+    return parse_agent_identity(agent_id).actor_class is ActorClass.HUMAN
 
 
 _HOLDER_EDGE_STRIP_HINT = (
@@ -518,9 +522,10 @@ class HolderEdgeStripRefusedError(TaskmasterError):
 
     ``marker`` is the registered key of the holder whose edge would go. The follow-up holder keeps
     its wire token :attr:`ERROR` and its hint; any other holder answers
-    :attr:`REGISTERED_HOLDER_ERROR`. ``error_type`` is this class's name either way.
+    :attr:`REGISTERED_HOLDER_ERROR`. ``error_type`` is its declared code either way.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.HOLDER_EDGE_STRIP_REFUSED
     ERROR: ClassVar[str] = 'followup_holder_edge_strip_refused'
     REGISTERED_HOLDER_ERROR: ClassVar[str] = 'holder_edge_strip_refused'
 
@@ -538,7 +543,7 @@ class HolderEdgeStripRefusedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR if follow_up else self.REGISTERED_HOLDER_ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'holder_id': self.holder_id,
             'agent_id': self.agent_id,
@@ -653,6 +658,7 @@ class FollowupHolderProtectedError(TaskmasterError):
     ``error == ERROR``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.FOLLOWUP_HOLDER_PROTECTED
     ERROR: ClassVar[str] = 'followup_holder_protected'
     EVENT: ClassVar[EventType] = EventType.followup_holder_protected
 
@@ -682,7 +688,7 @@ class FollowupHolderProtectedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             **self.event_payload(),
             'hint': _HOLDER_PROTECTED_HINT,
         }
@@ -716,6 +722,7 @@ class HolderProtectedError(TaskmasterError):
     holder. ``attempted_status`` is None for an ``update_task`` refusal.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.HOLDER_PROTECTED
     ERROR: ClassVar[str] = 'holder_protected'
     EVENT: ClassVar[EventType] = EventType.holder_protected
 
@@ -748,7 +755,7 @@ class HolderProtectedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             **self.event_payload(),
             'hint': _REGISTERED_HOLDER_PROTECTED_HINT,
         }
@@ -801,7 +808,9 @@ def unregister_promotion_guard(guard: PromotionGuard) -> None:
 HoldEmit = Callable[[EventType, Mapping[str, object]], Awaitable[None]]
 """Journals one hold event for the project; the backfill and every promotion emit through it.
 
-A caller outside the interceptor takes the journaling one from ``TaskInterceptor.hold_emit``.
+A caller outside the interceptor takes the journaling one from ``TaskInterceptor.hold_emit``; a
+bulk caller inside it (the holder release) takes ``TaskInterceptor.hold_emit_batch``, which
+journals the whole release in one buffer write.
 """
 
 
@@ -832,9 +841,10 @@ async def promote(
     """Promote a held task and, by closure, every held task it depends on (decision 14).
 
     The caller holds the project's interceptor write lock, so each task is read and promoted with
-    no write in between. Each promotion is ONE backend write that drops the holder edge and stamps
-    ``followup_hold.promoted``, then one ``followup_promoted`` event; ``pending_since`` is never
-    written. A deferral leaves its task held, emits ``followup_promotion_deferred`` and promotes
+    no write in between. Each closure level is ONE backend write (``drop_edges_with_metadata``)
+    that drops every promoted task's holder edge and stamps its ``followup_hold.promoted``, then
+    one ``followup_promoted`` event per task; ``pending_since`` is never written. A deferral
+    leaves its task held, emits ``followup_promotion_deferred`` and promotes
     none of that task's dependencies: a ``citation`` of a task carrying ``finding_set_hold`` is
     deferred before any registered guard runs, and then a registered guard's deferral, or a guard
     that raises, defers too. A task that is not held now promotes nothing. Returns the promoted ids in promotion order; an unknown *by*
@@ -963,7 +973,8 @@ async def _stamp_human_release(
 ) -> list[int]:
     await tm.update_task(
         task_id, project_root,
-        metadata=_promoted_metadata(record, PromotionCause.HUMAN, _UPDATE_REF), metadata_mode='merge',
+        metadata=json.dumps(_promoted_record(record, PromotionCause.HUMAN, _UPDATE_REF)),
+        metadata_mode='merge',
     )
     await _emit_promoted(emit, task_id, PromotionCause.HUMAN, _UPDATE_REF)
     row = await _live_row(tm, project_root, task_id)
@@ -1005,9 +1016,9 @@ async def release_held(
 ) -> tuple[int, ...]:
     """The explicit release: every task held behind the holder is promoted by a human.
 
-    Every dependent is seeded before any closure step, so each is attributed to the release. A
-    task already promoted is skipped, so a repeated release finishes one that stopped partway.
-    Same precondition as :func:`promote`.
+    Every dependent is seeded before any closure step, so each is attributed to the release and
+    all of them land in the first level's one backend write. A task already promoted is skipped,
+    so a repeated release finishes one that stopped partway. Same precondition as :func:`promote`.
     """
     edges = await tm.get_dependency_edges(project_root)
     dependents = sorted(task_id for task_id, dependencies in edges.items() if holder_id in dependencies)
@@ -1026,29 +1037,40 @@ class _Walk:
 async def _promote_frontier(
     tm: TaskBackendProtocol, project_root: str, seeds: Sequence[_Seed], emit: HoldEmit,
 ) -> _Walk:
-    """Breadth-first over the seeds, then over each promoted task's other dependencies; each task once."""
-    frontier = deque(seeds)
+    """Level by level over the seeds, then over each promoted task's other dependencies; each task once.
+
+    The first seed naming a task attributes it. Each level's promotable tasks land in ONE
+    ``drop_edges_with_metadata`` write, and only then is each one's ``followup_promoted`` emitted,
+    in promotion order; a deferral is emitted as it is found.
+    """
+    level: list[_Seed] = list(seeds)
     seen: set[int] = set()
     promoted: list[int] = []
     deferred: dict[int, PromotionDeferral] = {}
-    while frontier:
-        task_id, cause, ref = frontier.popleft()
-        if task_id in seen:
-            continue
-        seen.add(task_id)
-        row = await _live_row(tm, project_root, task_id)
-        record = None if row is None else _current_hold(row)
-        if row is None or record is None:
-            continue
-        deferral = _first_deferral(row, cause, ref)
-        if deferral is not None:
-            deferred[task_id] = deferral
-            await _emit_deferred(emit, task_id, cause, ref, deferral)
-            continue
-        remaining = await _write_promotion(tm, project_root, row, record, cause, ref)
-        await _emit_promoted(emit, task_id, cause, ref)
-        promoted.append(task_id)
-        frontier.extend(_dependent_seeds(task_id, remaining))
+    while level:
+        promotable: list[tuple[EdgeDrop, PromotionCause, str | None]] = []
+        for task_id, cause, ref in level:
+            if task_id in seen:
+                continue
+            seen.add(task_id)
+            row = await _live_row(tm, project_root, task_id)
+            record = None if row is None else _current_hold(row)
+            if row is None or record is None:
+                continue
+            deferral = _first_deferral(row, cause, ref)
+            if deferral is not None:
+                deferred[task_id] = deferral
+                await _emit_deferred(emit, task_id, cause, ref, deferral)
+                continue
+            promotable.append((EdgeDrop(task_id, record.holder, _promoted_record(record, cause, ref)), cause, ref))
+        if not promotable:
+            break
+        remaining = await tm.drop_edges_with_metadata(project_root, [drop for drop, _, _ in promotable])
+        level = []
+        for drop, cause, ref in promotable:
+            await _emit_promoted(emit, drop.task_id, cause, ref)
+            promoted.append(drop.task_id)
+            level.extend(_dependent_seeds(drop.task_id, remaining.get(drop.task_id, [])))
     return _Walk(promoted=tuple(promoted), deferred=deferred)
 
 
@@ -1077,28 +1099,12 @@ async def _live_row(tm: TaskBackendProtocol, project_root: str, task_id: int | s
         return None
 
 
-async def _write_promotion(
-    tm: TaskBackendProtocol,
-    project_root: str,
-    row: Mapping[str, object],
-    record: FollowupHold,
-    cause: PromotionCause,
-    ref: str | None,
-) -> list[int]:
-    """ONE write: the holder edge dropped and the promotion stamped. Returns the dependencies left."""
-    remaining = [dependency for dependency in _local_dependencies(row) if dependency != str(record.holder)]
-    await tm.update_task(
-        str(row['id']), project_root,
-        metadata=_promoted_metadata(record, cause, ref), metadata_mode='merge', dependencies=remaining,
-    )
-    return [int(dependency) for dependency in remaining]
-
-
-def _promoted_metadata(record: FollowupHold, cause: PromotionCause, ref: str | None) -> str:
+def _promoted_record(record: FollowupHold, cause: PromotionCause, ref: str | None) -> dict[str, Any]:
+    """The ``{followup_hold: record}`` metadata a promotion merges: *record* stamped ``promoted`` now."""
     stamped = record.model_copy(
         update={'promoted': PromotionRecord(by=cause, at=datetime.now(UTC).isoformat(), ref=ref)},
     )
-    return json.dumps({FOLLOWUP_HOLD_METADATA_KEY: stamped.model_dump(mode='json', exclude_none=True)})
+    return {FOLLOWUP_HOLD_METADATA_KEY: stamped.model_dump(mode='json', exclude_none=True)}
 
 
 _PROMOTION_DEFERRED_HINT = (
@@ -1111,6 +1117,7 @@ _PROMOTION_DEFERRED_HINT = (
 class PromotionDeferredError(TaskmasterError):
     """A human removal of a held task's holder edge that a registered promotion guard deferred."""
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.PROMOTION_DEFERRED
     ERROR: ClassVar[str] = 'followup_promotion_deferred'
 
     def __init__(self, *, task_id: str, holder_id: str, cause: PromotionCause, deferral: PromotionDeferral) -> None:
@@ -1127,7 +1134,7 @@ class PromotionDeferredError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'holder_id': self.holder_id,
             'by': self.cause.value,

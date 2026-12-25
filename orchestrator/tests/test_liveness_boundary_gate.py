@@ -33,14 +33,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import fixed_prompt
-from shared.cli_invoke import (
-    TranscriptWatch,
-    count_transcript_turns,
-    is_timed_out_with_progress,
-    is_zero_output_timeout,
-    run_cli_subprocess,
-)
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import is_timed_out_with_progress, is_zero_output_timeout
 from shared.config_dir import TaskConfigDir
+from shared.transcript import count_transcript_turns
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -232,8 +228,8 @@ def _stub_iteration_helpers(wf: TaskWorkflow, invoke_result: AgentResult) -> Asy
             'steps': [{'id': 'step-1', 'status': 'pending'}],
         },
     )
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))  # type: ignore[method-assign]
-    wf.artifacts.append_iteration_log = MagicMock()  # type: ignore[method-assign]
+    assert wf.artifacts is not None
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.stamp_plan_provenance = MagicMock()  # type: ignore[method-assign]
 
     mock_invoke = AsyncMock(return_value=invoke_result)
@@ -360,7 +356,7 @@ class TestB2PreTurn1Wedge:
         measured at 0.1s — correct behaviour reported red by scheduling noise
         outside the code under test.
         """
-        caplog.set_level(logging.WARNING, logger='shared.cli_invoke')
+        caplog.set_level(logging.WARNING, logger='shared.claude_runner')
         sid = str(uuid.uuid4())
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
@@ -379,7 +375,7 @@ class TestB2PreTurn1Wedge:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             result = await run_cli_subprocess(
                 ['fake'], cwd=tmp_path, env={},
@@ -687,7 +683,7 @@ class TestB6LongSyncToolSurvives:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = time.monotonic()
             result = await run_cli_subprocess(
@@ -777,7 +773,7 @@ class TestB7UnreadableTranscriptConservative:
 
         with (
             patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec),
-            patch('shared.cli_invoke.terminate_process_group', terminate_pg_mock),
+            patch('shared.claude_runner.terminate_process_group', terminate_pg_mock),
         ):
             t0 = time.monotonic()
             result = await run_cli_subprocess(

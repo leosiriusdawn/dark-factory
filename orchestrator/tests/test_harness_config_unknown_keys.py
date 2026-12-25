@@ -31,6 +31,7 @@ from orchestrator.config import (
     census_config_keys,
 )
 from orchestrator.harness import Harness
+from orchestrator.verify_hosts import HostPool
 
 
 def _make_harness(tmp_path, census, queue):
@@ -163,13 +164,22 @@ async def test_none_queue_is_noop(tmp_path: Path):
 # --- reload_config surfaces the census ---------------------------------------
 
 
+def _no_remote_runner(host: str):
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+
+
 def _reload_harness(tmp_path):
-    """Minimal Harness for driving reload_config() (uses self.config + event_store)."""
+    """Minimal Harness for driving reload_config() (uses self.config, event_store,
+    and the host pool whose admission gates a reload re-offers)."""
     h = Harness.__new__(Harness)
     _init_harness_state_for_test(h)
     h.config = OrchestratorConfig(project_root=tmp_path)
     h.event_store = None
     h._run_id = 'run-test'
+    h._host_pool = HostPool(
+        (), runner_for=_no_remote_runner, quarantine=set(),
+        on_unavailable=lambda _host, _exc: None,
+    )
     return h
 
 

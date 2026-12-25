@@ -1,0 +1,24 @@
+{
+  "task_id": "6724",
+  "reason": "S14 omicron steps 5 and 9 add net-additive behaviour pins (warm-lane exhaustion fires at threshold/refire and re-arms after a fresh allocation; resource-audit files one L1 per violation run and a clean poll re-arms). They drive the same internal entry points (_note_structural_exhaustion, _on_structural_exhaustion, _check_resource_audit, _speculation_slot) their sibling tests in TestConsecutiveExhaustedCounter and TestCheckResourceAudit already use; no public seam exists for a forced permit leak or a direct exhaustion trip.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_queue_resource_audit.py",
+      "baseline": 153,
+      "current": 163
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_warm_lane_structural_exhaustion.py",
+      "baseline": 44,
+      "current": 48
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6127,
+      "current": 6141
+    }
+  ]
+}

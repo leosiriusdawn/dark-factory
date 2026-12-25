@@ -19,7 +19,6 @@ F2: F1 + a never-landed task D.
 """
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import analyze_speculation_depth as mod
@@ -304,16 +303,33 @@ class TestMainCLI:
         assert ret == 0
         assert '0.5' in captured.out  # F2 per-attempt pass rate == 3/6 == 0.5
 
-    def test_main_opens_db_read_only(self, make_runs_db, monkeypatch):
-        """main's handle is opened with a mode=ro URI, so a write on it raises."""
-        db_path = make_runs_db(_recent_events(
-            merge_verify_events=F1_MERGE_VERIFY,
-            merge_attempt_events=[],
-        ))
-        monkeypatch.setattr(mod, 'load_events', _load_events_attempting_write)
+    def test_a_missing_db_is_reported_by_path_and_not_created(self, tmp_path, capsys):
+        missing = tmp_path / 'absent.db'
 
-        with pytest.raises(sqlite3.OperationalError, match='readonly'):
-            mod.main([str(db_path)])
+        ret = mod.main([str(missing)])
+
+        assert ret != 0
+        assert str(missing) in capsys.readouterr().err
+        assert not missing.exists()
+
+    def test_the_window_starts_n_days_before_now(self, make_runs_db, capsys):
+        """A row a second before the cutoff is out, though it shares the cutoff's UTC date; one inside is in."""
+        now = datetime.now(UTC)
+        db_path = make_runs_db([
+            {
+                'event_type': 'merge_verify', 'task_id': 'before-the-cutoff',
+                'timestamp': (now - timedelta(days=30, seconds=1)).isoformat(), 'data': {'passed': True},
+            },
+            {
+                'event_type': 'merge_verify', 'task_id': 'inside',
+                'timestamp': (now - timedelta(days=29)).isoformat(), 'data': {'passed': False},
+            },
+        ])
+
+        assert mod.main([str(db_path), '--since', '30']) == 0
+
+        out = capsys.readouterr().out
+        assert 'distinct tasks: landed=0 never=1' in out, out
 
     def test_main_reports_chain_items_and_counts_legacy_rows(self, make_runs_db, capsys):
         db_path = make_runs_db(_recent_events(
@@ -331,9 +347,3 @@ class TestMainCLI:
         assert 'legacy depth>=2 rows (pre-chain_items, not in the curve): 1' in out, out
         assert 'depth=3' not in out, out
 
-
-def _load_events_attempting_write(conn, event_type, since_days):
-    """A load_events stand-in that attempts a write on the handle main passes it."""
-    conn.execute(
-        "INSERT INTO events (timestamp, run_id, event_type) VALUES ('t', 'r', 'x')"
-    )

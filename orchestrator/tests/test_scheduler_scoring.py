@@ -21,6 +21,7 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.task_priorities import PRIORITY_TIERS
 
 import orchestrator
 from orchestrator.anchor_coverage_gate import (
@@ -31,7 +32,6 @@ from orchestrator.anchor_coverage_gate import (
     STREAK_SENTINEL,
 )
 from orchestrator.config import (
-    PRIORITY_TIERS,
     TIER_BASE,
     TIER_WIDTH,
     OrchestratorConfig,

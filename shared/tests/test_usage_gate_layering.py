@@ -23,10 +23,6 @@ from _layering_scan import (
     OMICRON1,
     OMICRON2,
     OMICRON3,
-    XI1,
-    XI2,
-    XI3,
-    XI4,
     MovedNameUse,
     Owner,
     allowlist_failures,
@@ -112,41 +108,6 @@ HOME_MODULES = frozenset({'shared.account_state'})
 #: leaf whose file list (plans/review-all-s20-cli-invocation-and-usage-gate-prd.md)
 #: names the file, else its directory's leaf.
 IMPORT_ALLOWLIST: dict[str, Owner] = {
-    # shared tests (ξ1)
-    'shared/tests/_usage_gate_test_helpers.py': XI1,
-    'shared/tests/test_cap_retry.py': XI1,
-    'shared/tests/test_cap_retry_cost_rows.py': XI1,
-    'shared/tests/test_concurrency.py': XI1,
-    'shared/tests/test_failover_integration.py': XI1,
-    'shared/tests/test_invocation_outcome_boundary.py': XI1,
-    'shared/tests/test_model_not_found.py': XI1,
-    'shared/tests/test_park_free_invocation.py': XI1,
-    'shared/tests/test_server_error.py': XI1,
-    'shared/tests/test_usage_gate.py': XI1,
-    'shared/tests/test_usage_gate_exhaustive.py': XI1,
-    'shared/tests/test_usage_gate_park_visibility.py': XI1,
-    'shared/tests/test_usage_gate_reserve.py': XI1,
-    'shared/tests/test_usage_gate_scope.py': XI1,
-    'shared/tests/test_usage_gate_scope_attribution.py': XI1,
-    'shared/tests/test_usage_gate_scope_boundary.py': XI1,
-    'shared/tests/test_usage_gate_scope_selection.py': XI1,
-    'shared/tests/test_usage_gate_test_helpers.py': XI1,
-    'shared/tests/test_usage_gate_try_lease.py': XI1,
-    # fused-memory and scripts outside ο1 (ξ2)
-    'fused-memory/src/fused_memory/middleware/curation_deferral.py': XI2,
-    'fused-memory/tests/test_curation_deferral.py': XI2,
-    'fused-memory/tests/test_curator_pool_deferral.py': XI2,
-    'fused-memory/tests/test_pack_judge.py': XI2,
-    'scripts/legibility/session_runner.py': XI2,
-    'scripts/sitting/nightly_prepare.py': XI2,
-    # orchestrator tests no wave-2 task holds (ξ3)
-    'orchestrator/tests/_shadow_live_rig.py': XI3,
-    'orchestrator/tests/test_scope_capacity_gate_integration.py': XI3,
-    'orchestrator/tests/test_usage_gate.py': XI3,
-    'orchestrator/tests/test_workflow_e2e.py': XI3,
-    # orchestrator tests wave-2 tasks also hold (ξ4)
-    'orchestrator/tests/test_block_disposition.py': XI4,
-    'orchestrator/tests/test_reviewer_verdict_routing.py': XI4,
     # fused-memory files wave-2 tasks hold (ο1)
     'fused-memory/tests/test_ticket_parking.py': OMICRON1,
     # orchestrator production importers (ο2)

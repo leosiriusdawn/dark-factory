@@ -15,7 +15,7 @@ recourse it actually is. (Cite these sites by name, not line number: roles.py
 churns and a hand-copied offset goes stale silently -- see
 test_roles_wait_pattern.py's module docstring for the prior incident.)
 
-Rule 6 is enumerated in `roles.MERGE_HALT_ESCALATION_CATEGORIES` and carried
+Rule 6 is enumerated in `merge_halt_escalation.MERGE_HALT_CATEGORIES` and carried
 by `roles.MERGE_HALT_SAFETY_RULE`; `test_roles_merge_halt_safety.py` (task
 4130) guards it.  Earlier revisions of this file spelled that rule
 "wip_conflict/unmerged_state", naming two of its three categories -- the same

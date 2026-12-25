@@ -31,7 +31,7 @@ from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_git_ops, agen
 from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
@@ -86,6 +86,7 @@ class _PlanRecordingBriefing(FakeBriefing):
         wip_notice: list[dict] | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        hint_queries: Sequence[str] = (),
     ) -> str:
         self.implementer_plans.append(copy.deepcopy(plan))
         return await super().build_implementer_prompt(plan, context)
@@ -318,6 +319,7 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_co
             *census,
         ],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(workflow.session_id)
     artifacts.update_step_status('step-1', 'done', step_shas[0])
     if step_2_done:

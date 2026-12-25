@@ -740,9 +740,8 @@ class TestXdistWorkerCrashRetryNoDebugger:
         assert len(sleep_calls) >= 1, 'Expected at least one backoff sleep'
         mock_invoke.assert_not_awaited()
         assert wf.metrics.verify_attempts == 0, (
-            'metrics.verify_attempts is only incremented immediately before a '
-            'DEBUGGER invocation — it must stay 0 when the failure is retried '
-            'via the infra path and the debugger is never reached'
+            'a failure retried via the infra path consumes no verify attempt, '
+            'so metrics.verify_attempts must stay 0'
         )
 
 

@@ -24,13 +24,14 @@ import state
 from sessions import SpawnedSession, Standing
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness
-from shared.session_liveness import judge
+from shared.session.liveness import judge
 
 from shared import safe_io
 
 sys.path.insert(0, str(state.CHECKOUT_ROOT / 'orchestrator' / 'src'))
 
-from orchestrator.session_records import (
+from orchestrator.session_registry import parse_spawn_identity
+from shared.session.records import (
     RESULT_FILENAME,
     TERMINAL_RESULT_OUTCOMES,
     TERMINAL_STATUSES,
@@ -42,7 +43,6 @@ from orchestrator.session_records import (
     record_path_for_slug,
     sessions_dir,
 )
-from orchestrator.session_registry import parse_spawn_identity
 
 APPLIED_BY = 'watch_sessions.py'
 

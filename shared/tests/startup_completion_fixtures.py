@@ -45,16 +45,15 @@ from typing import Any, NotRequired, TypedDict
 # The bootstrap must precede the ``shared`` import, not follow it: this module
 # advertises itself as importable as a top-level module, and
 # `startup_completion_probe.py` imports it while running as a bare script, where
-# ``shared`` is not necessarily already on the path.  Ordering it after the
-# import would make it dead code that looks like a guarantee.  Same shape as the
+# ``shared`` is not necessarily already on the path.  The one ``shared`` import
+# lives in :func:`evaluate_startup_completion_predicate`, its only caller, so it
+# runs after this bootstrap without an E402 suppression.  Same shape as the
 # probe's own bootstrap.
 _TESTS_DIR = Path(__file__).resolve().parent
 _SRC_DIR = _TESTS_DIR.parent / 'src'
 for _p in (str(_TESTS_DIR), str(_SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
-
-from shared.cli_invoke import read_transcript_records  # noqa: E402  (after src bootstrap)
 
 _FIXTURES_DIR = _TESTS_DIR / 'fixtures' / 'startup_completion'
 
@@ -563,6 +562,8 @@ def evaluate_startup_completion_predicate(config_dir: Path, session_id: str) -> 
     vocabulary for no gain in discrimination; see the report's rejected
     alternatives.
     """
+    from shared.transcript import read_transcript_records
+
     records = read_transcript_records(config_dir, session_id)
     if records is None:
         return None

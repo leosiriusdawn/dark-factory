@@ -52,10 +52,15 @@ from fused_memory.maintenance.overtaken_claim_candidates import (
     ClaimVerdict,
     QdrantDeclaringNotesCensus,
 )
-from fused_memory.memory_metadata import FILE_LINKS_KEY, TASK_LINKS_KEY, stamp_declaration
+from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    FILE_LINKS_KEY,
+    PARENT_ID_KEY,
+    TASK_LINKS_KEY,
+    stamp_declaration,
+)
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import AMENDMENT_KIND, PARENT_ID_KEY
 from fused_memory.services.memory_reads import SearchResults
 from fused_memory.utils.referent_resolution import parse_declaration
 

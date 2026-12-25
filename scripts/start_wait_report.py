@@ -39,7 +39,7 @@ DEFINITIONS
   cancelled, done, deferred or blocked with no dispatch are left out: no
   status history dates them.
 - PRIORITY: the task store's own tier, ordered by
-  orchestrator.task_priority.PRIORITY_TIERS, then any other tier by name,
+  shared.task_priorities.PRIORITY_TIERS, then any other tier by name,
   then 'unset' (a missing tier) last.
 - DECLARED FILES: the module count of the first dispatch acquire for a started
   task, and ``len(metadata.files)`` today for a waiting one, in the classes
@@ -63,13 +63,14 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
-from orchestrator.task_priority import PRIORITY_TIERS
+import _checkout as _checkout
 from shared.dispatch_acquire import is_dispatch_acquire
 from shared.project_layout import default_project_root, runs_db, tasks_db
 from shared.run_events import EventType
 from shared.runs_read.events import events_of_types
 from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db
 from shared.task_fields import is_deterministic
+from shared.task_priorities import PRIORITY_TIERS
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 
 UNSET = 'unset'

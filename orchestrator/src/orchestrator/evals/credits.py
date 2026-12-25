@@ -83,8 +83,10 @@ CREDIT_TARIFFS: Mapping[str, CreditTariff] = MappingProxyType({
     # https://mimo.mi.com/docs/en-US/price/token-plan (retrieved 2026-10-31)
     MIMO_PRO_MODEL: CreditTariff(CreditPlan.MIMO_TOKEN_PLAN, CreditRate(300, 2.5, 600, 1), None),
     MIMO_FLASH_MODEL: CreditTariff(CreditPlan.MIMO_TOKEN_PLAN, CreditRate(100, 2, 200, 1), None),
-    # https://docs.z.ai/devpack/overview (retrieved 2026-12-08)
-    GLM_MODEL: CreditTariff(CreditPlan.GLM_CODING_PLAN, CreditRate(6.9, 1.7, 24, 10_000), _GLM_OFF_PEAK),
+    # https://docs.z.ai/devpack/overview (retrieved 2026-12-17)
+    GLM_MODEL: CreditTariff(CreditPlan.GLM_CODING_PLAN, CreditRate(4.6, 1.1, 16, 10_000), _GLM_OFF_PEAK),
+    # https://docs.z.ai/devpack/overview (retrieved 2026-12-08). List rate: its
+    # 2026-11-24..2026-12-24 promotion is not applied (PRD decision 16).
     GLM_FLASH_MODEL: CreditTariff(CreditPlan.GLM_CODING_PLAN, CreditRate(2.3, 0.56, 8, 10_000), _GLM_OFF_PEAK),
 })
 

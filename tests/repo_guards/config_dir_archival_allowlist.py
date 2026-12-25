@@ -42,9 +42,10 @@ Entry schema
                  about it.
 
 Keys are ``(path, qualname)`` — deliberately NOT line numbers, which drift on
-every unrelated edit. The gate compares as a MULTISET: ``UsageGate.__init__``
-legitimately constructs two, and each copy in the tree must be matched by a
-copy here, so a third added to an already-listed function still trips the gate.
+every unrelated edit. The gate compares as a MULTISET: one function may
+legitimately construct more than one (``UsageGate.__init__`` did until task
+9857), and each copy in the tree must be matched by a copy here, so a second
+added to an already-listed function still trips the gate.
 
 The same drift argument applies to the PROSE below, which is why it names
 functions (``GitOps.cleanup_worktree``, ``TaskWorkflow._invoke_session``,
@@ -73,17 +74,20 @@ DISPOSITIONS = frozenset({ARCHIVED, UNARCHIVED_BY_DESIGN, UNARCHIVED_GAP})
 
 
 AUDITED_SITES: tuple[dict[str, Any], ...] = (
-    # ---------------------------------------------------------------- 1 & 2
+    # -------------------------------------------------------------------- 1
+    # (Site 2, UsageGate.__init__'s pid-keyed fallback probe dir behind the
+    # ``_probe_config_dir`` alias, was deleted by task 9857.)
     {
         'path': 'shared/src/shared/usage_gate.py',
         'qualname': 'UsageGate.__init__',
         'destroyed_by': (
             'cleanup_at_exit=True atexit rmtree (TaskConfigDir.__init__); '
-            'UsageGate.shutdown(); UsageGate.sweep_stale_pid_dirs'
+            'UsageGate.shutdown(); config_dir.py::sweep_stale_pid_dirs_once '
+            "under the gate's scratch root"
         ),
         'disposition': UNARCHIVED_BY_DESIGN,
         'rationale': (
-            'Per-account cap-probe dir (~:633). UsageGate._run_probe does issue '
+            'Per-account cap-probe dir (~:792). UsageGate._run_probe does issue '
             'a real `claude --print`, so a transcript IS written — but it is a '
             'haiku "Say ok" at --max-turns 1, which has no investigative '
             'content to mine and would be pure volume in the corpus. These '
@@ -94,25 +98,10 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'oversight.'
         ),
     },
-    {
-        'path': 'shared/src/shared/usage_gate.py',
-        'qualname': 'UsageGate.__init__',
-        'destroyed_by': (
-            'cleanup_at_exit=True atexit rmtree (TaskConfigDir.__init__); '
-            'UsageGate.shutdown(); UsageGate.sweep_stale_pid_dirs'
-        ),
-        'disposition': UNARCHIVED_BY_DESIGN,
-        'rationale': (
-            'Fallback pid-keyed probe dir (~:646), reached when no per-account '
-            'dir applies. Same "Say ok" --max-turns 1 probe, same disposition '
-            'as its sibling above. Listed as its own entry because the gate '
-            'counts sites, not functions.'
-        ),
-    },
     # -------------------------------------------------------------------- 3
     {
         'path': 'fused-memory/src/fused_memory/reconciliation/stages/base.py',
-        'qualname': 'BaseStage.run',
+        'qualname': 'BaseStage._run_agent',
         'destroyed_by': (
             'cli_stage_runner.gc_run_config_dir, called from '
             'ReconciliationHarness._persist_stage_reports_then_gc_config_dir '
@@ -140,7 +129,7 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
             'hooks, because neither is enough alone:'
             '\n\n'
             'The PRODUCER hook, BaseStage._archive_stage_transcripts, runs in '
-            'the finally of BaseStage.run and COPIES each stage transcript as '
+            'the finally of BaseStage._run_agent and COPIES each stage transcript as '
             'the stage exits, cancellation included. It copies rather than '
             'moves because the σ --resume seam must still read the source. It '
             'is what covers interrupted runs, which skip the terminal GC by '

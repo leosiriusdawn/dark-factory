@@ -88,31 +88,26 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
+from enum import IntEnum, unique
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple
 
-# shared/src bootstrap. Same idiom and same precedence argument as
-# scripts/sweep_toolcall_markup.py:75-77 and
-# scripts/scan_task_toolcall_leaks.py:113-115: resolve it from __file__ and
-# insert at sys.path[0], so a run inside a task worktree resolves `shared` to
-# THIS checkout's copy of the marker enumeration rather than to whatever
-# editable install happens to be on the path. The shared editable install is an
-# ordinary .pth entry, so sys.path ORDER decides the winner and a hardcoded or
-# install-provided path would silently scan with the main checkout's literals.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / 'shared' / 'src'
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from shared.decision_pairing import (  # noqa: E402
+import _checkout as _checkout
+from _exit_table import never_clean, render_exit_table
+from shared.decision_pairing import (
     DESIGN_DECISIONS_KEY,
     PAIRING_FIELDS,
     scan_design_decisions,
 )
-from shared.toolcall_markup import detect_for  # noqa: E402
+from shared.toolcall_markup import detect_for
 
 __all__ = [
     'DEFAULT_ROOT',
+    'EXIT_MEANINGS',
     'PLAN_FILENAME',
+    'PairingExit',
     'PairingRecord',
     'SKIP_MISSING',
     'SKIP_UNDECODABLE',
@@ -140,9 +135,10 @@ _WORKTREES_DIR = '.worktrees'
 def _default_root(checkout: Path) -> Path:
     """Where task plans live, as seen from *checkout*.
 
-    Resolved from ``__file__`` rather than hardcoded, for the same reason the
-    sys.path bootstrap above is: a scanner run should sweep the lane tree of
-    the checkout it was invoked from.
+    Resolved from ``__file__`` rather than hardcoded, for the same reason
+    ``import _checkout`` binds the workspace members of this script's own
+    checkout: a scanner run should sweep the lane tree of the checkout it was
+    invoked from.
 
     The worktree case is NOT the same path as the main-checkout case, and
     getting that wrong is silent. A task worktree lives at
@@ -512,6 +508,31 @@ def format_json(scan: TreeScan) -> str:
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
+@unique
+class PairingExit(IntEnum):
+    """What :func:`main` returns. USAGE is argparse's own exit 2."""
+
+    RAN = 0
+    HIT = 1
+    USAGE = 2
+    BELOW_FLOOR = 3
+
+
+#: What each PairingExit member means, rendered into --help.
+EXIT_MEANINGS: Mapping[PairingExit, str] = MappingProxyType({
+    PairingExit.RAN: 'the sweep ran',
+    PairingExit.HIT: (
+        '--fail-on-hit was passed and at least one mis-paired entry was found'
+    ),
+    PairingExit.USAGE: 'a usage error',
+    PairingExit.BELOW_FLOOR: (
+        '--require-scanned N was passed and fewer than N plan files were '
+        'read, so NOTHING can be concluded from the hit count '
+        f'({never_clean(PairingExit.BELOW_FLOOR)})'
+    ),
+})
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -527,11 +548,7 @@ def _build_parser() -> argparse.ArgumentParser:
             '"repair" could only guess. Remediation is an author appending a '
             'correction entry. Every count reported is a STRICT LOWER BOUND -- '
             'only a mis-pairing someone noticed and documented leaves a trace. '
-            'exit codes: 0 = the sweep ran; 1 = --fail-on-hit was passed and at '
-            'least one mis-paired entry was found; 2 = a usage error; 3 = '
-            '--require-scanned N was passed and fewer than N plan files were '
-            'read, so NOTHING can be concluded from the hit count (never treat '
-            '3 as a clean run). NOTE that 0 does not by itself mean the corpus '
+            f'{render_exit_table(EXIT_MEANINGS)} NOTE that 0 does not by itself mean the corpus '
             'is clean when --require-scanned is omitted: a --root that does not '
             'exist also yields no hits, so either pass that flag or read the '
             '"scanned N plan files" summary, which is printed on every run for '
@@ -570,13 +587,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> PairingExit:
     """CLI entry point — a thin shell over the pure functions above.
 
-    Exit codes: 0 = the sweep ran; 1 = ``--fail-on-hit`` was passed and at
-    least one mis-paired entry was found; 2 = a usage error (argparse's own);
-    3 = ``--require-scanned N`` was passed and fewer than N plan files were
-    read.
+    Exit codes: :class:`PairingExit`, with their meanings in
+    :data:`EXIT_MEANINGS` (rendered into --help).
 
     ``--fail-on-hit`` alone keys ONLY on hits, and a ``--root`` that does not
     exist — mistyped, not created yet, or unlistable — produces none, so a
@@ -612,10 +627,10 @@ def main(argv: list[str] | None = None) -> int:
     scan = scan_tree(args.root)
     print(format_json(scan) if args.json else format_report(scan))
     if scan.scanned < args.require_scanned:
-        return 3
+        return PairingExit.BELOW_FLOOR
     if args.fail_on_hit and scan.records:
-        return 1
-    return 0
+        return PairingExit.HIT
+    return PairingExit.RAN
 
 
 if __name__ == '__main__':

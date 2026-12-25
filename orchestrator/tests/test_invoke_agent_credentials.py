@@ -3,29 +3,36 @@
 The orchestrator holds the whole OAuth pool and every API key in its own
 os.environ (it loads the repo .env in-process), and must keep them there for
 usage-gate refreshes. A Claude child sees exactly the token selected for it.
-A codex, gemini or pi child sees only its own provider keys. No child sees the
+A codex or pi child sees only its own provider keys, and a gemini child (agy)
+sees none: it signs in from its run home. No child sees the
 ``CLAUDE_OAUTH_TOKEN_*`` pool. The observation is the env the real child
-process saw: a fake CLI (`claude` named by CLAUDE_BINARY, or `codex`/`gemini`/
+process saw: a fake CLI (`claude` named by CLAUDE_BINARY, or `codex`/`agy`/
 `pi` on PATH) dumps `env -0`, driven through the public ``invoke_agent``.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _agy_signin_fixture import provision_agy_signin
+from _codex_login_fixture import CODEX_CREDENTIAL_NAMES, write_api_key_login, write_chatgpt_login
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
+from shared.cli_result import AgentResult, CliSubtype
 from shared.secret_env import is_secret_env_name
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import invoke_agent
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
@@ -174,11 +181,11 @@ _BACKEND_ENV = {
 
 @pytest.fixture
 def backend_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], dict[str, str]]:
-    """Put env-dumping fakes named codex, gemini and pi first on PATH; return the dump's reader."""
+    """Put env-dumping fakes named codex, agy and pi first on PATH; return the dump's reader."""
     bin_dir = tmp_path / 'backend-bin'
     bin_dir.mkdir()
     dump = tmp_path / 'backend-env-dump'
-    for name in ('codex', 'gemini', 'pi'):
+    for name in ('codex', 'agy', 'pi'):
         script = bin_dir / name
         script.write_text(
             '#!/bin/sh\n'
@@ -194,6 +201,7 @@ def backend_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[
         monkeypatch.delenv(var, raising=False)
     for name, value in _BACKEND_ENV.items():
         monkeypatch.setenv(name, value)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
 
     def read() -> dict[str, str]:
         entries = dump.read_bytes().split(b'\0')
@@ -207,20 +215,28 @@ async def _dispatch_backend(
     backend: str,
     oauth_token: str | None = None,
     env_overrides: dict[str, str] | None = None,
-) -> None:
+    *,
+    codex_auth: CodexAuth | None = None,
+    sandbox_modules: list[str] | None = None,
+    dispatch_context: Callable[[], AbstractContextManager[None]] = nullcontext,
+) -> AgentResult:
     workdir.mkdir(exist_ok=True)
-    await invoke_agent(
-        prompt='hi',
-        system_prompt='s',
-        cwd=workdir,
-        backend=backend,
-        model='m',
-        max_turns=1,
-        max_budget_usd=INVOCATION_COST_FLOOR_USD,
-        timeout_seconds=30,
-        oauth_token=oauth_token,
-        env_overrides=env_overrides,
-    )
+    codex_kwargs: dict[str, Any] = {} if codex_auth is None else {'codex_auth': codex_auth}
+    with dispatch_context():
+        return await invoke_agent(
+            prompt='hi',
+            system_prompt='s',
+            cwd=workdir,
+            backend=backend,
+            model='m',
+            max_turns=1,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
+            timeout_seconds=30,
+            oauth_token=oauth_token,
+            env_overrides=env_overrides,
+            sandbox_modules=sandbox_modules,
+            **codex_kwargs,
+        )
 
 
 @pytest.mark.spawns_agent_cli
@@ -231,7 +247,7 @@ async def _dispatch_backend(
         pytest.param(
             'codex', None, {'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'}, id='codex',
         ),
-        pytest.param('gemini', None, {'GEMINI_API_KEY', 'GOOGLE_API_KEY'}, id='gemini'),
+        pytest.param('gemini', None, set(), id='gemini'),
         pytest.param(
             'pi', None, {'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'}, id='pi',
         ),
@@ -264,3 +280,105 @@ async def test_pi_env_override_reaches_the_child(backend_child, tmp_path):
     await _dispatch_backend(tmp_path / 'work', 'pi', env_overrides={'ZAI_API_KEY': zai_key})
 
     assert backend_child()['ZAI_API_KEY'] == zai_key
+
+
+@pytest.mark.spawns_agent_cli
+@pytest.mark.asyncio
+@_DISPATCH_PATHS
+async def test_a_gemini_child_reaches_no_session_bus(
+    backend_child, tmp_path, monkeypatch, sandbox_modules, dispatch_context,
+):
+    """agy copies its sign-in into the desktop keyring over any bus it can reach."""
+    operator_bus = tmp_path / 'operator-bus'
+    operator_bus.touch()
+    operator_address = f'unix:path={operator_bus}'
+    monkeypatch.setenv('DBUS_SESSION_BUS_ADDRESS', operator_address)
+    runtime_dir = tmp_path / 'run'
+    runtime_dir.mkdir()
+    (runtime_dir / 'bus').touch()
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(runtime_dir))
+
+    await _dispatch_backend(
+        tmp_path / 'work', 'gemini',
+        sandbox_modules=sandbox_modules, dispatch_context=dispatch_context,
+    )
+    address = backend_child()['DBUS_SESSION_BUS_ADDRESS']
+
+    assert address.startswith('unix:path=')
+    assert not Path(address.removeprefix('unix:path=')).exists()
+    assert os.environ['DBUS_SESSION_BUS_ADDRESS'] == operator_address, 'the parent keeps its bus'
+
+
+_CODEX_CREDENTIALS = set(CODEX_CREDENTIAL_NAMES)
+
+
+@pytest.mark.spawns_agent_cli
+@pytest.mark.asyncio
+@_DISPATCH_PATHS
+async def test_a_chatgpt_login_codex_child_keeps_no_api_key_variable(
+    backend_child, tmp_path, monkeypatch, sandbox_modules, dispatch_context,
+):
+    write_chatgpt_login(tmp_path / 'codex-home')
+    monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+
+    await _dispatch_backend(
+        tmp_path / 'work', 'codex', codex_auth=CodexAuth.CHATGPT_LOGIN,
+        sandbox_modules=sandbox_modules, dispatch_context=dispatch_context,
+    )
+    env = backend_child()
+
+    assert {k for k in env if is_secret_env_name(k)} == set()
+    assert env['CODEX_HOME'] == str(tmp_path / 'codex-home')
+    for name in _CODEX_CREDENTIALS:
+        assert os.environ[name] == _BACKEND_ENV[name], 'the parent keeps its keys'
+
+
+@pytest.mark.spawns_agent_cli
+@pytest.mark.asyncio
+async def test_an_explicit_any_codex_child_keeps_exactly_the_codex_credentials(backend_child, tmp_path):
+    await _dispatch_backend(tmp_path / 'work', 'codex', codex_auth=CodexAuth.ANY)
+    env = backend_child()
+
+    assert {k for k in env if is_secret_env_name(k)} == _CODEX_CREDENTIALS
+    for name in _CODEX_CREDENTIALS:
+        assert env[name] == _BACKEND_ENV[name]
+
+
+FIXTURE_API_KEY = 'sk-fixture-' + 'f' * 37
+
+
+def _empty_codex_home(codex_home: Path) -> None:
+    codex_home.mkdir()
+
+
+def _api_key_codex_home(codex_home: Path) -> None:
+    write_api_key_login(codex_home, FIXTURE_API_KEY)
+
+
+@pytest.mark.spawns_agent_cli
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'write_home',
+    [
+        pytest.param(_empty_codex_home, id='no-login'),
+        pytest.param(_api_key_codex_home, id='api-key-login'),
+    ],
+)
+async def test_a_chatgpt_login_dispatch_without_the_login_spawns_nothing(
+    backend_child, tmp_path, monkeypatch, caplog, write_home: Callable[[Path], None],
+):
+    codex_home = tmp_path / 'codex-home'
+    write_home(codex_home)
+    monkeypatch.setenv('CODEX_HOME', str(codex_home))
+
+    with caplog.at_level(logging.DEBUG):
+        result = await _dispatch_backend(tmp_path / 'work', 'codex', codex_auth=CodexAuth.CHATGPT_LOGIN)
+
+    assert not Path(os.environ['FAKE_AGENT_ENV_DUMP']).exists(), 'the fake codex ran'
+    assert result.success is False
+    assert result.subtype is CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT
+    assert 'ChatGPT login' in result.output
+    assert str(codex_home / 'auth.json') in result.output
+    for value in (*_BACKEND_ENV.values(), FIXTURE_API_KEY):
+        assert value not in result.output
+        assert value not in caplog.text

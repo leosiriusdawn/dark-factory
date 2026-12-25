@@ -44,6 +44,12 @@ SHARED = ModuleConfig(
     lint_command='cd shared && uv run ruff check',
     type_check_command='cd shared && uv run pyright',
 )
+FUSED_MEMORY = ModuleConfig(
+    prefix='fused-memory',
+    test_command='uv run --directory fused-memory pytest tests/',
+    lint_command='uv run --directory fused-memory ruff check',
+    type_check_command='uv run --directory fused-memory pyright',
+)
 TESTS_SCRIPTS = ModuleConfig(
     prefix='tests/scripts',
     test_command='uv run --project shared pytest tests/scripts/',
@@ -251,6 +257,20 @@ class TestCommentsGate:
 
         assert (run.scope_kind, run.cmd) == (ScopeKind.SKIPPED, None)
         assert run.reason.startswith(f'{tool}: comments_gate:')
+
+    def test_a_comments_only_change_to_a_served_description_module_runs_its_budget_test(self) -> None:
+        tools_py = 'fused-memory/src/fused_memory/server/tools.py'
+        budget_test = 'fused-memory/tests/test_fused_memory_tool_description_budget.py'
+        plan = _plan(MergeGateResolution.COMMENTS, [tools_py], [ORCH, FUSED_MEMORY])
+
+        run = _run(plan, 'fused-memory', 'pytest')
+        assert (run.scope_kind, run.scoped_targets) == (ScopeKind.FILE_SCOPED, (budget_test,))
+        assert run.cmd == scope_prefix_to_keyword(
+            'uv run --directory fused-memory pytest tests/', 'pytest', [budget_test],
+        )
+        assert tools_py in run.reason
+        lint = _run(plan, 'fused-memory', 'lint')
+        assert (lint.scope_kind, lint.scoped_targets) == (ScopeKind.FILE_SCOPED, (tools_py,))
 
     def test_a_py_owned_by_no_module_has_no_narrow_plan(self) -> None:
         assert _plan(MergeGateResolution.COMMENTS, ['setup.py', *self._PY], [ORCH, SHARED]) is None

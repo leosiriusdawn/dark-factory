@@ -8,13 +8,13 @@ phase: capping or rejecting an account does not remove it from the pool.
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from _usage_gate_test_helpers import make_gate
 
+from shared.account_state import AccountPhase
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.invocation_outcome import AuthFailed, CapHit
+from shared.testing import drive_to
 from shared.usage_gate import UsageGate
 
 
@@ -42,12 +42,8 @@ def test_omits_an_account_whose_token_did_not_resolve():
 async def test_keeps_capped_and_auth_failed_accounts():
     gate = make_gate(['a', 'b', 'c'])
     try:
-        for outcome in (
-            CapHit(resets_at=datetime.now(UTC) + timedelta(hours=5), reason='test cap'),
-            AuthFailed(status=403),
-        ):
-            async with gate.invoke_slot() as slot:
-                slot.report(outcome)
+        drive_to(gate, 'a', AccountPhase.CAPPED)
+        drive_to(gate, 'b', AccountPhase.AUTH_FAILED)
     finally:
         await gate.shutdown()
 

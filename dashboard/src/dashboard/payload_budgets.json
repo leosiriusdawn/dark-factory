@@ -126,6 +126,16 @@
           "budget_bytes": 840000,
           "task": "10139",
           "reason": "Measured 2026-11-15 10:27Z against the live dashboard (127.0.0.1:8080): 670,204 bytes with window=all. Twelve projects, against ten: eight have recent at the 200-row cap and dark-factory adds 50 train_events; pump-web-ui has 70 rows; autotrade, mission-control and market-predictor are empty. Organic growth since task 5824's 2026-10-15 measurement, with the field mix unchanged. Dominant fields: MERGE_QUEUE.{}.recent[].title.reason 14%, recent[].timestamp 12%. The payload is bounded per project: about 64-73 KB with the cap full, 95 KB for reify and 144 KB for dark-factory with their train events. If the three empty projects and pump-web-ui fill, the request reaches about 0.91 MB, above this budget."
+        },
+        {
+          "budget_bytes": 940000,
+          "task": "10758",
+          "reason": "Measured 2026-12-20 08:39Z against the live dashboard (127.0.0.1:8080), which still serves main's shape: m_live = 743,644 bytes with window=all, 13 projects of which 12 have a live get_merge_queue probe configured. Task 10758 adds one verifying_now Datum per project (PRD plans/merge-chain-visibility-prd.md §8.3): the committed fixture shared/tests/fixtures/merge_queue_snapshot_chain.json (one verify with a one-link chain) projects to 542 bytes served, key included, so b = 542 x 12 = 6,504 and m = 750,148. Budget = round_up_2sf(max(1.25*m, m + 16384)) = 940,000. The payload fleet (dashboard/tests/_payload_fleet.py), now serving every probed project's queue busy (a verify on each of 3 hosts and one reserved chain), measures 636,960 bytes, each busy project's verifying_now 956-961 bytes; the budget is inside the sweep's slack rule against it."
+        },
+        {
+          "budget_bytes": 1200000,
+          "task": "8547",
+          "reason": "Measured 2026-12-23 against the live dashboard (127.0.0.1:8080), which still serves main's shape: m_live = 804,277 bytes with window=all, 14 projects. Task 8547 adds one verifies Datum per project (the Recent verifies list: the newest 20 merge_verify, merge_verify_cancelled and verdict_voided rows each, with window totals). Read all-time from every configured root's runs.db through merge_verify_activity_in_window(per_type=RECENT_VERIFY_ROWS_CAP) and projected by merge_verifies.verifies_wire, served key included: dark-factory 12,558, reify 12,471, solar-challenge-platform 12,211, solar-challenge 6,841, scoping-intake 6,528, stream-touch 5,625, autopilot-video 5,573, workshop-rig 5,512, pump-web-ui 5,490, know-live 4,809, simple-algo 211 (autotrade, mission-control and market-predictor have no runs.db), so b = 77,829 and m = 882,106. Budget = round_up_2sf(max(1.25*m, m + 16384)) = round_up_2sf(1,102,633) = 1,200,000. The bytes are bounded per project by the per-type cap: about 12.5 KB where all three lists are full, as on dark-factory and reify. The payload fleet (dashboard/tests/_payload_fleet.py), now seeding 25 rows of each verify-side type per root with merges, measures 766,311 bytes (123,916 of them the verifies Datums); the budget is inside the sweep's slack rule against it."
         }
       ]
     },
@@ -428,6 +438,11 @@
           "budget_bytes": 4900000,
           "task": "12324",
           "reason": "Measured 2026-12-01 10:15Z against the live dashboard (127.0.0.1:8080): 3,902,351 bytes at the tab's widest landing window. 4,512 landings, against 3,736 on 2026-11-14: about 1,070 bytes per added landing, and 420 module rows. Organic growth since task 5824's 2026-11-14 measurement, with the field mix unchanged. Dominant fields: QUALITY.value.metrics 69%, .axis 26%. The window=all body is unbounded by design: it grows with every landing and never falls back on its own. The shrink levers (float precision in the metric series, default-valued axis fields) are filed as follow-up ticket tkt_0RXMCSF4G4RV3NQMZY0DSQ43MB. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 4100000,
+          "task": "12325",
+          "reason": "Lowered after a shrink. Measured 2026-12-18 14:00Z by serving this task's code in-process (the real app through TestClient, DASHBOARD_SAMPLERS=off) over the live df quality.db, because the live dashboard serves main's code until a deploy: 3,260,946 bytes at the tab's widest landing window, 5,317 landings and 569 module rows. At base the same probe was byte-equal to live, and live itself served 5,011,081 bytes at 5,316 landings at 13:58Z, already over the 4,900,000 budget. Two levers: rolling center/lo/hi and ewma line/ucl are served at 4 significant digits (saving 1,240,451 bytes on the live body), and an axis point carries unit_id, git_first_parent and late_claim only where they depart from the plain landing (saving 509,952). The body now averages about 613 bytes per landing (m/N), against about 943 at base, and grows at about that rate. The payload fleet, re-grown to 5,317 landings, serves 2,668,718 bytes. The window=all body stays unbounded by design: it grows with every landing and never falls back on its own."
         }
       ]
     },

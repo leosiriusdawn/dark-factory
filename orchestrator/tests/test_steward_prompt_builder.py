@@ -20,8 +20,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import AgentResult
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_result import AgentResult, CliSubtype
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -56,7 +58,7 @@ async def _captured_builder(steward, escalation):
             per_invocation_budget=3.0,
             escalation=escalation,
         )
-    return iwcr.call_args.kwargs['rebuild_prompt']
+    return iwcr.call_args.kwargs['build_prompt']
 
 
 def _cli_rejected() -> AgentResult:
@@ -165,12 +167,14 @@ class TestBuilderThroughTheRealRetryLoop:
         esc = _make_escalation()
         queue.submit(esc)
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED],
         )
 
         async def invoke_agent(**_kwargs):
             queue.resolve(esc.id, 'fixed before the cap hit')
-            return AgentResult(success=False, output='usage limit', cost_usd=0.4)
+            return AgentResult(
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.4,
+            )
 
         with (
             patch('orchestrator.steward.invoke_agent', side_effect=invoke_agent) as inv,
@@ -195,9 +199,12 @@ class TestDeclinedRunIsNoVerdictOnTheEscalation:
         [
             AgentResult(
                 success=False, output='', timed_out=True, cost_usd=0.4,
-                duration_ms=900_000,
+                duration_ms=900_000, stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             ),
-            AgentResult(success=False, output='', subtype='error_empty_output'),
+            AgentResult(
+                success=False, output='', subtype=CliSubtype.ERROR_EMPTY_OUTPUT,
+                stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
+            ),
         ],
         ids=['timeout-kill', 'empty-output'],
     )
@@ -211,7 +218,7 @@ class TestDeclinedRunIsNoVerdictOnTheEscalation:
         outcomes: asyncio.Queue = asyncio.Queue()
         steward.set_outcome_channel(outcomes)
         steward.usage_gate = make_gate_mock(
-            account_count=2, detect_cap_hit=MagicMock(side_effect=[True]),
+            account_count=2, verdicts=[AccountVerdict.CAPPED],
         )
 
         async def invoke_agent(**_kwargs):

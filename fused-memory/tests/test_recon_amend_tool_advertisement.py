@@ -201,7 +201,7 @@ class TestDisallowListForAmendAndEpisodeTools:
         no '*', so STAGE3_DISALLOWED renders as a
         straight passthrough here — confirmed against today's code.
         """
-        from shared.cli_invoke import build_claude_argv
+        from shared.claude_argv import build_claude_argv
         from test_stages import _mock_stage_deps
 
         from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
@@ -371,3 +371,52 @@ class TestMem0UpdateConfigDefaultAdmitsEveryReconStage:
             'this is the premise that makes the CLI-level DISALLOW_MEMORY_WRITES '
             'denial load-bearing rather than redundant.'
         )
+
+
+class TestRedactionPreReadReachesAnyEpisode:
+    """The redaction norm's pre-read names a tool that can reach any episode (task 4119).
+
+    get_episodes is a recency read, so a norm naming it as the pre-read made
+    an aged episode unredactable. Pins wire identifiers only (the tool name
+    and its episode_uuid parameter), never prose.
+    """
+
+    _TOOL = 'get_episode_by_uuid'
+
+    def test_the_norm_names_a_registered_read_stage1_and_stage2_hold(self) -> None:
+        from _fused_memory_tool_surface import (
+            FUSED_MEMORY_TOOL_PREFIX,
+            denied_fused_memory_tool_names,
+            fused_memory_tool_names_mentioned,
+            registered_fused_memory_tools,
+        )
+
+        from fused_memory.reconciliation.cli_stage_runner import (
+            STAGE1_DISALLOWED,
+            STAGE2_DISALLOWED,
+        )
+        from fused_memory.reconciliation.prompts import STALE_KNOWLEDGE_ANNOTATION_NORM
+
+        assert self._TOOL in fused_memory_tool_names_mentioned(STALE_KNOWLEDGE_ANNOTATION_NORM)
+        assert f'{FUSED_MEMORY_TOOL_PREFIX}{self._TOOL}' in registered_fused_memory_tools()
+        assert self._TOOL not in denied_fused_memory_tool_names(STAGE1_DISALLOWED, STAGE2_DISALLOWED)
+
+    def test_the_read_takes_the_id_the_redaction_takes(self) -> None:
+        from _fused_memory_tool_surface import (
+            FUSED_MEMORY_TOOL_PREFIX,
+            registered_fused_memory_tools,
+        )
+
+        tools = registered_fused_memory_tools()
+        for name in (self._TOOL, 'redact_episode_content'):
+            assert 'episode_uuid' in tools[f'{FUSED_MEMORY_TOOL_PREFIX}{name}'].inputSchema['properties'], name
+
+    def test_listed_in_the_stage1_available_tools(self) -> None:
+        from fused_memory.reconciliation.prompts import AMEND_AND_EPISODE_TOOLS_BLOCK
+
+        assert f'mcp__fused-memory__{self._TOOL}' in AMEND_AND_EPISODE_TOOLS_BLOCK
+        assert f'mcp__fused-memory__{self._TOOL}' in STAGE1_SYSTEM_PROMPT
+
+    @pytest.mark.parametrize('project_id', ['dark_factory', 'autopilot_video'])
+    def test_listed_in_both_stage2_branches(self, project_id: str) -> None:
+        assert f'mcp__fused-memory__{self._TOOL}' in build_stage2_system_prompt(project_id)

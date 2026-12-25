@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar
 
+import _checkout as _checkout
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS, DashboardConfig
 from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession
@@ -27,6 +28,7 @@ __all__ = [
     'ToolCall',
     'add_fused_memory_url_argument',
     'call_tool',
+    'call_tool_payload',
     'escalation_url',
     'fused_memory_url',
     'store_answer',
@@ -73,8 +75,13 @@ def escalation_url(project_root: Path) -> str:
 # ---------------------------------------------------------------------------
 # Calling a tool.
 
-ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
-"""One MCP tool call: tool name and arguments in, the tool's reply out."""
+ToolCall = Callable[[str, dict[str, object]], object]
+"""One MCP tool call: tool name and arguments in, the tool's payload out, of any JSON type.
+
+A list-annotated escalation tool (``get_pending_escalations``,
+``get_task_escalations``) yields its list; each caller narrows the payload at
+its own boundary.
+"""
 
 
 class Post(Protocol):
@@ -89,9 +96,17 @@ def call_tool(base_url: str, tool: str, arguments: Mapping[str, Any], *, client_
         return session.call_tool(tool, arguments)
 
 
+def call_tool_payload(
+    base_url: str, tool: str, arguments: Mapping[str, Any], *, client_name: str, timeout: float,
+) -> object:
+    """:func:`call_tool`, answering the tool's payload of any JSON type rather than refusing a non-dict."""
+    with SyncMcpSession(mcp_server_base(base_url), client_name=client_name, timeout=timeout) as session:
+        return session.call_tool_payload(tool, arguments)
+
+
 def tool_call(base_url: str, *, client_name: str, timeout: float) -> ToolCall:
     """A :data:`ToolCall` bound to the server at *base_url*, opening one session per call."""
-    return functools.partial(call_tool, base_url, client_name=client_name, timeout=timeout)
+    return functools.partial(call_tool_payload, base_url, client_name=client_name, timeout=timeout)
 
 
 class _SessionPost:

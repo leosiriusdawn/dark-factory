@@ -67,7 +67,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.branch_names import (
+    bare_queued_branch_id,
+    canonical_queued_branch_name,
+    resolve_queued_ref,
+)
 from shared.git_async import run_git
 from shared.merge_subject import (
     MergeSubject,
@@ -145,6 +149,7 @@ from orchestrator.lane_lifecycle import (
     AcquireRoute,
     LaneLifecycle,
     LaneLiveness,
+    LaneRecord,
     LaneState,
 )
 from orchestrator.lane_task_dir import archive_root_for, evict_previous_occupant
@@ -161,6 +166,7 @@ from orchestrator.spec_lane_seed_lock_wait import (
     SpecLaneSeedLockWait,
 )
 from orchestrator.staged_gitlinks import unstage_new_gitlinks
+from orchestrator.streaks import StreakCounter
 from orchestrator.teardown import complete_despite_cancellation, path_confirmed_absent
 from orchestrator.tree_removal import remove_tree
 from orchestrator.verify_cancel import (
@@ -985,6 +991,7 @@ class WorktreeKind(Enum):
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
     CULPRIT_SCAN = '_culpritscan-'
+    SUBSET_REPLAY = '_subsetreplay-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1063,6 +1070,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     ScreenLane.CHAIN.value: 'merge-screen-lane',
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
     WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
+    WorktreeKind.SUBSET_REPLAY.value: 'merge-schedule-replay',
 }
 
 
@@ -1401,7 +1409,7 @@ class WarmLaneUnavailable(Enum):
       :class:`WarmLaneStealFailed`), never a per-task fault: nothing about the
       requeued task caused it.  Deliberately NOT ``EXHAUSTED`` — reusing that
       sentinel would corrupt both the :class:`WarmLanePoolCensus` line an
-      operator reads and the ``_consecutive_exhausted`` counter that fires the
+      operator reads and the ``GitOps._exhaustion_streak`` counter that fires the
       structural-exhaustion escalation, mislabelling a hostile-lane event as
       structural exhaustion.
     * ``LANE_LOCK_CONTENDED`` — another live consumer holds
@@ -3409,9 +3417,9 @@ class GitOps:
         # byte-identical to today — e.g. cli/recover/evals call sites.
         self._on_pool_storage_absent: Callable[..., Any] | None = None
         # Structural-exhaustion (PRD ε pole-2) loudness callback (task 2988).
-        # A pool-GLOBAL consecutive-EXHAUSTED counter: incremented at the single
-        # EXHAUSTED return in _acquire_warm_lane_impl (via
-        # _note_structural_exhaustion), reset to 0 on any successful FRESH lane
+        # A pool-GLOBAL consecutive-EXHAUSTED streak, keyed None: bumped at the
+        # single EXHAUSTED return in _acquire_warm_lane_impl (via
+        # _note_structural_exhaustion), cleared on any successful FRESH lane
         # allocation (acquire_for reused=False) or safety-valve reclaim.  Once it
         # reaches config.warm_lane_structural_exhaustion_l2_threshold and the
         # callback is installed, fires _on_structural_exhaustion(count, census)
@@ -3420,8 +3428,9 @@ class GitOps:
         # requeue).  Declared here (default None), installed by Harness.__init__
         # when a pool exists — same declare-on-callee / install-in-harness
         # pattern as _on_pool_storage_absent above (None = byte-identical when
-        # unwired: cli/recover/evals, knob-off, pool-less).
-        self._consecutive_exhausted: int = 0
+        # unwired: cli/recover/evals, knob-off, pool-less).  The threshold is
+        # caller-owned: read from config per call, so a reload applies.
+        self._exhaustion_streak = StreakCounter()
         self._on_structural_exhaustion: (
             Callable[[int, WarmLanePoolCensus], None] | None
         ) = None
@@ -3844,7 +3853,9 @@ class GitOps:
             )
         if seed_rc == 0:
             return None
-        return WarmShortfall(ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})')
+        return WarmShortfall(
+            ShortfallReason.SEED_FAILED, f'warm seed failed (rc={seed_rc})', exit_code=seed_rc,
+        )
 
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
@@ -7435,7 +7446,9 @@ class GitOps:
         if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
             return await _spec_lane_lock_timeout(lane, lock_wait_secs)
         if rc != 0:
-            return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
+            return WarmShortfall(
+                ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})', exit_code=rc,
+            )
         return None
 
     async def _spec_lane_registered(self, lane: Path) -> bool:
@@ -7696,6 +7709,17 @@ class GitOps:
         )
         return lane
 
+    def warm_lane_census(self) -> WarmLanePoolCensus:
+        """Public seam onto :meth:`_assemble_warm_lane_census`, the one census source."""
+        return self._assemble_warm_lane_census()
+
+    def lane_records(self) -> dict[str, LaneRecord]:
+        """Every durable ``.lane-state`` record, keyed by lane name.
+
+        May raise ``OSError`` when a record file cannot be read.
+        """
+        return self._lane_lifecycle.all_records()
+
     def _assemble_warm_lane_census(self) -> WarmLanePoolCensus:
         """Assemble the typed warm-lane pool census (PRD α / W2a).
 
@@ -7735,7 +7759,7 @@ class GitOps:
             )
         except OSError:
             logger.warning(
-                'acquire_warm_lane: census could not scan durable lane '
+                'warm-lane census: could not scan durable lane '
                 'records for QUARANTINED count — reporting n_quarantined=0',
                 exc_info=True,
             )
@@ -7791,7 +7815,7 @@ class GitOps:
         """Count consecutive pool EXHAUSTED; fire the loudness callback at
         threshold (task 2988, PRD ε pole-2 — the silent-infinite-requeue pole).
 
-        Increments the pool-GLOBAL ``_consecutive_exhausted`` counter (reset to 0
+        Bumps the pool-GLOBAL ``_exhaustion_streak`` counter (cleared
         on any successful FRESH allocation or safety-valve reclaim in
         :meth:`_acquire_warm_lane_impl`).  Once the counter reaches
         ``config.warm_lane_structural_exhaustion_l2_threshold`` and a
@@ -7817,8 +7841,7 @@ class GitOps:
         asyncio loop despite concurrent acquires — the same property the pool
         drift-counter relies on.
         """
-        self._consecutive_exhausted += 1
-        count = self._consecutive_exhausted
+        count = self._exhaustion_streak.bump(None)
         threshold = self.config.warm_lane_structural_exhaustion_l2_threshold
         # Fire on the crossing (count == threshold → (count - threshold) == 0)
         # and every _STRUCTURAL_EXHAUSTION_L2_REFIRE_EVERY-th trip after it —
@@ -8510,7 +8533,7 @@ class GitOps:
                 on_steal(reclaimed)
             # Pole-2 (task 2988): a successful safety-valve reclaim proves the
             # pool served a NEW lane — reset the consecutive-EXHAUSTED counter.
-            self._consecutive_exhausted = 0
+            self._exhaustion_streak.clear(None)
         else:
             lane, reused = acq
             if not reused:
@@ -8518,7 +8541,7 @@ class GitOps:
                 # free capacity — reset the consecutive-EXHAUSTED counter.  A
                 # reuse does NOT reset: it is not evidence of a free lane, only
                 # of the same branch being re-handed its existing mapping.
-                self._consecutive_exhausted = 0
+                self._exhaustion_streak.clear(None)
 
         lock_path = lane_lock_path(lane)
         try:
@@ -10733,40 +10756,23 @@ class GitOps:
         )
 
     async def resolve_queued_branch_ref(self, branch: str) -> str | None:
-        """Resolve a caller-submitted *branch* to its canonical full ref, or None.
+        """Resolve a caller-submitted *branch* to its real full ref, or None.
 
-        Accepts three input shapes and resolves them deterministically:
-
-        1. **Bare task id** (e.g. ``'4778'``) — the common case.  The prefixed
-           form ``{branch_prefix}{branch}`` (``'task/4778'``) is tried first;
-           if it resolves, it is returned.  This preserves the bare-id contract
-           and wins the tie-break when both forms happen to exist.
-
-        2. **Already-prefixed** (e.g. ``'task/4778'``) — submitted by automated
-           callers (auto-unblock, steward) that supply the full branch name.
-           Rule 1 tries ``'task/task/4778'`` (absent), then rule 2 tries
-           ``'task/4778'`` directly and returns it.
-
-        3. **Full non-task name** (e.g. ``'cost-min-prd'``, ``'feature/x'``) —
-           rule 1 tries ``'task/cost-min-prd'`` (absent), rule 2 tries
-           ``'cost-min-prd'`` and returns it.
-
-        4. **Neither form resolves** → returns ``None`` (genuine misroute;
-           caller emits ``unknown_branch``).
-
-        **Tie-break**: when both ``{branch_prefix}{branch}`` and ``branch`` exist
-        as live refs, rule 1 wins and the prefixed form is returned.  The
-        orchestrator-owned ``task/*`` namespace is authoritative.
+        Probes the candidates of
+        ``shared/src/shared/branch_names.py::queued_branch_ref_candidates`` in
+        order — the canonical prefixed name (``'4778'`` and ``'task/4778'``
+        both probe ``'task/4778'``), then the name as-is when it differs (a
+        full non-task name such as ``'cost-min-prd'`` or ``'docs/x'``) — and
+        returns the first that resolves.  The prefixed form wins a tie: the
+        orchestrator-owned ``task/*`` namespace is authoritative.  ``None``
+        means no candidate resolved (a genuine misroute; the caller emits
+        ``unknown_branch``).
 
         Built on :meth:`resolve_branch_sha` which constrains resolution to
         ``refs/heads/*``, preventing ambiguity against tags or remote refs.
         """
-        prefixed = f'{self.config.branch_prefix}{branch}'
-        if await self.resolve_branch_sha(prefixed) is not None:
-            return prefixed
-        if await self.resolve_branch_sha(branch) is not None:
-            return branch
-        return None
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return found.ref if found.sha is not None else None
 
     async def find_merge_marker(
         self, branch: str, *, gate_on_existing_ref: bool = True,
@@ -13741,8 +13747,8 @@ class GitOps:
         ``merge_branch_into_worktree`` does not — see divergence 4 there), so
         that decision stays in the callers rather than being folded in here.
         """
-        resolved = await self.resolve_queued_branch_ref(branch)
-        return resolved, resolved or f'{self.config.branch_prefix}{branch}'
+        found = await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        return (found.ref if found.sha is not None else None), found.ref
 
     async def _run_no_ff_merge(
         self,
@@ -13799,11 +13805,12 @@ class GitOps:
         Never touches ``project_root``'s working tree or index.
         Called by the MergeWorker (serialized via the merge queue).
 
-        **Absent-ref fallback**: when ``resolve_queued_branch_ref(branch)``
-        returns None (the named ``task/<id>`` ref was deleted while the work
+        **Absent-ref fallback**: when no candidate ref of *branch* resolves
+        (the named ``task/<id>`` ref was deleted while the work
         still sat in the worktree), the merge SOURCE is derived from the
         worktree HEAD via :meth:`worktree_head_beyond_main`.  The merge-commit
-        subject remains the canonical ``Merge task/<id> into main`` form so
+        subject remains the canonical ``Merge task/<id> into main`` form
+        (``task/<id>`` and ``<id>`` alike, never ``task/task/<id>``) so
         that ``find_merge_marker`` keeps already_merged idempotency on
         re-dispatch.  If the worktree HEAD cannot be resolved or is already an
         ancestor of main, the prior ``full_branch`` fallback is preserved so a
@@ -15322,7 +15329,8 @@ class GitOps:
         For each candidate, reads its HEAD commit subject with
         ``git log -1 --format=%s`` and compares it by **literal equality** to
         ``shared/src/shared/merge_subject.py::format_merge_subject``
-        over ``f'{branch_prefix}{branch}'`` and ``main_branch``.
+        over *branch*'s resolved ref (the canonical name when none resolves,
+        the same name :meth:`merge_to_main` writes) and ``main_branch``.
 
         Returns the first matching :class:`~pathlib.Path`, or ``None`` if no
         match is found.
@@ -15339,9 +15347,8 @@ class GitOps:
         correctly detected here.
         """
         full_branch = (
-            await self.resolve_queued_branch_ref(branch)
-            or f'{self.config.branch_prefix}{branch}'
-        )
+            await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)
+        ).ref
         target_subject = format_merge_subject(full_branch, self.config.main_branch)
 
         async for wt_path, _ in self._iter_merge_worktrees():
@@ -15822,7 +15829,7 @@ class GitOps:
         main respectively).
         """
         full_branch = (
-            (await self.resolve_queued_branch_ref(branch) or f'{self.config.branch_prefix}{branch}')
+            (await resolve_queued_ref(branch, self.config.branch_prefix, self.resolve_branch_sha)).ref
             if branch else None
         )
         rebased = False  # Track whether any rebase/re-merge occurred this call

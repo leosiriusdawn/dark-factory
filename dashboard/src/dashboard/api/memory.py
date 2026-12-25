@@ -31,7 +31,7 @@ router = APIRouter()
 # sibling legs honoured a real budget.
 #
 # Deliberately NOT also wrapped in asyncio.wait_for, unlike
-# ``app.py::api_curator``: this gather has no return_exceptions=True, so a
+# ``api/curator.py::api_curator``: this gather has no return_exceptions=True, so a
 # TimeoutError raised by a wrapper would escape as a 500 rather than degrading
 # one leg. The three callees swallow their own per-URL failures and return
 # offline dicts, so adding a whole-operation bound here means first giving
@@ -41,7 +41,7 @@ _MEMORY_ENDPOINT_TIMEOUT_SECONDS = 5.0
 
 @router.get('/api/v2/dashboard/memory')
 async def api_memory(request: Request) -> JSONResponse:
-    """MEMORY_STATUS, including the write-queue and plan-route Datums and per-project totals."""
+    """MEMORY_STATUS, carrying the write-queue, store-total and plan-route Datums."""
     http_client = request.app.state.http_client
     config: DashboardConfig = request.app.state.config
     pool: DbPool = request.app.state.db
@@ -69,6 +69,10 @@ async def api_memory(request: Request) -> JSONResponse:
         redux_api.shape_memory(
             status,
             memory_data.write_queue_datum(raw_queue, measured_at=render_at),
+            store_totals={
+                count: memory_data.store_total_datum(status, count, measured_at=render_at)
+                for count in memory_data.STORE_COUNTS
+            },
             plan_route=memory_data.plan_route_datum(status, measured_at=render_at),
             served_at=served_at,
             sparks=sparks,

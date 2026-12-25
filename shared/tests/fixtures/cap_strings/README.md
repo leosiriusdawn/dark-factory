@@ -10,7 +10,7 @@ every record and asserts `classify_invocation` produces the recorded
 ```
 {
   "id": "<unique slug>",
-  "backend": "claude" | "codex" | "gemini",
+  "backend": "claude" | "codex" | "gemini" | "pi" | "zcode" | "mimo",
   "stderr": "<optional, default ''>",
   "output": "<optional, default ''>",
   "api_error_status": <optional int, default null>,

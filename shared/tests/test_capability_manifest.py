@@ -11,11 +11,17 @@ convention (see plans/capability-delivered-checks-prd.md §Contract):
     the test-support module shared/tests/cross_suite_helpers/capability_manifest_corpus.py
     (task 3362) against planted and failing inputs.
   - TestSidecarPath: the PRD key → sidecar path rule, over examples (task 6582).
-  - TestDeliveredCheckMeta / TestMechanicalCheckKinds / TestMetadataRegistration:
-    the metadata.delivered_checks registered sub-model and the derived
-    MECHANICAL_CHECK_KINDS vocabulary its consumers import.
+  - TestCheckSubjectField: the per-kind field a check's failure is about.
   - TestDescriptorPremise: the optional dated premise both descriptor models
     carry, and metadata_check_entry, the one sidecar → metadata copy (task 4700).
+  - TestCanonicalCheckEntries / TestChecksDigest: the order- and
+    default-insensitive equality the manifest re-sync compares with.
+  - TestResolveRefCommit / TestTrackedSidecarBlobs / TestReadBlobText: the git
+    reads the re-sync takes at one committed ref, in throwaway repos (task 5489).
+
+The metadata.delivered_checks entry model, the MECHANICAL_CHECK_KINDS
+vocabulary and the metadata.delivered_checks_stamp record are tested beside
+their module, in shared/tests/test_delivered_check.py.
 
 Every test that reads the committed tree or the git index — the exemplar
 sidecar, the checked-in corpus sweeps, the real-index modes — lives in the
@@ -26,12 +32,10 @@ because no shared cache key covers what it reads.
 from __future__ import annotations
 
 import subprocess
-from typing import get_args
 
 import pytest
 import yaml
 from capability_manifest_corpus import (
-    MANIFEST_SUFFIX,
     REPO_ROOT,
     AmbiguousIndexEntry,
     GitUnavailable,
@@ -43,23 +47,30 @@ from capability_manifest_corpus import (
     iter_script_checks,
     missing_from_worktree_message,
 )
-from pydantic import BaseModel, ValidationError
+from polarity_fixture_repo import commit_all, init_git_repo, run_git
+from pydantic import ValidationError
 
 import shared.capability_manifest as capability_manifest_module
-import shared.task_metadata as task_metadata_module
 from shared.capability_manifest import (
     CHECK_SUBJECT_FIELD,
-    MECHANICAL_CHECK_KINDS,
+    SIDECAR_SUFFIX,
     CapabilityManifestDoc,
     DeliveredCheck,
-    DeliveredCheckMeta,
     ManifestCapability,
+    ManifestDiscoveryUnavailable,
     ManifestTask,
+    canonical_check_entries,
+    checks_digest,
     load_capability_manifest,
+    mechanical_check_entries,
     metadata_check_entry,
     parse_capability_manifest,
+    read_blob_text,
+    resolve_ref_commit,
     sidecar_path,
+    tracked_sidecar_blobs,
 )
+from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
 from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import parse_metadata
 
@@ -1007,7 +1018,7 @@ class TestIterScriptChecks:
     """
 
     def _write(self, tmp_path, name, body):
-        sidecar = tmp_path / f'{name}{MANIFEST_SUFFIX}'
+        sidecar = tmp_path / f'{name}{SIDECAR_SUFFIX}'
         sidecar.write_text(body)
         return sidecar
 
@@ -1187,7 +1198,7 @@ class TestCheckScriptTarget:
 
     def _ref(self, repo_root, script, capability='cap-one'):
         return ScriptCheckRef(
-            manifest=repo_root / 'plans' / f'example-prd{MANIFEST_SUFFIX}',
+            manifest=repo_root / 'plans' / f'example-prd{SIDECAR_SUFFIX}',
             task_label='δ',
             capability=capability,
             script=script,
@@ -1213,7 +1224,7 @@ class TestCheckScriptTarget:
         ref = self._ref(tmp_path, 'scripts/gone.py', capability='cap-missing')
         message = check_script_target(ref, repo_root=tmp_path)
         assert message is not None
-        assert f'plans/example-prd{MANIFEST_SUFFIX}' in message
+        assert f'plans/example-prd{SIDECAR_SUFFIX}' in message
         assert 'cap-missing' in message
         assert 'scripts/gone.py' in message
 
@@ -1331,152 +1342,6 @@ class TestSidecarPath:
         assert sidecar_path(prd_key) == expected
 
 
-class TestDeliveredCheckMeta:
-    def test_grep_entry_with_name_constructs(self):
-        check = DeliveredCheckMeta(name='cap-one', kind='grep', pattern='foo', expect='present')
-        assert check.name == 'cap-one'
-        assert check.kind == 'grep'
-        assert check.pattern == 'foo'
-        assert check.expect == 'present'
-
-    def test_script_entry_with_name_constructs(self):
-        check = DeliveredCheckMeta(
-            name='cap-two', kind='script', script='scripts/x.sh', timeout_secs=30
-        )
-        assert check.name == 'cap-two'
-        assert check.kind == 'script'
-        assert check.script == 'scripts/x.sh'
-        assert check.timeout_secs == 30
-
-    def test_path_entry_with_name_constructs(self):
-        check = DeliveredCheckMeta(
-            name='cap-three',
-            kind='path',
-            expect='present',
-            paths=['orchestrator/tests/test_x.py'],
-        )
-        assert check.name == 'cap-three'
-        assert check.kind == 'path'
-        assert check.expect == 'present'
-        assert check.paths == ['orchestrator/tests/test_x.py']
-
-    def test_path_entry_absent_constructs(self):
-        check = DeliveredCheckMeta(
-            name='cap-four', kind='path', expect='absent', paths=['legacy/dead.py']
-        )
-        assert check.expect == 'absent'
-
-    def test_manual_kind_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='manual')  # type: ignore[arg-type]
-
-    def test_path_missing_expect_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='path', paths=['a/one.py'])
-
-    def test_path_missing_paths_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='path', expect='present')
-
-    def test_path_empty_paths_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='path', expect='present', paths=[])
-
-    def test_path_with_script_field_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(
-                name='cap-one',
-                kind='path',
-                expect='present',
-                paths=['a/one.py'],
-                script='scripts/x.sh',
-            )
-
-    def test_path_error_names_deliveredcheckmeta_and_the_field(self):
-        with pytest.raises(ValidationError) as exc_info:
-            DeliveredCheckMeta(name='cap-one', kind='path', expect='present')
-        message = str(exc_info.value)
-        assert 'DeliveredCheckMeta' in message
-        assert 'paths' in message
-
-    def test_missing_name_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(kind='grep', pattern='foo', expect='present')  # type: ignore[call-arg]
-
-    def test_grep_missing_pattern_rejected(self):
-        # Parity with DeliveredCheck's grep/script cross-field rules.
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='grep', expect='present')
-
-    def test_grep_with_script_field_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(
-                name='cap-one',
-                kind='grep',
-                pattern='foo',
-                expect='present',
-                script='scripts/x.sh',
-            )
-
-    def test_script_missing_timeout_secs_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='script', script='scripts/x.sh')
-
-    def test_script_with_pattern_field_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(
-                name='cap-one',
-                kind='script',
-                script='scripts/x.sh',
-                timeout_secs=30,
-                pattern='foo',
-            )
-
-    def test_unknown_field_rejected(self):
-        with pytest.raises(ValidationError):
-            DeliveredCheckMeta(name='cap-one', kind='manual', typo='x')  # type: ignore[call-arg]
-
-    def test_error_names_deliveredcheckmeta_not_deliveredcheck(self):
-        # A DeliveredCheckMeta failure must name itself, not the sidecar
-        # DeliveredCheck model — they share validation via
-        # _check_kind_conditional_fields, which threads a model_name.
-        with pytest.raises(ValidationError) as exc_info:
-            DeliveredCheckMeta(name='cap-one', kind='grep', expect='present')
-        message = str(exc_info.value)
-        assert 'DeliveredCheckMeta: pattern is required' in message
-
-
-class TestMechanicalCheckKinds:
-    """MECHANICAL_CHECK_KINDS — the one place "mechanical" is defined.
-
-    Mechanical is not an independent concept that happens to coincide with
-    DeliveredCheckMeta's vocabulary — it IS that vocabulary, definitionally:
-    mechanical means "copied into metadata.delivered_checks", and
-    DeliveredCheckMeta is precisely the model of a metadata entry. The
-    derivation assertion below is the point of this class: it is what makes
-    adding a future kind impossible to half-apply.
-    """
-
-    def test_value_is_the_three_mechanical_kinds(self):
-        assert MECHANICAL_CHECK_KINDS == ('grep', 'script', 'path')
-
-    def test_is_derived_from_the_delivered_check_meta_literal(self):
-        assert (
-            get_args(DeliveredCheckMeta.model_fields['kind'].annotation)
-            == MECHANICAL_CHECK_KINDS
-        )
-
-    def test_does_not_contain_manual(self):
-        # Derived from DeliveredCheckMeta, NOT DeliveredCheck: the latter
-        # also carries 'manual', the one kind that must never be copied
-        # into metadata.
-        assert 'manual' not in MECHANICAL_CHECK_KINDS
-        assert 'manual' in get_args(DeliveredCheck.model_fields['kind'].annotation)
-
-    def test_is_exported_in_module_all(self):
-        assert 'MECHANICAL_CHECK_KINDS' in capability_manifest_module.__all__
-
-
 class TestCheckSubjectField:
     """CHECK_SUBJECT_FIELD — the per-kind field a failure is ABOUT."""
 
@@ -1498,121 +1363,6 @@ class TestCheckSubjectField:
 
     def test_is_exported_in_module_all(self):
         assert 'CHECK_SUBJECT_FIELD' in capability_manifest_module.__all__
-
-
-class TestMetadataRegistration:
-    def test_registered_under_delivered_checks_key(self):
-        assert task_metadata_module._SUBMODEL_REGISTRY['delivered_checks'] is DeliveredCheckMeta
-
-    def test_registered_with_list_cardinality(self):
-        # delivered_checks is the ONE genuinely list-valued metadata slice
-        # (orchestrator/delivered_checks.py reads it and
-        # verify_delivered_checks_on_main iterates it). The declaration is
-        # what keeps parse_metadata's enforced shape gate from rejecting a
-        # well-formed list — 'dict' is the fail-closed default (task 4142).
-        assert task_metadata_module._SUBMODEL_CARDINALITY['delivered_checks'] == 'list'
-
-    def test_parse_metadata_write_enforce_accepts_typed_list_and_round_trips(self):
-        grep_entry = {'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}
-        script_entry = {
-            'name': 'cap-two',
-            'kind': 'script',
-            'script': 'scripts/x.sh',
-            'timeout_secs': 30,
-        }
-        model, warnings = parse_metadata(
-            {'delivered_checks': [grep_entry, script_entry]},
-            direction='write',
-            enforce=True,
-        )
-        assert warnings == []
-        slice_value = model.delivered_checks  # type: ignore[attr-defined]
-        assert isinstance(slice_value, list)
-        assert all(isinstance(item, DeliveredCheckMeta) for item in slice_value)
-        assert [item.name for item in slice_value] == ['cap-one', 'cap-two']
-        dumped = model.model_dump()['delivered_checks']
-        assert all(not isinstance(item, BaseModel) for item in dumped)
-        # Full dump includes every field (defaults included), not just the
-        # sparse input — pins the round-tripped shape.
-        assert dumped == [
-            {
-                'name': 'cap-one',
-                'kind': 'grep',
-                'pattern': 'foo',
-                'expect': 'present',
-                'paths': [],
-                'script': None,
-                'args': [],
-                'timeout_secs': None,
-            },
-            {
-                'name': 'cap-two',
-                'kind': 'script',
-                'pattern': None,
-                'expect': None,
-                'paths': [],
-                'script': 'scripts/x.sh',
-                'args': [],
-                'timeout_secs': 30,
-            },
-        ]
-
-    def test_no_unknown_key_warning_for_delivered_checks(self):
-        grep_entry = {'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}
-        _model, warnings = parse_metadata(
-            {'delivered_checks': [grep_entry]}, direction='write', enforce=True
-        )
-        assert not any(w.code == 'unknown_key' for w in warnings)
-
-    def test_manual_kind_in_metadata_read_warns(self):
-        model, warnings = parse_metadata(
-            {'delivered_checks': [{'name': 'cap-one', 'kind': 'manual'}]},
-            direction='read',
-        )
-        assert len(warnings) == 1
-        assert warnings[0].field == 'delivered_checks'
-        assert warnings[0].code == 'invalid_submodel'
-        assert model.model_dump()['delivered_checks'] == [{'name': 'cap-one', 'kind': 'manual'}]
-
-    def test_manual_kind_in_metadata_write_enforce_raises(self):
-        with pytest.raises(ValidationError):
-            parse_metadata(
-                {'delivered_checks': [{'name': 'cap-one', 'kind': 'manual'}]},
-                direction='write',
-                enforce=True,
-            )
-
-    def test_dict_shaped_slice_warns_wrong_cardinality(self):
-        # The mirror direction (task 4142): a bare mapping for the
-        # list-declared slice used to validate silently into a SINGLE
-        # DeliveredCheckMeta. verify_delivered_checks_on_main ITERATES this
-        # value, so a dict would iterate its string keys and yield garbage
-        # checks against a mark-done gate.
-        grep_entry = {'name': 'cap-one', 'kind': 'grep', 'pattern': 'foo', 'expect': 'present'}
-        model, warnings = parse_metadata(
-            {'delivered_checks': dict(grep_entry)}, direction='write', enforce=False
-        )
-        assert len(warnings) == 1
-        assert warnings[0].field == 'delivered_checks'
-        assert warnings[0].code == 'wrong_cardinality'
-        assert model.model_dump()['delivered_checks'] == grep_entry
-
-    def test_dict_shaped_slice_write_enforce_raises(self):
-        # A perfectly VALID single entry — the shape is the only defect, so
-        # this cannot pass for an element-validation reason.
-        with pytest.raises(TypeError):
-            parse_metadata(
-                {
-                    'delivered_checks': {
-                        'name': 'cap-one',
-                        'kind': 'grep',
-                        'pattern': 'foo',
-                        'expect': 'present',
-                    }
-                },
-                direction='write',
-                enforce=True,
-            )
 
 
 class TestDescriptorPremise:
@@ -1736,3 +1486,281 @@ class TestDescriptorPremise:
     def test_predicate_of_a_well_formed_premise_equals_the_premise_less_check(self):
         with_premise = DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'premise': self.PREMISE})
         assert with_premise == DeliveredCheckMeta.model_validate(self.PATH_ABSENT)
+
+
+def _capability(name: str, check: DeliveredCheck | None) -> ManifestCapability:
+    return ManifestCapability(name=name, binding='b', verdict='PASS', delivered_check=check)
+
+
+class TestDescriptorRole:
+    """``role``: a PRODUCER deliverable or a SUBSTRATE precondition (docs/task-authoring.md §3.3)."""
+
+    RAW = {
+        'grep': {'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'},
+        'path': {'kind': 'path', 'expect': 'present', 'paths': ['a.py']},
+        'script': {'kind': 'script', 'script': 'scripts/x.sh', 'timeout_secs': 30},
+    }
+
+    @pytest.mark.parametrize('kind', ['grep', 'path', 'script'])
+    @pytest.mark.parametrize('role', ['producer', 'substrate'])
+    @pytest.mark.parametrize('model', [DeliveredCheck, DeliveredCheckMeta], ids=['sidecar', 'meta'])
+    def test_every_mechanical_kind_accepts_both_roles(self, model, role, kind):
+        raw = {**self.RAW[kind], 'role': role}
+        if model is DeliveredCheckMeta:
+            raw['name'] = 'c'
+        assert model.model_validate(raw).role == role
+
+    @pytest.mark.parametrize(
+        ('model', 'raw'),
+        [(DeliveredCheck, RAW['grep']), (DeliveredCheckMeta, {**RAW['grep'], 'name': 'c'})],
+        ids=['sidecar', 'meta'],
+    )
+    def test_an_unknown_role_is_rejected_at_the_role(self, model, raw):
+        with pytest.raises(ValidationError) as exc_info:
+            model.model_validate({**raw, 'role': 'deliverable'})
+        assert exc_info.value.errors()[0]['loc'][0] == 'role'
+
+    @pytest.mark.parametrize('role', [{}, {'role': 'producer'}], ids=['absent', 'explicit'])
+    def test_a_producer_dump_omits_the_role(self, role):
+        assert 'role' not in DeliveredCheckMeta.model_validate({**_GREP_ENTRY, **role}).model_dump()
+        assert 'role' not in DeliveredCheck.model_validate({**self.RAW['grep'], **role}).model_dump()
+
+    def test_a_substrate_dump_keeps_the_role(self):
+        entry = {**_GREP_ENTRY, 'role': 'substrate'}
+        assert DeliveredCheckMeta.model_validate(entry).model_dump()['role'] == 'substrate'
+
+    def test_an_explicit_producer_digests_like_an_absent_role(self):
+        explicit = {**_GREP_ENTRY, 'role': 'producer'}
+        assert canonical_check_entries([explicit]) == canonical_check_entries([_GREP_ENTRY])
+        assert checks_digest([explicit]) == checks_digest([_GREP_ENTRY])
+        assert checks_digest([{**_GREP_ENTRY, 'role': 'substrate'}]) != checks_digest([_GREP_ENTRY])
+
+    def test_mechanical_check_entries_carries_a_substrate_role(self):
+        check = DeliveredCheck.model_validate({**self.RAW['path'], 'role': 'substrate'})
+        block = ManifestTask(label='α', capabilities=[_capability('floor', check)])
+        assert mechanical_check_entries(block)[0]['role'] == 'substrate'
+
+    def test_predicate_of_accepts_a_role(self):
+        entry = {**_GREP_ENTRY, 'role': 'substrate'}
+        assert DeliveredCheckMeta.predicate_of(entry).role == 'substrate'
+
+    @pytest.mark.parametrize('verdict', ['FAIL', 'OPEN'])
+    def test_a_substrate_check_requires_a_pass_verdict(self, verdict):
+        check = DeliveredCheck.model_validate({**self.RAW['grep'], 'role': 'substrate'})
+        with pytest.raises(ValidationError, match='substrate'):
+            ManifestCapability(name='floor', binding='b', verdict=verdict, delivered_check=check)
+
+    @pytest.mark.parametrize(
+        ('role', 'verdict'),
+        [('substrate', 'PASS'), ('producer', 'PASS'), ('producer', 'FAIL'), ('producer', 'OPEN')],
+    )
+    def test_pass_validates_either_role_and_a_producer_keeps_every_verdict(self, role, verdict):
+        check = DeliveredCheck.model_validate({**self.RAW['grep'], 'role': role})
+        capability = ManifestCapability(name='c', binding='b', verdict=verdict, delivered_check=check)
+        assert capability.verdict == verdict
+
+
+class TestMechanicalCheckEntries:
+    """mechanical_check_entries — the one per-label sidecar → metadata copy rule."""
+
+    def test_keeps_mechanical_checks_in_capability_order_through_the_one_copy(self):
+        zeta = DeliveredCheck(kind='grep', pattern='Foo', expect='present', paths=['orchestrator'])
+        alpha = DeliveredCheck(kind='script', script='scripts/x.sh', args=['--a'], timeout_secs=30)
+        mid = DeliveredCheck.model_validate({'kind': 'path', 'expect': 'absent', 'paths': ['a.py']})
+        block = ManifestTask(
+            label='α',
+            capabilities=[
+                _capability('zeta_grep', zeta),
+                _capability('manual_cap', DeliveredCheck(kind='manual', reason='by hand')),
+                _capability('no_check', None),
+                _capability('alpha_script', alpha),
+                _capability('mid_path', mid),
+            ],
+        )
+        # Manual and checkless capabilities are dropped; zeta stays before
+        # alpha (sidecar order, not name or canonical order); each entry is
+        # the metadata_check_entry copy.
+        assert mechanical_check_entries(block) == [
+            metadata_check_entry('zeta_grep', zeta),
+            metadata_check_entry('alpha_script', alpha),
+            metadata_check_entry('mid_path', mid),
+        ]
+
+    @pytest.mark.parametrize(
+        'capabilities',
+        [
+            [_capability('manual_cap', DeliveredCheck(kind='manual', reason='by hand'))],
+            [],
+        ],
+        ids=['manual-only', 'no-capabilities'],
+    )
+    def test_a_block_with_no_mechanical_check_yields_an_empty_list(self, capabilities):
+        assert mechanical_check_entries(ManifestTask(label='α', capabilities=capabilities)) == []
+
+
+_GREP_ENTRY ={'name': 'cap-a', 'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'}
+_PATH_ENTRY = {'name': 'cap-b', 'kind': 'path', 'expect': 'present', 'paths': ['a.py']}
+
+
+class TestCanonicalCheckEntries:
+    def test_returns_a_tuple_of_plain_dicts(self):
+        canonical = canonical_check_entries([_GREP_ENTRY, _PATH_ENTRY])
+        assert isinstance(canonical, tuple)
+        assert all(type(entry) is dict for entry in canonical)
+
+    def test_an_entry_omitting_optional_keys_equals_its_full_dump(self):
+        full = DeliveredCheckMeta.model_validate(_GREP_ENTRY).model_dump()
+        assert set(full) > set(_GREP_ENTRY)
+        assert canonical_check_entries([_GREP_ENTRY]) == canonical_check_entries([full])
+
+    def test_order_does_not_matter(self):
+        assert canonical_check_entries([_GREP_ENTRY, _PATH_ENTRY]) == canonical_check_entries(
+            [_PATH_ENTRY, _GREP_ENTRY]
+        )
+
+    def test_entries_are_sorted_by_name(self):
+        canonical = canonical_check_entries([_PATH_ENTRY, _GREP_ENTRY])
+        assert [entry['name'] for entry in canonical] == ['cap-a', 'cap-b']
+
+    def test_a_malformed_entry_raises_never_drops(self):
+        with pytest.raises(ValidationError):
+            canonical_check_entries([_GREP_ENTRY, {'name': 'cap-c', 'kind': 'grep'}])
+
+
+class TestChecksDigest:
+    def test_is_a_sha256_hex_string(self):
+        digest = checks_digest([_GREP_ENTRY])
+        assert len(digest) == 64
+        assert int(digest, 16) >= 0
+
+    def test_equal_for_the_sparse_and_the_full_form(self):
+        full = DeliveredCheckMeta.model_validate(_GREP_ENTRY).model_dump()
+        assert checks_digest([_GREP_ENTRY]) == checks_digest([full])
+
+    def test_equal_for_a_reordered_list(self):
+        assert checks_digest([_GREP_ENTRY, _PATH_ENTRY]) == checks_digest([_PATH_ENTRY, _GREP_ENTRY])
+
+    def test_none_and_the_empty_list_agree(self):
+        assert checks_digest(None) == checks_digest([])
+
+    @pytest.mark.parametrize(
+        'edited',
+        [
+            {**_GREP_ENTRY, 'pattern': 'Bar'},
+            {**_GREP_ENTRY, 'paths': ['orchestrator']},
+            {**_GREP_ENTRY, 'expect': 'absent'},
+        ],
+        ids=['pattern', 'paths', 'expect'],
+    )
+    def test_differs_when_a_descriptor_changes(self, edited):
+        assert checks_digest([edited]) != checks_digest([_GREP_ENTRY])
+
+
+_SIDECAR = 'plans/x-prd.capability-manifest.yaml'
+_LATER_SIDECAR = 'docs/prds/y-prd.capability-manifest.yaml'
+
+
+def _rev_parse(root, rev):
+    return run_git(root, 'rev-parse', rev).stdout.strip()
+
+
+class TestResolveRefCommit:
+    def test_resolves_main_to_its_full_commit_sha(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        sha = resolve_ref_commit(root, 'main')
+        assert sha == _rev_parse(root, 'main')
+        assert len(sha) == 40
+
+    def test_a_commit_sha_resolves_to_itself(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        sha = _rev_parse(root, 'main')
+        assert resolve_ref_commit(str(root), sha) == sha
+
+    def test_a_missing_ref_raises_naming_the_root_and_ref(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            resolve_ref_commit(root, 'no-such-branch')
+        assert str(root) in str(excinfo.value)
+        assert 'no-such-branch' in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            resolve_ref_commit(tmp_path, 'main')
+        assert str(tmp_path) in str(excinfo.value)
+
+
+class TestTrackedSidecarBlobs:
+    def test_lists_each_committed_sidecar_with_its_blob_sha(self, tmp_path):
+        root = init_git_repo(
+            tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n', 'plans/x-prd.md': '# x\n'}
+        )
+        assert tracked_sidecar_blobs(root, 'main') == {_SIDECAR: _rev_parse(root, f'main:{_SIDECAR}')}
+
+    def test_a_staged_or_working_tree_only_sidecar_is_not_listed(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        staged = root / 'plans' / 'staged-prd.capability-manifest.yaml'
+        staged.write_text('schema_version: 1\n', encoding='utf-8')
+        run_git(root, 'add', str(staged))
+        (root / 'plans' / 'loose-prd.capability-manifest.yaml').write_text(
+            'schema_version: 1\n', encoding='utf-8'
+        )
+        (root / _SIDECAR).write_text('schema_version: 1\n# uncommitted\n', encoding='utf-8')
+        assert tracked_sidecar_blobs(root, 'main') == {_SIDECAR: _rev_parse(root, f'main:{_SIDECAR}')}
+
+    def test_an_older_commit_lists_that_commits_blobs(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        older = _rev_parse(root, 'main')
+        older_blob = _rev_parse(root, f'main:{_SIDECAR}')
+        (root / _SIDECAR).write_text('schema_version: 1\ntasks: []\n', encoding='utf-8')
+        later = root / _LATER_SIDECAR
+        later.parent.mkdir(parents=True)
+        later.write_text('schema_version: 1\n', encoding='utf-8')
+        commit_all(root, 'edit one sidecar, add another')
+        assert tracked_sidecar_blobs(root, older) == {_SIDECAR: older_blob}
+        newer = tracked_sidecar_blobs(root, 'main')
+        assert set(newer) == {_SIDECAR, _LATER_SIDECAR}
+        assert newer[_SIDECAR] != older_blob
+
+    def test_a_missing_ref_raises_never_returns_empty(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            tracked_sidecar_blobs(root, 'no-such-branch')
+        assert str(root) in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable):
+            tracked_sidecar_blobs(tmp_path, 'main')
+
+
+class TestReadBlobText:
+    def test_returns_the_blobs_utf8_text(self, tmp_path):
+        body = 'schema_version: 1\n# λ comment\n'
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: body})
+        blob = tracked_sidecar_blobs(root, 'main')[_SIDECAR]
+        assert read_blob_text(root, blob) == body
+
+    def test_an_unknown_blob_raises(self, tmp_path):
+        root = init_git_repo(tmp_path / 'repo', {_SIDECAR: 'schema_version: 1\n'})
+        with pytest.raises(ManifestDiscoveryUnavailable) as excinfo:
+            read_blob_text(root, 'f' * 40)
+        assert str(root) in str(excinfo.value)
+
+    def test_a_non_checkout_raises(self, tmp_path):
+        with pytest.raises(ManifestDiscoveryUnavailable):
+            read_blob_text(tmp_path, 'f' * 40)
+
+
+class TestResyncSurfaceExports:
+    @pytest.mark.parametrize(
+        'name',
+        [
+            'canonical_check_entries',
+            'checks_digest',
+            'mechanical_check_entries',
+            'read_blob_text',
+            'resolve_ref_commit',
+            'tracked_sidecar_blobs',
+        ],
+    )
+    def test_is_exported_in_module_all(self, name):
+        assert name in capability_manifest_module.__all__

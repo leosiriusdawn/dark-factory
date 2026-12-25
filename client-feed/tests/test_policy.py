@@ -9,6 +9,7 @@ import pytest
 import yaml
 from _git_repo import make_repo
 from pydantic import HttpUrl, ValidationError
+from shared.task_priorities import PRIORITY_TIERS, PriorityTier
 
 from client_feed.contract import FileKind
 from client_feed.policy import (
@@ -17,7 +18,6 @@ from client_feed.policy import (
     Policy,
     PolicyError,
     PolicyProblem,
-    TaskPriority,
     load_filer_policy,
     load_policy,
     matches_any,
@@ -147,7 +147,7 @@ def test_a_filer_block_beside_the_publishers_dirs_takes_the_prd_defaults(
     assert filer.fused_memory_url == HttpUrl('http://127.0.0.1:8002')
     assert filer.auto_dispatch is False
     assert filer.interval_seconds == 10
-    assert filer.fix_priority is TaskPriority.HIGH
+    assert filer.fix_priority is PriorityTier.HIGH
     assert filer.state_dir == Path(filer_block['state_dir'])
 
 
@@ -176,14 +176,14 @@ def test_a_bad_filer_field_is_refused_by_name(
         _policy(minimal, filer={**filer_block, field: value})
 
 
-@pytest.mark.parametrize('tier', ['critical', 'high', 'medium', 'low', 'polish'])
+@pytest.mark.parametrize('tier', PRIORITY_TIERS)
 def test_every_factory_priority_tier_is_a_fix_priority(
     minimal: dict[str, Any], filer_block: dict[str, Any], tier: str
 ) -> None:
     filer = _policy(minimal, filer={**filer_block, 'fix_priority': tier}).filer
 
     assert filer is not None
-    assert filer.fix_priority is TaskPriority(tier)
+    assert filer.fix_priority is PriorityTier(tier)
 
 
 @pytest.mark.parametrize('suffix', ['', '/filer'], ids=['is', 'under'])

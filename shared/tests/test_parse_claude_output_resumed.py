@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from shared.cli_invoke import SubprocessResult, parse_claude_output
+from shared.cli_result import SubprocessResult, parse_claude_output
 
 _STDOUTS = {
     'empty': '',

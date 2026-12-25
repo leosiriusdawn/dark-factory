@@ -191,8 +191,10 @@ _MAIN_CHECKOUT_COLD_MISS_WHY = (
     '_MAIN_CHECKOUT_CACHE, so this is a COLD-MISS-ONLY fork+exec on the '
     'loop thread -- exactly the caveat task 3778\'s own census recorded '
     '("cached but a cold miss runs on the loop thread") and then did '
-    'not act on. One fix closes every row, so no handler is offloaded '
-    'alone. The owner (S15 α0) offloads every inline '
+    'not act on. One fix closes every row; '
+    'create_mcp_server.find_tasks_by_metadata was offloaded early by '
+    'task 10466 in the same asyncio.to_thread form the owner applies to '
+    'the rest. The owner (S15 α0) offloads every remaining inline '
     '_normalize_project_root call with asyncio.to_thread and deletes these '
     'rows as fixed. Provenance only: task 4484 step-9\'s ticket '
     'tkt_0RT7QWVY61QYCHFCBE6KDTX7TQ created task 5071, which was '
@@ -311,7 +313,7 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
     ),
     (
         'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.get_external_statuses',
+        'create_mcp_server.get_external_statuses._read_statuses',
         '81d0d2709341',
         'filed',
         TaskRef(9822),
@@ -468,14 +470,6 @@ AUDITED_SITES: list[tuple[str, str, str, str, TaskRef | TicketRef | None, str]] 
         'filed',
         TaskRef(7572),
         _PATH_RESOLVE_GUARD_WHY,
-    ),
-    (
-        'fused-memory/src/fused_memory/server/tools.py',
-        'create_mcp_server.find_tasks_by_metadata',
-        '81d0d2709341',
-        'filed',
-        TaskRef(9822),
-        _MAIN_CHECKOUT_COLD_MISS_WHY,
     ),
 ]
 

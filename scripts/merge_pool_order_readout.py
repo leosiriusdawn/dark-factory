@@ -7,7 +7,9 @@ over the same recorded waiting set, and prints how far the picks would move.
 It is the readout the ι2 human gate presents before that switch is flipped.
 
 Usage:
-    merge_pool_order_readout.py --window <N>d|<iso>..<iso> [--project-root ROOT]
+    merge_pool_order_readout.py --window SPEC [--project-root ROOT]
+
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR.
 
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, and the one
 query is a timestamp-bounded read of the pick rows.
@@ -29,7 +31,9 @@ from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
 
+import _checkout as _checkout
 import merge_lane_throughput as mlt
+from _report_stats import WINDOW_GRAMMAR, parse_window
 from shared.project_layout import runs_db
 
 NO_PICK_RECORDS = 'no pick records yet'
@@ -123,8 +127,17 @@ def _conflict_pairs(payload: Mapping[str, object]) -> frozenset[frozenset[str]]:
 
 
 def _pickable(entry: object, halted_lanes: list[object]) -> bool:
-    """Mirrors orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._pickable."""
-    return isinstance(entry, Mapping) and entry.get('reserved') is not True and entry.get('lane') not in halted_lanes
+    """Mirrors orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._pickable.
+
+    A hidden entry is chain-reserved or in a culprit scan. A row written before
+    ``in_scan`` was recorded apart carries both facts in ``reserved``.
+    """
+    return (
+        isinstance(entry, Mapping)
+        and entry.get('reserved') is not True
+        and entry.get('in_scan') is not True
+        and entry.get('lane') not in halted_lanes
+    )
 
 
 def parse_pick(payload: Mapping[str, object]) -> Pick | None:
@@ -241,7 +254,9 @@ def _figure_lines(readout: Readout) -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--window', required=True, help='<N>d or <iso>..<iso>, half-open')
+    parser.add_argument(
+        '--window', required=True, metavar='SPEC', help=f'{WINDOW_GRAMMAR}, half-open',
+    )
     parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
     return parser
 
@@ -259,7 +274,7 @@ def _fault(message: object) -> int:
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        lo, hi = mlt.parse_window(args.window, now or datetime.now(UTC))
+        lo, hi = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
     root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]

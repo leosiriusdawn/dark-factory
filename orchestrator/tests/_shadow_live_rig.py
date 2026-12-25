@@ -50,20 +50,22 @@ from _eval_config_lookup import named_eval_config
 from _git_fixtures import seed_repo
 from _orch_helpers import build_usage_gate, wait_responsive
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
+from shared.account_state import AccountPhase, AccountState
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.config_models import AccountConfig
 from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
-from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
+from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskFound
-from shared.usage_gate import AccountState, UsageGate
+from shared.testing import drive_to
+from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.token_pricing import TokenUsage
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import (
     GitConfig,
     OrchestratorConfig,
@@ -226,11 +228,16 @@ def probe_blocked_until(thaw: asyncio.Event) -> Callable[[AccountState], Awaitab
 
 
 async def freeze_pool(gate: UsageGate, *, reset_in: timedelta) -> None:
-    """Cap every account of *gate* until *reset_in* from now: a Claude pool with nothing to lease."""
-    resets_at = datetime.now(UTC) + reset_in
-    for _ in gate.account_names:
-        async with gate.invoke_slot(park=False) as slot:
-            slot.report(CapHit(resets_at=resets_at, reason=REAL_CLI_CAP_HIT_MESSAGES[0]))
+    """Cap every account of *gate* until *reset_in* from now: a Claude pool with nothing to lease.
+
+    The reset is rounded up to the next whole minute, as ``drive_to`` requires.
+    """
+    due = datetime.now(UTC) + reset_in
+    resets_at = due.replace(second=0, microsecond=0)
+    if resets_at < due:
+        resets_at += timedelta(minutes=1)
+    for name in gate.account_names:
+        drive_to(gate, name, AccountPhase.CAPPED, resets_at=resets_at)
     assert pool_frozen(gate)
 
 
@@ -334,8 +341,8 @@ def every_shadow_session(answer: AgentResult | BaseException) -> ShadowScript:
 class LiveScheduler(FakeScheduler):
     """A FakeScheduler whose task record takes every metadata write, as the task store's does.
 
-    ``append=True`` is the store's additive mode: it seeds a key and never
-    replaces one.
+    ``metadata_mode='additive'`` seeds a key and never replaces one; ``'replace'``
+    swaps the whole blob, so a key the write omits is gone.
     """
 
     def __init__(self, task: dict) -> None:
@@ -343,14 +350,17 @@ class LiveScheduler(FakeScheduler):
         self.task_data[str(task['id'])] = copy.deepcopy(task)
 
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
-    ) -> bool:
-        await super().update_task(task_id, metadata, append=append)
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> None:
+        await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
         fields = json.loads(metadata) if isinstance(metadata, str) else metadata
         record = self.task_data.setdefault(task_id, {'id': task_id, 'metadata': {}})
+        if metadata_mode == 'replace':
+            record['metadata'] = dict(fields)
+            return
         current = record.setdefault('metadata', {})
-        current.update({k: v for k, v in fields.items() if not (append and k in current)})
-        return True
+        seeding = metadata_mode == 'additive'
+        current.update({k: v for k, v in fields.items() if not (seeding and k in current)})
 
     async def get_task(self, task_id: str) -> dict | None:
         return copy.deepcopy(self.task_data.get(task_id))
@@ -429,7 +439,9 @@ class LiveAgents(AgentStub):
             return result
         return dataclasses.replace(result, **dataclasses.asdict(tokens))
 
-    async def judge_plan(self, _plan: dict, _reference_diff: str, _task: dict) -> Scored[PlanQualityVerdict]:
+    async def judge_plan(
+        self, _plan: dict, _reference_diff: str, _task: dict, *, usage_gate: UsageGate | None,
+    ) -> Scored[PlanQualityVerdict]:
         return Scored(PlanQualityVerdict(plan_quality=0.8, per_criterion={}, reasoning='rig'), cost_usd=0.25)
 
     def invocations_under(self, root: Path, role: str) -> list[Invocation]:
@@ -607,8 +619,6 @@ def report_of(workflow: TaskWorkflow, terminal: TerminalReport) -> TaskReport:
         terminal,
         workflow.metrics,
         workflow.artifacts.get_review_cycles_total(),
-        0.0,
-        0,
         block_reason=terminal.reason,
         completed_at=COMPLETED_AT,
     )
@@ -646,7 +656,7 @@ class LiveShadow:
         self._wired: list[WiredRun] = []
         self.agents = LiveAgents(rig_plan(plan_steps))
         self.usage_gate: UsageGate | None = None
-        self.released_logs: dict[Path, list[dict]] = {}
+        self.released_logs: dict[Path, list[IterationEntry]] = {}
         self._baseline: Production | None = None
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.agents.invoke_agent)
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
@@ -658,7 +668,7 @@ class LiveShadow:
         )
 
     async def _read_log_then_cleanup(self, project_root: Path, worktree: Path) -> None:
-        entries, corrupted = agent_side_artifacts(worktree).read_iteration_log()
+        entries, corrupted = agent_side_artifacts(worktree).read_iteration_entries()
         assert corrupted == []
         self.released_logs[worktree] = entries
         await cleanup_eval_worktree(project_root, worktree)

@@ -1,5 +1,6 @@
 """Agent role definitions — system prompts and tool configurations per stage."""
 
+import json
 import textwrap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -7,6 +8,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Literal, TypeVar
 
+from shared.curation_gate_filing import CURATION_GATE_METADATA
 from shared.defects import DefectOrigin, IssueKind, RulingSubject
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_items import (
@@ -44,7 +46,17 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.role_tool_surfaces import (
+    ARCHITECT_UNGRANTED_VISIBLE,
+    DEBUGGER_UNGRANTED_VISIBLE,
+    DEEP_REVIEWER_UNGRANTED_VISIBLE,
+    IMPLEMENTER_UNGRANTED_VISIBLE,
+    MERGER_UNGRANTED_VISIBLE,
+    SIMPLE_TASK_UNGRANTED_VISIBLE,
+    STEWARD_UNGRANTED_VISIBLE,
+)
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.agents.tool_surface import RoleDenies, role_denies
 from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
@@ -64,23 +76,11 @@ _FAMILY_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
     'verdict_tools': ('mcp__verdict-tools__',),
 }
 
-# Claude Code built-ins no dispatched role calls, denied for every role by AgentRole construction.
-# Skill and Workflow stay together: orchestrator/tests/_dispatch_argv.py::assert_uncalled_builtins_denied
-UNCALLED_BUILTIN_TOOLS: tuple[str, ...] = (
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-)
-
-
-def _with_uncalled_builtins_denied(tools: list[str]) -> list[str]:
-    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
-
-
 @dataclass
 class AgentRole:
     name: str
     system_prompt: str
     allowed_tools: list[str] = field(default_factory=list)
-    # Construction appends UNCALLED_BUILTIN_TOOLS.
     disallowed_tools: list[str] = field(default_factory=list)
     default_model: str = 'opus'
     default_budget: float = 5.0
@@ -107,6 +107,20 @@ class AgentRole:
     # whenever the paired CONTRACT changes materially, invalidating any stale
     # pinned artifact for the old contract). None when prompt_spec is None.
     prompt_harness_version: str | None = None
+    # The fused-memory/escalation tools this role's sessions see without a
+    # grant; the per-role data and its rationale live in
+    # orchestrator/src/orchestrator/agents/role_tool_surfaces.py.
+    ungranted_visible_tools: frozenset[str] = frozenset()
+
+    @property
+    def visible_tools(self) -> frozenset[str]:
+        """The grants plus the ungranted visible tools.
+
+        This is the set tool_surface treats as shown when it derives the role's
+        catalogue and situational-built-in deny. A session under
+        bypassPermissions also sees every other built-in it is not denied.
+        """
+        return frozenset(self.allowed_tools) | self.ungranted_visible_tools
 
     @property
     def mcp_grants_outside_families(self) -> tuple[str, ...]:
@@ -122,13 +136,32 @@ class AgentRole:
         )
 
     @property
+    def denies_every_tool(self) -> bool:
+        """Whether this role denies every tool: its disallowed_tools holds '*'."""
+        return '*' in self.disallowed_tools
+
+    @property
+    def declared_disallowed_tools(self) -> list[str]:
+        """The denies this role's constructor declared, without the derived surface deny."""
+        tools = self.disallowed_tools
+        return list(tools.declared) if isinstance(tools, RoleDenies) else list(tools)
+
+    @property
     def strict_mcp_scope(self) -> bool:
         """Whether this role's whole MCP surface is its declared families.
 
-        True when it declares a family, none is 'orchestrator', and it has no
-        mcp__ grant outside its declared families.
+        True when it denies every tool: such a role has no MCP surface to
+        keep, and the '*' + schema registry filter (``--tools ''``) does not
+        close MCP (shared/src/shared/claude_argv.py, the 'Pure-classifier tool
+        scoping' block). Otherwise the role's whole MCP surface is its
+        declared families, which may be none: True when no declared family is
+        'orchestrator' and it has no mcp__ grant outside its declared
+        families. A role with no family and no mcp__ grant is therefore
+        strictly scoped to zero servers.
         """
-        if not self.mcp_families or 'orchestrator' in self.mcp_families:
+        if self.denies_every_tool:
+            return True
+        if 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
 
@@ -137,8 +170,10 @@ class AgentRole:
         """Whether this role may edit files: it is not denied Edit.
 
         The read-only roles (architect, the reviewers, judge) are, and their
-        prompts tell them so.
+        prompts tell them so. A role that denies every tool edits nothing.
         """
+        if self.denies_every_tool:
+            return False
         return 'Edit' not in self.disallowed_tools
 
     @property
@@ -158,14 +193,20 @@ class AgentRole:
         sessions would be instructed (via system_prompt/allowed_tools) to
         call tools that are never actually wired in by _invoke(). The
         reverse is fine — a role may declare a family with no matching tool.
+        The check covers visible_tools, so an ungranted visible tool needs its
+        family wired too.
 
         Also guards the mcp_families Literal against drifting out of sync
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
 
-        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
-        (idempotent, so dataclasses.replace never duplicates them).
+        Then, unless the role denies every tool, appends the tool-surface deny
+        (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
+        disallowed_tools. The result is a RoleDenies that remembers the
+        declared part, and the derivation starts from that part, so
+        dataclasses.replace re-derives the deny from the new visible set
+        instead of keeping the old one.
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
@@ -182,10 +223,10 @@ class AgentRole:
         for family, prefixes in _FAMILY_TOOL_PREFIXES.items():
             if family in self.mcp_families:
                 continue
-            offending = [t for t in self.allowed_tools if t.startswith(prefixes)]
+            offending = sorted(t for t in self.visible_tools if t.startswith(prefixes))
             if offending:
                 raise ValueError(
-                    f'AgentRole {self.name!r} allows tool(s) {offending!r} which '
+                    f'AgentRole {self.name!r} grants or sees tool(s) {offending!r} which '
                     f"require the {family!r} MCP family to be wired, but "
                     f"{family!r} is not in mcp_families={self.mcp_families!r}. "
                     'A role whose allowed_tools reference an MCP tool family '
@@ -194,11 +235,19 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
-        self.disallowed_tools = _with_uncalled_builtins_denied(self.disallowed_tools)
+        if not self.denies_every_tool:
+            self.disallowed_tools = role_denies(
+                self.name,
+                system_prompt=self.system_prompt,
+                allowed_tools=self.allowed_tools,
+                ungranted_visible_tools=self.ungranted_visible_tools,
+                declared_denies=self.disallowed_tools,
+            )
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---
-_ANALYSIS_TOOLS = ['Read', 'Glob', 'Grep', 'Bash(git:*)']
+# No Glob: the reviewers never call it (PRD tool-surface-slimming D2); JUDGE adds it back.
+_ANALYSIS_TOOLS = ['Read', 'Grep', 'Bash(git:*)']
 
 # --- Escalation tools available to roles that can escalate ---
 ESCALATE_INFO_TOOL = 'mcp__escalation__escalate_info'
@@ -338,15 +387,10 @@ Use escalation when:
 """ + ESCALATE_INFO_CONTRACT + ESCALATE_BLOCKER_DECISION_ROUTE + _OBSERVATIONS_VS_HYPOTHESES + """
 ### Severity policy
 
-`escalate_blocker` defaults to severity `blocking` — the correct level for agent-filed
-blockers.  Severities above `blocking` — `critical` and `urgent` — are **reserved for
-harness sentinels** (agent_role prefixed `harness-` or `orchestrator-`).  These route
-directly to a human (born at L2), bypassing the auto-watcher.
-
-If an agent files `critical` or `urgent`, the escalation server **downgrades it to
-`blocking`** at the chokepoint (logged at WARNING; summary gains a
-`[downgraded:critical]` / `[downgraded:urgent]` suffix).  Self-assigning a higher
-severity buys no faster human attention — only noise.
+Leave `escalate_blocker`'s `severity` at its default, `blocking`. `critical` and
+`urgent` are reserved for harness sentinels (agent_role prefixed `harness-` or
+`orchestrator-`); the escalation server downgrades an agent's filing at those levels
+to `blocking`, so a higher severity buys no faster human attention.
 
 To reach a human, use the existing ladder: agents file with `escalate_blocker`
 at L0 → steward; the steward re-escalates unresolved issues by passing
@@ -601,6 +645,16 @@ single normative source for all of this; consult it rather than guessing.
 """
 
 
+def _curation_gate_pair(key: str) -> str:
+    """*key*'s entry of CURATION_GATE_METADATA as a JSON metadata object spells it."""
+    return f'{json.dumps(key)}: {json.dumps(CURATION_GATE_METADATA[key])}'
+
+
+# The curation-gate filing pairs, rendered by both _ROUTING_RUBRIC and MEMORY_AMEND_ROUTING_RULE.
+_DECISION_CLASS_PAIR = _curation_gate_pair('execution_class')
+_CURATOR_GATE_PAIR = _curation_gate_pair(HUMAN_CURATOR_GATE_KEY)
+
+
 # The routing rule for IN-PLACE memory amendment, spliced into
 # _MEMORY_INSTRUCTIONS below so all five roles that carry that block inherit
 # it with no per-role edits (task 4548).
@@ -661,6 +715,7 @@ single normative source for all of this; consult it rather than guessing.
 # HARD CONSTRAINT (b) -- no literal `{`/`}` braces. Role prompts reach this
 # only by plain `+` concatenation, which is brace-safe by construction, but
 # staying brace-free keeps it safe if a future splice site interpolates.
+# Filing shape: docs/task-authoring.md, "In-place memory amendments are not task-agent work".
 MEMORY_AMEND_ROUTING_RULE = """
 ### Amending an existing memory
 
@@ -673,9 +728,18 @@ flake to retry around or a permission to request.
 
 Instead, write a NEW memory with `add_memory` recording the correction, and
 — if you hold a task-filing tool — file a follow-up task for a curator
-sitting (`skills/curate-fused-memories`) to perform the amendment. If you
-cannot file tasks, escalate asking for one to be filed. Renaming yourself to
-a `curator-` agent_id to clear the gate is forbidden: that is
+sitting (`skills/curate-fused-memories`) to perform the amendment. File it as
+human-only curation, never as a normal task: its metadata carries
+`""" + _DECISION_CLASS_PAIR + '` and `' + _CURATOR_GATE_PAIR + """`, with
+`"files": []` and no follow-up items (an item must name a file). The submit
+boundary turns it into a gate the L2 watcher curates once its trigger has
+landed, so its description says it is curator-sitting work, says it edits no
+repository file, and names every memory id to amend. If your filing carries
+no `spawned_from`, or the amendment waits on another task, name the task it
+waits on in `dependencies`.
+
+If you cannot file tasks, escalate asking for one to be filed. Renaming
+yourself to a `curator-` agent_id to clear the gate is forbidden: that is
 self-authorization for a silent-rewrite primitive. Stop, leave the record
 alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
@@ -1196,8 +1260,6 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 """ + RED_TEST_PREMISE_VALIDATION + """## Important
 
 - After creation, only an architect pass may change a plan's structure, and never on a `done` step: `remove_plan_step` and `replace_plan_step` refuse one. The implementer's immutability is its tool allowlist, which holds no plan-authoring tool.
-- The top-level key for your plan steps MUST be `"steps"` — aliases like `"tdd_steps"` are NOT a plain string and will be rejected.
-- Prerequisites (setup tasks) MUST be dicts — NOT a plain string. Each prerequisite must be a dict with `id`, `description`, and `status` fields.
 - You MUST use the plan-tools MCP tools — do not write .task/plan.json directly.
 - If the task requires touching files beyond what was originally specified, list ALL needed files in the `files` parameter.
 """ + LANE_TASK_LINKS_SECTION + CODE_QUALITY_GUIDANCE + ARCHITECT_CODE_QUALITY_ADDENDUM + _ESCALATION_INSTRUCTIONS + _MEMORY_INSTRUCTIONS, defect_test_rule)
@@ -1205,6 +1267,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
 ARCHITECT = AgentRole(
     name='architect',
+    ungranted_visible_tools=ARCHITECT_UNGRANTED_VISIBLE,
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
@@ -1266,6 +1329,7 @@ The workflow for each step is:
 
 IMPLEMENTER = AgentRole(
     name='implementer',
+    ungranted_visible_tools=IMPLEMENTER_UNGRANTED_VISIBLE,
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1314,6 +1378,7 @@ git add -- .
 
 DEBUGGER = AgentRole(
     name='debugger',
+    ungranted_visible_tools=DEBUGGER_UNGRANTED_VISIBLE,
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1678,7 +1743,9 @@ Submit your verdict by calling submit_completion_verdict(complete,
 reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
-    allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
+    # Glob kept: this prompt says 'Use Read/Glob/Grep only' and carries the
+    # path-not-found and file-lookup guidance.
+    allowed_tools=[*_ANALYSIS_TOOLS, 'Glob', *_VERDICT_TOOLS],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
@@ -1692,6 +1759,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
 
 MERGER = AgentRole(
     name='merger',
+    ungranted_visible_tools=MERGER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are a merge conflict resolver. You resolve git merge conflicts precisely and conservatively.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
@@ -1799,8 +1867,8 @@ are agent work: file them normally and never mark them operational.
   script after X lands, edit a gitignored or uncommittable store such as a
   task database): add "execution_class": "operational" to `metadata`.
 - HUMAN-ONLY work, whose deliverable requires a human (an operator ruling, a
-  curator adjudication sitting): add "execution_class": "decision", plus
-  "{HUMAN_CURATOR_GATE_KEY}": true when a curation is the deliverable. Never
+  curator adjudication sitting): add {_DECISION_CLASS_PAIR}, plus
+  {_CURATOR_GATE_PAIR} when a curation is the deliverable. Never
   file it as an ordinary task: that dispatches an agent that cannot deliver it.
 The submit boundary turns these into a deterministic gate that escalates to a
 human (docs/task-authoring.md §4-5). It converts a filing whose `files` are all
@@ -1947,49 +2015,9 @@ ARCHITECT.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS
 IMPLEMENTER.system_prompt += _FOLLOWUP_FILING_INSTRUCTIONS + IMPLEMENTER_SUPPRESSION_RULES
 
 
-MERGE_HALT_ESCALATION_CATEGORIES: tuple[str, ...] = (
-    'wip_conflict', 'unmerged_state', 'stash_failed',
-)
-"""Escalation categories that OWN a merge-queue halt.
-
-The authority for this membership is the ``esc.category in {...}`` gate in
-:meth:`orchestrator.harness.Harness._rehydrate_merge_halt` (cited by name --
-roles.py and harness.py both churn, and a hand-copied line number goes stale
-silently; every offset in task 4130's own brief had already drifted before the
-work started).  When an escalation in one of these categories is pending at
-level 1, the ENTIRE merge queue is stopped until that specific escalation is
-resolved -- which is why the steward must never try to auto-resolve one.
-
-``stash_failed`` (task 2758) is the main-checkout-hygiene member: ``advance_main``
-could not park project_root's dirty tracked WIP, so the queue halts once rather
-than failing task after task.
-
-Membership here is a correctness requirement, not a preference.  It is checked
-against the harness gate at CI time -- textually by
-``test_roles_merge_halt_safety.test_safety_rule_categories_match_the_harness_gate``
-and behaviourally by that file's
-``TestHaltCategoriesAreBehaviourallyLoadBearing``, which drives
-``_rehydrate_merge_halt`` once per member -- and every member is required to be
-named in :data:`MERGE_HALT_SAFETY_RULE` (with no non-member named there) by its
-sibling tests.  WHY those anchors exist is recorded ONCE, in
-``orchestrator/tests/test_roles_merge_halt_safety.py``'s module docstring; cite
-it, do not restate it here.
-
-When task 3859 lands a shared ``MERGE_HALT_CATEGORIES`` constant, REPLACE this
-tuple with an import of it rather than letting it become a fourth independent
-spelling of the same set.
-
-Do NOT substitute either near-miss constant for this one -- they are different
-vocabularies that merely share the ``stash_failed`` token.
-:data:`orchestrator.merge_lane.worker._HALT_ADVANCE_RESULTS` holds ``advance_main``
-RESULT codes (its ``wip_overlap`` / ``pop_conflict`` /
-``pop_conflict_no_advance`` members are not escalation categories at all), and
-:data:`orchestrator.stranded_verified_green.DURABLE_MERGE_FAILURE_STATUSES`
-holds ``MergeOutcome.status`` values.  Splicing either into the steward's
-safety rule would widen it with categories that do not exist and break the
-harness-coherence anchor."""
-
-
+# The halt-category membership lives at
+# orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES,
+# and orchestrator/tests/test_roles_merge_halt_safety.py ties this rule to it.
 MERGE_HALT_SAFETY_RULE: str = """\
 6. **Working-tree conflict escalations (`wip_conflict`, `unmerged_state`, or
    `stash_failed` category).**
@@ -2018,7 +2046,9 @@ module docstring is the canonical account of why -- the drift history, the
 safety consequence of a category the steward is never told about.  Cite it; do
 not restate it here.
 
-Every member of :data:`MERGE_HALT_ESCALATION_CATEGORIES` must be named here,
+Every member of
+``orchestrator/src/orchestrator/merge_halt_escalation.py::MERGE_HALT_CATEGORIES``
+must be named here,
 and nothing category-shaped may be named here that is NOT a member (both
 directions are tested).  The destructive-command prohibition and the
 ``level=1`` re-escalate recourse deliberately live in this SAME constant as the
@@ -2315,6 +2345,7 @@ convert it into a task candidate and then close it:
 
 STEWARD = AgentRole(
     name='steward',
+    ungranted_visible_tools=STEWARD_UNGRANTED_VISIBLE,
     system_prompt=_steward_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
@@ -2369,10 +2400,14 @@ _DEEP_REVIEW_TOOLS = [
     # any curator failures as a follow-up ticket_failure escalation.
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__update_task',
+    # Amend-before-file: the reviewer looks a finding's suggestion_hash up
+    # before every submit_task (review_checkpoint.py::ReviewCheckpoint._build_prompt).
+    'mcp__fused-memory__find_tasks_by_metadata',
 ]
 
 DEEP_REVIEWER = AgentRole(
     name='deep_reviewer',
+    ungranted_visible_tools=DEEP_REVIEWER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are an integration reviewer. Your job is to find issues that per-task reviews miss: \
 broken wiring between modules, stubbed pipelines, missing integration points, and \
@@ -2554,6 +2589,7 @@ single explore-then-plan-then-implement session.
 
 SIMPLE_TASK = AgentRole(
     name='simple_task',
+    ungranted_visible_tools=SIMPLE_TASK_UNGRANTED_VISIBLE,
     system_prompt=_simple_task_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',

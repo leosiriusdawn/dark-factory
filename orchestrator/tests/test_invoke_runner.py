@@ -19,9 +19,12 @@ from typing import Any, TypedDict
 from unittest.mock import patch
 
 import pytest
+from _agent_cli_guard import BACKEND_BINARIES
+from _agy_signin_fixture import provision_agy_signin
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
-from shared.cli_invoke import SubprocessResult, TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.process_cost import ProcessCostBasis
 from shared.sandbox import landlock
 from shared.testing_cli_runner import (
@@ -34,8 +37,14 @@ from shared.testing_cli_runner import (
 from shared.testing_sandbox import fake_sandbox_probes
 
 from orchestrator.agents import sandbox_dispatch
+from orchestrator.agents.agy_backend import (
+    USAGE_READ_TIMEOUT_SECS,
+    agy_argv,
+    agy_stdin,
+    agy_usage_argv,
+)
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS
+from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS as MIMO_READ_TIMEOUT_SECS
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.build_canon import session_bind_prefix
 
@@ -47,7 +56,8 @@ PLAIN_STDOUT = 'plain-text-output'
 MIMO_SESSION_LIST = json.dumps([{'id': 'ses-1'}])
 TIMEOUT_SECS = 30.0
 NON_CLAUDE_BACKENDS = ('codex', 'gemini', 'pi', 'zcode', 'mimo')
-SINGLE_SPAWN_BACKENDS = ('codex', 'gemini', 'pi', 'zcode')
+SINGLE_SPAWN_BACKENDS = ('codex', 'pi', 'zcode')
+AGY_SHUTDOWN_GRACE = 60
 ENV_OVERRIDE_BACKENDS = ('pi', 'zcode', 'mimo')
 CPU_NICE = 5
 MAX_NICE = 19
@@ -100,7 +110,7 @@ def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     for name in NON_CLAUDE_BACKENDS:
-        executable = bin_dir / name
+        executable = bin_dir / _binary(name)
         executable.write_text(_FAKE_CLI.format(interpreter=sys.executable))
         executable.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
@@ -111,6 +121,11 @@ def fake_clis(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     for name in OPERATOR_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
+
+
+def _binary(backend: str) -> str:
+    return BACKEND_BINARIES[backend]
 
 
 @pytest.fixture
@@ -174,7 +189,7 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
         for spawn in spy.spawns:
             assert spawn.kw['backend'] == backend
             assert spawn.kw['transcript'] is None
-            assert spawn.cmd[0] == backend
+            assert spawn.cmd[0] == _binary(backend)
             assert spawn.result == SubprocessResult(
                 stdout=stdout, stderr=FAKE_STDERR, returncode=rc,
                 duration_ms=spawn.result.duration_ms,
@@ -196,6 +211,21 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
         ]
 
     @pytest.mark.timeout(60)
+    async def test_agy_reads_its_quota_after_a_failed_run(
+        self, worktree: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _fake_answers(monkeypatch, stdout=PLAIN_STDOUT, rc=3)
+        spy = _SpyRunner()
+
+        await _invoke('gemini', worktree, spy)
+
+        assert [(s.cmd, s.kw['stdin_data'], s.kw['timeout_seconds']) for s in spy.spawns] == [
+            (agy_argv('model-x', None, TIMEOUT_SECS), agy_stdin('do step-1').encode(),
+             TIMEOUT_SECS + AGY_SHUTDOWN_GRACE),
+            (agy_usage_argv(), b'', USAGE_READ_TIMEOUT_SECS),
+        ]
+
+    @pytest.mark.timeout(60)
     async def test_mimo_runs_then_reads_its_session_store(
         self, worktree: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -206,8 +236,8 @@ class TestNonClaudeBackendsSpawnThroughTheRunner:
 
         assert [(s.cmd[1], s.kw['stdin_data'], s.kw['timeout_seconds']) for s in spy.spawns] == [
             ('run', b'do step-1', TIMEOUT_SECS),
-            ('session', b'', SESSION_READ_TIMEOUT_SECS),
-            ('export', b'', SESSION_READ_TIMEOUT_SECS),
+            ('session', b'', MIMO_READ_TIMEOUT_SECS),
+            ('export', b'', MIMO_READ_TIMEOUT_SECS),
         ]
 
 

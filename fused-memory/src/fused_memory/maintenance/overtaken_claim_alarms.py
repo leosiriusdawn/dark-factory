@@ -19,10 +19,10 @@ from types import MappingProxyType
 from typing import Any
 
 from fused_memory.config.schema import OvertakenClaimsConfig
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.maintenance.overtaken_claim_adjudicator import AdjudicatorIdentity
 from fused_memory.maintenance.overtaken_claim_calibration import KindStanding
 from fused_memory.maintenance.overtaken_claim_candidates import ClaimKind, ClaimVerdict
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 

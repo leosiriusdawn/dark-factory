@@ -182,9 +182,33 @@ _CODEC_LEFT = (
 )
 _RETARGETED_AFTER_4857 = [_STORE_RECORDS_MODULE, _CODEC_READERS_LEFT, _CODEC_LEFT]
 
+# Task 12041: re-pointed after task 14532 retired Terra; the task-record half is
+# operational ticket tkt_0RY9PR4C4SZG03FC7EJADNNKT8.
+_CODEX_CONFIGS = "orchestrator/src/orchestrator/evals/configs.py"
+_CODEX_ARMS = (
+    "plans/live-shadow-eval-prd.capability-manifest.yaml",
+    5384, "γ", "codex-arms-astra-sol-terra",
+    {"kind": "grep", "pattern": r"^CODEX_(SOL|ASTRA)_MODEL = 'gpt-6\.[0-9]+-(sol|astra)'",
+     "expect": "present", "paths": [_CODEX_CONFIGS]},
+)
+_REPOINTED_AFTER_SLATE_CHANGE = [_CODEX_ARMS]
+
+# Task 14783 (esc-12492-1): re-anchored after task 12492 retired the main-tip sweep
+# and its run_main_tip_sweep; the task-record half is operational ticket
+# tkt_0RYCASK4STCM3V0D29WH9EJ8RY.
+_VERIFY_MAIN_PROBE = "orchestrator/src/orchestrator/verify_main_probe.py"
+_PROBE_MODULE = (
+    "plans/review-all-s4-verify-run-context-and-runner-contract-prd.capability-manifest.yaml",
+    9156, "ξ", "probe-module",
+    {"kind": "grep", "pattern": "^async def verify_failure_is_preexisting_on_main",
+     "expect": "present", "paths": [_VERIFY_MAIN_PROBE]},
+)
+_REANCHORED_AFTER_SWEEP_RETIREMENT = [_PROBE_MODULE]
+
 _REPAIRED_DESCRIPTORS = [
     *_REANCHORED, *_RESYNCED_TO_TASK_RECORD, *_REPOINTED_AFTER_RENAME,
     *_WIDENED_TO_EVERY_RESTATEMENT, *_RETARGETED_AFTER_4857,
+    *_REPOINTED_AFTER_SLATE_CHANGE, *_REANCHORED_AFTER_SWEEP_RETIREMENT,
 ]
 
 _RETIRED_TO_MANUAL = [
@@ -292,13 +316,13 @@ def test_repaired_sidecar_carries_the_repaired_descriptor(
     )
 
 
-# Rows whose producer is done. The rest of _REANCHORED and _SUFFIX_GATE are left
-# out: their producers (5324, 6764) are pending, so their forward-looking gates
-# legitimately fail at HEAD.
+# Rows whose producer is done. The rest of _REANCHORED, _SUFFIX_GATE and
+# _PROBE_MODULE are left out: their producers (5324, 6764, 9156) are pending, so
+# their forward-looking gates legitimately fail at HEAD.
 _DONE_PRODUCER_HEADS = [
     r[:4] for r in [
         *_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME,
-        *_RETARGETED_AFTER_4857,
+        *_RETARGETED_AFTER_4857, *_REPOINTED_AFTER_SLATE_CHANGE,
     ]
 ]
 
@@ -551,4 +575,64 @@ def test_codec_left_gate_holds_where_the_readers_line_grep_cannot_see(
         f"task 9243's codec checks evaluate {outcomes} on a tree holding "
         f"{sorted(files)}; codec-left-the-service must hold the gate while "
         f"memory_service.py defines metadata_row_text and open once it does not."
+    )
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        pytest.param("CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.PASS, id="sol-only"),
+        pytest.param("CODEX_ASTRA_MODEL = 'gpt-6.3-astra'\n", CheckOutcome.PASS, id="astra-only"),
+        pytest.param("CODEX_TERRA_MODEL = 'gpt-6.1-terra'\n", CheckOutcome.FAIL, id="terra-only"),
+        pytest.param("# CODEX_SOL_MODEL = 'gpt-6.2-sol'\n", CheckOutcome.FAIL, id="comment-only"),
+    ],
+)
+def test_codex_arms_gate_follows_a_surviving_arm_constant(
+        tmp_path, sidecar_rows, source, expected):
+    """Either surviving gpt-6.x Codex arm constant delivers; the retired Terra arm
+    and a commented-out assignment do not."""
+    row = _sidecar_row(sidecar_rows, _CODEX_ARMS)
+    repo = committed_repo(tmp_path / "evals", {_CODEX_CONFIGS: source})
+
+    outcome = evaluate_row(row, repo_root=repo, ref="HEAD")
+    assert outcome is expected, (
+        f"task 5384's delivered_check evaluates {outcome.value} on a configs.py "
+        f"holding only {source!r}; it must follow a surviving Codex arm constant, "
+        f"not prose and not the retired Terra arm."
+    )
+
+
+@pytest.mark.parametrize(
+    "files,expected",
+    [
+        pytest.param(
+            {_VERIFY_MAIN_PROBE:
+                "async def verify_failure_is_preexisting_on_main(task_id):\n    return False\n"},
+            CheckOutcome.PASS, id="probe-moved",
+        ),
+        pytest.param(
+            {_VERIFY_MAIN_PROBE: "async def run_main_tip_sweep(project_root):\n    return None\n"},
+            CheckOutcome.FAIL, id="sweep-only",
+        ),
+        pytest.param(
+            {"orchestrator/src/orchestrator/verify.py":
+                "async def verify_failure_is_preexisting_on_main(task_id):\n    return False\n"},
+            CheckOutcome.FAIL, id="probe-still-in-verify",
+        ),
+    ],
+)
+def test_probe_module_gate_follows_the_surviving_probe_entry_point(
+        tmp_path, sidecar_rows, files, expected):
+    """9156's probe-module gate opens once verify_main_probe.py defines the
+    pre-existing-on-main probe; the retired run_main_tip_sweep and a probe still
+    left in verify.py do not deliver."""
+    row = _sidecar_row(sidecar_rows, _PROBE_MODULE)
+    repo = committed_repo(tmp_path / "orch", files)
+
+    outcome = evaluate_row(row, repo_root=repo, ref="HEAD")
+    assert outcome is expected, (
+        f"task 9156's probe-module delivered_check evaluates {outcome.value} on a "
+        f"tree holding only {sorted(files)}; it must follow "
+        f"verify_failure_is_preexisting_on_main in verify_main_probe.py, not the "
+        f"retired main-tip sweep and not an unmoved probe."
     )

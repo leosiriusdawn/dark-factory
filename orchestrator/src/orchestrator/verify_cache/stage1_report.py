@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -36,6 +36,7 @@ from orchestrator.verify_cache.defect_filing import (
 )
 from orchestrator.verify_cache.definition_graph import GraphBuildError
 from orchestrator.verify_cache.graph_parts import PartStoreError
+from orchestrator.verify_cache.keyed_pairs import report_directory
 from orchestrator.verify_cache.merge_verified_trees import (
     EventsUnreadable,
     MergeVerifies,
@@ -51,6 +52,7 @@ from orchestrator.verify_cache.observation_store import (
     usability,
 )
 from orchestrator.verify_cache.observed_pass import say
+from orchestrator.verify_cache.run_budget import RunBudget
 from orchestrator.verify_cache.source_model import RULE_VERSION
 from orchestrator.verify_cache.stage1.capstone_anchor import (
     AnchorAnswer,
@@ -60,6 +62,10 @@ from orchestrator.verify_cache.stage1.capstone_anchor import (
 from orchestrator.verify_cache.stage1.defects_table import (
     DefectsTableBuilder,
     DefectsTableRow,
+)
+from orchestrator.verify_cache.stage1.flagged_seconds import (
+    FLAGGED_SECONDS_DIRNAME,
+    FlaggedSecondsMemo,
 )
 from orchestrator.verify_cache.stage1.flags_table import (
     FlagsTableRow,
@@ -142,7 +148,8 @@ DEFAULT_KEYING = KeyingLimits(KEY_UNITS_PER_RUN_DEFAULT, LANDINGS_PER_RUN_DEFAUL
 class ReportInputs:
     """What one report run reads and where it files: the observed tree, its store and main checkout, the
     filer, the filing window, the time it runs at, the user's home for writing a child read's site, the runs.db
-    the merge verifies are read from, the ref of main the landings run up to, and the keying budgets."""
+    the merge verifies are read from, the ref of main the landings run up to, the keying budgets, and the time
+    budget after which the run starts no more work."""
 
     tree: Path
     store: ObservationStore | StoreMissing
@@ -154,6 +161,7 @@ class ReportInputs:
     runs_db: Path
     main_ref: str
     keying: KeyingLimits = DEFAULT_KEYING
+    budget: RunBudget = field(default_factory=RunBudget.unbounded)
 
 
 @dataclass(frozen=True)
@@ -271,7 +279,8 @@ def _read_tables(inputs: ReportInputs) -> tuple[StoreRead, Tables]:
         defects.add(module)
         gaps.add(module)
 
-    read = read_store(inputs.store, each_module)
+    memo = FlaggedSecondsMemo(report_directory(inputs.main_checkout) / FLAGGED_SECONDS_DIRNAME)
+    read = read_store(inputs.store, each_module, memo=memo, budget=inputs.budget)
     if not isinstance(read, ReadPasses):
         return read, Tables()
     return read, Tables(
@@ -287,7 +296,7 @@ async def _figures(inputs: ReportInputs, read: NoProducer | ReadPasses) -> Figur
     could not be read is INPUT_UNREADABLE. Every other read is a typed state inside the figures, so an OSError or
     a graph part store error reaching here is not about reading input: writing what the figures keep, say."""
     figure_inputs = FigureInputs(
-        inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref,
+        inputs.tree, inputs.main_checkout, inputs.runs_db, inputs.keying, inputs.now, inputs.main_ref, inputs.budget,
     )
     try:
         return await asyncio.to_thread(measure_figures, figure_inputs, read)
@@ -374,6 +383,7 @@ def render(report: Report) -> Iterator[str]:
     yield from _section('Table 3: fails only under observation', _flags_state(read), read, _from_every_pass)
     if isinstance(read, ReadPasses):
         yield from (_unknown_seconds_line(unknown) for unknown in read.unknown_seconds)
+        yield from (f'  flagged-seconds memo not kept: {reason}' for reason in read.memo_unkept)
     yield from (_flags_line(row) for row in report.tables.flags)
     yield from _section(
         'Failed unobserved too, in the newest observed pass (not filed)', _flags_state(read), read, _from_newest_pass,

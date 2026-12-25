@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.artifacts import TaskArtifacts
@@ -75,6 +75,7 @@ def _make(tmp_path: Path) -> _Fixture:
     briefing.build_architect_prompt = AsyncMock(return_value='ARCHITECT PROMPT')
     briefing.build_plan_schema_repair_prompt = AsyncMock(return_value='REPAIR PROMPT')
     briefing.build_replan_prompt = AsyncMock(return_value='REPLAN PROMPT')
+    briefing.build_plan_completion_prompt = AsyncMock(return_value='COMPLETION PROMPT')
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -178,13 +179,14 @@ class TestSchemaRepairDispatch:
         assert f.briefing.build_plan_schema_repair_prompt.await_args.args[0] is f.wf.task
 
     @pytest.mark.asyncio
-    async def test_unconfirmed_repair_is_routed_as_unfinalized(self, tmp_path: Path):
+    async def test_an_unconfirmed_repair_gets_one_completion_pass_then_stalls(self, tmp_path: Path):
         f, _ = await _drive_plan(tmp_path, lambda a: _record_steps(a, finalized_at=None))
 
+        assert f.invoke.await_count == 3
+        assert f.prompts[2] == 'COMPLETION PROMPT'
         f.handle_no_plan.assert_awaited_once()
-        assert f.handle_no_plan.await_args.args[0].startswith(
-            'Planning failed: plan not finalized',
-        )
+        assert f.handle_no_plan.await_args.args[0].startswith('Planning stalled')
+        assert f.handle_no_plan.await_args.kwargs['category'] == 'planning_stalled'
         assert '_finalized_at' not in f.artifacts.read_plan()
 
     @pytest.mark.asyncio

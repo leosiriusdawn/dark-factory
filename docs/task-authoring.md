@@ -107,6 +107,15 @@ interceptor gets no stamp: such a caller must apply
 A stamp naming another project also means the filing gets no follow-up
 parent edge (§3.5).
 
+**Refiling a misfiled task** is not a cross-project filing. fused-memory's
+`refile_task` (run through `/refile`) moves an existing task: it copies the
+text into the destination, re-points the dependents and cancels the source.
+The destination gets no provenance sentence and no `filed_from_project`. The
+two tasks are linked by `metadata.cross_repo_refile_of` on the destination and
+`metadata.refiled_as` on the source, each a `"<pid>:<id>"` ref
+(`shared/src/shared/task_refile.py`), and the source is cancelled with the
+`refiled` cancel kind (§9 "Retiring a task").
+
 ### `test_strategy` is closed — use `details`
 
 Decided, not deferred. The `tasks.test_strategy` column is Taskmaster
@@ -543,9 +552,11 @@ A **declared deliverable** can, so it is what the advisory is attributed on.
 The annotation is suppressed when your declared deliverables attest local
 work — meaning **both** of:
 
-- at least one entry across `metadata.files` or `metadata.files_to_modify`
-  is owned by the project you are filing into, **and**
-- **no** entry across those two keys is owned by a *different* project.
+- at least one declared deliverable path is owned by the project you are
+  filing into, **and**
+- **no** declared deliverable path is owned by a *different* project.
+
+Declare those paths in `metadata.files` (S10/OQ-9).
 
 `metadata.modules` is retired: it is not read here, and a new submission
 carrying it is rejected (see §8 Tier-A).
@@ -588,11 +599,7 @@ the cost of a genuinely recurring legitimate override stays low.
 None of this relaxes the rule above. A submission whose **`metadata.files`**
 mix local and foreign entries is still a hard reject — attribution is
 consulted only after that check has already passed, so a locally-owned entry
-can never buy a mixed `files` list past it. A foreign entry that the reject
-never classified (one in `metadata.files_to_modify` when `metadata.files` is
-also present and takes precedence) does not reject,
-but it *does* fail the second condition above, so such a submission keeps the
-annotation and the escalation rather than being silently suppressed.
+can never buy a mixed `files` list past it.
 
 ### 3.3 Delivered-check dependency gate (`metadata.delivered_checks`)
 
@@ -607,7 +614,16 @@ carrying this metadata against `main` and caches the result per
 very next tick with no operator action, since a new SHA prunes the stale
 cache entry.
 
-**Descriptor shape** (`shared.capability_manifest.DeliveredCheckMeta`; the
+`metadata.delivered_checks` is the executable copy: the gate reads nothing
+else, and a capability-manifest sidecar is the authored record it is synced
+from. A producer whose checks the stamper copied also carries
+`metadata.delivered_checks_stamp`
+(`shared/src/shared/delivered_check.py::DeliveredChecksStamp`), the base
+of that copy, with which the manifest re-sync tells a sidecar edit from a
+task-record repair
+(`fused-memory/src/fused_memory/server/manifest_resync.py`).
+
+**Descriptor shape** (`shared.delivered_check.DeliveredCheckMeta`; the
 per-kind fields are mutually exclusive and cross-validated):
 
 ```
@@ -636,6 +652,10 @@ per-kind fields are mutually exclusive and cross-validated):
   # any kind — the dated claim a world-claim check rests on; never part of
   # the verdict (see "Dated premises on world-claim checks" below)
   premise: {stated: str, as_of: "YYYY-MM-DD"},  # optional, any kind
+
+  # any kind — what the check asserts: a deliverable or a precondition
+  # (see "Producer and substrate checks" below)
+  role: "producer" | "substrate",  # optional, any kind; default producer
 }
 ```
 
@@ -646,6 +666,26 @@ listed entry must exist for `expect: "present"`, every one must be gone for
 `expect: "absent"`. `script` is the escape hatch for capabilities that can't
 be expressed as either, at the cost of running against the working checkout
 rather than a materialized `main` tree.
+
+**Producer and substrate checks**
+
+A check's `role` says what it asserts:
+
+- A **producer** check (the default) asserts something this task delivers.
+  It must fail at the authoring tree and pass once the producer lands. That
+  is the one rule the 2x2 below enforces.
+- A **substrate** check asserts a precondition the task relies on, never a
+  deliverable, so it is green by design. Its sidecar capability's verdict
+  must be `PASS`, and the schema enforces that
+  (`shared/src/shared/capability_manifest.py::ManifestCapability`). Declare
+  it `role: substrate`. The gate then requires it to be green at authoring
+  and rejects it as `substrate_not_green` when it is not. The stamper and the
+  manifest re-sync refuse to copy it, as they do every reject.
+
+At runtime both roles gate alike. A substrate check that fails at runtime
+held at authoring, so its failure is the precondition regressing; its
+escalation carries no `AUTHORING DIAGNOSIS`. The specimen is the reify
+clerk-seat refusal.
 
 **Non-vacuity: a delivered_check must FAIL when you write it**
 
@@ -658,7 +698,8 @@ decidable at authoring time with nothing but the manifest and git. The lint
 reads `main` — the ref the runtime gate reads
 (`shared/src/shared/delivered_check_polarity.py::GATE_REF`) — never the
 checkout's `HEAD`, which may sit on another branch; where `main` does not
-resolve, every check is reported `unevaluable` rather than judged:
+resolve, every check is reported `unevaluable` rather than judged. For
+producer checks:
 
 | | `expect: present` | `expect: absent` |
 |---|---|---|
@@ -676,7 +717,7 @@ unguarded. The opposite failure is worse — a check that can *never* go green
 blocks its dependent forever, and at runtime that is indistinguishable from a
 genuinely undelivered capability.
 
-**Reject codes** (all eight block; the `_self_referential` and `_comment_only`
+**Reject codes** (all nine block; the `_self_referential` and `_comment_only`
 entries are diagnostic refinements of `vacuous_present` for grep, not separate
 gates):
 
@@ -689,13 +730,16 @@ gates):
 | `filename_shaped` | `kind: grep`, `expect: present` pattern has zero content matches and either names a tracked **filename**, or is exactly the basename or stem of a file the task declares in `metadata.files` inside the check's `paths` (the file need not exist yet); a `paths` naming nothing but that declared file is the `filename_self_scoped` warn instead | task **3536**'s `test_workflow_merge_gating_strand` — authored before 3536 created that module, and a test module does not mention its own name, so `git grep` (which reads *contents*) could never see it. The rejection names the `kind: "path"` descriptor that says what was meant (see *Choosing a descriptor*) |
 | `shim_path` | a `kind: grep`, `expect: present` check whose `paths` names a `.py` file that rebinds `sys.modules[__name__]`: an alias shim, so the code it asserts lives elsewhere | task **5036** left `orchestrator/src/orchestrator/merge_queue.py`, `landing_evidence.py`, `merge_gates.py` and others as 12-line shims over `orchestrator/merge_lane/`, stranding checks of 2886, 2887, 4033, 4646–4648, 4651, 4652, 4830 and 5388 |
 | `removed_path` | an `expect: present` grep or path check naming a path a mainline (first-parent) commit deleted or moved away; the message names that commit | the move-shaped twin of `shim_path`: the path can never reappear unless someone re-creates it |
+| `substrate_not_green` | a `role: substrate` check does not hold at the authoring tree (the pattern or path it asserts present is missing, or the one it asserts absent is there) | a substrate check is green by design, so red at authoring means the precondition is absent (record the capability `FAIL`, or make it a producer check) or the descriptor is wrong |
 | `unevaluable_descriptor` | git cannot evaluate the descriptor at a ref that resolves: an ERE `git grep -E` rejects (`foo(`, `a{1,99999}`), or an absolute, `..` or bad-magic pathspec. The finding carries git's own error line | at runtime the check is `ERRORED` on every pass and holds its dependent forever; measured on git 2.43, each of these exits 128 once `main` resolves |
 
 **Warn codes** (reported, never blocking):
 
 | Code | What fired | Why it is not a reject |
 |---|---|---|
-| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch |
+| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch. Specimen: SCP task **1205**, whose whole-package pattern also matched a `def` another stream keeps |
+| `absent_overbroad_sibling` | every match of an `expect: absent` pattern outside the task's declared files is removed by another open task's own `expect: absent` check (it deletes the file, or retires the line) | the check goes green only after that task lands, which is an ordering the author may already have chosen. Add a dependency on the named task, or narrow `paths` |
+| `present_anchor_moved_by_sibling` | another open task's `kind: path`, `expect: absent` check deletes a path (or a directory above it) that this `expect: present` check is scoped to | if that task lands first the check can never go green, but it may land second. Re-path the check to where the code will live, or order the tasks. Specimen: reify's moved-file corrections |
 | `filename_self_scoped` | a `kind: grep`, `expect: present` pattern names a declared file and every `paths` entry IS that file, so the grep goes green only if the file names itself | true for a component or class that defines its own name, often false for a module or test file, and nothing at authoring time tells the two apart. Measured on SCP tasks 209, 448, 453, 470, 474 and 475; `consent_enums.py` is the shape where it fails. Prefer the symbol the producer defines, or `kind: "path"` |
 
 **The standing authoring preference.** Assert the **new** symbol positively
@@ -723,7 +767,10 @@ that genuinely re-creates a removed file scopes a grep to its parent directory.
 **Where it is enforced.** Every write that introduces or changes a
 delivered_check, through one gate
 (`fused-memory/src/fused_memory/middleware/delivered_check_polarity_gate.py`),
-with two deliberately different contracts:
+with two deliberately different contracts. Only `commit_planning` consults the
+`expect: absent` descriptors of the project's other non-terminal tasks, which
+the two sibling warn codes need (a sibling's `metadata.files` is not a delete
+declaration); the other entry points and the stamper judge without siblings.
 
 - **Live-agent writes REJECT**: the caller can fix the metadata and retry. A
   reject-tier finding returns `error_type: "DeliveredCheckPolarityViolation"`
@@ -758,6 +805,16 @@ with two deliberately different contracts:
   `manifest_stamping.sidecars[].errors`. Dropping
   degrades toward the safe direction (a dependent dispatched ungated, the
   pre-gate status quo) rather than the wedge (a dependent blocked forever).
+- **The capability-manifest re-sync** (the `resync_capability_manifests`
+  tool and its hourly sweep,
+  `fused-memory/src/fused_memory/server/manifest_resync.py`), which carries a
+  sidecar edit that has landed on `main` into its producer. It is
+  never-raising, like the stamper, and screens only the entries its write
+  introduces or changes. It **refuses** rather than rejects: a check that
+  fails the lint is dropped and named under the entry's `refused`, a
+  prescribed `kind: "path"` substitute is reported under `substitutions`, and
+  the rest of the write still lands. It never writes a `done` or `cancelled`
+  producer (reported `skipped: terminal`), and never writes a sidecar.
 
 **Fail closed on a verdict, fail open on infrastructure.** The validation is
 applied unconditionally, but "git could not answer" is never a verdict: an
@@ -799,7 +856,12 @@ only on `broken` (a done producer whose capability is nowhere on main),
 `vacuous_live_gate` (an open producer whose check already passes),
 `unwired_live_gate` (an open producer never stamped with its sound sidecar
 check) and an actionable stale path (a live producer, or a done one with open
-dependents; the rest are listed report-only); `superseded` — a correct
+dependents; the rest are listed report-only). A run that cannot list the
+git-tracked sidecars (a root that is not a checkout, or a git failure) also
+exits 1, with a `sidecar discovery failed` COVERAGE row reading `yes` and a
+detail line naming the root, so an
+unlistable sidecar corpus never reads as an empty one; the tasks.db half is
+still audited. `superseded` — a correct
 descriptor that later work legitimately undid — is reported and never
 actionable. Grep and path descriptors both get a disposition; a grep's
 supersession is read from the commits that changed its pattern's occurrences,
@@ -965,7 +1027,7 @@ carry a premise, whatever its `expect`. An undated check never warns.
   is never copied into `metadata.delivered_checks`, so it never warns.
   The check's verdict and its dependents' dispatch never change. Even a
   malformed stored premise is ignored for the verdict
-  (`shared/src/shared/capability_manifest.py::DeliveredCheckMeta.predicate_of`).
+  (`shared/src/shared/delivered_check.py::DeliveredCheckMeta.predicate_of`).
   A future `as_of` is never overdue.
 - **The remedy is the recheck.** Re-verify the stated claim, then re-date
   `as_of` on BOTH the sidecar and the task record. If the claim has rotted, fix
@@ -997,6 +1059,7 @@ carry a premise, whatever its `expect`. An undated check never warns.
 | `check_timeout_secs` | `120` | Per-check wall-clock timeout; a hung check maps to the same fail-safe outcome as a runner error |
 | `max_checks_per_tick` | `50` | Per-tick fan-out budget across all checked deps |
 | `max_record_fetches_per_tick` | `50` | Per-tick fetch budget for terminal dep records, which the delivered-check gate and the scheduled self-deploy hold read (`docs/deterministic-runner.md` §2). Lowering it slows the cold-cache warm-up after a restart; one slot per tick is kept for never-cached deps |
+| `record_revalidate_interval_secs` | `900` | Age in seconds at which a cached terminal dep record carrying `metadata.delivered_checks` is re-fetched, so an in-place correction of a done dep's check descriptor is seen within this interval; `0` re-fetches every tick |
 | `premise_recheck_after_days` | `14` | Age in days past which a check's `premise.as_of` is overdue and files one info escalation against the declaring task (see "Dated premises on world-claim checks"). Must be ≥ 1. Never changes a verdict |
 
 **Manual re-pend recipe:** exactly like the external-dep gate, a dependent
@@ -1176,13 +1239,24 @@ and it promotes every held follow-up at once (below), whichever of the
 three statuses the holder takes.
 
 **Promotion** removes a held task's holder edge and stamps
-`followup_hold.promoted {by, at, ref}` in one backend write
-(`followup_hold.py::promote`), then journals one
-`followup_promoted {task_id, by, ref}` event. The exception is a human
+`followup_hold.promoted {by, at, ref}`, then journals one
+`followup_promoted {task_id, by, ref}` event. Its closure is walked level by
+level, and each level's tasks land in one backend write
+(`followup_hold.py::promote`,
+`TaskBackendProtocol.drop_edges_with_metadata`); a task's event is journaled
+only after its write. The exception is a human
 `update_task` replacement. There, the caller's own write drops the edge, and
 the stamp follows as a second write under the same lock, only once that
 write has landed (`followup_hold.py::promote_after_update`). It never writes
-`metadata.pending_since`, so a promoted task keeps its wait age. The
+`metadata.pending_since`, so a promoted task keeps its wait age. Every
+follow-up hold event (`followup_held`, `followup_promoted`,
+`followup_promotion_deferred`, `followup_hold_backfilled`,
+`followup_holder_protected`) and a registered holder's `holder_protected`
+refusal (`models/reconciliation.py::LEDGER_EVENT_TYPES`)
+is a recorded row in the event buffer: it never counts toward
+`reconciliation.backlog_hard_limit`, never starts a reconciliation run and
+never reaches a stage, and it is swept with the drained rows once older than
+`EventBuffer.cleanup_drained`'s max age. The
 contract is `plans/follow-up-filing-shape-prd.md` §3 decision 14 and §4.3.
 Every promotion runs under the write lock of the held task's project. For a
 trigger in the same project that is the trigger's own lock; an external
@@ -1238,13 +1312,17 @@ citation (below) takes it after the trigger's lock is released:
   so the cancelled-dependency sweep finds no held dependents. The same call
   on a holder already at that status releases whatever is still held, so a
   release that stopped partway, or that a guard deferred in part, can be
-  finished. Measured on 2026-11-22, df's holder had 2,903 held follow-ups;
-  releasing that many on a test SQLite store held the project's write lock
-  for 22.6 s. It also journals one `followup_promoted` per task, which is
-  more than the default reconciliation backlog limit of 500
-  (`reconciliation.backlog_hard_limit`). Until reconciliation drains those
-  events, the project's backlog gate escalates writes while an orchestrator
-  is live, and refuses them otherwise.
+  finished. The release journals its `followup_promoted` events in one
+  buffer write (`TaskInterceptor.hold_emit_batch`, `EventBuffer.push_many`),
+  not through the event queue, so neither the queue nor the backlog grows
+  with it; if that write fails, each event falls back to the queue with a
+  WARNING. df's holder had 2,903 held follow-ups on 2026-11-22. Measured on
+  2026-12-17 (task 11406) on a test SQLite store, a `set_task_status` that
+  released 3,000 took 8.8 s and 10.5 s in two runs, against 109.4 s for the
+  code before it, on the same host under heavy load. The backlog grew by 1,
+  the holder's own `task_status_changed` event. Before, it grew by 3,001,
+  which the default limit of 500 (`reconciliation.backlog_hard_limit`)
+  refused.
 
 **When a promotion fails.** A promotion that another write set off runs
 after that write has landed, and its failure never fails the write: the
@@ -1602,6 +1680,18 @@ RC-2), which task 13053 covers. Name fix branches for the fix, never
 `task_kind` is a first-class `submit_task` parameter (`'normal'` default |
 `'deterministic'`), persisted to `metadata.task_kind`.
 
+**`update_task` holds the same invariants.** When a write's metadata delta
+touches a key the guard reads (`task_kind`, `before_done`, `always_escalates`,
+`milestone`, `recurrence`, `trigger_chain`, `x_finding_run`), the metadata the
+write would leave behind is judged, and the write is refused for every
+violation one of those touched keys causes; a violation the stored row already
+carried through keys the write leaves alone does not block it. The
+`before_done.script` existence and executable-bit check re-runs only when the
+delta touches `task_kind` or `before_done`, so a re-arm that rewrites only
+`milestone` never stats the script
+(`fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`,
+`GUARDED_METADATA_KEYS`, `SCRIPT_STAT_KEYS`).
+
 **`metadata.before_done`** — committed-script reference (set at
 `submit_task`):
 
@@ -1667,6 +1757,20 @@ environment variable names, matching `[A-Za-z_][A-Za-z0-9_]*`. A deploy
 (`target_unit` set) refuses any other key with a born-at-L2 `infra_issue`
 and does not run the script. The mechanism is
 `orchestrator/src/orchestrator/proc_supervision.py::RestartPlan`.
+
+A deploy whose `before_done.script` is `scripts/restart-fused-memory.sh`
+passes `--drain` in `args` and sets `timeout_secs` to at least the
+fused-memory lease max-age,
+`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`
+(`Tier.FUSED_MEMORY`, 7,800 s). On overrun the runner SIGKILLs the
+script's process group
+(`orchestrator/src/orchestrator/before_done_script.py::terminate_process_tree`).
+SIGKILL skips the script's exit-trap restart, so a deploy cut mid-drain
+leaves fused-memory drained and not restarted: no reconciliation cycle
+starts for any project until something else restarts it, and nothing
+escalates. Recover by hand with `scripts/restart-fused-memory.sh --now`. A default-path
+deploy cuts it at the 2,100 s recon-gate cap (OPERATIONS.md §"fused-memory
+drain restart (`--drain`)").
 
 **`metadata.always_escalates`** (`bool`, default `false`) — file a
 born-at-L2 escalation after the action completes (or immediately if no
@@ -2028,17 +2132,23 @@ verbatim in the escalation detail (an escalation is read by a human, never
 memory-ingested). `scripts/scan_provenance_note_log_leaks.py` is the
 read-only recurrence guard.
 
-A predicate is **read-only**, so resolving the escalation (`resume`)
-safely **re-runs** the check rather than trusting the resolution blindly —
+A predicate must be **safe to re-run**. It is either read-only, or an
+idempotent action whose re-run can do no harm: the orphaned-worktree reclaim
+removes worktrees as it checks, but it reclaims only what is still eligible
+and never deletes a branch (OPERATIONS.md §"Orphaned-worktree reclaim
+(04:00)", "The predicate acts", has the worked argument). An action that a
+second run could repeat, compound or undo does not belong in a predicate.
+That rule is why resolving the escalation (`resume`) safely **re-runs** the
+check rather than trusting the resolution blindly —
 it drives to `done`, re-files `milestone_check_failed`, or, for a gate
 declaring `recheck_secs`, re-arms (§6's `75` rows) from whatever the check
 reports this time. `kind='predicate'` **forbids**
 `before_done.target_unit` (no unit to verify — no systemd inspect /
-PID-verify on a read-only check) and forbids top-level
+PID-verify on a predicate) and forbids top-level
 `always_escalates=True` (predicate escalation is already conditional on a
 non-zero exit); the `submit_task` guard enforces both. A predicate never
-stamps `before_done_ran_at` / `before_done_verified_at` — re-running a
-read-only check on crash-resume is harmless.
+stamps `before_done_ran_at` / `before_done_verified_at` — by the rule above,
+re-running it on crash-resume is harmless.
 
 **Frozen-once delayed-anchor semantics:** for `mode='delayed'`, the
 scheduler stamps `milestone_deps_satisfied_at` in a per-tick sweep the
@@ -2204,18 +2314,21 @@ of scope"): a recurring chain of act-then-done deploys has no agreed
 semantics for what re-running the action means. A future ruling can lift the
 restriction; until one exists, the rejection *is* the contract.
 
-**Exemplar** — a daily staleness check, seed link (note: no `minted_from`):
+**Exemplar** — the daily orphaned-worktree reclaim, seed link (note: no
+`minted_from`). Its predicate acts as it checks, which §6's safe-to-re-run
+rule allows because the sweep is idempotent. Its chain is documented in
+OPERATIONS.md §"Orphaned-worktree reclaim (04:00)":
 
 ```
 {
   "task_kind": "deterministic",
-  "milestone": {"mode": "dated", "at": "2026-09-01T00:00:00+00:00"},
+  "milestone": {"mode": "dated", "at": "2027-01-01T04:00:00+00:00"},
   "before_done": {
     "kind": "predicate",
-    "script": "scripts/check_reify_closure_staleness.sh",
-    "timeout_secs": 120
+    "script": "scripts/reclaim-orphaned-worktrees-predicate.sh",
+    "timeout_secs": 900
   },
-  "recurrence": {"key": "reify-closure-staleness", "interval_secs": 86400}
+  "recurrence": {"key": "orphaned-worktree-reclaim", "interval_secs": 86400}
 }
 ```
 
@@ -2313,10 +2426,11 @@ effort/budget_usd/max_turns).
 **Role-name caveat:** keys must be the full dispatch role name from
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
-`resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer` and `module_tagger` are accepted by
+`resettled_adjudicator` and `blocker_severity_checker` are also pinnable full
+dispatch names, though they are outside `ROLES`. `reviewer` and `module_tagger` are accepted by
 the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
-dispatch identities outside it such as `resettled_adjudicator`,
+dispatch identities outside it such as `resettled_adjudicator` and
+`blocker_severity_checker`,
 `ModelsConfig`'s collapsed key `reviewer`, and the retired names in
 `shared.task_metadata.RETIRED_ROLE_NAMES`) but are accepted-but-**inert**
 as override keys — the resolver's layer-1 reader keys strictly on the
@@ -2329,7 +2443,7 @@ The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
 merger, steward, module_tagger, deep_reviewer, judge, simple_task,
-resettled_adjudicator
+leaf_owner, resettled_adjudicator, blocker_severity_checker
 ```
 
 Of these, `reviewer` is the accepted-but-inert collapsed config key, and
@@ -2366,55 +2480,119 @@ grep 'task_metadata.schema_warning' | grep -v code=unknown_key
 
 ### Tier-A: blessed keys
 
-A frozenset of load-bearing conventional metadata keys — already relied on
-by real writers (orchestrator, curator, `DeterministicRunner`, escalation
-flows) — is exempted from the `unknown_key` scan even though these are not
-(yet) typed `TaskMetadata` fields. This is `_BLESSED_METADATA_KEYS` in
-`shared/src/shared/task_metadata.py`:
+A frozenset of load-bearing conventional metadata keys is exempted from the
+`unknown_key` scan even though these are not (yet) typed `TaskMetadata`
+fields. The default ground for blessing a key is that real writers
+(orchestrator, curator, `DeterministicRunner`, escalation flows) already rely
+on it; a Meaning cell names the ground only where it differs. This is
+`_BLESSED_METADATA_KEYS` in `shared/src/shared/task_metadata.py`, one row per
+key. "authors" in the Writer column means a prose convention with no code
+writer, and "none in code" means no code reads the key. The point-in-time
+census behind a blessing is in commit history, not here:
+`git log -S"'<key>'" -- shared/src/shared/task_metadata.py` finds the
+blessing commit. For a key the frozenset spells by a constant (an upper-case
+entry such as `PURE_GATE_FROM_KEY`), search for the constant's name instead:
+`git log -S PURE_GATE_FROM_KEY -- shared/src/shared/task_metadata.py`. The
+figures the frozenset's comments carried until task 9244 are in its
+`refactor(9244)` commit, which `-S` does not surface for every key;
+`git log --grep='refactor(9244)' -- shared/src/shared/task_metadata.py` finds
+it.
 
-<!-- tier-a-blessed-keys-mirror:begin -->
-```
-source, modules, spawn_context, complexity, execution_path, force_full_path,
-branch_base_sha, _causation_id, dry_run_proposals, reblock_guard,
-agent_id, escalation_id, suggestion_hash, prd_path, prd_task_label,
-user_observable_signal, consumer_ref, substrate_confirmed,
-human_decomposed, grammar_confirmed, invariants, optimistic_path,
-capability_manifest, curator_action, curator_justification, combined_at,
-dedupe_skipped, gate_escalated_at, gate_escalated_preconditions,
-before_done_ran_at, before_done_verified_at,
-before_done_verified_pid, files_tagged_at,
-source_finding_id, stage1_finding_id, origin_finding_id,
-related_memory_ids, related_tasks, spawned_from, program, program_stream,
-stream, cross_repo, cross_repo_project, human_curator_gate,
-human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
-merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
-pending_since_backfilled, claimant_exception, audit_trail_rotation,
-plan_text_fp, plan_authored_at, premise_correction,
-main_health_signature, ptodo_fingerprints, superseded_by,
-cancel_dispositions, cancel_reason, trigger_chain, predicate_recheck,
-predicate_verdict, filed_from_project, review_suggestions_not_filed,
-merge_carrier_hold
-```
-<!-- tier-a-blessed-keys-mirror:end -->
+<!-- tier-a-blessed-keys-table:begin -->
 
-This listing is **machine-checked** against the live frozenset by
-`tests/scripts/test_task_authoring_blessed_keys_drift.py` (task 3780), which
-anchors on the `tier-a-blessed-keys-mirror` markers above — so keep edits
-inside them, and expect a red suite rather than silent drift if a blessing
-lands here but not in code (or vice versa). Before that guard existed this
-copy was hand-maintained prose: task 4372 had to mirror two keys across in a
-separate follow-up commit, and the frozenset's own header comment sat stale
-across two blessings.
+| Key | Writer | Reader | Meaning |
+|---|---|---|---|
+| `_causation_id` | reconciliation stage filings, e.g. `fused-memory/src/fused_memory/reconciliation/policies/briefing_refresh.py::queue_briefing_refresh_tasks` | `fused-memory/src/fused_memory/middleware/cross_project_provenance.py`, `fused-memory/src/fused_memory/middleware/task_creation_journal.py::CreationAttribution.from_submission` | The id of the reconciliation run whose stage filed the task; it decides the origin project of a cross-project filing (§1). |
+| `agent_id` | authors and stage filers (write-tagging convention, §1) | none in code | The agent that filed the task. |
+| `audit_trail_rotation` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._with_bounded_audit_trail` | the same, through `fused-memory/src/fused_memory/recon_state/audit_trail_rotation.py` | The rotation rollup of a long-running audit-trail task (§10). |
+| `before_done_ran_at` | `DeterministicRunner` (`orchestrator/src/orchestrator/deterministic_runner.py`), `orchestrator/src/orchestrator/harness.py::Harness._action_teardown_and_set_status` | `DeterministicRunner`, `orchestrator/src/orchestrator/harness.py::_deterministic_deploy_stranded` | Runner stamp: when the `before_done` action ran, so a crash-resume does not run it twice (§5). |
+| `before_done_verified_at` | `orchestrator/src/orchestrator/deterministic_runner.py::DeterministicRunner._writeback_deploy_success` | `DeterministicRunner`, `orchestrator/src/orchestrator/harness.py::_deterministic_deploy_stranded` | Runner stamp: when a deploy's restart was verified (§5). |
+| `before_done_verified_pid` | `orchestrator/src/orchestrator/deterministic_runner.py::DeterministicRunner._writeback_deploy_success` | `DeterministicRunner` (crash-resume) | Runner stamp: the PID the verified deploy recorded, carried into `done_provenance` on a crash-resume (§5). |
+| `branch_base_sha` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._write_branch_base_sha`, `scripts/restamp_degenerate_branch_bases.py` | the already-landed gates (`orchestrator/src/orchestrator/harness.py::Harness._already_landed_dispatch_gate`, `orchestrator/src/orchestrator/merge_lane/landing_evidence.py`), `escalation/src/escalation/git_authority.py` | The commit the task's branch was cut from. |
+| `cancel_dispositions` | the cancel gate (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py`) | the residue backstop, `get_cancel_children`, `/review` phase 3 | A child's per-parent cancel disposition records; also a `SLICES` row (below). |
+| `cancel_reason` | the status write that enters `cancelled` (`fused-memory/src/fused_memory/middleware/cancel_reason_gate.py`), `scripts/migrate_cancel_reasons.py` | the `cancel_reason_write_authority` check in `fused-memory/src/fused_memory/backends/sqlite_task_backend.py` | Why a task was cancelled (§9 "Retiring a task"); also a `SLICES` row (below). |
+| `capability_manifest` | authors (an older PRD decompose convention) | none in code | The path of a PRD's capability manifest. Current sidecars are derived from `prd_path` by `shared/src/shared/capability_manifest.py::sidecar_path`. |
+| `claimant_exception` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition` | `shared/src/shared/task_claimant.py::ledger_covers_claimant` | Ledger entry for a terminal write that honoured an explicit claimant (shape below). |
+| `combined_at` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | When the automated task curator combined another task into this one. |
+| `complexity` | authors; `fused-memory/src/fused_memory/middleware/curator_complexity_hint.py::with_complexity_hint` | `orchestrator/src/orchestrator/simple_task_gate.py::is_declared_simple_task`, `orchestrator/src/orchestrator/routing.py` | `"simple"` routes the task to the single-agent fast path (§4). |
+| `consumer_ref` | `/prd` decompose (`skills/prd/references/decompose-mode.md`) | none in code | The downstream task or user surface that consumes the leaf. |
+| `cross_repo` | the fused-memory submit path (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._attach_cross_repo_marker`), when the task's `metadata.files` are all owned by one other registered project and the filer is registered | the dispatch-time admission gate (`orchestrator/src/orchestrator/cross_repo_gate.py`), which blocks the task before any agent spins up, and the pre-merge narrowing gate (`orchestrator/src/orchestrator/merge_lane/gates.py::is_cross_repo_task`) | Marks a cross-repo deliverable (§3.2.1). |
+| `cross_repo_project` | the same as `cross_repo` | `orchestrator/src/orchestrator/cross_repo_gate.py` | The project that owns a cross-repo task's files (§3.2.1). |
+| `cross_repo_refile_of` | the refile saga, on a created destination (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_destination`) and on an adopted one (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_adopted`) | `fused-memory/src/fused_memory/middleware/task_refile.py::TaskRefile._destination` (finds an earlier refile's destination, and refuses to adopt a task that names another source), `fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._verify` (no source write until the destination reads back with it), and PRD lineage (`shared/src/shared/prd_attribution_core.py::parse_link` via `LinkField.CROSS_REPO_REFILE_OF`, which classifies the cross-project ref as an unresolvable `cross_project_link`) | On a refiled task's destination: the `"<pid>:<id>"` ref of the source it was refiled from (§1 "Refiling a misfiled task"). |
+| `curator_action` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | `scripts/audit_combine_gate_marker_loss.py` | The automated task curator's verdict on the task. Not the human curator of the `human_curator_*` keys: the prefixes keep the two actors apart. |
+| `curator_justification` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | The automated task curator's stated reason for its verdict. |
+| `dedupe_skipped` | the task curator (`fused-memory/src/fused_memory/middleware/curation_deferral.py::dedupe_skipped_marker`) | the re-dedupe sweep; follow-up packing (`fused-memory/src/fused_memory/middleware/pack_sweep.py`) | `{reason, at}`: a create no curator verdict judged, or one judged over a pool every corpus stream refused to read (`corpus-refused: <streams>`). The re-dedupe sweep key. |
+| `dry_run_proposals` | `orchestrator/src/orchestrator/dry_run_unblock.py::run_dry_run_unblock` | `orchestrator/src/orchestrator/b3_gate.py`, `orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_prior_proposal` | The dry-run unblock proposals recorded for a blocked task. |
+| `escalation_id` | follow-up and suggestion filers; `submit_task` derives it for a follow-up bundle (`followup_items`, below) | `fused-memory/src/fused_memory/middleware/r4_idempotency.py::check_r4`, `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` | The escalation a filing answers; with `suggestion_hash`, the R4 idempotency key. |
+| `execution_class` | recon-stage filers and authors | the fused-memory submit-boundary guards (below) | Routes `operational` and `decision` work to a human (§4). Blessed, not typed (below). |
+| `execution_path` | authors | `shared/src/shared/execution_path.py::declared_execution_path` | `"leaf_owner"` gives the task to one leaf-owner session (§4). |
+| `filed_from_project` | follow-up filers; the `submit_task` boundary | `shared/src/shared/filing_origin.py::filed_from_project` | The project a filing came from (§1, §3.5). |
+| `files_tagged_at` | none (retired 2026-08 with the module tagger, task 4523) | `scripts/census_tagger_debris.py` | When the module tagger stamped the task. Blessed for historical carriers. |
+| `force_full_path` | authors; `orchestrator/src/orchestrator/harness.py::Harness._dispatch_auto_eval_redo` | `orchestrator/src/orchestrator/execution_path.py::_has_runtime_veto` | `true` forces the full architect path (§4). |
+| `gate_escalated_at` | `DeterministicRunner` | `DeterministicRunner` | Runner stamp: when a pure gate escalated (§5). |
+| `gate_escalated_preconditions` | `DeterministicRunner`, through `orchestrator/src/orchestrator/gate_preconditions.py` | `orchestrator/src/orchestrator/gate_preconditions.py` | Runner stamp: what a pure gate waited on when it escalated (shape below). |
+| `grammar_confirmed` | `/prd` decompose, as the reify overlay's substrate-confirmed flag (`skills/prd/references/project-overlay.md`) | none in code | The substrate the leaf builds on is confirmed to exist. |
+| `human_curator_adjudicated_at` | the human curator, through `update_task` | `DeterministicRunner`'s pure-gate resume guard | ISO-8601 proof that the content review happened (contract below). |
+| `human_curator_gate` | authors of a pure gate | `DeterministicRunner`'s pure-gate resume guard; the `shared/src/shared/task_metadata.py` cross-field validator | Marks a pure gate that only a human's content adjudication can close (contract below). |
+| `human_decomposed` | `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._submit_task_planning_mode`, on every planning-mode birth | `fused-memory/src/fused_memory/middleware/followup_hold.py` | The task was born in a planning-mode batch (§3.4). |
+| `invariants` | authors (prose convention) | none in code | The design invariants (`docs/legibility/design-invariants.md`) the task touches. Tier-B canonical for `inv`. |
+| `last_blocked_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mark_blocked` | `orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_prior_proposal` | When the task last blocked; the briefing's stale-briefing check. |
+| `main_health_signature` | `orchestrator/src/orchestrator/main_health_fix_owner.py` | the same, through `find_tasks_by_metadata` | The sha-independent main-break signature a fix-main task owns; its dedupe key. |
+| `merge_carrier_hold` | an operator or skill, through `update_task`; `Scheduler.mark_done` resets it | `orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task` | Literal `true` keeps the abandoned merge-deferred sweep off a hand-parked carrier (below). |
+| `merge_first_enqueued_at` | none since task 2172 moved the stamp to `RetryLedger.merge_first_enqueued_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_first_merge_enqueue`, a legacy fast path that adopts a numeric value | When the task first entered the merge queue. Blessed for historical carriers. |
+| `merge_lane` | `orchestrator/src/orchestrator/main_health_fix_owner.py::build_main_fix_task_arguments`, `orchestrator/src/orchestrator/offline_lane_filing.py`, the operator tool `escalation/src/escalation/server.py::merge_relane` | `orchestrator/src/orchestrator/merge_lane/worker.py::lane_for_task_metadata`, `escalation/src/escalation/merge_lane_resolution.py::resolve_merge_lane` | The merge-queue priority lane, `normal` or `high` (below). Blessed for being load-bearing and stable, not for corpus volume. |
+| `merge_phase_liveness` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_merge_phase_entered`, cleared by `::_clear_merge_phase_entered` | none in code | `{entered_at}`, stamped at merge entry. Stays blessed for historical carriers once task 9614 retires the writer. |
+| `modules` | none (retired 2026-08) | `orchestrator/src/orchestrator/cli.py` (task listing), `scripts/mint_hard_v2_fixtures.py` | Historical carriers only; rejected on new submissions (below). |
+| `optimistic_path` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_optimistic_path` | `orchestrator/src/orchestrator/auto_eval_trigger.py::optimistic_block` | Which optimistic shortcut the run took (`simple_task`, `revalidation_skip`, `leaf_owner`), for the auto-eval trigger. |
+| `origin_finding_id` | authors (LLM prose convention) | none in code | The retired alias of `source_finding_id`, kept blessed for its landed carriers. Corpus dominance, `esc-3796-1` (below). |
+| `pending_since` | `fused-memory/src/fused_memory/backends/sqlite_task_backend.py::stamp_pending_since` | `orchestrator/src/orchestrator/pending_age.py::read_pending_age` | Machine-authored: when the task last landed in `pending`. Stripped from caller writes (below). |
+| `pending_since_backfilled` | the task-store back-fills (`fused-memory/src/fused_memory/backends/sqlite_task_backend.py`) | the dashboard task views | Machine-authored: marks a row a back-fill anchored from `updated_at` (below). |
+| `plan_authored_at` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mirror_plan_text_fp` | `fused-memory/src/fused_memory/middleware/amendment_advisory.py::amendment_advisory`, `fused-memory/src/fused_memory/middleware/pack_sweep.py` | When the task's plan was authored. |
+| `plan_text_fp` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._mirror_plan_text_fp` | `fused-memory/src/fused_memory/middleware/amendment_advisory.py::amendment_advisory` | Fingerprint of the task text the plan was authored against (§9 "Amending a planned task's text"). |
+| `prd_path` | `/prd` decompose and other PRD-bound filers | `fused-memory/src/fused_memory/server/manifest_stamping.py`, `fused-memory/src/fused_memory/server/manifest_resync.py`, `fused-memory/src/fused_memory/middleware/followup_hold.py` | The PRD the task belongs to; its capability-manifest sidecar is derived from it. Tier-B canonical. |
+| `prd_task_label` | `/prd` decompose | `fused-memory/src/fused_memory/server/manifest_stamping.py`, `fused-memory/src/fused_memory/server/manifest_resync.py` | The task's label in its PRD's decomposition plan, byte-for-byte the sidecar's `label`. Tier-B canonical. |
+| `predicate_recheck` | `orchestrator/src/orchestrator/predicate_recheck.py` | the same | Runner stamp: a predicate's re-arm streak (below, §6). |
+| `predicate_verdict` | `orchestrator/src/orchestrator/predicate_recheck.py` | `orchestrator/src/orchestrator/review_due.py` | Runner stamp: a predicate's parsed JSON payload (below, §6). |
+| `premise_correction` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._write_back_premise_corrections`, through `Scheduler.amend_task_text` | `orchestrator/src/orchestrator/premise_correction.py::amendment_for` | The plan-time premise corrections written back to the task text; the write-back's idempotency record. |
+| `program` | authors (prose convention) | none in code | The multi-task program the task belongs to. |
+| `program_stream` | authors (prose convention) | none in code | The program workstream the task belongs to. |
+| `ptodo_fingerprints` | `orchestrator/src/orchestrator/ptodo_liveness_sweep.py` | the same, through `find_tasks_by_metadata` | The PTODO findings a healing task carries; its dedupe key. |
+| `pure_gate_from` | `shared/src/shared/pure_gate_provenance.py::pure_gate_stamped` | `fused-memory/src/fused_memory/middleware/operational_routing_guard.py` | Machine-written: which conversion rewrote a submission into a pure gate (below). |
+| `reblock_guard` | `orchestrator/src/orchestrator/harness.py::Harness._check_reblock_guard` | the same | `{count, signature}` of repeated same-signature re-blocks; past the threshold the blocked-to-pending flip is withheld. |
+| `recurrence` | authors; successors by `fused-memory/src/fused_memory/middleware/recurrence_mint.py` | `DeterministicRunner`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`, `shared/src/shared/recurrence_chains.py::recurrence_key` | A recurring chain's spec (§6.1); also a `SLICES` row (below). |
+| `refiled_as` | the refile saga (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._stamp_source`) | the same saga, on a re-run | On a refiled source: the `"<pid>:<id>"` ref of its destination (§1 "Refiling a misfiled task"). |
+| `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
+| `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
+| `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
+| `source` | every filer (`agent-followup`, `prd-decomposition`, `review-all`, ...) | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup` | The channel the task was filed through. |
+| `source_finding_id` | authors (LLM prose convention) | none in code | The finding the task was spawned from. Tier-B canonical; corpus dominance, `esc-3796-1` (below). |
+| `spawn_context` | follow-up and sweep filers, e.g. `orchestrator/src/orchestrator/review_suggestions/curator_intake.py`, `orchestrator/src/orchestrator/flake_ledger.py` | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._build_candidate` | What spawned the filing (`agent_followup`, `review_suggestions`, ...). |
+| `spawned_from` | follow-up filers; redo and host-half successors | `fused-memory/src/fused_memory/middleware/followup_parent.py::with_unfinished_parent_edge`, `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` | The task the filing was spawned from (§3.5). |
+| `stage1_finding_id` | authors (LLM prose convention) | none in code | The Stage-1 finding specifically, not an alias (Tier-B below). Corpus dominance, `esc-3796-1`. |
+| `stream` | authors (prose convention) | none in code | The workstream the task belongs to. |
+| `substrate_confirmed` | `/prd` decompose, as the default substrate-confirmed flag | none in code | The substrate the leaf builds on is confirmed to exist. |
+| `suggestion_hash` | follow-up and suggestion filers; `submit_task` derives it for a follow-up bundle (`followup_items`, below) | `fused-memory/src/fused_memory/middleware/r4_idempotency.py::check_r4`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._check_escalation_idempotency` | The filed suggestion's identity; with `escalation_id`, the R4 idempotency key. |
+| `superseded_by` | the cancel gate (`fused-memory/src/fused_memory/middleware/cancel_children_gate.py`) | the residue backstop, `get_cancel_children`, `/review` phase 3 | A cancelled parent's superseders (below). Tier-B canonical. |
+| `trigger_chain` | authors (`skills/_shared/filing-the-trigger-chain.md`) | the submit guards (`fused-memory/src/fused_memory/middleware/trigger_chain_guard.py`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`) | A completion-driven trigger-chain record; also a `SLICES` row (both below). |
+| `user_observable_signal` | `/prd` decompose (`skills/prd/references/gates.md`) | none in code | The leaf's user-observable signal of delivery. |
 
-`recurrence` (§6.1), `cancel_dispositions`, `cancel_reason` (§9) and
-`trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are unusual for Tier-A
-entries: each is *also* a registered submodel, so each is doubly exempt from
-the `unknown_key` scan (a registered key is already in `known_fields`). The
-blessing is deliberate belt-and-braces — it keeps the key suppressed if the
-registration is ever moved or made lazy, and it is what makes
+<!-- tier-a-blessed-keys-table:end -->
+
+`tests/scripts/test_task_authoring_blessed_keys_drift.py` (task 3780) pins
+this table's Key column to `_BLESSED_METADATA_KEYS`, so keep edits inside the
+`tier-a-blessed-keys-table` markers, with exactly one backticked key in each
+Key cell. The Writer, Reader and Meaning cells are not machine-checked.
+
+Blessed keys are normally disjoint from typed `TaskMetadata` fields and
+`shared/src/shared/task_metadata.py::SLICES` rows, which already suppress
+`unknown_key`. `recurrence` (§6.1), `cancel_dispositions`, `cancel_reason`
+(§9) and `trigger_chain` (`plans/completion-driven-triggers-prd.md` C2) are
+the four deliberate overlaps: each is *also* a `SLICES` row, so each is doubly
+exempt. The blessing is deliberate belt-and-braces. It keeps the key
+suppressed if its `SLICES` row is ever removed, and it is what makes
 `fused-memory/scripts/migrate_task_metadata_to_x_namespace.py` refuse to
-`x_`-namespace it, which for a submodel-backed key with live readers is the
-correct refusal. Every other key in this list is unregistered.
+`x_`-namespace it, which for a slice-backed key with live readers is the
+correct refusal.
 
 Three of the entries belong to the completion-driven trigger chain
 (`plans/completion-driven-triggers-prd.md` C1/C2;
@@ -2493,7 +2671,10 @@ project's store, where a bare id names a different task.
 task"); its shapes live in `shared/src/shared/cancel_dispositions.py`
 (`CancelReason`, `CancelReasonRecord`). Its writer is the status write that
 enters `cancelled`, plus `scripts/migrate_cancel_reasons.py`, which stamps
-the `legacy` kind on cancelled rows filed before the gate. A stored
+the `legacy` kind on cancelled rows filed before the gate through the
+`stamp_legacy_cancel_reason` seam. `update_task` and `submit_task` refuse any
+add, alter or removal with `cancel_reason_write_authority`; an unchanged echo
+of the stored value passes (task 14074). A stored
 `cancel_reason` that is not a record (pre-gate free text, or any other value,
 kept as its JSON) moves aside in the write that stamps a record, whether the
 migration's or a later cancel's: to `x_cancel_reason`, or, when that already
@@ -2541,9 +2722,9 @@ keys: steward and review-cycle filings, and pre-bundle singles, which
 `legacy_item` reads as one item. `merge_items` is the one union every later
 writer uses. The architect briefing renders the list numbered, and in v1 only
 architect and implementer filers bundle (`plans/follow-up-filing-shape-prd.md`
-§4.1 and §3 decisions 1 and 3–5). As for `shared.defects`, the registration is
-an import side effect of `shared.followup_items`, so a process that never
-imports it would census the key as `unknown_key`.
+§4.1 and §3 decisions 1 and 3–5). The key is a row of
+`shared/src/shared/task_metadata.py::SLICES`, so every process that parses
+metadata validates it.
 
 `followup_holder` and `followup_hold` are the follow-up holder's marker and a
 held task's record (§3.4). Both are registered submodels
@@ -2578,10 +2759,9 @@ and is a pure LLM prose convention. It was blessed by `esc-3796-1`
 (2026-08-17) on corpus-dominance grounds instead, because leaving the
 dominant spellings unblessed is what manufactures the census noise the scan
 exists to surface. The per-key census behind that ruling is a point-in-time
-measurement rather than an invariant, so it is transcribed in one place only
-— the comment beside the entries in `shared/src/shared/task_metadata.py` —
-and cited by id everywhere else. See Tier-B below for which spelling to use
-in new writes.
+measurement rather than an invariant, so it lives in commit history (see the
+table's preamble) and is cited by id everywhere else. See Tier-B below for
+which spelling to use in new writes.
 
 Where the id trio names **which finding** a task was spawned from,
 `related_memory_ids` is the **memory-ids half** of that same family, naming
@@ -2608,8 +2788,9 @@ dominant key manufactures the census noise the scan exists to surface.
   `metadata.files` with FILE paths, or `[]` to defer to the architect.
 - `update_task` and `commit_planning` stay tolerant, so existing carriers can
   be re-written whole.
-- Lock derivation and the §3.2.1 attestation read `files` /
-  `files_to_modify` only.
+- Lock derivation and the §3.2.1 attestation do not read `modules`.
+  Declare scope in `metadata.files` only (S10/OQ-9,
+  `plans/review-all-s10-task-write-contract-metadata-modes-success-signal-and-registry-prd.md`).
 - Quoting the key in prose, or nesting it under an `x_` key, never trips the
   guard, which is why there is no bypass flag.
 - Retained readers: the `orchestrator/src/orchestrator/cli.py` task listing
@@ -2619,13 +2800,6 @@ dominant key manufactures the census noise the scan exists to surface.
 
 See `plans/metadata-modules-retirement-prd.md`; run evidence is in
 `plans/metadata-modules-migration-run.md`.
-
-`cross_repo` + `cross_repo_project` are the cross-repo deliverable marker
-(§3.2.1): auto-set by the fused-memory submit path when a task's
-`metadata.files` are all owned by one other registered project (and the
-filer is itself registered), and read by **both** the orchestrator's
-dispatch-time cross-repo admission gate (which blocks the task before any
-agent spins up) and its pre-merge narrowing gate.
 
 `execution_class` is blessed on the standard "already relied on by real
 writers" criterion — unlike the finding-provenance trio, which is the
@@ -2638,10 +2812,9 @@ by `execution_class_guard`, `operational_routing_guard` (which coerces
 
 It is deliberately **not** a typed field, even though `EXECUTION_CLASSES` in
 `recon_self_model` looks like a closed vocabulary — a reader who assumes
-otherwise will re-litigate this. Two reasons, both recorded beside the
-frozenset entry (which also carries the point-in-time census, per the
-one-place rule): its validity rule is conditional on recon-stage **caller
-identity**, which no pydantic field validator can express, so validation
+otherwise will re-litigate this. Two reasons: its validity rule is
+conditional on recon-stage **caller identity**, which no pydantic field
+validator can express, so validation
 correctly lives in the boundary guard; and the vocabulary is not closed in the
 data, so a `Literal` would raise on every metadata write to the landed tasks
 carrying an out-of-vocabulary value. Note also that `EXECUTION_CLASSES` is not
@@ -2671,8 +2844,7 @@ task's *metadata* is silently normalised to `'normal'` by
 parameter rejects an unknown value loudly instead (see its docstring in
 `escalation/src/escalation/server.py::merge_request` for that contract). The
 asymmetry is deliberate; the reason for it is stated once, in
-`escalation/src/escalation/merge_lane_resolution.py`, under the same one-place
-rule this section applies to the carrier census below.
+`escalation/src/escalation/merge_lane_resolution.py`.
 
 The lane is decided once, at enqueue. Editing `metadata.merge_lane` on a task
 whose request is already queued moves nothing (task 5246). An operator moves a
@@ -2689,11 +2861,14 @@ failed one shows up and can be repeated by hand.
 (task 1689) — its three machine writers are all of that shape, and its fourth
 writer, the operator's `merge_relane`, is meant for the same class. Routine work
 declaring itself urgent starves the normal lane, which is the failure the
-reservation exists to prevent. The carrier census and the reason this key was
-blessed rather than typed are recorded beside the frozenset entry in
-`shared/src/shared/task_metadata.py`, per the one-place rule.
+reservation exists to prevent. The key is blessed rather than typed as
+`Literal['normal', 'high']`, on the `execution_class` precedent in "Promoting a
+convention" below: a `Literal` would refuse every metadata write to a carrier
+holding any other value, and the caller-intent typo it would catch is refused
+where it is made, by `merge_request`'s `lane` argument. Its carrier census is
+in commit history (see the table's preamble).
 
-`pending_since` and `pending_since_backfilled` are the list's only
+`pending_since` and `pending_since_backfilled` are the table's only
 **machine-authored** entries: blessed so the schema recognises them on
 **read**, but **silently stripped from any caller-supplied metadata on
 write**. Do not set either one when filing or updating a task — a value you
@@ -2723,15 +2898,6 @@ whole-blob writers, `update_task(metadata_mode='replace')` and
 replace left anchorless before task 13268 are re-anchored from `updated_at`
 once, by the v6 -> v7 back-fill at each store's next connection-open, and
 carry `pending_since_backfilled`.
-
-Two unrelated curators appear in this list, and the prefixes keep them
-apart: `curator_action` / `curator_justification` / `combined_at` are
-written by the **automated task curator**'s combine flow (fused-memory
-`task_interceptor`), while the `human_curator_*` keys below belong to a
-**human content curator** adjudicating a deterministic gate.
-`dedupe_skipped` `{reason, at}` marks a create no curator verdict judged, and
-also a create judged over a pool that every corpus stream refused to read
-(`corpus-refused: <streams>`); it is the re-dedupe sweep key.
 
 #### The human-curator-gate contract
 
@@ -3019,10 +3185,14 @@ restated here.
 A key only stops warning once it's added to the `_BLESSED_METADATA_KEYS`
 frozenset in `shared/src/shared/task_metadata.py` (the Tier-A load-bearing
 allowlist — an allowlist rather than typed optional fields, so
-`model_dump()` doesn't grow `None`-valued noise on every task). Add a key
-there only for a genuinely load-bearing, stable convention; Tier-B/C drift
+`model_dump()` doesn't grow `None`-valued noise on every task). Bless a key
+only for a genuinely load-bearing, stable convention; Tier-B/C drift
 should be fixed by renaming to the canonical key or moving under `x_`, not
-by blessing it.
+by blessing it. Promoting a key is three things in one commit: its entry in
+the frozenset, its row in the Tier-A table, and the census that justified it
+in the commit message, not in a code comment or this document.
+`shared/tests/test_shared_governed_lists.py::BLESSED_TASK_METADATA_KEYS`
+fails until the new key is disposed, and its message names the remedy.
 
 **Blessing is not second-best to typing.** `execution_class` (task 3780) is
 the worked example, because a closed-looking vocabulary makes typing look
@@ -3065,9 +3235,9 @@ Recorded in the same shape as the rows below so a reader arriving from an
 older revision does not re-open them: the fork was **decided, not
 deferred**. Typing was rejected because `merge_phase_liveness` has no
 reader left, and `x_`-renaming because one key has a live writer and the
-other a live reader. See the frozenset entry in
-`shared/src/shared/task_metadata.py` for the census and the writer/reader
-trail; the figures are not restated here.
+other a live reader. The writers and readers are the keys' Tier-A rows; the
+census is in commit history (see the Tier-A table's preamble) and is not
+restated here.
 
 **The two rows this table last carried are CLOSED**, recorded in the same
 shape as the `execution_class` row below so a reader arriving from an older
@@ -3090,8 +3260,8 @@ reader arriving from an older revision does not re-open it: the fork was
 decided, not deferred. Retiring was ruled out because `operational_mode` is
 documented as *orthogonal*, not a substitute, so there was nothing to
 migrate to; typing was ruled out for the reasons under "Promoting a
-convention" above. See the frozenset entry in
-`shared/src/shared/task_metadata.py` for the census and the reader list.
+convention" above. The reader list is the `execution_class` paragraph under
+Tier-A; the census is in commit history (see the Tier-A table's preamble).
 **Semantics** (what the key actually does at submit): §4's
 "`execution_class` routes to a HUMAN" subsection — blessing changed the
 key's census standing, not its dispatch consequence.
@@ -3109,30 +3279,26 @@ retirement was structurally blocked when it was decided, because ~70% of its
 carriers held `done_provenance` and were unwritable under the floor described
 below (task 3777 has since opened a passthrough route) —
 sweeping only the writable remainder is the same "fifth of the benefit"
-vocabulary fork ruled out for task 4302 just below. See the frozenset entry
-in `shared/src/shared/task_metadata.py` for the census, the value-shape
-split and the (negative) reader verdict; they are deliberately not restated
-here. **Operator consequence:**
+vocabulary fork ruled out for task 4302 just below. Blessing rather than
+typing: the corpus values are a mix of lists and bare strings, so a typed
+`list[str]` would refuse every metadata write to the string carriers, most of
+them terminal. Its Tier-A row records the (negative) reader verdict; the
+census and the value-shape split are in commit history (see the Tier-A
+table's preamble) and are deliberately not restated here. **Operator
+consequence:**
 `fused-memory/scripts/migrate_task_metadata_to_x_namespace.py` now refuses
 `related_tasks` as a Tier-A blessed key (`--force` overrides).
 
-**`delivered_checks` is NOT a census leak — it is a measurement artifact,**
-and it is recorded here precisely so the next census-runner does not
-re-derive it. A raw census will show it near the top (313 tasks on
-2026-08-31), but `delivered_checks` is a **registered submodel**
-(`shared/src/shared/capability_manifest.py`), and registration happens as
-an **import-order side effect**. A standalone script that never imported
-`shared.capability_manifest` therefore counts it as unknown. The live write
-path *does* reach the registration —
-`fused-memory/src/fused_memory/server/tools.py` imports
-`fused_memory.server.manifest_stamping`, which imports
-`shared.capability_manifest` at module level — so no real write emits the
-warning and there is nothing to fix. Measured both ways: with the module
-imported, `parse_metadata({'delivered_checks': []})` emits zero warnings.
-**Operational corollary, and it generalises beyond this key:** anyone
-re-running a task-metadata census must import the submodel registrations
-first, or they will measure phantom leaks. The corpus totals quoted above
-were measured with them imported.
+**`delivered_checks` is NOT a census leak.** Since task 9240, it and every
+other typed slice are rows of `shared/src/shared/task_metadata.py::SLICES`,
+one static table built from downward imports. Any process that imports
+`shared.task_metadata` therefore validates all of them, and a census script
+needs no extra import to avoid counting a slice as `unknown_key`. History:
+before task 9240, `delivered_checks` was registered as a side effect of
+importing `shared.capability_manifest`, so a standalone census that never
+imported that module counted it as unknown (313 tasks on 2026-08-31) and
+census-runners had to import the registrations first. The corpus totals
+quoted above were measured with them imported.
 
 **The `x_` sweep** was first scoped to task 3083 alone, not the corpus,
 because a ~30-task metadata rewrite has a very different blast radius from
@@ -3231,9 +3397,9 @@ never writes either key: it refuses one with
 `metadata_mode='replace'` when the payload carries the stored value through
 verbatim, the same rule as `done_provenance` above.
 
-**Census corollary:** like `delivered_checks` above, both registrations are
-an import side effect of `shared.defects`, so a census script must import
-that module first or it will count both keys as `unknown_key`.
+**Census corollary:** like `delivered_checks` above, both keys are rows of
+`shared/src/shared/task_metadata.py::SLICES`, so a census script that imports
+`shared.task_metadata` never counts either as `unknown_key`.
 
 **Filing a defect at creation.** The filer, whether a person or an
 instrument, writes one `open` entry into `metadata.defects` of the
@@ -3342,25 +3508,32 @@ The kinds:
 - `folded_into` and `duplicate_of`: name the absorbing or original task as
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
+- `refiled`: moved into another project by fused-memory's `refile_task`
+  (run through `/refile`, never by hand). No `target`: the destination's
+  `"<pid>:<id>"` is in the source's `metadata.refiled_as`.
 - Every kind takes an optional `note` (at most 500 characters).
-- `legacy` is written only by `scripts/migrate_cancel_reasons.py`, pointing
-  at the old reason keys a pre-gate row carries (`legacy_keys`); a caller
-  sending it is refused. A free-text `cancel_reason` on such a row moves to
+- `legacy` is written only through the `stamp_legacy_cancel_reason` seam
+  that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled
+  row with no record, pointing at the old reason keys it carries
+  (`legacy_keys`); a caller sending it is refused. A free-text `cancel_reason` on such a row moves to
   `x_cancel_reason` (or the next free `x_cancel_reason_<n>`), which
   `legacy_keys` then names (§8).
 
 A malformed reason is refused `cancel_reason_invalid`, with `reason_code`,
 `field` and `value`; a missing one, while required, is refused
-`cancel_reason_required`. Both carry `accepted_kinds` and write nothing. A
+`cancel_reason_required`. Both carry `accepted_kinds` and write nothing.
+`update_task` or `submit_task` touching the stored value is refused
+`cancel_reason_write_authority`. A
 landed reason is stamped as `metadata.cancel_reason` (with `stamped_at` and
 `stamped_by`) and echoed as `cancel_reason`: no echo means none was written.
 Reopening a cancelled task clears a stamped record; a pre-gate free-text
 reason stays until the next cancel moves it aside (§8). Children the cancel-with-children gate
 folds or moots get a reason derived from their disposition. A missing reason
-is refused only while fused-memory's `cancel_reason.enforce` leaf is on. It
-ships off until every orchestrator runs callers that pass a reason, and
-after the flip it stays a hot-reloadable kill switch until task 13129
-removes it. A supplied reason is checked and stamped either way.
+is refused `cancel_reason_required` while fused-memory's `cancel_reason.enforce`
+leaf is on, and the tracked config ships it on since task 14073. It stays a
+hot-reloadable kill switch until task 13129 removes it: turned off, a cancel
+with no reason lands with no record. A supplied reason is checked and stamped
+either way.
 
 **Adding an escalation category.** Every filed category must be a member of
 `escalation/src/escalation/categories.py::EscalationCategory`; its module
@@ -3670,29 +3843,39 @@ were prose.
 
 ### Mechanics
 
+- **Every `update_task` write states its axes.** `metadata_mode` is
+  required whenever `metadata` is sent and refused when it is not:
+  `'merge'` (a shallow merge: each top-level key you send replaces the
+  stored one), `'additive'` (a union that only grows the blob: it unions
+  lists and dicts, keeps the stored value on any scalar collision, and
+  never removes a key) or `'replace'` (the complete new blob). `text_mode`
+  is `'replace'` (the default) or `'append'`: `'append'` concatenates
+  `details` or `prompt` onto the stored column, and is refused when neither
+  is sent. There is no `append` argument; one is refused as
+  `append_retired`. The refusal carries a `repaired_call` when resending is
+  safe; when it does not, follow its `hint`. The contract's one home is
+  `shared/src/shared/task_metadata_wire.py` (`MetadataMode`, `TextMode`,
+  `write_modes`).
 - `metadata_mode='replace'` is the only way to REMOVE a metadata key;
-  the default shallow merge can add and overwrite but never delete. Send
-  the complete new blob — a `replace` drops every key you omit, including
-  the gate markers (`task_kind`, `operational_mode`, `always_escalates`,
-  `execution_class`). It keeps the stored `pending_since` and
-  `pending_since_backfilled` whatever the blob carries, since no caller may
-  write or remove them (§8).
-- Four keys are the exception: a `replace` must carry `done_provenance`,
-  `defects` and `defect_test_retirements` (§8) and `deferral` (§9
-  "Deferring a task") exactly as stored, present if stored and absent if
-  not; a stored blob that is corrupt or not a JSON object counts as
-  storing none of them. Otherwise the call is refused and nothing is
-  written. Send those keys back exactly as you read them
-  (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
-  `sqlite_task_backend.py::_assert_deferral_unchanged`).
+  `merge` and `additive` can add, overwrite or grow but never delete.
+  Send the complete new blob — a `replace` drops every key you omit,
+  including the gate markers (`task_kind`, `operational_mode`,
+  `always_escalates`, `execution_class`). It keeps the stored
+  `pending_since` and `pending_since_backfilled` whatever the blob carries,
+  since no caller may write or remove them (§8).
+- Five keys are the exception: a `replace` must carry `done_provenance`,
+  `defects` and `defect_test_retirements` (§8), `deferral` (§9
+  "Deferring a task") and `cancel_reason` (§9 "Retiring a task") exactly
+  as stored, present if stored and absent if not; a stored blob that is
+  corrupt or not a JSON object counts as storing none of them. Otherwise
+  the call is refused and nothing is written. Send those keys back exactly
+  as you read them (`sqlite_task_backend.py::_assert_passthrough_only_keys`,
+  `sqlite_task_backend.py::_assert_status_owned_keys_unchanged`).
 - `title`, `description` and `priority` are replace-only. Combining any of
-  them with `append=True` is refused with `AppendUnsupportedFieldError`
-  (task 4039), and nothing is written. `append=True` concatenates onto
-  `details`. With `metadata` and no `metadata_mode` it selects the additive
-  merge, which only grows the blob: it unions lists, keeps the stored value
-  on any scalar collision, and never removes a key. So append to `details`
-  in one call, and rotate `description` and `metadata` in a separate call
-  with `append` omitted and `metadata_mode='replace'`.
+  them with `text_mode='append'` is refused (`text_append_to_replace_only`)
+  and nothing is written. So append to `details` in one call, and rotate
+  `description` and `metadata` in a separate call with `text_mode` omitted
+  and `metadata_mode='replace'`.
 - A call that supplies none of `prompt`, `metadata`, `title`, `description`,
   `details`, `priority` or `dependencies` is refused with
   `NoFieldsToUpdateError` (task 4867), and nothing is written.
@@ -3766,6 +3949,27 @@ the sanctioned way for a task agent to correct the store — or file a
 follow-up task for a curator sitting to perform the amendment. Adopting a
 `curator-` `agent_id` to get past the refusal is explicitly forbidden: that
 is self-authorization for a silent-rewrite primitive.
+
+**Filing the curator-sitting follow-up.** File it as human-only curation
+(§4, "Human-only work is a `decision`, never a normal task"): metadata
+`execution_class='decision'` plus `human_curator_gate=true`
+(`shared/src/shared/curation_gate_filing.py::CURATION_GATE_METADATA`),
+`files` empty, and no `followup_items`, since a follow-up item must name a file
+(`shared/src/shared/followup_items.py::FollowupItem`). `submit_task` converts
+it into a deterministic pure gate, so no architect ever runs it (§4, and §8
+"The human-curator-gate contract"). A low one is not held behind the
+follow-up holder either (§3.4), which holds only normal tasks. An agent
+follow-up is born depending on its unfinished `spawned_from` task (§3.5), so
+the gate fires only after that task closes. A filing that carries no
+`spawned_from` gets no such edge: name the task the amendment waits on in
+`dependencies` then, and whenever it waits on a different task. Its
+description says it is curator-sitting work, says it edits no repository
+file, and names every memory to amend. Those are the three things the curator-sitting exception in
+`skills/escalation-watcher/SKILL.md` checks before the L2 watcher curates it
+under self-execute line 14. The prompt half of this rule, which every role
+carrying the `## Memory` block reads, is
+`orchestrator/src/orchestrator/agents/roles.py::MEMORY_AMEND_ROUTING_RULE`
+(the incident: reify task 11258, filed as a normal task).
 
 **Widening the allowlist is not the remedy.** The narrow bar on
 `mem0_update.content_amend_allowed_agent_prefixes` is ratified as

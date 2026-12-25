@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import uuid
-from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -15,12 +14,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
 from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkClassSource, WorkKind
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
+from shared.testing_cost_store import WRITE_TIMEOUT_SECS, SignallingCostStore
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     RESERVE_ACCOUNT,
@@ -32,20 +34,15 @@ from shared.testing_reserve import (
 from shared.usage_gate import UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
-WRITE_TIMEOUT_SECS = 5.0
 
 
-class RecordingCostStore(CostStore):
-    """A CostStore that signals each account event it has finished writing.
-
-    Each row is stamped *backdate* earlier than its producer stamped it; nothing else in it changes.
-    """
+class RecordingCostStore(SignallingCostStore):
+    """A store that signals each account event it has written, each row stamped *backdate* earlier
+    than its producer stamped it; nothing else in it changes."""
 
     def __init__(self, db_path: Path, *, backdate: timedelta = timedelta(0)) -> None:
         super().__init__(db_path)
         self.backdate = backdate
-        self._written: Counter[str] = Counter()
-        self._changed = asyncio.Condition()
 
     async def save_account_event(
         self,
@@ -65,20 +62,6 @@ class RecordingCostStore(CostStore):
             details=details,
             created_at=(datetime.fromisoformat(created_at) - self.backdate).isoformat(),
         )
-        async with self._changed:
-            self._written[event_type] += 1
-            self._changed.notify_all()
-
-    def recorded(self, event_type: str) -> int:
-        """How many rows of *event_type* this store has written so far."""
-        return self._written[event_type]
-
-    async def written(self, event_type: str, count: int = 1, timeout: float = WRITE_TIMEOUT_SECS) -> None:
-        """Return once *count* rows of *event_type* have been written."""
-        async with self._changed:
-            await asyncio.wait_for(
-                self._changed.wait_for(lambda: self._written[event_type] >= count), timeout
-            )
 
 
 def current_reset(now: datetime) -> datetime:
@@ -167,6 +150,7 @@ OTHER_ACCOUNTS = 6
 HIGH_CALL_USD = 1.25
 STEWARD_CALL_USD = 0.75
 CURATOR_CALL_USD = 0.50
+RECON_CALL_USD = 0.40
 LOW_WAIT_SECS = 0.5
 SLOT_WAIT_SECS = 180
 SLOTS = 2
@@ -203,7 +187,7 @@ def _task(project_id: str, tier: str, task_id: str, role: str) -> WorkClass:
 
 async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None:
     async with gate.invoke_slot(work_class=work_class) as slot:
-        slot.confirm(cost_usd)
+        slot.observe(AgentResult(success=True, output='', cost_usd=cost_usd))
 
 
 def _assert_none_ended(
@@ -353,6 +337,19 @@ async def _write_curator(fleet: Fleet, tmp: Path) -> None:
         await store.written(CAP_HIT, OTHER_ACCOUNTS)
 
 
+async def _write_reconciliation(fleet: Fleet, tmp: Path) -> None:
+    """Reconciliation's gate on the store it shares with the curator, its block admitting it."""
+    async with attached_gate(
+        fleet.curator_store, tmp / 'gate-reconciliation', now=fleet.now,
+        block={**protected_block(fleet.now), 'admit_background_roles': ['reconciliation']},
+        run_id='run-r1', project_id=None,
+    ) as (gate, store):
+        cap_all_but_reserve(gate)
+        await _call(gate, RECONCILIATION_WORK_CLASS, RECON_CALL_USD)
+        await store.written(ReserveEvent.SERVED)
+        await store.written(CAP_HIT, OTHER_ACCOUNTS)
+
+
 PROXY_LOG = Path('.cli-proxy-api/auths/logs/main.log')
 
 
@@ -412,7 +409,8 @@ def write_rotated_proxy_log(home: Path, week_start: datetime, rotated_at: dateti
 
 
 async def build_fleet(tmp_path: Path) -> Fleet:
-    """alpha (active, waits, a cap on the reserve), beta (no reserve block), a curator store, a proxy log."""
+    """alpha (active, waits, a cap on the reserve), beta (no reserve block), a curator store that
+    reconciliation shares, a proxy log."""
     now = real_now()
     home = tmp_path / 'home'
     home.mkdir()
@@ -428,6 +426,7 @@ async def build_fleet(tmp_path: Path) -> Fleet:
     await _write_alpha(fleet, tmp_path)
     await _write_beta(fleet, tmp_path)
     await _write_curator(fleet, tmp_path)
+    await _write_reconciliation(fleet, tmp_path)
     return fleet
 
 

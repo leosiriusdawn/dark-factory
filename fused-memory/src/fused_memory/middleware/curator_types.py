@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 
+from shared.declared_files import declared_files, declared_paths
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
 from shared.defects import (
     DEFECTS_METADATA_KEY,
@@ -25,6 +26,7 @@ from shared.followup_items import (
     read_items,
 )
 from shared.task_complexity import SIMPLE_COMPLEXITY
+from shared.task_priorities import DEFAULT_TIER
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.curation_deferral import (
@@ -37,6 +39,18 @@ from fused_memory.middleware.followup_hold import is_holder
 from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
+
+CURATOR_FILES_FIELD: Final = 'files'
+"""The curator's own wire name for a candidate's declared files: its LLM schema, vector payloads and ``search_tasks``/``similar_tasks`` hits.
+
+The values come from task metadata (``metadata.files``, read through
+:func:`shared.declared_files.declared_files`), but this name is the curator's
+own contract and is kept apart from
+:data:`shared.declared_files.DECLARED_FILES_KEY`. Corpus payloads written
+before the rename (task 9307) carry the old key and read as no files until
+re-indexed by
+``fused_memory/maintenance/backfill_curator_corpus.py::main``.
+"""
 
 
 class CuratorFailureError(RuntimeError):
@@ -126,8 +140,6 @@ Action = Literal['drop', 'combine', 'create', 'route_deterministic', 'refuse', '
 _MODEL_VERDICT_ACTIONS: tuple[Action, ...] = ('create', 'drop', 'combine')
 
 
-DEFAULT_PRIORITY = 'medium'  # canonical fallback used by both record_task and backfill_corpus
-
 # Every status but cancelled: what a dedupe lookup treats as existing work.
 NON_CANCELLED_STATUSES: Final[tuple[str, ...]] = tuple(
     sorted(status.value for status in TaskStatus if status is not TaskStatus.CANCELLED),
@@ -154,8 +166,8 @@ class CandidateTask:
     title: str
     description: str = ''
     details: str = ''
-    files_to_modify: list[str] = field(default_factory=list)
-    priority: str = DEFAULT_PRIORITY
+    files: list[str] = field(default_factory=list)
+    priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
     # metadata.execution_class ('code_tdd' | 'operational' | 'decision' | None) —
@@ -197,7 +209,7 @@ class CandidateTask:
         h.update(b'\x00')
         h.update(self.details.encode())
         h.update(b'\x00')
-        h.update('\n'.join(sorted(self.files_to_modify)).encode())
+        h.update('\n'.join(sorted(self.files)).encode())
         h.update(b'\x00')
         h.update((self.spawned_from or '').encode())
         h.update(b'\x00')
@@ -236,7 +248,7 @@ class CandidateTask:
             title=rt.title,
             description=rt.description,
             details=rt.details,
-            files_to_modify=rt.files_to_modify,
+            files=rt.files,
             priority=rt.priority,
         )
 
@@ -248,7 +260,7 @@ class RewrittenTask:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     priority: str
 
 
@@ -585,7 +597,7 @@ class PoolEntry:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     module_keys: list[str]
     status: str
     priority: str
@@ -602,7 +614,7 @@ class PoolEntry:
         """
         desc = clip_for_prompt(self.description, desc_cap)
         det = clip_for_prompt(self.details, details_cap)
-        files = ', '.join(self.files_to_modify) if self.files_to_modify else '(none)'
+        files = ', '.join(self.files) if self.files else '(none)'
         return (
             f'[Task {self.task_id}] status={self.status} priority={self.priority} '
             f'source={self.source} combine_eligible={self.combine_eligible} '
@@ -610,7 +622,7 @@ class PoolEntry:
             f'  title: {self.title}\n'
             f'  description: {desc}\n'
             f'  details: {det}\n'
-            f'  files_to_modify: {files}\n'
+            f'  files: {files}\n'
             f'  declared_scope: {render_declared_scope(self.declared_scope)}'
         )
 
@@ -738,7 +750,7 @@ def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
 
 
 def embedding_text(
-    title: str, description: str, files_to_modify: list[str], *, subject: str | None = None,
+    title: str, description: str, files: list[str], *, subject: str | None = None,
 ) -> str:
     """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
@@ -749,8 +761,8 @@ def embedding_text(
     parts = [title]
     if description:
         parts.append(description)
-    if files_to_modify:
-        parts.append('\n'.join(files_to_modify))
+    if files:
+        parts.append('\n'.join(files))
     return clip_for_embedding('\n\n'.join(parts), subject=subject)
 
 
@@ -762,20 +774,17 @@ def stored_task_title(task: Mapping[str, Any]) -> str:
 def stored_task_files(task: Mapping[str, Any]) -> list[str]:
     """The files a stored task dict declares.
 
-    Priority: top-level ``files_to_modify`` (curator wire shape) →
-    ``metadata.files`` (canonical orchestrator field) →
-    ``metadata.files_to_modify`` (legacy curator-internal name).
+    Two arms, one path-list rule (:func:`shared.declared_files.declared_paths`:
+    a str is one path, a list or tuple its non-blank str entries, any other
+    value none). A task in the curator's wire shape carries
+    :data:`CURATOR_FILES_FIELD` at top level, and that value is read. Otherwise
+    the task's metadata is read through
+    :func:`shared.declared_files.declared_files`.
     """
-    files = task.get('files_to_modify')
+    files = task.get(CURATOR_FILES_FIELD)
     if files is None:
-        meta = task.get('metadata') or {}
-        if isinstance(meta, dict):
-            files = meta.get('files') or meta.get('files_to_modify')
-    if not files:
-        return []
-    if isinstance(files, str):
-        return [files]
-    return [str(f) for f in files if f]
+        return list(declared_files(task.get('metadata')))
+    return list(declared_paths(files))
 
 
 def stored_task_embedding_text(task: Mapping[str, Any]) -> str | None:

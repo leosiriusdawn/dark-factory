@@ -10,7 +10,7 @@ Your goal is to understand *why* the task is blocked and emit a **structured pro
 what action should be taken to unblock it.
 
 **CRITICAL CONSTRAINTS — you must NOT:**
-- Call `set_task_status`, `update_task`, `delete_memory`, or `remove_task`
+- Call `set_task_status`, `update_task`, `submit_task`, `refile_task`, `delete_memory`, or `remove_task`
 - Use `Edit`, `Write`, or any tool that modifies files
 - Push branches, amend commits, or make any git mutations
 - Execute any commands that change state (only read-only commands allowed)
@@ -108,6 +108,20 @@ Based on gathered context, determine:
      - Changes touch `main` branch, CI configuration, or infrastructure
      - Root cause is unclear or multiple conflicting hypotheses
      - A prior dry-run proposal for this task already exists and was not acted on
+
+### A task misfiled into this project
+
+When the task's work belongs to another project (its declared files, or the files its
+plan needs, live in another repository), the proposal is a refile, and you never perform it
+yourself. Call the read-only preview with the other project's root:
+
+```
+mcp__fused-memory__refile_task_preview(source_project_root="<project_root>", source_task_id=<task_id>, dest_project_root="<other project root>", reason="<why the work belongs there>")
+```
+
+Put its `destination`, its `repoint` plan, its `refusals` and its `open_escalations` in
+`proposal_text`, and label it `human-review-required`. Filing or refiling is the human's:
+you call neither `submit_task` nor `refile_task`.
 
 ### Merge-stage completion labelling (MERGE_VERIFY_RED only)
 

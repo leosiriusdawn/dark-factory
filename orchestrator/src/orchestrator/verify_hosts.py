@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, ClassVar, Protocol
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
+from orchestrator.env_probe_seam import ProjectRoots
+from orchestrator.host_disk import floor_bytes_from_gib
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import AdmissionGate, AdmissionPolicy
 from orchestrator.verify_runner import (
@@ -138,6 +140,10 @@ def remote_runner_for(
     Raises ValueError, naming the runner, when it has no usable gate paths.
     """
     gate = runner_config.gate_paths()
+    checkout = runner_config.project_checkout_path
+    project_roots = (
+        ProjectRoots(local=str(config.project_root), remote=checkout) if checkout is not None else None
+    )
     return RemoteRunner(
         name=runner_config.name,
         ssh_host=runner_config.ssh_host,
@@ -151,6 +157,8 @@ def remote_runner_for(
         code_checkout=code_checkout,
         watchdog_heartbeat_timeout_secs=runner_config.watchdog_heartbeat_timeout_secs,
         outcomes_db=verify_outcomes_db(config.project_root),
+        project_roots=project_roots,
+        min_free_disk_bytes=floor_bytes_from_gib(runner_config.min_free_disk_gib),
     )
 
 
@@ -210,6 +218,11 @@ class HostPool:
 
     def note_readmitted(self, host: str, config: OrchestratorConfig) -> None:
         self.gate(host).redispatch(self.policy(host, config))
+
+    def redispatch_all(self, config: OrchestratorConfig) -> None:
+        """Re-offer every host gate's free turns under *config*'s current policy."""
+        for host in self._hosts:
+            self.gate(host).redispatch(self.policy(host, config))
 
     def mark_unavailable(self, host: str, exc: RunnerUnavailable) -> None:
         self._on_unavailable(host, exc)

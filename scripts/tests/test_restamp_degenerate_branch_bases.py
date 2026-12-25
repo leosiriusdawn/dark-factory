@@ -19,6 +19,8 @@ import restamp_degenerate_branch_bases as restamp
 from committed_git_repo import committed_repo
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed
+from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.testing_mcp_stub import StubMcpServer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -167,29 +169,31 @@ def test_a_failed_marker_scan_is_a_git_error_not_eligible(
     assert verdict.exclusion is restamp.Exclusion.GIT_ERROR
 
 
-class FakeFusedMemory(restamp.RestampClient):
-    """An in-memory task store behind the two tools the script calls."""
+class FakeFusedMemory:
+    """An in-memory task store behind the two tools the script calls.
+
+    :meth:`answer` is the store's sync tool handler, served over a real
+    socket by ``StubMcpServer(tools=store.answer)`` for the main_async tests;
+    :meth:`call_tool` is a thin async face over it for the direct
+    apply_restamps tests.
+    """
 
     def __init__(self, tasks: dict[int, dict], *, update_reply: dict | None = None):
-        super().__init__('http://unused')
         self.tasks = tasks
         self.update_reply = update_reply
         self.calls: list[tuple[str, dict]] = []
 
-    async def __aenter__(self) -> FakeFusedMemory:
-        return self
-
-    async def __aexit__(self, *exc: object) -> None:
-        return None
-
-    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
-        self.calls.append((name, arguments))
+    def answer(self, name: str, arguments: Any) -> dict:
+        self.calls.append((name, dict(arguments)))
         task = self.tasks[int(arguments['id'])]
         if name == 'update_task':
             if self.update_reply is not None:
                 return self.update_reply
             task['metadata'] = {**task['metadata'], **json.loads(arguments['metadata'])}
         return {'id': int(arguments['id']), **task}
+
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
+        return self.answer(name, arguments)
 
 
 def _moved_branch(repo: Path) -> tuple[str, str]:
@@ -262,21 +266,23 @@ def project(repo: Path, make_tasks_db) -> Path:
     return repo
 
 
-def _args(root: Path, *, apply: bool = False) -> argparse.Namespace:
+def _args(root: Path, *, apply: bool = False, server_url: str = 'http://unused') -> argparse.Namespace:
     return argparse.Namespace(
-        project_root=str(root), config=None, server_url='http://unused', check=not apply, apply=apply,
+        project_root=str(root), config=None, server_url=server_url, check=not apply, apply=apply,
     )
 
 
-def test_check_reports_without_dialling_mcp(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-):
-    def no_client(*_args: Any, **_kwargs: Any) -> None:
-        pytest.fail('--check must never construct an MCP client')
+def _store(project: Path, **kwargs: Any) -> FakeFusedMemory:
+    creation_point = git(project, 'rev-parse', 'HEAD~1')
+    return FakeFusedMemory({101: {'status': 'pending', 'metadata': {'branch_base_sha': creation_point}}}, **kwargs)
 
-    monkeypatch.setattr(restamp, 'RestampClient', no_client)
 
-    assert asyncio.run(restamp.main_async(_args(project))) == 0
+def test_check_reports_without_dialling_mcp(project: Path, capsys: pytest.CaptureFixture[str]):
+    with StubMcpServer(stateful=False, tools=_store(project).answer) as server:
+        assert asyncio.run(restamp.main_async(_args(project, server_url=server.url))) == 0
+        requests = server.requests
+
+    assert requests == ()
     assert 'eligible ids: 101' in capsys.readouterr().out
 
 
@@ -286,12 +292,23 @@ def test_an_unreadable_task_store_exits_2(repo: Path):
     assert asyncio.run(restamp.main_async(_args(repo))) == 2
 
 
-def test_a_failed_write_under_apply_exits_1(project: Path, monkeypatch: pytest.MonkeyPatch):
-    creation_point = git(project, 'rev-parse', 'HEAD~1')
-    refusing = FakeFusedMemory(
-        {101: {'status': 'pending', 'metadata': {'branch_base_sha': creation_point}}},
-        update_reply={'error': 'refused', 'error_type': 'Test'},
-    )
-    monkeypatch.setattr(restamp, 'RestampClient', lambda _url: refusing)
+def test_apply_handshakes_under_its_own_name_and_restamps(project: Path):
+    store = _store(project)
 
-    assert asyncio.run(restamp.main_async(_args(project, apply=True))) == 1
+    with StubMcpServer(stateful=False, tools=store.answer) as server:
+        exit_code = asyncio.run(restamp.main_async(_args(project, apply=True, server_url=server.url)))
+        [initialize] = [r.body for r in server.requests if r.body and r.body.get('method') == 'initialize']
+
+    assert exit_code == 0
+    assert initialize['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initialize['params']['clientInfo']['name'] == 'restamp-degenerate-branch-bases'
+    assert [name for name, _ in store.calls] == ['get_task', 'update_task', 'get_task']
+
+
+def test_a_failed_write_under_apply_exits_1(project: Path):
+    refusing = _store(project, update_reply={'error': 'refused', 'error_type': 'Test'})
+
+    with StubMcpServer(stateful=False, tools=refusing.answer) as server:
+        exit_code = asyncio.run(restamp.main_async(_args(project, apply=True, server_url=server.url)))
+
+    assert exit_code == 1

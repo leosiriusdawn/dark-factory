@@ -13,7 +13,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _dispatch_argv import UNCALLED_BUILTINS
+from _dispatch_argv import (
+    UNCALLED_BUILTINS,
+    assert_uncalled_builtins_denied,
+    flag_values,
+    invoke_agent_argv,
+)
 from _orch_helpers import make_gate_yielding as _make_gate_yielding  # centralized (task 1458)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from shared.cli_invoke import (
@@ -31,14 +36,12 @@ from shared.usage_gate import AccountLease, AccountVerdict, Decision, InvokeSlot
 from orchestrator.agents.invoke import (
     _invoke_claude_with_sandbox,
     _invoke_codex,
-    _invoke_gemini,
     _invoke_pi,
     _parse_codex_output,
-    _parse_gemini_output,
     codex_exec_argv,
     invoke_agent,
 )
-from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
+from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE
 
 pytestmark = pytest.mark.medium
 
@@ -323,30 +326,6 @@ class TestParseCodexOutputPropagatesTimedOut:
         assert agent.timed_out is input_timed_out
 
 
-_GEMINI_VALID_JSON_STDOUT = json.dumps({'response': 'hi', 'stats': {'input_tokens': 10, 'output_tokens': 5}})
-
-
-class TestParseGeminiOutputPropagatesTimedOut:
-    """Parser always sets timed_out — callers no longer need to patch it post-hoc."""
-
-    @pytest.mark.parametrize('input_timed_out', [True, False])
-    @pytest.mark.parametrize(
-        'stdout,stderr,returncode',
-        [
-            ('', 'timeout', 1),
-            ('not json', '', 1),
-            (_GEMINI_VALID_JSON_STDOUT, '', 0),
-        ],
-        ids=['empty_stdout', 'json_decode_error', 'normal_parse'],
-    )
-    def test_propagates_timed_out(self, stdout, stderr, returncode, input_timed_out):
-        """_parse_gemini_output propagates timed_out from the subprocess result."""
-        sub = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode,
-                                duration_ms=100, timed_out=input_timed_out)
-        agent = _parse_gemini_output(sub, 'gemini-3.1-pro-preview')
-        assert agent.timed_out is input_timed_out
-
-
 # ── caller-level timed_out propagation (characterization tests) ───────────────
 
 
@@ -458,7 +437,116 @@ class TestInvokeAgentForwardsToolListsToCodex:
 
         mock_invoke_codex.assert_awaited_once()
         assert mock_invoke_codex.call_args.kwargs.get('allowed_tools') == ['Read', 'Grep']
-        assert mock_invoke_codex.call_args.kwargs.get('disallowed_tools') == ['Edit', 'Write']
+        # The caller's denies, then invoke_agent's deny of the uncalled
+        # built-ins (task 14135), which reaches every backend; their order
+        # is the shared constant's, which this test does not pin.
+        forwarded = mock_invoke_codex.call_args.kwargs['disallowed_tools']
+        assert forwarded[:2] == ['Edit', 'Write']
+        assert set(forwarded[2:]) == UNCALLED_BUILTINS
+        assert len(forwarded) == 2 + len(UNCALLED_BUILTINS)
+
+    async def test_a_wildcard_deny_still_gains_the_uncalled_builtins(self, tmp_path):
+        """The '*' passthrough is claude-only: codex reads '*' as read-only
+        confinement, not as a deny of each built-in."""
+        dummy_result = AgentResult(success=True, output='')
+        with patch('orchestrator.agents.invoke._invoke_codex',
+                   new_callable=AsyncMock, return_value=dummy_result) as mock_invoke_codex:
+            await invoke_agent(
+                prompt='p', system_prompt='s', cwd=tmp_path,
+                backend='codex', model='gpt-6-astra', disallowed_tools=['*'],
+            )
+
+        forwarded = mock_invoke_codex.call_args.kwargs['disallowed_tools']
+        assert forwarded[0] == '*'
+        assert set(forwarded[1:]) == UNCALLED_BUILTINS
+
+
+def _codex_caller_lists() -> list:
+    from orchestrator import dry_run_unblock, harness
+
+    return [
+        pytest.param(None, None, id='unrestricted'),
+        pytest.param(IMPLEMENTER.allowed_tools, IMPLEMENTER.disallowed_tools, id='implementer'),
+        pytest.param(
+            REVIEWER_COMPREHENSIVE.allowed_tools, REVIEWER_COMPREHENSIVE.disallowed_tools,
+            id='reviewer',
+        ),
+        pytest.param(
+            harness._WATCHER_ALLOWED_TOOLS, harness._WATCHER_DISALLOWED_TOOLS, id='watcher',
+        ),
+        pytest.param(
+            dry_run_unblock._ALLOWED_TOOLS, dry_run_unblock._DISALLOWED_TOOLS,
+            id='investigator',
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+class TestInvokeAgentDeniesUncalledBuiltins:
+    """invoke_agent is the one choke point that denies the six built-ins no
+    spawn calls (task 14135), whoever the caller is."""
+
+    async def test_a_spawn_with_no_deny_list_denies_all_six(self, tmp_path) -> None:
+        argv = await invoke_agent_argv({'disallowed_tools': None}, cwd=tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'disallowed_tools=None')
+
+    async def test_the_caller_denies_come_first_then_each_missing_name_once(self, tmp_path) -> None:
+        argv = await invoke_agent_argv({'disallowed_tools': ['Edit', 'Skill']}, cwd=tmp_path)
+
+        denied = flag_values(argv, '--disallowed-tools')
+        assert denied[:2] == ['Edit', 'Skill']
+        for name in UNCALLED_BUILTINS:
+            assert denied.count(name) == 1, (name, denied)
+        assert len(denied) == 1 + len(UNCALLED_BUILTINS)
+
+    async def test_a_lone_workflow_deny_still_denies_skill(self, tmp_path) -> None:
+        """Contract 5 at the choke point: Skill and Workflow are denied together."""
+        argv = await invoke_agent_argv({'disallowed_tools': ['Workflow']}, cwd=tmp_path)
+
+        assert_uncalled_builtins_denied(argv, "disallowed_tools=['Workflow']")
+
+    async def test_a_list_already_holding_all_six_is_unchanged(self, tmp_path) -> None:
+        caller = ['Write', *sorted(UNCALLED_BUILTINS), 'Edit']
+        argv = await invoke_agent_argv({'disallowed_tools': list(caller)}, cwd=tmp_path)
+
+        assert flag_values(argv, '--disallowed-tools') == caller
+
+    async def test_a_wildcard_judge_keeps_its_no_tool_shape(self, tmp_path) -> None:
+        """On claude '*' already denies every built-in, so the judge argv gains nothing."""
+        argv = await invoke_agent_argv(
+            {'disallowed_tools': ['*'], 'output_schema': {'type': 'object', 'properties': {}}},
+            cwd=tmp_path,
+        )
+
+        assert argv[argv.index('--tools') + 1] == ''
+        assert '--disallowed-tools' not in argv
+
+    @pytest.mark.parametrize(('allowed', 'disallowed'), _codex_caller_lists())
+    async def test_codex_keeps_the_callers_confinement_and_warns_of_no_builtin(
+        self, allowed, disallowed, tmp_path, caplog,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        run = AsyncMock(return_value=SubprocessResult(
+            stdout='', stderr='', returncode=0, duration_ms=1,
+        ))
+        await invoke_agent(
+            prompt='p', system_prompt='s', cwd=tmp_path, backend='codex',
+            model='gpt-6-astra', allowed_tools=allowed, disallowed_tools=disallowed,
+            runner=run,
+        )
+        argv = run.call_args.args[0]
+        spawn_warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.invoke' and r.levelno == logging.WARNING
+        ]
+
+        assert argv[argv.index('--json') + 1:argv.index('-')] == _codex_confinement(
+            allowed, disallowed,
+        )
+        for message in spawn_warnings:
+            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
+            assert not named, f'codex warning names {named!r}: {message}'
 
 
 _CODEX_READ_ONLY = ['-s', 'read-only']
@@ -469,6 +557,37 @@ def _codex_confinement(allowed_tools, disallowed_tools) -> list[str]:
     """The confinement flags `codex_exec_argv` puts between `--json` and the stdin marker."""
     argv = codex_exec_argv('gpt-6-astra', allowed_tools=allowed_tools, disallowed_tools=disallowed_tools)
     return argv[argv.index('--json') + 1:argv.index('-')]
+
+
+@pytest.mark.asyncio
+class TestCodexSpawnOfTheDerivedRoleDenies:
+    """PRD tool-surface-slimming §5 row 9: the derived MCP denies (task 14137)
+    leave codex's confinement as it was and are reported as dropped specs."""
+
+    @pytest.mark.parametrize(('role', 'expected'), [
+        (IMPLEMENTER, _CODEX_BYPASS), (REVIEWER_COMPREHENSIVE, _CODEX_READ_ONLY),
+    ], ids=['implementer', 'reviewer_comprehensive'])
+    async def test_confinement_holds_and_the_warning_names_an_mcp_deny(
+        self, role, expected, tmp_path, caplog,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        run = AsyncMock(return_value=SubprocessResult(
+            stdout='', stderr='', returncode=0, duration_ms=1,
+        ))
+        await invoke_agent(
+            prompt='p', system_prompt='s', cwd=tmp_path, backend='codex',
+            model='gpt-6-astra', allowed_tools=role.allowed_tools,
+            disallowed_tools=role.disallowed_tools, runner=run,
+        )
+        argv = run.call_args.args[0]
+        dropped = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.invoke' and r.levelno == logging.WARNING
+            and 'codex backend: dropped tool spec(s)' in r.getMessage()
+        ]
+
+        assert argv[argv.index('--json') + 1:argv.index('-')] == expected
+        assert any('mcp__fused-memory__delete_memory' in m for m in dropped), dropped
 
 
 class TestCodexConfinement:
@@ -539,22 +658,6 @@ class TestCodexDroppedToolSpecWarning:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
         codex_exec_argv('gpt-6-astra', disallowed_tools=sorted(UNCALLED_BUILTINS))
         assert self._invoke_warnings(caplog) == []
-
-    @pytest.mark.parametrize(
-        'role', list(ROLES.values()), ids=list(ROLES),
-    )
-    def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
-        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
-        codex_exec_argv(
-            'gpt-6-astra',
-            allowed_tools=role.allowed_tools,
-            disallowed_tools=role.disallowed_tools,
-        )
-
-        for warning in self._invoke_warnings(caplog):
-            message = warning.getMessage()
-            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
-            assert not named, f'{role.name}: codex warning names {named!r}: {message}'
 
 
 _CODEX_MCP_CONFIG = {'mcpServers': {
@@ -684,24 +787,6 @@ class TestInvokeCodexRunsTheBuiltArgv:
 
 
 @pytest.mark.asyncio
-class TestGeminiCallerPropagatesTimedOut:
-    """_invoke_gemini must propagate timed_out=True from subprocess result."""
-
-    async def test_gemini_caller_propagates_timed_out(self, tmp_path):
-        """_invoke_gemini returns AgentResult with timed_out=True when subprocess timed out."""
-        timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
-                                         duration_ms=100, timed_out=True)
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3.1-pro-preview', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            runner=AsyncMock(return_value=timed_result),
-        )
-        assert agent.timed_out is True
-
-
-@pytest.mark.asyncio
 class TestSandboxCallerPropagatesTimedOut:
     """_invoke_claude_with_sandbox must propagate timed_out=True from subprocess result."""
 
@@ -728,9 +813,8 @@ class TestSandboxCallerPropagatesTimedOut:
 
 @pytest.mark.asyncio
 class TestPricesThreadedToParser:
-    """`prices` must reach both _parse_codex_output and _parse_gemini_output,
-    from the backend-specific _invoke_* function directly and via
-    invoke_agent(backend=...) (task 2459).
+    """`prices` must reach _parse_codex_output, from _invoke_codex directly and
+    via invoke_agent(backend=...) (task 2459).
 
     Uses a deliberately non-seed rate so a passing cost proves the passed-in
     map — not the packaged default_price_table() — was used.
@@ -765,34 +849,6 @@ class TestPricesThreadedToParser:
         )
         assert agent.cost_usd == pytest.approx((10 * 100.0 + 5 * 100.0) / 1_000_000)
 
-    async def test_invoke_gemini_forwards_prices_to_parser(self, tmp_path):
-        """_invoke_gemini(prices=...) reaches _parse_gemini_output's cost calc."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await _invoke_gemini(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            model='gemini-3-flash', max_budget_usd=1.0,
-            mcp_config=None, sandbox_modules=None, effort=None,
-            timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
-
-    async def test_invoke_agent_forwards_prices_to_invoke_gemini(self, tmp_path):
-        """invoke_agent(backend='gemini', prices=...) forwards through to _invoke_gemini."""
-        gemini_result = SubprocessResult(
-            stdout=_GEMINI_VALID_JSON_STDOUT, stderr='', returncode=0, duration_ms=100,
-        )
-        agent = await invoke_agent(
-            prompt='hello', system_prompt='sys', cwd=tmp_path,
-            backend='gemini', model='gemini-3-flash', max_budget_usd=1.0,
-            sandbox_modules=None, effort=None, timeout_seconds=30.0,
-            prices={'gemini-3-flash': {'input_per_1m': 50.0, 'output_per_1m': 50.0}},
-            runner=AsyncMock(return_value=gemini_result),
-        )
-        assert agent.cost_usd == pytest.approx((10 * 50.0 + 5 * 50.0) / 1_000_000)
 
 
 _PI_VALID_JSONL_STDOUT = '\n'.join(json.dumps(e) for e in [
@@ -1803,22 +1859,23 @@ class TestSandboxExtrasForwarding:
         ('backend', 'subinvoker'),
         [
             ('codex', '_invoke_codex'),
-            ('gemini', '_invoke_gemini'),
             ('pi', '_invoke_pi'),
         ],
     )
     async def test_invoke_agent_forwards_sandbox_extras_to_nonclaude_subinvoker(
         self, tmp_path, backend, subinvoker,
     ):
-        """invoke_agent(backend=codex|gemini|pi) forwards sandbox_extras to the
+        """invoke_agent(backend=codex|pi) forwards sandbox_extras to the
         matching _invoke_<backend> sub-invoker.
 
         The claude path is covered by
         test_invoke_agent_forwards_sandbox_extras_to_claude_subinvoker; this
         parametrized guard exercises the identical sandbox_extras →
-        wrap_command(writable_extras=...) forwarding threaded through the other
-        three sub-invokers (task 2905 step-4), so a future edit that drops the
-        kwarg from codex/gemini/pi is caught here too.
+        wrap_command(writable_extras=...) forwarding threaded through the codex
+        and pi sub-invokers (task 2905 step-4), so a future edit that drops the
+        kwarg from either is caught here too. Backend gemini (agy) is pinned
+        through the public invoke_agent seam instead, by
+        test_invoke_agy.py::TestTheRunSpawn::test_under_landlock_the_run_home_is_writable.
         """
         with patch(
             f'orchestrator.agents.invoke.{subinvoker}',

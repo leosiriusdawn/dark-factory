@@ -195,3 +195,56 @@ def test_an_empty_or_non_mapping_document_is_refused_naming_the_file(
 
 def test_the_tracked_example_loads() -> None:
     assert isinstance(load_price_sheet(EXAMPLE_SHEET), PriceSheet)
+
+
+def test_the_tracked_example_carries_an_unmeasured_antigravity_plan() -> None:
+    sheet = load_price_sheet(EXAMPLE_SHEET)
+    assert isinstance(sheet, PriceSheet)
+    assert sheet.antigravity_plan is not None
+    assert sheet.antigravity_plan.weekly_capacity_list_usd is None
+
+
+class TestAntigravityPlan:
+    """The optional Antigravity plan: a price and a measured weekly capacity in list dollars, as the ChatGPT login."""
+
+    def test_a_measured_capacity_gives_the_weekly_price_over_it(self, tmp_path: Path) -> None:
+        document = sheet_document(antigravity_plan={
+            'price_usd': 20.0, 'period': 'month', 'weekly_capacity_list_usd': 50.0,
+        })
+        sheet = load_price_sheet(write_sheet(tmp_path, document))
+        assert isinstance(sheet, PriceSheet)
+        assert sheet.antigravity_plan is not None
+        assert sheet.antigravity_plan.usd_per_list_usd == pytest.approx((20.0 / WEEKS_PER_MONTH) / 50.0)
+
+    def test_a_sheet_without_the_section_still_loads(self, tmp_path: Path) -> None:
+        sheet = load_price_sheet(write_sheet(tmp_path, sheet_document()))
+        assert isinstance(sheet, PriceSheet)
+        assert sheet.antigravity_plan is None
+
+    def test_an_unmeasured_capacity_has_no_rate(self, tmp_path: Path) -> None:
+        document = sheet_document(antigravity_plan={
+            'price_usd': 20.0, 'period': 'month', 'weekly_capacity_list_usd': None,
+        })
+        sheet = load_price_sheet(write_sheet(tmp_path, document))
+        assert isinstance(sheet, PriceSheet)
+        assert sheet.antigravity_plan is not None
+        assert sheet.antigravity_plan.usd_per_list_usd is None
+
+    def test_the_chatgpt_login_keeps_its_own_figures_beside_it(self, tmp_path: Path) -> None:
+        document = sheet_document(
+            chatgpt_login={'price_usd': 20.0, 'period': 'month', 'weekly_capacity_list_usd': 50.0},
+            antigravity_plan={'price_usd': 10.0, 'period': 'week', 'weekly_capacity_list_usd': 40.0},
+        )
+        sheet = load_price_sheet(write_sheet(tmp_path, document))
+        assert isinstance(sheet, PriceSheet)
+        assert sheet.chatgpt_login.usd_per_list_usd == pytest.approx((20.0 / WEEKS_PER_MONTH) / 50.0)
+        assert sheet.antigravity_plan is not None
+        assert sheet.antigravity_plan.usd_per_list_usd == pytest.approx(10.0 / 40.0)
+
+    def test_a_non_positive_price_is_refused_naming_the_field(self, tmp_path: Path) -> None:
+        path = write_sheet(tmp_path, sheet_document(antigravity_plan={
+            'price_usd': 0, 'period': 'week', 'weekly_capacity_list_usd': None,
+        }))
+        with pytest.raises(PriceSheetError) as raised:
+            load_price_sheet(path)
+        assert 'antigravity_plan.price_usd' in str(raised.value)

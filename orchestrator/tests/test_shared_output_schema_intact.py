@@ -38,12 +38,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from shared.cli_invoke import (
-    _SCHEMA_OUTPUT_TOOL,
-    AgentResult,
-    SubprocessResult,
-    invoke_claude_agent,
-)
+from shared.cli_invoke import invoke_claude_agent
+from shared.cli_result import AgentResult, SubprocessResult
+from shared.transcript import SCHEMA_OUTPUT_TOOL
 
 # A non-trivial object schema, standing in for a recon/curator report schema
 # (get_report_schema()) — the literal shape whose output_schema flows through
@@ -140,7 +137,7 @@ async def test_wildcard_deny_becomes_tool_registry_filter(tmp_path: Path) -> Non
     assert '*' not in argv
     # Denying the schema tool would permission-block every structured-output
     # call (the CLI-2.1.168 bug).
-    assert _SCHEMA_OUTPUT_TOOL not in argv
+    assert SCHEMA_OUTPUT_TOOL not in argv
 
 
 @pytest.mark.asyncio

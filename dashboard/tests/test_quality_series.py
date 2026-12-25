@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from _project_runs_db import EventRow
 from _quality_rows import (
     NO_COST,
     NO_OUTCOMES,
@@ -20,10 +21,9 @@ from _quality_rows import (
     write_landing_events,
     write_quality_db,
 )
-from _runs_db_fixture import EventRow
 from shared.project_id import project_id_for_root
 from shared.quality_series.git_lines import ModuleLines
-from shared.quality_series.landings import GitCrossCheck, LinesBase
+from shared.quality_series.landings import GitCrossCheck, Landing, LinesBase
 from shared.quality_series.rows import (
     CharterClass,
     CharterClassSource,
@@ -43,6 +43,7 @@ from shared.quality_series.stats import (
     content_seed,
     cost_fit,
     ewma_limits,
+    ewma_series,
     log_residuals,
     reference_cost,
     wilson_interval,
@@ -69,9 +70,8 @@ AS_OF = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 FRESH = Provenance(as_of=AS_OF, state=DatumState.FRESH, reason=None, freshness_bound_seconds=1200,
                    served_at=AS_OF)
 
-AXIS_KEYS = {
-    'ordinal', 'merge_sha', 'task_id', 'landed_at', 'unit_id', 'git_first_parent', 'late_claim',
-}
+AXIS_KEYS = {'ordinal', 'merge_sha', 'task_id', 'landed_at'}
+"""What every axis point carries; unit_id, git_first_parent and late_claim only where they depart."""
 RATE_METRICS = (
     'rejected', 'reviewer_blocking', 'flakes_confirmed', 'flakes_real_red', 'review_rounds_ge2',
     'turns_capped',
@@ -127,6 +127,14 @@ def _metric(rows: list[LandingRow], metric: str, **kwargs) -> dict:
     return _wire(rows, **kwargs)['metrics'][metric]
 
 
+def _four_significant(x: float | None) -> float | None:
+    """The served precision of a rolling band or an EWMA line: 4 significant digits.
+
+    Restates the contract value on purpose, rather than importing the module's constant.
+    """
+    return None if x is None else float(f'{x:.4g}')
+
+
 def test_the_axis_serves_the_newest_window_newest_last() -> None:
     rows = history(150, start=T0)
 
@@ -139,25 +147,43 @@ def test_the_axis_serves_the_newest_window_newest_last() -> None:
     newest = rows[-1].landing
     assert windowed[-1] == {
         'ordinal': 149, 'merge_sha': newest.merge_sha, 'task_id': newest.task_id,
-        'landed_at': newest.landed_at.isoformat(), 'unit_id': newest.unit_id,
-        'git_first_parent': True, 'late_claim': False,
+        'landed_at': newest.landed_at.isoformat(),
     }
+
+
+def _base_point(landing: Landing) -> dict:
+    return {'ordinal': landing.ordinal, 'merge_sha': landing.merge_sha,
+            'task_id': landing.task_id, 'landed_at': landing.landed_at.isoformat()}
 
 
 def test_off_first_parent_and_late_claim_landings_stay_on_the_axis() -> None:
     rows = history(3, start=T0)
     side = replace(rows[1].landing, git_first_parent=False)
+    sha = rows[2].landing.merge_sha
     late = replace(
-        rows[2].landing, late_claim=True, unit_id=f'{rows[2].landing.merge_sha}:late',
+        rows[2].landing, late_claim=True, unit_id=f'{sha}:late',
         lines_base=LinesBase.UNMEASURABLE, base_sha=None,
     )
     rows = [rows[0], replace(rows[1], landing=side), replace(rows[2], landing=late)]
 
     axis = _wire(rows)['axis']
 
-    assert [(p['git_first_parent'], p['late_claim']) for p in axis] == [
-        (True, False), (False, False), (True, True),
+    assert axis == [
+        _base_point(rows[0].landing),
+        {**_base_point(side), 'git_first_parent': False},
+        {**_base_point(late), 'unit_id': f'{sha}:late', 'late_claim': True},
     ]
+
+
+def test_a_train_member_whose_unit_is_its_merge_sha_serves_no_unit_id() -> None:
+    rows = history(5, start=T0, units=[1, 3, 1])
+
+    axis = _wire(rows)['axis']
+
+    members = axis[1:4]
+    assert len({point['merge_sha'] for point in members}) == 1
+    assert all(row.landing.unit_id == row.landing.merge_sha for row in rows)
+    assert axis == [_base_point(row.landing) for row in rows]
 
 
 def test_every_metric_serves_one_point_per_axis_entry() -> None:
@@ -292,7 +318,8 @@ def test_rolling_is_the_wilson_band_over_the_last_hundred_measured_landings() ->
         else:
             lo, hi = wilson_interval(sum(block), len(block))
             assert (rolling['center'][t], rolling['lo'][t], rolling['hi'][t]) == (
-                sum(block) / len(block), lo, hi,
+                _four_significant(sum(block) / len(block)), _four_significant(lo),
+                _four_significant(hi),
             )
 
 
@@ -305,7 +332,36 @@ def test_a_baseline_freezes_at_two_hundred_measured_landings() -> None:
     assert served['baseline'] == {'p0': 0.2, 'state': 'frozen', 'since_ordinal': 0}
     assert set(served['ewma']) == {'line', 'ucl'}
     assert len(served['ewma']['line']) == len(served['ewma']['ucl']) == 250
-    assert served['ewma']['ucl'][-1] == ewma_limits(0.2, 0.05, 3, 250).ucl
+    assert served['ewma']['ucl'][-1] == _four_significant(ewma_limits(0.2, 0.05, 3, 250).ucl)
+
+
+def test_bands_and_control_lines_are_served_at_four_significant_digits_while_points_and_headlines_are_not(
+) -> None:
+    xs = _every(5, 250)
+    rows = history(250, start=T0, outcome=_rejections(xs),
+                   cost=lambda i: _costed(2.0 + (i % 7) / 3))
+    expected = block_rate_datum(xs, [row.landing.task_id for row in rows])
+
+    metrics = _wire(rows)['metrics']
+
+    rejected = metrics['rejected']
+    assert rejected['baseline']['p0'] == 0.2
+    assert rejected['ewma']['line'] == [
+        _four_significant(z) for z in ewma_series(xs, 0.05, 0.2)
+    ]
+    for metric_id, served in metrics.items():
+        derived = [served['rolling'][band] for band in ('center', 'lo', 'hi')]
+        if served['ewma'] is not None:
+            derived += [served['ewma']['line'], served['ewma']['ucl']]
+        for values in derived:
+            assert values == [_four_significant(x) for x in values], metric_id
+    usd = [2.0 + (i % 7) / 3 for i in range(250)]
+    assert 2.3333333333333335 in usd
+    assert metrics['all_role_usd']['points'] == usd
+    headline = rejected['headline']['value']
+    assert (headline['value'], headline['lo'], headline['hi']) == (
+        expected.rate, expected.lo, expected.hi,
+    )
 
 
 def test_a_baseline_is_provisional_from_one_hundred_measured_landings() -> None:

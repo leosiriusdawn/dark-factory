@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 
+import _checkout as _checkout
 from _predicate_exit import EXIT_ERROR, EXIT_NOT_YET, PredicateParser
 from orchestrator.offline_lane_names import command_key
 from orchestrator.offline_lane_records import RunRecord, RunRecordStore, StoredPass

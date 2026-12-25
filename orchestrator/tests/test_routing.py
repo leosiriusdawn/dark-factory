@@ -18,7 +18,7 @@ from _code_default_hatch import require_code_default_config
 from click.testing import CliRunner
 from pydantic import ValidationError
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD, InvocationBudgetBelowFloor
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_models import AccountConfig, UsageCapConfig
 
 import orchestrator.routing as routing_module

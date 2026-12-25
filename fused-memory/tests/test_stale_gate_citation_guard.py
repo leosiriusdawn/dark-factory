@@ -223,9 +223,11 @@ class TestStaleGateCitationError:
     `dependencies` array? Flat ``dict | None``, mirroring
     ``premise_lint_guard.premise_lint_error``."""
 
-    def test_stale_a_is_rejected(self):
+    @pytest.mark.parametrize('agent_id', [AGENT_ID, 'reconciliation-stage-2'])
+    def test_stale_a_is_rejected(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         err = stale_gate_citation_guard.stale_gate_citation_error(
-            STALE_A, AGENT_ID, live_dependencies=LIVE_DEPS,
+            STALE_A, agent_id, live_dependencies=LIVE_DEPS,
         )
         assert err is not None
         assert err['error_type'] == 'ReconStaleGateCitationRejected'
@@ -280,6 +282,11 @@ class TestStaleGateCitationError:
             assert stale_gate_citation_guard.stale_gate_citation_error(
                 STALE_A, agent_id, live_dependencies=LIVE_DEPS,
             ) is None
+
+    def test_alias_recon_spelling_is_policed(self):
+        assert stale_gate_citation_guard.stale_gate_citation_error(
+            STALE_A, 'reconciliation-stage-2', live_dependencies=LIVE_DEPS,
+        ) is not None
 
     def test_absent_or_non_str_details_is_a_no_op(self):
         for details in (None, '', 123, ['external deps 3660']):
@@ -436,7 +443,7 @@ class TestUpdateTaskBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         result = await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True, agent_id=AGENT_ID,
+            '3708', '/project', details=STALE_A, text_mode='append', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconStaleGateCitationRejected'
@@ -445,7 +452,7 @@ class TestUpdateTaskBoundary:
     @pytest.mark.asyncio
     async def test_corrected_citation_is_written(self, interceptor, taskmaster, live_row):
         result = await interceptor.update_task(
-            '3708', '/project', details=TRANSITIVE, append=True, agent_id=AGENT_ID,
+            '3708', '/project', details=TRANSITIVE, text_mode='append', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -454,7 +461,7 @@ class TestUpdateTaskBoundary:
     @pytest.mark.asyncio
     async def test_non_recon_writer_is_not_policed(self, interceptor, taskmaster, live_row):
         await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True,
+            '3708', '/project', details=STALE_A, text_mode='append',
             agent_id='claude-task-4919-implementer',
         )
 
@@ -463,7 +470,7 @@ class TestUpdateTaskBoundary:
     @pytest.mark.asyncio
     async def test_write_without_details_is_a_no_op(self, interceptor, taskmaster, live_row):
         await interceptor.update_task(
-            '3708', '/project', metadata={'x_relay_note': 'ok'}, agent_id=AGENT_ID,
+            '3708', '/project', metadata={'x_relay_note': 'ok'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -482,7 +489,7 @@ class TestUpdateTaskBoundary:
     @pytest.mark.asyncio
     async def test_replace_mode_is_also_rejected(self, interceptor, taskmaster, live_row):
         result = await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=False, agent_id=AGENT_ID,
+            '3708', '/project', details=STALE_A, text_mode='replace', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconStaleGateCitationRejected'
@@ -532,7 +539,7 @@ class TestUpdateTaskBoundary:
 
         result = await interceptor.update_task(
             '3708', '/project', details='pending external gates: 6508 (reify) landing',
-            append=True, agent_id=AGENT_ID,
+            text_mode='append', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') is None
@@ -545,7 +552,7 @@ class TestUpdateTaskBoundary:
         )
 
         await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True, agent_id=AGENT_ID,
+            '3708', '/project', details=STALE_A, text_mode='append', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()
@@ -555,7 +562,7 @@ class TestUpdateTaskBoundary:
         # The guard reuses the `before` read the recon-write-policy gate already
         # took; a recon-stage write still issues exactly one get_task.
         await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True, agent_id=AGENT_ID,
+            '3708', '/project', details=STALE_A, text_mode='append', agent_id=AGENT_ID,
         )
 
         assert taskmaster.get_task.await_count == 1
@@ -572,7 +579,7 @@ class TestUpdateTaskBoundary:
         )
 
         result = await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True, agent_id=AGENT_ID,
+            '3708', '/project', details=STALE_A, text_mode='append', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconTerminalWriteRejected'
@@ -585,7 +592,7 @@ class TestUpdateTaskBoundary:
         # The production call shape: server/tools.py::update_task always
         # forwards the key, `None` when the write leaves the array untouched.
         result = await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True,
+            '3708', '/project', details=STALE_A, text_mode='append',
             dependencies=None, agent_id=AGENT_ID,
         )
 
@@ -597,7 +604,7 @@ class TestUpdateTaskBoundary:
         self, interceptor, taskmaster, live_row,
     ):
         result = await interceptor.update_task(
-            '3708', '/project', details=TRANSITIVE, append=True,
+            '3708', '/project', details=TRANSITIVE, text_mode='append',
             dependencies=None, agent_id=AGENT_ID,
         )
 
@@ -611,7 +618,7 @@ class TestUpdateTaskBoundary:
         # Regression guard, not a RED signal: `[]` clears the array, so it must
         # not fall back to the live row the way `None` does.
         result = await interceptor.update_task(
-            '3708', '/project', details=STALE_A, append=True,
+            '3708', '/project', details=STALE_A, text_mode='append',
             dependencies=[], agent_id=AGENT_ID,
         )
 
@@ -653,7 +660,7 @@ class TestUpdateTaskMcpTool:
     ):
         result = await update_task_tool(
             id='3708', project_root=project_root,
-            details=STALE_A, append=True, agent_id=AGENT_ID,
+            details=STALE_A, text_mode='append', agent_id=AGENT_ID,
         )
 
         assert result['error_type'] == 'ReconStaleGateCitationRejected'
@@ -665,7 +672,7 @@ class TestUpdateTaskMcpTool:
     ):
         await update_task_tool(
             id='3708', project_root=project_root,
-            details=TRANSITIVE, append=True, agent_id=AGENT_ID,
+            details=TRANSITIVE, text_mode='append', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()

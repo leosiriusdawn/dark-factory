@@ -19,12 +19,11 @@ from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.task_curator import CandidateTask, TaskCurator
-from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+from fused_memory.recon_state.run_archive import recon_archive_root
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
-_CURATOR_MODULE = 'fused_memory.middleware.task_curator'
-_SWEEP = f'{_CURATOR_MODULE}.sweep_stale_pid_dirs'
+_SWEEP = 'shared.config_dir.sweep_stale_pid_dirs'
 _CURATOR_SWEEP_PREFIX = CONFIG_DIR_PREFIX + 'fm-curator-'
 _SWEEP_CEILING_SECONDS = 30.0
 _CREATE = {'action': 'create', 'justification': 'x'}

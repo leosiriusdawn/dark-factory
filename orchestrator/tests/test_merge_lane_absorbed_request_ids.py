@@ -26,7 +26,7 @@ from orchestrator.merge_lane import (
     MergeRequest,
     QueuedBranch,
     WaiterRecord,
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     enqueue_merge_request,
 )
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
@@ -139,10 +139,10 @@ async def test_door_coalesced_loser_resolves_to_the_primary_after_restart(
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
     primary = _make_req(tmp_path)
     loser = _make_req(tmp_path)
-    dispatched = await coalesce_or_enqueue_merge_request(queue, primary, store, registry)
-    coalesced = await coalesce_or_enqueue_merge_request(queue, loser, store, registry)
+    dispatched = await dedupe_merge_request(queue, primary, store, registry)
+    deduplicated = await dedupe_merge_request(queue, loser, store, registry)
     assert dispatched.dispatched
-    assert coalesced.in_flight
+    assert deduplicated.in_flight
 
     await _finalize(primary, MergeOutcome('blocked', reason='x'))
 
@@ -217,7 +217,7 @@ async def test_waiters_cancelled_with_a_replaced_primary_resolve_to_its_row(
     replacing = _make_req(tmp_path, snapshot_tip=replacing_tip)
 
     async def replace_with(req: MergeRequest) -> None:
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req, store, registry, classifier_git_ops=classifier,
         )
         assert result.dispatched, result

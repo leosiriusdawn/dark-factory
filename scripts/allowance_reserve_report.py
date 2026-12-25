@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """The weekly allowance-reserve report and the --state predicate, read-only over each project's runs.db.
 
-The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7. The script runs under the
-system interpreter with the standard library only, so it keeps its own copies of the producers'
-event names, the store path and the default calendar; scripts/tests/test_allowance_reserve_report.py
-pins every copy to its owner.
+The contract is plans/allowance-reserve-by-account-prd.md §6.6-6.7; reconciliation's reserve
+spend is counted on its own, from its served rows in the store it shares with the curator, and
+reads 'not read' when that store is not given. The script runs under the system interpreter with
+the standard library only, so it keeps its own copies of the producers' event names, the store
+path, the memory service's store name, the default calendar and reconciliation's role;
+scripts/tests/test_allowance_reserve_report.py pins every copy to its owner.
 """
 
 from __future__ import annotations
@@ -47,7 +49,9 @@ RUNS_DB_RELPATH: Final = Path('data/orchestrator/runs.db')
 PROXY_LOG_RELPATH: Final = Path('.cli-proxy-api/auths/logs/main.log')
 WEEKLY_LIMIT_ESTIMATE_USD: Final = 2190
 ALLOWANCE_WEIGHTS: Final = {'claude-fable-5-1': 2}
-NOT_RECORDED: Final = ('reconciliation', 'the nightly census', 'evals')
+NOT_RECORDED: Final = ('the nightly census', 'evals')
+RECONCILIATION_ROLE: Final = 'reconciliation'
+MEMORY_SERVICE_STORE_NAME: Final = 'curator_events.db'
 AFTER_RESTART: Final = timedelta(hours=1)
 WEEKDAYS: Final = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 WEEK: Final = timedelta(days=7)
@@ -843,6 +847,11 @@ class Report:
     def served(self, week: Week) -> list[ServedRow]:
         return [row for reading in self.readings for row in reading.served if week.holds(row.created_at)]
 
+    @property
+    def reads_memory_service(self) -> bool:
+        """Whether a store read is the memory service's, the one store reconciliation records to."""
+        return any(reading.store.path.name == MEMORY_SERVICE_STORE_NAME for reading in self.readings)
+
     def waits(self, week: Week) -> list[WaitRow]:
         return [row for reading in self.readings for row in reading.waits if week.holds(row.ended_at)]
 
@@ -938,8 +947,20 @@ def render_spend_by_project(report: Report, week: Week) -> list[str]:
     return render_tallies(f'Recorded spend on {report.account} by project (dollars as billed):', tallies)
 
 
+def render_reconciliation(report: Report, served: Iterable[ServedRow]) -> str:
+    """Reconciliation's protected-window tally, or 'not read' when no store read is the one it records to."""
+    heading = (
+        f'Reconciliation on {report.account} in the protected window (reserve_served, role {RECONCILIATION_ROLE})'
+    )
+    if not report.reads_memory_service:
+        return f"{heading}: not read: pass --store with the memory service's {MEMORY_SERVICE_STORE_NAME}"
+    by_role = tally_by(served, key=lambda row: row.role or '-', cost=lambda row: row.cost_usd)
+    return f'{heading}: {by_role.get(RECONCILIATION_ROLE, Tally())}'
+
+
 def render_spend_by_window(report: Report, week: Week) -> list[str]:
-    served = tally_by(report.served(week), key=lambda row: row.group, cost=lambda row: row.cost_usd)
+    served_rows = report.served(week)
+    served = tally_by(served_rows, key=lambda row: row.group, cost=lambda row: row.cost_usd)
     released = tally_by(
         (row for row in report.invocations(week) if row.completed_at >= week.release_at),
         key=lambda row: row.project_id,
@@ -950,6 +971,7 @@ def render_spend_by_window(report: Report, week: Week) -> list[str]:
         *render_tallies(
             f'Protected window on {report.account} (reserve_served, by project / tier / kind / role):', served
         ),
+        render_reconciliation(report, served_rows),
         *render_tallies(f'Release window on {report.account} (invocations, by project):', released),
     ]
 

@@ -10,6 +10,8 @@ import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from shared.durability import Durability, use_durability
+
 _HELPER_PRAGMAS = ('journal_mode', 'busy_timeout', 'synchronous', 'wal_autocheckpoint', 'journal_size_limit')
 
 _FULL_READBACK = {
@@ -45,8 +47,6 @@ class TestApplyFullDurabilityPragmasSync:
 
     def test_applies_the_scratch_triad_when_scratch_is_selected(self, tmp_path: Path) -> None:
         """Under SCRATCH only synchronous changes (0 == OFF), and the selection ends with its block."""
-        from shared.sqlite_durability import Durability, use_durability
-
         db_path = tmp_path / 'test.db'
         with use_durability(Durability.SCRATCH):
             assert _configured_readback(db_path) == {**_FULL_READBACK, 'synchronous': 0}

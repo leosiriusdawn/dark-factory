@@ -70,6 +70,7 @@ class TestSchedulerCallbacksDataclass:
             'allowance_reserve_refusal',
             'auto_eval_pair_gate',
             'api_dispatch_throttle',
+            'halted_lane_merge_waiter',
         }
 
     def test_is_frozen(self):

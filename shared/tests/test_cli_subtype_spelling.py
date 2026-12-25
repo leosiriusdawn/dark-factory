@@ -51,18 +51,12 @@ class Owner(NamedTuple):
     task_id: int
 
 
-XI2 = Owner('ξ2', 9872)
-XI3 = Owner('ξ3', 9875)
 OMICRON2 = Owner('ο2', 9896)
 
 #: Production files that still spell a subtype literal, keyed by repo path.
 SPELLING_ALLOWLIST: dict[str, Owner] = {
-    'fused-memory/scripts/probe_schema_max_turns.py': XI2,
     'orchestrator/src/orchestrator/agents/invoke.py': OMICRON2,
-    'orchestrator/src/orchestrator/agents/mimo_backend.py': XI3,
-    'orchestrator/src/orchestrator/agents/zcode_backend.py': XI3,
     'orchestrator/src/orchestrator/steward.py': OMICRON2,
-    'scripts/review_model_admission.py': XI2,
 }
 
 #: Values rule (a) flags anywhere.

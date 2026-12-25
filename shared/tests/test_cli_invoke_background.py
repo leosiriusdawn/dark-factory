@@ -40,13 +40,8 @@ from _transcript_fixtures import (
     confirmed_bash_launch,
 )
 
-from shared.cli_invoke import (
-    AgentFailureKind,
-    AgentResult,
-    SubprocessResult,
-    classify_agent_failure,
-    parse_claude_output,
-)
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.transcript import (
     detect_ended_awaiting_background,
     ended_awaiting_background_for_session,

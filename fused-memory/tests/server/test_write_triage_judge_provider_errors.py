@@ -2,10 +2,12 @@
 anything else surfaces as itself after one attempt (tasks 8521, 13952).
 
 Driven over a real loopback socket (``_mock_openai_server``), so the SDK
-client the production credential path builds is the one under test. Every
+client the production credential path builds is the one under test. The
+triage-count class drives that real client over an in-memory transport
+instead, because its subject is the count and not the wire. Every
 retry wait is configured to zero, or named by a ``retry-after: 0``, so no test
-sleeps: the work units counted are the requests the server recorded and the
-verdict's ``attempts``.
+sleeps: the work units counted are the requests the server (or the in-memory
+handler) recorded and the verdict's ``attempts``.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from __future__ import annotations
 import logging
 import types
 from typing import Any, NamedTuple
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import anthropic
 import openai
@@ -24,6 +26,7 @@ from _mock_openai_server import (
     mock_openai_server,
     responses_body,
 )
+from _real_openai_sdk import CannedSequence, real_sdk_over
 
 from fused_memory.server.write_triage import (
     OUTCOME_AMENDED,
@@ -44,6 +47,7 @@ _RESTATES = '{"verdict": "restates", "candidate_id": "m1"}'
 _AMENDS = '{"verdict": "amends", "candidate_id": "m1"}'
 _ERROR_BODY = {'error': {'message': 'boom', 'type': 'server_error'}}
 _IN_JUDGE_BAND = 0.80
+_IN_MEMORY_JUDGE_URL = 'http://judge.test/v1'
 
 
 def _decision() -> BandDecision:
@@ -99,9 +103,9 @@ _ARMS = {
 
 
 def _service(
-    arm: _Arm, server: MockOpenAIServer, **write_triage: object,
+    arm: _Arm, judge_api_url: str, **write_triage: object,
 ) -> types.SimpleNamespace:
-    """A memory service whose judge reaches *server* through the production credential path.
+    """A memory service whose judge reaches *judge_api_url* through the production credential path.
 
     The explicit ``api_key`` matters: a dispatched shell has no ``OPENAI_API_KEY``.
     Retries wait zero seconds unless *write_triage* overrides it.
@@ -111,7 +115,7 @@ def _service(
             write_triage=types.SimpleNamespace(
                 judge_provider=arm.provider,
                 judge_model='test-model',
-                judge_api_url=arm.judge_api_url(server),
+                judge_api_url=judge_api_url,
                 t_high=T_HIGH,
                 t_low=T_LOW,
                 **({'judge_retry_base_delay_seconds': 0.0} | write_triage),
@@ -130,7 +134,7 @@ def _service(
 
 async def _judge(arm: _Arm, server: MockOpenAIServer, **write_triage: object) -> Any:
     return await judge_write(
-        memory_service=_service(arm, server, **write_triage),
+        memory_service=_service(arm, arm.judge_api_url(server), **write_triage),
         content='c', project_id='p',
         decision=_decision(), candidates=[search_candidate(score=_IN_JUDGE_BAND)],
     )
@@ -242,10 +246,8 @@ class TestEachJudgeArmRetriesOnlyATransientAnswer:
 
 class TestTriageCountsOneOutcomePerWrite:
     @staticmethod
-    async def _triage(
-        server: MockOpenAIServer, counter: TriageFailOpenCounter,
-    ) -> BandDecision:
-        service = _service(_ARMS['responses'], server)
+    async def _triage(counter: TriageFailOpenCounter) -> BandDecision:
+        service = _service(_ARMS['responses'], _IN_MEMORY_JUDGE_URL)
         service.search = AsyncMock(
             return_value=SearchResults([search_candidate(score=_IN_JUDGE_BAND)]),
         )
@@ -258,17 +260,15 @@ class TestTriageCountsOneOutcomePerWrite:
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
         counter = TriageFailOpenCounter()
-        with mock_openai_server() as server:
-            server.set_response_sequence(
-                '/responses',
-                [(503, _ERROR_BODY), (503, _ERROR_BODY), (200, responses_body(_AMENDS))],
-            )
+        upstream = CannedSequence(
+            [(503, _ERROR_BODY), (503, _ERROR_BODY), (200, responses_body(_AMENDS))],
+        )
 
-            with caplog.at_level(logging.INFO, logger='fused_memory.server.write_triage_judge'):
-                decision = await self._triage(server, counter)
+        with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(upstream)), \
+                caplog.at_level(logging.INFO, logger='fused_memory.server.write_triage_judge'):
+            decision = await self._triage(counter)
 
-            assert len(server.requests_to('/responses')) == 3
-
+        assert len(upstream.requests_to('/responses')) == 3
         assert decision.outcome == OUTCOME_AMENDED
         assert decision.fail_open_stage is None
         assert counter.live_count() == 0
@@ -284,14 +284,13 @@ class TestTriageCountsOneOutcomePerWrite:
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
         counter = TriageFailOpenCounter()
-        with mock_openai_server() as server:
-            server.set_response_sequence('/responses', [(503, _ERROR_BODY)])
+        upstream = CannedSequence([(503, _ERROR_BODY)])
 
-            with caplog.at_level(logging.WARNING, logger='fused_memory.server.write_triage'):
-                decision = await self._triage(server, counter)
+        with patch('openai.AsyncOpenAI', side_effect=real_sdk_over(upstream)), \
+                caplog.at_level(logging.WARNING, logger='fused_memory.server.write_triage'):
+            decision = await self._triage(counter)
 
-            assert len(server.requests_to('/responses')) == 3
-
+        assert len(upstream.requests_to('/responses')) == 3
         assert decision.outcome == OUTCOME_STORED
         assert decision.fail_open_stage is FailOpenStage.JUDGE
         assert counter.live_count() == 1

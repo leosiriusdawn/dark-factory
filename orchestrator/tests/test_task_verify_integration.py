@@ -12,7 +12,8 @@ Row groups:
 
 * A, ``TestLaptopCli``: the laptop CLI and its transport, rows 1, 2, 3, 4, 19, 24.
 * B, ``TestHarnessDispatcher``: the harness dispatcher with no merge worker,
-  rows 5, 8, 11, 15, 18, 21, 23, 25, 34.
+  rows 5, 8, 11, 15, 18, 21, 23, 25, 34, plus
+  ``plans/per-consumer-resource-recording-prd.md`` §7 "Remote carry" (task 10459).
 * C, ``TestHostHealthWithTheMergeWorker``: host health with the real merge
   worker, rows 6, 7, 9, 12, 14, 20, 28, 32, 48.
 * D, ``TestThroughTheTaskWorkflow``: through a real TaskWorkflow, rows 10, 13,
@@ -93,7 +94,7 @@ from orchestrator.task_verify_spec import (
 )
 from orchestrator.verify import VerifyResult, admission_active, run_scoped_verification
 from orchestrator.verify_cancel import pgid_file, read_worktree_path, worktree_path_file
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_runner import (
     ConcurrentDispatchError,
@@ -371,6 +372,50 @@ class TestHarnessDispatcher:
             (test_command,) = (c for c in record['commands'] if c['label'] == 'test')
             assert test_command['rc'] == 0
             assert isinstance(test_command['duration_secs'], int | float)
+            assert scene.unwound(), scene.turns()
+
+    @_CLI_TIMEOUT
+    async def test_remote_carry_a_laptop_verify_leaves_one_event_per_command_it_ran(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``plans/per-consumer-resource-recording-prd.md`` §7 row "Remote carry" (task 10459)."""
+        async with open_scene(tmp_path, monkeypatch, **_REMOTE_MINE) as scene:
+            result = await scene.call([scene.module(MODULE)])
+
+            assert result.passed, result.summary
+            assert scene.legs.spawned_at('laptop')
+            rows = scene.events(EventType.verify_command_resources)
+            records = [row['data']['record'] for row in rows]
+            assert len(rows) == 3, rows
+            assert {record['leg'] for record in records} == {'test', 'lint', 'type'}
+            assert all(row['data']['runner'] == LAPTOP for row in rows), rows
+            assert all(row['task_id'] == scene.task_id for row in rows), rows
+            assert all(record['task_id'] == scene.task_id for record in records), records
+            assert all(row['data']['request_id'] for row in rows), rows
+            assert all(row['data']['merge_sha'] is None for row in rows), rows
+            (name,) = fnmatch.filter(scene.archived_files(), f'attempt-1.remote-{LAPTOP}.pass-summary-*.json')
+            pass_summary = json.loads((scene.archive_root / scene.task_id / name).read_text())
+            assert pass_summary['command_resources'] == records
+            assert scene.unwound(), scene.turns()
+
+    async def test_remote_carry_counterpart_a_local_verify_leaves_one_local_event_per_command(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Row 8's ineligible ('other_module') verify, recorded on the dispatcher's own host (task 10459)."""
+        policy = {'verify_task_host_policy': 'remote_modules', 'verify_task_remote_modules': [SECOND_MODULE]}
+        async with open_scene(tmp_path, monkeypatch, **policy) as scene:
+            result = await scene.call([scene.module(MODULE)])
+
+            assert result.passed, result.summary
+            assert scene.laptop.calls == []
+            rows = scene.events(EventType.verify_command_resources)
+            assert len(rows) == 3, rows
+            assert {row['data']['record']['leg'] for row in rows} == {'test', 'lint', 'type'}
+            assert {
+                (row['task_id'], row['data']['runner'], row['data']['task_id'],
+                 row['data']['request_id'], row['data']['merge_sha'])
+                for row in rows
+            } == {(scene.task_id, 'local', scene.task_id, None, None)}
             assert scene.unwound(), scene.turns()
 
     @pytest.mark.parametrize('ineligible', ['other_module', 'force_workspace'])
@@ -845,9 +890,10 @@ class TestHostHealthWithTheMergeWorker:
 _REMOTE_ALL: dict[str, Any] = {'verify_task_host_policy': 'remote_all'}
 _LINT, _TEST = 'lint', 'test'
 """The workstation-wide legs a workflow verify runs (the workflow config defines no modules)."""
+# Not disk_full: a host out of disk is benched in its own 'disk' class (task 7038).
 _INFRA = VerifyResult(
-    passed=False, test_output='', lint_output='', type_output='', summary='host out of space',
-    category=sorted(INFRA_TRANSIENT_CATEGORIES)[0],
+    passed=False, test_output='', lint_output='', type_output='', summary='transient host fault',
+    category=sorted(INFRA_TRANSIENT_CATEGORIES - {FailureCategory.DISK_FULL})[0],
 )
 _GREEN = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='', summary='All checks passed',

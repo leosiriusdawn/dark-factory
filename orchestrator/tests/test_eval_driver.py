@@ -1214,12 +1214,12 @@ class TestRunEvalPlan:
     async def test_a_reused_worktree_resumes_its_relocated_plan(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
-        from orchestrator.workflow import _meta_root_for_worktree
+        from orchestrator.artifacts import meta_root_for_worktree
 
         wt = tmp_path / 'wt'
         wt.mkdir()
         resumed = {'steps': [{'id': 's1', 'status': 'done'}, {'id': 's2', 'status': 'pending'}]}
-        meta_root = _meta_root_for_worktree(wt)
+        meta_root = meta_root_for_worktree(wt)
         meta_root.mkdir(parents=True)
         (meta_root / 'plan.json').write_text(json.dumps(resumed))
 

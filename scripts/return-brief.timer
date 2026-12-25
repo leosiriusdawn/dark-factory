@@ -6,7 +6,8 @@ Description=Nightly timer for the cross-project return brief (task 5376)
 #
 #   03:00  legibility-trickle@
 #   03:30  fused-memory-flag-marker-sweep
-#   04:00  reclaim-orphaned-worktrees  AND  legibility-transcript-check@
+#   04:00  (held by the orphaned-worktree-reclaim and legibility transcript
+#          check recurrence chains, which run as tasks, not timers)
 #   04:30  legibility-trickle-health@
 #   05:00  memory-metadata-coverage-census
 #   05:30  this job

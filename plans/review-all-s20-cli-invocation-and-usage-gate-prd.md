@@ -639,6 +639,8 @@ class CliSubtype(StrEnum):
     ERROR = 'error'; ERROR_EMPTY_OUTPUT = 'error_empty_output'
     ERROR_CLI_INPUT_REJECTED = 'error_cli_input_rejected'
     ERROR_TIMEOUT_KILLED_WITH_PROGRESS = 'error_timeout_killed_with_progress'; TEXT_OUTPUT = 'text_output'
+    # minted by the mimo backend; added by ξ3 under D9 (repo-minted, so members, not raw strs)
+    ERROR_NO_SESSION = 'error_no_session'; ERROR_NO_ROOT_SESSION = 'error_no_root_session'
     @property
     def minted(self) -> bool: ...
     @classmethod

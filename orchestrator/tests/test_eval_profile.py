@@ -27,6 +27,7 @@ import pytest
 from shared.transcript_archive import resolve_archive_root
 
 from orchestrator import config
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.profile import (
@@ -54,7 +55,7 @@ def _changed_leaf_paths(a: OrchestratorConfig, b: OrchestratorConfig) -> set[str
 
 
 def test_eval_profile_documented_keys():
-    """EVAL_PROFILE is exactly the 8 documented leaves — no more, no less."""
+    """EVAL_PROFILE is exactly the 9 documented leaves — no more, no less."""
     assert {
         'rebase_before_verify': False,
         'inter_iteration_rebase': False,
@@ -64,6 +65,7 @@ def test_eval_profile_documented_keys():
         'fused_memory.url': 'http://127.0.0.1:1',
         'strict_mcp_config': True,
         'transcript_archive.root': UnderEvalRoot('agent-transcripts'),
+        'codex_auth': CodexAuth.CHATGPT_LOGIN,
     } == EVAL_PROFILE
 
 

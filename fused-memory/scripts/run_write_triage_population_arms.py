@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import openai
+from shared.safe_io import write_staged_texts
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -1188,22 +1189,6 @@ def _fixture_reports(values: Sequence[str]) -> dict[str, dict[str, Any]] | None:
     return reports
 
 
-def _write_staged(bodies: Mapping[Path, str]) -> None:
-    """Write every body beside its path before moving any into place.
-
-    A body that cannot be written therefore replaces none of the files.
-    """
-    staged = {Path(path): Path(path).with_name(f'{Path(path).name}.tmp') for path in bodies}
-    try:
-        for path, body in bodies.items():
-            staged[Path(path)].write_text(body, encoding='utf-8')
-        for path, temporary in staged.items():
-            os.replace(temporary, path)
-    finally:
-        for temporary in staged.values():
-            temporary.unlink(missing_ok=True)
-
-
 def _jsonl_body(rows: Iterable[Mapping[str, Any]]) -> str:
     return ''.join(json.dumps(row, sort_keys=True, ensure_ascii=False) + '\n' for row in rows)
 
@@ -1229,7 +1214,7 @@ def _command_publish(args: argparse.Namespace) -> int:
             **stats, 'path': repo_relative(args.pairs_out), 'sha256': _sha256(pairs_body),
         },
     )
-    _write_staged({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
+    write_staged_texts({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
     print(json.dumps({
         'population_out': str(args.population_out), 'pairs_out': str(args.pairs_out),
         'n_judge_band': artifact['population']['n_judge_band'],
@@ -1256,7 +1241,7 @@ def _command_publish_write_time(args: argparse.Namespace) -> int:
             'already_rated': [record for _, record in sources],
         },
     )
-    _write_staged({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
+    write_staged_texts({args.pairs_out: pairs_body, args.population_out: _json_body(artifact)})
     population = artifact['population']
     print(json.dumps({
         'population_out': str(args.population_out), 'pairs_out': str(args.pairs_out),

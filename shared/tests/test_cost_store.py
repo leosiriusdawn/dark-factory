@@ -14,6 +14,7 @@ import aiosqlite
 import pytest
 
 from shared.billing_mode import BillingMode
+from shared.cgroup_placement import RESOURCE_COLUMNS, AttemptResources, CgroupCapture
 from shared.cost_store import CapReason, CostStore
 from shared.invocation_attempts import returned_attempt_sql
 
@@ -1296,8 +1297,10 @@ _NEW_INVOCATION_COLUMNS = ('model_id', 'capped_reason')
 _NEW_INVOCATION_COLUMNS_SET = set(_NEW_INVOCATION_COLUMNS)
 _RESUME_PROVENANCE_COLUMNS = ('resumed', 'session_id', 'sysprompt_sha')
 _ATTEMPT_COLUMNS = ('invocation_id', 'attempt', 'returned')
+_RESOURCE_COLUMNS = tuple(name for name, _ in RESOURCE_COLUMNS)
 _ADDED_COLUMNS_IN_ORDER = (
     *_NEW_INVOCATION_COLUMNS, 'billing_mode', *_RESUME_PROVENANCE_COLUMNS, *_ATTEMPT_COLUMNS,
+    *_RESOURCE_COLUMNS,
 )
 
 
@@ -1837,14 +1840,16 @@ class TestSaveInvocationResumeProvenance:
 
 
 class TestInvocationsAttemptColumns:
-    """``invocation_id``, ``attempt`` and ``returned`` are the last three columns (S20 ζ)."""
+    """``invocation_id``, ``attempt`` and ``returned`` directly follow ``sysprompt_sha`` (S20 ζ)."""
 
-    async def test_fresh_db_appends_them_last(self, tmp_path: Path):
+    async def test_fresh_db_places_them_after_sysprompt_sha(self, tmp_path: Path):
         db = tmp_path / 'fresh.db'
         async with CostStore(db):
             pass
 
-        assert _invocation_columns(db)[-3:] == list(_ATTEMPT_COLUMNS)
+        columns = _invocation_columns(db)
+        start = columns.index('sysprompt_sha') + 1
+        assert columns[start:start + 3] == list(_ATTEMPT_COLUMNS), columns
 
     async def test_id_is_nullable_and_the_counters_default_to_one(self, tmp_path: Path):
         """A NULL id is an unlinked single-shot call; a defaulted row is its returned attempt 1."""
@@ -1960,6 +1965,116 @@ class TestSaveInvocationAttempt:
                 await store.save_invocation(**_invocation_kwargs(**fields))
 
         assert named in str(excinfo.value)
+        assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
+
+
+def _pre_resources_cost_db(path: Path) -> None:
+    """Create a cost DB at the post-S20-ζ, pre-C5 shape, carrying one row.
+
+    Built with plain ``sqlite3`` for the same reason as :func:`_legacy_cost_db`.
+    """
+    _pre_attempt_cost_db(path)
+    conn = sqlite3.connect(str(path))
+    for column, ddl in (
+        ('invocation_id', 'TEXT'),
+        ('attempt', 'INTEGER NOT NULL DEFAULT 1'),
+        ('returned', 'INTEGER NOT NULL DEFAULT 1'),
+    ):
+        conn.execute(f'ALTER TABLE invocations ADD COLUMN {column} {ddl}')
+    conn.commit()
+    conn.close()
+
+
+_MEASURED_RESOURCES = AttemptResources(
+    cgroup_capture=CgroupCapture.EXIT,
+    cgroup_capture_reason='read /sys/fs/cgroup/x/agent-1 at exit',
+    cpu_usec=4200,
+    memory_peak_bytes=67108864,
+    swap_peak_bytes=4096,
+    cpu_stall_some_usec=11,
+    memory_stall_some_usec=21,
+    memory_stall_full_usec=22,
+    io_stall_some_usec=31,
+)
+_SELECT_RESOURCES = f'SELECT {", ".join(_RESOURCE_COLUMNS)} FROM invocations'
+
+
+class TestInvocationsResourceColumns:
+    """The nine C5 columns follow ``returned``; NULL means no placement was attempted."""
+
+    async def test_fresh_db_places_them_after_returned(self, tmp_path: Path):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        start = columns.index('returned') + 1
+        assert columns[start:start + 9] == list(_RESOURCE_COLUMNS), columns
+
+    @pytest.mark.parametrize('column', _RESOURCE_COLUMNS)
+    async def test_each_is_nullable_with_no_default(self, tmp_path: Path, column: str):
+        db = tmp_path / 'fresh.db'
+        async with CostStore(db):
+            pass
+
+        assert _invocation_column_specs(db)[column] == (0, None)
+
+    async def test_pre_c5_db_gains_them_and_its_row_reads_null(self, tmp_path: Path):
+        fresh = tmp_path / 'fresh.db'
+        async with CostStore(fresh):
+            pass
+        db = tmp_path / 'pre-c5.db'
+        _pre_resources_cost_db(db)
+        assert not set(_RESOURCE_COLUMNS) & set(_invocation_columns(db))
+
+        async with CostStore(db):
+            pass
+        async with CostStore(db):
+            pass
+
+        columns = _invocation_columns(db)
+        assert columns == _invocation_columns(fresh)
+        assert all(columns.count(column) == 1 for column in _RESOURCE_COLUMNS), columns
+        assert _invocation_rows(db, _SELECT_RESOURCES) == [(None,) * 9]
+
+    async def test_a_reading_round_trips_every_column(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_invocation_kwargs(), resources=_MEASURED_RESOURCES)
+
+        assert _invocation_rows(db, _SELECT_RESOURCES) == [
+            ('exit', 'read /sys/fs/cgroup/x/agent-1 at exit',
+             4200, 67108864, 4096, 11, 21, 22, 31),
+        ]
+        assert _invocation_rows(db, 'SELECT typeof(cgroup_capture) FROM invocations') == [
+            ('text',),
+        ]
+
+    async def test_omitting_resources_stores_nine_nulls(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(**_invocation_kwargs())
+
+        assert _invocation_rows(db, _SELECT_RESOURCES) == [(None,) * 9]
+
+    async def test_an_unavailable_reading_stores_its_reason_only(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            await store.save_invocation(
+                **_invocation_kwargs(),
+                resources=AttemptResources.unavailable('before_spawn raised OSError'),
+            )
+
+        assert _invocation_rows(db, _SELECT_RESOURCES) == [
+            ('unavailable', 'before_spawn raised OSError', *(None,) * 7),
+        ]
+
+    async def test_a_non_record_raises_before_any_row(self, tmp_path: Path):
+        db = tmp_path / 'costs.db'
+        async with CostStore(db) as store:
+            with pytest.raises(TypeError, match='AttemptResources'):
+                await store.save_invocation(**_invocation_kwargs(), resources='exit')  # type: ignore[arg-type]  # debt: ticket tkt_0RY8JHGQPQTW27HMPKKQM3FS0S
+
         assert _invocation_rows(db, 'SELECT COUNT(*) FROM invocations') == [(0,)]
 
 

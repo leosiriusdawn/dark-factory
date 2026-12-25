@@ -15,10 +15,15 @@ adjudications. A deterministic
 plan is :func:`run_plan` with no verdicts at all: only the deterministic rows
 plan a heal, and every other link is reported unexamined.
 
-An apply run drains the pending heals oldest first. Each heal re-reads its
+An apply run drains the pending heals of its source in the projects it is given,
+oldest first; it names, by project, the pending heals it left outside them. An
+unattended apply also leaves every heal only a ``--dry-run`` sweep staged (see
+:attr:`ActionRow.dry_run_only`); an approved one takes them. Each heal re-reads its
 record live, and is skipped when the record no longer shows what it was
 planned against; otherwise it sends exactly one write, then re-reads the
-record to verify it. An unattended run makes at most ``max_actions_per_run``
+record to verify it. That read settles every write, so a write whose reply did
+not say it landed (a client timeout) is applied, and undoable, when the record
+shows the planned after-image, and failed otherwise. An unattended run makes at most ``max_actions_per_run``
 write attempts and escalates a backlog beyond its multiple; an operator who
 approves the exact pending plan by sha lifts both. Any run stops, and
 escalates, after ``write_failure_streak`` consecutive failed heals. An apply
@@ -46,8 +51,9 @@ import hashlib
 import itertools
 import json
 import logging
+import shlex
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -57,6 +63,7 @@ from shared.project_layout import escalation_queue_dir
 from shared.safe_io import atomic_write_text
 from shared.streak import KeyedStreaks
 
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.maintenance.link_adjudicator import LinkAdjudicator, LinkPair, LinkVerdict
 from fused_memory.maintenance.link_heal import (
     COMPLETION_ACTIONS,
@@ -105,7 +112,6 @@ from fused_memory.maintenance.link_heal_store import (
     MetadataChange,
     StoreReadFailed,
 )
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 
 if TYPE_CHECKING:
     from fused_memory.config.schema import LinkHealConfig
@@ -129,10 +135,42 @@ def undo_command(run_id: str) -> str:
     as operators are shown it."""
     return f'{LINK_HEAL_SCRIPT} undo --run {run_id}'
 
+
+#: The CLI flags that select each plan source's pending plan, for ``apply`` and ``status``.
+SOURCE_FLAGS: Mapping[RunSource, tuple[str, ...]] = MappingProxyType({
+    RunSource.CORPUS: (),
+    RunSource.ADJUDICATOR: ('--from-adjudicator',),
+    RunSource.DETERMINISTIC: ('--deterministic',),
+    RunSource.SWEEP: ('--sweep',),
+})
+
+
+def _scope_args(source: RunSource, projects: Iterable[str]) -> list[str]:
+    return [
+        *SOURCE_FLAGS[source],
+        *(arg for project in projects for arg in ('--project', project)),
+    ]
+
+
+def pending_plan_command(source: RunSource, projects: Iterable[str]) -> str:
+    """The read-only command that prints *source*'s pending plan in *projects*, its sha
+    and the command that approves it."""
+    return shlex.join([
+        LINK_HEAL_SCRIPT, 'status', '--pending-plan', *_scope_args(source, projects),
+    ])
+
+
+def approve_command(source: RunSource, projects: Iterable[str], plan_sha256: str) -> str:
+    """The command that applies *source*'s pending plan in *projects*, approved by its sha."""
+    return shlex.join([
+        LINK_HEAL_SCRIPT, 'apply', *_scope_args(source, projects),
+        '--approved-plan-sha', plan_sha256,
+    ])
+
 #: A share ceiling judges only a run with at least this many adjudicated pairs.
 SHARE_ESCAPE_MIN_PAIRS = 20
 
-PLAN_FORMAT = 'link-heal-plan/1'
+PLAN_FORMAT = 'link-heal-plan/2'
 
 CAP_BIT = 'max_actions_per_run'
 STREAK_STOP = 'write_failure_streak'
@@ -182,9 +220,10 @@ EscapeFiler = Callable[[Escape], str | None]
 
 
 def backlog_escape(
-    pending_count: int, limits: RunLimits, *, projects: Sequence[str],
+    pending_count: int, limits: RunLimits, *, projects: Sequence[str], review_command: str,
 ) -> Escape | None:
-    """The backlog escape, when more heals are pending than the cap drains in its multiple."""
+    """The backlog escape, when more heals are pending than the cap drains in its multiple;
+    *review_command* prints the pending plan the escape is about."""
     threshold = limits.max_actions_per_run * limits.backlog_multiplier
     if pending_count <= threshold:
         return None
@@ -200,6 +239,7 @@ def backlog_escape(
             'max_actions_per_run': limits.max_actions_per_run,
             'backlog_multiplier': limits.backlog_multiplier,
             'projects': list(projects),
+            'pending_plan_command': review_command,
         },
     )
 
@@ -347,9 +387,10 @@ _ESCAPE_ROUTES: Mapping[str, _EscapeRoute] = MappingProxyType({
     BACKLOG_ANCHOR: _EscapeRoute(
         category='risk_identified',
         suggested_action=(
-            'Run `fused-memory/scripts/link_heal.py status` and review the plan document; '
-            'apply a reviewed plan with `apply --approved-plan-sha`, or raise '
-            'link_heal.max_actions_per_run.'
+            'Run the detail\'s `pending_plan_command` (read-only). It prints the heals '
+            'pending now for the run\'s source and projects, their counts, the plan\'s '
+            'sha256 and the exact apply command that approves it. Review the plan, then run '
+            'that command, or raise link_heal.max_actions_per_run.'
         ),
     ),
     WRITE_FAILURE_ANCHOR: _EscapeRoute(
@@ -364,7 +405,8 @@ _ESCAPE_ROUTES: Mapping[str, _EscapeRoute] = MappingProxyType({
     MISFILE_SHARE_ANCHOR: _EscapeRoute(
         category='risk_identified',
         suggested_action=(
-            'Review the plan document (`fused-memory/scripts/link_heal.py status`) and the '
+            'Review the pending plan (`fused-memory/scripts/link_heal.py status '
+            '--pending-plan` with the apply\'s source and --project flags) and the '
             'adjudicator plan runs\' verdicts in link_heal.db\'s adjudications table. If the '
             'misfile share is real, raise link_heal.misfile_share_ceiling and re-run apply; '
             'otherwise fix the adjudicator and re-plan.'
@@ -373,7 +415,8 @@ _ESCAPE_ROUTES: Mapping[str, _EscapeRoute] = MappingProxyType({
     CORRECTS_SHARE_ANCHOR: _EscapeRoute(
         category='risk_identified',
         suggested_action=(
-            'Review the plan document (`fused-memory/scripts/link_heal.py status`) and the '
+            'Review the pending plan (`fused-memory/scripts/link_heal.py status '
+            '--pending-plan` with the apply\'s source and --project flags) and the '
             'adjudicator plan runs\' verdicts in link_heal.db\'s adjudications table. If the '
             'CORRECTS share is real, raise link_heal.corrects_share_ceiling and re-run apply; '
             'otherwise fix the adjudicator and re-plan.'
@@ -484,11 +527,18 @@ class RunReport:
     counts: RunCounts
     plan_sha256: str | None = None
     plan_path: Path | None = None
+    #: For a plan run, the apply that approves this plan: same source, same projects.
+    approve_command: str | None = None
 
 
 def render_plan_document(rows: Iterable[ActionRow]) -> bytes:
     """The canonical plan document for *rows*: the same rows always render the same bytes."""
-    document = {'format': PLAN_FORMAT, 'actions': [_plan_entry(row) for row in rows]}
+    entries = [_plan_entry(row) for row in rows]
+    document = {
+        'format': PLAN_FORMAT,
+        'actions': entries,
+        'dry_run_only': sum(entry['dry_run_only'] for entry in entries),
+    }
     return (json.dumps(document, sort_keys=True, indent=2) + '\n').encode('utf-8')
 
 
@@ -514,6 +564,7 @@ def _plan_entry(row: ActionRow) -> dict[str, Any]:
         'basis_key': heal.basis_key,
         'child_sha256': heal.child_sha256,
         'parent_sha256': heal.parent_sha256,
+        'dry_run_only': row.dry_run_only,
     }
 
 
@@ -640,7 +691,7 @@ async def run_plan(
     finishes stopped by it.
     """
     plan = await build_plan(bases, store=store, census=census, projects=projects)
-    run_id = ledger.start_run(source, writes=False)
+    run_id = ledger.start_run(source, writes=False, projects=projects)
     return await _publish_plan(
         plan, run_id,
         ledger=ledger, limits=limits, projects=projects, source=source,
@@ -666,27 +717,32 @@ async def _publish_plan(
 
     Its examinations commit with its new heals and with the retirement of the
     pending heals of *source* they supersede, or roll back with them; a heal
-    outside *enabled_actions* is recorded and never staged. *escapes*, and the
-    backlog and share escapes an apply of *source*'s pending heals would raise
+    outside *enabled_actions* is recorded and never staged. The plan document,
+    its sha and its forecasts cover *source*'s pending heals in *projects*:
+    *escapes*, and the backlog and share escapes an apply of those would raise
     now, are recorded as ``would_escape``; *escaped* discloses the escapes the
     run has already filed.
 
-    With *withhold_uncalibrated*, every pending heal of *source* whose verdict came
+    With *withhold_uncalibrated*, every pending heal of *source* in *projects* whose verdict came
     from an adjudicator with no passing calibration is withheld first, so a fresh
     verdict's identical heal is staged as new rather than matched to it.
     """
     withheld = (
-        _withhold_uncalibrated(ledger.pending_actions(source), ledger=ledger, run_id=run_id)[1]
+        _withhold_uncalibrated(
+            ledger.pending_actions(source, projects), ledger=ledger, run_id=run_id,
+        )[1]
         if withhold_uncalibrated
         else 0
     )
-    examinations = _stage(plan.decisions, ledger, ledger.pending_actions(source), enabled_actions)
+    examinations = _stage(
+        plan.decisions, ledger, ledger.pending_actions(source, projects), enabled_actions,
+    )
     counts = replace(
         _staged_counts(plan.counts, examinations),
         escaped=tuple(escaped), withheld_uncalibrated=withheld,
     )
     try:
-        with ledger.publishing_planned(run_id, examinations, source) as pending:
+        with ledger.publishing_planned(run_id, examinations, source, projects) as pending:
             document = render_plan_document(pending)
             await asyncio.to_thread(atomic_write_text, plan_path, document.decode('utf-8'))
     except OSError as failure:
@@ -695,14 +751,20 @@ async def _publish_plan(
         ledger.finish_run(run_id, counts=counts.as_json())
         return RunReport(run_id=run_id, counts=counts)
     sha = plan_sha256(document)
-    backlog = backlog_escape(len(pending), limits, projects=projects)
+    backlog = backlog_escape(
+        len(pending), limits, projects=projects,
+        review_command=pending_plan_command(source, projects),
+    )
     shares = adjudicated_share_escapes(pending, ledger, limits, projects=projects)
     would_escape = tuple(
         escape.anchor for escape in (backlog, *shares, *escapes) if escape is not None
     )
     counts = replace(counts, would_escape=would_escape)
     ledger.finish_run(run_id, counts=counts.as_json(), plan_sha256=sha, plan_path=plan_path)
-    return RunReport(run_id=run_id, counts=counts, plan_sha256=sha, plan_path=plan_path)
+    return RunReport(
+        run_id=run_id, counts=counts, plan_sha256=sha, plan_path=plan_path,
+        approve_command=approve_command(source, projects, sha),
+    )
 
 
 @dataclass(frozen=True)
@@ -848,10 +910,14 @@ async def run_adjudicator_plan(
     filer: EscapeFiler | None = None,
     presence_projects: Sequence[str] = (),
     max_adjudications: int | None = None,
+    dry_run: bool = False,
+    revisit: Mapping[str, Collection[str]] = MappingProxyType({}),
 ) -> RunReport:
     """A non-writing run of *source* planning heals from the link adjudicator's verdicts.
 
-    Only the links whose child *created_in* admits are read, when it is given.
+    Only the links whose child *created_in* admits are read, when it is given,
+    plus the children *revisit* names per project, which are read whatever
+    *created_in* admits (see :func:`read_links`).
     A parent is looked for in *presence_projects* as well as *projects*.
     The adjudicator is asked only about the links the verdict rows decide and
     that this adjudicator (model and prompt version) has not judged at their
@@ -868,15 +934,21 @@ async def run_adjudicator_plan(
     pending heals whose adjudicator has no passing calibration (see
     :func:`_publish_plan`). The run row names the invocations-ledger run its
     adjudicator's calls were written under.
+
+    A *dry_run*'s newly staged heals are dry-run only: an unattended apply leaves
+    them until a non-dry-run run of *source* examines their link, while an
+    approved apply takes them.
     """
     reads = await read_links(
         store, census, projects, created_in, presence_projects=presence_projects,
+        revisit=revisit,
     )
     adjudicated = await _adjudicate(
         _candidates(reads), ledger, adjudicate, max_asked=max_adjudications,
     )
     run_id = ledger.start_run(
         source, writes=False, invocation_run_id=adjudicate.invocation_run_id,
+        dry_run=dry_run, projects=projects,
     )
     new_ids = ledger.add_adjudications(run_id, adjudicated.records)
     ledger.reuse_adjudications(run_id, [row.adjudication_id for row in adjudicated.reused])
@@ -988,28 +1060,38 @@ async def _write_and_verify(
     reason: str,
     before: WriteRecords,
 ) -> _Outcome:
-    """Send *change* as one write, then confirm the record shows *after*.
+    """Send *change* as one write, then settle it by whether the record shows *after*.
 
-    The outcome's records are *before* plus the child the verification read.
+    The verification read is made whatever the reply said, because a reply can be
+    lost after the write landed (a client timeout under load, task 9602). A write
+    the record shows is applied; when its reply did not say it landed, its detail
+    keeps that reply as ``reply_lost``. Any other write failed, with the reply's
+    ``write`` failure when it did not land (plus the failed read as
+    ``verify_read`` when the record could not be read either). A write the server
+    lands only after the verification read is ledgered failed: the read cannot see
+    it. The outcome's records are *before* plus the child the verification read.
     """
     reply = await store.write(
         project_id, child_id, change,
         agent_id=link_heal_agent_id(run_id), causation_id=run_id, reason=reason,
     )
-    if not reply.landed:
-        detail = {'failure': 'write', 'error_type': reply.error_type, 'error': reply.error}
-        return _Outcome(ActionState.FAILED, detail, wrote=True, records=before)
+    write_failure = None if reply.landed else {
+        'failure': 'write', 'error_type': reply.error_type, 'error': reply.error,
+    }
     try:
         mismatch, verified = await _verify(store, project_id, child_id, after)
     except StoreReadFailed as failure:
-        return _Outcome(
-            ActionState.FAILED, _read_failure('verify', failure), wrote=True, records=before,
-        )
+        read_failure = _read_failure('verify', failure)
+        detail = read_failure if write_failure is None else {
+            **write_failure, 'verify_read': read_failure,
+        }
+        return _Outcome(ActionState.FAILED, detail, wrote=True, records=before)
     records = replace(before, after_child=verified)
-    if mismatch is not None:
-        detail = {'failure': 'verify', 'field': mismatch.value}
-        return _Outcome(ActionState.FAILED, detail, wrote=True, records=records)
-    return _Outcome(ActionState.APPLIED, wrote=True, records=records)
+    if mismatch is None:
+        lost = None if write_failure is None else {'reply_lost': write_failure}
+        return _Outcome(ActionState.APPLIED, lost, wrote=True, records=records)
+    detail = write_failure or {'failure': 'verify', 'field': mismatch.value}
+    return _Outcome(ActionState.FAILED, detail, wrote=True, records=records)
 
 
 async def _heal_one(heal: PlannedAction, *, store: LinkHealStore, run_id: str) -> _Outcome:
@@ -1032,21 +1114,40 @@ async def _heal_one(heal: PlannedAction, *, store: LinkHealStore, run_id: str) -
 
 
 class ApprovalMismatch(ValueError):
-    """The approved plan sha is not the sha of the plan pending now."""
+    """The approved plan sha is not the sha of the plan pending now in the apply's scope.
 
-    def __init__(self, expected: str, actual: str) -> None:
+    The sha covers one source's pending heals in one set of projects, so a plan
+    reviewed over other projects than the apply names is refused even when nothing
+    changed; the message names the scope it hashed and the read-only command that
+    prints that scope's plan and the apply that approves it.
+    """
+
+    def __init__(
+        self, expected: str, actual: str, *, source: RunSource, projects: Sequence[str],
+    ) -> None:
         self.expected = expected
         self.actual = actual
+        self.source = source
+        self.projects = tuple(projects)
         super().__init__(
-            f'approved plan sha256 {expected} is not the pending plan\'s sha256 {actual}; '
-            'the pending heals changed since that plan was reviewed — re-plan and review it',
+            f'approved plan sha256 {expected} is not the sha256 {actual} of the '
+            f'{source.value} heals pending now in projects {", ".join(self.projects)}. '
+            'Either the plan was reviewed over another source or other projects than '
+            'this apply names (a plan run\'s report gives the exact approve command for '
+            'its own scope), or the pending heals changed since. Review the plan pending '
+            f'in this scope with `{pending_plan_command(source, self.projects)}`, which '
+            'prints its sha and the command that approves it',
         )
 
 
-def _check_approval(approved: str, pending: Sequence[ActionRow]) -> None:
+def _check_approval(
+    approved: str, pending: Sequence[ActionRow], *, source: RunSource, projects: Sequence[str],
+) -> None:
     actual = pending_plan_sha256(pending)
     if actual != approved:
-        raise ApprovalMismatch(expected=approved, actual=actual)
+        raise ApprovalMismatch(
+            expected=approved, actual=actual, source=source, projects=projects,
+        )
 
 
 @dataclass
@@ -1117,6 +1218,24 @@ def _projects(pending: Sequence[ActionRow]) -> list[str]:
     return list(dict.fromkeys(row.planned.project_id for row in pending))
 
 
+def _by_project(rows: Iterable[ActionRow]) -> dict[str, int]:
+    return dict(Counter(row.planned.project_id for row in rows))
+
+
+@dataclass(frozen=True)
+class _Left:
+    """The pending heals an apply run left, by project: outside its scope, and in it
+    with only a dry run behind them."""
+
+    out_of_scope: Mapping[str, int]
+    dry_run_only: Mapping[str, int]
+
+    def disclose(self, counts: RunCounts) -> RunCounts:
+        return replace(
+            counts, left_out_of_scope=self.out_of_scope, left_dry_run_only=self.dry_run_only,
+        )
+
+
 def _withhold_uncalibrated(
     pending: Sequence[ActionRow], *, ledger: LinkHealLedger, run_id: str,
 ) -> tuple[list[ActionRow], int]:
@@ -1143,12 +1262,19 @@ async def run_apply(
     limits: RunLimits,
     filer: EscapeFiler,
     source: RunSource,
+    projects: Sequence[str],
     approved_plan_sha256: str | None = None,
 ) -> RunReport:
-    """A writing run: heal the pending rows of *source*, oldest first.
+    """A writing run: heal the pending rows of *source* in *projects*, oldest first.
 
-    Raises :class:`ApprovalMismatch` before any run row when an approved sha
-    is not the pending plan's. For a source in :data:`CALIBRATION_GATED_SOURCES`
+    An approval covers every pending heal of *source* in *projects*, the
+    dry-run-only ones included: an attended run takes them all, an unattended one
+    leaves the heals only a ``--dry-run`` stands behind. The heals pending in other
+    projects are never read for a write; ``left_out_of_scope`` and
+    ``left_dry_run_only`` count what the run left, by project.
+
+    Raises :class:`ValueError` for no project, and :class:`ApprovalMismatch` when
+    an approved sha is not the pending plan's, both before any run row. For a source in :data:`CALIBRATION_GATED_SOURCES`
     it first withholds, attended or not, every heal whose verdict came from an
     adjudicator with no passing calibration; the share ceilings, the backlog
     escape and the drain then see only the heals it admitted. When the
@@ -1156,26 +1282,43 @@ async def run_apply(
     and writes nothing, attended or not. ``planned`` counts every pending heal
     the run took on, withheld ones included.
     """
-    pending = ledger.pending_actions(source)
+    scope = list(dict.fromkeys(projects))
+    if not scope:
+        raise ValueError(
+            'a link-heal apply drains at least one project; it was given none, '
+            'and no run was started',
+        )
+    scoped = ledger.pending_actions(source, scope)
     attended = approved_plan_sha256 is not None
     if approved_plan_sha256 is not None:
-        _check_approval(approved_plan_sha256, pending)
-    run_id = ledger.start_run(source, writes=True)
+        _check_approval(approved_plan_sha256, scoped, source=source, projects=scope)
+    pending = list(scoped) if attended else [row for row in scoped if not row.dry_run_only]
+    left = _Left(
+        out_of_scope=_by_project(
+            row for row in ledger.pending_actions(source) if row.planned.project_id not in scope
+        ),
+        dry_run_only={} if attended else _by_project(row for row in scoped if row.dry_run_only),
+    )
+    run_id = ledger.start_run(source, writes=True, projects=scope)
     admitted, withheld = (
         _withhold_uncalibrated(pending, ledger=ledger, run_id=run_id)
         if source in CALIBRATION_GATED_SOURCES
         else (list(pending), 0)
     )
-    projects = _projects(admitted)
+    acting_projects = _projects(admitted)
     refusal = _share_refusal(
         admitted, taken_on=pending, withheld_uncalibrated=withheld, ledger=ledger,
-        limits=limits, filer=filer, projects=projects, approved_plan_sha256=approved_plan_sha256,
+        limits=limits, filer=filer, projects=acting_projects, approved_plan_sha256=approved_plan_sha256,
     )
     if refusal is not None:
+        refusal = left.disclose(refusal)
         ledger.finish_run(run_id, counts=refusal.as_json())
         return RunReport(run_id=run_id, counts=refusal)
     escaped = () if attended else _file(
-        filer, backlog_escape(len(admitted), limits, projects=projects),
+        filer, backlog_escape(
+            len(admitted), limits, projects=acting_projects,
+            review_command=pending_plan_command(source, scope),
+        ),
     )
     drain = await _drain(
         admitted, store=store, ledger=ledger, run_id=run_id,
@@ -1185,12 +1328,12 @@ async def run_apply(
     if drain.stopped_by is not None:
         escaped += _file(filer, write_failure_escape(
             run_id, streak=drain.streak, not_attempted=drain.not_attempted,
-            last_failure=drain.last_failure, projects=projects,
+            last_failure=drain.last_failure, projects=acting_projects,
         ))
-    counts = _drain_counts(
+    counts = left.disclose(_drain_counts(
         pending, drain, escaped=escaped, approved_plan_sha256=approved_plan_sha256,
         withheld_uncalibrated=withheld,
-    )
+    ))
     ledger.finish_run(run_id, counts=counts.as_json())
     return RunReport(run_id=run_id, counts=counts)
 

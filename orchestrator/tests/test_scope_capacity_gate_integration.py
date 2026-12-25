@@ -36,8 +36,9 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from shared.account_state import ScopeCap
 from shared.config_models import AccountConfig, UsageCapConfig
-from shared.usage_gate import ScopeCap, UsageGate
+from shared.usage_gate import UsageGate
 
 from orchestrator.config import (
     DEFAULT_ALLOWED_MODELS,

@@ -76,6 +76,7 @@ def _config(tmp_path: Path, max_review_cycles: int, max_amendment_rounds: int) -
     config.lock_depth = 2
     config.project_root = tmp_path / 'proj'
     config.suppress_resettled_review_suggestions = False
+    config.review_blocker_severity_check = False
     # The production reviewer generation gives TaskWorkflow._reviewer_config_fingerprint
     # a roster (a non-None digest); a real model string keeps that digest stable.
     config.review.reviewer_briefing = ReviewConfig().reviewer_briefing
@@ -106,5 +107,6 @@ def _artifacts_with_a_done_plan(worktree: Path, task_id: str, session_id: str) -
         'steps': [{'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'done',
                    'commit': 'abc123', 'prerequisites': [], 'files': []}],
     })
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(session_id)
     return artifacts

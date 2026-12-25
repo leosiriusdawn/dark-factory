@@ -22,9 +22,13 @@ runtime coordinator stays dark.
 
 This file guards the committed ``orchestrator_restart_*`` block against
 silent DRIFT — the YAML-key-to-pydantic-field binding
-(``tests/scripts/test_orchestrator_restart_config_drift.py::_assert_key_binds``),
-the restart script's existence, and the watch prefixes' existence — and
-deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
+(``tests/scripts/test_orchestrator_restart_config_drift.py::_assert_key_binds``)
+and the restart script's existence — and pins that both on-merge
+coordinators' watch prefixes default to their
+``shared/src/shared/fleet_coordination.py::WATCH_CLOSURE`` row, which
+dark-factory-orchestrator.yaml deliberately does not override. Whether each
+row's entries exist is tests/scripts/test_watched_paths_import_closure.py's
+job. It deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
 That flag is an operator lever, not a code contract: it was flipped ``true``
 -> ``false`` on 2026-09-03 by the fleet deploy pause (see the ``DEPLOY PAUSE``
 comment block above the key in dark-factory-orchestrator.yaml; task 5020 is
@@ -46,7 +50,8 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
+from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -56,6 +61,10 @@ DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
 
 def _load_df_config() -> dict:
     return yaml.safe_load(DF_CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def _field_default(name: str) -> object:
+    return OrchestratorConfig.model_fields[name].get_default(call_default_factory=True)
 
 
 def _assert_key_binds(cfg: dict, config: object, key: str) -> None:
@@ -116,32 +125,47 @@ def test_orchestrator_restart_script_exists_and_is_executable() -> None:
     )
 
 
-def test_orchestrator_restart_watch_prefixes_all_exist() -> None:
-    """Every watch_prefixes entry must resolve to a real file or directory.
+def test_the_orchestrator_coordinator_watches_its_closure_row(
+    root_config: OrchestratorConfig,
+) -> None:
+    """W2: the default is the orchestrator tier's WATCH_CLOSURE row, and the
+    committed yaml does not override it, so DF's live coordinator watches the
+    closure."""
+    row = list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
 
-    diff_touches_watched_paths (service_restart.py) does pure string
-    prefix-matching against changed_files with no filesystem check, so a
-    typo'd prefix here would silently never match rather than error —
-    the restart hook would just never fire for that subtree.
+    assert _field_default("orchestrator_restart_watch_prefixes") == row
+    assert "orchestrator_restart_watch_prefixes" not in _load_df_config()
+    assert root_config.orchestrator_restart_watch_prefixes == row
 
-    This enforces a project convention that is deliberately STRICTER than
-    that runtime semantics (see the WATCH-PREFIX CONVENTION note above
-    ``orchestrator_restart_watch_prefixes`` in dark-factory-orchestrator.yaml):
-    every configured entry must be a full, existing path. The runtime
-    matcher would also accept a bare string prefix of a real path that is
-    not itself on disk (e.g. a partial-filename prefix meant to match
-    several sibling files); no configured entry needs that today, so the
-    stricter existence check is used here to catch typos.
-    """
+
+def test_the_fused_memory_coordinator_watches_its_closure_row(
+    root_config: OrchestratorConfig,
+) -> None:
+    """W3: the fused-memory coordinator's default is its tier's closure row."""
+    row = list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
+
+    assert _field_default("fused_memory_restart_watch_prefixes") == row
+    assert root_config.fused_memory_restart_watch_prefixes == row
+
+
+def test_the_fused_memory_restart_interval_is_four_hours_and_restart_only() -> None:
+    """W5: the interval defaults to FM_ON_MERGE_MIN_INTERVAL_SECS and is not
+    hot-reloadable: the coordinator captures it at construction."""
+    assert _field_default("fused_memory_restart_min_interval_secs") == FM_ON_MERGE_MIN_INTERVAL_SECS
+    assert "fused_memory_restart_min_interval_secs" not in RELOADABLE_FIELDS
+
+
+def test_the_fused_memory_coordinator_is_off_by_default_and_on_in_dark_factory(
+    root_config: OrchestratorConfig,
+) -> None:
+    """W7, decision 16: only dark-factory's merges change fused-memory, so the
+    coordinator is off by default and DF's committed config turns it on. That
+    is a contract, unlike the orchestrator flag, so the value is pinned."""
     cfg = _load_df_config()
-    prefixes = cfg.get("orchestrator_restart_watch_prefixes")
-    assert prefixes, "orchestrator_restart_watch_prefixes must be a non-empty list"
 
-    missing = [p for p in prefixes if not (REPO_ROOT / p).exists()]
-    assert not missing, (
-        f"orchestrator_restart_watch_prefixes entries missing on disk: {missing} "
-        f"(checked relative to {REPO_ROOT})"
-    )
+    assert _field_default("fused_memory_restart_on_merge_enabled") is False
+    _assert_key_binds(cfg, root_config, "fused_memory_restart_on_merge_enabled")
+    assert cfg["fused_memory_restart_on_merge_enabled"] is True
 
 
 def test_orchestrator_restart_config_round_trips_through_config_model(
@@ -170,7 +194,6 @@ def test_orchestrator_restart_config_round_trips_through_config_model(
     cfg = _load_df_config()
     _assert_key_binds(cfg, root_config, "orchestrator_restart_on_merge_enabled")
     _assert_key_binds(cfg, root_config, "orchestrator_restart_script")
-    _assert_key_binds(cfg, root_config, "orchestrator_restart_watch_prefixes")
     # Self-redeploy rate cap (task 2371): committed explicitly since Leo's
     # 2026-10-19 72h ruling. The value equals the field's own default, so the
     # equality term is vacuous here and the two presence terms carry the guard.

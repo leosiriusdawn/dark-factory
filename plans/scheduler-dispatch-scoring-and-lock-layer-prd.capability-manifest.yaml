@@ -190,7 +190,7 @@ tasks:
       kind: grep
       pattern: source\s+TEXT
       paths:
-      - orchestrator/src/orchestrator/overrides.py
+      - shared/src/shared/scheduler_overrides.py
       expect: present
   - name: pin-source-visible-in-get-pin-queue
     binding: 'capability→producer (self) — RESOLVED AT DECOMPOSE (R2): was producer-absent.

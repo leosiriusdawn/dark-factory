@@ -16,7 +16,9 @@ would silently bypass a ``PATH`` patch.
 Each run of the executable appends its argv to ``argv.jsonl``, writes the next
 response verbatim to stdout (an empty string gives empty stdout) and exits 0.
 Once the responses are spent it complains on stderr and exits 3. It never
-reads stdin.
+reads stdin. Concurrent runs are serialised on a lock in the state dir, so
+each response is answered by exactly one run and ``argv.jsonl`` lists runs in
+the order they took their answers.
 
 It lives in the shipped ``shared`` package, beside :mod:`shared.testing_stdin`
 and :mod:`shared.testing_streams`, because ``shared.tests`` is not importable
@@ -37,26 +39,34 @@ __all__ = ['FakeClaudeCli', 'install_fake_claude_cli']
 _ARGV_LOG = 'argv.jsonl'
 _RESPONSES = 'responses.json'
 _COUNTER = 'counter'
+_COUNTER_PENDING = 'counter.pending'
+_LOCK = 'lock'
 _EXHAUSTED_EXIT_CODE = 3
 
 _SCRIPT_TEMPLATE = '''#!{interpreter} -I
+import fcntl
 import json
+import os
 import pathlib
 import sys
 
 state = pathlib.Path({state_dir!r})
-with (state / {argv_log!r}).open('a') as log:
-    log.write(json.dumps(sys.argv[1:]) + '\\n')
 responses = json.loads((state / {responses!r}).read_text())
-counter = state / {counter!r}
-index = int(counter.read_text()) if counter.exists() else 0
+with (state / {lock!r}).open('a') as held:
+    fcntl.flock(held, fcntl.LOCK_EX)
+    with (state / {argv_log!r}).open('a') as log:
+        log.write(json.dumps(sys.argv[1:]) + '\\n')
+    counter = state / {counter!r}
+    index = int(counter.read_text()) if counter.exists() else 0
+    pending = state / {counter_pending!r}
+    pending.write_text(str(index + 1))
+    os.replace(pending, counter)
 if index >= len(responses):
     sys.stderr.write(
         'fake claude: all %d canned responses were already used; run %d has none\\n'
         % (len(responses), index + 1)
     )
     sys.exit({exhausted})
-counter.write_text(str(index + 1))
 sys.stdout.write(responses[index])
 '''
 
@@ -90,6 +100,8 @@ def install_fake_claude_cli(root: Path, responses: Sequence[str]) -> FakeClaudeC
         argv_log=_ARGV_LOG,
         responses=_RESPONSES,
         counter=_COUNTER,
+        counter_pending=_COUNTER_PENDING,
+        lock=_LOCK,
         exhausted=_EXHAUSTED_EXIT_CODE,
     ))
     executable.chmod(0o755)

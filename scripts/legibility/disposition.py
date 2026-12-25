@@ -8,18 +8,12 @@ from __future__ import annotations
 import copy
 import enum
 import logging
-import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from pathlib import Path
 from typing import Any
 
-# Bound as codebook.py binds it: no module-level assignment precedes the
-# imports below, so they need no E402 suppression.
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
+import _checkout as _checkout
 from legibility import codebook, codebook_lifecycle, task_store, verdict
 from shared.toolcall_markup import escape_envelope_literals
 

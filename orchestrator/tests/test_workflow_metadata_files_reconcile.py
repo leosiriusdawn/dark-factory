@@ -19,13 +19,21 @@ is no longer a diff input at all.
 
 from __future__ import annotations
 
+import copy
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _landed_merge import LandedMerge, land_branch, numbered_lines
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import FakeScheduler, same_module_siblings
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    FakeScheduler,
+    same_module_siblings,
+    wire_metadata_backend,
+)
+from _write_authority_floor import metadata_with_write_authority_records
 from shared.declared_scope import derive_declared_scope
 from shared.locking import directory_locks
 
@@ -34,6 +42,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -153,7 +162,7 @@ async def test_writes_merge_diff_files_when_merge_sha_and_base_commit_set(
     get_merge_commit_diff_files.assert_awaited_once_with('b' * 40)
     get_merge_diff_files.assert_not_awaited()
     update_task.assert_awaited_once_with(
-        '101', {'files': ['src/landed_a.py', 'src/landed_b.py']},
+        '101', {'files': ['src/landed_a.py', 'src/landed_b.py']}, metadata_mode='merge',
     )
     # Anchor the read half of the RMW — prevents silent regression where
     # get_task is skipped and only the bare {'files': ...} payload is sent.
@@ -194,7 +203,7 @@ async def test_reconcile_ignores_stale_base_commit_uses_merge_first_parent(
         assert stale_base not in call.args, (
             f'stale _base_commit must never be passed to a diff call; got {call}'
         )
-    update_task.assert_awaited_once_with('101', {'files': ['src/only_mine.py']})
+    update_task.assert_awaited_once_with('101', {'files': ['src/only_mine.py']}, metadata_mode='merge')
 
 
 @pytest.mark.asyncio
@@ -219,7 +228,7 @@ async def test_writes_empty_when_merge_sha_missing_and_nothing_to_preserve(
 
     get_merge_commit_diff_files.assert_not_awaited()
     get_merge_diff_files.assert_not_awaited()
-    update_task.assert_awaited_once_with('101', {'files': []})
+    update_task.assert_awaited_once_with('101', {'files': []}, metadata_mode='merge')
 
 
 _PRIOR_SCOPE = ['src/prior_a.py', 'src/prior_b.py', 'pkg/mod/prior_c.py']
@@ -246,10 +255,9 @@ async def test_preserves_existing_files_when_merge_sha_missing(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    payload = _persisted_payload(update_task)
-    assert payload.get('files') == _PRIOR_SCOPE
-    assert payload.get('memory_hints') == _HINTS
+    assert _persisted_payload(update_task) == {'files': _PRIOR_SCOPE}
     assert wf.task['metadata']['files'] == _PRIOR_SCOPE
+    assert wf.task['metadata']['memory_hints'] == _HINTS
     get_merge_commit_diff_files.assert_not_awaited()
     get_merge_diff_files.assert_not_awaited()
     get_task = wf.scheduler.get_task
@@ -271,9 +279,8 @@ async def test_explicit_empty_override_still_blanks_when_merge_sha_missing(
 
     await wf._reconcile_metadata_files_for_done(override_files=[])
 
-    payload = _persisted_payload(update_task)
-    assert payload.get('files') == []
-    assert payload.get('memory_hints') == _HINTS
+    assert _persisted_payload(update_task) == {'files': []}
+    assert wf.task['metadata']['memory_hints'] == _HINTS
 
 
 @pytest.mark.asyncio
@@ -299,7 +306,7 @@ async def test_computes_diff_when_base_commit_missing_but_merge_sha_set(
 
     get_merge_commit_diff_files.assert_awaited_once_with('b' * 40)
     get_merge_diff_files.assert_not_awaited()
-    update_task.assert_awaited_once_with('101', {'files': ['src/landed.py']})
+    update_task.assert_awaited_once_with('101', {'files': ['src/landed.py']}, metadata_mode='merge')
 
 
 @pytest.mark.asyncio
@@ -314,7 +321,73 @@ async def test_writes_empty_list_when_diff_returns_empty(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    update_task.assert_awaited_once_with('101', {'files': []})
+    update_task.assert_awaited_once_with('101', {'files': []}, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_refused_files_write_returns_none_and_leaves_memory_unchanged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    """The write seam mirrors the payload in memory only once the write lands,
+    and logs one WARNING naming the task and the refusal's reason."""
+    caplog.set_level(logging.WARNING, logger='orchestrator.workflow')
+    wf, update_task, _, _ = _make_workflow(project_root=tmp_path)
+    wf.task['metadata'] = {'files': ['src/old.py']}
+    update_task.side_effect = MetadataWriteFailed.refused(
+        '101', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+    )
+
+    persisted = await wf._write_metadata_files({'files': ['src/old.py']}, ['src/new.py'])
+
+    assert persisted is None
+    update_task.assert_awaited_once()
+    assert wf.task['metadata'] == {'files': ['src/old.py']}
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'orchestrator.workflow'
+    ]
+    assert len(warnings) == 1
+    assert 'Task 101:' in warnings[0]
+    assert 'LockCharterViolation' in warnings[0]
+
+
+def _wire_backend_carrying_defect_records(wf: TaskWorkflow) -> FakeMetadataBackend:
+    wf.task['metadata'] = {**metadata_with_write_authority_records(), 'files': ['src/old.py']}
+    scheduler = wf.scheduler
+    assert isinstance(scheduler, MagicMock)
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(scheduler, backend, seed=wf.task['metadata'], grants=True)
+    return backend
+
+
+@pytest.mark.asyncio
+async def test_done_reconcile_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """The done reconcile's files write must not carry the records the store refuses."""
+    wf, _, _, get_merge_commit_diff_files = _make_workflow(project_root=tmp_path)
+    backend = _wire_backend_carrying_defect_records(wf)
+    before = copy.deepcopy(backend.blob)
+    wf._base_commit = 'a' * 40
+    wf._merge_sha = 'b' * 40
+    get_merge_commit_diff_files.return_value = (['src/landed.py'], None)
+
+    await wf._reconcile_metadata_files_for_done()
+
+    assert backend.blob == {**before, 'files': ['src/landed.py']}
+
+
+@pytest.mark.asyncio
+async def test_scope_grant_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """A scope grant's files write must not carry the records the store refuses."""
+    wf, _, _, _ = _make_workflow(project_root=tmp_path)
+    backend = _wire_backend_carrying_defect_records(wf)
+    before = copy.deepcopy(backend.blob)
+
+    persisted = await wf._persist_metadata_files(
+        ['src/new.py'], log_context='implement scope request',
+    )
+
+    assert persisted == ['src/new.py']
+    assert backend.blob == {**before, 'files': ['src/new.py']}
 
 
 @pytest.mark.asyncio
@@ -323,8 +396,8 @@ async def test_reconcile_preserves_memory_hints_from_backend(tmp_path: Path):
 
     The in-memory task dict has no memory_hints; the backend (get_task)
     has memory_hints + _causation_id attached after the workflow loaded.
-    The persisted payload must contain BOTH the recomputed files AND the
-    preserved sibling keys.
+    The payload is a narrow merge of the recomputed files alone, so the
+    backend keeps its siblings, and the in-memory mirror picks them up.
     """
     wf, update_task, get_merge_diff_files, get_merge_commit_diff_files = (
         _make_workflow(
@@ -341,12 +414,12 @@ async def test_reconcile_preserves_memory_hints_from_backend(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    payload = _persisted_payload(update_task)
-    assert payload == {
+    assert _persisted_payload(update_task) == {'files': ['src/landed.py']}
+    assert wf.task['metadata'] == {
         'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
         '_causation_id': 'C1',
         'files': ['src/landed.py'],
-    }, f'Sibling keys from backend must survive the files write; got {payload}'
+    }
 
 
 @pytest.mark.asyncio
@@ -354,7 +427,7 @@ async def test_reconcile_explicit_files_override_backend_files(tmp_path: Path):
     """New 'files' value always wins over any pre-existing backend 'files'.
 
     Even when the backend already has a stale 'files' list, the freshly
-    computed merge-diff replaces it.  Sibling keys are still preserved.
+    computed merge-diff replaces it.  Sibling keys stay in the mirror.
     """
     wf, update_task, get_merge_diff_files, get_merge_commit_diff_files = (
         _make_workflow(
@@ -371,13 +444,9 @@ async def test_reconcile_explicit_files_override_backend_files(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    payload = _persisted_payload(update_task)
-    assert payload.get('files') == ['src/new.py'], (
-        f"New files must override stale backend files; got {payload.get('files')!r}"
-    )
-    assert payload.get('memory_hints') == {'entities': ['E1'], 'queries': ['q1']}, (
-        f"memory_hints must survive when files key is overridden; got {payload!r}"
-    )
+    assert _persisted_payload(update_task) == {'files': ['src/new.py']}
+    assert wf.task['metadata']['files'] == ['src/new.py']
+    assert wf.task['metadata']['memory_hints'] == {'entities': ['E1'], 'queries': ['q1']}
 
 
 @pytest.mark.asyncio
@@ -386,7 +455,7 @@ async def test_reconcile_preserves_existing_files_on_git_error(tmp_path: Path):
 
     Fail-open still never blocks the DONE, but a failed diff means "cannot
     compute", not "touched nothing" (task 3113).  Sibling keys from the
-    backend are still preserved by the read-modify-write.
+    backend stay in the mirror.
     """
     wf, update_task, get_merge_diff_files, get_merge_commit_diff_files = (
         _make_workflow(
@@ -403,13 +472,8 @@ async def test_reconcile_preserves_existing_files_on_git_error(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    payload = _persisted_payload(update_task)
-    assert payload.get('files') == ['src/prior_a.py', 'src/prior_b.py'], (
-        f'prior files must survive a git error; got {payload.get("files")!r}'
-    )
-    assert payload.get('memory_hints') == {'entities': ['E2'], 'queries': ['q2']}, (
-        f'memory_hints must survive even on git error path; got {payload!r}'
-    )
+    assert _persisted_payload(update_task) == {'files': ['src/prior_a.py', 'src/prior_b.py']}
+    assert wf.task['metadata']['memory_hints'] == {'entities': ['E2'], 'queries': ['q2']}
 
 
 @pytest.mark.asyncio
@@ -426,9 +490,8 @@ async def test_reconcile_writes_empty_on_git_error_when_nothing_to_preserve(
 
     await wf._reconcile_metadata_files_for_done()
 
-    payload = _persisted_payload(update_task)
-    assert payload.get('files') == []
-    assert payload.get('memory_hints') == {'entities': ['E2'], 'queries': ['q2']}
+    assert _persisted_payload(update_task) == {'files': []}
+    assert wf.task['metadata']['memory_hints'] == {'entities': ['E2'], 'queries': ['q2']}
 
 
 @pytest.mark.asyncio
@@ -566,9 +629,8 @@ class TestLandedScopeStamp:
                 'undelivered': [],
             },
         }
-        payload = _persisted_payload(update_task)
-        assert payload['files'] == diff
-        assert payload['memory_hints'] == _HINTS
+        assert _persisted_payload(update_task) == {'files': diff}
+        assert wf.task['metadata']['memory_hints'] == _HINTS
 
     async def test_difference_is_taken_on_the_raw_declaration(self, tmp_path: Path):
         store = _event_store(tmp_path)
@@ -637,9 +699,8 @@ class TestLandedScopeStamp:
         assert stamp['plan_files'] == {
             'declared': ['src/a.py'], 'undeclared': ['src/b.py'], 'undelivered': [],
         }
-        update_task.assert_awaited_once_with(
-            '101', {'files': diff, 'memory_hints': _HINTS},
-        )
+        update_task.assert_awaited_once_with('101', {'files': diff}, metadata_mode='merge')
+        assert wf.task['metadata']['memory_hints'] == _HINTS
 
     @pytest.mark.parametrize(
         ('merge_sha', 'diff_result', 'override_files', 'expected_files'),
@@ -736,8 +797,9 @@ class TestLandedScopeStamp:
         await wf._reconcile_metadata_files_for_done()
 
         update_task.assert_awaited_once_with(
-            '101', {'files': ['src/a.py', 'src/b.py'], 'memory_hints': _HINTS},
+            '101', {'files': ['src/a.py', 'src/b.py']}, metadata_mode='merge',
         )
+        assert wf.task['metadata']['memory_hints'] == _HINTS
 
 
 # ---------------------------------------------------------------------------
@@ -882,8 +944,9 @@ class TestDeclaredScopeOutcomeStamp:
         assert outcome['files_post_plan'] is None
         assert outcome['files_landed'] == len(landing.files)
         update_task.assert_awaited_once_with(
-            '101', {'files': list(landing.files), 'memory_hints': _HINTS},
+            '101', {'files': list(landing.files)}, metadata_mode='merge',
         )
+        assert wf.task['metadata']['memory_hints'] == _HINTS
 
     async def test_without_an_event_store_the_reconcile_reads_the_backend_once(
         self, landing: LandedMerge,
@@ -896,8 +959,9 @@ class TestDeclaredScopeOutcomeStamp:
         await wf._reconcile_metadata_files_for_done()
 
         update_task.assert_awaited_once_with(
-            '101', {**backend, 'files': list(landing.files)},
+            '101', {'files': list(landing.files)}, metadata_mode='merge',
         )
+        assert wf.task['metadata'] == {**backend, 'files': list(landing.files)}
         get_task = wf.scheduler.get_task
         assert isinstance(get_task, AsyncMock)
         assert get_task.await_count == 1
@@ -997,6 +1061,7 @@ def _make_replan_workflow(
         'reuse': [],
     }
     artifacts.write_plan(plan)
+    artifacts.confirm_injected_plan()
     artifacts.stamp_plan_provenance(wf.session_id)
     wf.plan = artifacts.read_plan()
 

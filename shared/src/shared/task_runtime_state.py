@@ -49,10 +49,11 @@ machine-checked ``Literal`` vocabularies here, but free-form ``str`` on the
 ``orchestrator.task_runtime.TaskRuntimeState`` source (today's
 ``_derive_phase``/``_LANE_STATE_MAP`` only ever emit values inside this
 vocab, but that is not an enforced invariant). The producer
-(``escalation.server.get_task_runtime_state``) is responsible for handling
+(the ``get_task_runtime_state`` tool in
+``orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools``) is responsible for handling
 a future out-of-vocab value gracefully — it degrades that one task to an
 honest per-task error entry instead of letting the ``ValidationError``
-fail the whole snapshot; see ``escalation.server._project_task_runtime_entry``.
+fail the whole snapshot; see ``orchestrator/src/orchestrator/mcp/ops_tools.py::_project_task_runtime_entry``.
 This model itself still raises on construction with an out-of-vocab value
 (INV-1) — it does not silently widen the type to catch drift.
 
@@ -127,7 +128,7 @@ class TaskRuntimeSnapshot(BaseModel):
 
     ``offline_reason`` is the SAME species as ``offline``: always ``None`` as
     emitted by the server, synthesized client-side by the dashboard's
-    ``dashboard.data.task_runtime._probe_one`` alongside ``offline=True``. It
+    ``dashboard.data.task_runtime.fetch_task_runtime`` alongside ``offline=True``. It
     names the FAULT DOMAIN of the failed probe (task 3517):
 
     - ``'deadline_exceeded'`` — the probe's own deadline fired

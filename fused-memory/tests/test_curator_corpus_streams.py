@@ -296,7 +296,7 @@ async def failing_lookup_stack(tmp_path: Path) -> AsyncIterator[CorpusStack]:
 def _followup(parent_id: str, *, files: list[str] | None = None) -> CandidateTask:
     return CandidateTask(
         title='Add a regression test for the slate runner',
-        files_to_modify=[_CANDIDATE_FILE] if files is None else files,
+        files=[_CANDIDATE_FILE] if files is None else files,
         spawned_from=parent_id,
         spawn_context=_FOLLOWUP,
     )
@@ -352,7 +352,7 @@ async def test_a_candidate_that_is_not_an_agent_followup_gets_no_sibling_stream(
     sibling_id = await stack.seed_sibling(parent_id)
     candidate = CandidateTask(
         title='Review finding on the slate runner',
-        files_to_modify=[_CANDIDATE_FILE],
+        files=[_CANDIDATE_FILE],
         spawned_from=parent_id,
         spawn_context='review',
     )
@@ -537,7 +537,7 @@ async def test_the_module_stream_reads_only_the_open_backlog(recording_stack):
     in_progress_id = await stack.seed('in-progress neighbour', status='in-progress', metadata=module)
     done_id = await stack.seed('done neighbour', status='done', metadata=module)
 
-    prepared = await stack.prepare(CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]))
+    prepared = await stack.prepare(CandidateTask(title='t', files=[_CANDIDATE_FILE]))
 
     recorded = _recorded(stack).get_tasks_statuses
     assert recorded
@@ -604,7 +604,7 @@ def _unavailable(prepared: PreparedCandidate) -> tuple[str, ...]:
 def _anchored(anchor_id: str) -> CandidateTask:
     """A candidate with files under *anchor_id*: anchor, module, embedding and dependency apply."""
     return CandidateTask(
-        title='Fix the slate runner', files_to_modify=[_CANDIDATE_FILE], spawned_from=anchor_id,
+        title='Fix the slate runner', files=[_CANDIDATE_FILE], spawned_from=anchor_id,
     )
 
 
@@ -619,7 +619,7 @@ async def test_a_failed_embedding_stream_is_named_in_the_prompt_and_the_decision
     async with _open_stack(tmp_path / 'project', SqliteTaskBackend, invoke=invoke) as stack:
         await stack.seed_module_task()
 
-        prepared = await stack.prepare(CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]))
+        prepared = await stack.prepare(CandidateTask(title='t', files=[_CANDIDATE_FILE]))
         [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
 
     assert prepared.corpus_error is None
@@ -715,7 +715,7 @@ async def _interceptor_over(
 async def test_a_candidate_whose_every_stream_failed_is_corpus_failed(tmp_path):
     async with _open_stack(tmp_path / 'project', _ModuleReadFailsBackend) as stack:
         prepared = await stack.curator.prepare_candidate(
-            CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]), 'p', stack.root,
+            CandidateTask(title='t', files=[_CANDIDATE_FILE]), 'p', stack.root,
         )
         [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
 
@@ -997,7 +997,7 @@ async def test_a_candidate_whose_module_stream_answered_does_not_report_every_st
     async with _creating_over_a_refusing_embedder(tmp_path) as stack:
         await stack.seed_module_task()
 
-        prepared = await stack.prepare(CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]))
+        prepared = await stack.prepare(CandidateTask(title='t', files=[_CANDIDATE_FILE]))
         [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
 
     assert _unavailable(prepared) == ('embedding',)
@@ -1055,7 +1055,7 @@ async def test_a_refused_embedding_with_a_failed_module_read_still_defers(tmp_pa
         tmp_path / 'project', _ModuleReadFailsBackend, embedder=_FailingEmbedder(_embedder_refusal()),
     ) as stack:
         prepared = await stack.curator.prepare_candidate(
-            CandidateTask(title='t', files_to_modify=[_CANDIDATE_FILE]), 'p', stack.root,
+            CandidateTask(title='t', files=[_CANDIDATE_FILE]), 'p', stack.root,
         )
         [decision] = await stack.curator.curate_prepared([prepared], 'p', stack.root)
 

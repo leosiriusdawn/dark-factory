@@ -19,9 +19,10 @@ from _session_hook_fixtures import (
     write_bound_parent,
 )
 from shared.process_identity import ProcessIdentity
+from shared.session import records as session_records
+from shared.session import windows as session_windows
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records, session_windows
 from orchestrator.session_ownership_probes import EventProbes
 
 

@@ -20,7 +20,7 @@ import pytest
 from _info_l0_router_fixtures import TASK_ID
 from _info_l0_router_fixtures import assignment as _assignment
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_review
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from test_workflow_escalation_rulings import _WorkflowRun
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
@@ -30,6 +30,7 @@ from orchestrator.escalation_rulings import Ruling
 from orchestrator.quarantine_provenance import stamp_quarantined_from
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.review_suggestions.prior_round import load_prior_round_suggestions
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -67,6 +68,7 @@ class _LineageRecordingBriefing(FakeBriefing):
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         self.carried.append([s['description'] for review in retired_reviews for s in review.suggestions])
         return await super().build_architect_prompt(task, worktree, context)

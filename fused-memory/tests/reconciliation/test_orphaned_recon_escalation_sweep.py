@@ -31,17 +31,20 @@ Covers here (steps 1/3/5 of the plan):
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_layout import tasks_db
 from shared.task_statuses import TaskStatus
 
+from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
 from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
@@ -56,9 +59,8 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     sole_subject_status,
     sweep_orphaned_recon_escalations,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from reconciliation.stage_builders import build_stage, run_stage
+from reconciliation.stage_builders import build_stage, finish_stage
 
 GATE_BACKLOG = 'reconciliation_stale_gate_backlog'
 HUMAN_OPERATOR = 'reconciliation_stale_human_operator'
@@ -745,6 +747,8 @@ def make_taskmaster(
     tags_by_root=None,
     list_tags_error_roots=None,
     statuses_error_roots=None,
+    unavailable_roots=None,
+    unavailable_tags=None,
 ):
     """A ``TaskBackendProtocol`` double with per-root, per-tag censuses.
 
@@ -755,9 +759,15 @@ def make_taskmaster(
             empty-tag-list fallback).
         list_tags_error_roots: roots whose ``list_tags`` raises.
         statuses_error_roots: roots whose ``get_statuses_fresh`` raises.
+        unavailable_roots: roots whose ``get_statuses_fresh`` raises
+            ``StatusCensusUnavailable(root, tasks_db(root), 'read_failed')``,
+            the production backend's failure shape.
+        unavailable_tags: ``{(root, tag), ...}`` whose per-tag read raises it.
     """
     list_tags_error_roots = set(list_tags_error_roots or ())
     statuses_error_roots = set(statuses_error_roots or ())
+    unavailable_roots = set(unavailable_roots or ())
+    unavailable_tags = set(unavailable_tags or ())
 
     async def _list_tags(project_root):
         if project_root in list_tags_error_roots:
@@ -769,6 +779,8 @@ def make_taskmaster(
     async def _get_statuses_fresh(project_root, ids=None, tag=None):
         if project_root in statuses_error_roots:
             raise RuntimeError(f'get_statuses_fresh exploded for {project_root}')
+        if project_root in unavailable_roots or (project_root, tag) in unavailable_tags:
+            raise StatusCensusUnavailable(project_root, tasks_db(project_root), 'read_failed')
         by_tag = censuses_by_root.get(project_root, {})
         if tag is None:
             merged: dict[str, str] = {}
@@ -1243,48 +1255,47 @@ class TestFlagsAreScopedToTheRunningProject:
         assert stats['terminal'] == 1
 
 
-class TestFailOpenCensusIsTreatedAsFailure:
-    """An empty-but-SUCCESSFUL census read is proof of failure, not evidence.
+class TestUnavailableCensusClassifiesNothing:
+    """An unavailable census classifies nothing; an empty one is evidence.
 
-    ``backends/sqlite_task_backend.py::get_statuses_fresh`` never raises: it
-    "fails open to ``{}`` on any error" — a non-existent DB file, a permission
-    error, a disk I/O failure, a corrupt file, an exhausted 5000ms WAL
-    ``busy_timeout`` under write contention — and only logs a warning.  So the
-    raise/except ladder in ``_project_status_census`` never fires for the
-    production backend, and without the guard under test here a failed read
-    arrives as a clean ``{}``, renders EVERY record ``'missing'``, and hands
-    the whole pending queue to the sole closer.
-
-    The discriminator that makes emptiness provably a failure:
-    ``list_tags`` is ``SELECT DISTINCT tag FROM tasks``, so a tag it returns
-    has at least one task row by construction.  An empty per-tag census for a
-    tag ``list_tags`` just reported therefore cannot be ground truth.
+    ``backends/sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh``
+    raises ``StatusCensusUnavailable`` when it cannot read a store, so a
+    failed read never arrives as ``{}``.  A raise for any tag fails the whole
+    project: a partial census is indistinguishable from a failed one.  An
+    empty per-tag map is therefore ground truth, not a failure signal.  The
+    one emptiness rule kept is the empty-tag-list case, which is a statement
+    about evidence rather than about read failure.
     """
 
     @pytest.mark.asyncio
-    async def test_empty_single_tag_census_is_an_error_not_a_missing_subject(self):
-        """THE LOAD-BEARING CASE — a fail-open read must classify nothing.
-
-        Note the double is ``return_value={}``, NOT ``side_effect=Exception``:
-        that is exactly the shape the real backend presents, and the shape the
-        existing fail-safe tests do not exercise.
-        """
+    async def test_an_unavailable_census_classifies_nothing_for_the_project(self, caplog):
+        """A raising census classifies nothing and logs one WARNING naming the cause."""
         queue = make_queue([make_escalation(task_id='650', esc_id='esc-650-1')])
-        taskmaster = make_taskmaster({DARK_ROOT: {'master': {}}})
-
-        stats = await sweep_orphaned_recon_escalations(
-            queue, taskmaster, KNOWN_PROJECTS, running_project_id='dark_factory',
+        taskmaster = make_taskmaster(
+            {DARK_ROOT: {'master': {'650': 'done'}}}, unavailable_roots={DARK_ROOT},
         )
+
+        with caplog.at_level(logging.WARNING):
+            stats = await sweep_orphaned_recon_escalations(
+                queue, taskmaster, KNOWN_PROJECTS, running_project_id='dark_factory',
+            )
 
         assert stats['errors'] == 1
-        assert stats['missing'] == 0, (
-            'an empty census is a failed read, never evidence of absence'
-        )
+        assert stats['missing'] == 0
         assert stats['terminal'] == 0
         assert stats['flags'] == []
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and DARK_ROOT in r.getMessage() and 'read_failed' in r.getMessage()
+        ]
+        assert len(warnings) == 1, (
+            f'expected one WARNING naming {DARK_ROOT!r} and the cause, got '
+            f'{[r.getMessage() for r in caplog.records]!r}'
+        )
 
     @pytest.mark.asyncio
-    async def test_one_empty_tag_of_several_fails_the_whole_project(self):
+    async def test_one_unavailable_tag_of_several_fails_the_whole_project(self):
         """A PARTIAL census must be indistinguishable from a failed one.
 
         A subject absent from the tag that read cleanly could be ``blocked``
@@ -1292,9 +1303,10 @@ class TestFailOpenCensusIsTreatedAsFailure:
         the single-tag false ``missing`` in a new disguise.
         """
         queue = make_queue([make_escalation(task_id='650', esc_id='esc-650-1')])
-        taskmaster = make_taskmaster({
-            DARK_ROOT: {'master': {'650': 'done'}, 'feature-x': {}},
-        })
+        taskmaster = make_taskmaster(
+            {DARK_ROOT: {'master': {'650': 'done'}, 'feature-x': {'7': 'blocked'}}},
+            unavailable_tags={(DARK_ROOT, 'feature-x')},
+        )
 
         stats = await sweep_orphaned_recon_escalations(
             queue, taskmaster, KNOWN_PROJECTS, running_project_id='dark_factory',
@@ -1303,20 +1315,21 @@ class TestFailOpenCensusIsTreatedAsFailure:
         assert stats['errors'] == 1
         assert stats['terminal'] == 0, (
             'a terminal-looking row in the readable tag is not enough when '
-            'another tag failed open'
+            'another tag could not be read'
         )
         assert stats['missing'] == 0
         assert stats['flags'] == []
 
     @pytest.mark.asyncio
     async def test_empty_tag_list_with_empty_untagged_read_is_an_error(self):
-        """The fallback branch gets the same guard as the per-tag loop.
+        """No task rows in any tag is no evidence about any subject.
 
-        This helper is only ever reached for a project that has at least one
-        pending reapable record naming it, and a store with zero task rows in
-        any tag cannot have produced a gate-backlog escalation naming a
-        ``blocked`` subject — so an all-empty census there is far likelier an
-        unreadable or not-yet-created DB than ground truth.
+        ``list_tags`` runs first, and ``SqliteTaskBackend.list_tags`` opens,
+        and so creates, a missing store (``_get_read_access`` ->
+        ``_get_write_access``), so ``store_absent`` cannot surface past it: a
+        not-yet-created store arrives as an existing empty one.  Classifying
+        against it would hand every record naming the project to the sole
+        closer as ``'missing'``.
         """
         queue = make_queue([make_escalation(task_id='650', esc_id='esc-650-1')])
         taskmaster = make_taskmaster({DARK_ROOT: {}}, tags_by_root={DARK_ROOT: []})
@@ -1331,7 +1344,7 @@ class TestFailOpenCensusIsTreatedAsFailure:
 
     @pytest.mark.asyncio
     async def test_a_populated_census_still_classifies_every_shape(self):
-        """The guard must not disable ``missing`` detection altogether.
+        """Refusing an unavailable census must not disable ``missing`` detection.
 
         A subject genuinely absent from a POPULATED cross-tag census is still
         a reapable orphan — that is the whole (b) half of the derivation rule.
@@ -1355,7 +1368,7 @@ class TestFailOpenCensusIsTreatedAsFailure:
         assert {f['task_id'] for f in stats['flags']} == {'650', '652'}
 
     @pytest.mark.asyncio
-    async def test_a_fail_open_project_does_not_corrupt_a_healthy_sibling(self):
+    async def test_an_unavailable_project_does_not_corrupt_a_healthy_sibling(self):
         """Error scoping: one unreadable store never suppresses another's records."""
         broken = make_escalation(
             task_id='5943', esc_id='esc-5943-1', project_id='reify',
@@ -1364,10 +1377,13 @@ class TestFailOpenCensusIsTreatedAsFailure:
             task_id='650', esc_id='esc-650-1', project_id='dark_factory',
         )
         queue = make_queue([broken, healthy])
-        taskmaster = make_taskmaster({
-            DARK_ROOT: {'master': {'650': 'done'}},
-            REIFY_ROOT: {'master': {}},
-        })
+        taskmaster = make_taskmaster(
+            {
+                DARK_ROOT: {'master': {'650': 'done'}},
+                REIFY_ROOT: {'master': {'5943': 'blocked'}},
+            },
+            unavailable_roots={REIFY_ROOT},
+        )
 
         stats = await sweep_orphaned_recon_escalations(
             queue, taskmaster, KNOWN_PROJECTS, running_project_id='dark_factory',
@@ -1375,6 +1391,27 @@ class TestFailOpenCensusIsTreatedAsFailure:
 
         assert stats['errors'] == 1
         assert stats['missing'] == 0
+        assert stats['terminal'] == 1
+        assert {f['task_id'] for f in stats['flags']} == {'650'}
+
+    @pytest.mark.asyncio
+    async def test_an_empty_tag_beside_a_populated_one_is_a_successful_census(self):
+        """An empty per-tag map is ground truth now that a failed read raises.
+
+        ``list_tags`` is ``SELECT DISTINCT tag``, so an empty tag here means
+        its last row went between the two reads: its subjects are genuinely
+        absent, and the populated tag's terminal row classifies.
+        """
+        queue = make_queue([make_escalation(task_id='650', esc_id='esc-650-1')])
+        taskmaster = make_taskmaster({
+            DARK_ROOT: {'master': {'650': 'done'}, 'feature-x': {}},
+        })
+
+        stats = await sweep_orphaned_recon_escalations(
+            queue, taskmaster, KNOWN_PROJECTS, running_project_id='dark_factory',
+        )
+
+        assert stats['errors'] == 0
         assert stats['terminal'] == 1
         assert {f['task_id'] for f in stats['flags']} == {'650'}
 
@@ -1515,17 +1552,14 @@ async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
     if dedup_mock is None:
         dedup_mock = AsyncMock(side_effect=lambda **kw: list(kw['flags']))
     with (
-        patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
         patch(
             'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
             new=dedup_mock,
         ),
     ):
-        report = await run_stage(
+        report = await finish_stage(
             stage,
-            events=[],
-            watermark=Watermark(project_id='dark_factory'),
-            prior_reports=[],
+            base_report,
             run_id='run-3052',
         )
     return report, dedup_mock

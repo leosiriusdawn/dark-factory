@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""STDLIB-ONLY reader for α's (task 2395) per-unit merge-idle heartbeat.
+"""Reader for α's (task 2395) per-unit merge-idle heartbeat.
 
 Consumed by γ's drain gate in restart-all-orchestrators.sh (task 2397).
-Deliberately does NOT import the `orchestrator` package, so this module
-(and its CLI) runs in a deploy environment without the orchestrator venv
-importable -- mirroring the stdlib watchdog's decoupled heartbeat read
+Imports the stdlib plus the stdlib shared leaves, bound through
+scripts/_checkout.py, and deliberately does NOT import the `orchestrator`
+package, so this module (and its CLI) runs in a deploy environment without
+the orchestrator venv importable -- mirroring the stdlib watchdog's decoupled heartbeat read
 (plans/orchestrator-fleet-redeploy-prd.md decision 8).
 
 On-disk contract mirrored from orchestrator/src/orchestrator/fleet_heartbeat.py:
@@ -28,45 +29,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
 
-# Fleet-common heartbeat directory default. Hardcoded mirror of
-# orchestrator.fleet_heartbeat.DEFAULT_FLEET_DIR (this module is stdlib-only,
-# so it cannot import the canonical producer) -- pinned against silent drift
-# by test_drain_check.py's drift test (step-3) and, across all four mirrors
-# including the bash one in restart-all-orchestrators.sh, by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_dir_default_matches_across_tiers
-# (task 3799).
-#
-# ABSOLUTE, deliberately: data/fleet/ is a MACHINE-GLOBAL, CROSS-PROJECT
-# rendezvous directory (task 2395's Open-Q2) holding several projects'
-# orchestrator heartbeats, living under dark-factory/data/ only because
-# dark-factory is the fleet HOST. Making it repo-relative would make every
-# worktree read ZERO heartbeats and silently conclude the fleet is absent --
-# a fail-soft in the drain gate. Isolate tests by setting ORCH_FLEET_DIR
-# (df_pytest_isolation._df_fleet_dir_redirect) instead.
-DEFAULT_FLEET_DIR = Path('/home/leo/src/dark-factory/data/fleet')
+import _checkout as _checkout
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
-
-def resolve_fleet_dir(env: Mapping[str, str] | None = None) -> Path:
-    """Resolve the fleet-common heartbeat directory.
-
-    Mirrors orchestrator.fleet_heartbeat.resolve_fleet_dir: returns
-    ``Path(env['ORCH_FLEET_DIR'])`` when that key is present and
-    non-empty, else ``DEFAULT_FLEET_DIR``. ``env`` defaults to
-    ``os.environ`` so the CLI needs no arguments while tests can inject an
-    explicit mapping.
-    """
-    if env is None:
-        env = os.environ
-    override = env.get('ORCH_FLEET_DIR', '')
-    if override:
-        return Path(override)
-    return DEFAULT_FLEET_DIR
+# data/fleet/ is a MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory (task
+# 2395's Open-Q2) under the main checkout, never a worktree's own empty copy:
+# see shared/src/shared/fleet_coordination.py::HEARTBEAT_DIR.
 
 
 def heartbeat_path(fleet_dir: Path, unit: str) -> Path:
@@ -191,9 +164,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help='Unit name, e.g. orchestrator-dark-factory.service',
     )
     parser.add_argument(
-        '--fleet-dir', type=Path, default=resolve_fleet_dir(),
-        help='Fleet-common heartbeat directory (default: resolve_fleet_dir(), '
-             'honouring ORCH_FLEET_DIR)',
+        '--fleet-dir', type=Path, default=None,
+        help='Fleet-common heartbeat directory (default: shared.fleet_coordination '
+             'HEARTBEAT_DIR, honouring ORCH_FLEET_DIR)',
     )
     parser.add_argument(
         '--fresh-window', type=float, default=120.0,
@@ -214,7 +187,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    path = heartbeat_path(args.fleet_dir, args.unit)
+    path = heartbeat_path(args.fleet_dir or resolve(HEARTBEAT_DIR), args.unit)
     heartbeat = _read_heartbeat(path)
     verdict = classify(
         heartbeat, args.now, args.fresh_window, args.drain_requested_ts,

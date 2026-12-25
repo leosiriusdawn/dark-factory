@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import _checkout as _checkout
-from dashboard.config import discover_root_escalation_url
+from shared.escalation_endpoint import escalation_url_for_root
 from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession
 from shared.project_layout import default_project_root
@@ -161,7 +161,7 @@ def escalation_arguments(run: FailedRun, journal: str, *, now: datetime.datetime
 
 def default_escalation_url(factory_root: Path) -> str:
     """The escalation MCP URL *factory_root*'s orchestrator config names; NoEscalationServer when it names none."""
-    url = discover_root_escalation_url(factory_root)
+    url = escalation_url_for_root(factory_root)
     if url is None:
         raise NoEscalationServer(
             f'{factory_root}: no escalation server is configured '

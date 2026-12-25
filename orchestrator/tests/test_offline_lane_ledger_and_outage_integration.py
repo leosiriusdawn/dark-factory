@@ -14,6 +14,7 @@ This module adds tests only: no production module changes with it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 from datetime import UTC, datetime, timedelta
@@ -22,8 +23,10 @@ from pathlib import Path
 import pytest
 from _flake_golden import merge_gate_deflake_description
 from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDOW
+from _nextest_detect_output import DETECT_LINES, STARVED_CLEARED_IDS
 from _offline_lane_red_path_fixtures import (
     COMMIT_SPAWNS,
+    LANE_COMMAND,
     NINE,
     NUMERIC_IDS,
     PROBED_COMMAND,
@@ -46,6 +49,7 @@ from _offline_lane_red_path_fixtures import (
     stall_episode_saves,
     sync_storm_window,
 )
+from _reify_confirm_contract import REIFY_OUTCOME_RECORD, REIFY_REFUSED_LINE
 from escalation.categories import EscalationCategory
 from shared.lane_probe import OUTAGE_EXIT_STATUS
 
@@ -140,8 +144,25 @@ async def test_scenario_25_scenario_8s_unconfirmable_passes_write_unknown_test_r
     assert [(row.test_id, row.verdict, row.merge_sha) for row in rows] == [
         (UNKNOWN_TEST_ID, 'unconfirmable', first.head), (UNKNOWN_TEST_ID, 'unconfirmable', second.head),
     ]
-    assert [detail_of(row) for row in rows] == [{'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test'}] * 2
+    assert [detail_of(row) for row in rows] == [
+        {'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test', 'command': 'lane-fixture'},
+    ] * 2
     assert lane.rows(unconfirmable_node('lane-fixture')) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_a_command_naming_no_test_writes_no_row_and_still_files_its_fix_task(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, command=LANE_COMMAND.model_copy(update={'names_tests': False}))
+    confirm = Run(exit=2, complete=False, junit=False)
+
+    first = await lane.advance(RED_A, confirm)
+    second = await lane.advance(RED_A, confirm)
+
+    assert lane.rows() == []
+    (task,) = lane.store.lane_tasks()
+    assert effect_of(first)['tasks_filed'] == []
+    assert effect_of(second)['tasks_filed'] == [task['id']]
 
 
 @pytest.mark.asyncio
@@ -171,6 +192,31 @@ async def test_scenario_25_scenario_22as_numeric_passes_write_their_own_rows(tmp
     unnamed = lane.rows(UNKNOWN_TEST_ID)
     assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in unnamed] == [
         ('unconfirmable', NUMERIC_UNNAMED_CLEAR), ('unconfirmable', 'numeric_exit'),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_scenario_25_reifys_named_numeric_clear_owes_debt_and_a_refusal_is_counted(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC)
+    detect = Run(exit=1, printed=('numeric suite: 2 failures',), complete=False, junit=False)
+    record = json.dumps({
+        'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': [NUMERIC_IDS[0]], 'inconclusive': [],
+    })
+
+    await lane.advance(
+        detect, Run(exit=0, complete=False, junit=False, writes={REIFY_OUTCOME_RECORD: record}),
+    )
+
+    assert [row.verdict for row in lane.rows(NUMERIC_IDS[0])] == ['passes_in_isolation']
+    assert lane.rows(UNKNOWN_TEST_ID) == []
+    [item] = lane.due()
+    assert (item.test_id, item.call_site) == (NUMERIC_IDS[0], 'offline_lane')
+
+    await lane.advance(detect, Run(printed=(REIFY_REFUSED_LINE,), exit=64, complete=False, junit=False))
+
+    assert [(row.verdict, detail_of(row)['unconfirmable_reason']) for row in lane.rows(UNKNOWN_TEST_ID)] == [
+        ('unconfirmable', 'confirm_refused'),
     ]
 
 
@@ -256,6 +302,47 @@ async def test_an_unstarved_harness_timeout_the_confirm_clears_owes_cleared_debt
     assert (item.test_id, trigger_of(item)) == (A, DebtTrigger.cleared)
     assert effect_of(cleared)['debts_starved'] == []
     assert offered(cleared) == [(A, 'cleared')]
+
+
+# Task 14617: a starved nextest TIMEOUT the numeric confirm clears owes no debt.
+STARVED_NEXTEST_DETECT = Run(exit=100, printed=DETECT_LINES, complete=False, junit=False)
+REIFY_CLEARS_THE_SEVEN = Run(
+    exit=0, complete=False, junit=False,
+    writes={REIFY_OUTCOME_RECORD: json.dumps({
+        'tree_oid': 'b' * 40, 'reproduced': [], 'cleared': list(STARVED_CLEARED_IDS), 'inconclusive': [],
+    })},
+)
+
+
+@pytest.mark.defect('followup:12513:3c07571f72a845c9')
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_a_starved_nextest_timeout_the_numeric_confirm_clears_owes_no_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(
+        tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC, pressure=[STARVED_WINDOW.cpu_some_percent, 0.0],
+    )
+
+    cleared = await lane.advance(STARVED_NEXTEST_DETECT, REIFY_CLEARS_THE_SEVEN)
+
+    for test_id in STARVED_CLEARED_IDS:
+        assert [row.verdict for row in lane.rows(test_id)] == ['passes_in_isolation']
+    assert lane.due() == []
+    assert sorted(effect_of(cleared)['debts_starved']) == sorted(STARVED_CLEARED_IDS)
+    assert offered(cleared) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2, extra_spawns=COMMIT_SPAWNS))
+async def test_an_unstarved_nextest_timeout_the_numeric_confirm_clears_owes_cleared_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(
+        tmp_path, monkeypatch, legacy=LegacyLeg.NUMERIC, pressure=[QUIET_WINDOW.cpu_some_percent, 0.0],
+    )
+
+    cleared = await lane.advance(STARVED_NEXTEST_DETECT, REIFY_CLEARS_THE_SEVEN)
+
+    assert sorted(item.test_id for item in lane.due()) == sorted(STARVED_CLEARED_IDS)
+    assert effect_of(cleared)['debts_starved'] == []
+    assert sorted(offered(cleared)) == sorted((test_id, 'cleared') for test_id in STARVED_CLEARED_IDS)
 
 
 @pytest.mark.asyncio
@@ -669,7 +756,8 @@ async def test_scenario_36_a_level_2_holding_another_member_is_amended_not_resol
 ):
     lane = await in_outage(tmp_path, monkeypatch)
     [l1] = lane.pending(OUTAGE_CATEGORY)
-    other = file_unlanded_red(
+    other = await asyncio.to_thread(
+        file_unlanded_red,
         lane.queue, UnlandedRed(PROBED_COMMAND.name, '9001', 'pending', (A,), lane.clock(), ()),
     )
     l2 = await promote_to_level_2(lane.queue, PROBED_SENTINEL, l1.id)

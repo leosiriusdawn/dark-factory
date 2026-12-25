@@ -38,13 +38,13 @@ from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
+from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 from fused_memory.recon_state.event_journal import EventJournal
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
 
-    from fused_memory.models.reconciliation import ReconciliationEvent
     from fused_memory.recon_state.event_buffer import EventBuffer
 
 logger = logging.getLogger(__name__)
@@ -791,8 +791,6 @@ class EventQueue:
         Note: ``project_id`` is NOT canonicalized (matches the dead-letter tool
         convention). Returns ``{'replayed': N, 'failed': M}``.
         """
-        from fused_memory.models.reconciliation import ReconciliationEvent
-
         loop = self._loop_for_replay()
         replayed = 0
         failed = 0

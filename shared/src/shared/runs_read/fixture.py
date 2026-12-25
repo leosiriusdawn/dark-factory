@@ -1,10 +1,10 @@
 """Write a runs.db for tests: the read model's fixture writer (contract C5).
 
-:func:`write_runs_db_fixture` creates the six tables the read model queries
-(events, task_results, runs, invocations, account_events, scheduler_state)
-and inserts the
-given rows, defaulting the NOT NULL columns a row omits, except
-events.event_type, which every events row must give.
+:func:`write_runs_db_fixture` creates the seven tables the read model queries
+(events, task_results, runs, invocations, account_events, scheduler_state,
+flake_occurrence) and inserts the given rows, defaulting the NOT NULL columns a row omits, except
+events.event_type, which every events row must give. It also creates the
+events table's indexes, so a test can check that a query is planned on one.
 
 The DDL here is a CHECKED COPY of the producers' current schemas:
 
@@ -12,11 +12,12 @@ The DDL here is a CHECKED COPY of the producers' current schemas:
 - task_results, runs, scheduler_state:
   orchestrator/src/orchestrator/run_store.py::_SCHEMA
 - invocations, account_events: shared/src/shared/cost_store.py::_SCHEMA
+- flake_occurrence: orchestrator/src/orchestrator/flake_ledger.py::_SCHEMA
 
 shared cannot import orchestrator's DDL, so the copy is held to the real
 schema by orchestrator/tests/test_runs_read_contract.py, which requires every
-(column, declared type) pair here to appear in a store the real producers
-wrote (INV-13).
+(column, declared type) pair here, and every index with its columns, to
+appear in a store the real producers wrote (INV-13).
 
 Stdlib-only.
 """
@@ -52,10 +53,18 @@ class _Column:
 
 
 @dataclass(frozen=True)
+class _Index:
+    name: str
+    columns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class _Table:
     columns: tuple[_Column, ...]
     primary_key: tuple[str, ...] = ()
     """A composite key; a single-column key is in that column's constraints."""
+    indexes: tuple[_Index, ...] = ()
+    """The producer's indexes on the table, created after its rows are inserted."""
 
 
 _DEFAULT_RUN_ID = "run-fixture"
@@ -73,6 +82,11 @@ _TABLES: Mapping[str, _Table] = {
         _Column("data", "TEXT", "DEFAULT '{}'"),
         _Column("cost_usd", "REAL"),
         _Column("duration_ms", "INTEGER"),
+    ), indexes=(
+        _Index("idx_events_run", ("run_id",)),
+        _Index("idx_events_task", ("run_id", "task_id")),
+        _Index("idx_events_type", ("event_type",)),
+        _Index("idx_events_ts", ("timestamp",)),
     )),
     "runs": _Table((
         _Column("run_id", "TEXT", "PRIMARY KEY"),
@@ -150,6 +164,21 @@ _TABLES: Mapping[str, _Table] = {
         _Column("hold_owner", "TEXT"),
         _Column("expires_at", "TEXT"),
     )),
+    "flake_occurrence": _Table((
+        _Column("id", "INTEGER", "PRIMARY KEY AUTOINCREMENT"),
+        _Column("observed_at", "TEXT", "NOT NULL", _stamp),
+        _Column("test_id", "TEXT", "NOT NULL", "tests/test_fixture.py::test_fixture"),
+        _Column("project_id", "TEXT", "NOT NULL", _DEFAULT_PROJECT_ID),
+        _Column("verdict", "TEXT", "NOT NULL", "passes_in_isolation"),
+        _Column("call_site", "TEXT", "NOT NULL", "merge_gate"),
+        _Column("runner", "TEXT"),
+        _Column("merge_sha", "TEXT"),
+        _Column("task_id", "TEXT"),
+        _Column("psi_cpu_some10", "REAL"),
+        _Column("detail", "TEXT", "DEFAULT '{}'"),
+        _Column("failing_host", "TEXT"),
+        _Column("rerun_host", "TEXT"),
+    )),
 }
 
 
@@ -197,6 +226,7 @@ def write_runs_db_fixture(
     invocations: Iterable[Mapping[str, object]] = (),
     account_events: Iterable[Mapping[str, object]] = (),
     scheduler_state: Iterable[Mapping[str, object]] = (),
+    flake_occurrence: Iterable[Mapping[str, object]] = (),
 ) -> Path:
     """Create a runs.db at *path* holding the given rows; return its path.
 
@@ -220,6 +250,7 @@ def write_runs_db_fixture(
         "invocations": invocations,
         "account_events": account_events,
         "scheduler_state": scheduler_state,
+        "flake_occurrence": flake_occurrence,
     }
     completed = {
         table: [_complete(table, index, row) for index, row in enumerate(rows)]
@@ -239,6 +270,10 @@ def write_runs_db_fixture(
                 marks = ", ".join("?" for _ in row)
                 conn.execute(
                     f"INSERT INTO {table} ({names}) VALUES ({marks})", tuple(row.values())
+                )
+            for index in _TABLES[table].indexes:
+                conn.execute(
+                    f"CREATE INDEX {index.name} ON {table} ({', '.join(index.columns)})"
                 )
         conn.execute("COMMIT")
     except BaseException:

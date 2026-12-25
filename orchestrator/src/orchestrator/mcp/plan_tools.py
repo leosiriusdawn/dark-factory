@@ -51,6 +51,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
+from escalation.models import Sentinel
 from fastmcp import FastMCP
 from pydantic import ValidationError
 from shared.defects import (
@@ -99,6 +100,7 @@ from orchestrator.mcp import (
     plan_markup_stamp,
 )
 from orchestrator.mcp.branch_probes import Reachability
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_markup_repair import PlanField
 from orchestrator.mcp.stored_markup_journal import (
     STORED_MARKUP_FACT,
@@ -1609,34 +1611,24 @@ def _mark_step_committed(
 # The MECHANISM now lives in ``orchestrator.mcp.markup_sink`` — ONE channel
 # shared with verdict-tools, rather than a second, weaker one per server
 # (INV-5). What stays here is plan-tools' own DECLARATION of it: the spec
-# below, and the thin module-level seams the channel is reached through.
-#
-# The seams are not ceremony. ``_markup_project_root`` and
-# ``_escalation_channel`` are resolved through THIS module's globals at call
-# time (the lambdas in ``_markup_escalation_sink`` close over the names, not
-# the functions), so a test that substitutes either one still steers the sink
-# a `create_server` already built.
-
-#: Filed-by attribution. Names the GUARD, not the leaking agent.
-_MARKUP_AGENT_ROLE = 'plan-tools-markup-guard'
-
-#: The two queue anchors. Both are NON-TASK ids, and the residue one is
-#: load-bearing at that: the middleware declares residue at ``level=2``, and a
-#: pending level>=2 record carrying a LIVE task id halts that task. See
-#: ``MarkupSinkSpec.residue_anchor_task_id`` for the full reading of the gate.
-_MARKUP_RESIDUE_ANCHOR_TASK_ID = 'plan-tools-markup-residue'
-_MARKUP_STORM_ANCHOR_TASK_ID = 'plan-tools-markup-storm'
-
-_MARKUP_UNATTRIBUTED_SUBJECT = markup_sink.MARKUP_UNATTRIBUTED_SUBJECT
+# below. Where it files arrives in the ``MarkupChannels`` create_server takes.
 
 #: plan-tools' declaration of its own channel. Every field is stated here
 #: rather than defaulted in ``markup_sink``: adding a server must be a decision
 #: at every axis, not an inheritance of this server's answers.
 MARKUP_SINK_SPEC = markup_sink.MarkupSinkSpec(
     server_label='plan-tools',
-    agent_role=_MARKUP_AGENT_ROLE,
-    residue_anchor_task_id=_MARKUP_RESIDUE_ANCHOR_TASK_ID,
-    storm_anchor_task_id=_MARKUP_STORM_ANCHOR_TASK_ID,
+    #: Filed-by attribution. Names the GUARD, not the leaking agent. A harness
+    #: sentinel role (``escalation/models.py::is_harness_sentinel_role``),
+    #: because the filing door keeps the residue's born-at-L2 level only
+    #: under one.
+    agent_role='harness-plan-tools-markup-guard',
+    #: The two queue anchors. Both are NON-TASK ids, and the residue one is
+    #: load-bearing at that: the middleware declares residue at ``level=2``,
+    #: and a pending level>=2 record carrying a LIVE task id halts that task.
+    #: See ``MarkupSinkSpec.residue_anchor_task_id`` for the full reading.
+    residue_anchor_task_id=Sentinel.PLAN_TOOLS_MARKUP_RESIDUE.value,
+    storm_anchor_task_id=Sentinel.PLAN_TOOLS_MARKUP_STORM.value,
     refusal_consequence='NOTHING was written.',
     storm_consequence=(
         "further specimens land permanently in the fleet's plan.json files."
@@ -1659,21 +1651,11 @@ MARKUP_SINK_SPEC = markup_sink.MarkupSinkSpec(
 )
 
 
-def _markup_project_root(worktree: Path) -> Path | None:
-    """plan-tools' seam onto :func:`markup_sink.resolve_project_root`."""
-    return markup_sink.resolve_project_root(worktree)
-
-
-def _escalation_channel(project_root: Path) -> tuple[Any, Any] | None:
-    """plan-tools' seam onto :func:`markup_sink.open_escalation_channel`."""
-    return markup_sink.open_escalation_channel(project_root)
-
-
 def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
     """Which task's call leaked — the record's SUBJECT, not its routing key.
 
     Deliberately NOT what goes in the escalation's ``task_id`` field: that is
-    ``_MARKUP_RESIDUE_ANCHOR_TASK_ID``, because a level-2 record filed under a
+    ``MARKUP_SINK_SPEC.residue_anchor_task_id``, because a level-2 record filed under a
     LIVE task id halts that task. This is the attribution that then rides in
     the summary and the detail instead.
 
@@ -1694,12 +1676,13 @@ def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
     task_id = plan.get('task_id') if isinstance(plan, dict) else None
     if isinstance(task_id, str) and task_id:
         return task_id
-    return artifacts.worktree.name or _MARKUP_UNATTRIBUTED_SUBJECT
+    return artifacts.worktree.name or markup_sink.MARKUP_UNATTRIBUTED_SUBJECT
 
 
 def _markup_escalation_sink(
     artifacts: TaskArtifacts,
     loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+    channels: MarkupChannels,
 ) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build plan-tools' emitter — the shared channel, this server's spec.
 
@@ -1709,12 +1692,10 @@ def _markup_escalation_sink(
     return markup_sink.make_escalation_sink(
         worktree=artifacts.worktree,
         spec=MARKUP_SINK_SPEC,
-        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
         loss_sink=loss_sink,
-        # Resolved through THIS module's globals per call, so a test that
-        # substitutes either seam steers an already-built sink.
-        resolve_root=lambda worktree: _markup_project_root(worktree),
-        open_channel=lambda project_root: _escalation_channel(project_root),
+        resolve_root=channels.resolve_project_root,
+        open_channel=channels.open_escalation_channel,
     )
 
 
@@ -1733,7 +1714,7 @@ def _markup_outbox_sink(
     return markup_outbox.outbox_escalation_sink(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
-        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
         loss_sink=loss_sink,
     )
 
@@ -1741,19 +1722,20 @@ def _markup_outbox_sink(
 def deliver_markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.OutboxDelivery:
     """File what a sandboxed plan-tools spooled for *artifacts* into the queue.
 
-    Resolved through the same seams the direct sink files through, so a relayed
-    record is the record the direct path would have filed.
+    Resolved through the production channels the direct sink files through, so
+    a relayed record is the record the direct path would have filed.
     """
+    channels = MarkupChannels.production()
     return markup_outbox.deliver_outbox(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
-        resolve_root=lambda worktree: _markup_project_root(worktree),
-        open_channel=lambda project_root: _escalation_channel(project_root),
+        resolve_root=channels.resolve_project_root,
+        open_channel=channels.open_escalation_channel,
     )
 
 
 def _markup_fact_journal(
-    artifacts: TaskArtifacts,
+    artifacts: TaskArtifacts, channels: MarkupChannels,
 ) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
     """Build plan-tools' DURABLE fact channel (task 4744).
 
@@ -1763,73 +1745,30 @@ def _markup_fact_journal(
     subprocess whose stderr the CLI agent that spawned it consumes. This gives
     it a consumer that survives the process — see ``markup_journal``.
 
-    ``resolve_root`` is routed through THIS module's ``_markup_project_root``
-    global (a lambda closing over the NAME, not the function), exactly as the
-    escalation sink's is, so a test that substitutes that seam steers a journal
-    ``create_server`` has already built. It is also why one patch steers both
-    channels to the same project root — which is the correct coupling: a record
-    and the journal line about it belong in the same checkout.
+    It resolves its project root through the same *channels* the escalation
+    sink does, so a record and the journal line about it land in the same
+    checkout.
     """
     return markup_journal.make_fact_journal(
         worktree=artifacts.worktree,
         server_label=MARKUP_SINK_SPEC.server_label,
-        subject_task_id=lambda: _markup_subject_task_id(artifacts),
-        resolve_root=lambda worktree: _markup_project_root(worktree),
+        subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
+        resolve_root=channels.resolve_project_root,
     )
 
 
-def _markup_plan_stamp(
-    artifacts: TaskArtifacts,
-) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
-    """Build plan-tools' PLAN-STAMPING fact channel (task 4597, esc-4528-1).
-
-    A THIN SEAM over ``plan_markup_stamp.make_plan_stamp``, spelled beside
-    ``_markup_fact_journal`` and reached the same way — through this module's
-    globals at call time — so a test that substitutes it steers a sink
-    ``create_server`` has already built.
-
-    The journal answers "who leaked, from which tool, into which parameter,
-    when" for an OPERATOR reading a file under the main checkout. This answers
-    the same question for a later READER OF THE PLAN, which is a different
-    audience reached through a different artifact: the implementer briefing
-    tells its agent to open ``.task/plan.json`` directly, and the four
-    architect-facing prompts embed the document verbatim. Neither audience ever
-    sees the journal.
-    """
-    return plan_markup_stamp.make_plan_stamp(artifacts=artifacts)
-
-
-def _markup_fact_sink(
-    artifacts: TaskArtifacts,
+def journal_then_stamp(
     journal: Callable[[dict[str, Any]], Awaitable[str | None]],
+    stamp: Callable[[dict[str, Any]], Awaitable[object]],
 ) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
-    """Fan one markup fact out to BOTH of this server's fact channels.
+    """Fan one markup fact out to the fact *journal*, then the plan *stamp*.
 
-    ``MarkupGuardMiddleware`` accepts exactly ONE ``fact_sink``, so the
-    composition lives here. Teaching the middleware about a list of sinks would
-    change a boundary shared with verdict-tools and the escalation server for a
-    need only plan-tools has — neither of the others owns a ``plan.json`` to
-    stamp — and the registration site is where every other server-specific
-    answer on this boundary already lives (``MarkupSinkSpec`` exists precisely
-    so nothing is inferred from a server name at call time).
-
-    EACH ARM IS ISOLATED, and that is load-bearing rather than defensive style.
-    The middleware's ``_call_sink`` wraps the WHOLE sink in ONE try/except, so
-    a composed sink that let the first arm's exception propagate would silently
-    skip the second entirely — one channel's outage taking the other down,
-    which is the exact fail-soft the containment PRD exists to end.
-
-    THE JOURNAL RUNS FIRST, so a stamp failure can never delay the established
-    durable record the storm escalation points an operator at, and the
-    composed sink returns THE JOURNAL'S locator — the existing fact-sink return
-    contract is unchanged, and the stamp is purely additive.
-
-    Both emitters are built ONCE rather than per record: each memoizes its own
-    resolution state, and rebuilding them per call would discard it. The
-    journal is built by ``create_server`` and shared with the escalation sink's
-    loss channel; the stamp is built here.
+    ``MarkupGuardMiddleware`` takes exactly one ``fact_sink``, so plan-tools
+    composes its two channels here. The journal runs first and its locator is
+    what comes back; the stamp is additive. Each arm is isolated because the
+    middleware contains the whole sink in one try/except, so an arm that
+    raised would otherwise silently skip the other.
     """
-    stamp = _markup_plan_stamp(artifacts)
 
     async def fact_sink(record: dict[str, Any]) -> str | None:
         locator: str | None = None
@@ -1877,8 +1816,8 @@ def _describing_reasons(reasons: type[StrEnum]) -> Callable[[Callable[_P, _R]], 
 
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
-    caller_role: str | None = None, *, markup_outbox: bool = False,
-    added_at_clock: Clock = utc_now,
+    caller_role: str | None = None, *, channels: MarkupChannels,
+    markup_outbox: bool = False, added_at_clock: Clock = utc_now,
 ) -> FastMCP:
     """Create the plan-tools MCP server; the one home of its grant policy.
 
@@ -1892,13 +1831,17 @@ def create_server(
     *caller_role* names the role this server serves on its markup records;
     ``None`` leaves them attributed from each call's arguments alone.
 
+    *channels* name where the markup guard's records go; nothing is resolved
+    or opened until the first markup record.
+
     *markup_outbox* spools the guard's escalation records under the task root
     instead of filing them, for a launch that cannot write the queue.
 
     *added_at_clock* stamps each added or replaced step's ``added_at``.
     """
     mcp, registered = _server_with_every_tool(
-        artifacts, caller_role, markup_outbox=markup_outbox, added_at_clock=added_at_clock,
+        artifacts, caller_role, channels=channels, markup_outbox=markup_outbox,
+        added_at_clock=added_at_clock,
     )
     if granted_tools is not None:
         unknown = sorted(granted_tools - registered)
@@ -1914,8 +1857,8 @@ def create_server(
 
 
 def _server_with_every_tool(
-    artifacts: TaskArtifacts, caller_role: str | None = None, *, markup_outbox: bool = False,
-    added_at_clock: Clock = utc_now,
+    artifacts: TaskArtifacts, caller_role: str | None = None, *, channels: MarkupChannels,
+    markup_outbox: bool = False, added_at_clock: Clock = utc_now,
 ) -> tuple[FastMCP, frozenset[str]]:
     mcp = FastMCP('plan-tools')
     registered: list[str] = []
@@ -1948,16 +1891,18 @@ def _server_with_every_tool(
     # * Outbox mode (sandboxed launches) spools escalation records to the task
     #   root for the orchestrator to relay:
     #   orchestrator/src/orchestrator/mcp/markup_outbox.py.
-    journal = _markup_fact_journal(artifacts)
+    journal = _markup_fact_journal(artifacts, channels)
     mcp.add_middleware(
         MarkupGuardMiddleware(
             RepairPolicy.REJECT_WITH_REPAIR,
             exempt_tools=frozenset(),
             escalation_sink=(
                 _markup_outbox_sink(artifacts, journal) if markup_outbox
-                else _markup_escalation_sink(artifacts, journal)
+                else _markup_escalation_sink(artifacts, journal, channels)
             ),
-            fact_sink=_markup_fact_sink(artifacts, journal),
+            fact_sink=journal_then_stamp(
+                journal, plan_markup_stamp.make_plan_stamp(artifacts=artifacts),
+            ),
             host_attribution=(
                 None if caller_role is None
                 else lambda: HostAttribution(agent_role=caller_role)
@@ -2707,7 +2652,7 @@ def server_from_argv(argv: list[str] | None = None) -> FastMCP:
     args = _cli_parser().parse_args(argv)
     return create_server(
         _artifacts_from_namespace(args), _launch_grant(args), args.caller_role,
-        markup_outbox=args.markup_outbox,
+        channels=MarkupChannels.production(), markup_outbox=args.markup_outbox,
     )
 
 

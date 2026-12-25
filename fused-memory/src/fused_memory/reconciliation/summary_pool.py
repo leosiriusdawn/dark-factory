@@ -535,11 +535,16 @@ async def write_cycle_summary(
             runs a real Stage 1 (``memory_consolidator``) turn and may emit
             findings — the only thing it skips, by design, is Stage 1's own
             per-cycle summary write; it is not "Stage-2-only". Stamped
-            verbatim as ``payload['remediation']`` (so it flows into the
-            ledger row's ``payload_json``) and as ``metadata['remediation']``
-            on the best-effort Mem0 mirror. Defaults to ``False``, which is
-            stamped explicitly (not omitted) — only rows written before this
-            change lack the key entirely. Lets
+            verbatim only as ``payload['remediation']``, so it flows into the
+            ledger row's ``payload_json``, the one copy
+            ``get_cycle_summary_presence`` reads. The best-effort Mem0 mirror
+            deliberately omits it: no reader consumes a mirror copy (do not
+            add a fallback read of one, task 2652), and the key is
+            unregistered in the Mem0 metadata vocabulary, so writing it there
+            logged a ``code=unknown_key`` census line every cycle (task
+            14416). Defaults to ``False``, which is stamped explicitly (not
+            omitted) — only rows written before task 2652 lack the key
+            entirely. Lets
             :meth:`~fused_memory.services.memory_service.MemoryService.get_cycle_summary_presence`
             disambiguate a remediation run's expected missing Stage 1
             (``memory_consolidator``) cycle_summary from a genuine Stage 1
@@ -626,13 +631,6 @@ async def write_cycle_summary(
                     'stage': stage,
                     'run_id': run_id,
                     'record_type': CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
-                    # Mirror-only copy, stamped for parity/observability with
-                    # the ledger payload above. No read path consumes it —
-                    # get_cycle_summary_presence reads solely from the
-                    # ledger's payload_json['remediation'] (the authoritative
-                    # source); do not add a fallback read of this mirror copy
-                    # (task 2652).
-                    'remediation': remediation,
                 },
                 causation_id=run_id,
                 _source='cycle_summary_mirror',

@@ -1,20 +1,31 @@
-"""One served read: a cached, single-flight, bounded-wait read that keeps its last good value."""
+"""One served read: a cached, single-flight, bounded-wait read that keeps its last good value.
+
+Each ServedRead is built over a TTLCache on a FakeClock, so a test makes its
+TTL pass with ``clock.advance(TTL)`` rather than by reading the host clock.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import threading
+from collections.abc import Awaitable, Callable, Hashable
 from datetime import UTC, datetime, timedelta
+from typing import TypeVar
 
 import pytest
+from shared.testing_fake_clock import FakeClock
 
 from dashboard.data import served_read
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.served_read import ServedRead, wait_shielded
+from dashboard.data.served_read import PassThroughCache, ServedRead, wait_shielded
+from dashboard.data.ttl_cache import CachePolicy, TTLCache
 
 T0 = datetime(2026, 11, 5, 9, 0, tzinfo=UTC)
 BOUND = 30
+TTL = 60.0
+
+K = TypeVar('K', bound=Hashable)
 
 
 class Reads:
@@ -45,16 +56,36 @@ def failed(reason: str) -> Datum[int]:
     return unknown_datum(reason, BOUND)
 
 
-def make(ttl: list[float]) -> ServedRead[str, int]:
-    return ServedRead(ttl_seconds=lambda: ttl[0], freshness_bound_seconds=BOUND)
+def make(clock: FakeClock | None = None) -> ServedRead[str, int]:
+    return ServedRead(TTLCache(CachePolicy(ttl_seconds=TTL, clock=clock or FakeClock())))
+
+
+def _itself(key: Hashable) -> Hashable:
+    return key
+
+
+async def serve(
+    served: ServedRead[K, int],
+    key: K,
+    read: Callable[[], Awaitable[Datum[int]]],
+    *,
+    now: datetime,
+    wait_seconds: float | None = None,
+    last_good_slot: Callable[[K], Hashable] = _itself,
+) -> Datum[int]:
+    """*served*'s serve of *key* under this module's freshness bound."""
+    return await served.serve(
+        key, read, now=now, freshness_bound_seconds=BOUND, wait_seconds=wait_seconds,
+        last_good_slot=last_good_slot,
+    )
 
 
 async def test_a_fresh_read_is_served_as_of_its_own_measurement_and_cached_inside_its_ttl():
-    served = make([60.0])
+    served = make()
     read = Reads(fresh(1, as_of=T0 - timedelta(seconds=2)))
 
-    first = await served.serve('root', read, now=T0)
-    second = await served.serve('root', read, now=T0 + timedelta(seconds=1))
+    first = await serve(served, 'root', read, now=T0)
+    second = await serve(served, 'root', read, now=T0 + timedelta(seconds=1))
 
     assert first == fresh(1, as_of=T0 - timedelta(seconds=2))
     assert second == first
@@ -62,12 +93,12 @@ async def test_a_fresh_read_is_served_as_of_its_own_measurement_and_cached_insid
 
 
 async def test_concurrent_cold_serves_of_one_key_share_one_read():
-    served = make([60.0])
+    served = make()
     read = Reads(fresh(1), fresh(2))
     release = read.hold()
 
     pending = asyncio.gather(
-        served.serve('root', read, now=T0), served.serve('root', read, now=T0),
+        serve(served, 'root', read, now=T0), serve(served, 'root', read, now=T0),
     )
     await asyncio.sleep(0.01)
     release.set()
@@ -77,47 +108,47 @@ async def test_concurrent_cold_serves_of_one_key_share_one_read():
 
 
 async def test_a_failed_read_before_any_success_is_unknown_with_the_reads_own_reason():
-    served = make([60.0])
+    served = make()
 
-    datum = await served.serve('root', Reads(failed('substrate offline')), now=T0)
+    datum = await serve(served, 'root', Reads(failed('substrate offline')), now=T0)
 
     assert datum == unknown_datum('substrate offline', BOUND)
 
 
-async def test_a_failed_read_after_a_success_serves_the_last_good_value_stale_with_its_reason():
-    ttl = [60.0]
-    served = make(ttl)
+async def test_a_failed_read_after_a_success_serves_the_last_good_value_stale_with_its_reason(
+    fake_clock,
+):
+    served = make(fake_clock)
     read = Reads(fresh(1), failed('substrate offline'))
-    await served.serve('root', read, now=T0)
-    ttl[0] = 0.0
+    await serve(served, 'root', read, now=T0)
+    fake_clock.advance(TTL)
 
-    datum = await served.serve('root', read, now=T0 + timedelta(seconds=5))
+    datum = await serve(served, 'root', read, now=T0 + timedelta(seconds=5))
 
     assert datum == Datum(1, T0, DatumState.STALE, 'substrate offline', BOUND)
     assert read.calls == 2
 
 
-async def test_a_lower_bound_read_is_served_and_kept_as_the_last_good_value():
-    ttl = [60.0]
-    served = make(ttl)
+async def test_a_lower_bound_read_is_served_and_kept_as_the_last_good_value(fake_clock):
+    served = make(fake_clock)
     partial = Datum(4, T0, DatumState.LOWER_BOUND, 'one table missing', BOUND)
     read = Reads(partial, failed('substrate offline'))
 
-    assert await served.serve('root', read, now=T0) == partial
-    ttl[0] = 0.0
-    later = await served.serve('root', read, now=T0 + timedelta(seconds=5))
+    assert await serve(served, 'root', read, now=T0) == partial
+    fake_clock.advance(TTL)
+    later = await serve(served, 'root', read, now=T0 + timedelta(seconds=5))
 
     assert later == Datum(4, T0, DatumState.STALE, 'substrate offline', BOUND)
 
 
 async def test_a_read_slower_than_the_wait_is_unknown_before_any_success_and_lands_for_the_next_serve():
-    served = make([60.0])
+    served = make()
     read = Reads(fresh(1))
     release = read.hold()
 
-    waited = await served.serve('root', read, now=T0, wait_seconds=0.05)
+    waited = await serve(served, 'root', read, now=T0, wait_seconds=0.05)
     release.set()
-    landed = await served.serve('root', read, now=T0 + timedelta(seconds=1))
+    landed = await serve(served, 'root', read, now=T0 + timedelta(seconds=1))
 
     assert waited.state is DatumState.UNKNOWN
     assert waited.value is None
@@ -127,18 +158,18 @@ async def test_a_read_slower_than_the_wait_is_unknown_before_any_success_and_lan
     assert read.calls == 1
 
 
-async def test_a_read_slower_than_the_wait_serves_the_last_good_value_stale_naming_the_wait():
-    ttl = [60.0]
-    served = make(ttl)
+async def test_a_read_slower_than_the_wait_serves_the_last_good_value_stale_naming_the_wait(
+    fake_clock,
+):
+    served = make(fake_clock)
     read = Reads(fresh(1), fresh(2, as_of=T0 + timedelta(seconds=5)))
-    await served.serve('root', read, now=T0)
-    ttl[0] = 0.0
+    await serve(served, 'root', read, now=T0)
+    fake_clock.advance(TTL)
     release = read.hold()
 
-    waited = await served.serve('root', read, now=T0 + timedelta(seconds=5), wait_seconds=0.05)
-    ttl[0] = 60.0
+    waited = await serve(served, 'root', read, now=T0 + timedelta(seconds=5), wait_seconds=0.05)
     release.set()
-    landed = await served.serve('root', read, now=T0 + timedelta(seconds=6))
+    landed = await serve(served, 'root', read, now=T0 + timedelta(seconds=6))
 
     assert (waited.value, waited.as_of, waited.state) == (1, T0, DatumState.STALE)
     assert 'in flight' in (waited.reason or '') and '0.05' in (waited.reason or '')
@@ -147,11 +178,11 @@ async def test_a_read_slower_than_the_wait_serves_the_last_good_value_stale_nami
 
 
 async def test_a_cached_value_past_its_bound_at_the_serving_instant_is_served_stale():
-    served = make([60.0])
+    served = make()
     read = Reads(fresh(1))
-    await served.serve('root', read, now=T0)
+    await serve(served, 'root', read, now=T0)
 
-    datum = await served.serve('root', read, now=T0 + timedelta(seconds=BOUND + 1))
+    datum = await serve(served, 'root', read, now=T0 + timedelta(seconds=BOUND + 1))
 
     assert (datum.value, datum.as_of, datum.state) == (1, T0, DatumState.STALE)
     assert datum.reason
@@ -159,61 +190,86 @@ async def test_a_cached_value_past_its_bound_at_the_serving_instant_is_served_st
 
 
 async def test_clear_forgets_both_the_cached_value_and_the_last_good_value():
-    served = make([60.0])
+    served = make()
     read = Reads(fresh(1), failed('substrate offline'))
-    await served.serve('root', read, now=T0)
+    await serve(served, 'root', read, now=T0)
 
     served.clear()
-    datum = await served.serve('root', read, now=T0 + timedelta(seconds=1))
+    datum = await serve(served, 'root', read, now=T0 + timedelta(seconds=1))
 
     assert datum == unknown_datum('substrate offline', BOUND)
     assert read.calls == 2
 
 
 async def test_keys_are_served_independently():
-    served = make([60.0])
-    await served.serve('a', Reads(fresh(1)), now=T0)
+    served = make()
+    await serve(served, 'a', Reads(fresh(1)), now=T0)
 
-    other = await served.serve('b', Reads(failed('b is down')), now=T0)
-    same = await served.serve('a', Reads(failed('never asked')), now=T0)
+    other = await serve(served, 'b', Reads(failed('b is down')), now=T0)
+    same = await serve(served, 'a', Reads(failed('never asked')), now=T0)
 
     assert other == unknown_datum('b is down', BOUND)
     assert same == fresh(1)
 
 
-def make_by_root(ttl: list[float]) -> ServedRead[tuple[str, int], int]:
-    return ServedRead(
-        ttl_seconds=lambda: ttl[0], freshness_bound_seconds=BOUND,
-        last_good_slot=lambda key: key[0],
+async def test_over_the_pass_through_cache_every_serve_reads_and_a_failure_still_falls_back():
+    served: ServedRead[str, int] = ServedRead(PassThroughCache())
+    read = Reads(fresh(1), fresh(2), failed('substrate offline'))
+
+    assert await serve(served, 'root', read, now=T0) == fresh(1)
+    assert await serve(served, 'root', read, now=T0) == fresh(2)
+    assert read.calls == 2, 'the pass-through caches nothing: every serve reads'
+
+    datum = await serve(served, 'root', read, now=T0 + timedelta(seconds=5))
+
+    assert datum == Datum(2, T0, DatumState.STALE, 'substrate offline', BOUND), (
+        "the last good value is the served read's own, whatever cache it reads through"
     )
+    assert read.calls == 3
+
+
+def make_by_root(clock: FakeClock | None = None) -> ServedRead[tuple[str, int], int]:
+    return ServedRead(TTLCache(CachePolicy(ttl_seconds=TTL, clock=clock or FakeClock())))
+
+
+def by_root(key: tuple[str, int]) -> Hashable:
+    return key[0]
 
 
 async def test_a_key_with_no_success_of_its_own_falls_back_to_its_slots_last_good_value():
-    served = make_by_root([60.0])
-    await served.serve(('root', 1), Reads(fresh(1)), now=T0)
+    served = make_by_root()
+    await serve(served, ('root', 1), Reads(fresh(1)), now=T0, last_good_slot=by_root)
 
-    datum = await served.serve(('root', 2), Reads(failed('substrate offline')), now=T0)
+    datum = await serve(
+        served, ('root', 2), Reads(failed('substrate offline')), now=T0, last_good_slot=by_root,
+    )
 
     assert datum == Datum(1, T0, DatumState.STALE, 'substrate offline', BOUND)
 
 
-async def test_a_slot_keeps_only_its_latest_success_however_many_keys_share_it():
-    ttl = [60.0]
-    served = make_by_root(ttl)
+async def test_a_slot_keeps_only_its_latest_success_however_many_keys_share_it(fake_clock):
+    served = make_by_root(fake_clock)
     for n in range(1, 6):
-        await served.serve(('root', n), Reads(fresh(n, as_of=T0 + timedelta(seconds=n))), now=T0)
-    ttl[0] = 0.0
+        await serve(
+            served, ('root', n), Reads(fresh(n, as_of=T0 + timedelta(seconds=n))), now=T0,
+            last_good_slot=by_root,
+        )
+    fake_clock.advance(TTL)
 
-    datum = await served.serve(('root', 1), Reads(failed('substrate offline')), now=T0)
+    datum = await serve(
+        served, ('root', 1), Reads(failed('substrate offline')), now=T0, last_good_slot=by_root,
+    )
 
     assert (datum.value, datum.state) == (5, DatumState.STALE)
 
 
 async def test_slots_are_kept_apart():
-    served = make_by_root([60.0])
-    await served.serve(('a', 1), Reads(fresh(1)), now=T0)
+    served = make_by_root()
+    await serve(served, ('a', 1), Reads(fresh(1)), now=T0, last_good_slot=by_root)
 
-    datum = await served.serve(('b', 1), Reads(failed('b is down')), now=T0)
+    datum = await serve(
+        served, ('b', 1), Reads(failed('b is down')), now=T0, last_good_slot=by_root,
+    )
 
     assert datum == unknown_datum('b is down', BOUND)
 
@@ -402,7 +458,7 @@ async def test_work_that_raises_timeout_error_inside_its_wait_is_not_counted():
 
 
 async def test_a_served_read_that_fails_after_its_wait_is_logged_as_a_bug_naming_its_key(caplog):
-    served = make([60.0])
+    served = make()
     release = asyncio.Event()
 
     async def read() -> Datum[int]:
@@ -410,7 +466,7 @@ async def test_a_served_read_that_fails_after_its_wait_is_logged_as_a_bug_naming
         raise _PastTheGuard('cache bug')
 
     with caplog.at_level(logging.WARNING, logger=served_read.__name__):
-        waited = await served.serve('root', read, now=T0, wait_seconds=0.01)
+        waited = await serve(served, 'root', read, now=T0, wait_seconds=0.01)
         release.set()
         record = await _record_raising(caplog, _PastTheGuard)
 

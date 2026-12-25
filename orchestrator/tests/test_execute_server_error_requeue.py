@@ -32,7 +32,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from shared.cli_invoke import classify_agent_failure
+from shared.agent_failure import classify_agent_failure
 from test_liveness_boundary_gate import _make_workflow, _stub_iteration_helpers
 
 from orchestrator.agents.invoke import AgentResult

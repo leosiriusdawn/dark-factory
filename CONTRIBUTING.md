@@ -58,11 +58,7 @@ emergency hotfix) it's fine to edit directly:
    worker resolves the prefixed form (`task/<what-you-submitted>`) first
    and falls back to the literal name — but prefer **`task/<short-slug>`
    with a non-numeric slug** (e.g. `task/docs-user-docs`), the same
-   convention `/do` and `/warm` produce: a couple of ancillary paths (the
-   submit-time already-merged fast path, and `merge_status`'s
-   git-authority recovery tier after an orchestrator restart) derive the
-   ref by blindly prepending `task/`, so only prefixed branches get their
-   full benefit. Never use a bare number as the slug: numeric `task/<id>`
+   convention `/do` and `/warm` produce. Never use a bare number as the slug: numeric `task/<id>`
    branches are orchestrator task ids, and reusing a real task's id can
    corrupt that task's merge bookkeeping.
 3. Make your change, run the quality gates (§4), then merge via
@@ -287,7 +283,7 @@ Reversing this decision means updating this section, `CLAUDE.md` and
      dark-factory-orchestrator.yaml. Pinned by
      tests/scripts/test_contributing_lint_command_drift.py — widen the yaml
      head and this line goes red until it is updated to match. -->
-- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py skills`
+- **Lint**: `uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills`
 <!-- lint-command-mirror:end -->
   That bullet mirrors the `ruff check` leg only; `lint_command` chains one
   more leg the merge gate also runs —
@@ -539,14 +535,9 @@ above and still be correctly rejected against it.
 
 ## 5. Git workflow
 
-- Branch from `main`. The merge queue merges **any** branch name (the
-  worker tries `task/<submitted>` first, then the literal name), but
-  prefer a `task/<short-slug>` branch with a **non-numeric** slug
-  (`task/docs-user-docs`, `task/fix-merge-liveness`, …) so the
-  already-merged fast path and post-restart status recovery — which
-  derive the ref by prepending `task/` — work for your branch too.
-  Numeric `task/<id>` names are orchestrator task ids — treat those as
-  reserved.
+- Branch from `main`. Any branch name merges; prefer a non-numeric
+  `task/<short-slug>` and never a bare-number slug, which is reserved for
+  orchestrator task ids. §1(b) item 2 is the naming rule's home.
 - **Never `git stash` in the main checkout** (`/home/leo/src/dark-factory`
   or wherever `project_root` points). The merge worker's advance path
   consumes the stash stack as part of its own bookkeeping — a stash you

@@ -104,10 +104,12 @@ def test_build_workflow_forwards_params():
 _BUILD_WORKFLOW_PARAMS = (
     'assignment', 'config', 'git_ops', 'scheduler', 'briefing', 'mcp',
     'escalation_queue', 'escalation_event', 'usage_gate', 'initial_plan',
-    'steward_factory', 'merge_queue', 'merge_worker', 'merge_inflight_registry',
+    'initial_plan_origin', 'steward_factory', 'merge_queue', 'merge_worker',
+    'merge_inflight_registry',
     'event_store', 'cost_store', 'cancel_event', 'resume_session_id', 'run_id',
     'resume_outcome_sink', 'task_verify', 'task_priority', 'verify_cache',
     'stack_target', 'shadow_coordinator', 'queued_work_launch', 'api_health',
+    'agent_cgroups',
 )
 
 

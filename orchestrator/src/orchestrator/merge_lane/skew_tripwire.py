@@ -27,6 +27,8 @@ from typing import Any
 from escalation.models import Escalation
 from shared.asyncio_tasks import abandon_task
 
+from orchestrator.task_write import TaskMetadataWriter
+
 logger = logging.getLogger('orchestrator.merge_lane')
 
 # Mirrors GitConfig.load_bearing_oracle_timeout_secs' default (config.py) —
@@ -178,7 +180,7 @@ async def _run_load_bearing_oracle(
     try:
         if not oracle_cmd or not changed_files:
             return False
-        from orchestrator.git_ops import _run  # noqa: PLC0415, I001 — lazy, mirrors _verify_pipeline_guard_requires_full_gate
+        from orchestrator.git_ops import _run  # lazy, mirrors verify's pipeline-guard check
 
         task = asyncio.ensure_future(_run([*oracle_cmd, *changed_files], cwd=project_root))
         try:
@@ -250,7 +252,7 @@ async def emit_pipeline_landing_tripwire(
     landing_changed_files: list[str],
     inflight: list[tuple[str, str]],
     get_branch_diff: Callable[[str], Awaitable[list[str] | None]],
-    update_task: Callable[..., Awaitable[bool]],
+    update_task: TaskMetadataWriter,
     oracle_timeout_secs: float = DEFAULT_ORACLE_TIMEOUT_SECS,
 ) -> None:
     """Advisory pipeline-landing tripwire (PRD task δ, boundary rows 5-6).

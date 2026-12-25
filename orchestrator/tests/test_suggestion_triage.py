@@ -925,6 +925,7 @@ class TestDoneBranchCallSiteViaWorkflow:
             ],
         }
         wf.artifacts.write_plan(plan)
+        wf.artifacts.confirm_injected_plan()
         wf.artifacts.stamp_plan_provenance(wf.session_id)
 
         wf._verify_debugfix_loop = AsyncMock(return_value=WorkflowOutcome.DONE)  # type: ignore[method-assign]

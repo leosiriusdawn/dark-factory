@@ -25,7 +25,6 @@ from legibility import (
     census_window,
     config,
     embeddings,
-    inventory,
     landing_gate,
     session_ledger,
     trickle_state,
@@ -34,6 +33,7 @@ from legibility import (
 from legibility.session_ledger import CodedBy, LedgerRow, Outcome
 from legibility_census_scaffold import journaled, narrowing, with_seams
 from legibility_task_store_fake import FakeTaskStore
+from shared.session.records import encode_cwd
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -146,7 +146,7 @@ class _Census:
 
     def session(self, sid: str, *, signal: bool = True, days_ago: int = 3) -> None:
         _write_session(
-            self.projects_root / inventory.encode_cwd(self.cwd), self.cwd, sid,
+            self.projects_root / encode_cwd(self.cwd), self.cwd, sid,
             day=_NOW.date() - timedelta(days=days_ago), signal=signal,
         )
 

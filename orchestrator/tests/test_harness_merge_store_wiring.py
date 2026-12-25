@@ -32,6 +32,7 @@ from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.task_priority import TaskPriority
 
 # ---------------------------------------------------------------------------
 # Shared harness builder — mirrors test_harness_merge_registry_wiring
@@ -127,10 +128,10 @@ class TestStartMergeWorkerInjectsMergeStore:
         mock_worker = MagicMock()
         mock_worker.run = AsyncMock(return_value=None)
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker',
+        with patch('orchestrator.harness.SpeculativeMergeWorker',
                    return_value=mock_worker) as mock_cls, \
-             patch('orchestrator.merge_lane.liveness.enforce_merge_liveness_margin'), \
-             patch('orchestrator.merge_lane.liveness.enforce_persistent_worktree_serial_lane'), \
+             patch('orchestrator.harness.enforce_merge_liveness_margin'), \
+             patch('orchestrator.harness.enforce_persistent_worktree_serial_lane'), \
              patch('orchestrator.harness.StaleServiceRestartCoordinator'), \
              patch('orchestrator.harness.build_train_callback_factory',
                    return_value=MagicMock()):
@@ -278,6 +279,45 @@ class TestRecoverPendingMergesDelegates:
         )
         assert lookup('7810') == row
         assert lookup('unknown') is None
+
+    async def test_recovery_forwards_the_live_worker_s_pipeline_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Recovered requests' merge_queued rows read the merge worker's depth
+        (task 5622): the worker is started at step 1b, before recovery (1c0a)."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        worker = MagicMock()
+        h._merge_worker = worker
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert kw.get('pipeline_depth') == worker.pipeline_depth
+
+    async def test_recovery_reads_tiers_through_the_scheduler(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Recovered requests are queued at the tier the scheduler last wrote
+        (task 10118)."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        answer = TaskPriority(tier='high', pinned=False, base_tier='high')
+        h.scheduler.task_priority = lambda task_id: answer
+
+        lookup = (await _recover_through_spy(h)).call_args.kwargs.get('task_priority')
+
+        assert callable(lookup)
+        assert lookup('7') == answer
+
+    async def test_recovery_without_a_worker_forwards_no_depth(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+
+        kw = (await _recover_through_spy(h)).call_args.kwargs
+
+        assert 'pipeline_depth' in kw and kw['pipeline_depth'] is None
 
 
 # ---------------------------------------------------------------------------

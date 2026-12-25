@@ -14,7 +14,9 @@ so the caller sees genuinely unexpected environmental failures.
 
 Also provides :func:`atomic_write_text`, the write-side counterpart: the
 consolidated tmp+rename atomic writer that every "write optional JSON state
-file" site in the repo delegates to (task 3223).
+file" site in the repo delegates to (task 3223), and
+:func:`write_staged_texts`, its multi-file sibling that writes every body to a
+temp before it replaces any destination.
 """
 
 from __future__ import annotations
@@ -24,8 +26,11 @@ import json
 import logging
 import os
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+from shared.durability import durable_fsync
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +44,7 @@ _warned_corrupt_paths: set[str] = set()
 # environment fails loudly with an OSError rather than spinning forever.
 _TEMP_CREATE_ATTEMPTS = 10
 
-__all__ = ['atomic_write_text', 'load_json_or_warn']
+__all__ = ['atomic_write_text', 'load_json_or_warn', 'write_staged_texts']
 
 
 def load_json_or_warn(
@@ -176,6 +181,34 @@ def _create_temp(p: Path, mode: int | None) -> tuple[int, str]:
     raise OSError(f'could not create a unique temp file next to {p}')
 
 
+def _write_temp(p: Path, text: str, *, encoding: str, mode: int | None, fsync: bool) -> str:
+    """Write *text* to a fresh unique temp next to *p*; return the temp's path.
+
+    On any failure, ``KeyboardInterrupt`` included, the temp is unlinked and
+    the original exception re-raised, so no residue survives a failed write.
+    """
+    fd, tmp_str = _create_temp(p, mode)
+    try:
+        with os.fdopen(fd, 'w', encoding=encoding) as f:
+            f.write(text)
+            if fsync:
+                # Inside the `with`, so the buffered text reaches the kernel
+                # (flush) and then the platter (fsync) BEFORE the rename makes
+                # it reachable — otherwise a crash could expose a renamed but
+                # empty file.
+                f.flush()
+                durable_fsync(f.fileno())
+    except BaseException:
+        # BaseException, not Exception: a KeyboardInterrupt landing mid-write
+        # must still remove the temp, or an interrupted process leaves residue
+        # next to the destination forever.  The unlink is best-effort; the
+        # ORIGINAL exception is what the caller must see.
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_str)
+        raise
+    return tmp_str
+
+
 def atomic_write_text(
     path: str | os.PathLike[str],
     text: str,
@@ -234,7 +267,9 @@ def atomic_write_text(
         directory after it.  Default False, because plain tmp+rename already
         guarantees the rename is *atomic*; the fsyncs additionally make it
         *durable* across a crash immediately after this call returns, which
-        only ``landed_outbox`` requires.
+        only ``landed_outbox`` requires.  Both fsyncs are skipped while a test
+        session selects SCRATCH
+        (``shared/src/shared/durability.py::durable_fsync``).
     mkdir:
         When True, create ``path.parent`` (and any missing ancestors) before
         writing.  Default False, so a missing parent surfaces as
@@ -256,24 +291,12 @@ def atomic_write_text(
     if mkdir:
         p.parent.mkdir(parents=True, exist_ok=True)
 
-    fd, tmp_str = _create_temp(p, mode)
+    tmp_str = _write_temp(p, text, encoding=encoding, mode=mode, fsync=fsync)
     try:
-        with os.fdopen(fd, 'w', encoding=encoding) as f:
-            f.write(text)
-            if fsync:
-                # Inside the `with`, so the buffered text reaches the kernel
-                # (flush) and then the platter (fsync) BEFORE the rename makes
-                # it reachable — otherwise a crash could expose a renamed but
-                # empty file.
-                f.flush()
-                os.fsync(f.fileno())
         os.replace(tmp_str, str(p))
     except BaseException:
-        # BaseException, not Exception: a KeyboardInterrupt landing mid-write
-        # must still remove the temp, or an interrupted process leaves residue
-        # next to the destination forever.  Mirrors the prompt_artifact /
-        # memory_eval helpers this consolidates.  The unlink is best-effort;
-        # the ORIGINAL exception is what the caller must see.
+        # Same best-effort clean-up as _write_temp: the ORIGINAL exception is
+        # what the caller must see.
         with contextlib.suppress(OSError):
             os.unlink(tmp_str)
         raise
@@ -286,6 +309,37 @@ def atomic_write_text(
         # directory beforehand would not cover the rename at all.
         dir_fd = os.open(str(p.parent), os.O_RDONLY)
         try:
-            os.fsync(dir_fd)
+            durable_fsync(dir_fd)
         finally:
             os.close(dir_fd)
+
+
+def write_staged_texts(bodies: Mapping[Path, str], *, encoding: str = 'utf-8') -> None:
+    """Write several files so that a body that cannot be written replaces none.
+
+    Every body is first written to its own temp beside its destination (unique
+    per writer, see :func:`_create_temp`, so a sibling ``<name>.tmp`` is never
+    touched); only once all of them are on disk is each temp ``os.replace``-d
+    onto its destination, in mapping order.  On any failure, in either phase,
+    every temp not yet replaced is unlinked and the original exception
+    propagates.
+
+    The residual: a replace that fails after the first leaves the earlier
+    destinations already replaced, because rename(2) is atomic per file, never
+    per set.  What staging buys is that the far likelier failures (a missing
+    or unwritable directory, a full disk) all land in the write phase, before
+    anything has moved.
+    """
+    staged: list[tuple[str, Path]] = []
+    replaced = 0
+    try:
+        for dest, text in bodies.items():
+            staged.append((_write_temp(dest, text, encoding=encoding, mode=None, fsync=False), dest))
+        for tmp_str, dest in staged:
+            os.replace(tmp_str, str(dest))
+            replaced += 1
+    except BaseException:
+        for tmp_str, _ in staged[replaced:]:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_str)
+        raise

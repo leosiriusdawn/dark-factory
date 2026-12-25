@@ -18,10 +18,10 @@ from shared.routing_split import split_bucket
 from shared.task_complexity import SIMPLE_COMPLEXITY, is_simple_complexity
 from shared.task_metadata_wire import coerce_task_metadata
 
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curator_types import CuratorDecision
 from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.simple_task_files_guard import simple_task_files_error
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 __all__ = [
     'EXPERIMENT_BUCKETS',

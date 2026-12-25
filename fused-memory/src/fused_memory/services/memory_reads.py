@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
+from fused_memory.backends.graphiti_client import NodeNotFoundError
 from fused_memory.backends.relates_to_schema import edge_is_active
 from fused_memory.memory_metadata import declaration
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MemoryCategory, SourceStore
@@ -44,6 +45,7 @@ from fused_memory.services.store_records import (
 from fused_memory.services.topic_anchor import apply_topic_anchor, resolve_topic_anchor_enabled
 from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.referent_resolution import DeclaredLink, union_links
+from fused_memory.utils.validation import canonicalize_project_id
 
 if TYPE_CHECKING:
     from fused_memory.backends.edge_detail import EdgeDetail
@@ -140,6 +142,18 @@ def _edge_endpoint_uuids(edge: Any) -> tuple[str, ...]:
     """The distinct node uuids a graphiti-core ``EntityEdge`` joins, source first."""
     ends = (getattr(edge, 'source_node_uuid', None), getattr(edge, 'target_node_uuid', None))
     return tuple(dict.fromkeys(node_uuid for node_uuid in ends if node_uuid))
+
+
+def _episode_record(ep: Any) -> dict:
+    """One Graphiti episode node as the record get_episodes and get_episode reply with."""
+    return {
+        'uuid': getattr(ep, 'uuid', None),
+        'name': getattr(ep, 'name', None),
+        'content': getattr(ep, 'content', None),
+        'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
+        'source': getattr(ep, 'source', None),
+        'group_id': getattr(ep, 'group_id', None),
+    }
 
 
 def _graph_search_result(
@@ -833,17 +847,31 @@ class MemoryReads:
             group_ids=[project_id],
             last_n=last_n,
         )
-        return [
-            {
-                'uuid': getattr(ep, 'uuid', None),
-                'name': getattr(ep, 'name', None),
-                'content': getattr(ep, 'content', None),
-                'created_at': created_at_to_utc_iso(getattr(ep, 'created_at', None)),
-                'source': getattr(ep, 'source', None),
-                'group_id': getattr(ep, 'group_id', None),
-            }
-            for ep in episodes
-        ]
+        return [_episode_record(ep) for ep in episodes]
+
+    # ------------------------------------------------------------------
+    # Read: get_episode (one episode by uuid)
+    # ------------------------------------------------------------------
+
+    async def get_episode(self, episode_uuid: str, project_id: str) -> dict:
+        """Episode *episode_uuid* as a get_episodes record.
+
+        Scoped as redact_episode_content's write is (uuid AND the canonical
+        group_id the backend stores): a node whose own group_id names another
+        project is a miss, so the read never offers text the redaction cannot
+        reach, and a non-canonical *project_id* reaches what the redaction
+        reaches.
+
+        Raises:
+            NodeNotFoundError: no such episode in *project_id*, carrying the
+                message redaction's own miss carries.
+            TimeoutError: the Graphiti read overran, never read as a miss.
+        """
+        group_id = canonicalize_project_id(project_id)
+        node = await self._graphiti.get_episode_by_uuid(episode_uuid, group_id=group_id)
+        if node is None or getattr(node, 'group_id', None) != group_id:
+            raise NodeNotFoundError(f'Episodic node not found in group {group_id}: {episode_uuid}')
+        return _episode_record(node)
 
     # ------------------------------------------------------------------
     # Read: get_episode_content
@@ -918,6 +946,11 @@ class MemoryReads:
         memory_id: str,
     ) -> dict | None:
         return await store_records.get_memory_by_id(self._mem0, project_id, memory_id)
+
+    async def get_memories_by_ids(
+        self, project_id: str, memory_ids: Sequence[str],
+    ) -> dict[str, dict]:
+        return await store_records.get_memories_by_ids(self._mem0, project_id, memory_ids)
 
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,

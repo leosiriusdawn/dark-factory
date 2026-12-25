@@ -157,8 +157,7 @@ async def _drive_merge_boundary(
     production merge verify flows through.
 
     The scoped verify and the post-scoped pyright gate both come from the
-    INJECTED verify port (``verifier=``), which is also what makes this
-    independent of the autouse ``_mock_merge_queue_verification`` conftest stub:
+    INJECTED verify port (``verifier=``):
       * ``run_scoped`` -> a failing VerifyResult naming *failing_node_id*;
       * ``run_unscoped_typechecks`` -> ``FakeVerifier``'s clean
         ``PostMergePyrightResult``, so the pyright gate never decides the
@@ -994,7 +993,10 @@ class TestRehydratedRequestVerifiesAsWideAsItsOriginal:
         store = MergeQueueStore(tmp_path / 'merge_queue.json')
         store.record(original)
         [persisted] = store.load()
-        return reconstruct_merge_request(persisted, config)
+        return reconstruct_merge_request(
+            persisted, config,
+            branch=QueuedBranch.parse(persisted.branch, config.git.branch_prefix),
+        )
 
     @pytest.mark.asyncio
     async def test_rehydrated_request_plans_the_same_full_suite_set_as_its_original(
