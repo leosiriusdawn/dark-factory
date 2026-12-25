@@ -1,7 +1,7 @@
 """WatchdogHost: the real Host scripts/_supervision.py's passes run on.
 
-systemd and every child process go through one injected Runner; state, clock
-and lease paths resolve through shared.fleet_coordination against one
+systemd and every child process go through one injected Runner; state, clock,
+heartbeat and lease paths resolve through shared.fleet_coordination against one
 injected environment; every line goes to the injected journal. The TierState
 file's JSON shape (schema 1) is defined here and nowhere else, as is the
 pre-engine dashboard watchdog body it also reads.
@@ -26,7 +26,15 @@ from _watchdog_crash_loop import (
 )
 from _watchdog_state import atomic_write_json, read_clock_epoch, read_json_state
 from _watched_module_removals import removals_since
-from shared.fleet_coordination import FleetFile, LeaseReading, Tier, classify, resolve
+from drain_check import _read_heartbeat, heartbeat_path
+from shared.fleet_coordination import (
+    HEARTBEAT_DIR,
+    FleetFile,
+    LeaseReading,
+    Tier,
+    classify,
+    resolve,
+)
 
 STATE_SCHEMA = 1
 SS_TIMEOUT_SECS = 5
@@ -166,6 +174,7 @@ def _unit_from_json(unit: str, raw: object) -> UnitState:
         revive_epochs=_epoch_list(raw.get("revive_epochs"), f"{unit}.revive_epochs"),
         escape_open=_flag(raw.get("escape_open"), f"{unit}.escape_open"),
         last_page=_epochs(raw.get("last_page"), f"{unit}.last_page"),
+        heartbeat_streak=_count(raw.get("heartbeat_streak"), f"{unit}.heartbeat_streak") or 0,
     )
 
 
@@ -197,6 +206,7 @@ def state_to_json(state: TierState) -> dict[str, object]:
                 "revive_epochs": list(entry.revive_epochs),
                 "escape_open": entry.escape_open,
                 "last_page": dict(entry.last_page),
+                "heartbeat_streak": entry.heartbeat_streak,
             }
             for unit, entry in state.units.items()
         },
@@ -296,6 +306,21 @@ class WatchdogHost:
             return exc.code
         except Exception as exc:
             self._journal.warning(f"{url} gave no HTTP response within {timeout_secs}s ({type(exc).__name__}: {exc})")
+            return None
+
+    def heartbeat_epoch(self, unit: str) -> float | None:
+        """The ts_epoch of *unit*'s fleet heartbeat; None, journaling nothing, when the file is missing or unusable.
+
+        The file is read by scripts/drain_check.py::_read_heartbeat, the drain
+        gate's own reader, so the two never disagree about one file. The engine's
+        bucketed WARNING is the one report of a missing heartbeat.
+        """
+        body = _read_heartbeat(heartbeat_path(resolve(HEARTBEAT_DIR, self._environ), unit))
+        if body is None:
+            return None
+        try:
+            return _number(body.get("ts_epoch"), "ts_epoch")
+        except StateFormatError:
             return None
 
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None:

@@ -27,7 +27,15 @@ from _watchdog_crash_loop import (
 )
 from _watchdog_state import min_interval_remaining_secs
 from _watched_module_removals import ModuleRemovals
-from shared.fleet_coordination import FleetFile, Lease, LeaseReading, LeaseState, Tier, describe
+from shared.fleet_coordination import (
+    HEARTBEAT_DIR,
+    FleetFile,
+    Lease,
+    LeaseReading,
+    LeaseState,
+    Tier,
+    describe,
+)
 
 SKIP_LOG_INTERVAL_SECS = 1800
 LEASE_OVERRUN_PAGE_INTERVAL_SECS = 3600
@@ -135,6 +143,45 @@ class StormEscape:
         if self.window_secs < 1:
             raise ValueError(f"StormEscape window_secs must be at least 1, got {self.window_secs}")
 
+    def unreachable_under(self, cap: ReviveCap | None) -> str | None:
+        """Why this ceiling could never open under *cap*, or None when it can.
+
+        The episode opens only while the window still holds the first of
+        max_revives revives, and the cap spaces them at least its interval apart.
+        """
+        if cap is None or cap.min_interval_secs <= 0:
+            return None
+        span = (self.max_revives - 1) * cap.min_interval_secs
+        if span < self.window_secs:
+            return None
+        return (
+            f"storm escape {self.page_sentinel} could never open: {self.max_revives} revives "
+            f"at least the {cap.min_interval_secs}s revive cap apart span {span}s, which does "
+            f"not fit inside its {self.window_secs}s window"
+        )
+
+
+@dataclass(frozen=True)
+class HeartbeatProbe:
+    """The fleet heartbeat as a wedge signal behind a healthy probe.
+
+    A heartbeat older than max_age_secs on *streak* consecutive checks revives
+    the unit and files one escalation, sentinel escalation_prefix + unit.
+    """
+
+    max_age_secs: int
+    streak: int
+    escalation_prefix: str
+    agent_role: str
+
+    def __post_init__(self) -> None:
+        if self.max_age_secs < 1:
+            raise ValueError(
+                f"HeartbeatProbe max_age_secs must be at least 1, got {self.max_age_secs}"
+            )
+        if self.streak < 1:
+            raise ValueError(f"HeartbeatProbe streak must be at least 1, got {self.streak}")
+
 
 @dataclass(frozen=True)
 class CrashLoopPolicy:
@@ -162,6 +209,13 @@ class LivenessPolicy:
     revive_cap: ReviveCap | None = None
     storm_escape: StormEscape | None = None
     crash_loop: CrashLoopPolicy | None = None
+    wedge_signal: HeartbeatProbe | None = None
+
+    def __post_init__(self) -> None:
+        if self.storm_escape is not None:
+            unreachable = self.storm_escape.unreachable_under(self.revive_cap)
+            if unreachable is not None:
+                raise ValueError(unreachable)
 
 
 @dataclass(frozen=True)
@@ -251,6 +305,7 @@ class Gate(StrEnum):
     STARTUP_GRACE = "startup-grace"
     LEASE = "lease"
     PROBE = "probe"
+    HEARTBEAT = "heartbeat"
     STREAK = "streak"
     STORM_ESCAPE = "storm-escape"
     REVIVE_CAP = "revive-cap"
@@ -298,6 +353,7 @@ QUIET_STALENESS: frozenset[StalenessOutcome] = frozenset(
 class _QuietLine(StrEnum):
     CRASH_LOOP_HELD = "crash-loop-held"
     REMOVAL_PROBE_WARNING = "removal-probe-warning"
+    HEARTBEAT_ABSENT = "heartbeat-absent"
 
 
 _BUCKETED: frozenset[str] = frozenset(
@@ -308,6 +364,7 @@ _BUCKETED: frozenset[str] = frozenset(
         StalenessOutcome.HEAD_START,
         _QuietLine.CRASH_LOOP_HELD,
         _QuietLine.REMOVAL_PROBE_WARNING,
+        _QuietLine.HEARTBEAT_ABSENT,
     }
 )
 
@@ -339,7 +396,8 @@ class UnitState:
 
     *streak_instance* is the instance (ExecMainStartTimestampMonotonic, µs)
     the streak was counted against; *streak_updated* is the epoch of its
-    latest failing check; *last_revive* is the revive cap's clock;
+    latest failing check; *heartbeat_streak* counts the consecutive checks
+    whose heartbeat was stale; *last_revive* is the revive cap's clock;
     *quiet_logged* maps a bucketed outcome to the epoch it was last journaled;
     *restart_history* is the crash-loop gate's NRestarts samples and page epochs;
     *revive_epochs* are the storm escape's revives, *escape_open* whether its
@@ -355,6 +413,7 @@ class UnitState:
     revive_epochs: tuple[float, ...] = ()
     escape_open: bool = False
     last_page: Mapping[str, float] = _EMPTY
+    heartbeat_streak: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "quiet_logged", _frozen(self.quiet_logged))
@@ -396,6 +455,7 @@ class Host(Protocol):
     def systemd(self) -> SystemdPort: ...
     def port_listening(self, port: int) -> bool | None: ...
     def http_status(self, url: str, timeout_secs: float) -> int | None: ...
+    def heartbeat_epoch(self, unit: str) -> float | None: ...
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None: ...
     def removed_modules_since(self, epoch: float, paths: Sequence[str]) -> RemovalProbe: ...
     def now(self) -> float: ...
@@ -578,7 +638,21 @@ def _continued_streak(streak: Streak, prior: UnitState, instance: int | None, no
 
 
 def _cleared(state: UnitState) -> UnitState:
-    return replace(state, streak=0, streak_instance=None, streak_updated=None)
+    return replace(
+        state, streak=0, streak_instance=None, streak_updated=None, heartbeat_streak=0
+    )
+
+
+def _heartbeat_age(host: Host, unit: str, show: UnitShow | None, now: float) -> float | None:
+    """Seconds since the later of the unit's heartbeat stamp and its instance start; None without a stamp."""
+    stamp = host.heartbeat_epoch(unit)
+    if stamp is None:
+        return None
+    age = now - stamp
+    started = show.monotonic_secs(_START_MONOTONIC) if show is not None else None
+    if started is not None:
+        age = min(age, max(0.0, host.monotonic() - started))
+    return age
 
 
 def _elapsed_in_startup_grace(show: UnitShow | None, spec: TierSpec, host: Host) -> float | None:
@@ -602,6 +676,15 @@ def _clock_hold(window_secs: int, stamped: float | None, now: float) -> _ClockHo
         return None
     remaining = min_interval_remaining_secs(window_secs, lambda: stamped, now=now)
     return _ClockHold(now - stamped, remaining) if remaining > 0 else None
+
+
+@dataclass(frozen=True)
+class _StaleHeartbeat:
+    """The wedge signal's evidence on the check that reached its streak."""
+
+    probe: HeartbeatProbe
+    age_secs: float
+    streak: int
 
 
 @dataclass(frozen=True)
@@ -661,12 +744,47 @@ class _UnitCheck:
             return leased
         self.gate = Gate.PROBE
         reading = read_probe(self.policy.probe, self.target, self.host)
-        if reading.verdict is Verdict.HEALTHY:
-            self.state = _cleared(self.state)
-            if self.state.escape_open:
-                self._close_episode()
-            return self.decision(UnitOutcome.HEALTHY, "probe answered")
-        return self._unhealthy(reading, _instance_of(show))
+        if reading.verdict is not Verdict.HEALTHY:
+            return self._unhealthy(reading, _instance_of(show))
+        wedge = self.policy.wedge_signal
+        if wedge is not None:
+            self.gate = Gate.HEARTBEAT
+            age = _heartbeat_age(self.host, self.unit, show, self.now)
+            if age is None:
+                self._warn_heartbeat_absent()
+            elif age > wedge.max_age_secs:
+                return self._wedged(wedge, age)
+        self.state = _cleared(self.state)
+        if self.state.escape_open:
+            self._close_episode()
+        return self.decision(UnitOutcome.HEALTHY, "probe answered")
+
+    def _warn_heartbeat_absent(self) -> None:
+        due, quiet_logged = _journal_due(
+            _QuietLine.HEARTBEAT_ABSENT, _BUCKETED, self.state.quiet_logged, self.now
+        )
+        if not due:
+            return
+        self.state = replace(self.state, quiet_logged=quiet_logged)
+        self.host.warning(
+            f"{self.spec.name}: {self.unit} has no readable heartbeat file under "
+            f"{HEARTBEAT_DIR.relpath} ({HEARTBEAT_DIR.env_var} overrides), so the wedge "
+            "signal cannot judge it and reads it as not wedged; repeated at most once "
+            f"per {SKIP_LOG_INTERVAL_SECS}s"
+        )
+
+    def _wedged(self, wedge: HeartbeatProbe, age: float) -> UnitDecision:
+        """A stale heartbeat behind a healthy probe: its own streak, then the revive tail the dead path shares."""
+        stale = f"heartbeat {age:.0f}s old, older than the {wedge.max_age_secs}s threshold"
+        escape = self.policy.storm_escape
+        if escape is not None and escape.stop_reviving and self.state.escape_open:
+            return self._episode_held(escape, stale)
+        count = self.state.heartbeat_streak + 1
+        self.state = replace(_cleared(self.state), heartbeat_streak=count)
+        observed = f"{stale}, heartbeat streak {count}/{wedge.streak}"
+        if count < wedge.streak:
+            return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
+        return self._revive_path(observed, _StaleHeartbeat(wedge, age, count))
 
     def _close_episode(self) -> None:
         self.state = replace(self.state, escape_open=False)
@@ -755,11 +873,17 @@ class _UnitCheck:
         threshold = self.policy.streak.threshold
         count = _continued_streak(self.policy.streak, self.state, instance, self.now)
         self.state = replace(
-            self.state, streak=count, streak_instance=instance, streak_updated=self.now
+            self.state, streak=count, streak_instance=instance, streak_updated=self.now,
+            heartbeat_streak=0,
         )
         observed = f"verdict {reading.verdict.value}{evidence}, streak {count}/{threshold}"
         if count < threshold:
             return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
+        return self._revive_path(observed, None)
+
+    def _revive_path(self, observed: str, wedge: _StaleHeartbeat | None) -> UnitDecision:
+        """The tail both signals share: storm escape, revive cap, revive."""
+        escape = self.policy.storm_escape
         if escape is not None:
             self.gate = Gate.STORM_ESCAPE
             opened = self._storm_escape(escape, observed)
@@ -775,21 +899,40 @@ class _UnitCheck:
                     f"{observed}; revives are capped to one per {cap.min_interval_secs}s, "
                     f"{hold.remaining_secs:.0f}s remain",
                 )
-        self.gate = Gate.REVIVE
+        self.gate = Gate.REVIVE if wedge is None else Gate.HEARTBEAT
         revive = self.policy.revive
         try:
             outcome = self.host.systemd.revive(
                 self.unit, no_block=revive.no_block, reset_socket=revive.reset_socket
             )
-        finally:
-            epochs = self.state.revive_epochs
-            if self.policy.storm_escape is not None:
-                epochs = (*epochs, self.now)
-            self.state = replace(
-                _cleared(self.state), last_revive=self.now, revive_epochs=epochs
+        except Exception as exc:
+            self._settle_revive(
+                wedge, f"systemctl raised {_exception_text(exc)}, so the restart is unconfirmed"
             )
-            self.revive_attempted = True
+            raise
+        self._settle_revive(wedge, outcome.describe())
         return self.decision(UnitOutcome.REVIVED, f"{observed}; {outcome.describe()}")
+
+    def _settle_revive(self, wedge: _StaleHeartbeat | None, revived: str) -> None:
+        """Whether or not the revive raised: arm the cap, record the epoch, consume both streaks, file a wedge's escalation."""
+        epochs = self.state.revive_epochs
+        if self.policy.storm_escape is not None:
+            epochs = (*epochs, self.now)
+        self.state = replace(_cleared(self.state), last_revive=self.now, revive_epochs=epochs)
+        self.revive_attempted = True
+        if wedge is not None:
+            self._escalate_wedge(wedge, revived)
+
+    def _escalate_wedge(self, wedge: _StaleHeartbeat, revived: str) -> None:
+        """File the wedge revive's one escalation; a failed filing is journaled and never raised."""
+        page = _wedge_page(self.spec, self.policy, self.target, wedge, revived, self.now)
+        try:
+            filed = self.host.file_page(page)
+            why = "`escalation submit` failed"
+        except Exception as exc:
+            filed, why = False, _exception_text(exc)
+        label = f"{self.spec.name}: {self.unit} wedge escalation {page.sentinel}"
+        self.host.log(f"{label} filed" if filed else f"{label} NOT filed ({why})")
 
     def _episode_held(self, escape: StormEscape, observed: str) -> UnitDecision:
         """An open stop_reviving episode: no streak is banked and nothing is revived."""
@@ -813,7 +956,7 @@ class _UnitCheck:
         if self.state.escape_open or len(epochs) < escape.max_revives:
             return None
         self.state = replace(self.state, escape_open=True)
-        paged = self._page_escape(escape, len(epochs))
+        paged = self._page_escape(escape, len(epochs), observed)
         if not escape.stop_reviving:
             return None
         self.state = _cleared(self.state)
@@ -824,7 +967,7 @@ class _UnitCheck:
             f"nothing is revived until a healthy check closes it; page {escape.page_sentinel} {paged}",
         )
 
-    def _page_escape(self, escape: StormEscape, count: int) -> str:
+    def _page_escape(self, escape: StormEscape, count: int, observed: str) -> str:
         """Attempt the episode's page at most once per window, stamped on attempt; the outcome."""
         sentinel = escape.page_sentinel
         label = f"{self.spec.name}: {self.unit} storm-escape page {sentinel}"
@@ -839,7 +982,7 @@ class _UnitCheck:
         self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
         self.page_attempted = True
         filed = self.host.file_page(
-            _storm_escape_page(self.spec, self.policy, escape, self.target, count)
+            _storm_escape_page(self.spec, self.policy, escape, self.target, count, observed)
         )
         outcome = (
             "filed" if filed
@@ -849,9 +992,49 @@ class _UnitCheck:
         return outcome
 
 
-def _storm_escape_page(
-    spec: TierSpec, policy: LivenessPolicy, escape: StormEscape, target: UnitTarget, count: int
+def _wedge_page(
+    spec: TierSpec, policy: LivenessPolicy, target: UnitTarget, wedge: _StaleHeartbeat,
+    revived: str, now: float,
 ) -> Page:
+    unit, probe = target.unit, wedge.probe
+    age = f"{wedge.age_secs:.0f}s"
+    last_alive = now - wedge.age_secs
+    stale = (
+        f"its fleet heartbeat was {age} old, older than the {probe.max_age_secs}s threshold, "
+        f"on {wedge.streak} consecutive checks"
+    )
+    return Page(
+        sentinel=f"{probe.escalation_prefix}{unit}",
+        severity=PAGE_SEVERITY,
+        category=PAGE_CATEGORY,
+        agent_role=probe.agent_role,
+        summary=(
+            f"{spec.name} watchdog: {unit}'s event loop looks wedged ({stale}); "
+            "the watchdog attempted a restart"
+        ),
+        detail=(
+            f"The {spec.name} watchdog's liveness probe ({_probe_label(policy.probe, target)}) "
+            f"answered, but {stale}, so {unit}'s event loop is taken to be wedged. Its last "
+            f"sign of life was at epoch "
+            f"{last_alive:.0f}. The restart: {revived}. A wedged loop cannot run its SIGTERM "
+            "handler, so the restart ends in SIGKILL once the unit's stop timeout "
+            "(TimeoutStopSec) expires, and its in-flight merge verifies and agent sessions die "
+            f"with it. To see where the loop was stuck, read `journalctl --user -u {unit} "
+            f"--since @{last_alive - 60:.0f} --until @{now:.0f}` and its 'loop_stall' lines, "
+            "which carry the loop thread's stack. If that window holds no 'loop_stall' line, "
+            "the loop was not wedged: look for 'merge heartbeat write failed' in the unit's "
+            "journal, and if every unit escalated together, suspect the shared "
+            f"{HEARTBEAT_DIR.relpath} write path ({HEARTBEAT_DIR.env_var} overrides it). "
+            "OPERATIONS.md section 8, 'Fleet redeploy & watchdog', describes this escalation."
+        ),
+    )
+
+
+def _storm_escape_page(
+    spec: TierSpec, policy: LivenessPolicy, escape: StormEscape, target: UnitTarget,
+    count: int, observed: str,
+) -> Page:
+    """*observed* is the evidence of the would-be revive the ceiling stopped: a dead verdict or a stale heartbeat."""
     unit = target.unit
     revives = (
         "revives stop until a healthy check" if escape.stop_reviving else "revives continue"
@@ -867,9 +1050,9 @@ def _storm_escape_page(
             f"{escape.max_revives}; {revives}"
         ),
         detail=(
-            f"The {spec.name} watchdog's liveness probe ({_probe_label(policy.probe, target)}) "
-            f"failed {policy.streak.threshold} consecutive checks again after {count} revives "
-            f"of {unit} inside {escape.window_secs}s, which reaches the ceiling of "
+            f"The {spec.name} watchdog was about to revive {unit} again ({observed}; liveness "
+            f"probe {_probe_label(policy.probe, target)}) after {count} revives inside "
+            f"{escape.window_secs}s, which reaches the ceiling of "
             f"{escape.max_revives}. A storm escape episode is open, so {revives}; the episode "
             f"closes at the first healthy check. Read the unit's journal with "
             f"`journalctl --user -u {unit}`; the watchdog's state is in "
@@ -923,11 +1106,17 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
 
     Gate order per unit: the crash-loop sample and page when the policy has
     one (a start-limit-hit unit stops there), enabled, startup grace (resets
-    the streak), the held lease's current units, probe, an open stop_reviving
-    storm escape (held before the streak advances; the first healthy check
-    closes it), streak, the storm escape's opening and page, revive cap,
-    revive. The cap clock and the storm escape's revive epoch are recorded
-    and the streak consumed even when the revive raises. A state read
+    both streaks), the held lease's current units, probe. A failing probe
+    takes the dead path: an open stop_reviving storm escape (held before the
+    streak advances), streak. A healthy probe under a wedge signal reads the
+    heartbeat, aged from the later of its stamp and the instance start: a
+    missing one is never stale (one WARNING per SKIP_LOG_INTERVAL_SECS), and a
+    stale one takes the wedge path: an open stop_reviving storm escape, the
+    heartbeat streak. Advancing either streak zeroes the other, and the first
+    healthy check clears both and closes an open episode. Both paths then share
+    the storm escape's opening and page, revive cap, revive. The cap clock and
+    the storm escape's revive epoch are recorded, both streaks consumed and a
+    wedge revive's escalation filed even when the revive raises. A state read
     that raises is an error at gate state for every unit, and a unit
     enumeration that raises is one error at gate units; both act on nothing.
     A socket enumeration that finds nothing journals one WARNING naming its glob.
@@ -1491,6 +1680,20 @@ def _revive_age(state: TierState | None, unit: str, now: float) -> str:
     if state is None:
         return _UNKNOWN
     return render_age_hours(state.units.get(unit, UnitState()).last_revive, now)
+
+
+def heartbeat_age_label(host: Host, unit: str) -> str:
+    """The unit's heartbeat age as the wedge signal reads it: '<n>s', 'absent' without a stamp, 'unknown' when a read raises.
+
+    Read-only: one systemctl show and one heartbeat read through *host*.
+    """
+
+    def label() -> str:
+        show = host.systemd.show(unit, _START_MONOTONIC)
+        age = _heartbeat_age(host, unit, show, host.now())
+        return "absent" if age is None else f"{age:.0f}s"
+
+    return _guarded(host, f"{unit}'s heartbeat", label) or _UNKNOWN
 
 
 class RawStaleness(StrEnum):

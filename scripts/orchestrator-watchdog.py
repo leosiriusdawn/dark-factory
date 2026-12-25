@@ -10,11 +10,14 @@ is not listening, or when the port listens (socket activation holds it
 across a dead service) but the unit's ActiveState is in
 scripts/_supervision.py::DEAD_ACTIVE_STATES. That covers a lost socket and a
 dead-but-enabled service, such as the 2026-05-27 powercut's boot-race
-dependency-cancel. It does not see a hung service behind a held socket: the
-socket keeps the port listening and the service stays ActiveState=active, so
-the probe reads it healthy (task 9854, S24 ε, is the probe for that). A unit
-in Result=start-limit-hit is left down and paged
-(task 8270). Disabled units are skipped, since disabling is explicit operator
+dependency-cancel. A hung service behind a held socket keeps the port
+listening and stays ActiveState=active, so the probe reads it healthy; the
+third signal catches it: a fleet heartbeat (data/fleet/<unit>.json) older
+than 900 s on 3 consecutive healthy-probe checks restarts the unit and files
+one orchestrator-liveness-heartbeat-<unit> escalation (task 9854, S24 ε).
+3 revives of one unit inside an hour page orchestrator-liveness-ceiling and
+stop reviving it until a healthy check. A unit in Result=start-limit-hit is
+left down and paged (task 8270). Disabled units are skipped, since disabling is explicit operator
 intent. Runs as a oneshot systemd service on a 60-second timer.
 
 Each tick also runs FLEET_TIER's staleness row on scripts/_supervision.py's
@@ -184,6 +187,44 @@ FM_STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 FLEET_STALENESS_REDEPLOY_UNIT = "orch-fleet-staleness-redeploy.service"
 
 
+# Each liveness row's storm ceiling (S24 ε; OPERATIONS.md §8 "Storm ceilings").
+# The PRD rules these values, so they carry no env knob.
+FM_STORM_ESCAPE = supervision.StormEscape(
+    max_revives=3,
+    window_secs=21600,
+    stop_reviving=False,
+    page_sentinel="fused-memory-liveness-ceiling",
+    agent_role="orchestrator-watchdog",
+)
+FLEET_STORM_ESCAPE = supervision.StormEscape(
+    max_revives=3,
+    window_secs=3600,
+    stop_reviving=True,
+    page_sentinel="orchestrator-liveness-ceiling",
+    agent_role="orchestrator-watchdog",
+)
+
+_KNOB_FALLBACKS: list[str] = []
+
+
+def _revive_cap_secs(name: str, default: int, ceiling: supervision.StormEscape) -> int:
+    """*name*'s revive cap: *default* when unset or not an integer, and when *ceiling* could never open under it.
+
+    That cap falls back rather than raising, because the rows are built at
+    import and a oneshot that dies there supervises nothing; _cli journals the
+    fallback every tick.
+    """
+    try:
+        value = int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+    unreachable = ceiling.unreachable_under(supervision.ReviveCap(value))
+    if unreachable is None:
+        return value
+    _KNOB_FALLBACKS.append(f"{name}={value} is refused ({unreachable}); using the default {default}")
+    return default
+
+
 # fused-memory's dead-unit streak and revive cap (task 3764; sizing in
 # OPERATIONS.md §8 "fused-memory liveness revive"). The threshold is clamped
 # to at least 1: a non-positive one would revive on every failing check, the
@@ -200,24 +241,19 @@ try:
 except (KeyError, ValueError):
     FM_LIVENESS_STREAK_MAX_AGE_SECS = 300
 
-try:
-    FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = int(
-        os.environ["FM_LIVENESS_RESTART_MIN_INTERVAL_SECS"]
-    )
-except (KeyError, ValueError):
-    FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = 3600
+FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = _revive_cap_secs(
+    "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600, FM_STORM_ESCAPE
+)
 
 # The orchestrator liveness revive cap (task 8270): the per-unit sibling of
 # FM_LIVENESS_RESTART_MIN_INTERVAL_SECS, so a wedged unit is still revived
 # within this interval while a crash-looping one is revived at most once per
-# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback. The
-# cap's clock is each unit's UnitState.last_revive in FLEET_TIER's state file.
-try:
-    ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = int(
-        os.environ["ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS"]
-    )
-except (KeyError, ValueError):
-    ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = 900
+# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback, a cap
+# too wide for FLEET_STORM_ESCAPE to open included. The cap's clock is each
+# unit's UnitState.last_revive in FLEET_TIER's state file.
+ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = _revive_cap_secs(
+    "ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", 900, FLEET_STORM_ESCAPE
+)
 
 
 def _fm_redeploy_argv() -> tuple[str, ...]:
@@ -247,6 +283,7 @@ FM_TIER = supervision.TierSpec(
         streak=supervision.Streak(FM_LIVENESS_STREAK_THRESHOLD, FM_LIVENESS_STREAK_MAX_AGE_SECS),
         revive=supervision.Revive(no_block=True, reset_socket=True),
         revive_cap=supervision.ReviveCap(FM_LIVENESS_RESTART_MIN_INTERVAL_SECS),
+        storm_escape=FM_STORM_ESCAPE,
     ),
     staleness=supervision.StalenessPolicy(
         start_property=supervision.StartProperty.ACTIVE_ENTER,
@@ -276,6 +313,7 @@ FLEET_TIER = supervision.TierSpec(
         streak=supervision.Streak(1, 300),
         revive=supervision.Revive(no_block=True, reset_socket=True),
         revive_cap=supervision.ReviveCap(ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
+        storm_escape=FLEET_STORM_ESCAPE,
         crash_loop=supervision.CrashLoopPolicy(
             count=RESTART_RATE_ALARM_COUNT,
             window_secs=RESTART_RATE_ALARM_WINDOW_SECS,
@@ -283,6 +321,12 @@ FLEET_TIER = supervision.TierSpec(
             agent_role=CRASH_LOOP_AGENT_ROLE,
             severity=CRASH_LOOP_SEVERITY,
             category=CRASH_LOOP_CATEGORY,
+        ),
+        wedge_signal=supervision.HeartbeatProbe(
+            max_age_secs=900,
+            streak=3,
+            escalation_prefix="orchestrator-liveness-heartbeat-",
+            agent_role="orchestrator-watchdog",
         ),
     ),
     staleness=supervision.StalenessPolicy(
@@ -344,8 +388,10 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     Classifies _unit_heartbeat's reading with scripts/drain_check.py's
     classify() (task 2397, γ) via a lazy import, so this column predicts
     restart-all-orchestrators.sh's drain gate exactly rather than risking a
-    reimplementation drifting from it. report() (doctor mode) is the ONLY
-    caller — the timer path's passes never import drain_check at all.
+    reimplementation drifting from it. report() (doctor mode) is the only
+    caller of classify; the timer path imports drain_check only for
+    heartbeat_path and _read_heartbeat, through
+    scripts/_watchdog_host.py::WatchdogHost.heartbeat_epoch.
 
     Fail-soft: any exception (drain_check missing/unimportable, an
     unresolvable fleet dir, or anything else) is swallowed and degrades this
@@ -483,6 +529,9 @@ def report(host: supervision.Host) -> int:
     names the gates the staleness pass applies. LIVENESS is liveness_coverage
     on the same host: 'unwatched' for a unit with no installed socket, 'unknown'
     on every row when no socket was enumerated. RESTARTS is NRestarts/Result.
+    HEARTBEAT-AGE is the wedge signal's reading,
+    scripts/_supervision.py::heartbeat_age_label: '<n>s', 'absent' or 'unknown';
+    '-' on a unit that is not running, whose heartbeat the signal never reads.
     CODE-SHA, MERGE-IDLE and WOULD-DEFER read each unit's heartbeat through
     scripts/drain_check.py. FLEET-LEASE and VERIFY-HOST-BENCHES are lines above
     the table.
@@ -513,16 +562,22 @@ def report(host: supervision.Host) -> int:
     for line in _format_verify_host_benches(running):
         print(line)
     print(
-        f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'NEWEST WATCHED COMMIT':<24} "
+        f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'HEARTBEAT-AGE':<14} "
+        f"{'NEWEST WATCHED COMMIT':<24} "
         f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<12} {'DEPLOY-AGE':<12} "
         f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
     for row in rows:
+        heartbeat_age = (
+            "-" if row.verdict is supervision.RawStaleness.NOT_RUNNING
+            else supervision.heartbeat_age_label(host, row.unit)
+        )
         merge_verdict = _classify_unit_heartbeat(row.unit, now)
         would_defer = "yes" if merge_verdict == "busy" else "no"
         restarts = restart_status(host.systemd.show(row.unit, *RESTART_STATUS_PROPS)).render()
         print(
             f"{row.unit:<50} {_format_epoch(row.start_epoch):<24} {_unit_code_sha(row.unit):<14} "
+            f"{heartbeat_age:<14} "
             f"{commit_str:<24} {restarts:<20} {coverage.get(row.unit, unenumerated):<16} "
             f"{row.verdict.value:<12} {deploy_age:<12} {merge_verdict:<12} {would_defer}"
         )
@@ -599,6 +654,8 @@ def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None)
         _stamp_fm_deploy_clock()
         return 0
     host = host if host is not None else WatchdogHost(repo_dir=REPO_DIR, log=log)
+    for fallback in _KNOB_FALLBACKS:
+        host.warning(fallback)
     if "--report" in argv:
         rc = report(host)
         supervision.report([FM_TIER], host, sys.stdout)

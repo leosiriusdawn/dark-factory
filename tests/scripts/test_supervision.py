@@ -2,7 +2,7 @@
 
 Each test builds its own fm-like TierSpec, so these pin the engine's behaviour
 rather than the watchdog's fm row (which tests/scripts/test_orchestrator_watchdog.py
-pins). Boundary rows 15, 15b and 16 of
+pins). Boundary rows 15, 15b, 16, 22, 22b and 22c of
 plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md.
 """
 from __future__ import annotations
@@ -10,12 +10,14 @@ from __future__ import annotations
 import dataclasses
 import io
 from functools import partial
+from itertools import pairwise
 
 import pytest
 from _supervision import (
     SKIP_LOG_INTERVAL_SECS,
     CrashLoopPolicy,
     Gate,
+    HeartbeatProbe,
     HttpOk,
     InstalledSockets,
     LivenessCoverage,
@@ -681,6 +683,26 @@ class TestStormEscape:
         with pytest.raises(ValueError, match=named):
             StormEscape(max_revives, window_secs, True, "dash-ceiling", "harness-dash")
 
+    @pytest.mark.parametrize("cap_secs", [0, -1, 1799])
+    def test_a_cap_whose_revives_fit_inside_the_window_is_accepted(self, cap_secs: int) -> None:
+        policy = fleet_liveness_spec(revive_cap=ReviveCap(cap_secs), storm_escape=ESCAPE).liveness
+
+        assert policy is not None and policy.storm_escape is ESCAPE
+
+    @pytest.mark.parametrize("cap_secs", [1800, 3600])
+    def test_a_cap_too_wide_for_the_ceiling_to_open_is_refused_naming_both_values(
+        self, cap_secs: int
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            LivenessPolicy(
+                probe=PortAndActiveState(), streak=INSTANT, revive=FM_REVIVE,
+                revive_cap=ReviveCap(cap_secs), storm_escape=ESCAPE,
+            )
+
+        message = str(refused.value)
+        assert ESCAPE.page_sentinel in message
+        assert f"{cap_secs}s revive cap" in message and "3600s window" in message
+
     def test_a_failed_state_write_on_the_paging_tick_says_page_spacing_is_unarmed(
         self,
     ) -> None:
@@ -930,6 +952,393 @@ class TestPortAndActiveStateProbe:
         assert host.mutating_calls == 0
         assert host.systemd.revives == []
         assert len(host.lines) == 1
+
+
+WATCHDOG_ROLE = "orchestrator-watchdog"
+WEDGE_PREFIX = "orchestrator-liveness-heartbeat-"
+WEDGE_SENTINEL_A = f"{WEDGE_PREFIX}{FLEET_A}"
+WEDGE_SIGNAL = HeartbeatProbe(900, 3, WEDGE_PREFIX, WATCHDOG_ROLE)
+FLEET_CEILING = StormEscape(3, 3600, True, "orchestrator-liveness-ceiling", WATCHDOG_ROLE)
+STALE_AGE_SECS = 950
+
+
+def wedge_spec(**overrides: object) -> TierSpec:
+    """The fleet-shaped spec carrying the heartbeat wedge signal, a 900 s revive cap and the fleet's storm ceiling."""
+    policy = {
+        "wedge_signal": WEDGE_SIGNAL,
+        "revive_cap": ReviveCap(900),
+        "storm_escape": FLEET_CEILING,
+        **overrides,
+    }
+    return fleet_liveness_spec(**policy)
+
+
+def answering_host(*units: str) -> FakeHost:
+    """Each unit's socket listening, its service active an hour into its instance, its heartbeat fresh."""
+    host = fleet_host(*(units or (FLEET_A,)))
+    for unit in units or (FLEET_A,):
+        host.systemd.props[unit]["ActiveState"] = "active"
+    return host
+
+
+def stall(host: FakeHost, unit: str = FLEET_A, age_secs: float = STALE_AGE_SECS) -> None:
+    """Freeze *unit*'s heartbeat at a stamp *age_secs* old now."""
+    host.heartbeats[unit] = host.now() - age_secs
+
+
+def heartbeat_age(host: FakeHost, unit: str = FLEET_A) -> float:
+    stamp = host.heartbeats[unit]
+    assert isinstance(stamp, float)
+    return host.now() - stamp
+
+
+def fleet_state(host: FakeHost, unit: str = FLEET_A) -> UnitState:
+    return host.states.get(FLEET, TierState.empty()).units.get(unit, UnitState())
+
+
+def wedge_pages(host: FakeHost, unit: str = FLEET_A) -> list[Page]:
+    return [page for page in host.pages if page.sentinel == f"{WEDGE_PREFIX}{unit}"]
+
+
+def stale_streak(spec: TierSpec, host: FakeHost) -> UnitDecision:
+    """Two pending stale checks; the third's decision."""
+    for _ in range(2):
+        assert tick(spec, host).kind is UnitOutcome.STREAK_PENDING
+    return tick(spec, host)
+
+
+class TestHeartbeatWedgeRow22:
+    def test_third_stale_heartbeat_check_revives_once_and_escalates_once(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+
+        for count in (1, 2):
+            lines_before, age = len(host.lines), heartbeat_age(host)
+            decision = tick(spec, host)
+            assert decision.kind is UnitOutcome.STREAK_PENDING
+            assert decision.gate is Gate.HEARTBEAT
+            (line,) = host.lines[lines_before:]
+            assert FLEET in line and FLEET_A in line and "gate heartbeat" in line
+            assert f"{age:.0f}s" in line and f"streak {count}/3" in line
+            assert host.systemd.revives == [] and host.pages == []
+        age = heartbeat_age(host)
+        third = tick(spec, host)
+
+        assert third.kind is UnitOutcome.REVIVED
+        assert third.gate is Gate.HEARTBEAT
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        (page,) = host.pages
+        assert (page.sentinel, page.severity, page.category, page.agent_role) == (
+            WEDGE_SENTINEL_A, "critical", "infra_issue", WATCHDOG_ROLE,
+        )
+        assert "\n" not in page.summary and len(page.summary) <= 400
+        assert FLEET_A in page.summary
+        for named in (
+            f"{age:.0f}s",
+            "900s",
+            f"journalctl --user -u {FLEET_A}",
+            "loop_stall",
+            "merge heartbeat write failed",
+            "data/fleet write path (ORCH_FLEET_DIR overrides it)",
+            ReviveOutcome(unit=FLEET_A, timed_out=(), failed=()).describe(),
+        ):
+            assert named in page.detail
+        assert any(WEDGE_SENTINEL_A in line and "filed" in line for line in host.lines)
+
+    def test_a_fresh_heartbeat_is_healthy_and_silent(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        host.heartbeats[FLEET_A] = lambda: host.now() - 30
+
+        decisions = [tick(spec, host) for _ in range(6)]
+
+        assert {d.kind for d in decisions} == {UnitOutcome.HEALTHY}
+        assert host.systemd.revives == [] and host.pages == []
+        assert host.lines == []
+
+    def test_a_missing_heartbeat_is_never_stale_and_warns_once_per_skip_log_interval(
+        self,
+    ) -> None:
+        spec, host = wedge_spec(), answering_host()
+        host.heartbeats[FLEET_A] = None
+        ticks = 2 * SKIP_LOG_INTERVAL_SECS // TICK_SECS
+
+        decisions = [tick(spec, host) for _ in range(ticks)]
+
+        assert {d.kind for d in decisions} == {UnitOutcome.HEALTHY}
+        assert host.systemd.revives == [] and host.pages == []
+        assert len(host.lines) == 2
+        for line in host.lines:
+            assert line.startswith("WARNING:")
+            assert FLEET_A in line and "heartbeat" in line
+            assert "data/fleet (ORCH_FLEET_DIR overrides)" in line
+
+    def test_a_previous_instances_stamp_is_aged_from_the_instance_start(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+        host.start_unit(FLEET_A, ago_secs=200)
+        host.systemd.props[FLEET_A]["ActiveState"] = "active"
+
+        decisions = [tick(spec, host) for _ in range(4)]
+
+        assert {d.kind for d in decisions} == {UnitOutcome.HEALTHY}
+        assert host.systemd.revives == []
+
+    def test_a_wedge_revive_consumes_both_streaks(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+
+        assert stale_streak(spec, host).kind is UnitOutcome.REVIVED
+
+        state = fleet_state(host)
+        assert (state.streak, state.heartbeat_streak) == (0, 0)
+
+    def test_a_stale_check_zeroes_the_dead_streak_and_a_dead_verdict_the_heartbeat_streak(
+        self,
+    ) -> None:
+        spec, host = wedge_spec(streak=Streak(3, 300)), answering_host()
+        port = FLEET_PORTS[FLEET_A]
+
+        host.listening[port] = False
+        assert tick(spec, host).gate is Gate.STREAK
+        assert (fleet_state(host).streak, fleet_state(host).heartbeat_streak) == (1, 0)
+
+        host.listening[port] = True
+        stall(host)
+        assert tick(spec, host).gate is Gate.HEARTBEAT
+        assert (fleet_state(host).streak, fleet_state(host).heartbeat_streak) == (0, 1)
+
+        host.listening[port] = False
+        assert tick(spec, host).gate is Gate.STREAK
+        assert (fleet_state(host).streak, fleet_state(host).heartbeat_streak) == (1, 0)
+        assert host.systemd.revives == []
+
+    def test_startup_grace_resets_the_heartbeat_streak(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+        tick(spec, host)
+        tick(spec, host)
+        assert fleet_state(host).heartbeat_streak == 2
+        host.start_unit(FLEET_A, ago_secs=30)
+
+        assert tick(spec, host).kind is UnitOutcome.IN_GRACE
+
+        assert fleet_state(host).heartbeat_streak == 0
+
+    def test_an_open_episode_holds_a_stale_heartbeat_without_a_revive_or_an_escalation(
+        self,
+    ) -> None:
+        spec, host = wedge_spec(), answering_host()
+        host.states[FLEET] = TierState(
+            units={FLEET_A: UnitState(escape_open=True, heartbeat_streak=2)}
+        )
+        stall(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.ESCAPE_OPEN
+        assert decision.gate is Gate.STORM_ESCAPE
+        assert "heartbeat" in decision.detail
+        assert host.systemd.revives == [] and host.pages == []
+        assert fleet_state(host).heartbeat_streak == 0
+
+    def test_a_spec_without_a_wedge_signal_never_reads_the_heartbeat(self) -> None:
+        spec, host = fleet_liveness_spec(), answering_host()
+        stall(host)
+
+        decisions = [tick(spec, host) for _ in range(4)]
+
+        assert {d.kind for d in decisions} == {UnitOutcome.HEALTHY}
+        assert host.called("heartbeat_epoch") == []
+
+    @pytest.mark.parametrize(
+        ("max_age_secs", "streak", "named"),
+        [(0, 3, "max_age_secs.*0"), (900, 0, "streak.*0")],
+    )
+    def test_a_threshold_or_streak_below_one_is_refused_naming_the_value(
+        self, max_age_secs: int, streak: int, named: str
+    ) -> None:
+        with pytest.raises(ValueError, match=named):
+            HeartbeatProbe(max_age_secs, streak, WEDGE_PREFIX, WATCHDOG_ROLE)
+
+
+class TestWedgeEscalationRow22b:
+    def test_wedge_escalation_is_filed_when_the_restart_raises(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        host.systemd.revive_result = RuntimeError("systemctl broke")
+        stall(host)
+        tick(spec, host)
+        tick(spec, host)
+        revive_epoch = host.now()
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR
+        assert decision.gate is Gate.HEARTBEAT
+        (page,) = wedge_pages(host)
+        assert "RuntimeError: systemctl broke" in page.detail
+        state = fleet_state(host)
+        assert state.last_revive == revive_epoch
+        assert state.revive_epochs == (revive_epoch,)
+        assert (state.streak, state.heartbeat_streak) == (0, 0)
+
+    def test_a_timed_out_restart_revives_and_the_escalation_says_it_timed_out(self) -> None:
+        spec, host = wedge_spec(), answering_host()
+        host.systemd.revive_result = lambda unit: ReviveOutcome(
+            unit=unit, timed_out=(Phase.RESTART,), failed=()
+        )
+        stall(host)
+
+        assert stale_streak(spec, host).kind is UnitOutcome.REVIVED
+
+        (page,) = wedge_pages(host)
+        assert "restart timed out" in page.detail
+
+    @pytest.mark.parametrize("failure", ["refused", "raised"])
+    def test_a_failed_wedge_escalation_leaves_the_revive_standing(self, failure: str) -> None:
+        spec, host = wedge_spec(), answering_host()
+        if failure == "refused":
+            host.page_fails = True
+        else:
+            host.raising["file_page"] = RuntimeError("escalation server down")
+        stall(host)
+        tick(spec, host)
+        tick(spec, host)
+        revive_epoch, lines_before = host.now(), len(host.lines)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        assert fleet_state(host).last_revive == revive_epoch
+        (line,) = [line for line in host.lines[lines_before:] if "NOT filed" in line]
+        assert WEDGE_SENTINEL_A in line
+
+    def test_a_revive_that_leaves_the_same_wedged_instance_is_capped_without_a_second_escalation(
+        self,
+    ) -> None:
+        """The default fake revive starts no new instance, so the heartbeat streak re-completes inside the 900 s cap."""
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+
+        run = run_checks(spec, host, 18, WEDGE_SENTINEL_A)
+
+        first, second = (run.times.index(revived) for revived in run.revive_times)
+        assert run.times[second] - run.times[first] >= 900
+        assert [(d.kind, d.gate) for d in run.decisions[first + 1 : first + 3]] == [
+            (UnitOutcome.STREAK_PENDING, Gate.HEARTBEAT)
+        ] * 2
+        capped = run.decisions[first + 3 : second]
+        assert capped
+        assert {(d.kind, d.gate) for d in capped} == {(UnitOutcome.CAPPED, Gate.REVIVE_CAP)}
+        assert (run.decisions[second].kind, run.decisions[second].gate) == (
+            UnitOutcome.REVIVED, Gate.HEARTBEAT,
+        )
+        assert run.page_times == run.revive_times
+        assert len(wedge_pages(host)) == 2
+
+
+FLEET_CEILING_SENTINEL = FLEET_CEILING.page_sentinel
+FM_CEILING = StormEscape(3, 21600, False, "fused-memory-liveness-ceiling", WATCHDOG_ROLE)
+
+
+def restart_fresh(host: FakeHost, unit: str) -> ReviveOutcome:
+    """A clean revive that starts a new instance of *unit* now."""
+    host.start_unit(unit, ago_secs=0)
+    return ReviveOutcome(unit=unit, timed_out=(), failed=())
+
+
+@dataclasses.dataclass
+class Run:
+    """Each check's decision and start time, the times of the checks that revived, and of those that paged *sentinel*."""
+
+    decisions: list[UnitDecision] = dataclasses.field(default_factory=list)
+    times: list[float] = dataclasses.field(default_factory=list)
+    revive_times: list[float] = dataclasses.field(default_factory=list)
+    page_times: list[float] = dataclasses.field(default_factory=list)
+
+
+def run_checks(spec: TierSpec, host: FakeHost, checks: int, sentinel: str) -> Run:
+    run = Run()
+    for _ in range(checks):
+        revives = len(host.systemd.revives)
+        pages = sum(1 for page in host.pages if page.sentinel == sentinel)
+        run.times.append(host.now())
+        run.decisions.append(tick(spec, host))
+        if len(host.systemd.revives) > revives:
+            run.revive_times.append(run.times[-1])
+        if sum(1 for page in host.pages if page.sentinel == sentinel) > pages:
+            run.page_times.append(run.times[-1])
+    return run
+
+
+def stay_wedged(host: FakeHost, checks: int) -> Run:
+    """*checks* one-minute fleet checks of FLEET_A whose heartbeat stays frozen 950 s old at check 1, each revive starting a fresh instance."""
+    stall(host)
+    host.systemd.revive_result = partial(restart_fresh, host)
+    return run_checks(wedge_spec(), host, checks, FLEET_CEILING_SENTINEL)
+
+
+def ceiling_pages(host: FakeHost, sentinel: str = FLEET_CEILING_SENTINEL) -> list[Page]:
+    return [page for page in host.pages if page.sentinel == sentinel]
+
+
+class TestStormCeilingsRow22c:
+    def test_a_unit_that_stays_wedged_is_escalated_once_per_revive_and_stops_at_the_ceiling(
+        self,
+    ) -> None:
+        host = answering_host()
+
+        run = stay_wedged(host, 60)
+
+        assert len(run.revive_times) == 3
+        assert all(b - a >= 900 for a, b in pairwise(run.revive_times))
+        assert len(wedge_pages(host)) == 3
+        assert len(ceiling_pages(host)) == 1
+        (paged_at,) = run.page_times
+        opened = run.times.index(paged_at)
+        assert paged_at > run.revive_times[-1]
+        before = run.decisions[opened - 2 : opened]
+        assert [(d.kind, d.gate) for d in before] == [
+            (UnitOutcome.STREAK_PENDING, Gate.HEARTBEAT)
+        ] * 2
+        assert {d.kind for d in run.decisions[opened:]} == {UnitOutcome.ESCAPE_OPEN}
+        assert run.decisions[opened].gate is Gate.STORM_ESCAPE
+
+    def test_a_ceiling_opened_by_the_wedge_signal_names_the_stale_heartbeat(self) -> None:
+        host = answering_host()
+
+        run = stay_wedged(host, 60)
+
+        (page,) = ceiling_pages(host)
+        (paged_at,) = run.page_times
+        age = paged_at - run.revive_times[-1]
+        assert "heartbeat" in page.detail
+        assert f"{age:.0f}s" in page.detail and "900s" in page.detail
+        assert "consecutive checks again" not in page.detail
+        assert "failed" not in page.detail
+        assert FLEET_A in page.detail
+
+    def test_a_dead_path_ceiling_names_the_probe_verdict_and_the_url(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+
+        open_episode(spec, host)
+
+        (page,) = host.pages
+        assert "verdict not-ok" in page.detail
+        assert "streak 3/3" in page.detail
+        assert DASH_URL in page.detail
+
+    def test_the_fm_ceiling_pages_once_and_revives_continue_under_the_cap(self) -> None:
+        spec, host = liveness_spec(storm_escape=FM_CEILING), running_host()
+        wedge(host)
+
+        run = run_checks(spec, host, 5 * 3600 // TICK_SECS, FM_CEILING.page_sentinel)
+
+        assert len(ceiling_pages(host, FM_CEILING.page_sentinel)) == 1
+        (paged_at,) = run.page_times
+        assert any(revived > paged_at for revived in run.revive_times)
+        assert all(b - a >= 3600 for a, b in pairwise(run.revive_times))
+        assert len(run.revive_times) >= 4
 
 
 CRASH_LOOP = CrashLoopPolicy(

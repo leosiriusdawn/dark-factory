@@ -5729,14 +5729,15 @@ restart:
   is never treated as dead, since a unit mid-restart can take up to 90s to
   settle. Neither signal sees a hung service behind a held socket: the
   socket keeps the port listening and the service stays `active`, so it
-  reads healthy (task 9854, S24 ε, adds the probe for it). A revive is
+  reads healthy. A third signal catches that case: a fleet heartbeat older
+  than 900 s on 3 consecutive checks (see "Wedged orchestrator" below). A revive is
   `scripts/_systemd.py::Systemd.revive`: `reset-failed`
   (targeting the unit AND, when systemd reports it loaded, its `.socket`
   sibling) then `restart --no-block`, never `systemctl stop`, so a revive
   never closes a socket-activated unit's listening socket out from under an
   open MCP connection. Revives are capped to one per unit per
   `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` (900s), and the one cap covers
-  both signals. Its clock is each unit's `UnitState.last_revive` in the fleet
+  all three signals. Its clock is each unit's `UnitState.last_revive` in the fleet
   tier's state file (`SUPERVISION_STATE['orchestrator-fleet']`,
   `data/orchestrator/watchdog-orchestrator-fleet.json`, override
   `ORCH_WATCHDOG_STATE`). A unit whose socket is uninstalled keeps its entry
@@ -5804,9 +5805,9 @@ restart:
   `orchestrator-*.service` units, then each installed socket's unit that is
   not running, which reads `not-running`. VERDICT is raw start-versus-commit
   staleness with no gate applied, and the exit code is 1 iff a running unit
-  reads `stale`. The columns are unchanged: START, CODE-SHA, NEWEST WATCHED
-  COMMIT, RESTARTS, LIVENESS (`unwatched` for a unit with no socket), VERDICT,
-  DEPLOY-AGE, MERGE-IDLE and WOULD-DEFER.
+  reads `stale`. The columns are START, CODE-SHA, HEARTBEAT-AGE, NEWEST
+  WATCHED COMMIT, RESTARTS, LIVENESS (`unwatched` for a unit with no socket),
+  VERDICT, DEPLOY-AGE, MERGE-IDLE and WOULD-DEFER.
 - **Coordinator = the polite, event-driven trigger for that same deploy.**
   It fires on a clean idle window, or force-fires after
   `orchestrator_restart_force_fire_after_secs` (default 4500s / 75 min) of
@@ -5855,7 +5856,7 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `ORCH_RESTART_RATE_ALARM_COUNT` | `5` | **Clamped to >=1.** `0` would page every unit on zero growth. |
 | `ORCH_RESTART_RATE_ALARM_WINDOW_SECS` | `1800` | **Clamped to >=1.** Also the one-page-per-unit dedup window. |
-| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. |
+| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. 1800 or more falls back to `900`: see "Storm ceilings". |
 | `ORCH_CRASH_LOOP_QUEUE_DIR` | `data/escalations` | Path override for the queue pages are filed into (not a duration). |
 | `ORCH_WATCHDOG_UV_BIN` | `/home/leo/.local/bin/uv` | The uv that runs `escalation submit`. Absolute, because the watchdog unit sets no PATH. |
 
@@ -5863,6 +5864,107 @@ The samples and the revive clocks both live in the fleet tier's state file.
 The first tick after the deploy that moved them there started that file from
 empty state, so `data/orchestrator/watchdog-restart-rate.json` and
 `data/orchestrator/liveness-restart/` are no longer read.
+
+**Wedged orchestrator (stale heartbeat, task 9854).** An orchestrator whose
+event loop has stopped keeps its socket's port listening and stays
+`ActiveState=active`, so both probe signals read it healthy. The third
+signal is its fleet heartbeat.
+`orchestrator/src/orchestrator/harness.py::Harness._write_merge_heartbeat`
+writes `data/fleet/<unit>.json` (override `ORCH_FLEET_DIR`) from the event
+loop every `merge_heartbeat_interval_secs` (15 s), so a stopped loop stops
+refreshing it. After a healthy probe, the fleet row's wedge signal
+(`scripts/_supervision.py::HeartbeatProbe`, 900 s, streak 3) reads the
+heartbeat's `ts_epoch`. It counts the age from the later of that stamp and
+the unit's instance start (`ExecMainStartTimestampMonotonic`), so a stamp
+left by the previous instance never counts against a new one. A check is
+stale when the age exceeds 900 s. Stale checks count on their own heartbeat
+streak, apart from the dead-unit streak, and advancing either zeroes the
+other. The third consecutive stale check, about 17 minutes after the loop
+stopped, takes the dead unit's tail: the storm ceiling below, the 900 s
+revive cap, then `Systemd.revive`. Each stale check below the streak
+journals `orchestrator-fleet: <unit> streak-pending at gate heartbeat:
+heartbeat <n>s old, older than the 900s threshold, heartbeat streak 1/3; not
+reviving yet`, and the revive line is at gate `heartbeat`. A revive consumes
+both streaks.
+
+A missing or unreadable heartbeat file is never stale. The unit is read as
+not wedged, and one WARNING per unit per `SKIP_LOG_INTERVAL_SECS` (1800 s)
+says so: `<unit> has no readable heartbeat file under data/fleet
+(ORCH_FLEET_DIR overrides), so the wedge signal cannot judge it`. `--report`
+shows it as `absent` in HEARTBEAT-AGE. A WARNING that keeps recurring for one
+unit means its producer is not writing, not that the unit is healthy.
+
+Each wedge restart files one escalation, task
+`orchestrator-liveness-heartbeat-<unit>` (`critical`, `infra_issue`, agent
+role `orchestrator-watchdog`). It is filed from inside the revive, so a
+restart that raises or times out still files it. There is no once-per-window
+spacing: the revive cap and the storm ceiling already bound how often it
+fires. The watchdog journals `wedge escalation <task> filed` or `NOT filed
+(<why>)`, and a failed filing never undoes the restart. The escalation names
+the heartbeat age, the threshold, the restart's outcome and the journal
+window around the stall:
+
+    journalctl --user -u <unit> --since @<last sign of life - 60> --until @<restart epoch>
+
+In that window, read the `loop_stall: event loop blocked for <n>s so far;
+loop thread stack:` lines (`shared/src/shared/loop_stall.py`): their stack
+shows where the loop was stuck. A wedge restart is a hard kill. The wedged
+loop cannot run its SIGTERM handler, so systemd SIGKILLs the unit once
+`TimeoutStopSec=90` expires, and its in-flight merge verifies and agent
+sessions die with it.
+
+If that window holds no `loop_stall` line, the loop was not wedged and the
+restart was graceful. The producer is fail-open and writes through
+`asyncio.to_thread`, so a failing write or a saturated default executor stops
+refreshing the stamp while the loop keeps running. Look for `merge heartbeat
+write failed` in the unit's journal. If every unit escalated together,
+suspect the shared `data/fleet` write path (`ORCH_FLEET_DIR` overrides it),
+such as a full disk or an unwritable directory, which stales every unit at
+once and restarts each of them up to its ceiling.
+
+The 900 s threshold sits above the longest legitimate loop stall measured:
+635.7 s on `orchestrator-reify.service` (its loop-stall log, 2026-10-29 to
+2026-11-01, about ten stalls of 120 s or more a day). That stall's stack was
+the merge-verify progress probe's directory walk,
+`orchestrator/src/orchestrator/merge_lane/liveness.py::newest_content_mtime`,
+running on the event loop; the measurement is task 9492's. Task 13150 moved
+that walk off the loop (merged 2026-12-09), and task 9492 then took its seed
+walk off each verify's start path. The threshold was sized against the
+measurement taken before those fixes and has not been re-measured since.
+
+**Storm ceilings (S24 ε).** Each liveness row counts its revives of one unit
+in a storm escape (`scripts/_supervision.py::StormEscape`). When a revive is
+due and the window already holds 3 revives of that unit, an episode opens and
+pages once. The page's detail states the evidence behind that due revive:
+the dead verdict or the stale heartbeat, with its streak. A page is attempted
+at most once per window per unit, and the episode closes at the unit's first
+healthy check.
+
+A ceiling can open only while its window still holds the first of its 3
+revives, and the revive cap spaces revives at least its interval apart. So
+two cap intervals must fit inside the window: a revive cap of 1800 s or more
+would keep the fleet ceiling from ever opening, and one of 10800 s or more
+fm's. `scripts/_supervision.py::LivenessPolicy` refuses that pairing, and
+`ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` or
+`FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` set that wide falls back to its
+default, with a WARNING naming both values on every tick.
+
+- `orchestrator-liveness-ceiling` (fleet row; 3 revives inside 3600 s;
+  `critical`, `infra_issue`, role `orchestrator-watchdog`; the summary names
+  the unit). The watchdog **stops reviving that unit** until a healthy check
+  closes the episode. Each failing or stale check meanwhile journals
+  `escape-open at gate storm-escape` and does nothing else. Restarting has
+  not helped three times in an hour, so the cause needs a human: read
+  `journalctl --user -u <unit>` and the unit's
+  `orchestrator-liveness-heartbeat-<unit>` escalations, fix the cause, then
+  `systemctl --user restart <unit>`. The first healthy check after that
+  closes the episode and revives resume.
+- `fused-memory-liveness-ceiling` (fm row; 3 revives inside 21600 s, the
+  same identity otherwise). Revives **continue** under fm's 3600 s cap,
+  because one shared server is never left down. fm being revived about hourly
+  for hours means the revives are not fixing it: read `journalctl --user -u
+  fused-memory.service` around them for the cause (a wedged loop, a crash
+  loop) and see [fused-memory liveness revive](#fused-memory-liveness-revive).
 
 **Module-removal fast path (task 7198).** A watched commit that deletes or
 renames a `.py` module under `orchestrator/src`, `escalation/src` or
@@ -6276,7 +6378,8 @@ The orchestrator fleet's liveness and staleness run on the same passes, as the
 The fail directions: a tier state file that is missing reads as empty
 silently; one that is corrupt or of another schema reads as empty with one
 WARNING naming its path; an unreadable clock counts as outside its window; a
-port probe that cannot run reads as up. Each fails toward not acting, except
+port probe that cannot run reads as up; a missing or unreadable fleet
+heartbeat is never stale. Each fails toward not acting, except
 the clock, which fails toward letting the backstop run. The dashboard's
 pre-engine state body (no `schema` key) is read as its open storm-escape
 episode, its revive epochs and its page epoch, and its streak is dropped; the
@@ -6286,12 +6389,16 @@ file becomes schema 1 at the pass's first state change.
 tier, the unit, the gate and the values it compared, for example
 `fused-memory: fused-memory.service streak-pending at gate streak: verdict
 wedged, streak 1/3; not reviving yet`. Actionable decisions are every revive,
-page and error, a failing check below the streak threshold, and every skip
-for a lease or a cap. Quiet outcomes are silent (`healthy`,
+page and error, a failing check below the streak threshold, a stale-heartbeat
+check below the heartbeat streak (`orchestrator-fleet: <unit> streak-pending
+at gate heartbeat: heartbeat 950s old, older than the 900s threshold,
+heartbeat streak 1/3; not reviving yet`), and every skip for a lease or a
+cap. Quiet outcomes are silent (`healthy`,
 `skipped-disabled`, `no-commit`, `fresh`) or journaled at most once per
 `SKIP_LOG_INTERVAL_SECS` (1800 s) through a last-logged epoch kept in the
-tier's state (`in-grace`, `min-interval`, `head-start`, and on a tick that
-attempts no page the fleet's start-limit-hit hold). A healthy tick of either
+tier's state (`in-grace`, `min-interval`, `head-start`, the missing-heartbeat
+WARNING, and on a tick that attempts no page the fleet's start-limit-hit
+hold). A healthy tick of either
 tier therefore writes no line at all.
 
 ### fused-memory liveness revive
@@ -6388,6 +6495,10 @@ which defeats systemd's own `StartLimitBurst` backstop, so an uncapped
 lane would re-restart a permanently-unstartable unit (bad config, missing
 dependency, corrupt venv) every ~180s forever.
 
+Above the cap sits the row's storm ceiling: 3 revives inside 6 h page
+`fused-memory-liveness-ceiling` once, and the revives continue. See "Storm
+ceilings (S24 ε)" in [§8](#8-fleet-redeploy--watchdog) above.
+
 **No port-down fast lane — closed (task 5739).** A shorter, 600s
 port-down-specific lane was designed under task 4131 and dropped by Leo's
 2026-09-21 ruling on esc-4131-9. Task 5739 re-measured after task 5550 and
@@ -6466,7 +6577,7 @@ typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `FM_LIVENESS_STREAK_THRESHOLD` | `3` | **Clamped to >=1 — cannot be disabled.** `0` would make the gate `streak < threshold` never hold, silently restoring the one-verdict-per-kill behaviour task 3764 exists to remove. To get unbounded revives, zero a min-interval knob instead. |
 | `FM_LIVENESS_STREAK_MAX_AGE_SECS` | `300` | No age-based expiry: the count survives any gap, and continuity is then enforced only by a `healthy` verdict and by the instance-boundary expiry (which stays in force, so evidence about a dead fm process still cannot count toward killing its successor). Before task 4131 this knob was the one place `<=0` was *unsafe* — `0` expired every entry, pinning the count at 1, so at the default threshold fm could never be revived at all. |
-| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. |
+| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. 10800 or more falls back to `3600`: see "Storm ceilings" above. |
 | `FM_WATCHDOG_STATE` | `data/fused-memory/watchdog-fused-memory.json` | Path override for the tier's state file (not a duration). |
 
 ### fused-memory on-merge restart
@@ -7457,6 +7568,16 @@ newest-watched-commit / verdict columns, per unit:
 - **DEPLOY-AGE** — time since the last *verified* fleet deploy (the shared
   clock), fleet-wide, in hours; `unknown` if the clock has never been
   stamped.
+- **HEARTBEAT-AGE** — the unit's fleet heartbeat age as the wedge signal
+  reads it, placed just right of CODE-SHA
+  (`scripts/_supervision.py::heartbeat_age_label`). `<n>s` is counted from
+  the later of the heartbeat's `ts_epoch` and the unit's instance start.
+  `absent` means no readable heartbeat file, which is never stale. `unknown`
+  means a read failed, and the failure is journaled. `-` is a unit that is
+  not running, whose heartbeat the wedge signal never reads. On a healthy
+  fleet it reads under 30 s, since heartbeats land every 15 s. On a running
+  unit, a value climbing past 900 s is a wedge streak building; see "Wedged
+  orchestrator" above.
 - **RESTARTS** — the unit's systemd `NRestarts/Result` as one token, `?`
   where a field could not be read, placed just left of LIVENESS. NRestarts
   counts only `Restart=` restarts and resets on any manual start; see "Crash

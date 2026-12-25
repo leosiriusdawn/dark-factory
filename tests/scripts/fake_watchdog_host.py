@@ -144,6 +144,7 @@ class FakeHost:
         self.mono = monotonic
         self.listening: dict[int, object] = {}
         self.statuses: dict[str, object] = {}
+        self.heartbeats: dict[str, object] = {}
         self.commit_epoch: object = None
         self.removals: object = RemovalProbe(None)
         self.clocks: dict[FleetFile, object] = {}
@@ -204,6 +205,13 @@ class FakeHost:
         self._record("http_status", (url, timeout_secs))
         answer = _answer(self.statuses.get(url, 200))
         assert answer is None or isinstance(answer, int)
+        return answer
+
+    def heartbeat_epoch(self, unit: str) -> float | None:
+        """A unit absent from ``heartbeats`` answers a stamp written just now; None scripts a missing heartbeat file."""
+        self._record("heartbeat_epoch", (unit,))
+        answer = _answer(self.heartbeats.get(unit, self.wall))
+        assert answer is None or isinstance(answer, int | float)
         return answer
 
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None:
