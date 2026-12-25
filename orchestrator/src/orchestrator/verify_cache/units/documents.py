@@ -280,12 +280,13 @@ def _member(kind: type[_E], value: str, where: str) -> _E:
 
 
 def _distinct(values: Iterable[str], where: str) -> tuple[str, ...]:
-    seen: list[str] = []
-    for value in values:
+    ordered = tuple(values)
+    seen: set[str] = set()
+    for value in ordered:
         if value in seen:
             raise ValueError(f'{where} names {value!r} twice')
-        seen.append(value)
-    return tuple(seen)
+        seen.add(value)
+    return ordered
 
 
 def _require_seconds(where: str, value: float | None) -> None:

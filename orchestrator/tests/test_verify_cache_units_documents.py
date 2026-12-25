@@ -415,6 +415,13 @@ class TestReport:
     def test_a_unit_reported_twice_is_refused(self):
         _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)
 
+    def test_a_report_of_tens_of_thousands_of_units_loads(self):
+        many = [_unit_report(test_unit=f'{_PROGRAM}$case_{index}') for index in range(20_000)]
+
+        report = docs.load_report(_text(_report(units=many)))
+
+        assert len(report.units) == 20_000
+
     def test_a_wrong_build_names_a_program(self):
         divergence = {'kind': 'wrong_build', 'subject': _UNIT, 'class': 'rust',
                       'recording_trace': None, 'failing_trace': None}
