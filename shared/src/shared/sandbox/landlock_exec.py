@@ -207,6 +207,15 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return ns, inner
 
 
+def _command_not_found_message(command: str) -> str:
+    """Explain an ``os.execvp`` FileNotFoundError by what execvp searched."""
+    searched = os.pathsep.join(os.get_exec_path())
+    prefix = f'landlock_exec: inner command not found: {command}'
+    if 'PATH' not in os.environ:
+        return f'{prefix} (PATH is unset; searched the default {searched})'
+    return f'{prefix} (searched PATH={searched})'
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -261,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         os.execvp(inner[0], inner)
     except FileNotFoundError:
-        print(f'landlock_exec: inner command not found: {inner[0]}', file=sys.stderr)
+        print(_command_not_found_message(inner[0]), file=sys.stderr)
         return 127
 
 
