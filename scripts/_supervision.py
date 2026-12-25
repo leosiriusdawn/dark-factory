@@ -932,7 +932,7 @@ class _UnitCheck:
         if self.state.escape_open or len(epochs) < escape.max_revives:
             return None
         self.state = replace(self.state, escape_open=True)
-        paged = self._page_escape(escape, len(epochs))
+        paged = self._page_escape(escape, len(epochs), observed)
         if not escape.stop_reviving:
             return None
         self.state = _cleared(self.state)
@@ -943,7 +943,7 @@ class _UnitCheck:
             f"nothing is revived until a healthy check closes it; page {escape.page_sentinel} {paged}",
         )
 
-    def _page_escape(self, escape: StormEscape, count: int) -> str:
+    def _page_escape(self, escape: StormEscape, count: int, observed: str) -> str:
         """Attempt the episode's page at most once per window, stamped on attempt; the outcome."""
         sentinel = escape.page_sentinel
         label = f"{self.spec.name}: {self.unit} storm-escape page {sentinel}"
@@ -958,7 +958,7 @@ class _UnitCheck:
         self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
         self.page_attempted = True
         filed = self.host.file_page(
-            _storm_escape_page(self.spec, self.policy, escape, self.target, count)
+            _storm_escape_page(self.spec, self.policy, escape, self.target, count, observed)
         )
         outcome = (
             "filed" if filed
@@ -990,8 +990,8 @@ def _wedge_page(
         ),
         detail=(
             f"The {spec.name} watchdog's liveness probe ({_probe_label(policy.probe, target)}) "
-            f"answered, but {stale} (heartbeat streak {wedge.streak}/{probe.streak}), so "
-            f"{unit}'s event loop is taken to be wedged. Its last sign of life was at epoch "
+            f"answered, but {stale}, so {unit}'s event loop is taken to be wedged. Its last "
+            f"sign of life was at epoch "
             f"{last_alive:.0f}. The restart: {revived}. A wedged loop cannot run its SIGTERM "
             "handler, so the restart ends in SIGKILL once the unit's stop timeout "
             "(TimeoutStopSec) expires, and its in-flight merge verifies and agent sessions die "
@@ -1004,8 +1004,10 @@ def _wedge_page(
 
 
 def _storm_escape_page(
-    spec: TierSpec, policy: LivenessPolicy, escape: StormEscape, target: UnitTarget, count: int
+    spec: TierSpec, policy: LivenessPolicy, escape: StormEscape, target: UnitTarget,
+    count: int, observed: str,
 ) -> Page:
+    """*observed* is the evidence of the would-be revive the ceiling stopped: a dead verdict or a stale heartbeat."""
     unit = target.unit
     revives = (
         "revives stop until a healthy check" if escape.stop_reviving else "revives continue"
@@ -1021,9 +1023,9 @@ def _storm_escape_page(
             f"{escape.max_revives}; {revives}"
         ),
         detail=(
-            f"The {spec.name} watchdog's liveness probe ({_probe_label(policy.probe, target)}) "
-            f"failed {policy.streak.threshold} consecutive checks again after {count} revives "
-            f"of {unit} inside {escape.window_secs}s, which reaches the ceiling of "
+            f"The {spec.name} watchdog was about to revive {unit} again ({observed}; liveness "
+            f"probe {_probe_label(policy.probe, target)}) after {count} revives inside "
+            f"{escape.window_secs}s, which reaches the ceiling of "
             f"{escape.max_revives}. A storm escape episode is open, so {revives}; the episode "
             f"closes at the first healthy check. Read the unit's journal with "
             f"`journalctl --user -u {unit}`; the watchdog's state is in "
