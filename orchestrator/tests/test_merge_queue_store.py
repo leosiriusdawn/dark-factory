@@ -24,7 +24,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
@@ -743,6 +743,36 @@ class TestRecoveryFinalizesAProvenLanding:
 # ---------------------------------------------------------------------------
 
 
+async def _recovered_queued_rows(
+    tmp_path: Path,
+    *,
+    registry: InFlightMergeRegistry | None,
+    task_ids: tuple[str, ...],
+    **recover_kwargs: Any,
+) -> list[dict]:
+    """The merge_queued rows ``recover_pending_merges`` writes for one journaled
+    request per *task_ids*, called with *recover_kwargs*."""
+    config = _real_config(tmp_path)
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    for task_id in task_ids:
+        store.record(_make_req(task_id, task_id, wt, config))
+    event_store = EventStore(tmp_path / 'runs.db', 'run-recovery')
+
+    await recover_pending_merges(
+        store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
+        main_branch='main', branch_prefix='task/', registry=registry,
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+        **recover_kwargs,
+    )
+    return [
+        row.get('data') or {}
+        for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
+    ]
+
+
 @pytest.mark.asyncio
 class TestRecoveryRecordsThePipelineDepth:
     """Every recovered request's merge_queued row carries the merge worker's
@@ -750,25 +780,10 @@ class TestRecoveryRecordsThePipelineDepth:
     phase 2b alike."""
 
     async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
-        config = _real_config(tmp_path)
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        store = MergeQueueStore(tmp_path / 'merge_queue.json')
-        for task_id in ('5622a', '5622b'):
-            store.record(_make_req(task_id, task_id, wt, config))
-        event_store = EventStore(tmp_path / 'runs.db', 'run-5622')
-
-        await recover_pending_merges(
-            store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
-            main_branch='main', branch_prefix='task/', registry=registry,
-            enqueue_merge_request=enqueue_merge_request,
-            select_recovery_winner=select_recovery_winner,
+        return await _recovered_queued_rows(
+            tmp_path, registry=registry, task_ids=('5622a', '5622b'),
             pipeline_depth=lambda: 9,
         )
-        return [
-            row.get('data') or {}
-            for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
-        ]
 
     async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
         rows = await self._recover(tmp_path, registry=None)
@@ -787,24 +802,10 @@ class TestRecoveryRecordsTheTaskTier:
     (task 10118), on the no-registry phase 2a and the registry phase 2b alike."""
 
     async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
-        config = _real_config(tmp_path)
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        store = MergeQueueStore(tmp_path / 'merge_queue.json')
-        store.record(_make_req('42', '42', wt, config))
-        event_store = EventStore(tmp_path / 'runs.db', 'run-10118')
-
-        await recover_pending_merges(
-            store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
-            main_branch='main', branch_prefix='task/', registry=registry,
-            enqueue_merge_request=enqueue_merge_request,
-            select_recovery_winner=select_recovery_winner,
+        return await _recovered_queued_rows(
+            tmp_path, registry=registry, task_ids=('42',),
             task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
         )
-        return [
-            row.get('data') or {}
-            for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
-        ]
 
     async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
         [row] = await self._recover(tmp_path, registry=None)

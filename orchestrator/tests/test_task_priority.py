@@ -344,7 +344,7 @@ class TestReadTaskPriority:
         assert len(warnings) == 2
         assert warnings[0].exc_info is not None
         assert warnings[0].exc_info[0] is FirstFailure
-        assert '7' in warnings[0].getMessage()
+        assert 'for task 7;' in warnings[0].getMessage()
         assert warnings[1].exc_info is not None
         assert warnings[1].exc_info[0] is SecondFailure
 
