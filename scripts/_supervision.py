@@ -1322,7 +1322,7 @@ def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
         return None
 
 
-def _hours(epoch: float | None, now: float) -> str:
+def render_age_hours(epoch: float | None, now: float) -> str:
     return _UNKNOWN if epoch is None else f"{(now - epoch) / 3600:.1f}h"
 
 
@@ -1344,7 +1344,7 @@ def _streak_label(state: TierState | None, unit: str, streak: Streak) -> str:
 def _revive_age(state: TierState | None, unit: str, now: float) -> str:
     if state is None:
         return _UNKNOWN
-    return _hours(state.units.get(unit, UnitState()).last_revive, now)
+    return render_age_hours(state.units.get(unit, UnitState()).last_revive, now)
 
 
 class RawStaleness(StrEnum):
@@ -1456,7 +1456,7 @@ def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO
             f"{_UNKNOWN if reading is None else reading.verdict.value} "
             f"| streak: {_streak_label(state, unit, policy.streak)} "
             f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
-            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {verdicts.get(unit, _UNKNOWN)}",
+            f"| DEPLOY-AGE: {render_age_hours(deploy, now)} | staleness: {verdicts.get(unit, _UNKNOWN)}",
             file=out,
         )
     return view is not None and view.any_stale

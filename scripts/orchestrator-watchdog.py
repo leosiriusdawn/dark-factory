@@ -36,7 +36,6 @@ scripts/orchestrator-watchdog.timer).
 
 import os
 import shlex
-import subprocess
 import sys
 import time
 import urllib.request
@@ -47,7 +46,7 @@ import _checkout as _checkout
 # Flat siblings in scripts/, found because a directly executed script puts its
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
 import _supervision as supervision
-from _systemd import JournalLog, Systemd
+from _systemd import JournalLog
 from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
     CRASH_LOOP_AGENT_ROLE,
@@ -57,13 +56,12 @@ from _watchdog_crash_loop import (
     RESTART_RATE_ALARM_COUNT,
     RESTART_RATE_ALARM_WINDOW_SECS,
     RESTART_STATUS_PROPS,
-    UnitRestartStatus,
     restart_status,
     watchdog_uv_bin,
 )
 from _watchdog_dashboard_parity import print_unit_parity, unit_parity_pass
 from _watchdog_host import WatchdogHost
-from _watchdog_state import read_clock_epoch, stamp_clock
+from _watchdog_state import stamp_clock
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
@@ -82,9 +80,6 @@ from shared.fleet_coordination import (
 # Value = 2 × probe interval (60s) to cover worst-case startup latency.
 STARTUP_GRACE_SECS = 120
 
-# The watchdog's own systemd unit, which matches the `orchestrator-*.service`
-# glob report() enumerates but is no fleet member: it has no installed socket.
-WATCHDOG_UNIT_NAME = "orchestrator-watchdog.service"
 
 # fused-memory is the one shared MCP server every orchestrator depends on. It
 # is supervised by the FM_TIER row below, run by scripts/_supervision.py's
@@ -157,14 +152,6 @@ try:
     MODULE_REMOVAL_GRACE_SECS = int(os.environ["ORCH_MODULE_REMOVAL_GRACE_SECS"])
 except (KeyError, ValueError):
     MODULE_REMOVAL_GRACE_SECS = 600
-
-# Path to the shared fleet-deploy clock file: the SAME file
-# restart-all-orchestrators.sh stamps (atomically, only on its verified-fresh
-# exit-0 path) and the orchestrator's own StaleServiceRestartCoordinator
-# reads/seeds from (state_path, task 2371/2396). Resolved through
-# shared/src/shared/fleet_coordination.py (C1), whose ORCH_FLEET_DEPLOY_CLOCK
-# override lets tests point every tier at a tmp file.
-FLEET_DEPLOY_CLOCK_PATH = str(resolve(FLEET_DEPLOY_CLOCK))
 
 
 # Freshness window for report()'s MERGE-IDLE column (_classify_unit_heartbeat
@@ -318,107 +305,6 @@ FLEET_TIER = supervision.TierSpec(
 log = JournalLog("orchestrator-watchdog")
 
 
-def _systemd_reader() -> Systemd:
-    """A Systemd whose failure warnings go to the module's journal as it is at call time."""
-    return Systemd(warn=log.warning)
-
-
-def _enumerate_running_units() -> list[str]:
-    """The running ``orchestrator-*.service`` units, the watchdog's own excluded.
-
-    The same enumeration scripts/restart-all-orchestrators.sh runs, so the
-    staleness pass and ``--report`` cover exactly the units restart-all touches
-    and a new project is covered with no watchdog change. A failed enumeration
-    is no units. WATCHDOG_UNIT_NAME is excluded explicitly, so no caller relies
-    on oneshot SUB-state timing to keep the watchdog from restarting itself.
-    """
-    return [
-        unit
-        for unit in _systemd_reader().running_units("orchestrator-*.service")
-        if unit != WATCHDOG_UNIT_NAME
-    ]
-
-
-def _unit_start_epoch(unit: str) -> int | None:
-    """*unit*'s ``ExecMainStartTimestamp`` as a Unix epoch, or None.
-
-    Directly comparable to git's ``%ct`` committer epoch. None (never started,
-    or the probe failed) means staleness cannot be determined.
-    """
-    show = _systemd_reader().show(unit, "ExecMainStartTimestamp")
-    return None if show is None else show.epoch("ExecMainStartTimestamp")
-
-
-def _newest_watched_commit_epoch() -> int | None:
-    """Return the newest committer epoch touching the orchestrator closure on HEAD, or None.
-
-    Runs ``git -C REPO_DIR log -1 --format=%ct HEAD -- <paths>`` over
-    WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], which both staleness modes read.
-    Committer time approximates landing time (the merge queue rebases
-    immediately before merging; direct-to-main commits are committed at
-    landing) — file mtimes are rejected as a source since they drift under
-    editor/checkout perturbation with no provenance.
-
-    Returns None if no commit touches the watched paths (confirmed real
-    behavior: git exits 0 with EMPTY stdout in this case — this must be
-    treated as undeterminable, not epoch 0, or every unit would look
-    infinitely stale), on a non-zero exit, on unparseable stdout, or on any
-    subprocess/OS error. Callers must treat None as "staleness cannot be
-    determined this tick".
-    """
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                REPO_DIR,
-                "log",
-                "-1",
-                "--format=%ct",
-                "HEAD",
-                "--",
-                *WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        stdout = result.stdout.strip()
-        if not stdout:
-            return None
-        try:
-            return int(stdout)
-        except ValueError:
-            return None
-    except Exception as exc:
-        log.warning(
-            f"_newest_watched_commit_epoch: swallowed {exc!r}; "
-            "returning None (staleness undeterminable this tick)"
-        )
-        return None
-
-
-def _read_last_fleet_deploy_epoch() -> float | None:
-    """Return the last verified fleet-deploy epoch from FLEET_DEPLOY_CLOCK_PATH, or None.
-
-    Reads the same ``{ts, iso}`` JSON schema
-    ``StaleServiceRestartCoordinator._load_last_fire_wall`` reads and
-    ``restart-all-orchestrators.sh``'s ``stamp_fleet_deploy_clock`` writes, so
-    all three tiers agree on the shared clock's format.
-
-    Fail-open via read_clock_epoch, mirroring ``_load_last_fire_wall``:
-    returns None (never raises) when the file is missing (no fleet deploy has
-    ever verified fresh, or a fresh checkout with no data/ yet), or when it is
-    corrupt, unreadable, or missing its ``ts`` key. Callers must treat None as
-    "the min-interval cap does not apply" (fail toward restarting, not toward
-    silence). Reads FLEET_DEPLOY_CLOCK_PATH at CALL time, not at def time, so
-    tests that monkeypatch the module global still work.
-    """
-    return read_clock_epoch(FLEET_DEPLOY_CLOCK_PATH, "fleet-deploy clock", log)
-
-
 def _stamp_fm_deploy_clock() -> None:
     """Atomically stamp FM_DEPLOY_CLOCK_PATH with the current ``{ts, iso, ...}`` stamp.
 
@@ -445,28 +331,11 @@ def _stamp_fm_deploy_clock() -> None:
     stamp_clock(FM_DEPLOY_CLOCK_PATH, log)
 
 
-def _unit_restart_status(unit: str) -> UnitRestartStatus:
-    """*unit*'s systemd NRestarts and Result for --report's RESTARTS column; None in a field that cannot be read."""
-    return restart_status(_systemd_reader().show(unit, *RESTART_STATUS_PROPS))
-
-
 def _format_epoch(epoch: int | None) -> str:
     """Render a Unix epoch as a UTC timestamp string, or 'unknown' for None."""
     if epoch is None:
         return "unknown"
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(epoch))
-
-
-def _render_age_hours(epoch: float | None) -> str:
-    """Render *epoch* as an age in hours to one decimal, or 'unknown' for None.
-
-    The fleet table's DEPLOY-AGE column. The fused-memory section's ages use
-    the same rendering in scripts/_supervision.py::report, which the fleet
-    table joins when it moves onto the engine.
-    """
-    if epoch is None:
-        return "unknown"
-    return f"{(time.time() - epoch) / 3600:.1f}h"
 
 
 def _classify_unit_heartbeat(unit: str, now: float) -> str:
@@ -604,101 +473,39 @@ def _format_verify_host_benches(units: list[str]) -> list[str]:
 
 
 def report(host: supervision.Host) -> int:
-    """Print a per-unit staleness table for the fleet; return 1 iff any running unit is stale.
+    """Print the fleet's per-unit staleness table; return 1 iff a running unit is stale.
 
-    Read-only doctor mode (I7): performs zero mutating systemctl calls, only
-    the same reads staleness_pass uses (list-units / show / git log) via
-    _enumerate_running_units, _newest_watched_commit_epoch, and
-    _unit_start_epoch. The rows are the running fleet, then each installed
-    ``orchestrator-*.socket`` unit that is not running, in socket order.
+    The rows, START, NEWEST WATCHED COMMIT, VERDICT and DEPLOY-AGE are
+    scripts/_supervision.py::staleness_view of FLEET_TIER: the running
+    orchestrator units, then each installed socket's unit that is not running.
+    VERDICT is raw start-versus-commit staleness with no gate applied, so
+    'unknown' and 'not-running' never move the exit code; OPERATIONS.md §8
+    names the gates the staleness pass applies. LIVENESS is liveness_coverage
+    on the same host: 'unwatched' for a unit with no installed socket, 'unknown'
+    on every row when no socket was enumerated. RESTARTS is NRestarts/Result.
+    CODE-SHA, MERGE-IDLE and WOULD-DEFER read each unit's heartbeat through
+    scripts/drain_check.py. FLEET-LEASE and VERIFY-HOST-BENCHES are lines above
+    the table.
 
-    A unit's verdict is 'unknown' (not 'stale') when either epoch is
-    undeterminable; an 'unknown' verdict does not force a non-zero exit —
-    only a confirmed-stale unit does. An installed unit that is not running
-    reads 'not-running' and never moves the exit code: systemd keeps its last
-    start timestamp, so comparing it would call a dead unit 'stale', yet
-    staleness_pass only restarts running units, and a dead one is the
-    liveness pass's to revive.
-
-    IMPORTANT: the verdict reflects raw start_epoch-vs-commit_epoch staleness
-    only. It does NOT evaluate the is_unit_enabled, STARTUP_GRACE_SECS,
-    ORCH_RESTART_MIN_INTERVAL_SECS, min-interval-anchored head-start
-    (_within_fleet_staleness_head_start, task 4754), or STALENESS_GRACE_SECS
-    restraint gates that staleness_pass() applies before actually restarting
-    a unit — a unit reported 'stale' here may be one that staleness_pass()
-    will (correctly) leave alone this tick because it is disabled, within its
-    startup grace window, inside the fleet-deploy min-interval window, still
-    inside the head start that window's opening started, or the newest watched
-    commit is still within the fleet-wide commit-grace window. The DEPLOY-AGE
-    column below surfaces the clock age a reader needs to predict the two
-    clock gates. Treat 'stale' as
-    "not running code from the newest watched commit", not as a prediction
-    that a restart is imminent.
-
-    DEPLOY-AGE is a single fleet-wide value (age since the shared
-    fleet-deploy clock read via _read_last_fleet_deploy_epoch, task 2396 β)
-    rendered as hours-to-one-decimal and repeated on every row, like the
-    existing NEWEST WATCHED COMMIT column; 'unknown' when the clock is
-    absent/unreadable.
-
-    CODE-SHA is the commit each unit's verify wire path was imported from, read
-    from its fleet heartbeat (task 6565; rendered by _render_code_sha).
-
-    MERGE-IDLE is each unit's per-unit merge-idle heartbeat verdict
-    (idle/busy/stale/absent/unknown), classified by _classify_unit_heartbeat
-    via a lazy reuse of scripts/drain_check.py (task 2397 γ) so it predicts
-    restart-all-orchestrators.sh's drain gate exactly. WOULD-DEFER is 'yes'
-    iff MERGE-IDLE is 'busy' — the only verdict the drain gate actually
-    defers on; idle proceeds immediately and stale/absent proceed after the
-    gate's short unknown-grace.
-
-    RESTARTS is each unit's systemd NRestarts/Result (task 8270), read by
-    _unit_restart_status with ``show`` only; ``?`` marks an unreadable field.
-    It sits left of VERDICT, as one whitespace-free token, so the readers that
-    index rows by whitespace position keep their indices. NRestarts counts only
-    Restart= restarts and resets on any manual start; OPERATIONS.md §8,
-    "Crash loop", says what the detector does with it.
-
-    LIVENESS is what this tick's FLEET_TIER liveness pass would do with the
-    unit, from scripts/_supervision.py::liveness_coverage on *host*: the same
-    installed-socket enumeration and gates the pass walks. ``unwatched`` marks
-    a unit with no installed socket. When the enumeration found no socket at
-    all, every row reads ``unknown`` instead, since the real Systemd reports a
-    failed ``list-unit-files`` as no sockets. It sits between RESTARTS and
-    VERDICT.
-
-    FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
-    orchestrator-fleet then fused-memory, not a column: each is one fact about
-    a whole tier. shared/src/shared/fleet_coordination.py::report_line renders
-    it with the tier's LeaseState, so an operator sees, without hand-reading
-    JSON, why the backstop and the coordinator are declining to redeploy.
-
-    VERIFY-HOST-BENCHES (task 9050) is a fleet LINE printed right after
-    FLEET-LEASE, not a column, for the same reason: one line per unit whose
-    heartbeat reports benched verify hosts, each as ``host=class (reason)``,
-    or one ``none`` line. It answers "why is this verify host idle" (a
-    'power' bench is a laptop draining its battery) and is read-only too.
-
-    Read-only: report() never writes the fleet-deploy clock file, never
-    creates, rewrites or removes the lease, its sweep locks or its body lock,
-    and issues zero mutating systemctl calls (I8).
+    Read-only (I7, I8): systemd, git and the clocks are read through *host*
+    alone, and no clock, lease, lock or state file is written.
     """
-    commit_epoch = _newest_watched_commit_epoch()
-    running = _enumerate_running_units()
+    now = host.now()
+    view = supervision.staleness_view(FLEET_TIER, host)
+    rows = () if view is None else view.units
     coverage = {
         covered.unit: covered.coverage.value
         for covered in supervision.liveness_coverage(FLEET_TIER, host)
     }
-    units = [*running, *(unit for unit in coverage if unit not in running)]
     unenumerated = "unwatched" if coverage else "unknown"
-    now = time.time()
-    deploy_age_str = _render_age_hours(_read_last_fleet_deploy_epoch())
+    commit_str = _format_epoch(None if view is None else view.newest_commit)
+    deploy_age = supervision.render_age_hours(None if view is None else view.last_deploy, now)
+    running = [row.unit for row in rows if row.verdict is not supervision.RawStaleness.NOT_RUNNING]
 
-    commit_str = _format_epoch(commit_epoch)
     print(
         "NOTE: verdict reflects raw start-time-vs-commit staleness only; it "
         "does not account for the enabled / startup-grace / min-interval / "
-        "head-start / commit-grace restraint gates staleness_pass() applies "
+        "head-start / commit-grace restraint gates the staleness pass applies "
         "before actually restarting a unit."
     )
     for tier in Tier:
@@ -710,32 +517,16 @@ def report(host: supervision.Host) -> int:
         f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<12} {'DEPLOY-AGE':<12} "
         f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
-
-    any_stale = False
-    for unit in units:
-        start_epoch = _unit_start_epoch(unit)
-        start_str = _format_epoch(start_epoch)
-        if unit not in running:
-            verdict = "not-running"
-        elif start_epoch is None or commit_epoch is None:
-            verdict = "unknown"
-        elif start_epoch < commit_epoch:
-            verdict = "stale"
-            any_stale = True
-        else:
-            verdict = "fresh"
-        merge_verdict = _classify_unit_heartbeat(unit, now)
+    for row in rows:
+        merge_verdict = _classify_unit_heartbeat(row.unit, now)
         would_defer = "yes" if merge_verdict == "busy" else "no"
-        code_sha = _unit_code_sha(unit)
-        restarts = _unit_restart_status(unit).render()
-        liveness = coverage.get(unit, unenumerated)
+        restarts = restart_status(host.systemd.show(row.unit, *RESTART_STATUS_PROPS)).render()
         print(
-            f"{unit:<50} {start_str:<24} {code_sha:<14} {commit_str:<24} "
-            f"{restarts:<20} {liveness:<16} {verdict:<12} {deploy_age_str:<12} "
-            f"{merge_verdict:<12} {would_defer}"
+            f"{row.unit:<50} {_format_epoch(row.start_epoch):<24} {_unit_code_sha(row.unit):<14} "
+            f"{commit_str:<24} {restarts:<20} {coverage.get(row.unit, unenumerated):<16} "
+            f"{row.verdict.value:<12} {deploy_age:<12} {merge_verdict:<12} {would_defer}"
         )
-
-    return 1 if any_stale else 0
+    return 1 if view is not None and view.any_stale else 0
 
 
 def _fused_memory_recon_busy_verdict() -> str:

@@ -11,6 +11,7 @@ changes a clock or lease between a pass's first read and its re-check.
 """
 from __future__ import annotations
 
+import fnmatch
 import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
@@ -104,7 +105,7 @@ class FakeSystemd:
 
     def running_units(self, glob: str) -> tuple[str, ...]:
         self._record("running_units", (glob,))
-        return tuple(self.running)
+        return tuple(unit for unit in self.running if fnmatch.fnmatchcase(unit, glob))
 
     def installed_sockets(self, glob: str) -> tuple[SocketUnit, ...]:
         self._record("installed_sockets", (glob,))
