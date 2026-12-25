@@ -22,7 +22,7 @@ it needs nothing of that project's own virtualenv:
   of two target directories by content identity (units/content_identity.py), paired by relative path,
   and names those whose contents differ, with the sections that differ.
 
-Each command prints a table; ``--json FILE`` also writes the JSON document.
+``measure`` and ``compare-builds`` print a table, and with ``--json FILE`` also write their JSON document.
 """
 from __future__ import annotations
 
