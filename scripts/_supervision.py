@@ -1,0 +1,985 @@
+"""The supervision engine: one liveness pass and one staleness pass over a frozen TierSpec and an injected Host.
+
+Pure policy. Every observation and action goes through the Host the caller
+passes; this module reads no clock, file, process or environment of its own.
+The contract is C4 in
+plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Protocol, TextIO, TypeVar
+from urllib.parse import urlsplit
+
+import _checkout as _checkout
+from _systemd import Registration, ReviveOutcome, SocketUnit, TransientOutcome, UnitShow
+from _watchdog_state import min_interval_remaining_secs
+from shared.fleet_coordination import FleetFile, LeaseReading, LeaseState, Tier, describe
+
+SKIP_LOG_INTERVAL_SECS = 1800
+LEASE_OVERRUN_PAGE_INTERVAL_SECS = 3600
+LEASE_OVERRUN_AGENT_ROLE = "orchestrator-watchdog"
+
+_START_MONOTONIC = "ExecMainStartTimestampMonotonic"
+
+
+def _frozen(mapping: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType(dict(mapping))
+
+
+_EMPTY: Mapping = MappingProxyType({})
+
+
+@dataclass(frozen=True)
+class StaticUnits:
+    units: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class InstalledSockets:
+    glob: str
+
+
+UnitSource = StaticUnits | InstalledSockets
+
+
+class StartProperty(StrEnum):
+    EXEC_MAIN_START = "ExecMainStartTimestamp"
+    ACTIVE_ENTER = "ActiveEnterTimestamp"
+
+
+@dataclass(frozen=True)
+class PortAndActiveState:
+    pass
+
+
+@dataclass(frozen=True)
+class PortAndHttp:
+    """Port down is 'port-down'; any HTTP response, 503 included, is healthy; no response is 'wedged'."""
+
+    url: str
+    timeout_secs: float
+
+    @property
+    def port(self) -> int:
+        port = urlsplit(self.url).port
+        if port is None:
+            raise ValueError(f"PortAndHttp url {self.url!r} names no port")
+        return port
+
+
+@dataclass(frozen=True)
+class HttpOk:
+    url: str
+    timeout_secs: float
+
+
+Probe = PortAndActiveState | PortAndHttp | HttpOk
+
+
+@dataclass(frozen=True)
+class Streak:
+    """Consecutive failing checks before a revive; max_age_secs is the longest gap between them, 0 for none."""
+
+    threshold: int
+    max_age_secs: int
+
+    def __post_init__(self) -> None:
+        if self.threshold < 1:
+            raise ValueError(f"Streak threshold must be at least 1, got {self.threshold}")
+
+
+@dataclass(frozen=True)
+class ReviveCap:
+    min_interval_secs: int
+
+
+@dataclass(frozen=True)
+class StormEscape:
+    max_revives: int
+    window_secs: int
+    stop_reviving: bool
+    page_sentinel: str
+    agent_role: str
+
+
+@dataclass(frozen=True)
+class CrashLoopPolicy:
+    count: int
+    window_secs: int
+    page_sentinel: str
+
+
+@dataclass(frozen=True)
+class Revive:
+    no_block: bool
+    reset_socket: bool
+
+
+@dataclass(frozen=True)
+class LivenessPolicy:
+    probe: Probe
+    streak: Streak
+    revive: Revive
+    revive_cap: ReviveCap | None = None
+    storm_escape: StormEscape | None = None
+    crash_loop: CrashLoopPolicy | None = None
+
+
+@dataclass(frozen=True)
+class Redeploy:
+    transient_unit: str
+    argv: tuple[str, ...]
+    setenv: Mapping[str, str] = _EMPTY
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "setenv", _frozen(self.setenv))
+
+
+@dataclass(frozen=True)
+class RemovalWaiver:
+    watched_paths: tuple[str, ...]
+    grace_secs: int
+
+
+@dataclass(frozen=True)
+class StalenessPolicy:
+    start_property: StartProperty
+    watched_paths: tuple[str, ...]
+    clock: FleetFile
+    min_interval_secs: int
+    head_start_secs: int
+    redeploy: Redeploy
+    removal_waiver: RemovalWaiver | None = None
+
+
+@dataclass(frozen=True)
+class TierSpec:
+    """One supervised tier: which units, how they are probed and revived, and when they are redeployed.
+
+    A policy left None is a gate the passes skip. The invariants the passes
+    keep (I5 liveness is not a deploy, I6 no state outlives a tick but the
+    tier's own, I7 report mutates nothing) are stated in OPERATIONS.md §8
+    "Supervision invariants".
+    """
+
+    name: str
+    units: UnitSource
+    startup_grace_secs: int
+    state_file: FleetFile
+    lease_tier: Tier | None
+    liveness: LivenessPolicy | None
+    staleness: StalenessPolicy | None
+
+
+class UnitOutcome(StrEnum):
+    SKIPPED_DISABLED = "skipped-disabled"
+    IN_GRACE = "in-grace"
+    LEASED = "leased"
+    HEALTHY = "healthy"
+    STREAK_PENDING = "streak-pending"
+    CAPPED = "capped"
+    ESCAPE_OPEN = "escape-open"
+    CRASH_LOOP_PAGED = "crash-loop-paged"
+    REVIVED = "revived"
+    ERROR = "error"
+
+
+QUIET_OUTCOMES: frozenset[UnitOutcome] = frozenset(
+    {UnitOutcome.HEALTHY, UnitOutcome.SKIPPED_DISABLED, UnitOutcome.IN_GRACE}
+)
+
+
+class Gate(StrEnum):
+    """Every gate a pass can stop at; journal lines carry the value."""
+
+    SPEC = "spec"
+    STATE = "state"
+    ENABLED = "enabled"
+    STARTUP_GRACE = "startup-grace"
+    LEASE = "lease"
+    PROBE = "probe"
+    STREAK = "streak"
+    REVIVE_CAP = "revive-cap"
+    REVIVE = "revive"
+    LEASE_OVERRUN = "lease-overrun"
+    MIN_INTERVAL = "min-interval"
+    HEAD_START = "head-start"
+    COMMIT = "commit"
+    UNITS = "units"
+    RECHECK = "recheck"
+    DELEGATE = "delegate"
+
+
+@dataclass(frozen=True)
+class UnitDecision:
+    tier: str
+    unit: str
+    kind: UnitOutcome
+    gate: Gate
+    detail: str
+
+
+class StalenessOutcome(StrEnum):
+    MIN_INTERVAL = "min-interval"
+    HEAD_START = "head-start"
+    LEASED = "leased"
+    NO_COMMIT = "no-commit"
+    FRESH = "fresh"
+    RECHECK_HELD = "recheck-held"
+    DELEGATED = "delegated"
+    DELEGATE_FAILED = "delegate-failed"
+    ERROR = "error"
+
+
+QUIET_STALENESS: frozenset[StalenessOutcome] = frozenset(
+    {
+        StalenessOutcome.MIN_INTERVAL,
+        StalenessOutcome.HEAD_START,
+        StalenessOutcome.NO_COMMIT,
+        StalenessOutcome.FRESH,
+    }
+)
+
+_BUCKETED: frozenset[str] = frozenset(
+    {UnitOutcome.IN_GRACE, StalenessOutcome.MIN_INTERVAL, StalenessOutcome.HEAD_START}
+)
+
+
+@dataclass(frozen=True)
+class TierDecision:
+    tier: str
+    kind: StalenessOutcome
+    stale_units: tuple[str, ...]
+    waived: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class Page:
+    """One escalation page; the real host turns it into an ``escalation submit`` call."""
+
+    sentinel: str
+    severity: str
+    category: str
+    agent_role: str
+    summary: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class UnitState:
+    """One unit's evidence between ticks.
+
+    *streak_instance* is the instance (ExecMainStartTimestampMonotonic, µs)
+    the streak was counted against; *streak_updated* is the epoch of its
+    latest failing check; *last_revive* is the revive cap's clock;
+    *quiet_logged* maps a bucketed outcome to the epoch it was last journaled.
+    """
+
+    streak: int = 0
+    streak_instance: int | None = None
+    streak_updated: float | None = None
+    last_revive: float | None = None
+    quiet_logged: Mapping[str, float] = _EMPTY
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "quiet_logged", _frozen(self.quiet_logged))
+
+
+@dataclass(frozen=True)
+class TierState:
+    """A tier's evidence between ticks: per-unit state, tier page epochs and tier quiet-log epochs."""
+
+    units: Mapping[str, UnitState] = _EMPTY
+    last_page: Mapping[str, float] = _EMPTY
+    quiet_logged: Mapping[str, float] = _EMPTY
+
+    def __post_init__(self) -> None:
+        for name in ("units", "last_page", "quiet_logged"):
+            object.__setattr__(self, name, _frozen(getattr(self, name)))
+
+    @classmethod
+    def empty(cls) -> TierState:
+        return cls()
+
+
+class SystemdPort(Protocol):
+    def show(self, unit: str, *props: str) -> UnitShow | None: ...
+    def running_units(self, glob: str) -> tuple[str, ...]: ...
+    def installed_sockets(self, glob: str) -> tuple[SocketUnit, ...]: ...
+    def is_enabled(self, unit: str) -> bool: ...
+    def is_in_flight(self, unit: str) -> bool: ...
+    def revive(self, unit: str, *, no_block: bool, reset_socket: bool) -> ReviveOutcome: ...
+    def register_transient(
+        self, unit: str, argv: Sequence[str], *, setenv: Mapping[str, str] = ...
+    ) -> TransientOutcome: ...
+
+
+class Host(Protocol):
+    @property
+    def systemd(self) -> SystemdPort: ...
+    def port_listening(self, port: int) -> bool | None: ...
+    def http_status(self, url: str, timeout_secs: float) -> int | None: ...
+    def newest_commit_epoch(self, paths: Sequence[str]) -> int | None: ...
+    def now(self) -> float: ...
+    def monotonic(self) -> float: ...
+    def read_clock(self, file: FleetFile) -> float | None: ...
+    def read_state(self, spec: TierSpec) -> TierState: ...
+    def write_state(self, spec: TierSpec, state: TierState) -> bool: ...
+    def lease_reading(self, tier: Tier) -> LeaseReading: ...
+    def file_page(self, page: Page) -> bool: ...
+    def log(self, line: str) -> None: ...
+    def warning(self, line: str) -> None: ...
+
+
+def unsupported(spec: TierSpec) -> tuple[str, ...]:
+    """The spec elements this engine cannot honour yet; a pass over such a spec acts on nothing."""
+    found: list[str] = []
+    if isinstance(spec.units, InstalledSockets):
+        found.append("InstalledSockets")
+    if spec.liveness is not None:
+        if not isinstance(spec.liveness.probe, PortAndHttp):
+            found.append(type(spec.liveness.probe).__name__)
+        if spec.liveness.storm_escape is not None:
+            found.append("StormEscape")
+        if spec.liveness.crash_loop is not None:
+            found.append("CrashLoopPolicy")
+    if spec.staleness is not None and spec.staleness.removal_waiver is not None:
+        found.append("RemovalWaiver")
+    return tuple(found)
+
+
+def _refusal_detail(refused: tuple[str, ...]) -> str:
+    return f"this engine does not implement {', '.join(refused)}; acting on nothing"
+
+
+def render_unit_decision(decision: UnitDecision) -> str:
+    return (
+        f"{decision.tier}: {decision.unit} {decision.kind.value} "
+        f"at gate {decision.gate}: {decision.detail}"
+    )
+
+
+def render_tier_decision(decision: TierDecision) -> str:
+    stale = f" [stale: {' '.join(decision.stale_units)}]" if decision.stale_units else ""
+    waived = " [clock gates waived]" if decision.waived else ""
+    return f"{decision.tier}: staleness {decision.kind.value}: {decision.detail}{stale}{waived}"
+
+
+def _journal_due(
+    kind: StrEnum, quiet: frozenset, quiet_logged: Mapping[str, float], now: float
+) -> tuple[bool, Mapping[str, float]]:
+    """Whether *kind* is journaled this tick, and the quiet-log epochs after the decision."""
+    if kind not in quiet:
+        return True, quiet_logged
+    if kind not in _BUCKETED:
+        return False, quiet_logged
+    last = quiet_logged.get(kind.value)
+    if last is not None and now - last < SKIP_LOG_INTERVAL_SECS:
+        return False, quiet_logged
+    return True, {**quiet_logged, kind.value: now}
+
+
+def _units_of(spec: TierSpec) -> tuple[str, ...]:
+    if isinstance(spec.units, StaticUnits):
+        return spec.units.units
+    return (spec.units.glob,)
+
+
+class Verdict(StrEnum):
+    HEALTHY = "healthy"
+    WEDGED = "wedged"
+    PORT_DOWN = "port-down"
+
+
+def probe_verdict(probe: PortAndHttp, host: Host) -> Verdict:
+    """Port down short-circuits before the HTTP fetch; a port probe that cannot run counts as up."""
+    if host.port_listening(probe.port) is False:
+        return Verdict.PORT_DOWN
+    if host.http_status(probe.url, probe.timeout_secs) is None:
+        return Verdict.WEDGED
+    return Verdict.HEALTHY
+
+
+def _http_probe(policy: LivenessPolicy) -> PortAndHttp:
+    probe = policy.probe
+    if not isinstance(probe, PortAndHttp):
+        raise TypeError(f"unsupported probe {type(probe).__name__}")
+    return probe
+
+
+def _instance_of(show: UnitShow | None) -> int | None:
+    return (show.integer(_START_MONOTONIC) or None) if show is not None else None
+
+
+def _continued_streak(streak: Streak, prior: UnitState, instance: int | None, now: float) -> int:
+    if prior.streak <= 0 or prior.streak_updated is None:
+        return 1
+    if instance is not None and prior.streak_instance != instance:
+        return 1
+    if streak.max_age_secs > 0 and now - prior.streak_updated > streak.max_age_secs:
+        return 1
+    return prior.streak + 1
+
+
+def _cleared(state: UnitState) -> UnitState:
+    return replace(state, streak=0, streak_instance=None, streak_updated=None)
+
+
+def _elapsed_in_startup_grace(show: UnitShow | None, spec: TierSpec, host: Host) -> float | None:
+    """Seconds since the unit's instance started, while that is inside the tier's startup grace; else None."""
+    started = show.monotonic_secs(_START_MONOTONIC) if show is not None else None
+    if started is None:
+        return None
+    elapsed = max(0.0, host.monotonic() - started)
+    return elapsed if elapsed < spec.startup_grace_secs else None
+
+
+@dataclass(frozen=True)
+class _ClockHold:
+    age_secs: float
+    remaining_secs: float
+
+
+def _clock_hold(window_secs: int, stamped: float | None, now: float) -> _ClockHold | None:
+    """How old a clock stamped at *stamped* is and how long it still holds a *window_secs* window; None once it does not."""
+    if stamped is None:
+        return None
+    remaining = min_interval_remaining_secs(window_secs, lambda: stamped, now=now)
+    return _ClockHold(now - stamped, remaining) if remaining > 0 else None
+
+
+@dataclass(frozen=True)
+class _UnitResult:
+    decision: UnitDecision
+    state: UnitState
+    revive_attempted: bool
+
+
+class _UnitCheck:
+    """One unit's liveness evaluation: the gate it reaches, the state it leaves behind, and whether it revived."""
+
+    def __init__(
+        self, spec: TierSpec, policy: LivenessPolicy, host: Host, unit: str, prior: UnitState,
+        now: float, lease: _LeaseOnce,
+    ) -> None:
+        self.spec, self.policy, self.host, self.unit = spec, policy, host, unit
+        self.state, self.now, self.lease = prior, now, lease
+        self.gate = Gate.ENABLED
+        self.revive_attempted = False
+
+    def decision(self, kind: UnitOutcome, detail: str) -> UnitDecision:
+        return UnitDecision(self.spec.name, self.unit, kind, self.gate, detail)
+
+    def run(self) -> _UnitResult:
+        try:
+            decision = self._gates()
+        except Exception as exc:
+            decision = self.decision(UnitOutcome.ERROR, _exception_text(exc))
+        return _UnitResult(decision, self.state, self.revive_attempted)
+
+    def _gates(self) -> UnitDecision:
+        if not self.host.systemd.is_enabled(self.unit):
+            return self.decision(UnitOutcome.SKIPPED_DISABLED, "unit is not enabled")
+        self.gate = Gate.STARTUP_GRACE
+        show = self.host.systemd.show(self.unit, _START_MONOTONIC)
+        elapsed = _elapsed_in_startup_grace(show, self.spec, self.host)
+        if elapsed is not None:
+            self.state = _cleared(self.state)
+            return self.decision(
+                UnitOutcome.IN_GRACE,
+                f"started {elapsed:.0f}s ago, inside the {self.spec.startup_grace_secs}s "
+                "startup grace; not probed",
+            )
+        self.gate = Gate.LEASE
+        leased = self._leased()
+        if leased is not None:
+            return leased
+        self.gate = Gate.PROBE
+        verdict = probe_verdict(_http_probe(self.policy), self.host)
+        if verdict is Verdict.HEALTHY:
+            self.state = _cleared(self.state)
+            return self.decision(UnitOutcome.HEALTHY, "probe answered")
+        return self._unhealthy(verdict, _instance_of(show))
+
+    def _leased(self) -> UnitDecision | None:
+        reading = self.lease.reading()
+        if reading is None or not reading.held or reading.lease is None:
+            return None
+        if self.unit not in reading.lease.current_units:
+            return None
+        return self.decision(
+            UnitOutcome.LEASED,
+            f"an in-flight restart holds the {reading.lease.tier.value} lease "
+            f"({reading.state.value}: {describe(reading.lease, now=self.now)}) and is "
+            "restarting this unit; not probed",
+        )
+
+    def _unhealthy(self, verdict: Verdict, instance: int | None) -> UnitDecision:
+        self.gate = Gate.STREAK
+        threshold = self.policy.streak.threshold
+        count = _continued_streak(self.policy.streak, self.state, instance, self.now)
+        self.state = replace(
+            self.state, streak=count, streak_instance=instance, streak_updated=self.now
+        )
+        observed = f"verdict {verdict.value}, streak {count}/{threshold}"
+        if count < threshold:
+            return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
+        self.gate = Gate.REVIVE_CAP
+        cap = self.policy.revive_cap
+        if cap is not None:
+            hold = _clock_hold(cap.min_interval_secs, self.state.last_revive, self.now)
+            if hold is not None:
+                return self.decision(
+                    UnitOutcome.CAPPED,
+                    f"{observed}; revives are capped to one per {cap.min_interval_secs}s, "
+                    f"{hold.remaining_secs:.0f}s remain",
+                )
+        self.gate = Gate.REVIVE
+        revive = self.policy.revive
+        try:
+            outcome = self.host.systemd.revive(
+                self.unit, no_block=revive.no_block, reset_socket=revive.reset_socket
+            )
+        finally:
+            self.state = replace(_cleared(self.state), last_revive=self.now)
+            self.revive_attempted = True
+        return self.decision(UnitOutcome.REVIVED, f"{observed}; {outcome.describe()}")
+
+
+class _LeaseOnce:
+    """The tier's lease, read at most once per pass and only when a gate asks."""
+
+    def __init__(self, spec: TierSpec, host: Host) -> None:
+        self._spec, self._host = spec, host
+        self._read = False
+        self._reading: LeaseReading | None = None
+
+    def reading(self) -> LeaseReading | None:
+        if self._spec.lease_tier is None:
+            return None
+        if not self._read:
+            self._reading = self._host.lease_reading(self._spec.lease_tier)
+            self._read = True
+        return self._reading
+
+
+def _exception_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _tier_wide_errors(
+    spec: TierSpec, host: Host, gate: Gate, detail: str
+) -> tuple[UnitDecision, ...]:
+    errors = tuple(
+        UnitDecision(spec.name, unit, UnitOutcome.ERROR, gate, detail) for unit in _units_of(spec)
+    )
+    for error in errors:
+        host.log(render_unit_decision(error))
+    return errors
+
+
+def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
+    """Probe each unit and revive one whose streak reached its threshold, outside its cap.
+
+    Gate order per unit: enabled, startup grace (resets the streak), the held
+    lease's current units, probe, streak, revive cap, revive. The cap clock is
+    recorded and the streak consumed even when the revive raises. A state read
+    that raises is an error at gate state for every unit and acts on nothing.
+    """
+    policy = spec.liveness
+    if policy is None:
+        return ()
+    refused = unsupported(spec)
+    if refused:
+        return _tier_wide_errors(spec, host, Gate.SPEC, _refusal_detail(refused))
+    try:
+        state = host.read_state(spec)
+        now = host.now()
+    except Exception as exc:
+        return _tier_wide_errors(
+            spec, host, Gate.STATE, f"{_exception_text(exc)}; acting on nothing"
+        )
+    lease = _LeaseOnce(spec, host)
+    units = dict(state.units)
+    decisions: list[UnitDecision] = []
+    revived: list[str] = []
+    for unit in _units_of(spec):
+        result = _UnitCheck(spec, policy, host, unit, units.get(unit, UnitState()), now, lease).run()
+        due, quiet_logged = _journal_due(
+            result.decision.kind, QUIET_OUTCOMES, result.state.quiet_logged, now
+        )
+        _keep(units, unit, replace(result.state, quiet_logged=quiet_logged))
+        if due:
+            host.log(render_unit_decision(result.decision))
+        if result.revive_attempted:
+            revived.append(unit)
+        decisions.append(result.decision)
+    if not _persisted(spec, host, state, replace(state, units=units)):
+        for unit in revived:
+            host.log(
+                f"{spec.name}: {unit} revive cap is unarmed: its state file "
+                f"({spec.state_file.relpath}) could not be written, so the next failing "
+                "checks can revive it again at once"
+            )
+    return tuple(decisions)
+
+
+def _keep(units: dict[str, UnitState], unit: str, state: UnitState) -> None:
+    if state == UnitState():
+        units.pop(unit, None)
+    else:
+        units[unit] = state
+
+
+def _persisted(spec: TierSpec, host: Host, before: TierState, after: TierState) -> bool:
+    """Whether the state file holds *after*: an unchanged state needs no write, and a raising write failed."""
+    if after == before:
+        return True
+    try:
+        return host.write_state(spec, after)
+    except Exception as exc:
+        host.warning(
+            f"{spec.name}: writing its state file ({spec.state_file.relpath}) raised "
+            f"{_exception_text(exc)}"
+        )
+        return False
+
+
+def _age(epoch: float, now: float) -> str:
+    return f"{now - epoch:.0f}s"
+
+
+@dataclass(frozen=True)
+class _StalenessResult:
+    decision: TierDecision
+    state: TierState
+    page_attempted: bool
+
+
+class _StalenessCheck:
+    """One tier's staleness evaluation: the gate it reaches, the state it leaves behind, and whether it paged."""
+
+    def __init__(
+        self, spec: TierSpec, policy: StalenessPolicy, host: Host, prior: TierState, now: float
+    ) -> None:
+        self.spec, self.policy, self.host = spec, policy, host
+        self.state, self.now = prior, now
+        self.gate = Gate.LEASE_OVERRUN
+        self.page_attempted = False
+
+    def decision(
+        self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
+    ) -> TierDecision:
+        return TierDecision(self.spec.name, kind, stale_units, False, detail)
+
+    def run(self) -> _StalenessResult:
+        try:
+            decision = self._gates()
+        except Exception as exc:
+            decision = self.decision(
+                StalenessOutcome.ERROR, f"at gate {self.gate}: {_exception_text(exc)}"
+            )
+        return _StalenessResult(decision, self.state, self.page_attempted)
+
+    def _lease(self) -> LeaseReading | None:
+        tier = self.spec.lease_tier
+        return None if tier is None else self.host.lease_reading(tier)
+
+    def _gates(self) -> TierDecision:
+        reading = self._lease()
+        if reading is not None and reading.state is LeaseState.OVERRUN:
+            self._page_overrun(reading)
+        self.gate = Gate.MIN_INTERVAL
+        clock_decision = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
+        if clock_decision is not None:
+            return clock_decision
+        self.gate = Gate.LEASE
+        if reading is not None and reading.held:
+            return self.decision(
+                StalenessOutcome.LEASED,
+                f"a restart is in flight ({self._holder(reading)}); not redeploying",
+            )
+        self.gate = Gate.COMMIT
+        commit = self.host.newest_commit_epoch(self.policy.watched_paths)
+        if commit is None:
+            return self.decision(
+                StalenessOutcome.NO_COMMIT, "no commit touches the watched paths"
+            )
+        if self.now - commit < self.policy.head_start_secs:
+            return self.decision(
+                StalenessOutcome.HEAD_START,
+                f"newest watched commit {commit} is {_age(commit, self.now)} old, inside the "
+                f"{self.policy.head_start_secs}s commit grace",
+            )
+        self.gate = Gate.UNITS
+        stale = self._stale_units(commit)
+        if not stale:
+            return self.decision(
+                StalenessOutcome.FRESH, f"no enabled unit started before commit {commit}"
+            )
+        self.gate = Gate.RECHECK
+        names = tuple(unit for unit, _start in stale)
+        held = self._recheck(names)
+        if held is not None:
+            return held
+        self.gate = Gate.DELEGATE
+        return self._delegate(stale, commit)
+
+    def _holder(self, reading: LeaseReading) -> str:
+        return f"lease {reading.state.value}: {describe(reading.lease, now=self.now)}"
+
+    def _deploy_clock_gates(self, last_deploy: float | None) -> TierDecision | None:
+        policy = self.policy
+        hold = _clock_hold(policy.min_interval_secs, last_deploy, self.now)
+        if hold is not None:
+            return self.decision(
+                StalenessOutcome.MIN_INTERVAL,
+                f"deploy clock {hold.age_secs:.0f}s old, inside the "
+                f"{policy.min_interval_secs}s min interval; {hold.remaining_secs:.0f}s remain",
+            )
+        self.gate = Gate.HEAD_START
+        hold = _clock_hold(policy.min_interval_secs + policy.head_start_secs, last_deploy, self.now)
+        if hold is not None:
+            return self.decision(
+                StalenessOutcome.HEAD_START,
+                f"deploy clock {hold.age_secs:.0f}s old, inside the "
+                f"{policy.min_interval_secs}s min interval plus the {policy.head_start_secs}s "
+                f"head start; {hold.remaining_secs:.0f}s remain",
+            )
+        return None
+
+    def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
+        prop = self.policy.start_property.value
+        stale: list[tuple[str, int]] = []
+        for unit in _units_of(self.spec):
+            if not self.host.systemd.is_enabled(unit):
+                continue
+            show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
+            if show is None or _elapsed_in_startup_grace(show, self.spec, self.host) is not None:
+                continue
+            start = show.epoch(prop)
+            if start is not None and start < commit:
+                stale.append((unit, start))
+        return tuple(stale)
+
+    def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
+        now = self.host.now()
+        hold = _clock_hold(self.policy.min_interval_secs, self.host.read_clock(self.policy.clock), now)
+        if hold is not None:
+            return self.decision(
+                StalenessOutcome.RECHECK_HELD,
+                f"the deploy clock was stamped while this pass probed units: "
+                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s "
+                "min interval",
+                stale_units,
+            )
+        reading = self._lease()
+        if reading is not None and reading.held:
+            return self.decision(
+                StalenessOutcome.RECHECK_HELD,
+                f"a restart took the lease while this pass probed units ({self._holder(reading)})",
+                stale_units,
+            )
+        return None
+
+    def _delegate(self, stale: tuple[tuple[str, int], ...], commit: int) -> TierDecision:
+        redeploy = self.policy.redeploy
+        prop = self.policy.start_property.value
+        evidence = "; ".join(
+            f"{unit} {prop} {start} precedes the newest watched commit {commit}"
+            for unit, start in stale
+        )
+        names = tuple(unit for unit, _start in stale)
+        outcome = self.host.systemd.register_transient(
+            redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
+        )
+        if outcome.registration is Registration.FAILED:
+            return self.decision(
+                StalenessOutcome.DELEGATE_FAILED,
+                f"{evidence}; registering {redeploy.transient_unit} failed: {outcome.detail}",
+                names,
+            )
+        if outcome.registration is Registration.ALREADY_RUNNING:
+            registered = f"{redeploy.transient_unit} is already in flight; this tick's registration is a no-op"
+        else:
+            banner = f": {outcome.detail}" if outcome.detail else ""
+            registered = f"registered {redeploy.transient_unit}{banner}"
+        return self.decision(StalenessOutcome.DELEGATED, f"{evidence}; {registered}", names)
+
+    def _page_overrun(self, reading: LeaseReading) -> None:
+        sentinel = f"{self.spec.name}-lease-overrun"
+        last = self.state.last_page.get(sentinel)
+        if last is not None and self.now - last < LEASE_OVERRUN_PAGE_INTERVAL_SECS:
+            return
+        self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
+        self.page_attempted = True
+        holder = describe(reading.lease, now=self.now)
+        filed = self.host.file_page(
+            Page(
+                sentinel=sentinel,
+                severity="critical",
+                category="infra_issue",
+                agent_role=LEASE_OVERRUN_AGENT_ROLE,
+                summary=f"the {self.spec.name} restart sweep has held its lease past the tier's max age",
+                detail=(
+                    f"The {self.spec.name} sweep lock is still held and its lease is past the "
+                    f"tier's max age ({holder}). Every reader keeps treating the tier as in "
+                    f"flight, so no {self.spec.name} staleness redeploy runs until the holder "
+                    "exits. OPERATIONS.md section 8, 'Fleet redeploy & watchdog', says how to "
+                    "read the lease."
+                ),
+            )
+        )
+        verdict = "filed" if filed else "NOT filed"
+        self.host.log(
+            f"{self.spec.name}: lease overrun page {sentinel} {verdict} "
+            f"(lease {reading.state.value}: {holder}); next attempt in at most "
+            f"{LEASE_OVERRUN_PAGE_INTERVAL_SECS}s"
+        )
+
+
+def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
+    """Redeploy the tier once when an enabled unit started before the newest watched commit.
+
+    Gate order: lease overrun page (the pass continues), min interval on the
+    tier clock, head start, held lease, newest commit and its grace, per-unit
+    enabled / startup grace / start property, then a re-check of the min
+    interval and the lease immediately before the one registration. A state
+    read that raises is an error at gate state and acts on nothing.
+    """
+    policy = spec.staleness
+    if policy is None:
+        return TierDecision(spec.name, StalenessOutcome.FRESH, (), False, "no staleness policy")
+    refused = unsupported(spec)
+    if refused:
+        refusal = TierDecision(
+            spec.name, StalenessOutcome.ERROR, (), False, _refusal_detail(refused)
+        )
+        host.log(render_tier_decision(refusal))
+        return refusal
+    try:
+        state = host.read_state(spec)
+        now = host.now()
+    except Exception as exc:
+        failed = TierDecision(
+            spec.name, StalenessOutcome.ERROR, (), False,
+            f"at gate {Gate.STATE}: {_exception_text(exc)}; acting on nothing",
+        )
+        host.log(render_tier_decision(failed))
+        return failed
+    result = _StalenessCheck(spec, policy, host, state, now).run()
+    due, quiet_logged = _journal_due(
+        result.decision.kind, QUIET_STALENESS, result.state.quiet_logged, now
+    )
+    if due:
+        host.log(render_tier_decision(result.decision))
+    persisted = _persisted(spec, host, state, replace(result.state, quiet_logged=quiet_logged))
+    if result.page_attempted and not persisted:
+        host.log(
+            f"{spec.name}: lease overrun page spacing is unarmed: its state file "
+            f"({spec.state_file.relpath}) could not be written, so the next tick can page "
+            "again at once"
+        )
+    return result.decision
+
+
+_T = TypeVar("_T")
+_UNKNOWN = "unknown"
+
+
+def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
+    try:
+        return read()
+    except Exception as exc:
+        host.warning(f"report: could not read {label} ({_exception_text(exc)}); showing unknown")
+        return None
+
+
+def _hours(epoch: float | None, now: float) -> str:
+    return _UNKNOWN if epoch is None else f"{(now - epoch) / 3600:.1f}h"
+
+
+def _probe_label(probe: Probe) -> str:
+    if isinstance(probe, PortAndHttp):
+        return f"port {probe.port} + {urlsplit(probe.url).path}"
+    return type(probe).__name__
+
+
+def _streak_label(state: TierState | None, unit: str, streak: Streak) -> str:
+    if state is None:
+        return _UNKNOWN
+    count = state.units.get(unit, UnitState()).streak
+    return f"{count}/{streak.threshold}" if count > 0 else "none"
+
+
+def _revive_age(state: TierState | None, unit: str, now: float) -> str:
+    if state is None:
+        return _UNKNOWN
+    return _hours(state.units.get(unit, UnitState()).last_revive, now)
+
+
+def _raw_staleness(
+    host: Host, unit: str, policy: StalenessPolicy | None, commit: int | None
+) -> str:
+    if policy is None or commit is None:
+        return _UNKNOWN
+    prop = policy.start_property.value
+
+    def start_epoch() -> int | None:
+        show = host.systemd.show(unit, prop)
+        return None if show is None else show.epoch(prop)
+
+    start = _guarded(host, f"{unit}'s {prop}", start_epoch)
+    if start is None:
+        return _UNKNOWN
+    return "stale" if start < commit else "fresh"
+
+
+def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO) -> bool:
+    now = host.now()
+    staleness = spec.staleness
+    state = _guarded(host, f"the {spec.name} state", lambda: host.read_state(spec))
+    deploy = commit = None
+    if staleness is not None:
+        deploy = _guarded(
+            host, f"the {spec.name} deploy clock", lambda: host.read_clock(staleness.clock)
+        )
+        commit = _guarded(
+            host,
+            f"the {spec.name} newest watched commit",
+            lambda: host.newest_commit_epoch(staleness.watched_paths),
+        )
+    any_stale = False
+    for unit in _units_of(spec):
+        verdict = _guarded(
+            host, f"{unit}'s probe", lambda: probe_verdict(_http_probe(policy), host)
+        )
+        raw = _raw_staleness(host, unit, staleness, commit)
+        any_stale = any_stale or raw == "stale"
+        print(
+            f"{spec.name}: {unit} liveness ({_probe_label(policy.probe)}): "
+            f"{_UNKNOWN if verdict is None else verdict.value} "
+            f"| streak: {_streak_label(state, unit, policy.streak)} "
+            f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
+            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {raw}",
+            file=out,
+        )
+    return any_stale
+
+
+def report(specs: Sequence[TierSpec], host: Host, out: TextIO) -> int:
+    """Print one line per supervised unit; 1 when any unit's raw staleness verdict is stale, else 0.
+
+    Read-only: only Host's read methods are called. The staleness verdict is
+    the start property against the newest watched commit, with no gate
+    applied.
+    """
+    stale = [
+        _report_tier(spec, spec.liveness, host, out) for spec in specs if spec.liveness is not None
+    ]
+    return 1 if any(stale) else 0

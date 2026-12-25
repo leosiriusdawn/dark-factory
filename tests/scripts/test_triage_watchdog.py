@@ -18,9 +18,11 @@ import stat
 import subprocess
 import time
 import types
+import urllib.request
 
 import _triage_watchdog as triage
 import pytest
+from fake_watchdog_host import FakeHost, offline_urlopen
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_rollout_status import (
     UNVERSIONED_WITNESSES,
@@ -453,12 +455,7 @@ def test_print_triage_status_with_no_watch_recorded_says_so(tmp_path, capsys):
 # (g) wiring into orchestrator-watchdog.py
 # ---------------------------------------------------------------------------
 
-TIMER_PASSES = (
-    "main",
-    "fused_memory_liveness_pass",
-    "staleness_pass",
-    "fused_memory_staleness_pass",
-)
+TIMER_PASSES = ("main", "staleness_pass")
 
 
 def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
@@ -475,7 +472,7 @@ def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
 
     monkeypatch.setattr(wdog, "triage_watchdog_pass", record)
 
-    assert wdog._cli([]) == 0
+    assert wdog._cli([], host=FakeHost()) == 0
 
     assert calls == [*TIMER_PASSES, "unit_parity_pass", "triage_watchdog_pass"]
     assert triage_calls == [((wdog.REPO_DIR, wdog.log), {"uv_bin": wdog.watchdog_uv_bin()})]
@@ -486,7 +483,7 @@ def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatc
     wdog = _load_watchdog()
     order: list[str] = []
     monkeypatch.setattr(wdog, "report", lambda: report_rc)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: order.append("print_unit_parity"))
     row_args: list[tuple[object, ...]] = []
 
@@ -499,7 +496,7 @@ def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatc
         wdog, "triage_watchdog_pass", lambda *_a, **_k: pytest.fail("the triage pass must not run under --report"),
     )
 
-    assert wdog._cli(["--report"]) == report_rc
+    assert wdog._cli(["--report"], host=FakeHost()) == report_rc
     assert order == ["print_unit_parity", "print_triage_status"]
     assert row_args == [(wdog.REPO_DIR, wdog.log)]
 

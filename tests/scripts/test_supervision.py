@@ -1,0 +1,1102 @@
+"""scripts/_supervision.py's passes, driven through tests/scripts/fake_watchdog_host.py's FakeHost.
+
+Each test builds its own fm-like TierSpec, so these pin the engine's behaviour
+rather than the watchdog's fm row (which tests/scripts/test_orchestrator_watchdog.py
+pins). Boundary rows 15, 15b and 16 of
+plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md.
+"""
+from __future__ import annotations
+
+import dataclasses
+import io
+
+import pytest
+from _supervision import (
+    SKIP_LOG_INTERVAL_SECS,
+    CrashLoopPolicy,
+    Gate,
+    HttpOk,
+    InstalledSockets,
+    LivenessPolicy,
+    Page,
+    PortAndActiveState,
+    PortAndHttp,
+    Probe,
+    Redeploy,
+    RemovalWaiver,
+    Revive,
+    ReviveCap,
+    StalenessOutcome,
+    StalenessPolicy,
+    StartProperty,
+    StaticUnits,
+    StormEscape,
+    Streak,
+    TierDecision,
+    TierSpec,
+    TierState,
+    UnitDecision,
+    UnitOutcome,
+    UnitState,
+    liveness_pass,
+    report,
+    staleness_pass,
+)
+from _systemd import Phase, Registration, ReviveOutcome
+from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
+from shared.fleet_coordination import (
+    FM_DEPLOY_CLOCK,
+    SUPERVISION_STATE,
+    WATCH_CLOSURE,
+    LeaseState,
+    Tier,
+    describe,
+)
+
+pytestmark = pytest.mark.whole_tree_guard
+
+TIER = "fused-memory"
+FM_UNIT = "fused-memory.service"
+ALIVE = "http://127.0.0.1:8002/alive"
+PORT = 8002
+TICK_SECS = 60
+FM_PROBE = PortAndHttp(ALIVE, 15)
+FM_STREAK = Streak(3, 300)
+FM_CAP = ReviveCap(3600)
+FM_REVIVE = Revive(no_block=True, reset_socket=True)
+INSTANT = Streak(1, 300)
+
+
+def liveness_spec(
+    *,
+    units: tuple[str, ...] = (FM_UNIT,),
+    probe: Probe = FM_PROBE,
+    streak: Streak = FM_STREAK,
+    cap: ReviveCap = FM_CAP,
+    revive: Revive = FM_REVIVE,
+    storm_escape: StormEscape | None = None,
+    crash_loop: CrashLoopPolicy | None = None,
+    startup_grace_secs: int = 120,
+) -> TierSpec:
+    return TierSpec(
+        name=TIER,
+        units=StaticUnits(units),
+        startup_grace_secs=startup_grace_secs,
+        state_file=SUPERVISION_STATE[TIER],
+        lease_tier=Tier.FUSED_MEMORY,
+        liveness=LivenessPolicy(
+            probe=probe,
+            streak=streak,
+            revive=revive,
+            revive_cap=cap,
+            storm_escape=storm_escape,
+            crash_loop=crash_loop,
+        ),
+        staleness=None,
+    )
+
+
+def running_host(*units: str) -> FakeHost:
+    host = FakeHost()
+    for unit in units or (FM_UNIT,):
+        host.start_unit(unit, ago_secs=3600)
+    return host
+
+
+def wedge(host: FakeHost) -> None:
+    host.statuses[ALIVE] = None
+
+
+def tick(spec: TierSpec, host: FakeHost) -> UnitDecision:
+    (decision,) = liveness_pass(spec, host)
+    host.advance(TICK_SECS)
+    return decision
+
+
+def unit_state(host: FakeHost, unit: str = FM_UNIT) -> UnitState:
+    return host.states[TIER].units[unit]
+
+
+class TestDeadUnitStreakRow15:
+    def test_two_unhealthy_checks_do_not_revive_and_the_third_revives_once(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+
+        first, second = tick(spec, host), tick(spec, host)
+        revive_epoch = host.now()
+        third = tick(spec, host)
+
+        assert [first.kind, second.kind] == [UnitOutcome.STREAK_PENDING] * 2
+        assert third.kind is UnitOutcome.REVIVED
+        assert host.systemd.revives == [(FM_UNIT, True, True)]
+        assert unit_state(host).last_revive == revive_epoch
+
+    def test_mixed_non_healthy_verdicts_share_one_streak(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.listening[PORT] = Answers(False, True, False)
+        host.statuses[ALIVE] = None
+
+        decisions = [tick(spec, host) for _ in range(3)]
+
+        assert ["port-down" in d.detail for d in decisions] == [True, False, True]
+        assert decisions[-1].kind is UnitOutcome.REVIVED
+
+    def test_spec_revive_flags_reach_systemd(self) -> None:
+        spec = liveness_spec(revive=Revive(no_block=False, reset_socket=False))
+        host = running_host()
+        wedge(host)
+
+        for _ in range(3):
+            tick(spec, host)
+
+        assert host.systemd.revives == [(FM_UNIT, False, False)]
+
+    def test_inside_the_cap_the_revive_is_withheld_and_the_streak_kept(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        for _ in range(3):
+            tick(spec, host)
+        first_revive = unit_state(host).last_revive
+        assert first_revive is not None
+
+        decisions = []
+        while host.now() < first_revive + 3600:
+            decisions.append(tick(spec, host))
+        after_cap = tick(spec, host)
+
+        assert [d.kind for d in decisions[:2]] == [UnitOutcome.STREAK_PENDING] * 2
+        assert {d.kind for d in decisions[2:]} == {UnitOutcome.CAPPED}
+        assert len(host.systemd.revives) == 2
+        assert after_cap.kind is UnitOutcome.REVIVED
+        assert f"{len(decisions) + 1}/3" in after_cap.detail
+
+    def test_a_healthy_check_clears_the_streak(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+
+        host.statuses[ALIVE] = 200
+        healthy = tick(spec, host)
+        wedge(host)
+        after = tick(spec, host)
+
+        assert healthy.kind is UnitOutcome.HEALTHY
+        assert after.kind is UnitOutcome.STREAK_PENDING
+        assert "1/3" in after.detail
+        assert host.systemd.revives == []
+
+    def test_a_new_instance_expires_the_prior_streak(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+
+        host.start_unit(FM_UNIT, ago_secs=600)
+        after = tick(spec, host)
+
+        assert after.kind is UnitOutcome.STREAK_PENDING
+        assert "1/3" in after.detail
+        assert host.systemd.revives == []
+
+    def test_a_gap_longer_than_max_age_restarts_the_count(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+
+        host.advance(301)
+        after = tick(spec, host)
+
+        assert "1/3" in after.detail
+        assert host.systemd.revives == []
+
+    def test_a_gap_of_exactly_max_age_keeps_the_count(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        tick(spec, host)
+        host.advance(300 - TICK_SECS)
+        after = tick(spec, host)
+
+        assert "2/3" in after.detail
+
+    def test_max_age_zero_disables_the_gap_expiry(self) -> None:
+        spec, host = liveness_spec(streak=Streak(3, 0)), running_host()
+        wedge(host)
+        tick(spec, host)
+        host.advance(100_000)
+        tick(spec, host)
+        host.advance(100_000)
+        third = tick(spec, host)
+
+        assert third.kind is UnitOutcome.REVIVED
+
+    def test_max_age_zero_keeps_the_instance_boundary(self) -> None:
+        spec, host = liveness_spec(streak=Streak(3, 0)), running_host()
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+
+        host.start_unit(FM_UNIT, ago_secs=600)
+        after = tick(spec, host)
+
+        assert "1/3" in after.detail
+
+    def test_an_unknown_instance_leaves_only_the_gap_expiry(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        del host.systemd.props[FM_UNIT]["ExecMainStartTimestampMonotonic"]
+        wedge(host)
+
+        decisions = [tick(spec, host) for _ in range(3)]
+
+        assert decisions[-1].kind is UnitOutcome.REVIVED
+
+    def test_a_raising_revive_still_records_the_cap_and_consumes_the_streak(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.systemd.revive_result = RuntimeError("systemctl exploded")
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+        revive_epoch = host.now()
+
+        failed = tick(spec, host)
+        later = [tick(spec, host) for _ in range(5)]
+
+        assert failed.kind is UnitOutcome.ERROR
+        assert failed.gate is Gate.REVIVE
+        assert "systemctl exploded" in failed.detail
+        assert unit_state(host).last_revive == revive_epoch
+        assert [d.kind for d in later[:2]] == [UnitOutcome.STREAK_PENDING] * 2
+        assert {d.kind for d in later[2:]} == {UnitOutcome.CAPPED}
+        assert len(host.systemd.revives) == 1
+
+    def test_revive_cap_zero_disables_the_cap(self) -> None:
+        spec, host = liveness_spec(cap=ReviveCap(0)), running_host()
+        wedge(host)
+
+        decisions = [tick(spec, host) for _ in range(6)]
+
+        assert [d.kind for d in decisions].count(UnitOutcome.REVIVED) == 2
+
+    def test_streak_threshold_below_one_is_refused_naming_the_value(self) -> None:
+        with pytest.raises(ValueError, match="0"):
+            Streak(0, 300)
+
+
+class TestProbeVerdicts:
+    def test_port_down_is_port_down_without_an_http_fetch(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.listening[PORT] = False
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.STREAK_PENDING
+        assert "port-down" in decision.detail
+        assert host.called("http_status") == []
+
+    def test_an_http_503_is_healthy(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.statuses[ALIVE] = 503
+
+        assert tick(spec, host).kind is UnitOutcome.HEALTHY
+
+    def test_no_http_response_is_wedged(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert "wedged" in decision.detail
+        assert host.called("http_status") == [(ALIVE, 15)]
+
+    def test_a_port_probe_that_cannot_run_counts_as_up(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.listening[PORT] = None
+
+        assert tick(spec, host).kind is UnitOutcome.HEALTHY
+        assert host.called("http_status") == [(ALIVE, 15)]
+
+    def test_the_probe_port_comes_from_the_url(self) -> None:
+        assert PortAndHttp("http://127.0.0.1:8123/alive", 5).port == 8123
+
+
+class TestLivenessGates:
+    def test_a_disabled_unit_is_skipped_without_a_probe_or_state_change(self) -> None:
+        spec = liveness_spec()
+        host = FakeHost()
+        host.start_unit(FM_UNIT, ago_secs=3600, enabled=False)
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.SKIPPED_DISABLED
+        assert host.called("port_listening") == host.called("http_status") == []
+        assert host.called("write_state") == []
+
+    def test_inside_startup_grace_there_is_no_probe_and_the_streak_resets(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+        tick(spec, host)
+        tick(spec, host)
+        host.start_unit(FM_UNIT, ago_secs=30)
+        probes_before = len(host.called("port_listening"))
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.IN_GRACE
+        assert len(host.called("port_listening")) == probes_before
+        assert unit_state(host).streak == 0
+
+    @pytest.mark.parametrize("state", [LeaseState.LIVE, LeaseState.OVERRUN])
+    def test_a_unit_in_a_held_leases_current_units_is_not_revived(
+        self, state: LeaseState
+    ) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(FM_UNIT, state=state, started_ts=host.now())
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.LEASED
+        assert host.systemd.revives == []
+
+    def test_a_unit_outside_the_held_leases_current_units_is_revived(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease("other.service", started_ts=host.now())
+        wedge(host)
+
+        assert tick(spec, host).kind is UnitOutcome.REVIVED
+
+    def test_a_lease_that_is_not_held_does_not_skip(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        reading = held_lease(FM_UNIT, state=LeaseState.HOLDER_GONE)
+        host.leases[Tier.FUSED_MEMORY] = reading._replace(held=False)
+        wedge(host)
+
+        assert tick(spec, host).kind is UnitOutcome.REVIVED
+
+
+class TestIsolationAndRefusal:
+    def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
+        spec = liveness_spec(units=("a.service", "b.service"))
+        host = running_host("a.service", "b.service")
+        host.systemd.failing_units["a.service"] = RuntimeError("show broke")
+
+        first, second = liveness_pass(spec, host)
+
+        assert first == UnitDecision(
+            TIER, "a.service", UnitOutcome.ERROR, Gate.ENABLED, first.detail
+        )
+        assert "show broke" in first.detail
+        assert second.unit == "b.service"
+        assert second.kind is UnitOutcome.HEALTHY
+
+    @pytest.mark.parametrize(
+        ("element", "spec"),
+        [
+            (
+                "StormEscape",
+                liveness_spec(
+                    streak=INSTANT,
+                    storm_escape=StormEscape(3, 3600, True, "ceiling", "orchestrator-watchdog"),
+                ),
+            ),
+            ("CrashLoopPolicy", liveness_spec(streak=INSTANT, crash_loop=CrashLoopPolicy(5, 1800, "crash-loop-"))),
+            ("PortAndActiveState", liveness_spec(streak=INSTANT, probe=PortAndActiveState())),
+            ("HttpOk", liveness_spec(streak=INSTANT, probe=HttpOk("http://127.0.0.1:8080/health", 5))),
+        ],
+    )
+    def test_a_policy_the_engine_does_not_implement_is_refused(
+        self, element: str, spec: TierSpec
+    ) -> None:
+        host = running_host()
+        wedge(host)
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR
+        assert element in decision.detail
+        assert host.mutating_calls == 0
+        assert host.systemd.revives == []
+        assert len(host.lines) == 1
+
+    def test_an_installed_sockets_unit_source_is_refused(self) -> None:
+        spec = dataclasses.replace(liveness_spec(), units=InstalledSockets("orchestrator-*.socket"))
+        host = running_host()
+
+        decisions = liveness_pass(spec, host)
+
+        assert [d.kind for d in decisions] == [UnitOutcome.ERROR]
+        assert "InstalledSockets" in decisions[0].detail
+        assert host.mutating_calls == 0
+
+    def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
+        spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)
+        host = running_host("a.service", "b.service")
+        host.raising["read_state"] = OverflowError("int too large to convert to float")
+        wedge(host)
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.unit, d.kind, d.gate) for d in decisions] == [
+            ("a.service", UnitOutcome.ERROR, Gate.STATE),
+            ("b.service", UnitOutcome.ERROR, Gate.STATE),
+        ]
+        assert host.mutating_calls == 0
+        assert host.called("http_status") == []
+        assert len(host.lines) == 2
+        assert all("int too large" in line for line in host.lines)
+
+    def test_a_raising_state_write_after_a_revive_is_a_failed_write(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.raising["write_state"] = OSError("disk gone")
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert any(line.startswith("WARNING:") and "disk gone" in line for line in host.lines)
+        assert "revive cap" in host.lines[-1] and "unarmed" in host.lines[-1]
+
+    def test_liveness_never_reads_a_clock_or_delegates(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+
+        for _ in range(8):
+            tick(spec, host)
+
+        assert host.systemd.revives
+        assert host.called("read_clock") == []
+        assert host.called("register_transient") == []
+
+
+class TestLivenessJournalRow15b:
+    def test_a_healthy_tick_writes_no_line_and_no_state(self) -> None:
+        spec, host = liveness_spec(), running_host()
+
+        for _ in range(5):
+            tick(spec, host)
+
+        assert host.lines == []
+        assert host.called("write_state") == []
+
+    def test_a_disabled_unit_writes_no_line(self) -> None:
+        spec = liveness_spec()
+        host = FakeHost()
+        host.start_unit(FM_UNIT, ago_secs=3600, enabled=False)
+
+        tick(spec, host)
+
+        assert host.lines == []
+
+    def test_in_grace_writes_at_most_one_line_per_skip_log_interval(self) -> None:
+        spec = liveness_spec(startup_grace_secs=10 * SKIP_LOG_INTERVAL_SECS)
+        host = FakeHost()
+        host.start_unit(FM_UNIT, ago_secs=0)
+        ticks = 2 * SKIP_LOG_INTERVAL_SECS // TICK_SECS
+
+        decisions = [tick(spec, host) for _ in range(ticks)]
+
+        assert {d.kind for d in decisions} == {UnitOutcome.IN_GRACE}
+        assert len(host.lines) == 2
+        assert all(TIER in line and FM_UNIT in line for line in host.lines)
+
+    def test_each_failing_check_below_the_threshold_writes_one_line(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        wedge(host)
+
+        tick(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and FM_UNIT in line
+        assert "streak" in line and "1/3" in line and "wedged" in line
+
+    def test_a_capped_check_writes_one_line_naming_the_remaining_seconds(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        wedge(host)
+        tick(spec, host)
+        host.lines.clear()
+
+        decision = tick(spec, host)
+
+        (line,) = host.lines
+        assert decision.kind is UnitOutcome.CAPPED
+        assert TIER in line and FM_UNIT in line and "revive-cap" in line
+        assert f"{3600 - TICK_SECS}s remain" in line
+
+    def test_a_lease_skip_writes_one_line_naming_the_holder(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(FM_UNIT, pid=777, started_ts=host.now() - 30)
+
+        tick(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and FM_UNIT in line and "lease" in line
+        assert "pid 777" in line and "age 30s" in line
+
+    def test_a_revive_writes_one_line_carrying_the_revive_outcome(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.systemd.revive_result = lambda unit: ReviveOutcome(
+            unit=unit, timed_out=(Phase.RESTART,), failed=()
+        )
+        wedge(host)
+
+        tick(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and FM_UNIT in line and "revive" in line and "1/1" in line
+        assert "restart timed out; unit state unconfirmed" in line
+
+    def test_an_error_writes_one_line_naming_the_gate(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.raising["http_status"] = OSError("socket gone")
+
+        decision = tick(spec, host)
+
+        (line,) = host.lines
+        assert decision.kind is UnitOutcome.ERROR
+        assert TIER in line and FM_UNIT in line and "probe" in line and "socket gone" in line
+
+    def test_a_failed_state_write_after_a_revive_says_the_cap_is_unarmed(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.write_fails = True
+        wedge(host)
+
+        tick(spec, host)
+
+        assert len(host.lines) == 2
+        assert "revive cap" in host.lines[1] and "unarmed" in host.lines[1]
+        assert TIER in host.lines[1] and FM_UNIT in host.lines[1]
+
+    def test_a_raising_revive_with_a_failed_state_write_still_says_the_cap_is_unarmed(
+        self,
+    ) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.systemd.revive_result = OSError("fork failed")
+        host.write_fails = True
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR and decision.gate is Gate.REVIVE
+        assert "revive cap" in host.lines[-1] and "unarmed" in host.lines[-1]
+
+    def test_a_capped_check_with_a_failed_state_write_says_nothing_about_the_cap(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        wedge(host)
+        tick(spec, host)
+        host.write_fails = True
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.CAPPED
+        assert not any("unarmed" in line for line in host.lines)
+
+    def test_state_is_read_once_and_written_once_per_pass(self) -> None:
+        spec = liveness_spec(units=("a.service", "b.service"))
+        host = running_host("a.service", "b.service")
+        wedge(host)
+
+        liveness_pass(spec, host)
+
+        assert len(host.called("read_state")) == 1
+        assert len(host.called("write_state")) == 1
+
+
+MIN_INTERVAL_SECS = 28800
+HEAD_START_SECS = 1800
+REDEPLOY_UNIT = "fm-staleness-redeploy.service"
+REDEPLOY_ARGV = ("/bin/bash", "-c", "restart-fused-memory.sh --drain && stamp")
+CLOCK_PATH = "/tmp/fm-deploy-clock.json"
+OVERRUN_SENTINEL = "fused-memory-lease-overrun"
+
+
+def staleness_spec() -> TierSpec:
+    return TierSpec(
+        name=TIER,
+        units=StaticUnits((FM_UNIT,)),
+        startup_grace_secs=120,
+        state_file=SUPERVISION_STATE[TIER],
+        lease_tier=Tier.FUSED_MEMORY,
+        liveness=None,
+        staleness=StalenessPolicy(
+            start_property=StartProperty.ACTIVE_ENTER,
+            watched_paths=WATCH_CLOSURE[Tier.FUSED_MEMORY],
+            clock=FM_DEPLOY_CLOCK,
+            min_interval_secs=MIN_INTERVAL_SECS,
+            head_start_secs=HEAD_START_SECS,
+            redeploy=Redeploy(REDEPLOY_UNIT, REDEPLOY_ARGV, {"FM_DEPLOY_CLOCK": CLOCK_PATH}),
+            removal_waiver=None,
+        ),
+    )
+
+
+def stale_host() -> FakeHost:
+    """fused-memory started an hour ago; the newest watched commit landed after it and is past its grace."""
+    host = FakeHost()
+    host.start_unit(FM_UNIT, ago_secs=3600)
+    host.commit_epoch = int(host.now()) - 2000
+    return host
+
+
+def active_enter(host: FakeHost) -> int:
+    return int(host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"].removeprefix("@"))
+
+
+def stale_tick(spec: TierSpec, host: FakeHost) -> TierDecision:
+    decision = staleness_pass(spec, host)
+    host.advance(TICK_SECS)
+    return decision
+
+
+class TestStalenessGatesRow16:
+    def test_a_stale_unit_is_delegated_once_with_the_clock_in_setenv(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.stale_units == (FM_UNIT,)
+        assert host.systemd.registrations == [
+            (REDEPLOY_UNIT, REDEPLOY_ARGV, {"FM_DEPLOY_CLOCK": CLOCK_PATH})
+        ]
+        assert host.called("newest_commit_epoch") == [(WATCH_CLOSURE[Tier.FUSED_MEMORY],)]
+
+    def test_inside_the_min_interval_nothing_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 100
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.MIN_INTERVAL
+        assert host.systemd.registrations == []
+
+    def test_inside_the_head_start_nothing_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS - 100
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.HEAD_START
+        assert host.systemd.registrations == []
+
+    def test_past_the_head_start_a_stale_unit_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS - HEAD_START_SECS
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.DELEGATED
+
+    def test_a_held_lease_defers_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(started_ts=host.now() - 30)
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.LEASED
+        assert host.systemd.registrations == []
+
+    def test_another_tiers_held_lease_does_not_defer_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now()
+        )
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.DELEGATED
+        assert host.called("lease_reading") == [(Tier.FUSED_MEMORY,)] * 2
+
+    def test_a_clock_stamped_mid_pass_is_caught_by_the_recheck(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = Answers(None, host.now())
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.RECHECK_HELD
+        assert decision.stale_units == (FM_UNIT,)
+        assert host.systemd.registrations == []
+
+    def test_a_lease_taken_mid_pass_is_caught_by_the_recheck(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = Answers(NO_LEASE, held_lease(started_ts=host.now()))
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.RECHECK_HELD
+        assert host.systemd.registrations == []
+
+    def test_a_disabled_unit_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.enabled.clear()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_a_unit_inside_startup_grace_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        stale_entry = host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"]
+        host.start_unit(FM_UNIT, ago_secs=30)
+        host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"] = stale_entry
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_no_commit_over_the_watched_paths_is_silent(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = None
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.NO_COMMIT
+        assert host.lines == []
+        assert host.systemd.registrations == []
+
+    def test_a_commit_inside_the_commit_grace_holds_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = int(host.now()) - HEAD_START_SECS + 1
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.HEAD_START
+        assert host.systemd.registrations == []
+
+    def test_an_unreadable_start_property_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        del host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"]
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_a_unit_started_after_the_commit_is_fresh_and_silent(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = active_enter(host) - 1
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.FRESH
+        assert host.lines == []
+        assert host.called("write_state") == []
+
+    def test_a_failed_registration_is_delegate_failed_with_one_line(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.registration = Registration.FAILED
+        host.systemd.registration_detail = "rc=1, failure=None: Failed to start transient unit"
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATE_FAILED
+        (line,) = host.lines
+        assert TIER in line and "Failed to start transient unit" in line
+
+    def test_a_redeploy_already_in_flight_reads_as_no_failure(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.registration = Registration.ALREADY_RUNNING
+        host.systemd.registration_detail = "Unit fm-staleness-redeploy.service already exists."
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        (line,) = host.lines
+        assert "already in flight" in line
+        assert "fail" not in line.lower()
+
+    def test_an_exception_is_an_error_with_one_line(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.raising["newest_commit_epoch"] = RuntimeError("git exploded")
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        (line,) = host.lines
+        assert TIER in line and "git exploded" in line
+        assert host.systemd.registrations == []
+
+    def test_a_raising_state_read_is_an_error_that_acts_on_nothing(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.raising["read_state"] = OverflowError("int too large to convert to float")
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        (line,) = host.lines
+        assert TIER in line and f"gate {Gate.STATE}" in line and "int too large" in line
+        assert host.mutating_calls == 0
+
+    def test_a_spec_with_a_removal_waiver_is_refused(self) -> None:
+        base = staleness_spec()
+        assert base.staleness is not None
+        spec = dataclasses.replace(
+            base,
+            staleness=dataclasses.replace(
+                base.staleness, removal_waiver=RemovalWaiver(("orchestrator/src/",), 600)
+            ),
+        )
+        host = stale_host()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        assert "RemovalWaiver" in decision.detail
+        assert host.mutating_calls == 0
+
+    def test_staleness_never_revives(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        for _ in range(5):
+            stale_tick(spec, host)
+
+        assert host.systemd.registrations
+        assert host.called("revive") == []
+
+
+class TestLeaseOverrunPage:
+    def overrun_host(self) -> FakeHost:
+        host = stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(
+            FM_UNIT, state=LeaseState.OVERRUN, started_ts=host.now() - 9000
+        )
+        return host
+
+    def test_an_overrun_lease_pages_once_and_records_it(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        holder = held_lease(FM_UNIT, state=LeaseState.OVERRUN, started_ts=host.now() - 9000)
+
+        decision = staleness_pass(spec, host)
+
+        (page,) = host.pages
+        assert page == Page(
+            sentinel=OVERRUN_SENTINEL,
+            severity="critical",
+            category="infra_issue",
+            agent_role="orchestrator-watchdog",
+            summary=page.summary,
+            detail=page.detail,
+        )
+        assert describe(holder.lease, now=host.now()) in page.detail
+        assert host.states[TIER].last_page[OVERRUN_SENTINEL] == host.now()
+        assert decision.kind is StalenessOutcome.LEASED
+        assert host.systemd.registrations == []
+
+    def test_ninety_one_minute_ticks_page_once_per_hour_and_never_delegate(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+
+        for _ in range(90):
+            stale_tick(spec, host)
+
+        assert [page.sentinel for page in host.pages] == [OVERRUN_SENTINEL] * 2
+        assert host.systemd.registrations == []
+
+    def test_the_page_is_filed_while_the_min_interval_still_holds(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        decisions = [stale_tick(spec, host) for _ in range(90)]
+
+        assert len(host.pages) == 2
+        assert {d.kind for d in decisions} == {StalenessOutcome.MIN_INTERVAL}
+        assert host.systemd.registrations == []
+
+    def test_a_failed_page_is_logged_and_retried_an_hour_later(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.page_fails = True
+
+        for _ in range(90):
+            stale_tick(spec, host)
+
+        assert len(host.pages) == 2
+        not_filed = [line for line in host.lines if OVERRUN_SENTINEL in line]
+        assert len(not_filed) == 2
+        assert all("not filed" in line.lower() for line in not_filed)
+
+    def test_a_failed_state_write_after_a_page_says_page_spacing_is_unarmed(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.write_fails = True
+
+        staleness_pass(spec, host)
+
+        assert len(host.pages) == 1
+        unarmed = host.lines[-1]
+        assert TIER in unarmed and "page spacing" in unarmed and "unarmed" in unarmed
+        assert SUPERVISION_STATE[TIER].relpath in unarmed
+
+    def test_a_failed_state_write_without_a_page_says_nothing_about_page_spacing(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+        host.write_fails = True
+
+        staleness_pass(spec, host)
+
+        assert len(host.called("write_state")) == 1
+        assert not any("unarmed" in line for line in host.lines)
+
+    def test_a_live_lease_does_not_page(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(FM_UNIT, started_ts=host.now() - 60)
+
+        staleness_pass(spec, host)
+
+        assert host.pages == []
+
+
+class TestStalenessJournalRow15b:
+    def test_a_min_interval_hold_writes_at_most_one_line_per_skip_log_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        for _ in range(2 * SKIP_LOG_INTERVAL_SECS // TICK_SECS):
+            stale_tick(spec, host)
+
+        assert len(host.lines) == 2
+        assert all(TIER in line and str(MIN_INTERVAL_SECS) in line for line in host.lines)
+
+    def test_a_head_start_hold_writes_at_most_one_line_per_skip_log_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS
+
+        decisions = [stale_tick(spec, host) for _ in range(HEAD_START_SECS // TICK_SECS)]
+
+        assert {d.kind for d in decisions} == {StalenessOutcome.HEAD_START}
+        assert len(host.lines) == 1
+        assert TIER in host.lines[0] and str(HEAD_START_SECS) in host.lines[0]
+
+    def test_a_delegation_line_names_the_start_and_commit_epochs(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        staleness_pass(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and FM_UNIT in line and REDEPLOY_UNIT in line
+        assert str(active_enter(host)) in line and str(host.commit_epoch) in line
+
+    def test_a_recheck_hold_line_names_the_clock_age_and_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = Answers(None, host.now() - 5)
+
+        staleness_pass(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and "5s" in line and str(MIN_INTERVAL_SECS) in line
+
+    def test_a_lease_skip_writes_one_line_every_tick_naming_the_holder(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(pid=919, started_ts=host.now())
+
+        for _ in range(3):
+            stale_tick(spec, host)
+
+        assert len(host.lines) == 3
+        assert all(TIER in line and "pid 919" in line for line in host.lines)
+
+    def test_the_state_is_read_once_and_written_once_when_changed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        staleness_pass(spec, host)
+
+        assert len(host.called("read_state")) == 1
+        assert len(host.called("write_state")) == 1
+
+
+def supervised_spec() -> TierSpec:
+    return dataclasses.replace(staleness_spec(), liveness=liveness_spec().liveness)
+
+
+def report_of(specs: list[TierSpec], host: FakeHost) -> tuple[int, list[str]]:
+    out = io.StringIO()
+    rc = report(specs, host, out)
+    return rc, out.getvalue().splitlines()
+
+
+class TestReport:
+    def test_a_healthy_fresh_unit_with_no_history_reads_none_and_unknown(self) -> None:
+        host = stale_host()
+        host.commit_epoch = active_enter(host) - 1
+
+        rc, lines = report_of([supervised_spec()], host)
+
+        assert rc == 0
+        assert lines == [
+            f"{TIER}: {FM_UNIT} liveness (port {PORT} + /alive): healthy | streak: none"
+            " | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: unknown | staleness: fresh"
+        ]
+
+    def test_the_line_shows_the_persisted_streak_ages_and_a_stale_verdict(self) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(
+            units={FM_UNIT: UnitState(streak=2, streak_updated=host.now(), last_revive=host.now() - 5400)}
+        )
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 7200
+        wedge(host)
+
+        rc, (line,) = report_of([supervised_spec()], host)
+
+        assert rc == 1
+        assert ": wedged |" in line
+        assert "streak: 2/3" in line
+        assert "LIVENESS-RESTART-AGE: 1.5h" in line
+        assert "DEPLOY-AGE: 2.0h" in line
+        assert line.endswith("staleness: stale")
+
+    def test_a_down_port_reads_port_down(self) -> None:
+        host = stale_host()
+        host.listening[PORT] = False
+
+        _rc, (line,) = report_of([supervised_spec()], host)
+
+        assert ": port-down |" in line
+        assert host.called("http_status") == []
+
+    def test_report_makes_no_mutating_call_on_a_dead_stale_unit(self) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(units={FM_UNIT: UnitState(streak=2, streak_updated=host.now())})
+        wedge(host)
+
+        rc, _lines = report_of([supervised_spec()], host)
+
+        assert rc == 1
+        assert host.mutating_calls == 0
+        assert host.systemd.revives == host.systemd.registrations == []
+
+    def test_an_unknown_staleness_verdict_does_not_fail_the_report(self) -> None:
+        host = stale_host()
+        host.commit_epoch = None
+
+        rc, (line,) = report_of([supervised_spec()], host)
+
+        assert rc == 0
+        assert line.endswith("staleness: unknown")
+
+    @pytest.mark.parametrize(
+        ("raising", "degraded"),
+        [
+            ("http_status", ": unknown |"),
+            ("read_state", "streak: unknown | LIVENESS-RESTART-AGE: unknown"),
+            ("read_clock", "DEPLOY-AGE: unknown"),
+            ("newest_commit_epoch", "staleness: unknown"),
+        ],
+    )
+    def test_a_raising_host_call_degrades_only_its_own_field(
+        self, raising: str, degraded: str
+    ) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(
+            units={FM_UNIT: UnitState(streak=1, streak_updated=host.now(), last_revive=host.now() - 60)}
+        )
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 3600
+        host.raising[raising] = OSError(f"{raising} broke")
+
+        _rc, (line,) = report_of([supervised_spec()], host)
+
+        assert degraded in line
+        fields = line.split(" | ")
+        assert len(fields) == 5
+        assert sum("unknown" in field for field in fields) == (2 if raising == "read_state" else 1)
+        assert any(f"{raising} broke" in logged for logged in host.lines)
+
+    def test_a_spec_without_liveness_prints_nothing(self) -> None:
+        host = stale_host()
+
+        rc, lines = report_of([staleness_spec()], host)
+
+        assert lines == []
+        assert rc == 0

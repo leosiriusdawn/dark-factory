@@ -5901,7 +5901,13 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
   orchestrator-fleet, 7800 s fused-memory, which covers the 7200 s drain
   bound plus the 60 s escalation submit, the 90 s stop and the 30 s health
-  wait) a held sweep reads `overrun` and stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  wait) a held sweep reads `overrun` and stays in flight. The fused-memory
+  tier's staleness pass then pages `fused-memory-lease-overrun` (critical,
+  `infra_issue`, role `orchestrator-watchdog`, naming the holder) at most once
+  an hour, and redeploys nothing while the sweep holds. If its state file
+  cannot be written after a page, one line says the page spacing is unarmed,
+  because the next tick could page again at once. The orchestrator-fleet
+  tier's page arrives when its staleness pass moves onto the engine (S24 δ2b).
   A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
   ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
   So "one deploy per 8h" is now the normal case rather than merely the intent,
@@ -6174,19 +6180,69 @@ finding line names its kind in brackets, then the port, its owners and the
 address. What each kind means and how to clear it is in the
 [§10 Troubleshooting](#10-troubleshooting) row for a `Network exposure:` FAIL.
 
+### Supervision invariants
+
+The fused-memory tier is supervised by `scripts/_supervision.py`: one
+liveness pass and one staleness pass over a frozen `TierSpec` row, run on an
+injected host (`scripts/_watchdog_host.py::WatchdogHost` in production).
+The orchestrator fleet and the dashboard watchdog move onto the same passes
+in later S24 tasks. The passes keep three invariants:
+
+- **I5 — liveness is not a deploy.** `liveness_pass` never reads or stamps a
+  deploy clock and never registers a redeploy; `staleness_pass` never
+  revives. Brokenness is revived at once, under the tier's own revive cap;
+  scheduled deploys wait for the deploy clock.
+- **I6 — nothing outlives a tick but the tier's declared state.** Between
+  ticks a tier keeps only its `TierState` file (a `SUPERVISION_STATE` entry
+  in `shared/src/shared/fleet_coordination.py`), the deploy clocks and the
+  redeploy lease.
+- **I7 — `--report` mutates nothing.** `report` calls only the host's read
+  methods.
+
+The fail directions: a tier state file that is missing reads as empty
+silently; one that is corrupt or of another schema reads as empty with one
+WARNING naming its path; an unreadable clock counts as outside its window; a
+port probe that cannot run reads as up. Each fails toward not acting, except
+the clock, which fails toward letting the backstop run.
+
+**The journal rule.** Each actionable decision writes one line naming the
+tier, the unit, the gate and the values it compared, for example
+`fused-memory: fused-memory.service streak-pending at gate streak: verdict
+wedged, streak 1/3; not reviving yet`. Actionable decisions are every revive,
+page and error, a failing check below the streak threshold, and every skip
+for a lease or a cap. Quiet outcomes are silent (`healthy`,
+`skipped-disabled`, `no-commit`, `fresh`) or journaled at most once per
+`SKIP_LOG_INTERVAL_SECS` (1800 s) through a last-logged epoch kept in the
+tier's state (`in-grace`, `min-interval`, `head-start`). A healthy
+fused-memory tick therefore writes no line at all.
+
 ### fused-memory liveness revive
 
-`fused-memory.service` has its own liveness pass —
-`scripts/orchestrator-watchdog.py::fused_memory_liveness_pass` — run on
-the same 60s timer tick, immediately after `main()`. It is **not** one of
-the three fleet mechanisms above: it targets a single unit, never invokes
-`restart-all-orchestrators.sh`, and never touches the shared fleet clock.
-Its kill decision is bounded on two independent axes — a detection streak
-and a revive rate cap — described below.
+`fused-memory.service` is the `FM_TIER` row in
+`scripts/orchestrator-watchdog.py`, whose liveness half is run by
+`scripts/_supervision.py::liveness_pass` on the same 60s timer tick,
+immediately after `main()`. It is **not** one of the three fleet mechanisms
+above: it targets a single unit, never invokes `restart-all-orchestrators.sh`,
+and never touches the shared fleet clock. Its kill decision is bounded on two
+independent axes — a detection streak and a revive rate cap — described
+below. Its state (streak, the instance the streak was counted against, the
+last revive and the quiet-log epochs) lives in
+`data/fused-memory/watchdog-fused-memory.json` (`FM_WATCHDOG_STATE`
+overrides the path). The pre-engine `fm_liveness_streak.json` and
+`last_liveness_restart_fused_memory.json` are no longer written: the first
+tick after the engine deployed started fm from empty state, so the worst case
+was one revive the old cap clock would have held.
 
-**The verdict** comes from
-`scripts/orchestrator-watchdog.py::_fused_memory_liveness_verdict`, which
-classifies fm three ways: `port-down` (the port probe fails), `healthy`
+Per tick the gates run in this order: enabled (a disabled unit is skipped
+silently), the 120s `STARTUP_GRACE_SECS` window after the unit's main process
+started (which also resets the streak: an instance that just started is no
+evidence about the previous one), the held `fused-memory` redeploy lease's
+`current_units` (a unit a drain restart is restarting is skipped, one line per
+tick, for at most the restart step), the probe, the streak, the revive cap
+and the revive.
+
+**The verdict** comes from the `PortAndHttp` probe
+(`scripts/_supervision.py::probe_verdict`), which classifies fm three ways: `port-down` (the port probe fails), `healthy`
 (the zero-I/O `/alive` route answers within 15s), or `wedged` (the port is
 up but `/alive` does not answer — the asyncio loop is hung). Under
 [socket activation](#socket-activation-mcp-ports-survive-restarts)
@@ -6202,16 +6258,21 @@ as `wedged`. `/health` is deliberately not
 consulted for the verdict: it awaits two sequential backing-store
 round-trips, which would make a slow FalkorDB/Qdrant read as a wedge and
 get the shared MCP server restarted for nothing. `/health` is still the
-readiness signal, and still feeds the `--report` row's recon-busy column.
+readiness signal, and still feeds `--report`'s separate recon-busy line.
 
 **Layer 1 — a persisted consecutive-failure streak.** A revive requires
 `FM_LIVENESS_STREAK_THRESHOLD` (default 3) *consecutive* non-healthy
 verdicts: ~3 minutes of continuous non-response at the 60s cadence. A
 single `healthy` verdict clears the streak outright. The count is
-persisted to `data/fused-memory/fm_liveness_streak.json` rather than held
-in memory because `orchestrator-watchdog.service` is `Type=oneshot` — the
-process exits between probes, so an in-memory counter could never
-accumulate. The streak is **shared across both non-healthy classes** on
+persisted in the tier's state file rather than held in memory because
+`orchestrator-watchdog.service` is `Type=oneshot` — the process exits between
+probes, so an in-memory counter could never accumulate. Two expiries restart
+the count at 1: a new instance (the unit's `ExecMainStartTimestampMonotonic`
+changed since the streak was counted) and a gap longer than
+`FM_LIVENESS_STREAK_MAX_AGE_SECS` since the previous failing check. When the
+instance cannot be read, only the gap expiry applies. The streak keeps
+growing through a capped window, so the revive fires on the first tick after
+the window expires. The streak is **shared across both non-healthy classes** on
 purpose: on a host without `fused-memory.socket`, an fm instance dying
 mid-probe can legitimately alternate `port-down`/`wedged` from tick to
 tick, and per-class counters would each keep resetting, so a genuinely
@@ -6219,9 +6280,8 @@ broken process would reach neither threshold. Socket activation changes
 what each class means (see **The verdict** above), not the case for one
 shared streak.
 
-**Layer 2 — a revive cap**, on its own clock file
-`data/fused-memory/last_liveness_restart_fused_memory.json`. That is
-deliberately a *different* file from fm's deploy clock, and the separation
+**Layer 2 — a revive cap**, on its own clock: the last revive's epoch in the
+tier's state file. That is deliberately *not* fm's deploy clock, and the separation
 holds in both directions: sharing one would let a wedge revive silence the
 fm staleness backstop for 8h (a merged fm change sitting undeployed
 because the watchdog once revived a wedge), and conversely would let a
@@ -6279,20 +6339,22 @@ would only make it worse. Reopen only if either holds:
   `journalctl --user -u fused-memory.socket` is one: it calls for fixing the
   crash, not for a lane. Count each episode once, at its threshold tick,
   whether it revived or was capped:
-  `for f in /var/log/syslog*; do echo "$f $(zgrep -cE "verdict 'port-down' \(streak ([0-9]+)/\1\)(; restarting| but a liveness restart is capped)" "$f")"; done`
+  `for f in /var/log/syslog*; do echo "$f $(zgrep -cE "fused-memory\.service (revived|capped) at gate revive(-cap)?: verdict port-down, streak ([0-9]+)/\3;" "$f")"; done`
   The backreference matches only a streak equal to its threshold, so a
   capped episode's later revive is not counted twice and a non-default
   `FM_LIVENESS_STREAK_THRESHOLD` still works. zgrep reads plain and `.gz`
-  files alike. Unlike the literal `(streak 3/3); restarting` form used to
-  compare against the esc-4131-9 baseline, it also counts a capped episode
-  that recovered before its window expired.
+  files alike. It counts the engine's `revived` and `capped` decision lines,
+  so a capped episode that recovered before its window expired is counted
+  too. Syslog from before the engine deployed carries the older wording,
+  `verdict 'port-down' (streak 3/3); restarting` or `... but a liveness
+  restart is capped`.
 
 A reopened lane must also meet task 5739's constraints:
 
 - Detection stays class-blind: the shared streak above, pinned by
-  `tests/scripts/test_orchestrator_watchdog.py::test_liveness_pass_mixed_non_healthy_verdicts_reach_threshold`.
+  `tests/scripts/test_supervision.py::TestDeadUnitStreakRow15::test_mixed_non_healthy_verdicts_share_one_streak`.
 - The lane is resolved from the WHOLE streak, via a sticky "saw a wedge"
-  bit in the streak file (the esc-4131-7 shape), so a mixed streak always
+  bit in the tier's state (the esc-4131-7 shape), so a mixed streak always
   arms the 3600s window and no class's cap is ever left un-armed.
 - The true aggregate revive bound is stated here and on the constant's
   comment. Separate clocks ADD: the 4131 design silently moved <=24/day to
@@ -6304,11 +6366,16 @@ A reopened lane must also meet task 5739's constraints:
   restarts, which it never counts (the crash-loop paragraph in
   [§8](#8-fleet-redeploy--watchdog)).
 
-**A failed — or raising — restart still arms the cap.** `restart_unit`
-passes `check=False`, so a non-zero `systemctl` exit has always armed it;
-since task 4131 a restart that *raises* (a fork/exec `OSError` under
-memory pressure, a `PermissionError`, a mid-tick `systemctl` swap) arms it
-too, via a `finally`. The failure is still logged loudly. So an operator
+**A failed — or raising — restart still arms the cap.** A revive whose
+`systemctl` phases failed or timed out arms it, and its line says the unit
+state is unconfirmed; a revive that *raises* (a fork/exec `OSError` under
+memory pressure, a `PermissionError`) arms it too and consumes the streak,
+via a `finally` (task 4131), and is journaled as an `error` at gate
+`revive`. If the state file cannot be written after a revive, one line says
+the revive cap is unarmed, because the next failing checks could then revive
+fm again at once. A state read that raises is journaled as an `error` at
+gate `state` and that pass acts on nothing, while the rest of the tick still
+runs. So an operator
 who sees a non-healthy verdict and then no repeat attempt for the rest of
 the window is looking at the cap working as designed, not a stuck
 watchdog — check `LIVENESS-RESTART-AGE` in
@@ -6322,13 +6389,7 @@ typo'd value cannot crash the oneshot watchdog:
 | `FM_LIVENESS_STREAK_THRESHOLD` | `3` | **Clamped to >=1 — cannot be disabled.** `0` would make the gate `streak < threshold` never hold, silently restoring the one-verdict-per-kill behaviour task 3764 exists to remove. To get unbounded revives, zero a min-interval knob instead. |
 | `FM_LIVENESS_STREAK_MAX_AGE_SECS` | `300` | No age-based expiry: the count survives any gap, and continuity is then enforced only by a `healthy` verdict and by the instance-boundary expiry (which stays in force, so evidence about a dead fm process still cannot count toward killing its successor). Before task 4131 this knob was the one place `<=0` was *unsafe* — `0` expired every entry, pinning the count at 1, so at the default threshold fm could never be revived at all. |
 | `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. |
-| `FM_LIVENESS_STREAK` | `data/fused-memory/fm_liveness_streak.json` | Path override for the streak file (not a duration). |
-| `FM_LIVENESS_RESTART_CLOCK` | `data/fused-memory/last_liveness_restart_fused_memory.json` | Path override for the revive clock (not a duration). |
-
-Two gates run *before* any of this and return early without reading or
-writing streak state: `is_unit_enabled` (operator intent) and the 120s
-`STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
-neither failure evidence nor recovery).
+| `FM_WATCHDOG_STATE` | `data/fused-memory/watchdog-fused-memory.json` | Path override for the tier's state file (not a duration). |
 
 ### fused-memory on-merge restart
 
@@ -6383,8 +6444,10 @@ cutting a reconciliation run short, unless one outlasts the bound.
     ([fused-memory on-merge restart](#fused-memory-on-merge-restart));
   - the watchdog's 8 h staleness backstop, as `fm-staleness-redeploy.service`
     running `restart-fused-memory.sh --drain && orchestrator-watchdog.py
-    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::_delegate_fm_restart`,
-    task 9951);
+    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::FM_TIER`'s
+    `Redeploy`, task 9951), registered by
+    `scripts/_supervision.py::staleness_pass` after it re-reads the fm clock
+    and lease immediately before registering;
   - a deterministic deploy task's `before_done`, under the rule in
     `docs/task-authoring.md` beside `metadata.before_done`.
 
@@ -7327,28 +7390,38 @@ newest-watched-commit / verdict columns, per unit:
   drain-aware deploy would actually hold back. `idle` proceeds
   immediately; `stale` / `absent` proceed after a short unknown-grace.
 
-A final labelled `fused-memory.service liveness` row follows the unit
-table. It is **informational only and never alters `--report`'s exit
-code** (which stays report()'s own: 0 = all fresh, 1 = at least one stale
-unit), and every field degrades independently to `unknown` rather than
-costing you the whole row:
+The fused-memory section follows the unit table, one line printed by
+`scripts/_supervision.py::report`:
+
+    fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: 3.1h | staleness: fresh
+
+It is **informational only and never alters `--report`'s exit code**, which
+stays the fleet table's (0 = all fresh, 1 = at least one stale unit), even
+when fm reads raw-stale, as it does for up to 8 h after most closure merges.
+Every field degrades independently to `unknown`, and the failed read is
+journaled:
 
 - **verdict** — `healthy` / `wedged` / `port-down`, from the same
   port + `/alive` probe the revive pass uses, shown ungated (no
   enabled/grace filtering), exactly as the unit rows show raw verdicts.
-- **DEPLOY-AGE** — hours since fm's own *deploy* clock was stamped. This
-  is the staleness backstop's clock, not the revive cap's.
-- **recon-busy** — from `/health`, so this column can read degraded while
-  the verdict reads `healthy`. That combination is the point of the
-  aliveness/readiness split, not an inconsistency.
-- **streak** — `<count>/<threshold>` or `none`. This is what answers "why
-  hasn't the watchdog restarted fused-memory yet" without hand-reading
-  JSON.
+- **streak** — `<count>/<threshold>` or `none`, from the tier's state file.
+  This is what answers "why hasn't the watchdog restarted fused-memory yet"
+  without hand-reading JSON.
 - **LIVENESS-RESTART-AGE** — hours since the most recent revive, or
-  `unknown` if the watchdog has never revived fm. This is the reason a
-  revive can be suppressed: read it against
+  `unknown` if the watchdog has never revived fm since the engine deployed.
+  This is the reason a revive can be suppressed: read it against
   `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` to see how much of the window
   remains.
+- **DEPLOY-AGE** — hours since fm's own *deploy* clock was stamped. This
+  is the staleness backstop's clock, not the revive cap's.
+- **staleness** — `fresh` / `stale` / `unknown`: `ActiveEnterTimestamp`
+  against the newest commit over `WATCH_CLOSURE[Tier.FUSED_MEMORY]`, with no
+  gate applied, like the unit rows' VERDICT.
+
+A separate `fused-memory.service recon-busy: <verdict>` line follows. It comes
+from `/health`, so it can read degraded while the verdict reads `healthy`.
+That combination is the point of the aliveness/readiness split, not an
+inconsistency, and recon-busy is not an input to supervision.
 
 A last labelled `dashboard unit parity` row follows, on the same terms: it
 is **informational only, never alters `--report`'s exit code**, and writes
