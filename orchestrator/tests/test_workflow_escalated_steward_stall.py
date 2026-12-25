@@ -1280,8 +1280,9 @@ class TestObservableProgressRefreshesTheWait:
 
         This is the all-accounts-capped window, which is a routine designed-for
         condition in this system, not an exotic one.  ``_invoke_with_session``
-        delegates to ``invoke_with_cap_retry``, which runs up to 16 subprocess
-        attempts with cooldowns between them behind ONE return — and
+        delegates to ``invoke_with_cap_retry``, which runs as many subprocess
+        attempts as the shared cap patience allows, with cooldowns between them,
+        behind ONE return — and
         ``metrics.invocations`` is bumped only after that return (steward.py:597).
         So a perfectly healthy steward patiently waiting out a cap shows a FROZEN
         ``invocations`` for the whole wait.

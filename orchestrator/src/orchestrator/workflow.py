@@ -18072,8 +18072,9 @@ class TaskWorkflow:
           group (cli_invoke.py:2184-2206).  Any window shorter than it is
           guaranteed to fire on healthy stewards.  It is emphatically NOT a
           bound on one ``_invoke_with_session`` call: that delegates to
-          ``invoke_with_cap_retry``, which may run up to 16 subprocesses with
-          cap cooldowns between them behind a single return, so the progress
+          ``invoke_with_cap_retry``, which may run any number of subprocesses
+          within the shared cap patience, with cap cooldowns between them,
+          behind a single return, so the progress
           signal MUST tick per subprocess attempt rather than per completed
           invocation — which is exactly what ``metrics.subprocess_attempts``
           does (review fix D4).  Without that tick, an all-accounts-capped
@@ -22161,8 +22162,8 @@ class TaskWorkflow:
           subprocess attempt (``TaskSteward._invoke_agent_counted``, task 3170
           review fix D4).  This is load-bearing, not redundant:
           ``_invoke_with_session`` delegates to ``invoke_with_cap_retry``, which
-          runs up to ``_MAX_CAP_RETRIES`` (16) subprocess attempts behind ONE
-          return, sleeping a cap cooldown (<= 300s, cli_invoke.py:1295/1367)
+          runs as many subprocess attempts as the shared cap patience allows
+          behind ONE return, sleeping a cap cooldown (<= 300s, cli_invoke.py:1295/1367)
           between them while it waits for a usage-cap reset.  ``invocations``
           cannot move during that window, so an all-accounts-capped steward — a
           routine, designed-for condition — would read as SILENT for as long as

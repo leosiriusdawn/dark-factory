@@ -113,12 +113,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Hard cap on consecutive cap-hit retries in _invoke_with_session.  Legitimate
-# retries are bounded by the failover-account count plus a few same-account
-# resumes; anything past this indicates a misconfigured gate or a loop bug
-# (e.g. a mock that never settles), so we raise instead of spinning.
-_MAX_CAP_RETRIES = 16
-
 # Backstop for ``_run_loop``: if the same generic ``Exception`` keeps firing
 # this many times in a row (no progress), bail to L1 instead of churning.
 # Catches conditions the loop cannot recover from on its own — MCP unreachable,
@@ -883,9 +877,9 @@ class TaskSteward:
 
         Task 3170, review fix D4.  ``metrics.invocations`` is bumped only after
         :meth:`_invoke_with_session` returns (:597), i.e. after the WHOLE
-        ``invoke_with_cap_retry`` loop finishes.  That loop legitimately runs up
-        to ``_MAX_CAP_RETRIES`` (16) subprocess attempts behind that single
-        return, sleeping an exponential cooldown (capped at 300s) between them
+        ``invoke_with_cap_retry`` loop finishes.  That loop legitimately runs as
+        many subprocess attempts as the shared cap patience allows behind that
+        single return, sleeping an exponential cooldown (capped at 300s) between them
         while it waits for a usage-cap reset — a routine, designed-for condition
         here.  A steward parked in that wait is HEALTHY but invisible to
         ``invocations``, and
@@ -1028,7 +1022,6 @@ class TaskSteward:
             invoke_fn=self._invoke_agent_counted,
             config_dir=self._config_dir,
             backend=self.config.backends.steward,
-            max_cap_retries=_MAX_CAP_RETRIES,
             build_prompt=build_prompt,
             resume_delivers_prompt=True,
             # NOTE: cost_store/run_id/task_id/project_id/role below are
