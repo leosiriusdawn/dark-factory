@@ -67,6 +67,9 @@ from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fie
 
 #: What the client writes in the command file for the unit's own temporary directory.
 UNIT_TEMP_PLACEHOLDER: Final = '@DF_UNIT_TEMP@'
+#: What it writes for the n-th --output path, from 1: the prefix, n in decimal, then the suffix.
+OUTPUT_PLACEHOLDER_PREFIX: Final = '@DF_OUTPUT_'
+OUTPUT_PLACEHOLDER_SUFFIX: Final = '@'
 COMMAND_VERSION: Final = b'df-verify-units-command/1\n'
 _ARG, _ENV, _CPUS, _CPU, _LIMIT = 'arg', 'env', 'cpus', 'cpu', 'limit'
 _COMMAND_ARITY: Final = {_ARG: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3}
@@ -84,7 +87,7 @@ _UNIT_FAULTS: Final = (OSError, ValueError)
 
 def output_placeholder(index: int) -> str:
     """What the client writes in the command file for the *index*-th --output path, from 1."""
-    return f'@DF_OUTPUT_{index}@'
+    return f'{OUTPUT_PLACEHOLDER_PREFIX}{index}{OUTPUT_PLACEHOLDER_SUFFIX}'
 
 
 @dataclass(frozen=True)

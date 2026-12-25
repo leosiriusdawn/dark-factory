@@ -1296,6 +1296,20 @@ class TestCompile:
 
         assert '-DDF_PATH="/a \\"b\\"\\\\c"' in (fake_cc / 'cc.log').read_text(encoding='utf-8')
 
+    def test_an_int_define_reaches_the_compiler_as_an_unsigned_literal(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compile_c(source, tmp_path / 'out', flags=(), defines={'DF_PRIME': 0x100000001B3}, suffix='',
+                  path=str(fake_cc))
+
+        assert '-DDF_PRIME=1099511628211ULL' in (fake_cc / 'cc.log').read_text(encoding='utf-8')
+
+    def test_a_negative_int_define_is_refused(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        with pytest.raises(ValueError, match='-1'):
+            compile_c(source, tmp_path / 'out', flags=(), defines={'DF_N': -1}, suffix='', path=str(fake_cc))
+
 
 class TestResolve:
     """resolve's probe against fake strace programs, so each of its refusals is reached here. The

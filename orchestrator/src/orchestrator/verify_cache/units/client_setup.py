@@ -32,8 +32,9 @@ from orchestrator.verify_cache.units.documents import DocumentError, load_policy
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
 
-_FNV_OFFSET: Final = 0xCBF29CE484222325
-_FNV_PRIME: Final = 0x100000001B3
+#: FNV-1a 64-bit, which policy_key and the client both hash with.
+FNV_OFFSET: Final = 0xCBF29CE484222325
+FNV_PRIME: Final = 0x100000001B3
 _FNV_MASK: Final = (1 << 64) - 1
 #: Each tag of the conf and how many values follow it.
 _ROOT, _RETRY, _POLICY, _FIX, _REMOVE, _NEVER_TRACE = 'root', 'retry', 'policy', 'fix', 'remove', 'never_trace'
@@ -69,9 +70,9 @@ class ClientConf:
 def policy_key(policy_path: str) -> str:
     """The FNV-1a 64-bit hash of *policy_path*'s bytes, in hex: the conf's name, which the client
     computes the same way from the absolute path it was given."""
-    hashed = _FNV_OFFSET
+    hashed = FNV_OFFSET
     for byte in os.fsencode(policy_path):
-        hashed = ((hashed ^ byte) * _FNV_PRIME) & _FNV_MASK
+        hashed = ((hashed ^ byte) * FNV_PRIME) & _FNV_MASK
     return f'{hashed:016x}'
 
 

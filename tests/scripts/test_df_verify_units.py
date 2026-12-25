@@ -223,6 +223,18 @@ class TestClose:
         assert 'scripts/reads.sh' in printed.out
         assert 'byte 0' in printed.err and 'exploded' in printed.err
 
+    def test_close_names_each_journalled_fault(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        journal.append(session_dir, journal.Fault('scripts/env.sh', 'prepare wrote no conf for the policy'))
+        journal.append(session_dir, journal.Fault(None, 'the policy is refused'))
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 0
+        err = capsys.readouterr().err
+        assert 'scripts/env.sh: prepare wrote no conf for the policy' in err
+        assert 'the session: the policy is refused' in err
+
     def test_close_without_a_session_exits_2(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
     ) -> None:

@@ -8,8 +8,8 @@ this file: ``prepare`` once per session and policy (units/client_setup.py) and `
 session's detached collector (units/collector.py). ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture. ``close`` stops the collector and prints each
 collected unit, and with ``--show`` everything it observed and wrote; it names on stderr each
-journal line that is no record, and then exits 1. ``run`` given to this file execs the client, so
-both answer the same calls.
+journal Fault, and each journal line that is no record, for which it exits 1. ``run`` given to this
+file execs the client, so both answer the same calls.
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from typing import Final, NoReturn
 
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
-from orchestrator.verify_cache.units import client_setup, collector, journal
+from orchestrator.verify_cache.units import client_setup, collector, journal, tagged_fields
 from orchestrator.verify_cache.units.documents import (
     SESSION_VARIABLE_PREFIX,
     ClassState,
@@ -43,6 +43,12 @@ from orchestrator.verify_cache.units.documents import (
 from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
 
 from df_child_trace import (
+    COMMAND_TOKEN,
+    CPU_TOKEN,
+    LOCK_TOKEN,
+    PRELOAD_ENV,
+    PRELOAD_TOKEN,
+    TRACE_TOKEN,
     Compiled,
     NotCompiled,
     NotTracing,
@@ -97,12 +103,38 @@ REAL_SEAMS: Final = Seams()
 
 def build(directory: Path) -> Compiled | NotCompiled:
     """The shim, then the client, compiled into *directory* (each reused when already built), with
-    this interpreter, this file and the shim baked into the client."""
+    client_defines baked in, so a changed name builds a new client."""
     shim = build_shim(directory)
     if isinstance(shim, ShimNotBuilt):
         return NotCompiled(shim.reason)
-    defines = {'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(ENTRY), 'DF_VU_SHIM': str(shim.path)}
-    return compile_c(CLIENT_SOURCE, directory, flags=_CLIENT_FLAGS, defines=defines, suffix='')
+    return compile_c(CLIENT_SOURCE, directory, flags=_CLIENT_FLAGS, defines=client_defines(shim.path), suffix='')
+
+
+def client_defines(shim: Path) -> dict[str, str | int]:
+    """What the client is compiled with: this interpreter, this file and *shim*, and every name,
+    token and constant it shares with Python, each taken from its one home here. DF_VU_CLASSES is
+    the TestUnitClass values, each ended by a NUL."""
+    reasons = journal.UntracedReason
+    return {
+        'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(ENTRY), 'DF_VU_SHIM': str(shim),
+        'DF_VU_VARIABLE_PREFIX': SESSION_VARIABLE_PREFIX, 'DF_VU_SESSION_VARIABLE': SESSION_VARIABLE,
+        'DF_VU_JOURNAL': journal.JOURNAL, 'DF_VU_UNITS_DIR': journal.UNITS_DIR, 'DF_VU_CLIENT_DIR': journal.CLIENT_DIR,
+        'DF_VU_COMMAND_FILE': journal.COMMAND, 'DF_VU_TRACE_FILE': journal.TRACE,
+        'DF_VU_TRACE_LOCK': journal.TRACE_LOCK, 'DF_VU_TRACER_CPU': journal.TRACER_CPU,
+        'DF_VU_OUTPUTS_DIR': journal.OUTPUTS_DIR, 'DF_VU_UNTRACED_MARK': journal.UNTRACED_MARK,
+        'DF_VU_UNIT_TEMP_PREFIX': journal.UNIT_TEMP_PREFIX,
+        'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
+        'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
+        'DF_VU_CLASSES': ''.join(f'{member.value}\0' for member in TestUnitClass),
+        'DF_VU_CONF_VERSION': client_setup.CONF_VERSION.decode(),
+        'DF_VU_COMMAND_VERSION': collector.COMMAND_VERSION.decode(), 'DF_VU_FIELDS_END': tagged_fields.END,
+        'DF_VU_FNV_OFFSET': client_setup.FNV_OFFSET, 'DF_VU_FNV_PRIME': client_setup.FNV_PRIME,
+        'DF_VU_UNIT_TEMP_PLACEHOLDER': collector.UNIT_TEMP_PLACEHOLDER,
+        'DF_VU_OUTPUT_PLACEHOLDER_PREFIX': collector.OUTPUT_PLACEHOLDER_PREFIX,
+        'DF_VU_OUTPUT_PLACEHOLDER_SUFFIX': collector.OUTPUT_PLACEHOLDER_SUFFIX,
+        'DF_VU_TRACE_TOKEN': TRACE_TOKEN, 'DF_VU_PRELOAD_TOKEN': PRELOAD_TOKEN, 'DF_VU_LOCK_TOKEN': LOCK_TOKEN,
+        'DF_VU_CPU_TOKEN': CPU_TOKEN, 'DF_VU_COMMAND_TOKEN': COMMAND_TOKEN, 'DF_VU_PRELOAD_ENV': PRELOAD_ENV,
+    }
 
 
 def main(argv: Sequence[str], *, seams: Seams = REAL_SEAMS) -> int:
@@ -219,8 +251,10 @@ def _close(arguments: argparse.Namespace, seams: Seams) -> int:
         if arguments.show:
             for line in _shown(unit):
                 print(f'  {line}')
-    unreadable = [line.record for line in journal.read_lines(session_dir)[0]
-                  if isinstance(line.record, journal.JournalError)]
+    records = [line.record for line in journal.read_lines(session_dir)[0]]
+    for fault in (record for record in records if isinstance(record, journal.Fault)):
+        print(f'close: fault for {fault.test_unit or "the session"}: {fault.reason}', file=sys.stderr)
+    unreadable = [record for record in records if isinstance(record, journal.JournalError)]
     for error in unreadable:
         print(f'close: skipped a journal line that is no record: {error}', file=sys.stderr)
     if isinstance(stopped, collector.Late):

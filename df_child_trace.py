@@ -68,7 +68,8 @@ _SHIM_FLAGS = ('-shared', '-fPIC', '-O2')
 _SHIM_LIBRARIES = ('-ldl',)
 _PROBE_TARGET = '/bin/true'
 _PROBE_TIMEOUT_SECONDS = 60
-_PRELOAD_ENV = 'LD_PRELOAD'
+#: The variable the shim is preloaded through; PRELOAD_TOKEN restores the test's own value of it.
+PRELOAD_ENV = 'LD_PRELOAD'
 #: The subprocess module's spawn below Popen, which the hook replaces, and its posix_spawn switch,
 #: forced off while hooked so every Popen child reaches the hook.
 _FORK_EXEC = '_fork_exec'
@@ -767,7 +768,7 @@ def strace_command(
     from the traced program's environment."""
     template = _strace_tokens(tracer, also_trace=also_trace, cpu_report=cpu_report is not None,
                               argv0=argv0 is not None)
-    restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
+    restore = PRELOAD_ENV.encode() if preload is None else PRELOAD_ENV.encode() + b'=' + preload
     tokens = {
         TRACE_TOKEN: [os.fsencode(trace.trace)], PRELOAD_TOKEN: [restore], _ARGV0_TOKEN: [argv0 or b''],
         COMMAND_TOKEN: list(command),
@@ -788,7 +789,7 @@ def _strace_tokens(tracer: Tracer, *, also_trace: Sequence[str], cpu_report: boo
         str(tracer.strace), *options, '-o', TRACE_TOKEN, '-E', PRELOAD_TOKEN, '-E', LOCK_ENV, *cpu, *named,
         '--', COMMAND_TOKEN,
     )
-    env = ((_PRELOAD_ENV, str(tracer.shim)), (LOCK_ENV, LOCK_TOKEN), *(((CPU_ENV, CPU_TOKEN),) if cpu_report else ()))
+    env = ((PRELOAD_ENV, str(tracer.shim)), (LOCK_ENV, LOCK_TOKEN), *(((CPU_ENV, CPU_TOKEN),) if cpu_report else ()))
     return StraceTemplate(argv, env)
 
 
@@ -824,7 +825,7 @@ def wrapped_spawn(
     env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
     wrapped, added = strace_command(
         tracer, trace, [executable, *(os.fsencode(arg) for arg in args[1:])],
-        preload=_env_value(env, _PRELOAD_ENV.encode()), argv0=os.fsencode(args[0]),
+        preload=_env_value(env, PRELOAD_ENV.encode()), argv0=os.fsencode(args[0]),
     )
     kept = [entry for entry in env if entry.partition(b'=')[0] not in added]
     return wrapped, (wrapped[0],), kept + [key + b'=' + value for key, value in added.items()]
@@ -1174,18 +1175,19 @@ class NotCompiled:
 
 
 def compile_c(
-    source: Path, directory: Path, *, flags: Sequence[str], defines: Mapping[str, str], suffix: str,
+    source: Path, directory: Path, *, flags: Sequence[str], defines: Mapping[str, str | int], suffix: str,
     path: str | None = None, libraries: Sequence[str] = (),
 ) -> Compiled | NotCompiled:
     """Compiles *source* into *directory* with the first of cc and gcc found on *path* (default:
-    this process's PATH), each of *defines* a C string literal. The output is named by the digest
+    this process's PATH), each of *defines* a C string literal, or for an int an unsigned long
+    long literal (a negative int is refused with ValueError). The output is named by the digest
     of the source, the flags, the defines and the libraries, so an existing build is reused and
     a changed one never is; a new one is renamed into place whole."""
     search = os.environ.get('PATH', os.defpath) if path is None else path
     compiler = next((found for name in _COMPILERS if (found := shutil.which(name, path=search)) is not None), None)
     if compiler is None:
         return NotCompiled(f"no C compiler ({' or '.join(_COMPILERS)}) on PATH {search!r}")
-    arguments = (*flags, *(f'-D{name}={_c_string(value)}' for name, value in sorted(defines.items())))
+    arguments = (*flags, *(f'-D{name}={_c_literal(value)}' for name, value in sorted(defines.items())))
     digest = hashlib.sha256(source.read_bytes())
     for part in (*arguments, '--', *libraries, '--', suffix):
         digest.update(b'\0' + os.fsencode(part))
@@ -1203,6 +1205,14 @@ def compile_c(
         return NotCompiled(f'{compiler} exited {compiled.returncode}: {_first_line(compiled.stderr)}')
     os.replace(partial, target)
     return Compiled(target)
+
+
+def _c_literal(value: str | int) -> str:
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f'a C define takes an int >= 0, got {value}')
+        return f'{value}ULL'
+    return _c_string(value)
 
 
 def _c_string(value: str) -> str:
@@ -1251,11 +1261,11 @@ def probe_tracer(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
         return NotTracing(f'the shim {shim} is not a file')
     with tempfile.TemporaryDirectory(prefix='df-child-trace-probe-') as scratch:
         lock = Path(scratch) / 'probe.lock'
-        env = {**os.environ, _PRELOAD_ENV: str(shim), LOCK_ENV: str(lock)}
+        env = {**os.environ, PRELOAD_ENV: str(shim), LOCK_ENV: str(lock)}
         try:
             probed = subprocess.run(
                 [str(strace), '-DD', '-f', '--seccomp-bpf', '-qq', '-o', os.devnull,
-                 '-E', _PRELOAD_ENV, '-E', LOCK_ENV, '--', _PROBE_TARGET],
+                 '-E', PRELOAD_ENV, '-E', LOCK_ENV, '--', _PROBE_TARGET],
                 env=env, capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:

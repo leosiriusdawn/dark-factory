@@ -1,6 +1,8 @@
 /* The test-unit cache's compiled client, $DF_VERIFY_UNITS (plans/verify-result-cache-prd-a8-recorded-runs.md
-   A8.4, leaf B). df_verify_units.py::build compiles it with DF_VU_PYTHON (the interpreter), DF_VU_ENTRY
-   (df_verify_units.py) and DF_VU_SHIM (the tracer's shim) defined as C strings.
+   A8.4, leaf B). df_verify_units.py::build compiles it with df_verify_units.py::client_defines:
+   DF_VU_PYTHON (the interpreter), DF_VU_ENTRY (df_verify_units.py), DF_VU_SHIM (the tracer's shim),
+   and every name, token and constant it shares with Python as a DF_VU_ define, taken from that
+   name's one home there. A renamed name is a new define, so a new client is built.
 
    It runs `run` itself, so no interpreter starts for each test, and execs every other call to
    `DF_VU_PYTHON -E DF_VU_ENTRY <call>...`. It is mechanical: it decides nothing about recording and
@@ -12,7 +14,10 @@
    - the unit's command file, its placeholders, the output copies and the untraced mark:
      orchestrator/src/orchestrator/verify_cache/units/collector.py;
    - strace's command line and its whole-token sentinels: df_child_trace.py::strace_template.
-   tests/scripts/test_df_verify_units_run.py pins that the two sides agree. */
+   The conf's and the command file's tags and the journal's JSON keys are still spelled here. A
+   disagreement there is loud: a conf it cannot read makes it run the test untraced and journal a
+   Fault, a command file Python cannot read is that unit's FAULT, and close names every journal
+   line that is no record. tests/scripts/test_df_verify_units_run.py pins that the two sides agree. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -33,34 +38,12 @@
 #include <unistd.h>
 
 #if !defined(DF_VU_PYTHON) || !defined(DF_VU_ENTRY) || !defined(DF_VU_SHIM)
-#error "build through df_verify_units.py --build, which defines DF_VU_PYTHON, DF_VU_ENTRY and DF_VU_SHIM"
+#error "build through df_verify_units.py --build, which defines DF_VU_PYTHON, DF_VU_ENTRY, DF_VU_SHIM and every DF_VU_ name"
 #endif
 
 extern char **environ;
 
-#define VARIABLE_PREFIX "DF_VERIFY_UNITS"
-#define SESSION_VARIABLE "DF_VERIFY_UNITS_SESSION"
-#define JOURNAL "journal.jsonl"
-#define UNITS_DIR "units"
-#define CLIENT_DIR "client"
-#define COMMAND_FILE "command"
-#define TRACE_FILE "trace"
-#define TRACE_LOCK "trace.lock"
-#define TRACER_CPU "tracer.cpu"
-#define OUTPUTS_DIR "outputs"
-#define UNTRACED_MARK "untraced"
-#define UNIT_TEMP_PREFIX "df-unit-"
 #define UNIT_DIR_TEMPLATE "u-XXXXXX"
-#define CONF_VERSION "df-verify-units-conf/1\n"
-#define COMMAND_VERSION "df-verify-units-command/1\n"
-#define FIELDS_END "end"
-#define UNIT_TEMP_PLACEHOLDER "@DF_UNIT_TEMP@"
-#define TRACE_TOKEN "<trace>"
-#define PRELOAD_TOKEN "<preload>"
-#define LOCK_TOKEN "<lock>"
-#define CPU_TOKEN "<cpu>"
-#define COMMAND_TOKEN "<command>"
-#define PRELOAD "LD_PRELOAD"
 #define DEFAULT_TEMP "/tmp"
 
 /* --- growable bytes ------------------------------------------------------------------------- */
@@ -196,7 +179,7 @@ static void add_json_text_or_null(Buffer *buffer, const char *text) {
 
 static int append_record(const char *session, Buffer *record) {
     add_text(record, "}\n");
-    char *path = format("%s/%s", session, JOURNAL);
+    char *path = format("%s/%s", session, DF_VU_JOURNAL);
     int descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
     free(path);
     if (descriptor < 0) return -1;
@@ -266,7 +249,7 @@ static void remove_variable(Environment *environment, const char *name) {
 static Environment inherited_environment(void) {
     Environment environment = empty_environment();
     for (char **entry = environ; *entry; entry++) {
-        if (!strchr(*entry, '=') || strncmp(*entry, VARIABLE_PREFIX, strlen(VARIABLE_PREFIX)) == 0) continue;
+        if (!strchr(*entry, '=') || strncmp(*entry, DF_VU_VARIABLE_PREFIX, strlen(DF_VU_VARIABLE_PREFIX)) == 0) continue;
         char *name = strndup(*entry, name_length(*entry));
         if (find_variable(&environment, name) < 0) append_entry(&environment, *entry);
         free(name);
@@ -320,9 +303,9 @@ static void keep_field(Conf *conf, const char *tag, const char *const values[2])
 static int read_conf(const char *path, Conf *conf) {
     memset(conf, 0, sizeof *conf);
     if (read_file(path, &conf->bytes) != 0) return -1;
-    size_t version = strlen(CONF_VERSION);
+    size_t version = strlen(DF_VU_CONF_VERSION);
     char *data = conf->bytes.data, *end = data + conf->bytes.length;
-    if (conf->bytes.length <= version || memcmp(data, CONF_VERSION, version) != 0 || end[-1] != '\0') return -1;
+    if (conf->bytes.length <= version || memcmp(data, DF_VU_CONF_VERSION, version) != 0 || end[-1] != '\0') return -1;
     size_t tokens = 0;
     for (char *at = data + version; at < end; at++) tokens += *at == '\0';
     conf->fixed = calloc(tokens, sizeof *conf->fixed);
@@ -333,7 +316,7 @@ static int read_conf(const char *path, Conf *conf) {
     for (char *at = data + version; at < end;) {
         const char *tag = at;
         at += strlen(at) + 1;
-        if (strcmp(tag, FIELDS_END) == 0) {
+        if (strcmp(tag, DF_VU_FIELDS_END) == 0) {
             int tracing = conf->strace_arg_count > 0;
             return at == end && conf->root && conf->policy && conf->retry && tracing != (conf->not_tracing != NULL)
                    ? 0 : -1;
@@ -352,10 +335,10 @@ static int read_conf(const char *path, Conf *conf) {
 }
 
 static void policy_key(const char *policy, char key[17]) {
-    uint64_t hash = 0xCBF29CE484222325ULL;
+    uint64_t hash = DF_VU_FNV_OFFSET;
     for (const unsigned char *at = (const unsigned char *)policy; *at; at++) {
         hash ^= *at;
-        hash *= 0x100000001B3ULL;
+        hash *= DF_VU_FNV_PRIME;
     }
     snprintf(key, 17, "%016llx", (unsigned long long)hash);
 }
@@ -384,7 +367,7 @@ static int current_conf(const char *session, const char *policy, const char *key
         *why = "the policy file cannot be read";
         return -1;
     }
-    char *path = format("%s/%s/%s", session, CLIENT_DIR, key);
+    char *path = format("%s/%s/%s", session, DF_VU_CLIENT_DIR, key);
     for (int attempt = 0; attempt < 2; attempt++) {
         if (read_conf(path, conf) == 0 && strlen(conf->policy) == bytes.length &&
             memcmp(conf->policy, bytes.data, bytes.length) == 0)
@@ -434,9 +417,8 @@ static const char *checked(const Options *options) {
     if (!options->argv[0]) return "no command after --";
     if (!options->unit_class || !options->unit || !options->unit[0] || !options->attempt || !options->policy)
         return "--class, --unit, --attempt and --policy are required";
-    static const char *const classes[] = {"rust", "infra", "gui"}; /* documents.py::TestUnitClass */
-    for (size_t index = 0; index < sizeof classes / sizeof *classes; index++)
-        if (strcmp(options->unit_class, classes[index]) == 0) return NULL;
+    for (const char *name = DF_VU_CLASSES; *name; name += strlen(name) + 1) /* documents.py::TestUnitClass */
+        if (strcmp(options->unit_class, name) == 0) return NULL;
     return "--class names no class";
 }
 
@@ -503,10 +485,10 @@ typedef struct {
 
 /* *value* as the command file keeps it: the unit's temporary directory and each output as placeholders. */
 static char *canonical(const Unit *unit, const char *value) {
-    if (strcmp(value, unit->unit_temp) == 0) return strdup(UNIT_TEMP_PLACEHOLDER);
+    if (strcmp(value, unit->unit_temp) == 0) return strdup(DF_VU_UNIT_TEMP_PLACEHOLDER);
     for (size_t index = 0; index < unit->options.output_count; index++)
         if (strcmp(value, unit->options.outputs[index]) == 0 || strcmp(value, unit->outputs[index]) == 0)
-            return format("@DF_OUTPUT_%zu@", index + 1);
+            return format("%s%zu%s", DF_VU_OUTPUT_PLACEHOLDER_PREFIX, index + 1, DF_VU_OUTPUT_PLACEHOLDER_SUFFIX);
     return strdup(value);
 }
 
@@ -571,7 +553,7 @@ static void add_limits(Buffer *command) {
    the processor count, the affinity and the limits. */
 static int write_command(const Unit *unit, const Environment *environment) {
     Buffer command = {0};
-    add_text(&command, COMMAND_VERSION);
+    add_text(&command, DF_VU_COMMAND_VERSION);
     for (char **argument = unit->options.argv; *argument; argument++) add_field(&command, "arg", 1, canonical(unit, *argument));
     char **sorted = calloc(environment->count + 1, sizeof *sorted);
     memcpy(sorted, environment->entries, environment->count * sizeof *sorted);
@@ -586,8 +568,8 @@ static int write_command(const Unit *unit, const Environment *environment) {
     add_field(&command, "cpus", 1, count);
     add_affinity(&command);
     add_limits(&command);
-    add_field(&command, FIELDS_END, 0);
-    char *path = format("%s/%s", unit->unit_dir, COMMAND_FILE);
+    add_field(&command, DF_VU_FIELDS_END, 0);
+    char *path = format("%s/%s", unit->unit_dir, DF_VU_COMMAND_FILE);
     return write_file(path, command.data, command.length);
 }
 
@@ -635,13 +617,13 @@ static char **strace_argv(const Conf *conf, const Unit *unit, const Environment 
     size_t command_length = 0;
     while (unit->options.argv[command_length]) command_length++;
     char **argv = calloc(conf->strace_arg_count + command_length + 1, sizeof *argv);
-    const char *preload = get_variable(environment, PRELOAD);
+    const char *preload = get_variable(environment, DF_VU_PRELOAD_ENV);
     size_t at = 0;
     for (size_t index = 0; index < conf->strace_arg_count; index++) {
         const char *token = conf->strace_args[index];
-        if (strcmp(token, TRACE_TOKEN) == 0) argv[at++] = format("%s/%s", unit->unit_dir, TRACE_FILE);
-        else if (strcmp(token, PRELOAD_TOKEN) == 0) argv[at++] = preload ? format("%s=%s", PRELOAD, preload) : PRELOAD;
-        else if (strcmp(token, COMMAND_TOKEN) == 0)
+        if (strcmp(token, DF_VU_TRACE_TOKEN) == 0) argv[at++] = format("%s/%s", unit->unit_dir, DF_VU_TRACE_FILE);
+        else if (strcmp(token, DF_VU_PRELOAD_TOKEN) == 0) argv[at++] = preload ? format("%s=%s", DF_VU_PRELOAD_ENV, preload) : DF_VU_PRELOAD_ENV;
+        else if (strcmp(token, DF_VU_COMMAND_TOKEN) == 0)
             for (size_t argument = 0; argument < command_length; argument++) argv[at++] = unit->options.argv[argument];
         else argv[at++] = (char *)token;
     }
@@ -654,8 +636,8 @@ static Environment strace_environment(const Conf *conf, const Unit *unit, const 
     for (size_t index = 0; index < test->count; index++) append_entry(&environment, test->entries[index]);
     for (size_t index = 0; index < conf->strace_env_count; index++) {
         const char *value = conf->strace_env[index].value;
-        if (strcmp(value, LOCK_TOKEN) == 0) value = format("%s/%s", unit->unit_dir, TRACE_LOCK);
-        else if (strcmp(value, CPU_TOKEN) == 0) value = format("%s/%s", unit->unit_dir, TRACER_CPU);
+        if (strcmp(value, DF_VU_LOCK_TOKEN) == 0) value = format("%s/%s", unit->unit_dir, DF_VU_TRACE_LOCK);
+        else if (strcmp(value, DF_VU_CPU_TOKEN) == 0) value = format("%s/%s", unit->unit_dir, DF_VU_TRACER_CPU);
         set_variable(&environment, conf->strace_env[index].name, value);
     }
     return environment;
@@ -674,7 +656,7 @@ static Environment test_environment(const Conf *conf, const char *unit_temp) {
 /* The unit's own temporary directory under the TMPDIR this process inherited, by its real path. */
 static char *make_unit_temp(void) {
     const char *base = getenv("TMPDIR");
-    char *template = format("%s/%sXXXXXX", base && base[0] == '/' ? base : DEFAULT_TEMP, UNIT_TEMP_PREFIX);
+    char *template = format("%s/%sXXXXXX", base && base[0] == '/' ? base : DEFAULT_TEMP, DF_VU_UNIT_TEMP_PREFIX);
     if (!mkdtemp(template)) return NULL;
     char *real = realpath(template, NULL);
     return real ? real : template;
@@ -694,7 +676,7 @@ static char *output_path(const char *path, const char *cwd) {
 }
 
 static void copy_outputs(const Unit *unit) {
-    char *directory = format("%s/%s", unit->unit_dir, OUTPUTS_DIR);
+    char *directory = format("%s/%s", unit->unit_dir, DF_VU_OUTPUTS_DIR);
     for (size_t index = 0; index < unit->options.output_count; index++) {
         if (access(unit->outputs[index], F_OK) != 0) continue;
         mkdir(directory, 0755);
@@ -732,11 +714,11 @@ static void exit_as(int status) {
 
 /* Why a unit runs untraced: no recording could be made of it, or there is no tracer. */
 static const char *untraced_reason(const Options *options, const Conf *conf) {
-    if (options->attempt > 1) return "later_attempt";
-    if (strcmp(conf->retry, "1") == 0) return "retry";
+    if (options->attempt > 1) return DF_VU_LATER_ATTEMPT;
+    if (strcmp(conf->retry, "1") == 0) return DF_VU_RETRY;
     for (size_t index = 0; index < conf->never_trace_count; index++)
-        if (strcmp(options->unit, conf->never_trace[index]) == 0) return "never_trace";
-    return conf->not_tracing ? "no_tracer" : NULL;
+        if (strcmp(options->unit, conf->never_trace[index]) == 0) return DF_VU_NEVER_TRACE;
+    return conf->not_tracing ? DF_VU_NO_TRACER : NULL;
 }
 
 static const int FORWARDED[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
@@ -774,8 +756,8 @@ static int run(int argc, char **argv) {
     fault_argv = unit.options.argv;
     fault_unit = unit.options.unit && unit.options.unit[0] ? unit.options.unit : NULL;
     if (why) fallback(why);
-    unit.session = getenv(SESSION_VARIABLE);
-    if (!unit.session || !unit.session[0]) fallback("no " SESSION_VARIABLE);
+    unit.session = getenv(DF_VU_SESSION_VARIABLE);
+    if (!unit.session || !unit.session[0]) fallback("no " DF_VU_SESSION_VARIABLE);
     fault_session = unit.session;
     unit.cwd = getcwd(NULL, 0);
     if (!unit.cwd) fallback("the working directory cannot be named");
@@ -787,7 +769,7 @@ static int run(int argc, char **argv) {
     if (current_conf(unit.session, policy, key, &conf, &why) != 0) fallback(why);
     unit.untraced = untraced_reason(&unit.options, &conf);
 
-    char *units = format("%s/%s", unit.session, UNITS_DIR);
+    char *units = format("%s/%s", unit.session, DF_VU_UNITS_DIR);
     if (mkdir(units, 0755) != 0 && errno != EEXIST) fallback("the session's units directory cannot be made");
     char *unit_dir = format("%s/%s", units, UNIT_DIR_TEMPLATE);
     if (!mkdtemp(unit_dir)) fallback("the unit's directory cannot be made");
@@ -827,7 +809,7 @@ static int run(int argc, char **argv) {
         sigprocmask(SIG_SETMASK, &previous, NULL);
         if (strace) {
             execve(strace[0], strace, strace_env.entries);
-            char *mark = format("%s/%s", unit.unit_dir, UNTRACED_MARK);
+            char *mark = format("%s/%s", unit.unit_dir, DF_VU_UNTRACED_MARK);
             write_file(mark, "", 0);
         }
         exec_test(unit.options.argv, &test);
