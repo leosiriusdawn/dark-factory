@@ -18,13 +18,16 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, TypeVar
 
+import _checkout as _checkout
+from escalation.action_effects import CLOSING_ACTIONS as _TABLE_CLOSING_ACTIONS
+from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
-from orchestrator.decision_registry import (
+from shared.project_id import fold_project_token
+from shared.session.decisions import (
     UNKNOWN_QUEUE,
     DecisionCloseRefused,
     refuse_unclosable_arguments,
 )
-from shared.project_id import fold_project_token
 from sitting.inventory import OpenItem, queue_tag
 
 from orchestrator import session_registry
@@ -37,10 +40,11 @@ SITTING_RULING_CLASS = 'actionable'
 """The class of a close that carries a human decision on the record, per
 ``skills/escalation-watcher-auto/SKILL.md`` "Classify the resolution (``resolution_class``)"."""
 
-RESOLVE_ACTIONS: tuple[str, ...] = ('resume', 'restart', 'park', 'abandon', 'close_only')
-"""Mirrors ``escalation/src/escalation/server.py::RESOLVE_ACTIONS``; the test holds the two equal."""
-CLOSING_ACTIONS: tuple[str, ...] = tuple(action for action in RESOLVE_ACTIONS if action != 'park')
-"""The resolve actions that close a record; ``park`` leaves it open, so it is no answer to apply."""
+CLOSING_ACTIONS: tuple[str, ...] = tuple(str(action) for action in _TABLE_CLOSING_ACTIONS)
+"""``escalation/src/escalation/action_effects.py::CLOSING_ACTIONS`` as the wire strings a payload carries.
+
+The table's archiving actions: ``park`` leaves the record open, so it is no answer to apply.
+"""
 
 SESSION_REGISTRY_TOOL = 'cli:session_registry'
 FOLLOWUP_SOURCE = 'sitting-preparer'
@@ -67,7 +71,9 @@ class ResolveIntent:
 
     def __post_init__(self) -> None:
         if self.action not in RESOLVE_ACTIONS:
-            raise ValueError(f'unknown resolve action {self.action!r}; expected one of {list(RESOLVE_ACTIONS)}')
+            raise ValueError(
+                f'unknown resolve action {self.action!r}; expected one of {[str(a) for a in RESOLVE_ACTIONS]}'
+            )
         if type(self.recut) is not bool:
             raise ValueError(f'recut must be a bool, got {self.recut!r}')
         if (conflict := recut_action_conflict(self.action, self.recut)) is not None:
@@ -230,7 +236,7 @@ def append_details_payload(task_id: str, project_root: str, finding: Finding) ->
         'id': task_id,
         'project_root': project_root,
         'details': f'\n\nSitting finding ({finding.escalation_id}): {finding.summary}\n{finding.detail}',
-        'append': True,
+        'text_mode': 'append',
     })
 
 

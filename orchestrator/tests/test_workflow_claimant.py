@@ -300,9 +300,13 @@ class TestEveryWorkflowFilingSiteIsStamped:
 
     def test_all_escalation_constructions_pass_filing_claimant_run_id(self):
         calls = _escalation_call_sites(self._MODULE)
-        # Baseline at the time of writing; a drop means sites moved out of
-        # this module and the tripwire's coverage silently shrank.
-        assert len(calls) >= 17, f'expected >=17 Escalation(...) sites, found {len(calls)}'
+        # Baseline floor; a drop means sites moved out of this module and the
+        # tripwire's coverage silently shrank.  Lowered 17 -> 15 by task 4838,
+        # which folded the inline filings of _handle_wip_conflict and
+        # _handle_wip_recovery into the shared
+        # TaskWorkflow._file_halt_owning_l1 IN this module (consolidation,
+        # not a move out), so coverage did not shrink.
+        assert len(calls) >= 15, f'expected >=15 Escalation(...) sites, found {len(calls)}'
 
         unstamped = [
             node.lineno for node in calls

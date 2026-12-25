@@ -623,12 +623,19 @@ class TestInjectedInvokerSites:
 #: ClaudeShardAsker.__call__ and TaskCurator._invoke_curator match through
 #: their injected invokers, whose constructor default is invoke_with_cap_retry.
 #: The curator's single and batch calls share that one site.
+#: Task 12466 added a sixth, ClaudeClaimAsker.__call__ (the overtaken-claim
+#: adjudicator, built like ClaudeShardAsker), reviewed compliant:
+#: it matches through its injected invoker, defaulting to
+#: invoke_with_cap_retry, and spells no_mcp_servers_config() +
+#: strict_mcp_config=True at the call.
 #: Kept as an exact SET, not a count: a new
 #: matching caller anywhere in the tree must be looked at even when it is
-#: correctly scoped, and none of these five may silently vanish.
+#: correctly scoped, and none of these six may silently vanish.
 _KNOWN_SITES: frozenset[tuple[str, str]] = frozenset({
     ('fused-memory/src/fused_memory/maintenance/link_adjudicator.py',
      'ClaudeShardAsker.__call__'),
+    ('fused-memory/src/fused_memory/maintenance/overtaken_claim_adjudicator.py',
+     'ClaudeClaimAsker.__call__'),
     ('fused-memory/src/fused_memory/middleware/path_scope_adjudicator.py',
      'PathScopeAdjudicator.adjudicate'),
     ('fused-memory/src/fused_memory/middleware/task_curator.py',

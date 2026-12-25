@@ -19,7 +19,7 @@ from typing import Protocol, TypeVar
 from fused_memory.backends.falkor_server_identity import FalkorServerIdentity
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.config.schema import FalkorServerAlarmConfig
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 

@@ -11,24 +11,26 @@ without it (pytest-asyncio STRICT; see test_flake_report.py's module docstring).
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
 from _flake_ledger_fakes import FakeLedgerTaskClient
-from _flake_ledger_seed import seed_debt, seed_occurrence
+from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_debt, seed_occurrence
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_report
-from orchestrator.config import FlakeLedgerConfig
+from orchestrator.config import FlakeLedgerConfig, OrchestratorConfig
 from orchestrator.flake_debt_acceptance import DebtAcceptance, accept_debt
 from orchestrator.flake_health import (
     HEALTH_ESCALATION_ROLE,
@@ -49,6 +51,7 @@ from orchestrator.flake_ledger import (
     open_debt,
     read_debt,
 )
+from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
 PROJECT = 'dark_factory'
@@ -202,6 +205,7 @@ class _SweepFixture:
         *,
         db_path: Path | None = None,
         without_queue: bool = False,
+        rerun_unreachable_by_call_site: Mapping[str, str] = MappingProxyType({}),
     ):
         return await self.sweep.run_tick(
             self.db_path if db_path is None else db_path,
@@ -210,6 +214,7 @@ class _SweepFixture:
             task_client=self.tasks,
             escalation_queue=None if without_queue else self.queue,
             filing_claimant_run_id=None,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
         )
 
 
@@ -290,6 +295,88 @@ class TestGateBlind:
         (record,) = _pending(fx.queue)
         assert 'offline_lane' in record.summary
         assert 'merge_gate' not in record.summary
+
+
+# reify's 2026-08-30..12-07 merge_gate unconfirmable mix, scaled down to twelve rows.
+_REIFY_UNCONFIRMABLE_REASONS = (
+    ('no_recoverable_node_ids',) * 8
+    + ('other_leg_failed',) * 2
+    + ('leg_without_verdict:lint_error',) * 2
+)
+
+
+def _seed_reify_shaped_history(db_path: Path, *, before: datetime = NOW) -> None:
+    """Twelve merge_gate unconfirmables naming no test, one minute apart, in the window."""
+    for i, reason in enumerate(_REIFY_UNCONFIRMABLE_REASONS):
+        seed_occurrence(
+            db_path,
+            test_id=UNKNOWN_TEST_ID,
+            observed_at=(before - timedelta(hours=1, minutes=i)).isoformat(),
+            verdict=FlakeVerdict.unconfirmable,
+            detail=json.dumps({'unconfirmable_reason': reason}),
+        )
+
+
+def _reify(tmp_path: Path) -> Mapping[str, str]:
+    """The production mapping for a reify-shaped config: no module, an opaque root command."""
+    return rerun_unreachable_by_call_site(
+        OrchestratorConfig(project_root=tmp_path, test_command=REIFY_ROOT_TEST_COMMAND),
+    )
+
+
+@pytest.mark.asyncio
+class TestGateBlindNotApplicable:
+    """Task 13157: a call site whose isolated rerun cannot run any of the project's tests
+    is reported as not applicable, not escalated as blind."""
+
+    async def test_a_reify_shaped_history_files_nothing(self, fx, tmp_path):
+        _seed_reify_shaped_history(fx.db_path)
+
+        report = await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
+
+        assert report == HealthPassReport(filed=(), deduped=0)
+        assert _pending(fx.queue) == []
+
+    async def test_the_same_history_at_a_pytest_project_still_files(self, fx):
+        _seed_reify_shaped_history(fx.db_path)
+
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue)
+        assert record.category == GATE_BLIND
+        assert record.level == 2
+        assert record.severity == 'critical'
+        assert 'merge_gate' in record.summary
+        assert report is not None
+        assert len(report.filed) == 1, report
+
+    async def test_a_not_applicable_merge_gate_does_not_silence_another_call_site(
+        self, fx, tmp_path,
+    ):
+        _seed_reify_shaped_history(fx.db_path)
+        _seed_unconfirmable(fx.db_path, 8, call_site=FlakeCallSite.offline_lane)
+
+        await fx.tick(_cfg(), rerun_unreachable_by_call_site=_reify(tmp_path))
+
+        (record,) = _pending(fx.queue)
+        assert 'offline_lane' in record.summary
+        assert 'merge_gate' not in record.summary
+
+    async def test_the_merge_gate_detail_says_it_fails_closed(self, fx):
+        _seed_reify_shaped_history(fx.db_path)
+        _seed_unconfirmable(fx.db_path, 8, call_site=FlakeCallSite.offline_lane)
+
+        await fx.tick(_cfg())
+
+        by_site = {
+            site: record for record in _pending(fx.queue, GATE_BLIND)
+            for site in ('merge_gate', 'offline_lane') if site in record.summary
+        }
+        assert set(by_site) == {'merge_gate', 'offline_lane'}, by_site
+        assert 'fails closed' in by_site['merge_gate'].detail, by_site['merge_gate'].detail
+        for record in by_site.values():
+            assert 'suppressing failures it cannot see' not in record.detail, record.detail
+        assert 'fails closed' not in by_site['offline_lane'].detail
 
 
 @pytest.mark.asyncio

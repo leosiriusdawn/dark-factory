@@ -5,15 +5,12 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
+import _checkout as _checkout
 from legibility import (
     census_findings,
     census_report,

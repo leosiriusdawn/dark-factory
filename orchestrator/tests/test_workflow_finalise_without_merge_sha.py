@@ -25,6 +25,7 @@ import pytest
 from _workflow_helpers import _Fixture, _init_git_repo, _make
 from escalation.queue import EscalationQueue
 
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.workflow import WorkflowOutcome, WorkflowState
 
@@ -53,11 +54,10 @@ def _arm_escalation_queue(f: _Fixture, tmp_path: Path) -> EscalationQueue:
 
 def _record_prior_work(f: _Fixture) -> None:
     """The implementer entry the real ``_has_prior_implementation`` reads as work."""
-    f.artifacts.append_iteration_log({
-        'agent': 'implementer', 'source': 'orchestrator',
-        'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-        'commit': 'newhead',
-    })
+    f.artifacts.append_iteration_entry(ImplementerIteration(
+        iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+        commit='newhead', summary='s1',
+    ))
 
 
 def _status_writes(f: _Fixture) -> list[str]:

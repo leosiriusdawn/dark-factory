@@ -362,7 +362,12 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
           above; use the `done_provenance` shape specified there.
      b. **Restore metadata** — `set_task_status` overwrites the metadata blob, nuking
         `dry_run_proposals` / `memory_hints` / `files`. Immediately
-        `update_task(..., append=true)` to restore them.
+        `update_task(..., metadata={<only the keys set_task_status dropped: dry_run_proposals,
+        memory_hints, files, as read by precondition 1's get_task>}, metadata_mode='additive')`
+        to restore them. Send only those keys, never the whole snapshot: echoing
+        `done_provenance`, `defects` or `defect_test_retirements` outside `replace` is refused,
+        and `additive` unions the restored lists into anything written since the snapshot
+        rather than overwriting it.
      c. Clean up: `git worktree remove .worktrees/<task_id>` and `git branch -d task/<task_id>`.
         After a [rebased solo landing](../_shared/deriving-landed-sha.md#rebased-solo-landing)
         `git branch -d` refuses, because the ref keeps its pre-rebase shas. `git branch -D
@@ -782,4 +787,6 @@ Return ONLY this JSON object (no prose):
 - **`merge_cancel` only on the arms "Aborting" lists** — that section is the single list.
 - One attempt. No retry loops. ABORT on the first sign of doubt. Resume mode is not a retry: it
   never resubmits or re-charges.
-- After `set_task_status`, restore metadata via `update_task(append=true)`.
+- After `set_task_status`, restore metadata via `update_task(metadata={<only the keys
+  set_task_status dropped: dry_run_proposals, memory_hints, files, as read by precondition 1's
+  get_task>}, metadata_mode='additive')`.

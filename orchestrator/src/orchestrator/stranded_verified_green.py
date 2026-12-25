@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,13 +39,22 @@ from orchestrator.artifacts import (
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.task_runtime import _derive_phase
+from orchestrator.task_write import TaskMetadataWriter
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.git_ops import GitOps
-    from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+    from orchestrator.merge_lane.types import (
+        IntakeHold,
+        MergeOutcome,
+        MergeRequest,
+        MergeRoute,
+        QueuedBranch,
+    )
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger(__name__)
+
 
 __all__ = [
     'DURABLE_MERGE_FAILURE_STATUSES',
@@ -57,6 +66,7 @@ __all__ = [
     'merge_request_marker_is_fresh',
     'submit_verified_green_merge_request',
 ]
+
 
 DURABLE_MERGE_FAILURE_STATUSES: frozenset[str] = frozenset({
     'conflict', 'blocked', 'error', 'unknown_branch',
@@ -261,7 +271,7 @@ async def detect_verified_green(
 #      (``TaskWorkflow._handle_ready_to_merge_report``), when the architect
 #      reports that only the physical merge is missing.
 #
-# They differ ONLY in the ``source`` event tag, the durable marker key, and the
+# They differ ONLY in the ``route`` (the ``source`` event tag), the durable marker key, and the
 # terminal done-callback — so the build→register-callback→enqueue→stamp
 # plumbing and its dedup predicate live here once rather than in lockstep
 # copies.  They live in THIS module (not harness.py) because workflow.py must
@@ -318,17 +328,20 @@ async def submit_verified_green_merge_request(
     module_configs: list[ModuleConfig],
     merge_queue: asyncio.Queue,
     event_store: EventStore | None,
-    source: str,
+    route: MergeRoute,
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
-    update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    update_task: TaskMetadataWriter,
+    task_priority: TaskPriorityLookup | None,
+    hold: IntakeHold | None = None,
+    pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeRequest:
     """Submit *branch* at *tip_sha* to the merge queue and stamp a dedup marker.
 
     Builds a ``MergeRequest`` (never pre-rebased, no task_files — the merge
     worker's own scoped re-verify is the sole gate; this helper NEVER advances
     main), registers *done_callback* on its future, enqueues it tagged with
-    *source*, and best-effort stamps ``metadata[marker_key] =
+    *route*, and best-effort stamps ``metadata[marker_key] =
     {tip_sha, request_id, submitted_at}`` via *update_task*.
 
     The marker stamp is deliberately best-effort: the request is already on the
@@ -336,6 +349,17 @@ async def submit_verified_green_merge_request(
     sweep, so a scheduler write failure must never abort the remediation.  It
     is written as a single key so merge-mode writes preserve siblings — and so
     the two callers' markers never clobber each other.
+
+    *hold*, when given, is the file hold the lane takes at the enqueue for a
+    task no workflow holds (task 10214, ``merge_hold_intake.py``); the
+    architect-desync exit passes none, since its workflow holds the files.
+
+    *pipeline_depth*, when given, is the merge worker's pipeline-depth
+    accessor, recorded on merge_queued as ``queue_depth`` (task 5622).
+
+    *task_priority* is the scheduler's tier lookup, recorded on merge_queued
+    as ``tier``, ``base_tier`` and ``pinned`` (task 10118); it is required so
+    no caller can leave it out silently.
 
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
@@ -355,9 +379,13 @@ async def submit_verified_green_merge_request(
         config=config,
         result=future,
         snapshot_tip=tip_sha,
+        route=route,
     )
     req.result.add_done_callback(done_callback)
-    await enqueue_merge_request(merge_queue, req, event_store, source=source)
+    await enqueue_merge_request(
+        merge_queue, req, event_store, hold=hold, pipeline_depth=pipeline_depth,
+        task_priority=task_priority,
+    )
 
     try:
         await update_task(
@@ -369,6 +397,7 @@ async def submit_verified_green_merge_request(
                     'submitted_at': datetime.now(UTC).isoformat(),
                 },
             },
+            metadata_mode='merge',
         )
     except Exception:
         logger.warning(

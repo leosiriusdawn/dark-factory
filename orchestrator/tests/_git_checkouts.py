@@ -23,12 +23,18 @@ def git(*args: str, cwd: Path) -> None:
 
 
 def main_checkout_with_lane(root: Path) -> tuple[Path, Path]:
-    """``(checkout, lane)``: a committed repo under *root* and one linked worktree of it."""
+    """``(checkout, lane)``: a committed repo under *root* and one linked worktree of it.
+
+    The checkout's own repo config carries the commit identity, which its linked
+    lane shares, so a commit in either tree needs no git configuration from
+    outside the repository.
+    """
     checkout = root / 'repo'
     checkout.mkdir()
     git('init', cwd=checkout)
-    git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit',
-        '--allow-empty', '-m', 'root', cwd=checkout)
+    git('config', 'user.email', 't@t', cwd=checkout)
+    git('config', 'user.name', 't', cwd=checkout)
+    git('commit', '--allow-empty', '-m', 'root', cwd=checkout)
     lane = root / 'lane'
     git('worktree', 'add', str(lane), '-b', 'task/1', cwd=checkout)
     return checkout, lane

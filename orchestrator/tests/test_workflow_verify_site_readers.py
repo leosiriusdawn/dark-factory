@@ -19,6 +19,7 @@ from orchestrator.merge_lane.disposition import (
     classify_merge_failure_disposition,
 )
 from orchestrator.stranded_verified_green import last_verified_green_tip
+from orchestrator.task_verify_reds import FailingTests, GreenAfterRed, TaskVerifyRed
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_evidence import TipUnresolved, VerifySite, workflow_verify_event_data
@@ -157,3 +158,76 @@ def test_an_empty_tip_is_refused_rather_than_recorded():
         _row_data((VerifySite.IMPLEMENT, True, ''))
 
     assert "''" in str(refused.value)
+
+
+def _emit_rows(store: EventStore, rows: list[Row]) -> int | None:
+    """Emit *rows*; the id of the newest green among them."""
+    newest_green = None
+    for row in rows:
+        row_id = store.emit(EventType.workflow_verify, task_id=_TASK_ID, data=_row_data(row))
+        if row[1]:
+            newest_green = row_id
+    return newest_green
+
+
+def _emit_red(store: EventStore) -> int:
+    red = TaskVerifyRed(
+        attempt=1, sha=_T2, base_sha='c' * 40, runner='local', duration_ms=7000,
+        category='test_failure', run_key='k' * 32,
+        failing=FailingTests.of(['src/x.py::test_bar']),
+    )
+    red_id = store.emit(EventType.task_verify_red, task_id=_TASK_ID, phase='verify', data=red.event_data())
+    assert red_id is not None
+    return red_id
+
+
+def _emit_link(store: EventStore, *, red_id: int, green_id: int) -> None:
+    link = GreenAfterRed(green_event_id=green_id, red_event_id=red_id, red_sha=_T2, green_sha=_T1, changed_files=None)
+    assert store.emit(
+        EventType.task_verify_green_after_red, task_id=_TASK_ID, phase='verify', data=link.event_data(),
+    ) is not None
+
+
+async def _answers(store: EventStore, repo: Path, merge_base_sha: str, main_sha: str) -> tuple:
+    classification = await classify_merge_failure_disposition(
+        verify_result=_FAILURE_IN_X, branch=f'task/{_TASK_ID}',
+        merge_base_sha=merge_base_sha, main_sha=main_sha, preexisting=False,
+        task_id=_TASK_ID, repo_root=repo, event_store=store,
+    )
+    return (
+        classification.disposition,
+        merge_completion_eligible(store, _TASK_ID),
+        last_verified_green_tip(store, _TASK_ID),
+        green_checkpoint_at_tip(store, EventType.workflow_verify, _TASK_ID, _T2),
+        green_checkpoint_at_tip(store, EventType.workflow_verify, _TASK_ID, _T1),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rows', [
+    pytest.param([IMPLEMENT_GREEN_T1, PRE_MERGE_RED_T2], id='implement-green-then-pre-merge-red'),
+    pytest.param([PRE_MERGE_GREEN_T2], id='pre-merge-green'),
+    pytest.param([UNRESOLVED_GREEN], id='unresolved-tip-green'),
+])
+async def test_red_task_verify_records_change_no_workflow_verify_readers_answer(tmp_path, rows):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', '-b', 'main'], cwd=repo, check=True)
+    merge_base_sha = _commit_x(repo, 'v1')
+    main_sha = _commit_x(repo, 'v2')
+
+    plain = EventStore(tmp_path / 'plain' / 'runs.db', run_id='r')
+    _emit_rows(plain, rows)
+    plain.emit(EventType.phase_enter, task_id=_TASK_ID, phase='merge')
+
+    with_reds = EventStore(tmp_path / 'with-reds' / 'runs.db', run_id='r')
+    red_id = _emit_red(with_reds)
+    green_id = _emit_rows(with_reds, rows)
+    assert green_id is not None
+    _emit_link(with_reds, red_id=red_id, green_id=green_id)
+    _emit_red(with_reds)
+    with_reds.emit(EventType.phase_enter, task_id=_TASK_ID, phase='merge')
+
+    assert await _answers(with_reds, repo, merge_base_sha, main_sha) == await _answers(
+        plain, repo, merge_base_sha, main_sha,
+    )

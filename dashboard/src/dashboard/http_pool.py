@@ -32,7 +32,7 @@ has returned. A cancellation delivered in that window, or inside the
 shielded ``_response_closed()`` cleanup, leaves the connection parked. The
 dashboard cancels in-flight requests as a matter of routine design (the
 ``active_tasks`` per-project and total budgets, ``task_runtime``'s probe
-budget, ``mcp_fanout``'s lock-acquire timeout, abandoned bypass refreshes), so
+budget, ``ttl_cache``'s lock-acquire timeout, abandoned bypass refreshes), so
 every one of those is a draw against this race.
 
 RELATIONSHIP TO TASK 3857. 3857's refutation stands, and this extends it
@@ -49,7 +49,7 @@ nor closed, is unreachable, and an in-flight one is owned, so never reaped.
 ``httpcore/_async/connection_pool.py::PoolByteStream.aclose`` delists its
 request on every path but one: a native asyncio cancel at ``_response_closed``'s
 lock checkpoint (no anyio shield stops one) strands an OWNED connection ACTIVE,
-unseen here. ``dashboard/data/memory.py::_post`` keeps such cancels out.
+unseen here. ``dashboard/data/mcp_client.py::_post`` keeps such cancels out.
 
 VERIFIED AGAINST httpx 0.28.1 / httpcore 1.0.9 — the same discipline, and the
 same reason, as ``app.py::_HTTP_KEEPALIVE_EXPIRY_SECONDS``: this module reads
@@ -422,7 +422,7 @@ async def reaper_loop(
 ) -> None:
     """Sweep *client*'s pool for orphans forever, at *interval*.
 
-    Shaped like ``app.py``'s ``_burndown_loop`` and ``_metrics_loop``, and for
+    Shaped like ``loops.py``'s ``burndown_loop`` and ``metrics_loop``, and for
     the same reason: a background task that dies on its first bad cycle is a
     background task that silently stopped doing its job. Each cycle's
     ``Exception`` is logged with its traceback and the next tick still runs.

@@ -60,13 +60,13 @@ from fused_memory.maintenance.link_heal_ledger import (
     RunSource,
 )
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
-from fused_memory.server.grouped_read import (
+from fused_memory.memory_metadata import (
     AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
     PARENT_ID_KEY,
     SIGHTING_KIND,
+    TRIAGE_CONTESTED_METADATA_KEY,
 )
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 LIMITS = RunLimits(
     max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,
@@ -560,6 +560,7 @@ async def adjudicated_apply(
         limits=LIMITS,
         filer=filer,
         source=RunSource.ADJUDICATOR,
+        projects=PROJECTS,
         approved_plan_sha256=approved_plan_sha256,
     )
 
@@ -687,7 +688,7 @@ async def replan_on_reused_verdicts(
     stale = await run_apply(
         store=harness.store(), ledger=ledger,
         limits=dataclasses.replace(LIMITS, misfile_share_ceiling=1.0),
-        filer=RecordingFiler(), source=RunSource.ADJUDICATOR,
+        filer=RecordingFiler(), source=RunSource.ADJUDICATOR, projects=PROJECTS,
     )
     assert stale.counts.skipped_stale == 30
     never_asked = always(Verdict.EXTENDS)

@@ -20,7 +20,7 @@ import aiosqlite
 from shared.project_id import project_id_for_root
 from shared.project_layout import runs_db
 from shared.quality_series.git_lines import GitTimeout, GitUnavailable, git_output
-from shared.tasks_db_readonly import connect_ro
+from shared.runs_read.query import open_runs_db
 
 from dashboard.data.quality_markers import (
     CuratedMarkers,
@@ -113,7 +113,7 @@ def _refresh_root(
 ) -> DerivedState:
     """*previous* advanced over the root's next routing rows, and every marker re-derived from it
     and from the root's stored *snapshots*."""
-    conn = connect_ro(runs_db(root))
+    conn = open_runs_db(runs_db(root))
     try:
         fold = fold_routing_decisions(conn, previous, batch=batch)
         derived = derive(fold, conn, snapshots=snapshots)

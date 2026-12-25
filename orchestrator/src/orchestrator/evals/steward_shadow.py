@@ -146,6 +146,7 @@ def steward_shadow_invocation(
     ``TaskSteward`` passes it.
     """
     isolation = steward_shadow_isolation(orch_config, worktree, cell_id=cell_id)
+    scope = invocation_scope(orch_config, STEWARD)
     invocation: dict[str, Any] = {
         'prompt': prompt,
         'system_prompt': STEWARD.system_prompt,
@@ -156,9 +157,8 @@ def steward_shadow_invocation(
         'max_budget_usd': max_budget_usd,
         'allowed_tools': STEWARD.allowed_tools or None,
         'disallowed_tools': STEWARD.disallowed_tools or None,
-        'claude_md_in_system_prompt': invocation_scope(
-            orch_config, STEWARD,
-        ).claude_md_in_system_prompt,
+        'claude_md_in_system_prompt': scope.claude_md_in_system_prompt,
+        'codex_auth': scope.codex_auth,
         **isolation,
     }
     if isolation['sandbox_modules'] is not None:
@@ -344,7 +344,7 @@ async def run_steward_l0(
         resume_prior_total_cost_usd=armed_prior,
     )
 
-    async def rebuild_prompt() -> str:
+    async def build_prompt() -> str:
         fresh = StewardBriefingChoice(
             initial=True, resume_session_id=None, handled=choice.handled,
             earlier_attempts=choice.earlier_attempts,
@@ -361,7 +361,7 @@ async def run_steward_l0(
             f'Shadow steward cell {cell.cell_id} ({arm})',
             invoke_fn=invoke_with_unserved_recorder,
             backend=request.candidate.backend,
-            rebuild_prompt=rebuild_prompt,
+            build_prompt=build_prompt,
             resume_delivers_prompt=True,
             timeout_seconds=base_config.timeouts.steward,
             **kwargs,

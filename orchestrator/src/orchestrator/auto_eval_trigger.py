@@ -11,12 +11,13 @@ from orchestrator.workflow_types import WorkflowOutcome
 
 # Block categories that never trigger an auto-eval redo whatever their phase:
 # they report the worktree, the host or the run's wall clock, not the plan, so
-# a full-path redo would meet the same failure. The WorktreeConflictError,
-# BranchResetError and VerifyInfraError rows of
-# orchestrator/src/orchestrator/workflow_types.py::_disposition_table route to
-# three of them.
+# a full-path redo would meet the same failure. The WorktreeConflictError row
+# of orchestrator/src/orchestrator/workflow_types.py::_disposition_table routes
+# to worktree_rebase_conflict, and its BranchResetError and VerifyInfraError
+# rows to branch_reset and infra_issue. wip_conflict stays for the
+# merge-halt records and for rows filed before task 4838 split it.
 AUTO_EVAL_EXCLUDED_BLOCK_CATEGORIES: frozenset[str] = frozenset(
-    {'wip_conflict', 'infra_issue', 'branch_reset'},
+    {'worktree_rebase_conflict', 'wip_conflict', 'infra_issue', 'branch_reset'},
 )
 
 

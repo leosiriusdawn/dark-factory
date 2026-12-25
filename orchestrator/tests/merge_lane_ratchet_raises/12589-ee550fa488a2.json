@@ -1,0 +1,12 @@
+{
+  "task_id": "12589",
+  "reason": "Net-additive test rig: orchestrator/tests/_queued_work_launch_rig.py drives the real Harness._run_slot -> build_workflow -> TaskWorkflow over a real git repo for starts on queued work (PRD 5.5). Harness exposes no public seam for the slot run, its in-flight merge registry, its escalation queue or its run id, so the rig reads those four as the existing _api_outage_sim.py rig does.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6069,
+      "current": 6073
+    }
+  ]
+}

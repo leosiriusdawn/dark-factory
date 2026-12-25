@@ -1,0 +1,66 @@
+{
+  "task_id": "7038",
+  "reason": "remote verify-host disk gate: 'disk' D6 class, low-disk alarm, remote ENOSPC benches the host",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 110,
+      "current": 114
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_alarm_host",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::probe_host",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 56,
+      "current": 59
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify::_dispatch_attempts",
+      "baseline": 4,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 131,
+      "current": 136
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::_HostUnavailability::alarm_due",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::escalation_policy",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::quarantine_class",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6526,
+      "current": 6544
+    }
+  ]
+}

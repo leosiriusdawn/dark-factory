@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.module_charter import derive_modules
 from orchestrator.recovered_merge_holds import RecoveredMergeHolds
-from orchestrator.rejoin_wait import RejoinWaitPass
+from orchestrator.rejoin_wait import AGENT_ROLE, CATEGORY, RejoinWaitPass, close_wait_alarms
 from orchestrator.scheduler import Scheduler
 
 pytestmark = pytest.mark.medium
@@ -209,6 +210,26 @@ async def test_an_unread_status_files_nothing_and_releases_nothing(
     assert scene.held() == scene.keys
 
 
+@pytest.mark.asyncio
+async def test_a_task_started_while_its_row_is_read_is_left_without_an_alarm(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_row = scene.statuses.get_task
+
+    async def _started_meanwhile(task_id: str, /) -> dict | None:
+        row = await read_row(task_id)
+        assert scene.scheduler.release_restored_hold(task_id)
+        close_wait_alarms(scene.escalations, task_id, request_id=_REQUEST_ID)
+        return row
+
+    monkeypatch.setattr(scene.statuses, 'get_task', _started_meanwhile)
+
+    await scene.wait_pass().run_pass()
+
+    assert scene.filed() == []
+    assert scene.store.fetch_events_by_type('escalation_created') == []
+
+
 _ROW_FACTS_DEFECT = 'review:10216:3c908316d848'
 _BEAT = '2026-12-09T05:00:00+00:00'
 
@@ -250,3 +271,101 @@ class TestTheL1StatesTheLiveRow:
         [esc] = scene.filed()
         assert 'row unread' in esc.detail
         assert 'status:' not in esc.detail
+
+
+def _pending_record(
+    queue: EscalationQueue, task_id: str, *, agent_role: str = AGENT_ROLE, category: str = CATEGORY,
+) -> Escalation:
+    esc = Escalation(
+        id=queue.make_id(task_id), task_id=task_id, agent_role=agent_role, severity='blocking',
+        category=category, summary=f'{agent_role} {category}', detail='',
+        suggested_action='investigate_and_retry', level=1,
+    )
+    queue.submit(esc)
+    return esc
+
+
+@pytest.mark.asyncio
+class TestTheWaitAlarmIsClosedWhenTheTaskStarts:
+    async def test_the_filed_alarm_is_resolved_naming_the_start_and_the_stamp(
+        self, scene: _Scene,
+    ) -> None:
+        await scene.wait_pass().run_pass()
+        [alarm] = scene.filed()
+
+        closed = close_wait_alarms(scene.escalations, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [alarm.id]
+        resolved = scene.escalations.get(alarm.id)
+        assert resolved is not None
+        assert (resolved.status, resolved.resolved_by) == ('resolved', AGENT_ROLE)
+        assert resolved.resolution is not None
+        assert 'started' in resolved.resolution
+        assert _REQUEST_ID in resolved.resolution
+
+    async def test_records_it_did_not_file_are_left_pending(self, scene: _Scene) -> None:
+        await scene.wait_pass().run_pass()
+        [alarm] = scene.filed()
+        left = [
+            _pending_record(scene.escalations, _TID, agent_role='steward'),
+            _pending_record(scene.escalations, _TID, category='task_failure'),
+            _pending_record(scene.escalations, '41'),
+        ]
+
+        closed = close_wait_alarms(scene.escalations, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [alarm.id]
+        for esc in left:
+            record = scene.escalations.get(esc.id)
+            assert record is not None and record.status == 'pending'
+
+
+def test_without_an_escalation_queue_nothing_is_closed() -> None:
+    assert close_wait_alarms(None, _TID, request_id=_REQUEST_ID) == []
+
+
+class TestAFailingQueueNeverStopsTheStart:
+    def test_an_alarm_that_fails_to_resolve_is_skipped_and_the_rest_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'escalations')
+        stuck, closable = _pending_record(queue, _TID), _pending_record(queue, _TID)
+        resolve = queue.resolve
+
+        def _resolve(escalation_id: str, *args, **kwargs):
+            if escalation_id == stuck.id:
+                raise OSError('queue dir unwritable')
+            return resolve(escalation_id, *args, **kwargs)
+
+        monkeypatch.setattr(queue, 'resolve', _resolve)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rejoin_wait'):
+            closed = close_wait_alarms(queue, _TID, request_id=_REQUEST_ID)
+
+        assert closed == [closable.id]
+        record = queue.get(stuck.id)
+        assert record is not None and record.status == 'pending'
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert stuck.id in warning.getMessage()
+
+    def test_an_unreadable_queue_closes_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = EscalationQueue(tmp_path / 'escalations')
+        alarm = _pending_record(queue, _TID)
+        monkeypatch.setattr(queue, 'get_by_task', _raises(OSError('queue dir unreadable')))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rejoin_wait'):
+            closed = close_wait_alarms(queue, _TID, request_id=_REQUEST_ID)
+
+        assert closed == []
+        record = queue.get(alarm.id)
+        assert record is not None and record.status == 'pending'
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert _TID in warning.getMessage()
+
+
+def _raises(error: Exception):
+    def _raise(*_args, **_kwargs):
+        raise error
+    return _raise

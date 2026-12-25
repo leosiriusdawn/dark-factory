@@ -2,7 +2,7 @@
 # install-memory-metadata-coverage-census-timer.sh -- install (or re-install,
 # idempotently) the nightly canonical/topic stamping COVERAGE census +
 # retro-stamp rehearsal systemd user timer (task 4006). Mirrors
-# scripts/install-reclaim-orphaned-worktrees-timer.sh.
+# scripts/install-flag-marker-sweep-timer.sh.
 #
 # Usage: install-memory-metadata-coverage-census-timer.sh
 #
@@ -11,8 +11,8 @@
 # daemon, and enables+starts the timer (arming the nightly 05:00 recurrence).
 # Idempotent: safe to re-run.
 #
-# DELIBERATELY DOES NOT KICK AN IMMEDIATE RUN -- unlike the flag-marker and
-# reclaim installers, which do. Those drain a backlog that is safe to drain
+# DELIBERATELY DOES NOT KICK AN IMMEDIATE RUN -- unlike the flag-marker
+# installer, which does. That one drains a backlog that is safe to drain
 # now. This job is a paginated full scroll of both live Qdrant
 # collections that APPENDS a row to the committed trend history -- so an
 # install-time firing would put an unreviewed, off-cadence row into the series

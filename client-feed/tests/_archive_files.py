@@ -1,4 +1,4 @@
-"""Fixture verify-archive files under a root's data/verify-logs/<task id>/, in the orchestrator's filename grammar."""
+"""Fixture verify-archive files under a root's verify_logs_dir/<task id>/, in the orchestrator's filename grammar."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
+from shared.project_layout import verify_logs_dir
+
 TASK_ID = 7
 SECRET_CMD = 'uv run pytest /home/someone/private/tests'
 SECRET_HINT = 'AssertionError: secret customer value 0.393'
@@ -16,7 +18,7 @@ SECRET_TEXT = 'SECRET-TRACEBACK-TEXT /home/someone/private/test_a.py:12'
 
 
 def task_dir(root: Path, task_id: int = TASK_ID) -> Path:
-    path = root / 'data' / 'verify-logs' / str(task_id)
+    path = verify_logs_dir(root) / str(task_id)
     path.mkdir(parents=True, exist_ok=True)
     return path
 

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _sdk_client_stubs import sdk_client_double
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
 
 from fused_memory.config.schema import ReconciliationConfig
@@ -988,8 +988,6 @@ async def _run_cli(agent: AgentLoop, result: AgentResult, payload: str = 'payloa
 async def test_cli_run_is_one_invocation_returning_the_terminal_payload():
     from pathlib import Path
 
-    from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
-
     config = _make_cli_config()
     agent = _cli_agent(config=config)
     payload, mock_invoke = await _run_cli(
@@ -1009,7 +1007,10 @@ async def test_cli_run_is_one_invocation_returning_the_terminal_payload():
     assert kwargs['strict_mcp_config'] is True
     assert kwargs['model'] == config.agent_llm_model
     assert kwargs['timeout_seconds'] == float(config.agent_cli_timeout_seconds)
-    assert kwargs['cap_wait_sanity_secs'] == RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+    # Task 14768: no narrowed cap patience, so invoke_with_cap_retry's 14-day
+    # default applies; the targeted verify runs after its run row settles
+    # (targeted.py::TargetedReconciler.reconcile_task).
+    assert 'cap_wait_sanity_secs' not in kwargs
     assert kwargs['cwd'] == Path(config.explore_codebase_root)
     assert not kwargs.get('resume_session_id')
     assert not kwargs.get('resume_delivers_prompt')

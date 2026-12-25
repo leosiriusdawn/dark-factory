@@ -91,3 +91,19 @@ def test_an_unreadable_config_cannot_confirm_identity_and_names_the_task(
 
     assert reviewer_config_fingerprint(config, {}, task_id='4242') is None
     assert 'Task 4242' in caplog.text
+
+
+def _severity_check_config(on: bool) -> OrchestratorConfig:
+    return OrchestratorConfig().model_copy(update={'review_blocker_severity_check': on})
+
+
+def test_the_severity_check_switch_moves_the_digest() -> None:
+    assert _digest(_severity_check_config(False)) != _digest(_severity_check_config(True))
+
+
+def test_a_severity_checker_pin_moves_the_digest_only_while_the_check_is_on() -> None:
+    pin = {'model_overrides': {'blocker_severity_checker': 'opus'}}
+    on, off = _severity_check_config(True), _severity_check_config(False)
+
+    assert _digest(on, pin) != _digest(on, {})
+    assert _digest(off, pin) == _digest(off, {})

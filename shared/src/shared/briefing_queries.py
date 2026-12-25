@@ -27,6 +27,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from shared.declared_files import declared_files
+from shared.memory_hints import executed_hint_queries
+
 AREA_TERM_LIMIT = 8
 """Most area terms a query is phrased from.
 
@@ -99,9 +102,11 @@ def _breadth_first(per_path: list[list[str]]) -> tuple[str, ...]:
 
 
 def _string_tuple(value: Any) -> tuple[str, ...]:
-    """Coerce a wire-read ``files`` value to a tuple of paths.
+    """Coerce a frozen plan's ``files`` value to a tuple of paths.
 
-    A bare string is rejected rather than accepted as a one-element sequence:
+    A task's ``metadata.files`` is read by
+    :func:`shared.declared_files.declared_files` instead: plan JSON is not
+    task metadata.  A bare string is rejected rather than accepted as a one-element sequence:
     it is iterable, so a permissive ``tuple(...)`` would shred it into single
     characters and phrase the query from the letter ``s``.
     """
@@ -122,17 +127,37 @@ class BriefingScope:
     task_id: str | None = None
     title: str = ''
     files: tuple[str, ...] = ()
+    hint_queries: tuple[str, ...] = ()
+    """The task's executed ``metadata.memory_hints.queries``, relayed verbatim.
+
+    Recon-authored text, not a template: memory recall fires each one as
+    :data:`TASK_HINT` after the templated table, and :func:`queries_for`
+    never reads it.
+
+    Which dispatches fire hints follows from how their scope is built, by
+    decision (task 3254). Every task-scoped dispatch gets them through
+    :meth:`from_task`: the architect family, simple_task, leaf_owner, both
+    reviewer forms, the steward and resume. The plan-scoped implementer and
+    debugger get them only because the workflow relays them. The amender,
+    completion judge and scope-drift follow-up never do: their work is
+    bounded by review findings or a verdict. Reviewers and the steward are
+    included on purpose: the context recon attached to a task (prior
+    decisions, known gotchas) informs judging its diff or its escalation as
+    much as writing it, and the cost is bounded at three concurrent searches
+    at limit 3 per dispatch.
+    """
 
     @classmethod
     def from_task(cls, task: Mapping[str, Any] | None) -> BriefingScope:
-        """Read a queue-time task record (``id`` / ``title`` / ``metadata.files``)."""
+        """Read a queue-time task record (``id`` / ``title`` / ``metadata.files`` / hints)."""
         task = task or {}
         raw_id = task.get('id')
         metadata = task.get('metadata')
         return cls(
             task_id=str(raw_id) if raw_id is not None and str(raw_id) else None,
             title=task.get('title') or '',
-            files=_string_tuple(metadata.get('files') if isinstance(metadata, Mapping) else None),
+            files=declared_files(metadata),
+            hint_queries=executed_hint_queries(metadata),
         )
 
     @classmethod
@@ -142,7 +167,8 @@ class BriefingScope:
         ``plan.json`` carries the same three facts at the top level under
         ``task_id`` / ``title`` / ``files``, so the post-planning roles
         (implementer, amender, debugger, judge) scope from the plan they were
-        handed rather than re-reading the task record they do not hold.
+        handed rather than re-reading the task record they do not hold. A plan
+        carries no memory hints, so ``hint_queries`` stays empty here.
         """
         plan = plan or {}
         raw_id = plan.get('task_id')
@@ -245,6 +271,32 @@ task" and "what the graph records ABOUT this task" are two questions with
 two corpora, answered into one section.
 """
 
+@dataclass(frozen=True)
+class HintQuerySpec:
+    """How the briefing asks one of a task's own hint queries: everything but the text.
+
+    Not a :class:`BriefingQuerySpec`, because a hint breaks both halves of
+    that type's contract: the query is recon-authored text relayed verbatim
+    (:attr:`BriefingScope.hint_queries`), so there is no template for
+    :func:`render_query` to render, and no fixed phrasing for an E1 registry
+    slug to pin. Keeping it a separate type makes "fire every spec" or
+    "render every spec" code refuse it at type-check time rather than with a
+    ``KeyError`` at runtime.
+    """
+
+    section_title: str
+    stores: tuple[str, ...] = ()
+    categories: tuple[str, ...] = ()
+    limit: int = 5
+
+
+TASK_HINT = HintQuerySpec(section_title='Task Hints', limit=3)
+"""How each of the task's ``memory_hints.queries`` is fired (task 3254).
+
+Store-unscoped like :data:`TASK_SEMANTIC`: a hint is recon-authored free text
+about the task. The limit matches reconciliation's own per-hint budget.
+"""
+
 QUERY_SPECS: tuple[BriefingQuerySpec, ...] = (
     CONVENTIONS_GENERIC,
     CONVENTIONS_AREA,
@@ -264,6 +316,15 @@ temporal predicate the search API cannot express, and the semantic residue
 returns meta-fragments about the word "decisions" (measured 5/5 noise). A
 recency-windowed Graphiti query is future work, to be added when a consumer
 names it — not a reworded version of either string.
+
+:data:`TASK_HINT` is absent too, and is not even a :class:`BriefingQuerySpec`
+(see :class:`HintQuerySpec`). It relays the task's own
+``memory_hints.queries`` verbatim rather than rendering a template, so there
+is no phrasing for the E1 registry to pin, and a template with no literal
+text is refused by
+``fused-memory/scripts/harvest_production_queries.py::build_current_classes``.
+Memory recall fires hints after this table; the harvest's docstring says
+where they land.
 """
 
 

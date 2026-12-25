@@ -1,6 +1,7 @@
 """The ``merge_verify_cancelled`` row: why the lane cancelled a running verify, and how far it got.
 
-Rationale: ``plans/merge-lane-policy-prd.md`` D10.
+Rationale: ``plans/merge-lane-policy-prd.md`` D10. ``merge_verify_cancelled_data``
+writes the row and ``read_merge_verify_cancelled`` is its one reader.
 """
 from __future__ import annotations
 
@@ -9,6 +10,8 @@ import statistics
 from collections import deque
 from enum import StrEnum
 from typing import TYPE_CHECKING
+
+from orchestrator.merge_lane import wire
 
 if TYPE_CHECKING:
     from orchestrator.merge_lane.types import InflightEntry
@@ -42,12 +45,14 @@ class VerifyCancel:
 
     ``started_at`` is on the worker clock's wall ``now()`` scale, the same
     scale as ``InflightEntry.started_at``; None when the canceller cannot
-    see the verify's start.
+    see the verify's start. ``batch_size`` is the cancelled entry's own
+    member count; None when the canceller cannot see its tested tree.
     """
 
     cause: VerifyCancelCause
     started_at: float | None
     host: str | None
+    batch_size: int | None = None
 
     @classmethod
     def of(
@@ -58,10 +63,12 @@ class VerifyCancel:
     ) -> VerifyCancel:
         """The cancel of *entry*'s verify, on *lease* or else the entry's own lease."""
         holder = lease if lease is not None else (entry.lease if entry is not None else None)
+        tree = entry.tree if entry is not None else None
         return cls(
             cause,
             started_at=entry.started_at if entry is not None else None,
             host=holder.name if holder is not None else None,
+            batch_size=len(tree.own_members) if tree is not None else None,
         )
 
 
@@ -128,4 +135,28 @@ def merge_verify_cancelled_data(
         'fraction': None if cancel.host is None else window.fraction(cancel.host, elapsed_ms),
         'cause': cancel.cause.value,
         'host': cancel.host,
+        'batch_size': cancel.batch_size,
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class VerifyCancelRecord:
+    """A ``merge_verify_cancelled`` row read back; ``batch_size`` is None on a row written before it was recorded."""
+
+    cause: VerifyCancelCause
+    elapsed_ms: int | None
+    fraction: float | None
+    host: str | None
+    batch_size: int | None
+
+
+def read_merge_verify_cancelled(data: object) -> VerifyCancelRecord:
+    """One ``merge_verify_cancelled`` row; ``MergeEvidenceDecodeError`` names a bad field."""
+    row = wire.mapping(data, '')
+    return VerifyCancelRecord(
+        cause=wire.member(VerifyCancelCause, row, '', 'cause'),
+        elapsed_ms=wire.field(row, '', 'elapsed_ms', int, optional=True),
+        fraction=wire.field(row, '', 'fraction', float, optional=True),
+        host=wire.field(row, '', 'host', str, optional=True),
+        batch_size=wire.field(row, '', 'batch_size', int, optional=True) if 'batch_size' in row else None,
+    )

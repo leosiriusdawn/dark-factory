@@ -71,6 +71,7 @@ EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
     ExpectedTimer('scripts/shared-repo-git-maintenance.timer', 'scripts/install-shared-repo-git-maintenance-timer.sh'),
     ExpectedTimer('scripts/fused-memory-link-heal.timer', 'scripts/install-link-heal-timer.sh'),
     ExpectedTimer('scripts/transcript-secret-sweep.timer', 'scripts/install-transcript-secret-sweep-timer.sh'),
+    ExpectedTimer('scripts/fused-memory-overtaken-claims.timer', 'scripts/install-overtaken-claims-timer.sh'),
     ExpectedTimer(
         'scripts/legibility-trickle@.timer', 'scripts/legibility/install-trickle-timer.sh', InstallerArg.PROJECT_ID,
     ),
@@ -78,14 +79,6 @@ EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
     ExpectedTimer('scripts/fused-memory-flag-marker-sweep.timer', 'scripts/install-flag-marker-sweep-timer.sh'),
     ExpectedTimer(
         'scripts/quality-snapshot@.timer', 'scripts/install-quality-snapshot-timer.sh', InstallerArg.PROJECT_ROOT,
-    ),
-    ExpectedTimer(
-        'scripts/reclaim-orphaned-worktrees.timer', 'scripts/install-reclaim-orphaned-worktrees-timer.sh',
-    ),
-    ExpectedTimer(
-        'scripts/legibility-transcript-check@.timer',
-        'scripts/legibility/install-transcript-check-timer.sh',
-        InstallerArg.PROJECT_ID,
     ),
     ExpectedTimer(
         'scripts/legibility-trickle-health@.timer',

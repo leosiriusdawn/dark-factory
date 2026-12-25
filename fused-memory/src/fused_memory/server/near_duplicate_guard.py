@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from shared.task_statuses import ACTIVE, TERMINAL
 
+from fused_memory.content_amend_contract import PARENT_CONTENT_FROZEN_NOTE
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.server.guard_excerpt import excerpt_fields
@@ -49,8 +50,8 @@ _DEFAULT_NEAR_DUP_GUARD_ENABLED = True
 # absent/partial/non-bool; mirrors the schema default.
 _DEFAULT_TOPIC_CLUSTER_AUTOSEED_ENABLED = True
 
-# Surfaced in the soft-block dict and the add_memory tool docstring (and named
-# in FUSED_MEMORY_INSTRUCTIONS) so the override is discoverable at the point of
+# Surfaced in the soft-block dict and named in the add_memory tool docstring and
+# agent description, so the override is discoverable at the point of
 # rejection, not just in documentation the agent may not have read.
 #
 # "Update" names a real tool as of task 3088: update_memory amends a Mem0
@@ -65,7 +66,8 @@ _NEAR_DUPLICATE_HINT = (
     'that record in place with update_memory(memory_id=<matched_memory_id>, '
     "store='mem0', project_id=..., content=<merged text>, reason=...) — which "
     'preserves its id, unlike delete-then-re-add. If the content is genuinely '
-    "distinct, override with metadata={'allow_near_duplicate': True}."
+    "distinct, override with metadata={'allow_near_duplicate': True}. "
+    + PARENT_CONTENT_FROZEN_NOTE
 )
 
 # Fallback hint for a topic-cluster soft-block when the matched cluster carries
@@ -80,7 +82,8 @@ _TOPIC_CLUSTER_DEFAULT_HINT = (
     'reason=...) and deleting the ones it subsumes, or, when this block carries '
     'a `gate`, add context to that open task, instead of accumulating another paraphrased '
     'restatement. If the content is genuinely distinct, override with '
-    "metadata={'allow_near_duplicate': True}."
+    "metadata={'allow_near_duplicate': True}. "
+    + PARENT_CONTENT_FROZEN_NOTE
 )
 
 

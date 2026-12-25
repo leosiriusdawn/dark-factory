@@ -1,0 +1,12 @@
+{
+  "task_id": "12591",
+  "reason": "New test file orchestrator/tests/test_workflow_later_start_review.py drives the review loop through _review_loop_harness's documented surface (it scripts wf._review and awaits TaskWorkflow._execute_verify_review_loop, as every review-loop test does); two reads, net-additive coverage for open question 3 of the start-on-queued-work PRD.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6084,
+      "current": 6086
+    }
+  ]
+}

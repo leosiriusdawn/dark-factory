@@ -27,11 +27,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _workflow_helpers import _make
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.mcp.verdict_tools import _envelope
 from orchestrator.workflow import WorkflowOutcome
+
+# _resolve_and_resubmit reads the worktree HEAD before and after its rebase
+# (the task-10465 merger skip), which spawns git: medium, not small.
+pytestmark = pytest.mark.medium
 
 
 def _invoke_with_verdict(

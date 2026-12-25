@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 from shared.task_metadata import KNOWN_ROLE_NAMES, parse_metadata
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import ROLES
 from orchestrator.config import ModelsConfig, OrchestratorConfig
@@ -46,6 +47,13 @@ class TestModelOverridesTypedFieldRoundTripsIntoResolver:
                 RESETTLED_ADJUDICATOR.default_budget,
                 RESETTLED_ADJUDICATOR.default_max_turns,
                 id=RESETTLED_ADJUDICATOR.name,
+            ),
+            pytest.param(
+                BLOCKER_SEVERITY_CHECKER.name,
+                BLOCKER_SEVERITY_CHECKER.default_model,
+                BLOCKER_SEVERITY_CHECKER.default_budget,
+                BLOCKER_SEVERITY_CHECKER.default_max_turns,
+                id=BLOCKER_SEVERITY_CHECKER.name,
             ),
         ],
     )

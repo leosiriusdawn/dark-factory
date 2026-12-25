@@ -52,7 +52,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionPolicy,
     gate_for,
 )
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, result_to_json
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
@@ -1429,8 +1429,10 @@ class TestAroundTheClaim:
     ) -> None:
         rig = _rig(tmp_path)
         remote = rig.remotes['laptop']
+        # Not disk_full, which reports host_disk_pressure instead (task 7038).
         remote.verdict = _result(
-            False, category=sorted(INFRA_TRANSIENT_CATEGORIES)[0], summary='host out of space',
+            False, category=sorted(INFRA_TRANSIENT_CATEGORIES - {FailureCategory.DISK_FULL})[0],
+            summary='transient host fault',
         )
         laptop_holder, local_holder = await rig.hold_both()
         call = rig.start()

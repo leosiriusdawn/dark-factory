@@ -13,10 +13,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, ROLES
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.workflow import _ESCALATION_CAPABLE_ROLES, TaskWorkflow
 
@@ -43,6 +45,7 @@ def _make_workflow(*, escalation_queue=None) -> TaskWorkflow:
     # _invoke runs over a fake cwd with no linked-worktree gitdir file, which
     # compute_write_set cannot parse; these tests are not about the sandbox.
     cfg.sandbox = SandboxConfig(enabled=False)
+    cfg.build_canon = BuildCanonConfig()
 
     return TaskWorkflow(
         assignment=assignment,
@@ -125,7 +128,7 @@ class TestEscalationCapableRolesDerivation:
         valid ROLES entry.
         """
         expected = frozenset(
-            {'architect', 'implementer', 'debugger', 'merger', 'simple_task'}
+            {'architect', 'implementer', 'debugger', 'merger', 'simple_task', 'leaf_owner'}
         )
         assert expected == _ESCALATION_CAPABLE_ROLES
         assert 'steward' not in _ESCALATION_CAPABLE_ROLES, (
@@ -152,7 +155,7 @@ class TestInvokeWiresWarning:
 
         with patch('orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(return_value=stub_result)), \
              patch.object(wf, '_maybe_warn_missing_escalation') as mock_warn:
-            await wf._invoke(ARCHITECT, build_prompt=fixed_prompt('x'), cwd=Path('/tmp'))
+            await wf._invoke(ARCHITECT, build_prompt=fixed_prompt('x'), cwd=Path('/tmp'), trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_warn.assert_called_once_with(ARCHITECT.name)
 

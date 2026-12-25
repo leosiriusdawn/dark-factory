@@ -20,7 +20,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
@@ -263,6 +266,25 @@ class TestSeamDormancy:
         assert scroll.calls == []
 
     @pytest.mark.asyncio
+    async def test_dormant_for_a_block_carrying_task_that_is_not_a_curator_gate(
+        self, interceptor, taskmaster,
+    ):
+        """The mode and the block alone do not arm the seam: GateDeclaration.is_curator_gate does."""
+        metadata = _gate_metadata(task_kind='normal')
+        del metadata['always_escalates']
+        taskmaster.get_task.return_value = {
+            'id': '9001',
+            'status': 'pending',
+            'metadata': metadata,
+        }
+        scroll = _scroll(_MALFORMED)
+        interceptor.set_consolidation_scroll(scroll)
+        result = await _set_done(interceptor)
+        assert result.get('error') is None
+        assert taskmaster.set_task_status.await_count == 1
+        assert scroll.calls == []
+
+    @pytest.mark.asyncio
     async def test_dormant_for_a_non_done_transition(self, interceptor, taskmaster):
         scroll = _scroll(_MALFORMED)
         interceptor.set_consolidation_scroll(scroll)
@@ -289,21 +311,38 @@ class TestSeamShapeAndPrecedence:
         assert result['error'] == 'consolidation_not_closed'
 
     @pytest.mark.asyncio
-    async def test_the_terminal_exit_gate_still_runs_first(
-        self, interceptor, taskmaster
+    @pytest.mark.parametrize(
+        ('members', 'expected'),
+        [(_MALFORMED, 'consolidation_not_closed'), (_WELL_FORMED, 'terminal_exit_rejected')],
+    )
+    async def test_the_closure_gate_runs_before_the_backend_verdict(
+        self, tmp_path, reconciler, event_buffer, members, expected
     ):
-        """Gate precedence is unchanged: a terminal task is rejected by the
-        earlier gate and the scroll is never consulted."""
-        taskmaster.get_task.return_value = {
-            'id': '9001',
-            'status': 'cancelled',
-            'metadata': _gate_metadata(),
-        }
-        scroll = _scroll(_MALFORMED)
-        interceptor.set_consolidation_scroll(scroll)
-        result = await _set_done(interceptor)
-        assert result['error'] == 'terminal_exit_rejected'
-        assert scroll.calls == []
+        """D7 (task 9248): the interceptor holds no transition gate. On a
+        cancelled gate row the closure gate answers first; a well-formed
+        scroll lets the write reach the backend, whose transition verdict
+        refuses the terminal exit. Either way the row is untouched."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            created = await backend.add_task(
+                project_root=root, title='Consolidation gate',
+                metadata=json.dumps(_gate_metadata()),
+            )
+            task_id = str(created['id'])
+            await backend.set_task_status(task_id, 'cancelled', root, actor=ActorClass.HUMAN)
+            interceptor = TaskInterceptor(backend, reconciler, event_buffer)
+            scroll = _scroll(members)
+            interceptor.set_consolidation_scroll(scroll)
+
+            result = await interceptor.set_task_status(task_id, 'done', project_root=root)
+
+            assert result['error'] == expected, result
+            assert scroll.calls
+            assert (await backend.get_statuses(root))[task_id] == 'cancelled'
+        finally:
+            await backend.close()
 
     @pytest.mark.asyncio
     async def test_the_scroll_is_asked_for_the_gates_topic(self, interceptor):
@@ -804,20 +843,19 @@ class TestClosureCollaboratorWiring:
 
 
 class TestSeamFlagsABlockLessGate:
-    """The seam FLAGS a block-less gate carrying a hand-rolled member
+    """The seam FLAGS a block-less curator gate carrying a hand-rolled member
     enumeration; it does NOT refuse.
 
-    `operational_mode == 'gate'` is a generic human-gate marker
-    (`curator_gate_resolution_sweep.py::extract_open_gate_task_ids` selects on
-    exactly that value across all 127 gates), so refusing would brick the 123
-    that legitimately carry no block. One WARNING converts a silent dormancy
-    into a visible one at zero brick risk.
+    A curator gate (`GateDeclaration.is_curator_gate`) is not necessarily a
+    consolidation gate, so refusing would brick the measured gates that
+    legitimately carry no block. One WARNING converts a silent dormancy into a
+    visible one at zero brick risk.
     """
 
     @staticmethod
     def _blockless(**extra):
-        meta = {'execution_class': 'operational', 'operational_mode': 'gate'}
-        meta.update(extra)
+        meta = _gate_metadata(**extra)
+        del meta[GATE_METADATA_KEY]
         return {'id': '9001', 'status': 'pending', 'metadata': meta}
 
     @pytest.mark.asyncio

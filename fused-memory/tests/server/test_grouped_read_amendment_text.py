@@ -9,10 +9,10 @@ import pytest
 from _pre_7518_digest import PRE_7518_DIGEST_CHARS
 
 from fused_memory.config.schema import WriteTriageConfig
+from fused_memory.memory_metadata import AMENDMENT_KIND
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
     CONTESTED_METADATA_KEY,
     DEFAULT_AMENDMENT_TEXT_CHARS,
     amendment_text,

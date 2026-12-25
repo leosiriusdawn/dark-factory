@@ -20,7 +20,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.backends.falkor_server_identity import FalkorServerIdentity
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.config.schema import FalkorServerAlarmConfig
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.services.falkor_server_alarm import (
     ANCHOR_TASK_IDS,
     FalkorAlarmKind,
@@ -29,7 +29,7 @@ from fused_memory.services.falkor_server_alarm import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
+    not folded_escalation.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env)',
 )
 

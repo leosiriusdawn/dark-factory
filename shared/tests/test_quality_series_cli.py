@@ -137,6 +137,8 @@ class TestRefusals:
         code, _, err = _run(capsys, '--root', str(repo.root))
         assert code == 2
         assert 'runs.db' in err
+        assert 'project_layout.py::runs_db' in err
+        assert 'tasks.db' not in err
 
     def test_an_unknown_charter_class_exits_2(self, tmp_path: Path, capsys) -> None:
         s = build_landing_scenario(tmp_path / 'proj', with_charter_class=True)

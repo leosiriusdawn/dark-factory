@@ -361,27 +361,22 @@ class TestTypedAbsenceCrossesTheMcpBoundary:
 
         now = datetime.now(UTC)
         run_id = f'run-{"ran" if stage_ran else "never-ran"}'
-        await journal.start_run(
-            ReconciliationRun(
-                id=run_id,
-                project_id=_PROJECT_ID,
-                run_type=RunType.full,
-                trigger_reason='test',
-                started_at=now,
-                status=RunStatus.running,
-            )
+        run = ReconciliationRun(
+            id=run_id,
+            project_id=_PROJECT_ID,
+            run_type=RunType.full,
+            trigger_reason='test',
+            started_at=now,
+            status=RunStatus.running,
         )
+        await journal.start_run(run)
         if stage_ran:
-            await journal.update_run_stage_reports(
-                run_id,
-                {
-                    _STAGE: StageReport(
-                        stage=StageId.task_knowledge_sync,
-                        started_at=now,
-                        completed_at=now,
-                    )
-                },
+            run.stage_reports[StageId(_STAGE)] = StageReport(
+                stage=StageId.task_knowledge_sync,
+                started_at=now,
+                completed_at=now,
             )
+            await journal.update_run_stage_reports(run)
         await journal.complete_run(run_id, 'interrupted')
         return create_mcp_server(service), store, journal, run_id
 

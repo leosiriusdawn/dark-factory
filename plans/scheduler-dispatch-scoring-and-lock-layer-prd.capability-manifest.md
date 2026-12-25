@@ -110,7 +110,7 @@ so both bind to real gates rather than to already-satisfied greps.
 |---|---|---|
 | Scheduler can emit events | `grep:orchestrator/src/orchestrator/scheduler.py` — ~20 `self.event_store.emit(` sites | PASS |
 | `EventType.starvation_detected` | `producer:δ` — self-delivered; confirmed absent (`git grep starvation` in `event_store.py` hits only a CPU-flake comment at `:103`) | PASS |
-| Override store pin + order + TTL | `grep:orchestrator/src/orchestrator/overrides.py:171` `set_override(..., pinned=, pin_order=, ttl_until=)` — keyword-only, COALESCE upsert | PASS |
+| Override store pin + order + TTL | `grep:shared/src/shared/scheduler_overrides.py:171` `set_override(..., pinned=, pin_order=, ttl_until=)` — keyword-only, COALESCE upsert | PASS |
 | `overrides.source` column | `producer:δ` — self-delivered; schema at `overrides.py:38-49` confirmed to have **no** `source` column | PASS |
 | Pin source visible in `get_pin_queue` | `producer:δ` — **added at decompose, see R2.** `tools.py:6618` SELECTs a named column list that excludes `source`; without this extension the capability was `producer-absent` | PASS (resolved) |
 | `pending_since` for the durable idle clock | `producer:α` — **upstream** (δ depends α) | PASS |

@@ -17,7 +17,10 @@ from _fm_helpers import MockEdge
 from _injected_backends import injected_backends
 
 from fused_memory.models.scope import Scope
+from fused_memory.services.declared_link_registry import DeclaredLinkRegistry
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
+from fused_memory.utils.canonical_labels import Referent
+from fused_memory.utils.referent_resolution import DeclaredLink, Relation
 
 
 def _service(build_memory_service, config, **collaborators):
@@ -52,10 +55,14 @@ async def _seed_planned_registry(data_dir: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_graph_maintenance_is_skipped(svc):
+async def test_no_graph_maintenance_runs(svc):
+    graphiti = injected_backends(svc).graphiti
+    graphiti.run_startup_maintenance = AsyncMock()
+
     await svc.initialize_for_reads()
 
-    injected_backends(svc).graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
+    graphiti.initialize.assert_awaited_once_with()
+    graphiti.run_startup_maintenance.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -130,3 +137,32 @@ async def test_an_injected_registry_is_kept(build_memory_service, mock_config):
         assert await wired.get_planned_uuids('proj') == {'ep-1'}
     finally:
         await svc.close()
+
+
+@pytest.mark.asyncio
+async def test_an_existing_declared_link_registry_is_opened_read_only(svc, mock_config):
+    data_dir = Path(mock_config.queue.data_dir)
+    writer = DeclaredLinkRegistry(data_dir=data_dir)
+    await writer.initialize()
+    await writer.record('ep-1', [DeclaredLink(Referent(number='9'), Relation.FIX)], project_id='proj')
+    await writer.close()
+
+    await svc.initialize_for_reads()
+
+    registry = svc.declared_link_registry
+    assert registry is not None
+    assert await registry.links_for_episodes(['ep-1']) == {
+        'ep-1': (DeclaredLink(Referent(number='9', project_id='proj'), Relation.FIX),),
+    }
+    with pytest.raises(sqlite3.OperationalError):
+        await registry.record('ep-2', [DeclaredLink(Referent(number='9'))], project_id='proj')
+
+
+@pytest.mark.asyncio
+async def test_no_declared_link_registry_is_created_when_none_exists(svc, mock_config):
+    data_dir = Path(mock_config.queue.data_dir)
+
+    await svc.initialize_for_reads()
+
+    assert svc.declared_link_registry is None
+    assert not (data_dir / 'declared_links.db').exists()

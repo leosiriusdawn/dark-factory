@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from shared.cli_invoke import (
+from shared.claude_argv import (
     build_claude_argv,
     no_mcp_servers_config,
 )
@@ -23,7 +23,7 @@ _TMP_PLACEHOLDER = '<TMP>'
 # The tool registry CLI 2.1.283 reported in its ``system/init`` event on
 # 2026-09-27 under the argv this module USED to build for output_schema +
 # ``disallowed_tools=['*']`` (an enumerated 18-name built-in deny list).  It is
-# an INDEPENDENT literal, deliberately not derived from cli_invoke: asserting an
+# an INDEPENDENT literal, deliberately not derived from claude_argv: asserting an
 # argv against the module's own list is the tautology that let that list go
 # stale while ToolSearch loaded and ran CronList.  RemoteTrigger appeared only
 # on an authenticated run, so the real inventory is account-dependent and no
@@ -359,7 +359,7 @@ def test_build_claude_argv_refuses_available_tools_with_wildcard_deny(
     over the list; the refusal comes before any temp file exists.
     """
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError, match='available_tools') as excinfo,
     ):
         _registry_argv(['Read'], disallowed_tools=['*'], output_schema=output_schema)
@@ -371,7 +371,7 @@ def test_build_claude_argv_refuses_available_tools_with_wildcard_deny(
 def test_build_claude_argv_refuses_a_non_bare_registry_entry(entry: str) -> None:
     """A permission-rule spec belongs in allowed_tools, never in the registry."""
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError) as excinfo,
     ):
         _registry_argv(['Read', entry], output_schema={'type': 'object'})
@@ -431,7 +431,7 @@ def test_build_claude_argv_refuses_an_unknown_setting_source(entry: str) -> None
     entry and comes before any temp file exists.
     """
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp') as mkstemp,
+        patch('tempfile.mkstemp') as mkstemp,
         pytest.raises(ValueError) as excinfo,
     ):
         _sources_argv(['user', entry])
@@ -655,7 +655,7 @@ def test_build_claude_argv_resume_keeps_mcp_config_and_strict_flag() -> None:
     and prose cannot fail a suite.
 
     What that prose claims, and what this pins: the ``if mcp_config:`` block of
-    ``shared/src/shared/cli_invoke.py::build_claude_argv`` sits OUTSIDE its
+    ``shared/src/shared/claude_argv.py::build_claude_argv`` sits OUTSIDE its
     ``if resume_session_id: / elif session_id:`` conditional.  A refactor moving
     that block into the ``elif session_id:`` branch would silently drop both
     --mcp-config and --strict-mcp-config from every turn >= 2 — reinstating the
@@ -747,7 +747,7 @@ def test_build_claude_argv_falls_back_to_spec_and_warns_when_unresolvable(
     """
     missing = str(tmp_path / 'no-such-claude')
     monkeypatch.setenv('CLAUDE_BINARY', missing)
-    with caplog.at_level('WARNING', logger='shared.cli_invoke'):
+    with caplog.at_level('WARNING', logger='shared.claude_argv'):
         cmd, temp_files = _minimal_argv()
     try:
         assert cmd[0] == missing, f'expected fail-open fallback to the spec; got {cmd[:2]!r}'
@@ -876,7 +876,7 @@ def test_argv_never_carries_the_user_prompt(pinned_claude: str) -> None:
 
 def test_build_claude_argv_unlinks_temp_files_when_build_raises() -> None:
     """Pins the exception-path cleanup contract documented on
-    ``shared/src/shared/cli_invoke.py::build_claude_argv``: "On exception
+    ``shared/src/shared/claude_argv.py::build_claude_argv``: "On exception
     (e.g. a non-serializable mcp_config), any temp files already created
     during this call are unlinked before the exception propagates — callers
     never need to clean up after a raised call."
@@ -907,7 +907,7 @@ def test_build_claude_argv_unlinks_temp_files_when_build_raises() -> None:
         return fd, path
 
     with (
-        patch('shared.cli_invoke.tempfile.mkstemp', side_effect=tracking_mkstemp),
+        patch('tempfile.mkstemp', side_effect=tracking_mkstemp),
         pytest.raises(TypeError, match='not JSON serializable'),
     ):
         build_claude_argv(
@@ -934,3 +934,52 @@ def test_build_claude_argv_unlinks_temp_files_when_build_raises() -> None:
 
     for path in created:
         assert not Path(path).exists(), f'temp file leaked after build_claude_argv raised: {path}'
+
+
+class TestClaudeBinaryResolution:
+    """Unit tests for claude_binary_spec() / resolve_claude_binary() in cli_invoke.
+
+    These exist because of the 2026-08-13→08-18 outage: ``build_claude_argv``
+    emitted the bare PATH name ``claude`` as argv[0], the fused-memory systemd
+    unit pinned no ``Environment=PATH=``, and the inherited user-manager PATH
+    lacked ``~/.local/bin`` — so every curator LLM call raised
+    ``FileNotFoundError`` for 80+ hours with no diagnostic naming the binary.
+    """
+
+    def test_spec_defaults_to_bare_claude_when_env_unset(self, monkeypatch):
+        """CLAUDE_BINARY unset → the historical bare name 'claude'."""
+        from shared.claude_argv import claude_binary_spec
+        monkeypatch.delenv('CLAUDE_BINARY', raising=False)
+        assert claude_binary_spec() == 'claude'
+
+    def test_spec_returns_env_override(self, monkeypatch):
+        """CLAUDE_BINARY set → that value verbatim (the operator escape hatch)."""
+        from shared.claude_argv import claude_binary_spec
+        monkeypatch.setenv('CLAUDE_BINARY', '/opt/claude/bin/claude')
+        assert claude_binary_spec() == '/opt/claude/bin/claude'
+
+    def test_spec_ignores_empty_env_value(self, monkeypatch):
+        """CLAUDE_BINARY='' is treated as unset, not as an empty argv[0]."""
+        from shared.claude_argv import claude_binary_spec
+        monkeypatch.setenv('CLAUDE_BINARY', '')
+        assert claude_binary_spec() == 'claude'
+
+    def test_resolve_returns_absolute_path_for_real_executable(self, monkeypatch, tmp_path):
+        """CLAUDE_BINARY pointing at an executable file → its absolute path."""
+        from shared.claude_argv import resolve_claude_binary
+        exec_file = tmp_path / 'claude'
+        exec_file.write_text('#!/bin/sh\nexit 0\n')
+        exec_file.chmod(0o755)
+        monkeypatch.setenv('CLAUDE_BINARY', str(exec_file))
+        assert resolve_claude_binary() == str(exec_file)
+
+    def test_resolve_returns_none_for_missing_path_without_raising(self, monkeypatch, tmp_path):
+        """An unresolvable spec yields None — never an exception.
+
+        Every spawn path (and several test suites that never run the CLI)
+        reaches this helper, so raising here would break callers that only
+        wanted to assemble an argv.
+        """
+        from shared.claude_argv import resolve_claude_binary
+        monkeypatch.setenv('CLAUDE_BINARY', str(tmp_path / 'no-such-claude'))
+        assert resolve_claude_binary() is None

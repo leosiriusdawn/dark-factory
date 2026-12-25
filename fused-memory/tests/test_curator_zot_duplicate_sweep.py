@@ -216,7 +216,7 @@ async def _sweep(curator, read_statuses, **overrides):
         'task_id': '99',
         'title': 'Fix the flaky merge gate',
         'description': 'It flakes under load',
-        'files_to_modify': ['a.py', 'b.py'],
+        'files': ['a.py', 'b.py'],
         'read_statuses': read_statuses,
         'threshold': 0.65,
         'limit': 5,

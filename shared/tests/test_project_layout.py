@@ -20,20 +20,25 @@ from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     KNOWN_PROJECT_ROOTS_ENV,
     MARKUP_GUARD_JOURNAL_RELPATH,
+    RECONCILIATION_ESCALATION_QUEUE_RELPATH,
     USAGE_ACCOUNTS_FILE_ENV,
     USAGE_ACCOUNTS_RELPATH,
+    VERIFY_LOGS_RELPATH,
     CheckoutRootError,
     agent_transcripts_dir,
     default_project_root,
     escalation_queue_dir,
     known_project_roots,
+    landing_test_probe_db,
     main_checkout_of,
     markup_guard_journal_dir,
     offline_lane_dir,
     orchestrator_data_dir,
     park_eviction_requests_db,
+    reconciliation_escalation_queue_dir,
     reconciliation_ledger_db,
     reconciliation_tickets_db,
+    resume_record_db,
     runs_db,
     scheduler_eligibility_db,
     scheduler_overrides_db,
@@ -44,6 +49,7 @@ from shared.project_layout import (
     usage_accounts_file,
     verify_logs_dir,
     verify_outcomes_db,
+    worktree_store_root,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -54,7 +60,9 @@ _ORCHESTRATOR_STORES = (
     (scheduler_overrides_db, 'scheduler_overrides.db'),
     (park_eviction_requests_db, 'park_eviction_requests.db'),
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
+    (resume_record_db, 'resume_record.db'),
     (verify_outcomes_db, 'verify_outcomes.db'),
+    (landing_test_probe_db, 'landing_test_probe.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
     (markup_guard_journal_dir, 'markup-guard'),
@@ -81,6 +89,15 @@ class TestStoreLocators:
 
     def test_verify_logs_dir(self, root: str | Path) -> None:
         assert verify_logs_dir(root) == Path(root) / 'data' / 'verify-logs'
+        assert verify_logs_dir(root) == Path(root) / VERIFY_LOGS_RELPATH
+        assert VERIFY_LOGS_RELPATH == 'data/verify-logs'
+        assert 'VERIFY_LOGS_RELPATH' in shared.project_layout.__all__
+
+    def test_verify_logs_dir_reads_its_relpath_at_call_time(
+        self, root: str | Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(shared.project_layout, 'VERIFY_LOGS_RELPATH', 'data/relocated-verify-logs')
+        assert verify_logs_dir(root) == Path(root) / 'data' / 'relocated-verify-logs'
 
     @pytest.mark.parametrize(('locator', 'name'), _ORCHESTRATOR_STORES)
     def test_orchestrator_store(self, root: str | Path, locator, name: str) -> None:
@@ -89,8 +106,14 @@ class TestStoreLocators:
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
 
+    def test_resume_record_db_is_exported(self) -> None:
+        assert 'resume_record_db' in shared.project_layout.__all__
+
     def test_verify_outcomes_db_is_exported(self) -> None:
         assert 'verify_outcomes_db' in shared.project_layout.__all__
+
+    def test_landing_test_probe_db_is_exported(self) -> None:
+        assert 'landing_test_probe_db' in shared.project_layout.__all__
 
     def test_markup_guard_journal_dir_is_exported(self) -> None:
         assert 'markup_guard_journal_dir' in shared.project_layout.__all__
@@ -112,6 +135,22 @@ class TestStoreLocators:
     def test_reconciliation_ledger_db_is_exported(self) -> None:
         assert 'reconciliation_ledger_db' in shared.project_layout.__all__
 
+    def test_reconciliation_escalation_queue_dir(self, root: str | Path) -> None:
+        expected = Path(root) / 'data' / 'reconciliation' / 'escalations'
+        assert reconciliation_escalation_queue_dir(root) == expected
+        assert reconciliation_escalation_queue_dir(root) == Path(root) / RECONCILIATION_ESCALATION_QUEUE_RELPATH
+        assert RECONCILIATION_ESCALATION_QUEUE_RELPATH == 'data/reconciliation/escalations'
+        assert 'RECONCILIATION_ESCALATION_QUEUE_RELPATH' in shared.project_layout.__all__
+        assert 'reconciliation_escalation_queue_dir' in shared.project_layout.__all__
+
+    def test_reconciliation_escalation_queue_dir_reads_its_relpath_at_call_time(
+        self, root: str | Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            shared.project_layout, 'RECONCILIATION_ESCALATION_QUEUE_RELPATH', 'data/relocated-recon-escalations'
+        )
+        assert reconciliation_escalation_queue_dir(root) == Path(root) / 'data' / 'relocated-recon-escalations'
+
     def test_tasks_db_is_the_real_store_not_the_decoy(self, root: str | Path) -> None:
         assert tasks_db(root) == Path(root) / '.taskmaster' / 'tasks' / 'tasks.db'
 
@@ -121,6 +160,7 @@ class TestStoreLocators:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_escalation_queue_dir,
             reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
@@ -168,6 +208,7 @@ class TestLocatorsArePure:
             escalation_queue_dir,
             orchestrator_data_dir,
             *(locator for locator, _ in _ORCHESTRATOR_STORES),
+            reconciliation_escalation_queue_dir,
             reconciliation_ledger_db,
             reconciliation_tickets_db,
             tasks_db,
@@ -185,6 +226,33 @@ class TestLocatorsArePure:
         assert tasks_db('proj') == Path('proj/.taskmaster/tasks/tasks.db')
         assert escalation_queue_dir('proj') == Path('proj/data/escalations')
         assert reconciliation_tickets_db('proj') == Path('proj/data/reconciliation/tickets.db')
+        assert reconciliation_escalation_queue_dir('proj') == Path('proj/data/reconciliation/escalations')
+
+
+class TestWorktreeStoreRoot:
+    def test_an_eval_worktree_keeps_its_stores_under_the_eval_worktree_root(
+        self, tmp_path: Path
+    ) -> None:
+        eval_lane = tmp_path / 'proj-eval-worktrees' / 'df_task_1' / 'run-1'
+        assert worktree_store_root(eval_lane, tmp_path / 'proj') == tmp_path / 'proj-eval-worktrees'
+
+    def test_a_task_worktree_keeps_its_stores_under_the_main_checkout(
+        self, tmp_path: Path
+    ) -> None:
+        task_lane = tmp_path / 'proj' / '.worktrees' / '1'
+        assert worktree_store_root(task_lane, tmp_path / 'proj') == tmp_path / 'proj'
+
+    @pytest.mark.parametrize('lane', ['proj-eval-worktrees/df_task_1/run-1', 'proj/.worktrees/1'])
+    def test_str_inputs_answer_a_path(self, lane: str) -> None:
+        assert isinstance(worktree_store_root(lane, 'proj'), Path)
+
+    def test_is_exported(self) -> None:
+        assert 'worktree_store_root' in shared.project_layout.__all__
+
+    @pytest.mark.parametrize('lane', ['proj-eval-worktrees/df_task_1/run-1', 'proj/.worktrees/1'])
+    def test_no_io_on_a_missing_root(self, tmp_path: Path, lane: str) -> None:
+        worktree_store_root(tmp_path / lane, tmp_path / 'proj')
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestKnownProjectRoots:

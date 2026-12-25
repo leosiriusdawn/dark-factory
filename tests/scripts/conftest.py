@@ -182,7 +182,7 @@ def discover_module_configs() -> Callable[[], dict[str, ModuleConfig]]:
     one here applies to this one unchanged, and leaving it behind would have
     left the same drift class alive in the neighbouring helper.
 
-    DELEGATES to ``config._discover_module_configs`` rather than globbing
+    DELEGATES to ``config.discover_module_configs`` rather than globbing
     ``**/orchestrator.yaml``. A hand-rolled glob run from the main checkout
     would descend ``.worktrees/`` and ``.venv/``, and would remain free to drift
     from what the orchestrator actually registers; delegating inherits the
@@ -207,10 +207,10 @@ def discover_module_configs() -> Callable[[], dict[str, ModuleConfig]]:
     the directory, so a module-level import would turn an unimportable
     ``orchestrator`` into a collection failure for the whole of tests/scripts.
     """
-    from orchestrator.config import _discover_module_configs
+    import orchestrator.config as orchestrator_config
 
     def _discover() -> dict[str, ModuleConfig]:
-        return _discover_module_configs(REPO_ROOT)
+        return orchestrator_config.discover_module_configs(REPO_ROOT)
 
     return _discover
 

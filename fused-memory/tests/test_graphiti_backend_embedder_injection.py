@@ -81,7 +81,7 @@ async def test_the_injected_embedder_is_shared_by_every_client_and_embeds_the_se
     injected = _RecordingEmbedder()
     backend = GraphitiBackend(offline_config)
 
-    await backend.initialize(skip_maintenance=True, embedder=injected)
+    await backend.initialize(embedder=injected)
     try:
         assert backend.client is not None
         assert backend.client.embedder is injected
@@ -98,7 +98,7 @@ async def test_the_injected_embedder_is_shared_by_every_client_and_embeds_the_se
 async def test_without_injection_the_backend_builds_what_build_embedder_builds(offline_config):
     backend = GraphitiBackend(offline_config)
 
-    await backend.initialize(skip_maintenance=True)
+    await backend.initialize()
     try:
         assert backend.client is not None
         built = backend.client.embedder

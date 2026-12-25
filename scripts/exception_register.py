@@ -48,9 +48,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TypeVar
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shared' / 'src'))
-
 try:
+    import _checkout as _checkout
     import source_measures
     import yaml
     from shared.governed_exceptions import (
@@ -1161,7 +1160,8 @@ def closed_world_violations(
 # The owner sweep's run stamp.
 
 #: Where the owner sweep writes its result object, relative to the checkout
-#: root; under the gitignored data/ tree, as scripts/dashboard-watchdog.py::STATE_PATH.
+#: root; under the gitignored data/ tree, as the supervision state files in
+#: shared/src/shared/fleet_coordination.py::SUPERVISION_STATE.
 SWEEP_STATE_PATH = 'data/exception-owner-sweep/state.json'
 
 #: The sweep timer's period.  A stamp older than two periods is stale.

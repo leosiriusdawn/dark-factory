@@ -16,12 +16,15 @@ import pytest
 from fused_memory.maintenance.link_heal import (
     BasisSource,
     HealAction,
+    LinkImage,
+    PlannedAction,
     Report,
     RunCounts,
     Verdict,
 )
 from fused_memory.maintenance.link_heal_executor import undo_command
 from fused_memory.maintenance.link_heal_ledger import (
+    ActionRow,
     ActionState,
     CandidateRecord,
     Disposition,
@@ -35,6 +38,7 @@ from fused_memory.maintenance.link_heal_report import (
     WritesWithheld,
     render_run_report,
     report_paths,
+    run_headline,
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow
 
@@ -327,3 +331,199 @@ class TestReportPaths:
     def test_a_naive_now_is_refused(self, tmp_path):
         with pytest.raises(ValueError, match='timezone'):
             report_paths(tmp_path, datetime(2026, 11, 2, 2, 15), PLAN_RUN)
+
+
+def _action_row(
+    n: int, *, project: str, action: HealAction, state: ActionState, run: str = APPLY_RUN,
+) -> ActionRow:
+    """A heal apply run *run* executed, left in *state*."""
+    return ActionRow(
+        action_id=n,
+        run_id=PLAN_RUN,
+        planned=PlannedAction.planned(
+            project_id=project,
+            child_id=f'child-{n}',
+            action=action,
+            pre_image=LinkImage(parent_id=f'parent-{n}', kind='sighting', contested=None),
+            basis_source=BasisSource.ADJUDICATOR,
+            basis_key=str(n),
+            child_sha256='0' * 64,
+            parent_sha256='2' * 64,
+        ),
+        state=state,
+        detail=None,
+        executed_run_id=run,
+        undone_run_id=None,
+    )
+
+
+APPLY_ACTIONS = (
+    _action_row(1, project=DF, action=HealAction.DETACH, state=ActionState.APPLIED),
+    _action_row(2, project=DF, action=HealAction.RELABEL, state=ActionState.APPLIED),
+    _action_row(3, project=DF, action=HealAction.DETACH, state=ActionState.APPLIED),
+    _action_row(4, project=DF, action=HealAction.DETACH, state=ActionState.SKIPPED_CAP),
+)
+LEFT_COUNTS = RunCounts(
+    applied=3, skipped_cap=1, left_out_of_scope={REIFY: 3}, left_dry_run_only={DF: 2},
+)
+
+
+def _acting_view(
+    *, counts: RunCounts = LEFT_COUNTS, actions: tuple[ActionRow, ...] = APPLY_ACTIONS,
+) -> SweepRunView:
+    return SweepRunView(
+        plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
+        apply=LedgerRun(run_id=APPLY_RUN, counts=counts),
+        records=RECORDS,
+        window=WINDOW,
+        calibration=CALIBRATED,
+        withheld=None,
+        ledger_path=LEDGER,
+        apply_actions=actions,
+    )
+
+
+class TestActionsThisRunTook:
+    def test_the_json_counts_the_apply_runs_own_rows_and_what_it_left(self):
+        taken = _document(_acting_view())['actions_taken']
+
+        assert taken == {
+            'apply_run_id': APPLY_RUN,
+            'rows': [
+                {'project': DF, 'action': 'detach', 'state': 'applied', 'count': 2},
+                {'project': DF, 'action': 'detach', 'state': 'skipped_cap', 'count': 1},
+                {'project': DF, 'action': 'relabel', 'state': 'applied', 'count': 1},
+            ],
+            'left_out_of_scope': {REIFY: 3},
+            'left_dry_run_only': {DF: 2},
+        }
+
+    def test_the_markdown_has_one_table_row_per_cell(self):
+        markdown = _markdown(_acting_view())
+
+        assert '## Actions this run took' in markdown
+        section = markdown.split('## Actions this run took', 1)[1]
+        assert '| project | action | state | count |' in section
+        assert f'| {DF} | detach | applied | 2 |' in section
+        assert f'| {DF} | detach | skipped_cap | 1 |' in section
+        assert f'| {DF} | relabel | applied | 1 |' in section
+
+    def test_the_markdown_names_each_project_whose_heals_were_left(self):
+        section = _markdown(_acting_view()).split('## Actions this run took', 1)[1]
+
+        assert f"Left pending outside this run's projects: {REIFY} 3" in section
+        assert f'Left pending, staged only by a dry run: {DF} 2' in section
+
+    def test_nothing_left_names_no_left_line(self):
+        section = _markdown(_acting_view(counts=RunCounts(applied=3, skipped_cap=1))).split(
+            '## Actions this run took', 1,
+        )[1]
+
+        assert 'Left pending' not in section
+
+    def test_the_markdown_says_what_each_count_covers(self):
+        markdown = _markdown(_acting_view())
+
+        assert (
+            'The per-project tables count this window\'s examinations and the heals '
+            'carried from earlier plans, one row per examined link'
+        ) in markdown
+        assert "this section counts the apply run's own ledger rows" in markdown
+
+    def test_a_run_with_no_apply_run_takes_no_actions(self):
+        view = _view(apply=None, withheld=WritesWithheld.UNCALIBRATED)
+
+        assert _document(view)['actions_taken'] is None
+        section = _markdown(view).split('## Actions this run took', 1)[1]
+        assert 'No apply run.' in section
+
+    def test_an_apply_run_that_executed_nothing_says_none(self):
+        section = _markdown(_acting_view(counts=RunCounts(), actions=())).split(
+            '## Actions this run took', 1,
+        )[1]
+
+        assert 'None.' in section
+
+    def test_apply_actions_without_an_apply_run_are_refused(self):
+        with pytest.raises(ValueError, match=PLAN_RUN):
+            SweepRunView(
+                plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
+                apply=None,
+                records=RECORDS,
+                window=WINDOW,
+                calibration=UNCALIBRATED,
+                withheld=WritesWithheld.UNCALIBRATED,
+                ledger_path=LEDGER,
+                apply_actions=APPLY_ACTIONS,
+            )
+
+    def test_an_action_another_run_executed_is_refused(self):
+        stranger = _action_row(
+            9, project=DF, action=HealAction.DETACH, state=ActionState.APPLIED, run='d4' * 16,
+        )
+
+        with pytest.raises(ValueError, match='d4' * 16):
+            _acting_view(actions=(*APPLY_ACTIONS, stranger))
+
+    def test_the_same_view_renders_the_same_bytes(self):
+        assert render_run_report(_acting_view()) == render_run_report(_acting_view())
+
+
+REVISITED = (
+    _action_row(11, project=DF, action=HealAction.DETACH, state=ActionState.FAILED, run=PLAN_RUN),
+    _action_row(
+        12, project=DF, action=HealAction.RELABEL, state=ActionState.WITHHELD_UNCALIBRATED,
+        run=PLAN_RUN,
+    ),
+    _action_row(13, project=REIFY, action=HealAction.DETACH, state=ActionState.SKIPPED_STALE),
+    _action_row(14, project=DF, action=HealAction.DETACH, state=ActionState.FAILED),
+)
+REVISITED_BLOCK = {
+    'count': 4,
+    'rows': [
+        {'project': DF, 'state': 'failed', 'count': 2},
+        {'project': DF, 'state': 'withheld_uncalibrated', 'count': 1},
+        {'project': REIFY, 'state': 'skipped_stale', 'count': 1},
+    ],
+}
+
+
+def _revisiting_view(revisited: tuple[ActionRow, ...] = REVISITED) -> SweepRunView:
+    return SweepRunView(
+        plan=LedgerRun(run_id=PLAN_RUN, counts=PLAN_COUNTS),
+        apply=APPLIED,
+        records=RECORDS,
+        window=WINDOW,
+        calibration=CALIBRATED,
+        withheld=None,
+        ledger_path=LEDGER,
+        revisited=revisited,
+    )
+
+
+class TestRevisited:
+    """The heals whose link the run re-read because they ended withheld, stale or
+    failed (task 9602), counted by project and state."""
+
+    def test_the_json_counts_them_by_project_and_state(self):
+        assert _document(_revisiting_view())['revisited'] == REVISITED_BLOCK
+
+    def test_the_headline_carries_them_so_the_run_report_escalation_does(self):
+        assert run_headline(_revisiting_view())['revisited'] == REVISITED_BLOCK
+
+    def test_the_markdown_names_each_project_and_state_on_one_line(self):
+        (line,) = [
+            line for line in _markdown(_revisiting_view()).splitlines()
+            if line.startswith('- revisited:')
+        ]
+
+        assert '4 earlier heal(s) whose link this run set out to re-read' in line
+        assert f'{DF} failed 2' in line
+        assert f'{DF} withheld_uncalibrated 1' in line
+        assert f'{REIFY} skipped_stale 1' in line
+
+    def test_a_run_that_revisited_nothing_says_so_in_the_json_only(self):
+        view = _revisiting_view(())
+
+        assert _document(view)['revisited'] == {'count': 0, 'rows': []}
+        assert '- revisited:' not in _markdown(view)

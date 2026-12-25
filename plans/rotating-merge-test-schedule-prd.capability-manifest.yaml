@@ -78,13 +78,13 @@ tasks:
       - orchestrator/src/orchestrator/
       expect: present
   - name: bound-breach-event
-    binding: built here — orchestrator/src/orchestrator/event_store.py EventType member merge_schedule_bound_breach, emitted by the bound check
+    binding: built here — shared/src/shared/run_events.py EventType member merge_schedule_bound_breach, emitted by the bound check
     verdict: PASS
     delivered_check:
       kind: grep
       pattern: merge_schedule_bound_breach
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
 - label: A3
   task_id: 12429
@@ -228,7 +228,7 @@ tasks:
     binding: 'producer:task-11050 upstream — run_control is the single-tree run (TreeRun, CheckStatus) applied to one commit; a 2026-12-02 pointer note on task 11050 asks for it as a public function, and B1 adds the smallest public wrapper in merge_lane/culprit_scan.py if 11050 lands without one (stated in the B1 task text)'
     verdict: PASS
   - name: red-path-and-status-sites
-    binding: '`grep:orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome` `grep:orchestrator/src/orchestrator/merge_lane/tested_tree.py::TestedTree` `grep:orchestrator/src/orchestrator/harness.py::Harness.get_merge_halt_status` `grep:orchestrator/src/orchestrator/event_store.py::EventType` the red-verify site where log mode starts a detached control (the root comes from TestedTree.root_commit), the status call that gains known_red, and the event vocabulary'
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome` `grep:orchestrator/src/orchestrator/merge_lane/tested_tree.py::TestedTree` `grep:orchestrator/src/orchestrator/harness.py::Harness.get_merge_halt_status` `grep:shared/src/shared/run_events.py::EventType` the red-verify site where log mode starts a detached control (the root comes from TestedTree.root_commit), the status call that gains known_red, and the event vocabulary'
     verdict: PASS
   - name: known-red-book
     binding: built here — orchestrator/src/orchestrator/merge_lane/known_red.py KnownRedBook with the main_known_red and main_known_red_release tables, the storm guard and the release count
@@ -450,7 +450,7 @@ tasks:
       kind: grep
       pattern: merge_schedule_trip
       paths:
-      - orchestrator/src/orchestrator/event_store.py
+      - shared/src/shared/run_events.py
       expect: present
   - name: doc-deltas
     binding: built here — dated deltas on docs/task-role-pytest-floor.md, plans/verify-result-cache-prd.md, the merge_verify_breadth comment in orchestrator/src/orchestrator/defaults.yaml and OPERATIONS.md, each citing this PRD

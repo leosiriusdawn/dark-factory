@@ -1,34 +1,98 @@
-"""The merge lane's halt state: which lanes are halted, by whom, and the operator halt.
+"""The merge lane's halt state: lane halts and their owners, the operator halt, and the restart drain's :class:`AdmissionHalt`.
 
 ``SpeculativeMergeWorker`` composes one :class:`HaltState`, handing it the
-lane tuple and the callback that wakes its merger.
+lane tuple, the callback that wakes its merger and its clock.  A lane halt
+reports its :class:`HaltKind`, so a caller tells a sanctioned operator halt
+(recorded as an :class:`OperatorHalt`) from an orphaned, ownerless one.
 """
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import enum
 import logging
+import time
 from collections.abc import Callable
 
 logger = logging.getLogger('orchestrator.merge_lane')
+
+
+@dataclasses.dataclass(frozen=True)
+class AdmissionHalt:
+    """The restart drain's admission halt: why, who holds it, and since when
+    admission stopped, ``since_ts`` being kept across a re-halt while halted."""
+
+    reason: str
+    holder: str | None
+    since_ts: float
+
+    def to_wire(self) -> dict[str, str | float | None]:
+        return {'reason': self.reason, 'holder': self.holder, 'since_ts': self.since_ts}
+
+
+OPERATOR_TOOL_HOLDER = 'halt_merge_queue'
+"""The holder the ``halt_merge_queue`` tool stamps on the operator halt it raises."""
+
+
+class HaltKind(enum.StrEnum):
+    """Why the merge lane is halted, as read by :attr:`HaltState.lane_halt_kind`."""
+
+    ESCALATION = 'escalation'
+    """An escalation id is registered as the lane halt's owner; resolving it
+    lifts the halt.  The kind reads the owner POINTER only: if that record is
+    no longer pending, or is missing, the halt is an orphan too, and
+    ``unhalt_merge_queue`` lifts it."""
+
+    OPERATOR = 'operator'
+    """The operator halt is in force: ownerless by design and lifted by
+    ``unhalt_merge_queue``.  The ``halt_merge_queue`` tool raises it (holder
+    :data:`OPERATOR_TOOL_HOLDER`); so does the post-merge cross-check
+    divergence hook (holder ``None``; its reason names the divergence, and it
+    files its own escalation)."""
+
+    UNOWNED = 'unowned'
+    """A lane halt with neither an owning escalation nor an operator halt: the
+    orphan anomaly."""
+
+
+@dataclasses.dataclass(frozen=True)
+class OperatorHalt:
+    """The operator halt: why, who raised it, and since when, ``since_ts``
+    being kept across a re-raise while it is in force (as :class:`AdmissionHalt`)."""
+
+    reason: str
+    holder: str | None
+    since_ts: float
+
+    def to_wire(self) -> dict[str, str | float | None]:
+        return {'reason': self.reason, 'holder': self.holder, 'since_ts': self.since_ts}
 
 
 class HaltState:
     """Per-lane halt state and the operator halt.
 
     Each lane has an independent asyncio.Event (set = not halted; cleared =
-    halted) and an optional owner esc_id.  Legacy all-lanes methods
-    (halt_for_wip, unhalt_all_lanes, …) are preserved as backward-compatible
-    shims.
+    halted) and an optional owner esc_id.  The operator halt is one
+    :class:`OperatorHalt` record, or ``None`` when not in force; *now* stamps
+    its ``since_ts``.  Legacy all-lanes methods (halt_for_wip,
+    unhalt_all_lanes, …) are preserved as backward-compatible shims.
     """
 
-    def __init__(self, lanes: tuple[str, ...], *, on_resume: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        lanes: tuple[str, ...],
+        *,
+        on_resume: Callable[[], None],
+        now: Callable[[], float] = time.time,
+    ) -> None:
         self._lanes = lanes
         self._on_resume = on_resume
+        self._now = now
         self._lane_halt = {ln: asyncio.Event() for ln in lanes}
         for ln in lanes:
             self._lane_halt[ln].set()
         self._lane_halt_owner: dict[str, str | None] = {ln: None for ln in lanes}
-        self._operator_halt = asyncio.Event()
+        self._operator_halt: OperatorHalt | None = None
 
     # ── per-lane public API ────────────────────────────────────────────────
 
@@ -99,7 +163,7 @@ class HaltState:
             self._lane_halt[lane].clear()
             self._lane_halt_owner[lane] = None
 
-    def operator_halt(self, reason: str) -> None:
+    def operator_halt(self, reason: str, *, holder: str | None = None) -> None:
         """Operator-initiated halt: stop the merger AND abort the in-flight verify.
 
         Backs the ``halt_merge_queue`` escalation tool.  Unlike
@@ -119,9 +183,17 @@ class HaltState:
         it without tripping the active-owner refusal.  Synchronous: the verify
         abort happens asynchronously in the verifier within one
         ``VERIFY_ABANDON_POLL_SECS`` interval.
+
+        The halt is recorded as an :class:`OperatorHalt` naming *reason* and
+        *holder*; a re-raise while one is in force takes the new reason and
+        holder but keeps ``since_ts``.
         """
         logger.warning('Merge queue operator-halted: %s', reason)
-        self._operator_halt.set()
+        current = self._operator_halt
+        if current is None:
+            self._operator_halt = OperatorHalt(reason, holder, self._now())
+        else:
+            self._operator_halt = dataclasses.replace(current, reason=reason, holder=holder)
         for lane in self._lanes:
             self._lane_halt[lane].clear()
             self._lane_halt_owner[lane] = None
@@ -172,7 +244,7 @@ class HaltState:
         # Also clear any operator halt — this global resume-all backstop (reached
         # via unhalt_wip ← force_unhalt_merge_queue ← unhalt_merge_queue) is the
         # reversal path for operator_halt().
-        self._operator_halt.clear()
+        self._operator_halt = None
         self._on_resume()
 
     def release_lanes_for_shutdown(self) -> None:
@@ -192,7 +264,29 @@ class HaltState:
     @property
     def is_operator_halted(self) -> bool:
         """True iff :meth:`operator_halt` is in force, the one halt that aborts a verify."""
-        return self._operator_halt.is_set()
+        return self._operator_halt is not None
+
+    @property
+    def operator_halt_record(self) -> OperatorHalt | None:
+        """The operator halt in force, or None."""
+        return self._operator_halt
+
+    @property
+    def lane_halt_kind(self) -> HaltKind | None:
+        """Why the lane is halted, or None when no lane is.
+
+        ESCALATION when an escalation owns a halted lane, else OPERATOR when
+        the operator halt is in force, else UNOWNED.  Precedence follows what
+        lifts the halt: resolving an owner calls ``unhalt_wip``, which clears
+        everything.
+        """
+        if not self.is_wip_halted:
+            return None
+        if self.halt_owner_esc_id is not None:
+            return HaltKind.ESCALATION
+        if self._operator_halt is not None:
+            return HaltKind.OPERATOR
+        return HaltKind.UNOWNED
 
     @property
     def halt_owner_esc_id(self) -> str | None:

@@ -43,8 +43,8 @@ set -euo pipefail
 
 # Test isolation is achieved by SETTING ORCH_RESTART_UNIT to a synthetic
 # `orchestrator-fake*` unit, never by changing this default. The default is
-# pinned against scripts/orchestrator-watchdog.py's WATCHED table and
-# restart-all-orchestrators.sh's SELF_UNIT by
+# pinned against restart-all-orchestrators.sh's SELF_UNIT and the unit's
+# committed socket template by
 # tests/scripts/test_orchestrator_watchdog.py::test_restart_orchestrator_unit_default_matches_across_tiers
 # (task 3950) -- that pin is the only remaining coverage of this value, since
 # the two fake-systemctl harnesses now supply their own synthetic names. Read

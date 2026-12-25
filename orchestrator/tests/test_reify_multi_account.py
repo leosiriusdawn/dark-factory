@@ -18,7 +18,9 @@ from unittest.mock import patch
 import pytest
 import yaml
 from _orch_helpers import build_usage_gate
+from shared.account_state import AccountPhase
 from shared.config_models import AccountConfig, UsageCapConfig
+from shared.testing import drive_to
 from shared.usage_gate import UsageGate
 
 # ---------------------------------------------------------------------------
@@ -377,11 +379,13 @@ class TestAllCappedBlockResume:
         """Capping all 4 accounts blocks gate; uncapping one lets it resume."""
         gate = _make_reify_gate()
 
-        # Cap all 4 accounts
+        # Cap all 4 accounts; max-e resets first, so the clock that reopens it
+        # reopens no other account.
+        now = datetime.now(UTC)
         for defn in REIFY_ACCOUNT_DEFS:
             gate._handle_cap_detected(
                 reason=f'cap-{defn["name"]}',
-                resets_at=datetime.now(UTC) + timedelta(hours=1),
+                resets_at=now + timedelta(hours=1 if defn['name'] == 'max-e' else 2),
                 oauth_token=f'token-{defn["name"]}',
             )
 
@@ -389,16 +393,11 @@ class TestAllCappedBlockResume:
         assert gate.is_paused, "Expected gate to be paused when all accounts are capped"
         assert not gate._open.is_set(), "Expected _open event to be cleared when all capped"
 
-        # TEST SHORTCUT — bypasses the real production resume path.
-        # In production, accounts are uncapped in one of two ways:
-        #   (a) _refresh_capped_accounts() wakes periodically and checks whether
-        #       resets_at has elapsed, then clears `capped` and calls _open.set(); or
-        #   (b) _account_resume_probe_loop() fires a successful probe via _run_probe()
-        #       and calls _open.set() itself after clearing `capped`.
-        # Here we mutate `capped` and set the event directly so the test stays fast
-        # and synchronous without needing to run background tasks or mock the clock.
-        gate._accounts[1].capped = False  # max-e is index 1
-        gate._open.set()
+        # The clock passes max-e's reset and its probe claim is served: the
+        # same edges _refresh_capped_accounts() and a confirmed invocation take
+        # in production, driven synchronously so the test needs no background
+        # task or mocked clock.
+        drive_to(gate, 'max-e', AccountPhase.AVAILABLE)
 
         # Gate should unblock and return max-e's token
         token = await asyncio.wait_for(gate.before_invoke(), timeout=0.5)
@@ -430,17 +429,18 @@ class TestAllCappedBlockResume:
         """Uncapping max-f (first) gives max-f's token on resume."""
         gate = _make_reify_gate()
 
-        # Cap all
+        # Cap all; max-f resets first, so the clock that reopens it reopens no
+        # other account.
+        now = datetime.now(UTC)
         for defn in REIFY_ACCOUNT_DEFS:
             gate._handle_cap_detected(
                 reason=f'cap-{defn["name"]}',
-                resets_at=datetime.now(UTC) + timedelta(hours=1),
+                resets_at=now + timedelta(hours=1 if defn['name'] == 'max-f' else 2),
                 oauth_token=f'token-{defn["name"]}',
             )
 
         # Uncap max-f (index 0)
-        gate._accounts[0].capped = False
-        gate._open.set()
+        drive_to(gate, 'max-f', AccountPhase.AVAILABLE)
 
         token = await asyncio.wait_for(gate.before_invoke(), timeout=0.5)
         assert token is not None
@@ -454,8 +454,8 @@ class TestAllCappedBlockResume:
         assert not gate.is_paused
 
         # Cap accounts one by one — gate is paused only when ALL are capped
-        for i, _defn in enumerate(REIFY_ACCOUNT_DEFS):
-            gate._accounts[i].capped = True
+        for i, defn in enumerate(REIFY_ACCOUNT_DEFS):
+            drive_to(gate, defn['name'], AccountPhase.CAPPED)
             if i < len(REIFY_ACCOUNT_DEFS) - 1:
                 assert not gate.is_paused, (
                     f"Gate should not be paused after capping only {i+1} of 4 accounts"

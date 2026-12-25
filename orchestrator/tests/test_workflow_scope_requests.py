@@ -17,12 +17,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _iteration_log_fixtures import disk_lines
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 from _workflow_helpers import FakeScheduler
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import PlanState, TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, PlanState, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.scope_drift import ScopeDriftReason, ScopeDriftReport, ScopeRequest
@@ -57,6 +61,7 @@ def _make_workflow(tmp_path: Path) -> _Rig:
     assignment.modules = [_DECLARED]
 
     cfg = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    cfg.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     cfg.fused_memory.project_id = 'dark_factory'
     cfg.fused_memory.url = 'http://localhost:8002'
     cfg.lock_depth = 12
@@ -167,7 +172,6 @@ def _stub_loop_collaborators(
     monkeypatch.setattr(wf, '_reconcile_done_step_commits', AsyncMock())
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(return_value=False),
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
 
@@ -343,6 +347,21 @@ class TestImplementerScopeRequest:
         assert drift.contested == ((_REQUESTED, _HOLDER),)
         assert agent.await_count == 2
         _assert_never_repended(scheduler)
+        # The follow-up session is logged as an implementer round that
+        # completed no step: never work.
+        assert wf.artifacts is not None
+        entries, _ = wf.artifacts.read_iteration_entries()
+        [followup] = [
+            e for e in entries
+            if isinstance(e, ImplementerIteration) and e.summary.startswith('Scope request follow-up')
+        ]
+        assert followup.steps_completed == ()
+        assert followup.is_work is False
+        [line] = [
+            raw for raw in disk_lines(wf.artifacts)
+            if str(raw.get('summary', '')).startswith('Scope request follow-up')
+        ]
+        assert (line.get('kind'), line.get('is_work')) == ('implementer', False)
 
     async def test_a_contested_request_before_a_progress_timeout_resume_gets_a_follow_up(
         self, tmp_path, monkeypatch
@@ -658,7 +677,7 @@ async def _run_amendment_pass(wf: TaskWorkflow, *, overwrite_plan: bool = False)
         ),
         patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
     ):
-        return await wf._amend(_SUGGESTIONS, 1)
+        return await wf._amend(_SUGGESTIONS, 1, cause=DIRECT_REVIEW_CAUSE)
 
 
 @pytest.mark.asyncio
@@ -750,7 +769,7 @@ class TestAmendmentPassScopeRequest:
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
             for amendment_round in (1, 2, 3):
-                assert await wf._amend(_SUGGESTIONS, amendment_round) is True
+                assert await wf._amend(_SUGGESTIONS, amendment_round, cause=DIRECT_REVIEW_CAUSE) is True
 
         first, wedged, after_the_wedge = _scope_drift_kwargs(rig.amender_prompt)
         assert first is None
@@ -884,7 +903,12 @@ async def test_a_cap_hit_rebuild_of_a_resumed_session_does_not_consume_the_brief
     _stub_loop_collaborators(wf, monkeypatch)
     wf.usage_gate = make_gate_mock(
         account_count=2,
-        detect_cap_hit=MagicMock(side_effect=lambda *args, **_kw: 'CAPPED' in args),
+        # One verdict per observe, in call order: the timed-out first call is
+        # no account verdict, the banner on the second is the cap, the rest serve.
+        verdicts=[
+            AccountVerdict.NOT_ACCOUNT, AccountVerdict.CAPPED,
+            AccountVerdict.SERVED, AccountVerdict.SERVED,
+        ],
         scope_capacity_snapshot=MagicMock(return_value={}),
     )
     assert wf.artifacts is not None
@@ -899,8 +923,8 @@ async def test_a_cap_hit_rebuild_of_a_resumed_session_does_not_consume_the_brief
             return _timed_out(transcript_turns=5)
         if call == 2:
             return AgentResult(
-                success=False, output='CAPPED', cost_usd=0.1, turns=2, duration_ms=1_000,
-                session_id='sess-capped',
+                success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.1, turns=2,
+                duration_ms=1_000, session_id='sess-capped',
             )
         if call == 3:
             artifacts.update_step_status('step-1', 'done', None)

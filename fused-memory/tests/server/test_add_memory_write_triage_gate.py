@@ -28,7 +28,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _mem0_intent_fixtures import seed_mem0_intent
 
-from fused_memory.memory_metadata import TRIAGE_CONTESTED_METADATA_KEY
+from fused_memory.memory_metadata import (
+    AMENDMENT_KIND,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
+    TRIAGE_CONTESTED_METADATA_KEY,
+)
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import AddMemoryResponse, render_add_memory_message
 from fused_memory.reconciliation.prompts import (
@@ -36,13 +41,7 @@ from fused_memory.reconciliation.prompts import (
     STAGE2_SUPPRESS_GUARD_KIND,
 )
 from fused_memory.server import tools, write_triage
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-    is_contested_child,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY, is_contested_child
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import (
     _FAIL_OPEN_STORM_THRESHOLD,
@@ -675,7 +674,7 @@ class TestTheForceStoreArms:
     async def test_a_declared_child_kind_alone_force_stores(self) -> None:
         """Either key alone is enough — the attach overwrites BOTH.
 
-        Deliberately wider than `grouped_read.child_parent_id`, which needs
+        Deliberately wider than `memory_metadata.child_parent_id`, which needs
         both keys well-formed to answer "does this record group?". The question
         here is "did the caller say anything about parentage that triage would
         overwrite?", and a half-declared link is a caller bug for

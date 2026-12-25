@@ -53,7 +53,7 @@ NAME (grep/search), never trust a PRD line offset.
   11. snapshot() keys are additive-only across the whole module-split batch
       (14 keys total, verify_base_divergences being the newest, task 5302).
   12. InFlightMergeRegistry.acquire/attach fan-out mirror + the
-      coalesce_or_enqueue_merge_request dispatched/in_flight/alias contract
+      dedupe_merge_request dispatched/in_flight/alias contract
       are unchanged by the split.
 
 Task 5030 (PRD ``plans/merge-lane-quality-prd.md`` task γ7) re-seated every
@@ -121,7 +121,7 @@ from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult, _run
 from orchestrator.merge_lane import MergeLane, WaiterRecord
-from orchestrator.merge_lane.intake import coalesce_or_enqueue_merge_request
+from orchestrator.merge_lane.intake import dedupe_merge_request
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DecidedItem,
@@ -951,7 +951,7 @@ class TestScenario10VerifyBaseMismatch:
 class TestScenario1112Preservation:
     """Rows 11-12: snapshot() keys are additive-only across the whole
     module-split batch, and the InFlightMergeRegistry acquire/attach fan-out
-    mirror + coalesce_or_enqueue_merge_request dispatched/in_flight/alias
+    mirror + dedupe_merge_request dispatched/in_flight/alias
     contract are unchanged by the split.
     """
 
@@ -1011,7 +1011,7 @@ class TestScenario1112Preservation:
         self, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
         """Row 12: InFlightMergeRegistry.acquire/attach fan-out mirror, and
-        the coalesce_or_enqueue_merge_request dispatched/in_flight/alias
+        the dedupe_merge_request dispatched/in_flight/alias
         contract, are unchanged by the module split.
         """
         loop = asyncio.get_running_loop()
@@ -1046,11 +1046,11 @@ class TestScenario1112Preservation:
         event_store = EventStore(tmp_path / 'row12_events.db', 'row12-coalesce')
 
         req1 = _make_req('row12-coalesce-1', 'row12-coalesce-branch', config, tmp_path)
-        result1 = await coalesce_or_enqueue_merge_request(queue, req1, event_store, registry2)
+        result1 = await dedupe_merge_request(queue, req1, event_store, registry2)
         assert result1.dispatched is True, f'expected dispatched=True for req1, got {result1}'
 
         req2 = _make_req('row12-coalesce-2', 'row12-coalesce-branch', config, tmp_path)
-        result2 = await coalesce_or_enqueue_merge_request(queue, req2, event_store, registry2)
+        result2 = await dedupe_merge_request(queue, req2, event_store, registry2)
         assert result2.in_flight is True, f'expected in_flight=True (coalesced), got {result2}'
         assert result2.inflight_request_id == req1.request_id, (
             f'expected coalesced result to alias to primary request_id '

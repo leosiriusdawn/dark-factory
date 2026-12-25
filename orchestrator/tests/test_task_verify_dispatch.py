@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _build_cache_fakes import SHARED_OK, observation_rows
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
@@ -45,6 +46,7 @@ from _verify_cache_units import record_entry, unit_key
 from shared.project_layout import verify_outcomes_db
 
 from orchestrator import task_verify_dispatch
+from orchestrator.build_cache_observer import BuildCacheObserver, bound_process_observer
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
 from orchestrator.config import (
     GitConfig,
@@ -80,7 +82,7 @@ from orchestrator.verify_admission_gate import (
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
@@ -1077,7 +1079,9 @@ class TestRemoteLeg:
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
 
-    @pytest.mark.parametrize('category', sorted(INFRA_TRANSIENT_CATEGORIES))
+    @pytest.mark.parametrize(
+        'category', sorted(INFRA_TRANSIENT_CATEGORIES - {FailureCategory.DISK_FULL}),
+    )
     async def test_an_infra_transient_remote_red_is_reported_unavailable_and_reruns_locally(
         self, tmp_path: Path, category: str,
     ) -> None:
@@ -1095,6 +1099,27 @@ class TestRemoteLeg:
         [(name, exc)] = h.hooks.unavailable
         assert (name, exc.kind) == ('laptop', 'no_verdict')
         assert str(category) in str(exc)
+        assert h.transport.log.count('verify_task') == 1
+        _assert_turn_left(h)
+
+    async def test_a_disk_full_remote_red_is_reported_as_host_disk_pressure_and_reruns_locally(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 7038: a host out of disk is benched in the 'disk' class, not the 'skew' one."""
+        remote_red = _result(False, category=FailureCategory.DISK_FULL, summary='disk_full on the host')
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(remote_red)))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        h.only_local_call_with_a_plan()
+        sidecar = h.only_sidecar()
+        assert (sidecar['reason'], sidecar['decision'], sidecar['runner']) == (
+            'infra_transient', 'local', 'local',
+        )
+        [(name, exc)] = h.hooks.unavailable
+        assert (name, exc.kind) == ('laptop', 'host_disk_pressure')
+        assert 'disk_full' in str(exc)
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
 
@@ -2129,3 +2154,59 @@ class TestRemotePriorityPick:
         assert result.passed is True
         assert h.only_sidecar()['reason'] == 'remote'
         assert h.picks == []
+
+
+# ---------------------------------------------------------------------------
+# Task 10786 (PRD canonical-build-path C10): every task verify that returns
+# reports its build_cache facts to the process observer
+# ---------------------------------------------------------------------------
+
+
+def _with_build_cache(result: VerifyResult) -> VerifyResult:
+    return dataclasses.replace(result, build_cache=SHARED_OK)
+
+
+@pytest.mark.asyncio
+class TestBuildCacheObservations:
+    async def test_a_local_verdict_is_observed_on_this_host(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, TaskVerifyPolicy())
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('ws', 'task', '7')
+        assert row['build_cache'] == SHARED_OK.to_wire()
+
+    async def test_a_remote_verdict_is_observed_on_its_runner(self, tmp_path: Path) -> None:
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, _ORCH_ONLY, transport=transport)
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            result = await h.call()
+
+        assert h.local.calls == []
+        assert result.build_cache == SHARED_OK
+        [row] = observation_rows(tmp_path / 'obs')
+        assert (row['host'], row['role'], row['task_id']) == ('laptop', 'task', '7')
+
+    async def test_a_cross_check_observes_the_remote_then_the_local_run(self, tmp_path: Path) -> None:
+        policy = dataclasses.replace(_ORCH_ONLY, cross_check_every_n=1)
+        transport = _Transport(verify=_answers(_with_build_cache(_result(True))))
+        h = _harness(tmp_path, policy, transport=transport)
+        h.local.result = _with_build_cache(_result(True))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert h.only_sidecar()['reason'] == 'cross_check'
+        assert [row['host'] for row in observation_rows(tmp_path / 'obs')] == ['laptop', 'ws']
+
+    async def test_a_verdict_without_facts_writes_no_row(self, tmp_path: Path) -> None:
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))))
+
+        with bound_process_observer(BuildCacheObserver(project_root=tmp_path / 'obs', local_host='ws')):
+            await h.call()
+
+        assert observation_rows(tmp_path / 'obs') == []

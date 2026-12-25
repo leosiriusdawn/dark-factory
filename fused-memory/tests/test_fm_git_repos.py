@@ -7,6 +7,7 @@ from _fm_git_repos import (
     _init_git_repo,
     git_stdout,
     init_ab_commit_repo,
+    init_empty_repo,
     init_merge_history_repo,
 )
 
@@ -56,7 +57,8 @@ class TestRepoBuildersIgnoreDeveloperGitConfig:
     """Every builder survives a developer's global gpgsign and commit hooks."""
 
     @pytest.mark.parametrize(
-        'builder', [_init_git_repo, init_ab_commit_repo, init_merge_history_repo],
+        'builder',
+        [_init_git_repo, init_ab_commit_repo, init_merge_history_repo, init_empty_repo],
     )
     def test_builder_succeeds_under_global_gpgsign_and_failing_hooks(
         self, tmp_path, monkeypatch, builder,
@@ -68,6 +70,36 @@ class TestRepoBuildersIgnoreDeveloperGitConfig:
 
         assert git_stdout(repo, 'config', '--get', 'commit.gpgsign') == 'false'
         assert git_stdout(repo, 'status', '--porcelain') == ''
+
+
+class TestEmptyRepo:
+    """Unit tests for init_empty_repo(path, *, branch)."""
+
+    def test_a_commit_needs_no_identity_from_outside_the_repo(self, tmp_path, monkeypatch):
+        config_only = tmp_path / 'config-only-gitconfig'
+        config_only.write_text('[user]\n\tuseConfigOnly = true\n')
+        empty_system = tmp_path / 'empty-system-gitconfig'
+        empty_system.write_text('')
+        home = tmp_path / 'home'
+        home.mkdir()
+        monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(config_only))
+        monkeypatch.setenv('GIT_CONFIG_SYSTEM', str(empty_system))
+        monkeypatch.setenv('HOME', str(home))
+        monkeypatch.setenv('XDG_CONFIG_HOME', str(home))
+        for var in (
+            'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL',
+            'EMAIL',
+        ):
+            monkeypatch.delenv(var, raising=False)
+        repo = tmp_path / 'repo'
+
+        init_empty_repo(repo, branch='trunk')
+        (repo / 'f.txt').write_text('f\n')
+        git_stdout(repo, 'add', '-A')
+        git_stdout(repo, 'commit', '-q', '--no-verify', '-m', 'first')
+
+        assert git_stdout(repo, 'symbolic-ref', '--short', 'HEAD') == 'trunk'
+        assert git_stdout(repo, 'rev-list', '--count', 'trunk') == '1'
 
 
 class TestProvenanceRepoBuilders:

@@ -36,8 +36,18 @@ def no_op_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('PATH', f'{bindir}{os.pathsep}' + os.environ['PATH'])
 
 
-def _open_fds() -> list[str]:
-    return sorted(os.listdir('/proc/self/fd'))
+def _open_fd_identities() -> frozenset[tuple[str, str]]:
+    """This process's open fds as (number, link target) pairs: an fd that closes simply drops out, while a new pipe or socket is seen even at a reused number, because its ``pipe:[<inode>]``/``socket:[<inode>]`` target is new.
+
+    Not every fd kind is told apart: ``anon_inode:[eventpoll]``, ``anon_inode:[eventfd]`` and ``anon_inode:[pidfd]`` share one target per kind, and a regular file reopened at the same path keeps its target, so such an fd leaked onto a number freed in the window goes unseen.
+    """
+    identities = set()
+    for name in os.listdir('/proc/self/fd'):
+        try:
+            identities.add((name, os.readlink(f'/proc/self/fd/{name}')))
+        except FileNotFoundError:  # the listing's own directory fd, or one closed since
+            continue
+    return frozenset(identities)
 
 
 # A tag of the shape shared.verify_scope_tag builds; _run_cmd refuses any other.
@@ -87,6 +97,29 @@ async def _spawn_fails(cwd: Path, argv_dir: Path) -> None:
 async def test_scoped_leg_leaves_no_fd_open(
     arm: Callable[[Path, Path], Awaitable[None]], tmp_path: Path, fake_systemd_run: Path,
 ):
-    before = _open_fds()
+    before = _open_fd_identities()
     await arm(tmp_path, fake_systemd_run)
-    assert _open_fds() == before
+    assert _open_fd_identities() - before == frozenset()
+
+
+def test_an_fd_closed_inside_the_window_is_not_reported():
+    r, w = os.pipe()
+    before = _open_fd_identities()
+    # What a GC pass collecting an earlier test's leaked event loop does mid-window.
+    os.close(r)
+    os.close(w)
+    assert _open_fd_identities() - before == frozenset()
+
+
+def test_a_pipe_reopened_at_a_closed_fd_number_is_reported():
+    a_r, a_w = os.pipe()
+    b_r = b_w = -1
+    try:
+        before = _open_fd_identities()
+        b_r, b_w = os.pipe()
+        os.dup2(b_r, a_r)  # closes A's read end and puts B's read end at A's number
+        assert (str(a_r), f'pipe:[{os.fstat(b_r).st_ino}]') in _open_fd_identities() - before
+    finally:
+        for fd in (a_r, a_w, b_r, b_w):
+            if fd >= 0:
+                os.close(fd)

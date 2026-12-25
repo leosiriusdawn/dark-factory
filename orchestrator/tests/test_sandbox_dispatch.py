@@ -22,7 +22,10 @@ from shared.testing_sandbox import fake_sandbox_probes, forbid_sandbox_probes
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.sandbox_dispatch import Backend
+from orchestrator.build_canon import session_bind_prefix
 from orchestrator.config import SandboxConfig
+
+pytestmark = pytest.mark.security_invariant
 
 
 @pytest.fixture(autouse=True)
@@ -449,3 +452,112 @@ class TestDispatchFollowsSharedResolution:
         sandbox_dispatch.set_backend('auto')
 
         assert sandbox_dispatch.resolve_backend_or_refuse() == 'bwrap'
+
+
+_CANON = '/opt/reify-canon/ws'
+
+
+class TestCanonSessionBind:
+    """Task 10785 (PRD C8): a wrapped session sees the lane at CANON, bound before the sandbox helper."""
+
+    def test_the_bind_precedes_the_landlock_helper(self, monkeypatch, tmp_path):
+        fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['claude', '--print']
+
+        wrapped = sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON)
+
+        assert wrapped == [
+            *session_bind_prefix(_CANON, tmp_path),
+            *landlock.build_landlock_command(inner, tmp_path, ['mod'], writable_extras=[]),
+        ]
+        assert not any('--die-with-parent' in token for token in wrapped)
+
+    def test_an_unset_root_wraps_exactly_as_before(self, monkeypatch, tmp_path):
+        fake_sandbox_probes(monkeypatch, landlock_ok=True, bwrap_ok=False)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['claude', '--print']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root='') == (
+            landlock.build_landlock_command(inner, tmp_path, ['mod'], writable_extras=[])
+        )
+
+    @pytest.mark.parametrize(
+        ('preferred', 'landlock_ok'), [('none', True), ('auto', False)], ids=['none', 'unavailable'],
+    )
+    def test_an_unwrapped_launch_gets_no_bind(self, monkeypatch, tmp_path, preferred, landlock_ok):
+        fake_sandbox_probes(monkeypatch, landlock_ok=landlock_ok, bwrap_ok=False)
+        sandbox_dispatch.set_backend(preferred)
+        inner = ['claude', '--print']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON) == inner
+
+    def test_the_bwrap_backend_gets_no_bind_and_says_so(self, monkeypatch, tmp_path, caplog):
+        fake_sandbox_probes(monkeypatch, landlock_ok=False, bwrap_ok=True)
+        sandbox_dispatch.set_backend('bwrap')
+        inner = ['claude', '--print']
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.agents.sandbox_dispatch'):
+            wrapped = sandbox_dispatch.wrap_command(inner, tmp_path, ['mod'], canon_root=_CANON)
+
+        assert wrapped == bwrap.build_bwrap_command(inner, tmp_path, ['mod'], writable_extras=[])
+        warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.sandbox_dispatch' and r.levelno == logging.WARNING
+        ]
+        assert any('bwrap' in message and _CANON in message for message in warnings), warnings
+
+
+class TestWrapCommandWithAResolvedBackend:
+    """Task 15129: a caller that already resolved the backend hands it to wrap_command.
+
+    Its own decision and the wrap then read one value, and no availability
+    probe runs a second time.
+    """
+
+    def test_a_resolved_landlock_is_applied_as_given(self, monkeypatch, tmp_path):
+        forbid_sandbox_probes(monkeypatch)
+        sandbox_dispatch.set_backend('landlock')
+        cwd = tmp_path / 'lane'
+        extra = tmp_path / 'extra'
+        cwd.mkdir()
+        extra.mkdir()
+        inner = ['codex', 'exec']
+
+        wrapped = sandbox_dispatch.wrap_command(
+            inner, cwd, [], writable_extras=[str(extra)], backend='landlock',
+        )
+
+        assert wrapped == landlock.build_landlock_command(inner, cwd, [], writable_extras=[str(extra)])
+
+    def test_a_resolved_none_returns_the_command_unchanged(self, monkeypatch, tmp_path):
+        forbid_sandbox_probes(monkeypatch)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['codex', 'exec']
+
+        assert sandbox_dispatch.wrap_command(inner, tmp_path, [], backend='none') == inner
+
+    def test_a_resolved_landlock_still_binds_the_lane_at_canon(self, monkeypatch, tmp_path):
+        forbid_sandbox_probes(monkeypatch)
+        sandbox_dispatch.set_backend('landlock')
+        inner = ['codex', 'exec']
+
+        wrapped = sandbox_dispatch.wrap_command(inner, tmp_path, [], canon_root=_CANON, backend='landlock')
+
+        assert wrapped == [
+            *session_bind_prefix(_CANON, tmp_path),
+            *landlock.build_landlock_command(inner, tmp_path, [], writable_extras=[]),
+        ]
+
+    @pytest.mark.parametrize(('preferred', 'level'), [('none', logging.INFO), ('landlock', logging.WARNING)])
+    def test_a_resolved_none_logs_the_preference_at_its_level(self, monkeypatch, tmp_path, caplog, preferred, level):
+        """The deliberate ``backend: none`` escape hatch logs INFO; a preference that resolved to none warns."""
+        forbid_sandbox_probes(monkeypatch)
+        sandbox_dispatch.set_backend(preferred)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.agents.sandbox_dispatch'):
+            sandbox_dispatch.wrap_command(['codex'], tmp_path, [], backend='none')
+
+        records = [r for r in caplog.records if r.name == 'orchestrator.agents.sandbox_dispatch']
+        assert [r.levelno for r in records] == [level]
+        assert f'backend={preferred}' in records[0].getMessage()

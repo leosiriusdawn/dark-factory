@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     ENC,
     _archive_root,
@@ -33,7 +34,9 @@ from _workflow_helpers import (
     _make_transcript_workflow,
     fixed_prompt,
 )
+from shared.transcript import read_transcript_records
 
+from orchestrator.agent_pytest_runs import ingest_record_dir
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.git_ops import GitOps
@@ -95,7 +98,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             side_effect=_side_effect,
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -112,7 +115,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_helper.assert_not_called()
 
@@ -125,7 +128,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert workflow._config_dir is not None
         mock_helper.assert_called_once_with(
@@ -158,7 +161,7 @@ class TestProducerHook:
         ):
             # Must NOT raise RuntimeError out of the finally — _invoke returns
             # its result normally and the hook logs+swallows the archival error.
-            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert result.success is True
         mock_helper.assert_called_once()
@@ -184,7 +187,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 @pytest.mark.asyncio
@@ -411,7 +414,7 @@ class TestProducerHookIsUncancellable:
             new_callable=AsyncMock,
             side_effect=self._writes_then(workflow, payload, _boom),
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -429,12 +432,24 @@ class TestProducerHookIsUncancellable:
         every other test here would still pass — while quietly restoring the
         cancellation point that loses the transcript. Making
         ``asyncio.to_thread`` explode proves archival does not route through it.
+        Three offloads are let through, all off-loop by design: the MCP
+        registration check's transcript read (task 4175), the markup-outbox
+        delivery, which files through the door's blocking entry (task 9810),
+        and the agent pytest ingest, which writes the outcome store after the
+        archive hook (task 12334).
         """
         config = _config(git_repo)
         workflow, cwd = await _make_transcript_workflow(config, git_ops, task_assignment)
         payload = b'{"transcript":"synchronous"}\n'
+        real_to_thread = asyncio.to_thread
 
-        async def _explode(*_a, **_kw):
+        async def _explode(fn, *args, **kwargs):
+            if (
+                fn is read_transcript_records
+                or fn is ingest_record_dir
+                or getattr(fn, '__name__', None) == '_deliver_markup_outboxes'
+            ):
+                return await real_to_thread(fn, *args, **kwargs)
             raise AssertionError('archival must not be offloaded to a thread')
 
         with patch('orchestrator.workflow.asyncio.to_thread', _explode), patch(
@@ -443,7 +458,7 @@ class TestProducerHookIsUncancellable:
             side_effect=self._writes_then(workflow, payload, lambda: AgentResult(
                 success=True, output='')),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -470,7 +485,7 @@ class TestProducerHookIsUncancellable:
             side_effect=self._writes_then(workflow, payload, lambda: AgentResult(
                 success=True, output='')),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert workflow._config_dir is not None
         sid = workflow._last_invoke_session_id

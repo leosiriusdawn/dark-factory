@@ -552,7 +552,7 @@ class TestAssertSentinelsDisjoint:
 
 
 class TestCrossModulePreexistingSingleSourced:
-    """merge_queue.py and workflow.py must single-source
+    """merge_lane/main_health_probe.py and main_probe_record.py must single-source
     PREEXISTING_BREAK_SKIP_CATEGORIES from verify_categories (identity, not
     just equality) — step-12 switches both imports directly to
     orchestrator.verify_categories instead of via orchestrator.verify.
@@ -572,10 +572,10 @@ class TestCrossModulePreexistingSingleSourced:
             is verify_categories.PREEXISTING_BREAK_SKIP_CATEGORIES
         )
 
-    def test_workflow_preexisting_is_the_derived_object(self):
-        from orchestrator import verify_categories, workflow
+    def test_main_probe_record_preexisting_is_the_derived_object(self):
+        from orchestrator import main_probe_record, verify_categories
         assert (
-            workflow.PREEXISTING_BREAK_SKIP_CATEGORIES
+            main_probe_record.PREEXISTING_BREAK_SKIP_CATEGORIES
             is verify_categories.PREEXISTING_BREAK_SKIP_CATEGORIES
         )
 

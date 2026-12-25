@@ -25,10 +25,10 @@ from pydantic import ValidationError
 
 from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, WriteTriageConfig
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server import tools, write_triage
-from fused_memory.server.grouped_read import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,

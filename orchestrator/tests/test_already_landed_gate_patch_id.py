@@ -18,6 +18,8 @@ against must hold one layer up, at the gate:
   residual the repoint accepted, pinned so it stays deliberate.
 * A **B5** reject is memoised on real tip and main shas, and the branch is
   stamped once it lands on a moved main (task 8075).
+* A branch created on an early-start base is judged on its own commits only:
+  the queued tasks' commits the base brings in are not its work (task 14387).
 
 Every repository is a genuine throwaway one built by ``_landing_git_scenarios``;
 the gate runs over the REAL ``GitOps`` ``Harness.__init__`` builds for it.  Only
@@ -36,12 +38,15 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 from _landing_evidence_helpers import landing_reject_rows
 from _landing_git_scenarios import (
+    EARLY_START_BRANCH_SCENE,
     TASK_ID,
     WORK_PATH,
     LandingRepo,
     Scenario,
+    add_own_commit_landed_by_rebase,
     advance_main_touching_same_paths,
     build_degenerate_branch,
+    build_early_start_branch,
     build_merged_landing,
     build_no_op_landing,
     build_rebased_landing,
@@ -49,6 +54,8 @@ from _landing_git_scenarios import (
     build_squashed_landing,
     build_sync_merge_branch,
     build_unlanded_branch,
+    landing_scene,
+    merge_main_into_branch,
     numbered_lines,
 )
 
@@ -293,6 +300,75 @@ class TestOffMainTipArmDecidesByPatchId:
         assert (row['site'], row['reason'], row['method']) == (
             'already_landed_gate_off_main_tip', 'not_landed', 'patch_id',
         )
+
+
+class TestEarlyStartBaseIsNotTheTasksWork:
+    """A branch created on an early-start base is judged on its OWN commits (task 14387).
+
+    The base merges queued tasks' tips onto main, so the branch carries their
+    commits too.  Once they land by rebase they read as contained, and with
+    nothing citing this task the gate used to file ``provenance_unattributed``
+    for a branch that holds none of its own work, every tick (task 13343).
+    The stack-base record names the base, and nothing reachable from it is
+    the task's.
+    """
+
+    async def test_a_branch_with_no_own_commit_dispatches_without_an_escalation(
+        self, mock_orch_config: Any, tmp_path: Path,
+    ) -> None:
+        """The reject names the recorded base: the containment arm read the record."""
+        sc = landing_scene(tmp_path / 'repo', EARLY_START_BRANCH_SCENE)
+        gate = WiredGate(mock_orch_config, sc, tmp_path)
+
+        assert await gate.run() is False
+
+        gate.queue.submit.assert_not_called()
+        gate.mark.assert_not_awaited()
+        [row] = gate.rejects()
+        assert (row['site'], row['reason'], row['method']) == (
+            'already_landed_gate_off_main_tip', 'not_landed', 'patch_id',
+        )
+        assert sc.stack_base is not None
+        assert row['stack_base'] == sc.stack_base
+
+    async def test_an_own_commit_on_main_is_stamped_while_a_base_tip_is_still_queued(
+        self, mock_orch_config: Any, repo: LandingRepo, tmp_path: Path,
+    ) -> None:
+        """Task 14098 stays queued, so its commits are absent from main.
+
+        They are the base's, not the branch's, so they cannot make the
+        branch's own landed commit read as unlanded.
+        """
+        sc = await build_early_start_branch(repo, landed_tasks=('9846',))
+        twin = add_own_commit_landed_by_rebase(sc)
+        gate = WiredGate(mock_orch_config, sc, tmp_path)
+
+        assert await gate.run() is True
+
+        gate.mark.assert_awaited_once_with(
+            TASK_ID, twin, ANY, 'dispatch-gate-content-equivalent',
+        )
+        gate.queue.submit.assert_not_called()
+        assert gate.rejects() == []
+
+    async def test_an_unattributable_landing_of_its_own_commit_still_escalates(
+        self, mock_orch_config: Any, tmp_path: Path,
+    ) -> None:
+        """The own commit landed uncited, and the tip is a sync merge with no twin.
+
+        The branch merged main as it stood before the replay landed, so the
+        replay is still main's own for ``git cherry`` to match.
+        """
+        sc = landing_scene(tmp_path / 'repo', EARLY_START_BRANCH_SCENE)
+        twin = add_own_commit_landed_by_rebase(sc)
+        merge_main_into_branch(sc, at=f'{twin}^1')
+        gate = WiredGate(mock_orch_config, sc, tmp_path)
+
+        assert await gate.run() is False
+
+        gate.queue.submit.assert_called_once()
+        assert gate.queue.submit.call_args.args[0].category == 'provenance_unattributed'
+        gate.mark.assert_not_awaited()
 
 
 class TestSilentAbstainMemoOverRealGit:

@@ -173,6 +173,32 @@ async def test_head_carried_onto_main_by_a_successor_finalizes_done_without_a_ga
     assert 'gate_retry' not in _attempt_outcomes(store, 'carried')
 
 
+async def test_a_carried_head_leaves_the_main_sha_cache_at_mains_tip(tmp_path: Path) -> None:
+    """Finalizing a carried head records main's tip, never the head's own merge commit.
+
+    The cache is read inside the running block, right after the outcome
+    resolves: stopping the lane wakes the merger for one more acquire cycle,
+    whose suffix-graph recompute refreshes the cache from git and would hide a
+    dropped write.
+    """
+    scene = _scene(tmp_path)
+    request = await _request(scene, 'carried')
+    verify = _MovingVerify(scene.repo, _successor_lands)
+    store = _RecordingEventStore()
+    lane, queue = _lane(scene, verify, store)
+
+    async with running_lane(lane) as run:
+        await queue.put(request)
+        outcome = await run.outcome(request)
+        cached = lane.last_known_main_sha
+
+    assert outcome.status == 'done', outcome
+    assert cached == verify.drift, (
+        f"the main-sha cache holds {cached!r}; it must hold main's tip {verify.drift!r}, "
+        f'not the verified merge commit {verify.heads[0]!r}'
+    )
+
+
 async def test_head_whose_main_moved_by_an_unrelated_commit_still_goes_through_the_gate(
     tmp_path: Path,
 ) -> None:

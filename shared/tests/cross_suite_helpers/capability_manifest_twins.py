@@ -17,7 +17,8 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
-from shared.capability_manifest import load_capability_manifest
+from shared.capability_manifest import load_capability_manifest, prd_key_for_sidecar
+from shared.capability_manifest import md_twin_path as _md_twin_path_for_prd_key
 
 _GREEK_NAMES = (
     'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta',
@@ -30,7 +31,10 @@ _LABEL_CHAR = r'[\w′-]'
 
 
 def md_twin_path(sidecar: Path) -> Path:
-    return sidecar.with_suffix('.md')
+    prd_key = prd_key_for_sidecar(sidecar.as_posix())
+    if prd_key is None:
+        raise ValueError(f'{sidecar} is not a capability-manifest sidecar')
+    return Path(_md_twin_path_for_prd_key(prd_key))
 
 
 def _label_spellings(label: str) -> frozenset[str]:

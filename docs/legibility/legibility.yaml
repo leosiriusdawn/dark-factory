@@ -18,6 +18,10 @@ project_root: /home/leo/src/dark-factory
 # ruling reify's twin. Ruled by Leo 2026-08-25 (esc-4526-1): this was always a
 # misconfiguration, never a routing choice.
 escalation_port: 8102
+# Land the trickle's and census's writes through this project's merge queue
+# from a generation worktree, never in the main checkout (gate 10572 ruling 8).
+# Other targets stay `direct` until task 7501 decides for them.
+landing: merge_queue
 # reify adds warm-lane + worktree roots; the inventory pre-filters
 # ~/.claude/projects encoded dir names by these prefixes (57 encodings for
 # dark-factory today: main checkout + .worktrees/.claude-worktrees children).

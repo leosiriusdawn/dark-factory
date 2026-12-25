@@ -1,0 +1,42 @@
+{
+  "task_id": "12440",
+  "reason": "B4: causing_landing.py, known_red_leaks.py, known_red_brief.py, known_red_audit_hook.py are new merge_lane modules (D15); known_red.py/known_red_store.py/known_red_arm.py gain cause_hint, searches_pending, moved_sha and arm_confirmed; offline_lane.py passes book_owners; test_harness_lifecycle_registry.py reads the harness-built book and offline-lane worker as its known-red-tick tests already read the book",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py",
+      "baseline": 167,
+      "current": 171
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::_ensure_owner",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_store.py",
+      "baseline": 21,
+      "current": 25
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_harness_lifecycle_registry.py",
+      "baseline": 96,
+      "current": 99
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7089,
+      "current": 7227
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6239,
+      "current": 6242
+    }
+  ]
+}

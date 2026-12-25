@@ -10,11 +10,12 @@ is, and each one is an ``open`` + ``read`` + ``json.loads``.  Called inline from
 a coroutine it wedges the event loop for the whole walk, which is the defect
 task 5550 exists to remove: the reconciliation harness and the ``/alive`` route
 the orchestrator watchdog probes share one loop, so a long scan here reads to
-the watchdog as a dead process.  ``ReconciliationHarness._run_remediation_pass``
-is its one coroutine caller, and takes that hop.
+the watchdog as a dead process.
+``ReconciliationHarness._escalate_persistent_findings``, a remediation pass's
+tail, is its one coroutine caller, and takes that hop.
 
 (2) THIS MODULE LIVES UNDER ``fused-memory/src/`` DELIBERATELY, not in the
-``escalation`` package beside ``iter_all_escalation_paths`` where it would
+``escalation`` package beside ``scan.py::iter_all_escalation_paths`` where it would
 otherwise belong.  ``tests/repo_guards/test_loop_blocking_gate.py`` sweeps only
 ``_SCOPE_PREFIX = 'fused-memory/src/'``, and it finds a blocking call by
 following sync helpers across modules *that are in its sources dict*.  A helper
@@ -37,8 +38,8 @@ from pathlib import Path
 # rather than an ImportError at module load.  Defense in depth — both callers
 # already gate on HAS_ESCALATION before reaching this module.
 try:
-    from escalation.models import Escalation  # type: ignore[import-untyped]
-    from escalation.queue import iter_all_escalation_paths  # type: ignore[import-untyped]
+    from escalation.models import Escalation
+    from escalation.scan import iter_all_escalation_paths
     HAS_ESCALATION = True
 except ImportError:
     HAS_ESCALATION = False

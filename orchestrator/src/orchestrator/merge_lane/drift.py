@@ -28,6 +28,10 @@ check, its sample and each leg's result persist through
 :class:`~orchestrator.merge_lane.drift_state.DriftStateStore`, so a restart
 resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resume`).
 
+Each leg run, re-runs included, archives under
+``data/verify-logs/<task_id>/drift/`` (the sampled landing's task) and records
+its per-test outcomes as a ``drift_check`` dispatch (task 8927).
+
 A leg honours the halts a merge dispatch honours (operator halt, the restart
 drain's admission halt), checked before it claims and again once the slot is
 handed over.  A remote leg whose host is quarantined or no longer a verify
@@ -51,6 +55,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
+from shared.project_layout import verify_logs_dir
+
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import (
@@ -63,6 +70,7 @@ from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, Dr
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_plan import effective_merge_module_configs, merge_breadth_is_full
 from orchestrator.verify_runner import (
@@ -76,22 +84,31 @@ from orchestrator.verify_runner import (
     RunnerUnavailableSink,
     VerifyRunnerPool,
     build_merge_verify_spec,
+    run_merge_verify_on,
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.ports import VerifyPort
+    from orchestrator.warm_base_promote import PromoteDecision
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
 _LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
 _Settle = Callable[[VerifyResult], None]
 
+# The subdirectory of the sampled task's verify-logs directory a drift leg
+# archives into, apart from that task's own merge verify (verify.task_archive_dir).
+_DRIFT_ARCHIVE_SUBDIR = 'drift'
+
 
 @dataclass(frozen=True)
 class DriftCheckPorts:
-    """What the drift check reads from the lane, each resolved when it is used, and how it
-    waits (*sleep*) before it reports an overdue slot claim."""
+    """What the drift check reads from the lane, each resolved when it is used, how it
+    waits (*sleep*) before it reports an overdue slot claim, and where a passing local
+    leg hands its warm-base promote decision (*on_promote_decision*)."""
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
@@ -100,6 +117,7 @@ class DriftCheckPorts:
     escalation_queue: Callable[[], Any]
     on_unavailable: RunnerUnavailableSink
     halted: Callable[[], bool]
+    on_promote_decision: Callable[[PromoteDecision | None, str], Awaitable[object]]
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
@@ -249,6 +267,11 @@ class _SampleRun:
     def host(self, leg: DriftLeg) -> str:
         return self.allocator.local_name if leg is DriftLeg.LOCAL else self.sample.remote_host
 
+    @property
+    def archive_root(self) -> Path:
+        """The project's verify-logs directory, which each leg run archives under."""
+        return verify_logs_dir(self.config.project_root)
+
 
 @dataclass(eq=False)
 class _HeldLease:
@@ -346,13 +369,14 @@ class DriftCheck:
             for held in self._held
         ]
 
-    async def stop(self) -> None:
-        """Cancel the running legs and env probes; a cancelled leg stays owed."""
-        running = {task for task in (self._legs, *self._env_checks) if task is not None and not task.done()}
-        for task in running:
-            task.cancel()
-        if running:
-            await asyncio.wait(running)
+    async def stop(self, *, timeout_secs: float) -> CancelRounds:
+        """Cancel the running legs and env probes, waiting at most *timeout_secs* in all; a cancelled leg stays owed.
+
+        Returns what each cancel round left running, for the caller to report.
+        """
+        return await cancel_all_within_rounds(
+            [t for t in (self._legs, *self._env_checks) if t is not None], timeout_secs=timeout_secs,
+        )
 
     def _counted(
         self,
@@ -397,7 +421,7 @@ class DriftCheck:
             escalation_queue=self._ports.escalation_queue(),
             task_id=task_id,
         )
-        task = asyncio.create_task(detector.check_env_safely(config.verify_env_probes))
+        task = asyncio.create_task(detector.check_env_safely(config.verify_env_probes), name='drift-check-env-probe')
         self._env_checks.add(task)
         task.add_done_callback(self._env_checks.discard)
 
@@ -436,7 +460,9 @@ class DriftCheck:
             return self._legs
         if state.sample is None:
             return None
-        self._legs = asyncio.create_task(self._check(config, state.sample))
+        self._legs = asyncio.create_task(
+            self._check(config, state.sample), name=f'drift-check-legs-{state.sample.merge_sha[:12]}',
+        )
         return self._legs
 
     async def _check(self, config: OrchestratorConfig, sample: DriftSample) -> None:
@@ -575,7 +601,13 @@ class DriftCheck:
     async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
         """The remote leg on its held *lease*; an unavailable host is benched while the slot is still held."""
         try:
-            return await lease.runner.run_merge_verify(sha, run.spec)
+            return await run_merge_verify_on(
+                lease.runner, sha, run.spec,
+                task_id=run.sample.task_id,
+                archive_root=run.archive_root,
+                archive_subdir=_DRIFT_ARCHIVE_SUBDIR,
+                dispatch_reason=RunnerReason.DRIFT_CHECK,
+            )
         except RunnerUnavailable as exc:
             self._ports.on_unavailable(lease.name, exc)
             raise
@@ -591,11 +623,14 @@ class DriftCheck:
                     run_scoped=verifier.run_scoped,
                     run_unscoped=verifier.run_unscoped_typechecks,
                     task_id=run.sample.task_id,
+                    archive_root=run.archive_root,
+                    archive_subdir=_DRIFT_ARCHIVE_SUBDIR,
+                    dispatch_reason=RunnerReason.DRIFT_CHECK,
                 )
                 result = await runner.run_merge_verify(sha, run.spec)
                 settle(result)
                 if result.passed:
-                    await git_ops.promote_warm_base_if_due(wt, sha)
+                    await self._ports.on_promote_decision(await git_ops.promote_warm_base_if_due(wt, sha), sha)
                 return result
         except WarmSeedUnavailable as unseeded:
             raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded

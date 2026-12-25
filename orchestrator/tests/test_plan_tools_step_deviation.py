@@ -20,6 +20,7 @@ from shared.plan_deviation import DEVIATION_KINDS
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     _add_plan_step,
     _add_prerequisite,
@@ -167,6 +168,7 @@ class TestRecordStepDeviation:
 class TestRecordedBy:
     def test_the_agent_session_sidecar_wins(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
         artifacts.write_agent_session(
             'claude-sess-1', 'implementer', '2026-10-15T07:00:00+00:00',
@@ -179,6 +181,7 @@ class TestRecordedBy:
 
     def test_falls_back_to_the_plan_session_id(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
 
         _record(artifacts)
@@ -198,7 +201,7 @@ class TestRecordedBy:
 @pytest.mark.asyncio
 async def test_the_tool_is_registered_and_defaults_its_optional_fields(artifacts):
     _seed_plan(artifacts)
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
     tool = await server.get_tool('record_step_deviation')
     assert tool is not None
 

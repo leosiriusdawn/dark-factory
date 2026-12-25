@@ -1285,12 +1285,17 @@ class _FakeMemoryService:
     def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
         self.write_journal = write_journal
-        self.initialized = False
         self.closed = False
+        #: Every opening the factory asked for, in order.  The driver opens
+        #: ServiceOpen.NONE, so a live run leaves this empty.
+        self.openings: list[str] = []
         type(self).instances.append(self)
 
     async def initialize(self):
-        self.initialized = True
+        self.openings.append('initialize')
+
+    async def initialize_for_reads(self):
+        self.openings.append('initialize_for_reads')
 
     async def close(self):
         self.closed = True
@@ -1371,6 +1376,8 @@ class _CliLegs:
     replay_report: str
     cache_text: str
     cache_path: Path
+    #: The openings each service the live leg constructed was asked for.
+    live_service_openings: tuple[tuple[str, ...], ...]
     replay_services_constructed: int
     replay_drop_calls: tuple[tuple[str, ...], ...]
     replay_cache_reads: tuple[str, ...]
@@ -1387,6 +1394,9 @@ def _record_cli_legs(directory: Path) -> _CliLegs:
 
         _install_driver_doubles(mp, directory)
         assert mod.main(_argv(directory, 'live', '--dump-fetches', str(cache))) == 0
+        live_service_openings = tuple(
+            tuple(service.openings) for service in _FakeMemoryService.instances
+        )
 
         # The counter goes in AFTER the live leg: only the REPLAY's parses
         # are being measured.
@@ -1405,6 +1415,7 @@ def _record_cli_legs(directory: Path) -> _CliLegs:
         replay_report=report('replay'),
         cache_text=cache.read_text(encoding='utf-8'),
         cache_path=cache,
+        live_service_openings=live_service_openings,
         replay_services_constructed=replay_services_constructed,
         replay_drop_calls=replay_drop_calls,
         replay_cache_reads=tuple(reads),
@@ -1475,6 +1486,9 @@ class TestDumpFetchesFlag:
         dumped = json.loads(cli_legs.live_report)
 
         assert cli_legs.cache_path.exists()
+        # The live leg constructed one service and opened it as
+        # ServiceOpen.NONE: no initialize() of either kind was awaited.
+        assert cli_legs.live_service_openings == ((),)
         # The measurement is untouched by the act of recording it.
         assert dumped['arms'] == plain['arms']
         assert dumped['audit_recall'] == plain['audit_recall']

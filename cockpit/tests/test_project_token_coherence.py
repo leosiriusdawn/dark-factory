@@ -21,8 +21,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from orchestrator import decision_registry as dr
-from orchestrator import session_records
+from shared.session import decisions as dr
+from shared.session import records as session_records
 
 _NOW = datetime(2026, 7, 7, tzinfo=UTC)
 

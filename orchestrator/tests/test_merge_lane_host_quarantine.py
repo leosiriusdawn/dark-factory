@@ -13,26 +13,31 @@ zero-argument resolver the way the worker hands over its live allocator.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+import shlex
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from _gate_fixtures import TEST_DEPLOYED_SHA
+from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _merge_lane_fakes import FakeClock
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.types import RecoveryEvidence
+from orchestrator.merge_verify_facts import RunnerReason
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
-from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
+from orchestrator.verify_hosts import HostPool
+from orchestrator.verify_runner import HostAllocator, RemoteRunner, RunnerUnavailable
 
 _HOST = 'laptop'
 _OTHER = 'desktop'
 _LANE_LOGGER = 'orchestrator.merge_lane'
 _STILL_DOWN = 'still unavailable'
+_DIVERGENCE = 'cross-check abc123 task t-1: remote PASS, local FAIL'
 
 
 class _RemoteWithoutProbeClean:
@@ -47,9 +52,30 @@ class _RemoteWithoutProbeClean:
         self.probes: list[str] = []
         self.reaps = 0
         self.reap_reading: ReapStamp | None = None
+        self.power_supply = ''
+        self.power_reachable = True
+        self.power_reads = 0
+        self.during_next_power_read: Callable[[], Awaitable[None]] | None = None
+        self.during_next_health: Callable[[], None] | None = None
+
+    async def env_probe_run(self) -> EnvProbeSeam:
+        if not self.power_reachable:
+            raise RunnerUnavailable('ssh true failed')
+
+        async def run(argv: list[str], *, cwd: str | None = None) -> tuple[int, str, str]:
+            self.power_reads += 1
+            during, self.during_next_power_read = self.during_next_power_read, None
+            if during is not None:
+                await during()
+            return 0, self.power_supply, ''
+
+        return EnvProbeSeam(run, home=None)
 
     async def health(self) -> bool:
         self.probes.append('health')
+        during, self.during_next_health = self.during_next_health, None
+        if during is not None:
+            during()
         return self.healthy
 
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
@@ -58,16 +84,23 @@ class _RemoteWithoutProbeClean:
     async def cancel_verify(self) -> int:
         return 1
 
-    async def reap_idle_gates(self) -> ReapStamp | None:
+    async def launch_remote_reapers(self) -> ReapStamp | None:
         self.reaps += 1
         return self.reap_reading
 
 
 class _Remote(_RemoteWithoutProbeClean):
-    """A remote verify host that can also say whether a stale verify still runs there."""
+    """A remote verify host that can also say whether a stale verify still runs there.
+
+    ``clean`` is what its ``probe_clean`` answers, True unless a test sets it.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.clean = True
 
     async def probe_clean(self) -> bool:
-        return True
+        return self.clean
 
 
 class _Events(EventStore):
@@ -122,11 +155,23 @@ class _Scene:
         self.allocator = self.quarantine.allocator_over(list(self.remotes.values()))
 
     def adopt(self, *, after_n: int, after_secs: float) -> None:
-        self.quarantine.adopt_config(OrchestratorConfig(
-            project_root=self.tmp_path,
-            verify_host_unreachable_escalate_after_n=after_n,
-            verify_host_unreachable_escalate_after_secs=after_secs,
-        ))
+        self.quarantine.adopt_config(OrchestratorConfig.model_validate({
+            'project_root': self.tmp_path,
+            'verify_host_unreachable_escalate_after_n': after_n,
+            'verify_host_unreachable_escalate_after_secs': after_secs,
+            'verify_host_battery': {'floor_percent': 40, 'readmit_percent': 60},
+        }))
+
+    def adopt_battery_gate(self) -> None:
+        """Adopt a 40 % floor and 60 % readmit, with alarm thresholds a power bench would trip."""
+        self.adopt(after_n=1, after_secs=1.0)
+
+    def report_battery(self, line: str, *, host: str = _HOST) -> None:
+        self.remotes[host].power_supply = f'{line}\n' if line else ''
+
+    def row(self, host: str = _HOST) -> dict[str, Any]:
+        [row] = [r for r in self.quarantine.host_states(self.clock.now()) if r['name'] == host]
+        return row
 
     def bench(self, kind: RunnerUnavailableKind = 'transport', *, host: str = _HOST) -> None:
         self.quarantine.bench(host, RunnerUnavailable('boom', kind=kind))
@@ -449,10 +494,12 @@ async def test_the_downtime_threshold_from_config_fires_from_the_sweep(scene: _S
 
 @pytest.mark.asyncio
 async def test_the_operator_clear_of_a_benched_host(scene: _Scene) -> None:
+    started = scene.clock.now()
     scene.bench()
 
     assert await scene.quarantine.clear(_HOST) == {
         'host': _HOST, 'cleared': True, 'quarantine_class': 'ru', 'was_sticky': False,
+        'bench_reason': 'boom', 'benched_since': started,
     }
     assert not scene.quarantine.is_quarantined(_HOST)
     assert scene.quarantine.unavailability(_HOST) is None
@@ -462,6 +509,7 @@ async def test_the_operator_clear_of_a_benched_host(scene: _Scene) -> None:
 async def test_the_operator_clear_of_a_host_this_lane_does_not_run(scene: _Scene) -> None:
     assert await scene.quarantine.clear('nowhere') == {
         'host': 'nowhere', 'cleared': False, 'quarantine_class': None, 'was_sticky': False,
+        'bench_reason': None, 'benched_since': None,
         'reason': "'nowhere' is not a remote verify host of this worker",
     }
 
@@ -470,6 +518,7 @@ async def test_the_operator_clear_of_a_host_this_lane_does_not_run(scene: _Scene
 async def test_the_operator_clear_of_a_host_that_is_not_benched(scene: _Scene) -> None:
     assert await scene.quarantine.clear(_HOST) == {
         'host': _HOST, 'cleared': False, 'quarantine_class': None, 'was_sticky': False,
+        'bench_reason': None, 'benched_since': None,
         'reason': f'{_HOST!r} is not benched',
     }
 
@@ -488,7 +537,7 @@ def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
     scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
     started = scene.clock.now()
     scene.bench()
-    scene.quarantine.quarantine_divergent(_OTHER)
+    scene.quarantine.quarantine_divergent(_OTHER, _DIVERGENCE)
     scene.quarantine.quarantine_unreachable('gone', 'renamed away', started)
     now = started + 30.0
 
@@ -500,7 +549,9 @@ def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
          'streak': 1, 'reason': 'boom', 'kind': 'transport', 'sticky': False, 'identity': None,
          'task_held_by': None},
         {'name': _OTHER, 'is_local': False, 'slot_state': 'free', 'quarantined': True,
-         'quarantine_class': 'divergence', **_UNTRACKED},
+         'quarantine_class': 'divergence', 'unavailable_since': started,
+         'unavailable_secs': 30.0, 'streak': None, 'reason': _DIVERGENCE, 'kind': None,
+         'sticky': None, 'identity': None, 'task_held_by': None},
         {'name': 'gone', 'is_local': False, 'slot_state': None, 'quarantined': True,
          'quarantine_class': 'ru', 'unavailable_since': started, 'unavailable_secs': 30.0,
          'streak': 1, 'reason': 'renamed away', 'kind': 'transport', 'sticky': False,
@@ -535,7 +586,8 @@ def test_host_states_is_empty_before_an_allocator_exists(tmp_path: Path) -> None
 async def test_a_divergence_quarantine_is_lifted_by_the_operator_and_never_by_reprobe(
     scene: _Scene,
 ) -> None:
-    scene.quarantine.quarantine_divergent(_HOST)
+    benched_at = scene.clock.now()
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
 
     assert scene.quarantine.is_quarantined(_HOST)
     assert scene.handed_out() is None
@@ -545,9 +597,188 @@ async def test_a_divergence_quarantine_is_lifted_by_the_operator_and_never_by_re
     assert scene.quarantine.is_quarantined(_HOST), 'reachability must not lift a divergence'
     assert scene.remotes[_HOST].probes == []
 
+    assert await scene.quarantine.clear(_HOST) == {
+        'host': _HOST, 'cleared': True, 'quarantine_class': 'divergence', 'was_sticky': False,
+        'bench_reason': _DIVERGENCE, 'benched_since': benched_at,
+    }
+    assert scene.handed_out() == _HOST
+    row = scene.row()
+    assert (row['quarantined'], row['quarantine_class']) == (False, None)
+    assert (row['reason'], row['unavailable_since']) == (None, None), 'the clear drops the record'
+
+    again = await scene.quarantine.clear(_HOST)
+    assert (again['cleared'], again['bench_reason']) == (False, None)
+    assert again['reason'] == f'{_HOST!r} is not benched'
+
+
+def _assert_held_for_divergence(scene: _Scene) -> None:
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None, 'a divergence bench must keep the host out of the pool'
+    assert scene.quarantine.unavailability(_HOST) is None, 'a divergence bench has no RU episode'
+    assert scene.row()['quarantine_class'] == 'divergence'
+
+
+@pytest.mark.asyncio
+async def test_a_divergence_after_an_ru_bench_is_not_lifted_by_reprobe(scene: _Scene) -> None:
+    scene.bench()
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    await scene.sweep()
+
+    _assert_held_for_divergence(scene)
+    assert scene.row()['reason'] == _DIVERGENCE, 'the divergence, not the RU bench, says why'
+    assert scene.remotes[_HOST].probes == []
     outcome = await scene.quarantine.clear(_HOST)
     assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'divergence')
     assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_an_ru_bench_after_a_divergence_opens_no_readmittable_episode(scene: _Scene) -> None:
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+    scene.bench()
+
+    await scene.sweep()
+
+    _assert_held_for_divergence(scene)
+
+
+async def _no_sleep(_: float) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_a_parked_strand_after_a_divergence_opens_no_readmittable_episode(
+    scene: _Scene,
+) -> None:
+    allocator = scene.allocator
+    assert isinstance(allocator, HostAllocator)
+    remote = scene.remotes[_HOST]
+    assert isinstance(remote, _Remote)
+    lease = allocator.acquire_remote()
+    assert lease is not None
+    benched_at = scene.clock.now()
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+    remote.clean = False
+    await allocator.cancel_and_release(lease, sleep=_no_sleep, max_attempts=1)
+    assert allocator.is_parked(_HOST)
+    # worker.py::_record_parked_strand's call, verbatim in shape.
+    scene.quarantine.quarantine_unreachable(
+        _HOST, 'verify cancel/probe failed; slot PARKED', scene.clock.now(),
+    )
+
+    # A clear while the slot is still unclean frees nothing, yet reports the
+    # bench it found and keeps its record.
+    parked = await scene.quarantine.clear(_HOST)
+    assert (parked['cleared'], parked['quarantine_class']) == (False, 'divergence'), parked
+    assert (parked['bench_reason'], parked['benched_since']) == (_DIVERGENCE, benched_at), parked
+    assert 'PARKED' in parked['reason'], parked
+    _assert_held_for_divergence(scene)
+    assert scene.row()['reason'] == _DIVERGENCE, 'a refused clear keeps the record'
+    remote.clean = True
+
+    await scene.sweep()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None
+    assert scene.quarantine.unavailability(_HOST) is None
+
+
+@pytest.mark.asyncio
+async def test_readmit_host_refuses_a_divergence_bench_on_anything_but_an_operator_clear(
+    scene: _Scene,
+) -> None:
+    benched_at = scene.clock.now()
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    assert scene.quarantine.readmit_host(
+        _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
+    ) is False
+    assert scene.quarantine.is_quarantined(_HOST)
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since']) == (_DIVERGENCE, benched_at), (
+        'a refused readmission keeps the record'
+    )
+
+    assert (await scene.quarantine.clear(_HOST))['cleared'] is True
+    scene.bench()
+    await scene.sweep()
+
+    assert not scene.quarantine.is_quarantined(_HOST), 'the operator clear dropped the reason'
+    assert scene.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_host_already_in_an_injected_set_is_held_as_divergence(tmp_path: Path) -> None:
+    scene = _Scene(tmp_path, shared_set={_HOST})
+
+    scene.bench()
+    await scene.sweep()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    row = scene.row()
+    assert row['quarantine_class'] == 'divergence'
+    assert (row['reason'], row['unavailable_since']) == (None, None), (
+        'no reason is fabricated for a host this lane did not bench'
+    )
+
+
+def test_a_divergence_on_a_host_held_from_an_injected_set_records_its_reason(
+    tmp_path: Path,
+) -> None:
+    scene = _Scene(tmp_path, shared_set={_HOST})
+
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since']) == (_DIVERGENCE, scene.clock.now())
+
+
+def test_a_repeat_divergence_keeps_the_first_benchs_reason_and_time(scene: _Scene) -> None:
+    t0 = scene.clock.now()
+    scene.quarantine.quarantine_divergent(_HOST, 'first')
+    scene.clock.time += 60.0
+    scene.quarantine.quarantine_divergent(_HOST, 'second')
+
+    row = scene.row()
+    assert (row['reason'], row['unavailable_since'], row['unavailable_secs']) == ('first', t0, 60.0)
+
+
+@pytest.mark.asyncio
+async def test_a_divergence_mid_sweep_skips_the_closed_episode_quietly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene = _Scene(tmp_path, hosts=(_HOST, _OTHER))
+    scene.bench(host=_HOST)
+    scene.bench(host=_OTHER)
+    scene.remotes[_HOST].during_next_health = (
+        lambda: scene.quarantine.quarantine_divergent(_OTHER, _DIVERGENCE)
+    )
+
+    with caplog.at_level(logging.INFO, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == [], (
+        'a host whose episode closed mid-sweep is skipped, not reported as a probe error'
+    )
+    assert scene.remotes[_OTHER].probes == []
+    assert scene.row(_OTHER)['quarantine_class'] == 'divergence'
+    assert scene.handed_out() == _HOST
+
+
+def test_an_ru_bench_keeps_a_divergence_benched_host_out_whoever_emptied_the_set(
+    tmp_path: Path,
+) -> None:
+    shared: set[str] = set()
+    scene = _Scene(tmp_path, shared_set=shared)
+    scene.quarantine.quarantine_divergent(_HOST, _DIVERGENCE)
+    shared.discard(_HOST)  # another writer of the shared set, e.g. the task path
+
+    scene.bench()
+
+    assert scene.quarantine.is_quarantined(_HOST)
+    assert scene.handed_out() is None
+    assert scene.quarantine.unavailability(_HOST) is None, 'still no RU episode'
 
 
 # ---------------------------------------------------------------------------
@@ -592,3 +823,292 @@ async def test_a_failing_readmission_hook_never_undoes_the_readmission(
     assert not scene.quarantine.is_quarantined(_HOST)
     assert scene.handed_out() == _HOST
     assert any('on_host_readmitted hook raised' in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# (j) Battery-aware admission (task 9050)
+# ---------------------------------------------------------------------------
+
+_DRAINING = 'BAT1\t30\tDischarging'
+
+
+def _local_runner() -> object:
+    return object()
+
+
+def _no_turn_runner(name: str) -> RemoteRunner:
+    raise AssertionError(f'no task turn is dispatched to {name!r} here')
+
+
+@pytest.fixture
+def gated(tmp_path: Path) -> _Scene:
+    scene = _Scene(tmp_path)
+    scene.adopt_battery_gate()
+    return scene
+
+
+@pytest.mark.asyncio
+async def test_a_host_draining_below_the_floor_is_benched_as_power_on_both_tiers(
+    tmp_path: Path,
+) -> None:
+    shared: set[str] = set()
+    gated = _Scene(tmp_path, shared_set=shared)
+    gated.adopt_battery_gate()
+    gated.report_battery(_DRAINING)
+
+    await gated.sweep()
+
+    assert gated.handed_out() is None
+    assert gated.allocator is not None
+    lease = await gated.allocator.acquire(_local_runner, policy='prefer_remote')
+    assert lease is not None and lease.is_local
+    assert lease.reason is RunnerReason.REMOTE_QUARANTINED
+    pool = HostPool(
+        (_HOST,), runner_for=_no_turn_runner, quarantine=shared,
+        on_unavailable=gated.quarantine.bench,
+    )
+    assert pool.policy(_HOST, OrchestratorConfig(project_root=gated.tmp_path)).slots == 0
+    row = gated.row()
+    assert (row['quarantine_class'], row['kind']) == ('power', 'power')
+    assert 'BAT1 Discharging 30%' in row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_power_bench_readmits_only_at_the_readmit_level(tmp_path: Path) -> None:
+    readmitted: list[str] = []
+    scene = _Scene(tmp_path, on_host_readmitted=readmitted.append)
+    scene.adopt_battery_gate()
+    scene.report_battery(_DRAINING)
+    await scene.sweep()
+
+    scene.report_battery('BAT1\t45\tDischarging')
+    await scene.sweep()
+    assert scene.handed_out() is None
+    assert readmitted == []
+
+    scene.report_battery('BAT1\t60\tDischarging')
+    await scene.sweep()
+    assert scene.handed_out() == _HOST
+    assert readmitted == [_HOST]
+
+
+@pytest.mark.asyncio
+async def test_a_power_bench_readmits_once_charging_at_the_floor(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    assert gated.quarantine.is_quarantined(_HOST)
+
+    gated.report_battery('BAT1\t41\tCharging')
+    await gated.sweep()
+
+    assert gated.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_host_without_a_battery_is_never_benched_and_recovers_as_before(
+    gated: _Scene,
+) -> None:
+    for _ in range(4):
+        await gated.sweep()
+        assert not gated.quarantine.is_quarantined(_HOST)
+
+    gated.bench()
+    await gated.sweep()
+
+    assert gated.remotes[_HOST].probes == ['health']
+    assert gated.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_held_power_bench_files_no_l1(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+
+    for _ in range(6):
+        await gated.sweep(advance=600.0)
+
+    assert gated.quarantine.is_quarantined(_HOST)
+    assert gated.open_l1s() == []
+    assert [e for e in gated.escalations.get_pending() if e.category == 'verify_host_unreachable'] == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_bench_back_on_ssh_but_low_stays_out_as_power(gated: _Scene) -> None:
+    gated.bench()
+    gated.report_battery('BAT1\t5\tCharging')
+
+    await gated.sweep()
+
+    assert gated.remotes[_HOST].probes == ['health']
+    assert gated.handed_out() is None
+    row = gated.row()
+    assert (row['quarantine_class'], row['kind']) == ('power', 'power')
+    assert 'BAT1 Charging 5%' in row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_host_whose_power_read_is_unreachable_is_not_benched_by_the_watch(
+    gated: _Scene,
+) -> None:
+    gated.report_battery(_DRAINING)
+    gated.remotes[_HOST].power_reachable = False
+
+    await gated.sweep()
+
+    assert not gated.quarantine.is_quarantined(_HOST)
+    assert gated.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_the_operator_clear_of_a_power_bench_reads_no_power(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    reads = gated.remotes[_HOST].power_reads
+
+    outcome = await gated.quarantine.clear(_HOST)
+
+    assert (outcome['cleared'], outcome['quarantine_class']) == (True, 'power')
+    assert gated.remotes[_HOST].power_reads == reads
+    assert gated.handed_out() == _HOST
+
+
+@pytest.mark.asyncio
+async def test_a_host_the_watch_benches_is_not_read_again_in_the_same_sweep(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+
+    await gated.sweep()
+
+    assert gated.quarantine.is_quarantined(_HOST)
+    assert gated.remotes[_HOST].power_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_held_power_bench_shows_its_latest_reading_and_keeps_its_streak(
+    gated: _Scene,
+) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    streak = gated.row()['streak']
+
+    for level in (45, 44, 43):
+        gated.report_battery(f'BAT1\t{level}\tDischarging')
+        await gated.sweep()
+        row = gated.row()
+        assert f'BAT1 Discharging {level}%' in row['reason']
+        assert row['streak'] == streak
+
+    assert gated.handed_out() is None
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_ru_bench_whose_battery_read_is_unreachable_stays_out_as_ru(
+    gated: _Scene,
+) -> None:
+    gated.bench()
+    gated.remotes[_HOST].power_reachable = False
+
+    await gated.sweep()
+
+    assert gated.remotes[_HOST].probes == ['health']
+    assert gated.handed_out() is None
+    assert (gated.row()['quarantine_class'], gated.row()['kind']) == ('ru', 'transport')
+
+
+@pytest.mark.asyncio
+async def test_a_power_bench_gone_unreachable_says_so_and_since_when(gated: _Scene) -> None:
+    gated.report_battery(_DRAINING)
+    await gated.sweep()
+    gated.remotes[_HOST].power_reachable = False
+
+    await gated.sweep()
+    reason = gated.row()['reason']
+    await gated.sweep(advance=600.0)
+
+    assert reason.startswith('unreachable since ')
+    assert 'last reading: battery BAT1 Discharging 30%' in reason
+    assert gated.row()['reason'] == reason, 'the since-time is the first unreached read'
+    assert gated.handed_out() is None
+    assert gated.open_l1s() == []
+
+    gated.remotes[_HOST].power_reachable = True
+    gated.report_battery('BAT1\t45\tDischarging')
+    await gated.sweep()
+    assert 'BAT1 Discharging 45%' in gated.row()['reason']
+    assert 'unreachable' not in gated.row()['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_bench_a_dispatch_records_during_the_watch_read_is_kept(gated: _Scene) -> None:
+    gated.bench('gate')
+    await gated.sweep()
+    assert not gated.quarantine.is_quarantined(_HOST), 'a first skew bench readmits on ensure-gate'
+    gated.report_battery(_DRAINING)
+
+    async def sticky_skew_bench() -> None:
+        gated.bench('gate')
+
+    gated.remotes[_HOST].during_next_power_read = sticky_skew_bench
+    await gated.sweep()
+
+    row = gated.row()
+    assert (row['quarantine_class'], row['kind'], row['sticky']) == ('skew', 'gate', True)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_clear_during_the_readmission_read_is_not_undone(gated: _Scene) -> None:
+    gated.bench()
+    gated.report_battery('BAT1\t45\tDischarging')
+
+    async def operator_clear() -> None:
+        await gated.quarantine.clear(_HOST)
+
+    gated.remotes[_HOST].during_next_power_read = operator_clear
+    await gated.sweep()
+
+    assert not gated.quarantine.is_quarantined(_HOST)
+    assert gated.handed_out() == _HOST
+
+
+# ---------------------------------------------------------------------------
+# (k) The ssh target an L1 names is the held RemoteRunner's (task 7753)
+# ---------------------------------------------------------------------------
+
+_SSH_TARGET = 'leo-laptop'
+
+
+async def _answer_ssh_unreadably(argv: list[str], *, cwd: Any = None) -> tuple[int, str, str]:
+    return 0, 'not a reap stamp', ''
+
+
+def _over_a_remote_runner(scene: _Scene) -> RemoteRunner:
+    """Put *scene* over a real RemoteRunner whose ssh target is not its name; no config is adopted."""
+    runner = gated_remote_runner(
+        name=_HOST, ssh_host=_SSH_TARGET, git_remote=_HOST, cwd=scene.tmp_path,
+        run=_answer_ssh_unreadably,
+    )
+    scene.allocator = scene.quarantine.allocator_over([runner])
+    return runner
+
+
+def test_the_unreachable_l1_names_the_probe_of_the_held_remote_runner(scene: _Scene) -> None:
+    runner = _over_a_remote_runner(scene)
+
+    for _ in range(3):
+        scene.bench()
+
+    [l1] = scene.open_l1s()
+    assert f'SSH target: {_SSH_TARGET}\n' in l1.detail
+    assert f'Health probe: {shlex.join(runner.health_probe.argv)}\n' in l1.detail
+
+
+@pytest.mark.asyncio
+async def test_the_gate_reaper_l1_names_the_ssh_target_of_the_held_remote_runner(
+    scene: _Scene,
+) -> None:
+    _over_a_remote_runner(scene)
+
+    await scene.sweep()
+    for _ in range(2):
+        await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+
+    [alarm] = scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending')
+    assert f'SSH target: {_SSH_TARGET}\n' in alarm.detail

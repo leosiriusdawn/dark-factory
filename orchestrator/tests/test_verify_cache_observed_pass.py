@@ -447,6 +447,18 @@ class TestContract:
         assert getattr(observed_pass, name) == getattr(plugin, name)
 
 
+class TestSay:
+    def test_a_character_utf8_cannot_encode_prints_as_its_escape(self, capsys: pytest.CaptureFixture[str]) -> None:
+        observed_pass.say('git add -- ' + os.fsdecode(b'caf\xe9.py'))
+
+        assert capsys.readouterr().out == '# git add -- caf\\udce9.py\n'
+
+    def test_a_printable_non_ascii_character_prints_unchanged(self, capsys: pytest.CaptureFixture[str]) -> None:
+        observed_pass.say('café.py')
+
+        assert capsys.readouterr().out == '# café.py\n'
+
+
 class TestObservedEnvironment:
     def test_each_leg_observes_into_its_own_existing_directory_inside_the_pass_with_the_shim_and_the_cache_off(
         self, harness: _Harness,

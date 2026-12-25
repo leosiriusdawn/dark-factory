@@ -12,7 +12,7 @@ import json
 import pytest
 from _measured_cli_results import MEASURED_ORG_DISABLED_403, ORG_DISABLED_TEXT
 
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, parse_claude_cli_output
+from shared.cli_result import CliSubtype, parse_claude_cli_output
 
 
 def test_served_result_is_success() -> None:
@@ -43,9 +43,9 @@ def test_is_error_overrides_success_subtype_and_carries_status(returncode: int) 
 
 
 def test_budget_cap_subtype_is_not_success() -> None:
-    stdout = json.dumps({'subtype': BUDGET_EXHAUSTED_SUBTYPE, 'total_cost_usd': 0.053})
+    stdout = json.dumps({'subtype': CliSubtype.ERROR_MAX_BUDGET_USD, 'total_cost_usd': 0.053})
     result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=1)
-    assert result.subtype == BUDGET_EXHAUSTED_SUBTYPE
+    assert result.subtype == CliSubtype.ERROR_MAX_BUDGET_USD
     assert result.success is False
 
 
@@ -125,3 +125,57 @@ def test_assistant_messages_fallback_joins_text_blocks() -> None:
     })
     result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=0)
     assert result.output == 'hi\nthere'
+
+
+def _with_denials(**fields: object) -> str:
+    return json.dumps({'subtype': 'success', 'is_error': False, 'result': 'ok', **fields})
+
+
+class TestPermissionDeniedTools:
+    """Every dict-JSON result carries the tool names the CLI denied, whatever its verdict."""
+
+    def test_successful_result_keeps_its_denied_tools_in_cli_order(self) -> None:
+        stdout = _with_denials(permission_denials=[
+            {'tool_name': 'Edit', 'tool_input': {'file_path': '/x'}},
+            {'tool_name': 'Bash'},
+            {'tool_name': 'Edit'},
+        ])
+
+        result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=0)
+
+        assert result.success is True
+        assert result.permission_denied_tools == ('Edit', 'Bash', 'Edit')
+
+    @pytest.mark.parametrize(
+        ('denials', 'expected'),
+        [
+            pytest.param({'tool_name': 'Edit'}, (), id='not-a-list'),
+            pytest.param('Edit', (), id='a-string'),
+            pytest.param(['Edit', {'tool_name': 'Bash'}], ('Bash',), id='non-dict-entry'),
+            pytest.param([{}, {'tool_name': 'Bash'}], ('Bash',), id='missing-tool-name'),
+            pytest.param(
+                [{'tool_name': 5}, {'tool_name': None}, {'tool_name': 'Bash'}],
+                ('Bash',),
+                id='non-str-tool-name',
+            ),
+        ],
+    )
+    def test_malformed_denials_keep_only_valid_entries(
+        self, denials: object, expected: tuple[str, ...],
+    ) -> None:
+        stdout = _with_denials(permission_denials=denials)
+
+        result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=0)
+
+        assert result.permission_denied_tools == expected
+
+    def test_absent_denials_read_as_none_denied(self) -> None:
+        result = parse_claude_cli_output(stdout=_with_denials(), stderr='', returncode=0)
+
+        assert result.permission_denied_tools == ()
+
+    @pytest.mark.parametrize('stdout', ['', '   ', 'not json at all'], ids=['empty', 'blank', 'non-json'])
+    def test_unparseable_output_reads_as_none_denied(self, stdout: str) -> None:
+        result = parse_claude_cli_output(stdout=stdout, stderr='', returncode=1)
+
+        assert result.permission_denied_tools == ()

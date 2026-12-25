@@ -899,11 +899,9 @@ async def test_the_write_creates_a_real_episodic_node_in_falkordb(
     config = _live_config(mock_config, os.environ['OPENAI_API_KEY'])
 
     backend = GraphitiBackend(config)
-    # skip_maintenance=True is load-bearing, not an optimisation: the default
-    # path provisions every registered project graph and runs a dup-uuid-edge
-    # REPAIR (a write) over EVERY graph on the server. A test must never sweep
-    # the real project graphs sharing this FalkorDB instance.
-    await backend.initialize(skip_maintenance=True)
+    # initialize() writes nothing to the graph: provisioning and the dup-uuid
+    # edge repair are run_startup_maintenance(), the server's alone (PRD ε).
+    await backend.initialize()
     try:
         # The scratch graph is virgin, and graphiti's entity-dedup search needs
         # its indices. It is unregistered (PRD D5), so first-write provisioning

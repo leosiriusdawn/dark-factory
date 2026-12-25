@@ -1,7 +1,7 @@
 """Burndown snapshot collection, downsampling, and chart queries.
 
 Periodically writes one row per project into a SQLite ``snapshots`` table.
-The background collector (``loops._burndown_loop``) writes via a dedicated
+The background collector (``loops.burndown_loop``) writes via a dedicated
 writable connection; route handlers read via DbPool (read-only).
 
 THE SOURCE is the task snapshot unit,
@@ -39,12 +39,11 @@ from shared.task_statuses import TaskStatus
 from dashboard.config import DashboardConfig
 from dashboard.data.census import SERIES_KEYS, TaskCensus
 from dashboard.data.datum import DatumState
-from dashboard.data.mcp_fanout import LOCK_ACQUIRE_TIMEOUT_SECONDS
 from dashboard.data.orchestrator import (
-    _read_project_root_from_config,
-    _resolve_project_root,
     find_running_orchestrators,
+    read_project_root_from_config,
     read_run_slot_capacity,
+    resolve_project_root,
 )
 from dashboard.data.retention import SqlPredicate, apply_retention
 from dashboard.data.task_snapshot import (
@@ -54,6 +53,7 @@ from dashboard.data.task_snapshot import (
     acquire_snapshot,
     as_served,
 )
+from dashboard.data.ttl_cache import TASK_SNAPSHOT_POLICY
 from dashboard.data.utils import resolve_now
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,8 @@ logger = logging.getLogger(__name__)
 # terminal-window stage of task_snapshot.PER_PROJECT_MCP_STAGES is not counted,
 # because acquire_snapshot never spends it.
 _SNAPSHOT_UNIT_WORST_CASE_SECONDS = (
-    LOCK_ACQUIRE_TIMEOUT_SECONDS + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
+    TASK_SNAPSHOT_POLICY.lock_acquire_timeout_seconds
+    + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
 )
 
 # Wall-clock-aligned sampling tick for the burndown (and metrics) collectors.
@@ -445,15 +446,15 @@ async def collect_snapshot(
             for proc in orchestrators:
                 try:
                     if proc.get('prd'):
-                        project_root = _resolve_project_root(proc['prd'], config.project_root)
+                        project_root = resolve_project_root(proc['prd'], config.project_root)
                     elif proc.get('config_path'):
-                        resolved = _read_project_root_from_config(proc['config_path'])
+                        resolved = read_project_root_from_config(proc['config_path'])
                         if resolved is None:
                             continue
                         project_root = resolved
                     else:
                         continue
-                    # project_root is already resolved by _resolve_project_root / _read_project_root_from_config
+                    # project_root is already resolved by resolve_project_root / read_project_root_from_config
                     root_str = str(project_root)
                     if root_str in seen_roots:
                         continue
@@ -517,7 +518,7 @@ async def collect_snapshot(
 async def _snapshot_columns(db: aiosqlite.Connection) -> frozenset[str]:
     """The columns this DB's ``snapshots`` table actually has.
 
-    Probed, never assumed: ``_burndown_dbs`` opens OTHER projects'
+    Probed, never assumed: ``burndown_dbs`` opens OTHER projects'
     burndown.db files read-only and nothing migrates those, so a query naming
     a newer column would raise 'no such column' there.
     """

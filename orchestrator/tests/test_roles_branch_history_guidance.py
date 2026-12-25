@@ -36,7 +36,7 @@ from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES
 _MARK_STEP_DONE = 'mcp__plan-tools__mark_step_done'
 
 #: The roles whose commits the harness attributes to plan steps.
-_HISTORY_WRITER_ROLES = frozenset({'implementer', 'debugger', 'simple_task'})
+_HISTORY_WRITER_ROLES = frozenset({'implementer', 'debugger', 'simple_task', 'leaf_owner'})
 
 _WRITER_CONTRACT = SpliceContract(
     constant_name='BRANCH_HISTORY_GUIDANCE',

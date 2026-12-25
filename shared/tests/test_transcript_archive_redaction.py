@@ -21,7 +21,7 @@ from shared import transcript_archive as transcript_archive_module
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.transcript_archive import archive_before_delete, archive_task_transcripts
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.security_invariant]
 
 ENC = '-home-leo-src-dark-factory'
 SID = 'sess-redact'

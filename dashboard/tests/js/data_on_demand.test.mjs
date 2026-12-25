@@ -1,5 +1,5 @@
 // data.js's on-demand seam: the ON_DEMAND_KEYS rows (terminal, taskProse,
-// quality, qualitySnapshotDiff);
+// quality, qualitySnapshotDiff, escalationRecord);
 // requestOnDemand with its joining and retention; REFRESH_OUTCOMES; and what a
 // requesting caller reads back (onDemandView, onDemandDatum). Run via
 // `node --test`; dashboard/tests/test_graph_layout_js.py globs it.
@@ -968,5 +968,68 @@ test('qualitySnapshotDiff: the route is on demand only, never in the polled regi
   for (const win of ['24h', '7d', '30d', 'all']) {
     const paths = Object.keys(api.endpointsFor(win)).map(api.pollKey);
     assert.equal(paths.includes(SNAPSHOT_DIFF_PATH), false, `endpointsFor('${win}') polls ${SNAPSHOT_DIFF_PATH}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// escalationRecord — one escalation's full record, for the sidebar (task 13886)
+//
+// /api/v2/dashboard/escalation/<id>/<queue> answers with a FIXED body key,
+// ESCALATION_RECORD, so it lands under `ESCALATION_RECORD:<address>`. PLAIN:
+// the record is prose, not a measurement. The address is built once, by
+// escalationAddress; the queue is percent-encoded as ONE path segment.
+// ---------------------------------------------------------------------------
+
+const ESCALATION_RECORD_PATH = '/api/v2/dashboard/escalation/';
+const SERVED_RECORD = Object.freeze({
+  id: 'esc-6218-1', task_id: '6218', detail: 'the whole story', dedupe_children: ['esc-6218-2'],
+});
+
+test('escalationAddress: the id, then the queue as one encoded segment', () => {
+  const { api } = loadDataJs();
+  const { escalationAddress } = api;
+
+  assert.equal(escalationAddress({ queue: 'reconciliation', id: 'esc-6218-1' }), 'esc-6218-1/reconciliation');
+  assert.equal(escalationAddress({ queue: '/home/x/dark-factory', id: 'esc-1-1' }), 'esc-1-1/%2Fhome%2Fx%2Fdark-factory');
+});
+
+test('escalationRecord: the row builds its url from the address and keys its one plain field under it', () => {
+  const { api } = loadDataJs();
+  const row = api.ON_DEMAND_KEYS.escalationRecord;
+  const a = api.escalationAddress({ queue: 'reconciliation', id: 'esc-6218-1' });
+
+  assert.ok(row, 'ON_DEMAND_KEYS.escalationRecord must be declared');
+  assert.equal(row.url(a), ESCALATION_RECORD_PATH + a);
+  assert.equal(row.key(a), 'ESCALATION_RECORD:' + a);
+  assert.deepEqual([...row.fields], ['ESCALATION_RECORD']);
+  assert.equal(row.spec.kind, 'plain');
+  assert.equal(row.retain, 8);
+});
+
+test('escalationRecord: one fetch stores the served record verbatim under its address-scoped key', async () => {
+  const { api, window: win } = loadDataJs();
+  const a = api.escalationAddress({ queue: '/home/x/dark-factory', id: 'esc-6218-1' });
+  const fetchUrls = [];
+  const deps = {
+    fetchImpl: url => { fetchUrls.push(url); return Promise.resolve({ ok: true, json: async () => ({ ESCALATION_RECORD: SERVED_RECORD }) }); },
+    now: () => 5,
+  };
+
+  const outcome = await api.requestOnDemand('escalationRecord', a, { state: api.createPollState(), deps });
+
+  assert.equal(outcome, api.REFRESH_OUTCOMES.applied);
+  assert.deepEqual(fetchUrls, [ESCALATION_RECORD_PATH + a]);
+  assert.deepEqual(win.DF_DATA[api.ON_DEMAND_KEYS.escalationRecord.key(a)], SERVED_RECORD);
+  assert.equal(win.DF_DATA.ESCALATION_RECORD, undefined, 'nothing lands under the bare body key');
+});
+
+test('escalationRecord: the route is on demand only, never in the polled registry', () => {
+  const { api } = loadDataJs();
+  for (const win of ['24h', '7d', '30d', 'all']) {
+    const paths = Object.keys(api.endpointsFor(win)).map(api.pollKey);
+    assert.equal(
+      paths.some(path => path.startsWith(ESCALATION_RECORD_PATH)), false,
+      `endpointsFor('${win}') polls ${ESCALATION_RECORD_PATH}`,
+    );
   }
 });

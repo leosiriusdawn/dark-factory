@@ -291,11 +291,11 @@ class TestB1OverlapOrderedAdvance:
 
         # (1) Spans overlap: the two concurrent per-task verifies (N's gated
         #     local verify + N+1's gated remote laptop verify) ran
-        #     simultaneously.  With fix (b)'s per-land cross-check of a remote
-        #     GREEN (task 2822, verify_cross_check_remote_green=True by default),
-        #     N+1's remote PASS additionally triggers a brief LOCAL cross-check
-        #     verify before the land — so a third, short-lived 'local' span is
-        #     expected here.  Select the ORIGINAL concurrent local verify (the
+        #     simultaneously.  Fix (b)'s per-land cross-check of a remote
+        #     GREEN (task 2822) runs only when a config turns
+        #     verify_cross_check_remote_green on; when it does, N+1's remote
+        #     PASS additionally triggers a brief LOCAL cross-check verify before
+        #     the land — so a third, short-lived 'local' span may appear here.  Select the ORIGINAL concurrent local verify (the
         #     gated, long-running one — earliest start) rather than the brief
         #     cross-check, and assert IT overlaps the remote span.
         local_spans = [s for s in spans if s.name == 'local']

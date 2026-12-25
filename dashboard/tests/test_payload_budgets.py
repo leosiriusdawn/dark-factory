@@ -62,6 +62,9 @@ PAYLOAD_BUDGET_EXEMPTIONS = governed_exceptions(
     [exemption.path for exemption in load_budget_table().exempt],
     default=Debt(TicketRef('tkt_0RWZFP07XTSRAT1K10N2GR1Q8D')),
     default_covers=1,
+    dispositions={
+        '/api/v2/dashboard/escalation/{escalation_id}/{queue_id:path}': Debt(TicketRef('tkt_0RY4K8CXWHHWA8XVTMN9SNY95Y')),
+    },
 )
 """Every exemption silences the completeness guard below, so each carries an INV-12 disposition."""
 
@@ -582,8 +585,7 @@ class TestHistoryViolations:
 def _init_repo(path: Path) -> Path:
     """``git init`` a fresh repo at *path* with one commit on ``main``.
 
-    Copied from test_cache_buster_freshness.py::_init_repo rather than
-    imported, for the reason that module states: a test module's helpers are
+    Defined here rather than imported, because a test module's helpers are
     not imported across test modules. The suite-wide git ceiling keeps it
     inside the pytest basetemp.
     """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
@@ -9,7 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
+from orchestrator.run_store import (
+    CellChange,
+    RunStore,
+    ShadowCell,
+    ShadowCellInputs,
+    ShadowCellQuery,
+)
 from orchestrator.shadow_run_contract import CellEndReason
 from orchestrator.shadow_scoring import ShadowReference
 from orchestrator.shadow_types import (
@@ -159,6 +166,68 @@ class TestShadowCellInvariants:
         assert cell.cost_usd == 0.0
         assert cell.cost_credits == 0.0
         assert cell.served_model is None
+        assert cell.attempts == 1
+        assert cell.abandoned_cost_usd == 0.0
+        assert cell.abandoned_cost_credits == 0.0
+
+    @pytest.mark.parametrize('attempts', [0, -1, True])
+    def test_attempts_below_one_or_a_bool_is_refused(self, attempts):
+        with pytest.raises(ValueError, match='attempts') as excinfo:
+            _cell(attempts=attempts)
+        assert repr(attempts) in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        'field,value',
+        [
+            ('abandoned_cost_usd', 0.5),
+            ('abandoned_cost_usd', None),
+            ('abandoned_cost_credits', 10.0),
+            ('abandoned_cost_credits', None),
+        ],
+    )
+    def test_a_first_attempt_abandoned_nothing(self, field, value):
+        with pytest.raises(ValueError, match=field):
+            _cell(cost_basis=CostBasis.SUBSCRIPTION, **{field: value})
+
+    def test_a_first_attempt_lost_to_restarts_may_leave_its_spend_unmeasured(self):
+        cell = _cell(
+            state=ShadowCellState.FAILED, reason=CellEndReason.LOST_TO_RESTARTS.value,
+            run_ended_at=_OPENED_AT + timedelta(hours=1),
+            abandoned_cost_usd=None, abandoned_cost_credits=None,
+        )
+        assert (cell.attempts, cell.abandoned_cost_usd) == (1, None)
+
+    def test_a_first_attempt_failed_otherwise_abandoned_nothing(self):
+        with pytest.raises(ValueError, match='abandoned_cost_usd'):
+            _cell(
+                state=ShadowCellState.FAILED, reason='runner_raised:OSError',
+                run_ended_at=_OPENED_AT + timedelta(hours=1),
+                abandoned_cost_usd=None, abandoned_cost_credits=None,
+            )
+
+    @pytest.mark.parametrize('value', [None, 0.0, 1.25])
+    def test_a_re_run_cell_accepts_an_unmeasured_or_non_negative_abandoned_cost(self, value):
+        cell = _cell(
+            attempts=2, cost_basis=CostBasis.SUBSCRIPTION,
+            abandoned_cost_usd=value, abandoned_cost_credits=value,
+        )
+        assert (cell.abandoned_cost_usd, cell.abandoned_cost_credits) == (value, value)
+
+    @pytest.mark.parametrize('field', ['abandoned_cost_usd', 'abandoned_cost_credits'])
+    def test_a_negative_abandoned_cost_is_refused(self, field):
+        with pytest.raises(ValueError, match=field):
+            _cell(attempts=2, cost_basis=CostBasis.SUBSCRIPTION, **{field: -0.01})
+
+    def test_a_metered_arm_never_abandons_credits(self):
+        with pytest.raises(ValueError, match='abandoned_cost_credits'):
+            _cell(attempts=2, cost_basis=CostBasis.METERED, abandoned_cost_credits=3.0)
+
+    def test_a_metered_re_run_may_leave_its_abandoned_credits_unmeasured(self):
+        cell = _cell(
+            attempts=3, cost_basis=CostBasis.METERED,
+            abandoned_cost_usd=None, abandoned_cost_credits=None,
+        )
+        assert cell.abandoned_cost_credits is None
 
     def test_an_aware_non_utc_timestamp_is_accepted(self):
         plus_two = timezone(timedelta(hours=2))
@@ -275,6 +344,11 @@ class TestShadowCellsTable:
     def test_an_unknown_cell_reads_none(self, store):
         assert store.get_shadow_cell('01JNOSUCHCELL') is None
 
+    def test_a_re_run_cell_with_unmeasured_abandoned_spend_round_trips(self, store):
+        cell = _cell(attempts=3, abandoned_cost_usd=None, abandoned_cost_credits=None)
+        store.insert_shadow_cell(cell)
+        assert store.get_shadow_cell(cell.cell_id) == cell
+
     def test_a_duplicate_cell_id_is_refused_and_the_row_kept(self, store):
         original = _cell()
         store.insert_shadow_cell(original)
@@ -338,6 +412,88 @@ class TestShadowCellsTable:
         assert row['settle_deadline'] == '2026-10-26T12:00:00+00:00'
 
 
+# Columns task 11773 added; a db built to an older shape lacks them.
+_ATTEMPT_COLUMNS = ('attempts', 'abandoned_cost_usd', 'abandoned_cost_credits')
+
+_PLAN = {
+    'task_id': '5382',
+    'steps': [{'id': 'step-1', 'type': 'test', 'status': 'pending', 'description': 'red'}],
+    'prerequisites': [],
+}
+_TASK = {
+    'id': '5382',
+    'title': 'Shadow-eval cell store',
+    'description': 'Freeze what a cell was handed at open.',
+    'metadata': {'branch_base_sha': 'a' * 40},
+}
+
+
+class TestFrozenInputs:
+    """What a cell was handed at open, frozen at insert so a re-run runs the same copies (task 11773)."""
+
+    def test_inserted_inputs_read_back_equal_and_detached(self, store):
+        task, plan = copy.deepcopy(_TASK), copy.deepcopy(_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=ShadowCellInputs(task=task, plan=plan))
+
+        task['metadata']['branch_base_sha'] = 'b' * 40
+        plan['steps'][0]['status'] = 'done'
+        plan['prerequisites'].append({'id': 'pre-1'})
+
+        assert store.shadow_cell_inputs(_cell().cell_id) == ShadowCellInputs(task=_TASK, plan=_PLAN)
+
+    def test_inputs_with_no_plan_read_back_with_plan_none(self, store):
+        store.insert_shadow_cell(_cell(), inputs=ShadowCellInputs(task=_TASK))
+
+        assert store.shadow_cell_inputs(_cell().cell_id) == ShadowCellInputs(task=_TASK, plan=None)
+
+    def test_a_cell_inserted_without_inputs_reads_none(self, store):
+        store.insert_shadow_cell(_cell())
+        assert store.shadow_cell_inputs(_cell().cell_id) is None
+
+    def test_an_unknown_cell_reads_no_inputs(self, store):
+        assert store.shadow_cell_inputs('01JNOSUCHCELL') is None
+
+    def test_a_duplicate_insert_writes_no_inputs_and_keeps_the_first(self, store):
+        first = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=first)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.insert_shadow_cell(
+                _cell(candidate='another'),
+                inputs=ShadowCellInputs(task={'id': 'other'}, plan={'steps': ['other']}),
+            )
+        assert store.shadow_cell_inputs(_cell().cell_id) == first
+
+    def test_an_insert_refused_for_its_parent_writes_no_inputs(self, store):
+        with pytest.raises(ValueError):
+            store.insert_shadow_cell(_child(), inputs=ShadowCellInputs(task=_TASK, plan=_PLAN))
+        assert store.shadow_cell_inputs(_CHILD_ID) is None
+
+    def test_a_db_predating_the_inputs_table_gains_it(self, db_path):
+        columns = [f.name for f in dataclasses.fields(ShadowCell)]
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(f'CREATE TABLE shadow_cells ({", ".join(columns)})')
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = RunStore(db_path)
+        inputs = ShadowCellInputs(task=_TASK, plan=_PLAN)
+        store.insert_shadow_cell(_cell(), inputs=inputs)
+
+        assert store.shadow_cell_inputs(_cell().cell_id) == inputs
+
+    @pytest.mark.parametrize('task', [None, ['id', '5382']], ids=['none', 'list'])
+    def test_a_task_that_is_not_a_mapping_is_refused(self, task):
+        with pytest.raises(ValueError, match=rf'task.*{type(task).__name__}'):
+            ShadowCellInputs(task=task)
+
+    @pytest.mark.parametrize('plan', [['step-1'], 'plan'], ids=['list', 'str'])
+    def test_a_plan_that_is_neither_none_nor_a_mapping_is_refused(self, plan):
+        with pytest.raises(ValueError, match=rf'plan.*{type(plan).__name__}'):
+            ShadowCellInputs(task=_TASK, plan=plan)
+
+
 _RAW_COLUMNS = (
     'cell_id', 'parent_cell_id', 'project_id', 'task_id', 'shape', 'candidate', 'incumbent',
     'stratum', 'base_sha', 'state', 'reason', 'cost_basis', 'cost_usd', 'cost_credits',
@@ -372,13 +528,15 @@ def _raw_values(**overrides) -> dict[str, object]:
 
 
 def _raw_insert(db_path: Path, **overrides) -> None:
+    """Insert the base raw columns plus any further column an override names."""
     values = _raw_values(**overrides)
+    columns = (*_RAW_COLUMNS, *(name for name in overrides if name not in _RAW_COLUMNS))
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(
-            f'INSERT INTO shadow_cells ({", ".join(_RAW_COLUMNS)}) '
-            f'VALUES ({", ".join("?" for _ in _RAW_COLUMNS)})',
-            [values[c] for c in _RAW_COLUMNS],
+            f'INSERT INTO shadow_cells ({", ".join(columns)}) '
+            f'VALUES ({", ".join("?" for _ in columns)})',
+            [values[c] for c in columns],
         )
         conn.commit()
     finally:
@@ -406,6 +564,8 @@ class TestShadowCellsSchemaRedundancy:
             {'configured_model': None},
             {'configured_model': '  '},
             {'served_model': ''},
+            {'attempts': 0},
+            {'abandoned_cost_usd': -1.0},
         ],
         ids=lambda o: ','.join(f'{k}={v!r}' for k, v in o.items()),
     )
@@ -571,7 +731,8 @@ class TestPerL0Key:
 
 
 _PRE_5820_COLUMNS = tuple(
-    f.name for f in dataclasses.fields(ShadowCell) if f.name not in ('escalation_id', 'tip_sha')
+    f.name for f in dataclasses.fields(ShadowCell)
+    if f.name not in ('escalation_id', 'tip_sha', *_ATTEMPT_COLUMNS)
 )
 
 
@@ -691,8 +852,9 @@ class TestTipSha:
 
 
 def _pre_11768_runs_db(db_path: Path) -> None:
-    """A runs.db whose shadow_cells predates task 11768: every column but tip_sha."""
-    columns = [f.name for f in dataclasses.fields(ShadowCell) if f.name != 'tip_sha']
+    """A runs.db whose shadow_cells predates task 11768: no tip_sha, nor any later column."""
+    later = {'tip_sha', *_ATTEMPT_COLUMNS}
+    columns = [f.name for f in dataclasses.fields(ShadowCell) if f.name not in later]
     conn = sqlite3.connect(db_path)
     try:
         conn.execute(f'CREATE TABLE shadow_cells ({", ".join(columns)})')

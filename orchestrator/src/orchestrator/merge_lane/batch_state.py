@@ -3,6 +3,10 @@
 plans/merge-pool-batches-prd.md 6.4 (the state and what a red batch does to it)
 and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
 ``red_batch_route`` is 6.4's table for a red batch: a scan, or the fallback's reason.
+A scan's released member is new again; its release counts toward "released twice" unless
+the scan names it uncounted (known-red armed checks only, rotating-schedule PRD 6.12 row 2).
+``EntryVerdict`` is the verdict a dispatched entry hands the lane over its own
+``MemberTip``s, which ``BatchState.note_verdict`` settles; it lives beside them.
 """
 from __future__ import annotations
 
@@ -37,7 +41,9 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import EscalationPort
-from orchestrator.merge_lane.types import EscalationRecord
+from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
+from orchestrator.verify import VerifyResult
 
 __all__ = [
     'Alone',
@@ -48,6 +54,7 @@ __all__ = [
     'ChangeRow',
     'Conviction',
     'ESCALATION_TASK_ID',
+    'EntryVerdict',
     'MAX_SKIPPED_ROWS',
     'RebuildFailure',
     'RebuildReport',
@@ -55,8 +62,10 @@ __all__ = [
     'LapseReason',
     'MemberTip',
     'RowChange',
+    'check_from_wire',
     'read_change_row',
     'red_batch_route',
+    'scan_route',
     'scan_verdict_from_wire',
     'scan_verdict_to_wire',
 ]
@@ -141,6 +150,25 @@ class MemberTip:
 
 
 @dataclass(frozen=True)
+class EntryVerdict:
+    """A dispatched entry's verdict over its own members, as
+    ``orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._entry_verdict``
+    builds it for the lane.
+
+    *origin_is_local* records (never steers by) whether the verify ran on this host.
+    """
+
+    members: tuple[MemberTip, ...]
+    passed: bool
+    facts: VerdictFacts | None
+    observation_id: str | None
+    tree: TestedTree | None
+    result: VerifyResult | None
+    owner: MergeRequest
+    origin_is_local: bool
+
+
+@dataclass(frozen=True)
 class Alone:
     """Why a request verifies alone; requests sent alone together share a ``red_set``."""
 
@@ -183,6 +211,17 @@ def red_batch_route(
     if busy:
         return AloneReason.SCAN_BUSY
     return scan
+
+
+def scan_route(
+    own_members: int, passed: bool, facts: VerdictFacts | None, scan: ScanInput | None, *, scanning: bool,
+    busy: bool,
+) -> ScanInput | AloneReason | None:
+    """A dispatched entry's verdict: None when it settles nothing (a pass, or fewer than two own members),
+    else ``red_batch_route``'s scan or fallback reason."""
+    if passed or own_members < 2:
+        return None
+    return red_batch_route(facts, scan, scanning=scanning, busy=busy)
 
 
 # ---------------------------------------------------------------------------
@@ -231,11 +270,13 @@ def _take_fallback(tables: _Tables, members: Iterable[MemberTip], red_set: str, 
     _unclear(tables, cleared)
 
 
-def _release(tables: _Tables, request_id: str) -> None:
-    """D11: a released request is new again, and alone on its second release."""
+def _release(tables: _Tables, request_id: str, *, counted: bool) -> None:
+    """D11: a released request is new again, and alone on its second counted release."""
+    tables.cleared.pop(request_id, None)
+    if not counted:
+        return
     count = tables.releases.get(request_id, 0) + 1
     tables.releases[request_id] = count
-    tables.cleared.pop(request_id, None)
     if count >= 2:
         tables.alone[request_id] = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
 
@@ -262,7 +303,8 @@ def _constructed(at: str, build: Callable[[], Any]) -> Any:
         raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
 
 
-def _check_from_wire(data: object, at: str) -> Check:
+def check_from_wire(data: object, at: str) -> Check:
+    """The check ``Check.to_event_data`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field by its path."""
     try:
         return _constructed(at, lambda: Check.from_event_data(data))
     except MergeEvidenceDecodeError as exc:
@@ -275,7 +317,7 @@ def _checks_to_wire(checks: Iterable[Check]) -> list[dict[str, Any]]:
 
 def _checks_from_wire(row: Mapping[str, Any], at: str, key: str) -> tuple[Check, ...]:
     where = wire.path(at, key)
-    return tuple(_check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
+    return tuple(check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(wire.field(row, at, key, list)))
 
 
 def _evidence_to_wire(evidence: FailureEvidence) -> dict[str, Any]:
@@ -301,6 +343,7 @@ def _scan_to_wire(scan: ScanInput) -> dict[str, Any]:
         'checks': _checks_to_wire(scan.checks),
         'complete': scan.complete,
         'red_test_modules': sorted(scan.red_test_modules),
+        'tree_task_ids': sorted(scan.tree_task_ids),
     }
 
 
@@ -329,7 +372,15 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
         checks=checks,
         complete=wire.field(row, at, 'complete', bool),
         red_test_modules=frozenset(wire.strings(row, at, 'red_test_modules')),
+        tree_task_ids=_later_strings(row, at, 'tree_task_ids'),
     ))
+
+
+def _later_strings(row: Mapping[str, Any], at: str, key: str) -> frozenset[str]:
+    """*row*'s *key*, a list of strings that rows written before it was added lack: absent reads as empty."""
+    if key not in row:
+        return frozenset()
+    return frozenset(wire.strings(row, at, key))
 
 
 def scan_verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
@@ -460,6 +511,12 @@ class _AloneChange:
             scanning=wire.field(row, '', 'scanning', bool),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(
+            self.CHANGE, red_set=self.red_set, scanning=self.scanning, request_ids=self.request_ids,
+            alone_reason=self.reason,
+        )
+
     def apply(self, tables: _Tables) -> None:
         _send_alone(tables, self.request_ids, Alone(reason=self.reason, red_set=self.red_set))
 
@@ -485,6 +542,9 @@ class _UnclearedChange:
             scanning=wire.field(row, '', 'scanning', bool),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, red_set=self.red_set, scanning=self.scanning, request_ids=self.request_ids)
+
     def apply(self, tables: _Tables) -> None:
         _unclear(tables, self.request_ids)
 
@@ -509,6 +569,9 @@ class _ClearedChange:
             kind=wire.member(Kind, row, '', 'kind'),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, request_ids=(self.request_id,), tip=self.tip)
+
     def apply(self, tables: _Tables) -> None:
         tables.cleared[self.request_id] = self.tip
 
@@ -527,6 +590,9 @@ class _OutcomeChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _OutcomeChange:
         return cls(request_id=wire.field(row, '', 'request_id', str), kind=wire.member(Kind, row, '', 'kind'))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, request_ids=(self.request_id,))
 
     def apply(self, tables: _Tables) -> None:
         return None
@@ -565,6 +631,9 @@ class _BlockedChange:
             released=tuple(wire.strings(row, '', 'released')),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, kind=self.kind, red_set=self.red_set, request_ids=(self.request_id,))
+
     def apply(self, tables: _Tables) -> None:
         for request_id in self.released:
             tables.alone.pop(request_id, None)
@@ -582,6 +651,9 @@ class _ForgottenChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _ForgottenChange:
         return cls(request_id=wire.field(row, '', 'request_id', str))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, request_ids=(self.request_id,))
 
     def apply(self, tables: _Tables) -> None:
         for table in (tables.alone, tables.cleared, tables.releases, tables.convictions):
@@ -611,6 +683,9 @@ class _LapsedChange:
             tip=wire.field(row, '', 'tip', str, optional=True),
         )
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, request_ids=(self.request_id,), tip=self.tip)
+
     def apply(self, tables: _Tables) -> None:
         tables.convictions.pop(self.request_id, None)
 
@@ -627,6 +702,12 @@ class _ScanBegunChange:
     def from_row(cls, row: Mapping[str, Any]) -> _ScanBegunChange:
         return cls(scan=_scan_from_wire(wire.field(row, '', 'scan', dict), 'scan'))
 
+    def read(self) -> ChangeRow:
+        return ChangeRow(
+            self.CHANGE, request_ids=tuple(m.request_id for m in self.scan.members),
+            observation_id=self.scan.observation_id,
+        )
+
     def apply(self, tables: _Tables) -> None:
         tables.scans[self.scan.observation_id] = self.scan
 
@@ -637,12 +718,14 @@ class _ScanAppliedChange:
     observation_id: str
     verdict: ScanVerdict
     evidence: Mapping[str, FailureEvidence]
+    uncounted: frozenset[str] = frozenset()
 
     def to_row(self) -> dict[str, Any]:
         return {
             'change': self.CHANGE.value, 'observation_id': self.observation_id,
             'verdict': scan_verdict_to_wire(self.verdict),
             'evidence': {rid: _evidence_to_wire(e) for rid, e in self.evidence.items()},
+            'uncounted_releases': sorted(self.uncounted),
         }
 
     @classmethod
@@ -656,7 +739,11 @@ class _ScanAppliedChange:
             observation_id=wire.field(row, '', 'observation_id', str),
             verdict=verdict,
             evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
+            uncounted=_later_strings(row, '', 'uncounted_releases'),
         )
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, observation_id=self.observation_id)
 
     def apply(self, tables: _Tables) -> None:
         scan = tables.scans.pop(self.observation_id, None)
@@ -679,7 +766,7 @@ class _ScanAppliedChange:
         elif verdict is MemberVerdict.CLEARED and member.tip is not None:
             tables.cleared[rid] = member.tip
         elif verdict is MemberVerdict.RELEASED:
-            _release(tables, rid)
+            _release(tables, rid, counted=rid not in self.uncounted)
 
 
 @dataclass(frozen=True)
@@ -693,6 +780,9 @@ class _ScanAbandonedChange:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> _ScanAbandonedChange:
         return cls(observation_id=wire.field(row, '', 'observation_id', str))
+
+    def read(self) -> ChangeRow:
+        return ChangeRow(self.CHANGE, observation_id=self.observation_id)
 
     def apply(self, tables: _Tables) -> None:
         scan = tables.scans.pop(self.observation_id, None)
@@ -720,11 +810,6 @@ def _decode_change(data: object) -> _Change:
     return _CHANGES[wire.member(RowChange, row, '', 'change')](row)
 
 
-_KIND_CHANGES = (_ClearedChange, _OutcomeChange, _BlockedChange)
-_RED_SET_CHANGES = (_AloneChange, _UnclearedChange, _BlockedChange)
-_FALLBACK_CHANGES = (_AloneChange, _UnclearedChange)
-
-
 @dataclass(frozen=True)
 class ChangeRow:
     """A ``merge_batch_state`` row read back: its change and the fields other modules read of it.
@@ -732,25 +817,26 @@ class ChangeRow:
     ``kind`` is the kind the request had, on a cleared, outcome or blocked row.
     ``red_set`` is the row's red set, on an alone, uncleared or blocked row.
     ``scanning`` is whether scanning was on, on an alone or uncleared row (a
-    batch sent to the fallback). A field the change does not carry is None.
+    batch sent to the fallback). ``request_ids`` are the requests the row
+    changes: a scan's members on a scan_begun row, none on a scan's end.
+    ``tip`` is the tip of a cleared or lapsed row, ``observation_id`` the
+    scan's on a scan row, ``alone_reason`` the reason of an alone row. A
+    field the change does not carry is None.
     """
 
     change: RowChange
-    kind: Kind | None
-    red_set: str | None
-    scanning: bool | None
+    kind: Kind | None = None
+    red_set: str | None = None
+    scanning: bool | None = None
+    request_ids: tuple[str, ...] = ()
+    tip: str | None = None
+    observation_id: str | None = None
+    alone_reason: AloneReason | None = None
 
 
 def read_change_row(data: object) -> ChangeRow:
     """One ``merge_batch_state`` row, decoded as the rebuild decodes it; ``MergeEvidenceDecodeError`` names a bad field."""
-    change = _decode_change(data)
-    fallback = change if isinstance(change, _FALLBACK_CHANGES) else None
-    return ChangeRow(
-        change=change.CHANGE,
-        kind=change.kind if isinstance(change, _KIND_CHANGES) else None,
-        red_set=change.red_set if isinstance(change, _RED_SET_CHANGES) else None,
-        scanning=None if fallback is None else fallback.scanning,
-    )
+    return _decode_change(data).read()
 
 
 def _apply(tables: _Tables, row: Mapping[str, Any]) -> None:
@@ -896,9 +982,9 @@ class BatchState:
         """A dispatched entry's verdict over its own members (6.4's table); True when it began *scan*."""
         for member in members:
             self._tested[member.request_id] = member.tip
-        if passed or len(members) < 2:
+        route = scan_route(len(members), passed, facts, scan, scanning=scanning, busy=scan_busy)
+        if route is None:
             return False
-        route = red_batch_route(facts, scan, scanning=scanning, busy=scan_busy)
         if isinstance(route, ScanInput):
             self.begin_scan(route)
             return True
@@ -929,6 +1015,7 @@ class BatchState:
 
     def apply_scan(
         self, observation_id: str, verdict: ScanVerdict, evidence: Mapping[str, FailureEvidence],
+        uncounted: Collection[str] = (),
     ) -> None:
         scan = self._open_scan(observation_id)
         listed = {m.request_id for m in scan.members}
@@ -936,7 +1023,14 @@ class BatchState:
         _require(not strays, 'scan_applied', 'the verdict names requests the scan does not hold', f'{strays=}')
         missing = _culprits_without_evidence(verdict, evidence)
         _require(not missing, 'scan_applied', 'a culprit has no failure evidence', f'{missing=}')
-        self._commit(_ScanAppliedChange(observation_id, verdict, MappingProxyType(dict(evidence))))
+        strays = sorted(rid for rid in uncounted if verdict.members.get(rid) is not MemberVerdict.RELEASED)
+        _require(
+            not strays, 'scan_applied', 'an uncounted release names a member the scan did not release',
+            f'{strays=}',
+        )
+        self._commit(_ScanAppliedChange(
+            observation_id, verdict, MappingProxyType(dict(evidence)), frozenset(uncounted),
+        ))
 
     def abandon_scan(self, observation_id: str) -> None:
         self._open_scan(observation_id)

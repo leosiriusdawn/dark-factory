@@ -110,7 +110,9 @@ async def test_assemble_retry_verify_env_filter_lines_are_bare_test_names(
     EMPIRICAL BASIS (cargo-nextest 0.9.136, the version reify's merge gate
     runs): `test(=beta::test_three)` MATCHES, `test(=crate-a beta::test_three)`
     matches NOTHING.  reify wraps each line as `test(=<line>)`
-    (verify.sh emit_nextest_pass), so a file of full parse keys is non-empty —
+    (scripts/reify_verify/render.py::_filter_fragments, for the pass
+    scripts/reify_verify/nextest.py::emit_pass builds), so a file of full
+    parse keys is non-empty —
     reify's "retry refused: no subset" loud fallback therefore never fires —
     and matches ZERO tests: a narrowed retry that runs nothing and reports PASS.
     A FALSE GREEN, strictly worse than not narrowing at all.
@@ -298,9 +300,10 @@ async def test_assemble_refuses_a_subset_that_narrows_nothing(
 async def test_assemble_refuses_a_subset_at_the_reify_ceiling(
     tmp_path: Path,
 ) -> None:
-    """A subset at/over reify's REIFY_VERIFY_RETRY_MAX_SUBSET is refused wholesale.
+    """A subset over reify's REIFY_VERIFY_RETRY_MAX_SUBSET is refused wholesale.
 
-    reify's storm escape (verify.sh:1703, default 5000) rejects such a subset
+    reify's storm escape (scripts/reify_verify/knobs.py::RETRY_MAX_SUBSET,
+    default 5000, enforced in scripts/reify_verify/retry.py::subset) rejects such a subset
     and runs the profile FULL, so DF must mirror the ceiling rather than charge
     a full re-verify to the narrowed budget.
     """
@@ -364,12 +367,15 @@ def test_build_retry_verify_env_writes_filter_files_and_env(tmp_path: Path) -> N
     env VALUES; tree OID + scope ship as env values.
 
     CONSUMER EVIDENCE for the space delimiter: reify word-splits both values
-    (``_mk_ra_toks=(${REIFY_RUN_ALL_MEMBER_SUBSET})`` verify.sh:2579, and
-    ``for _gui_retry_tok in $_gui_retry_specs`` :2141), and the gui
-    shell-safety allowlist is ``[A-Za-z0-9._/ -]`` — which EXCLUDES ','.  A
-    comma-joined multi-spec gui value is therefore rejected outright (loud full
-    fallback, :2156), and a comma-joined multi-member run_all value collapses
-    into one unmatchable token.
+    (run_all.sh builds its ``_ra_member_subset`` set from the unquoted
+    ``${REIFY_RUN_ALL_MEMBER_SUBSET:-}``, and
+    ``scripts/reify_verify/build.py::VitestArm.command`` hands the gui specs
+    raw to gui-vitest-run.sh under ``bash -c``), and the gui shell-safety
+    allowlist ``build.py::VITEST_SPEC_CHARS`` is ``[A-Za-z0-9._/ -]`` — which
+    EXCLUDES ','.  A comma-joined multi-spec gui value is therefore rejected
+    outright (loud full fallback, ``build.py::GUI_SPECS_REJECTED``), and a
+    comma-joined multi-member run_all value collapses into one unmatchable
+    token.
     """
     from orchestrator.merge_lane.retry_verify_env import _build_retry_verify_env
 
@@ -419,9 +425,10 @@ def test_build_retry_verify_env_empty_subsets_still_write_files(tmp_path: Path) 
     files at the advertised paths, even when a profile has nothing to retry.
 
     An EMPTY env value is the deliberate SAFE fallback meaning "run this suite
-    in FULL", not "run nothing": verify.sh:2545 gates the run_all subset on
-    ``[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]`` and :2127 does the same for
-    the gui specs.
+    in FULL", not "run nothing": run_all.sh's member-subset branch engages
+    only on a non-empty ``_ra_member_subset`` set, and
+    ``scripts/reify_verify/build.py::VitestArm.command`` runs the full gui
+    suite when the gui specs are empty.
     """
     from orchestrator.merge_lane.retry_verify_env import _build_retry_verify_env
 
@@ -501,8 +508,9 @@ def _place_real_sidecar(merge_wt: Path, text: str | None = None) -> Path:
 def test_reify_attempt_sidecar_relpath_is_reifys_default() -> None:
     """The sidecar path constant equals reify's REIFY_VERIFY_ATTEMPT_SIDECAR default.
 
-    A bare string equality on purpose: reify's verify.sh:738 defines
-    ``_ATTEMPT_SIDECAR_PATH="${REIFY_VERIFY_ATTEMPT_SIDECAR:-target/reify-verify-attempt.json}"``,
+    A bare string equality on purpose: reify's
+    ``scripts/reify_verify/knobs.py::ATTEMPT_SIDECAR`` defaults
+    REIFY_VERIFY_ATTEMPT_SIDECAR to ``target/reify-verify-attempt.json``,
     so if that default moves this fails LOUDLY at the constant rather than
     silently degrading every retry to a full verify.
     """
@@ -574,8 +582,10 @@ def test_load_reify_attempt_sidecar_malformed_returns_none(
     The unknown-profile case is not paranoia: DF has no
     REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE_<X> env key for a third profile, so
     it cannot satisfy reify's "set a filter file for EVERY profile named in
-    `profiles`, or fall back to a full verify" obligation (verify.sh:219-230).
-    Silently ignoring the unknown profile would narrow a profile that never ran.
+    `profiles`, or fall back to a full verify" obligation.  Silently ignoring
+    the unknown profile would narrow a profile that never ran: reify's
+    scripts/reify_verify/retry.py::subset falls back to the base filter file
+    for a profile whose own knob is unset, so the obligation is DF's.
     """
     from orchestrator.merge_lane.retry_verify_env import _load_reify_attempt_sidecar
 
@@ -990,8 +1000,10 @@ async def test_run_probe_cmd_kills_with_the_pgid_captured_at_spawn(
 # blended blob across both nextest passes and the verdict key
 # ("<binary-id> <test-name>") carries no profile, so a `pass` observed in
 # profile 1 is indistinguishable from a test that never ran in profile 2.
-# verify.sh:219-230 makes "never narrow a profile that never ran" DF's seam
-# obligation.  Hence: only the FIRST profile named in the sidecar is narrowed;
+# reify cannot tell either: scripts/reify_verify/retry.py::subset narrows any
+# profile handed a non-empty filter file (falling back to the base file when
+# the profile's own knob is unset), which makes "never narrow a profile that
+# never ran" DF's seam obligation.  Hence: only the FIRST profile named in the sidecar is narrowed;
 # every later profile gets an EMPTY subset, which reify turns into its loud
 # per-profile "retry refused: no subset" FULL fallback.
 # ---------------------------------------------------------------------------

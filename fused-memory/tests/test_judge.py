@@ -1,5 +1,6 @@
 """Tests for the LLM-as-judge module (judge.py)."""
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -9,7 +10,7 @@ import pytest
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
 from _sdk_client_stubs import sdk_client_double
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.phantom_verdict import (
     UNPARSEABLE_ISSUE_PREFIX,
@@ -17,13 +18,17 @@ from shared.phantom_verdict import (
     is_phantom_verdict_row,
 )
 from shared.testing import make_gate_mock
+from shared.usage_gate import AccountVerdict
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import (
     JudgeVerdict,
     ReconciliationRun,
+    RunError,
     RunStatus,
     RunType,
+    StageId,
+    StageReport,
     VerdictAction,
     VerdictSeverity,
 )
@@ -375,64 +380,76 @@ async def test_judge_call_llm_openai_normal(mock_journal):
     assert messages[1] == {'role': 'user', 'content': 'Evaluate this run.'}
 
 
-@pytest.mark.asyncio
-async def test_build_review_prompt_handles_error_dict_entries(mock_journal):
-    """_build_review_prompt must not crash when stage_reports contains plain dict entries.
+def _prompt_section(prompt: str, heading: str) -> str:
+    """The text under ``### <heading>`` in a review prompt, up to the next
+    ``### `` heading or the closing instruction."""
+    body = prompt.split(f'### {heading}\n', 1)[1]
+    for terminator in ('\n### ', '\nReview this run'):
+        body = body.split(terminator, 1)[0]
+    return body.strip()
 
-    The harness injects {'_error': {...}} dicts into stage_reports on failure
-    and during stale-run recovery.  Without the isinstance guard those dicts
-    raise AttributeError because they lack .items_flagged / .stats etc.
-    """
 
-    from fused_memory.models.reconciliation import (
-        ReconciliationRun,
-        RunStatus,
-        RunType,
-        StageId,
-        StageReport,
-    )
-
-    config = _make_judge_config()
-    judge = Judge(config=config, journal=mock_journal)
-
-    # Build a run whose stage_reports contains both a real StageReport and a
-    # plain-dict _error entry (as injected by harness on failure / stale recovery)
+def _review_run(*, error: RunError | None) -> ReconciliationRun:
     now = datetime.now(UTC)
-    good_report = StageReport(
-        stage=StageId.memory_consolidator,
-        started_at=now,
-        completed_at=now,
-        items_flagged=[],
-        stats={'processed': 5},
-        llm_calls=2,
-        tokens_used=100,
-    )
-    run = ReconciliationRun(
-        id='run-bug1-test',
+    return ReconciliationRun(
+        id='run-review-sections',
         project_id='test-project',
         run_type=RunType.full,
         trigger_reason='buffer_size:3',
         started_at=now,
         events_processed=3,
-        status=RunStatus.failed,
+        status=RunStatus.failed if error is not None else RunStatus.completed,
         stage_reports={
-            'memory_consolidator': good_report,
-            '_error': {
-                'error_type': 'RuntimeError',
-                'error_message': 'stage exploded',
-                'failed_stage': 'task_knowledge_sync',
-                'traceback': 'Traceback ...',
-            },
+            StageId.memory_consolidator: StageReport(
+                stage=StageId.memory_consolidator,
+                started_at=now,
+                completed_at=now,
+                items_flagged=[{'description': 'one'}, {'description': 'two'}],
+                stats={'processed': 5},
+                llm_calls=2,
+                tokens_used=100,
+            ),
         },
+        error=error,
     )
 
-    # Should NOT raise AttributeError
+
+@pytest.mark.asyncio
+async def test_build_review_prompt_shows_run_error_as_its_own_section(mock_journal):
+    """The run's error reaches the judge as its own section, and the stage
+    reports section summarises only stage reports, every one alike."""
+    judge = Judge(config=_make_judge_config(), journal=mock_journal)
+    run = _review_run(error=RunError(
+        error_type='RuntimeError',
+        error_message='stage exploded',
+        failed_stage=StageId.task_knowledge_sync,
+        traceback='Traceback ...',
+    ))
+
     prompt = judge._build_review_prompt(run, recent_verdicts=[])
 
-    # The prompt should contain data from the valid stage report
-    assert 'memory_consolidator' in prompt
-    # The prompt should also contain the error dict key
-    assert '_error' in prompt
+    run_error = _prompt_section(prompt, 'Run Error')
+    assert 'RuntimeError' in run_error
+    assert 'stage exploded' in run_error
+    assert 'task_knowledge_sync' in run_error
+    assert json.loads(_prompt_section(prompt, 'Stage Reports')) == {
+        'memory_consolidator': {
+            'items_flagged': 2,
+            'stats': {'processed': 5},
+            'llm_calls': 2,
+            'tokens_used': 100,
+        },
+    }
+    assert '_error' not in prompt
+
+
+@pytest.mark.asyncio
+async def test_build_review_prompt_renders_no_run_error_as_none(mock_journal):
+    judge = Judge(config=_make_judge_config(), journal=mock_journal)
+
+    prompt = judge._build_review_prompt(_review_run(error=None), recent_verdicts=[])
+
+    assert _prompt_section(prompt, 'Run Error') == 'none'
 
 
 @pytest.mark.asyncio
@@ -465,7 +482,7 @@ async def test_build_review_prompt_excludes_recent_verdicts(mock_journal):
         events_processed=0,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
@@ -519,7 +536,7 @@ async def test_build_review_prompt_renders_mcp_actions_without_a_journal_section
         events_processed=0,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
@@ -578,7 +595,7 @@ async def test_verdict_action_taken_persisted_after_mutation_moderate(mock_journ
         events_processed=3,
         status=RunStatus.completed,
         stage_reports={
-            'memory_consolidator': StageReport(
+            StageId.memory_consolidator: StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=now,
                 completed_at=now,
@@ -1989,7 +2006,7 @@ async def test_call_judge_cli_delegates_to_invoke_with_cap_retry(mock_journal):
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     from fused_memory.reconciliation.judge import JUDGE_VERDICT_SCHEMA
 
@@ -2065,7 +2082,7 @@ async def test_call_judge_cli_passes_judge_verdict_schema(mock_journal):
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     from fused_memory.reconciliation.judge import JUDGE_VERDICT_SCHEMA
 
@@ -2136,7 +2153,7 @@ async def test_call_judge_cli_returns_structured_payload_ignoring_prose(mock_jou
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     config = _make_judge_config(
         judge_llm_provider='claude_cli',
@@ -2167,7 +2184,7 @@ async def test_call_judge_cli_json_string_structured_output_is_loaded(mock_journ
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     config = _make_judge_config(
         judge_llm_provider='claude_cli',
@@ -2198,7 +2215,7 @@ async def test_call_judge_cli_empty_output_returns_empty_string(mock_journal):
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     fake_gate = make_gate_mock()
     config = _make_judge_config(
@@ -2239,7 +2256,7 @@ async def test_call_judge_cli_input_rejected_raises_infra_error(mock_journal):
     """
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2285,7 +2302,7 @@ async def test_call_judge_cli_forwards_cwd_to_invoke_claude_agent(mock_journal, 
     from pathlib import Path
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     # Use tmp_path so the cwd Path actually exists on disk.
     explore_root = str(tmp_path)
@@ -2340,7 +2357,7 @@ async def test_call_judge_cli_scopes_mcp_to_no_servers(mock_journal):
     from pathlib import Path
     from unittest.mock import AsyncMock
 
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     from fused_memory.reconciliation.judge import JUDGE_VERDICT_SCHEMA
 
@@ -2405,7 +2422,7 @@ async def test_call_judge_cli_forwards_mcp_scoping_to_invoke_claude_agent(mock_j
     suppressed.  That is the external CLI's own documented
     ``--strict-mcp-config`` contract, not hermetically testable here.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     # Use tmp_path so the cwd Path actually exists on disk.
     config = _make_judge_config(
@@ -2463,7 +2480,7 @@ async def test_call_judge_cli_failure_surfaces_stderr_and_summary_in_judge_infra
     EMPTY_OUTPUT), so the benign '' short-circuit does not apply — the
     infra-failure branch must fire.
     """
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
 
     from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2497,24 +2514,26 @@ async def test_call_judge_cli_failure_surfaces_stderr_and_summary_in_judge_infra
 
 
 # ─────────────────────────────────────────────────────────────────────
-# RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS forwarded by judge to
-# invoke_with_cap_retry (task 1401)
+# The judge waits out a cap with invoke_with_cap_retry's default patience
+# (task 14768; task 1401 had narrowed it to the recon stage bound)
 # ─────────────────────────────────────────────────────────────────────
 
 
 class TestJudgeCapWaitSanityBound:
-    """RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS is forwarded to
-    invoke_with_cap_retry by judge; prevents stalling the reconciliation
-    queue under cap."""
+    """_call_judge_cli passes no narrowed cap patience, so
+    invoke_with_cap_retry's 14-day DEFAULT_CAP_WAIT_SANITY_SECS applies.
+
+    The judge is a fire-and-forget task, deduped per run, excluded from
+    recon_busy, with a durable judge_pending marker, so a cap wait holds
+    nothing; narrowing it turned a cap into JudgeInfraError, a no-verdict
+    streak entry and eventually a project halt (Leo's rule, task 14766)."""
 
     @pytest.mark.asyncio
-    async def test_call_judge_cli_forwards_cap_wait_sanity_secs(self):
-        """(b) _call_judge_cli forwards cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS."""
+    async def test_call_judge_cli_uses_the_default_cap_patience(self):
+        """(b) _call_judge_cli's invoke carries no cap_wait_sanity_secs."""
         from unittest.mock import AsyncMock
 
-        from shared.cli_invoke import AgentResult
-
-        from fused_memory.reconciliation import RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        from shared.cli_result import AgentResult
 
         config = _make_judge_config(
             judge_llm_provider='claude_cli',
@@ -2532,7 +2551,7 @@ class TestJudgeCapWaitSanityBound:
             new=mock,
         ):
             await judge._call_judge_cli('p', run_id='run-test')
-        assert mock.call_args.kwargs['cap_wait_sanity_secs'] == RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
+        assert 'cap_wait_sanity_secs' not in mock.call_args.kwargs
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -2562,7 +2581,7 @@ class TestCallJudgeCliTaxonomy:
         """(a) A cap-storm api_error (api_error_status set, empty stdout) is
         classified API_ERROR → JudgeInfraError, NOT a benign '' or a plain
         RuntimeError, and never reaches _parse_verdict."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2577,7 +2596,7 @@ class TestCallJudgeCliTaxonomy:
     @pytest.mark.asyncio
     async def test_timed_out_raises_judge_infra_error(self):
         """(b) A judge CLI timeout is classified TIMED_OUT → JudgeInfraError."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2593,7 +2612,7 @@ class TestCallJudgeCliTaxonomy:
     async def test_genuine_empty_output_stays_benign(self):
         """(c) A genuine exit-0/empty-stdout run (subtype='error_empty_output',
         no api_error, not timed out) stays the benign '' legacy contract."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._judge()
         result = AgentResult(
@@ -2618,7 +2637,7 @@ class TestCallJudgeCliTaxonomy:
         a distinct case (infra, not content) — see
         TestCallJudgeCliStructuredOutputTaxonomy.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._judge()
         result = AgentResult(
@@ -2668,7 +2687,7 @@ class TestCallJudgeCliTaxonomy:
         happens to be empty must NOT fall through to the benign ''
         legacy contract.  Nothing was reviewed.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2695,7 +2714,7 @@ class TestCallJudgeCliTaxonomy:
         generic build_failure_message dump and a ``code`` of None, so
         _record_no_verdict_failure's log can tell a deny-list break apart from a
         run-of-the-mill api_error."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         from fused_memory.reconciliation.judge import JudgeInfraError
 
@@ -2752,7 +2771,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
     async def test_missing_structured_output_is_cli_output_empty(self):
         """(a) success + structured_output=None, with the 07-25 prose in `output`:
         the prose is NOT a verdict — this is cli_output_empty infra."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(AgentResult(
             success=True,
@@ -2765,7 +2784,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
     @pytest.mark.asyncio
     async def test_empty_dict_structured_output_is_cli_output_empty(self):
         """(b) success + structured_output={} carries no verdict either."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(AgentResult(success=True, output='', structured_output={}))
         assert err.code == 'cli_output_empty'
@@ -2775,7 +2794,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         """(c) A structured_output string that is not valid JSON must raise
         JudgeInfraError, NOT let json.loads' JSONDecodeError escape into
         review_run's broad except (which would silently return None)."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(
             AgentResult(success=True, output='', structured_output='not json {{{')
@@ -2785,7 +2804,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
     @pytest.mark.asyncio
     async def test_non_dict_non_str_payload_is_cli_output_unparseable(self):
         """(d) A list (or any non-dict) payload is a wrong-typed verdict."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(
             AgentResult(success=True, output='', structured_output=['a', 'list'])
@@ -2800,7 +2819,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
     async def test_bad_severity_is_cli_output_unparseable(self, payload):
         """(e) A payload whose severity is missing or outside VerdictSeverity is
         not a verdict we can act on — do not normalise it silently."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(
             AgentResult(success=True, output='', structured_output=payload)
@@ -2812,7 +2831,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         """(f) findings must be a list: JudgeVerdict construction would otherwise
         raise a pydantic ValidationError that review_run's broad except would
         swallow into a silent None — no verdict, no halt, no signal."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(AgentResult(
             success=True, output='', structured_output={'severity': 'ok', 'findings': 'not-a-list'},
@@ -2835,7 +2854,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         would otherwise produce the phantom halt this whole task exists to
         prevent.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(AgentResult(
             success=True,
@@ -2854,7 +2873,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         """The guard must not be over-broad: a well-formed findings list is
         RETURNED, not raised.  Without this pin, the fix above could be
         'satisfied' by rejecting every payload that has findings at all."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._judge()
         with patch(
@@ -2878,7 +2897,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         rather than accreting one more hand-mirrored isinstance() check that the
         next field added to JudgeVerdict would slip straight past.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         err = await self._raises(
             AgentResult(success=True, output='prose', structured_output=payload)
@@ -2892,7 +2911,7 @@ class TestCallJudgeCliStructuredOutputTaxonomy:
         raised as infra.  This is a NON-success result whose failure kind is
         EMPTY_OUTPUT, categorically different from (a)-(f) above, which are all
         SUCCESSES carrying no usable payload."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._judge()
         result = AgentResult(
@@ -2949,7 +2968,7 @@ class TestReviewRunNoStructuredVerdict:
     def _prose_success():
         """The literal 2026-07-25 shape: exit 0, is_error=false, real output
         tokens, conversational prose, NO structured payload."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         return AgentResult(
             success=True,
@@ -2962,7 +2981,7 @@ class TestReviewRunNoStructuredVerdict:
     def _non_dict_findings_success():
         """A success whose payload passes every hand-written guard but violates
         ``JudgeVerdict.findings: list[dict]`` — the reviewer-confirmed hole."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         return AgentResult(
             success=True,
@@ -3065,7 +3084,7 @@ class TestReviewRunNoStructuredVerdict:
         If this fails, the no-verdict classification over-reached and started
         treating genuine content verdicts as infra — do NOT 'fix' this test.
         """
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._setup(
             mock_journal, 'proj-genuine-struct', halt_on_judge_serious=True,
@@ -3096,7 +3115,7 @@ class TestReviewRunNoStructuredVerdict:
     async def test_moderate_structured_verdict_still_recommends_rollback(self, mock_journal):
         """PRESERVE: a REAL severity=moderate payload still recommends rollback,
         and does not halt."""
-        from shared.cli_invoke import AgentResult
+        from shared.cli_result import AgentResult
 
         judge = self._setup(
             mock_journal, 'proj-moderate-struct', halt_on_judge_serious=True,
@@ -3774,7 +3793,7 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-a', 'tok-b']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
             active_account_name='acct-b',
         )
         judge = Judge(config=config, journal=mock_journal, usage_gate=gate)
@@ -3794,16 +3813,19 @@ class TestJudgeCapRetryResumeKeepsVerdictContract:
 
     @pytest.mark.asyncio
     async def test_429_then_succeed_yields_a_real_verdict_and_no_halt(self, mock_journal):
-        from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, AgentResult
+        from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+        from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
+        from shared.cli_result import AgentResult
 
         from fused_memory.reconciliation.judge import JUDGE_VERDICT_SCHEMA
 
         judge = self._judge(mock_journal, 'proj-cap-resume')
 
-        # First attempt: capped (429) but carrying a session id, so the loop takes
-        # the RESUME branch rather than restarting fresh.
+        # First attempt: capped, with a session id so the loop RESUMES. A
+        # claude 429 classifies as a cap only alongside a real CLI cap banner.
         capped = AgentResult(
             success=False, output='', cost_usd=0.0,
+            stderr=REAL_CLI_CAP_HIT_MESSAGES[0],
             api_error_status=429, session_id='jsess-cap',
         )
         # The resumed attempt succeeds with a real payload — and, exactly as on

@@ -6,8 +6,11 @@ and a committed extract of the orchestrator journal, computes every figure and
 predicate with `merge_lane_canary`, and writes a markdown readout to --out.
 
 Usage:
-    merge_lane_canary_readout.py --window <iso>..<iso> --journal-extract PATH --out PATH
+    merge_lane_canary_readout.py --window SPEC --journal-extract PATH --out PATH
         [--project-root ROOT] [--git-root ROOT] [--laptop-host laptop] [--local-host local]
+
+SPEC is the shared grammar scripts/_report_stats.py::WINDOW_GRAMMAR; the dated
+<iso>..<iso> form is the one that reproduces a readout on a re-run.
 
 STRICTLY READ-ONLY: runs.db is opened through a ``mode=ro`` URI, git is only
 read, and --out is the one file written.
@@ -34,8 +37,10 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _checkout as _checkout
 import merge_lane_canary as canary
 import merge_lane_throughput as mlt
+from _report_stats import WINDOW_GRAMMAR, parse_window
 from merge_lane_canary import Event
 from shared.project_layout import runs_db
 
@@ -576,7 +581,10 @@ def render_refusal(missing: Sequence[str], lo: datetime, hi: datetime) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument('--window', required=True, help='<iso>..<iso>, half-open')
+    parser.add_argument(
+        '--window', required=True, metavar='SPEC',
+        help=f'{WINDOW_GRAMMAR}, half-open; <iso>..<iso> reproduces a readout',
+    )
     parser.add_argument('--project-root', help="the project whose runs.db is read (default: this checkout's main)")
     parser.add_argument('--git-root', help="the checkout whose main reflog is read (default: the project root)")
     parser.add_argument('--journal-extract', required=True, type=Path)
@@ -594,7 +602,7 @@ def _fault(message: object) -> int:
 def main(argv: Sequence[str], now: datetime | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        lo, hi = mlt.parse_window(args.window, now or datetime.now(UTC))
+        lo, hi = parse_window(args.window, now or datetime.now(UTC))
     except argparse.ArgumentTypeError as exc:
         return _fault(exc)
     root = mlt.resolve_project_roots([args.project_root] if args.project_root else None)[0]

@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import INVOCATION_COST_FLOOR_USD, resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
@@ -109,7 +109,7 @@ async def _dispatch(
             cwd=workdir,
             model='opus',
             max_turns=1,
-            max_budget_usd=0.01,
+            max_budget_usd=INVOCATION_COST_FLOOR_USD,
             sandbox_modules=sandbox_modules,
             env_overrides=env_overrides,
         )

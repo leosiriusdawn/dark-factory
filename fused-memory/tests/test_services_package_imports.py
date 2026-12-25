@@ -54,8 +54,8 @@ _PACKAGE = SRC / 'fused_memory'
             id='journaled_ops',
         ),
         pytest.param(
-            'fused_memory.middleware.dead_letter_escalator',
-            _PACKAGE / 'middleware' / 'dead_letter_escalator.py',
+            'fused_memory.services.dead_letter_escalator',
+            _PACKAGE / 'services' / 'dead_letter_escalator.py',
             id='dead_letter_escalator',
         ),
     ],

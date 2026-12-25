@@ -634,8 +634,8 @@ wrong. Two mechanisms already depend on that: `is_stranded` hard-gates on `in-pr
 `_RECONCILE_SWEEP_STATUSES` (`harness.py:238`) excludes it.
 
 A third was claimed and does not hold up: `release_workflow` is said to "refuse to park" an
-infra-hold row, citing `escalation/tests/test_release_workflow.py:320` ("the status IS the hold").
-The production guard is `if cur == 'in-progress':` (`escalation/server.py:2678`), and the string
+infra-hold row, citing `orchestrator/tests/test_ops_tools.py::test_no_slot_non_in_progress_status_not_parked` ("the status IS the hold").
+The production guard is `if cur == 'in-progress':` (`orchestrator/src/orchestrator/mcp/ops_tools.py::register_ops_tools`), and the string
 `infra-hold` does not appear anywhere in that module — so the non-parking is **incidental** (an
 infra-hold row simply is not `in-progress`), not a deliberate refusal. The test docstring asserts an
 intent the code does not separately encode. Keep the conclusion, drop the third leg.

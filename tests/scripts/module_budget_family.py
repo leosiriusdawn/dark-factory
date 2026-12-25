@@ -1,4 +1,4 @@
-"""ONE canonical verify-budget derivation for the tests/scripts guard family, and a reader for it.
+"""The tests/scripts verify-budget guard family's reader of its ONE canonical derivation.
 
 Task 4320. Three guards in this directory hold the same (measurement, derived
 floor) contract for a module config's ``verify_command_timeout_secs``:
@@ -21,6 +21,13 @@ is filed as a follow-up instead of being claimed here". This module is the
 mechanism; ``test_module_verify_budgets.py::
 test_the_budget_family_derives_every_floor_from_one_canonical_expression`` is
 the guard that uses it.
+
+WHERE THE DERIVATION LIVES (task 6765). ``min_budget`` and
+``census_budget_floor`` are production policy, defined in
+``scripts/verify_budget_policy.py``, which the budget census imports too; so
+are the publisher and reader paths derived below. Publishers import
+``min_budget`` from there, and this module imports it only because
+``published_pairs`` evaluates their floors against it.
 
 THE NO-CROSS-IMPORT CONVENTION IS UNBROKEN, and it is worth stating precisely
 because the deleted docstrings stated it too broadly. The convention is that a
@@ -50,20 +57,27 @@ as authoritative.
 from __future__ import annotations
 
 import ast
-import math
 import pathlib
 from collections.abc import Iterable, Iterator
 from typing import Any, NamedTuple
 
+from verify_budget_policy import (
+    GATE_WORST_HOME,
+    PUBLISHER_WORST_NAME,
+    SIBLING_PUBLISHERS,
+    min_budget,
+)
+
 THIS_DIR = pathlib.Path(__file__).parent
+REPO_ROOT = THIS_DIR.parents[1]
 
 # The family members that PUBLISH a (measurement, derived floor) pair for a
 # module config prefix. Kept here rather than in the reading guard so that the
 # guard cannot quietly narrow the set it checks: shrinking coverage then means
 # editing the shared module every publisher already depends on.
-FAMILY_PUBLISHER_PATHS: tuple[pathlib.Path, ...] = (
-    THIS_DIR / 'test_tests_scripts_module_config.py',
-    THIS_DIR / 'test_scripts_module_config.py',
+# Derived from verify_budget_policy.SIBLING_PUBLISHERS, which the census routes on.
+FAMILY_PUBLISHER_PATHS: tuple[pathlib.Path, ...] = tuple(
+    REPO_ROOT / path for path in SIBLING_PUBLISHERS.values()
 )
 
 # The family member that READS those pairs and enforces the contract across all
@@ -81,127 +95,21 @@ FAMILY_PUBLISHER_PATHS: tuple[pathlib.Path, ...] = (
 # assertion (7) exists to close for ``MEASURED_BY_SIBLING_GUARD``, and an
 # unused constant making a strong claim is precisely the authoritative-but-
 # untrue text this family removes rather than writes.
-FAMILY_READER_PATH = THIS_DIR / 'test_module_verify_budgets.py'
+FAMILY_READER_PATH = REPO_ROOT / GATE_WORST_HOME.path
 
 # The module-level names a publisher must bind. Spelled once, as constants, so
 # the reader below and any future publisher agree on them by construction.
 PREFIX_NAME = 'MODULE_PREFIX'
-WORST_NAME = 'MEASURED_SUITE_WORST_SECS'
+WORST_NAME = PUBLISHER_WORST_NAME
 FLOOR_NAME = 'MIN_MODULE_BUDGET_SECS'
 
-# THIS module and THE name a publisher must import from it. Spelled as
-# constants for the same reason as the three above: the shadow check below
-# compares a publisher's import against them, so a rename of this module or of
-# its one exported function cannot leave the check silently looking for a name
-# nothing binds any more.
-HELPER_MODULE_NAME = 'module_budget_family'
+# The module that owns the derivation and THE name a publisher must import
+# from it. Spelled as constants for the same reason as the three above: the
+# shadow check below compares a publisher's import against them, so a rename of
+# that module or of its function cannot leave the check silently looking for a
+# name nothing binds any more.
+HELPER_MODULE_NAME = 'verify_budget_policy'
 HELPER_NAME = 'min_budget'
-
-
-def min_budget(worst: float) -> int:
-    """~2x the worst measured run, rounded DOWN to the nearest 100s.
-
-    THE canonical derivation for this family. Every member's
-    ``MIN_MODULE_BUDGET_SECS`` must be ``min_budget(MEASURED_SUITE_WORST_SECS)``
-    — not a re-spelling that happens to agree, and not a literal.
-
-    ORIGIN: the expression is task 3458's, written for
-    ``test_scripts_module_config.MIN_MODULE_BUDGET_SECS``. The copies this
-    module replaced each recorded that they reused it "verbatim so the guards
-    cannot silently drift in SHAPE" — the right goal, pursued by the one method
-    that cannot achieve it, since verbatim reuse by copying is exactly what
-    nothing can verify stayed verbatim. The goal is unchanged; it is now met by
-    there being one expression rather than three agreeing ones.
-
-    DERIVED FROM THE MEASUREMENT RATHER THAN HAND-SET BESIDE IT, because that
-    exact pair has already rotted once undetected. ``test_tests_scripts_module_
-    config.py`` held a HAND-SET ``MIN_MODULE_BUDGET_SECS = 300`` against a
-    ``MEASURED_SUITE_WORST_SECS = 127.0`` figure while
-    ``tests/scripts/orchestrator.yaml`` had since recorded a 233.50s worst run
-    of the VERBATIM command that module declares — so the yaml's own worst
-    figure was gated by NOTHING. Both sibling guards had NAMED the staleness in
-    prose, which is exactly what a comment can do and an assertion could not; a
-    REVIEWER caught it, which is not a mechanism. Task 3703 refreshed the
-    constant and made that one floor derived. The history is kept rather than
-    deleted because it is the REASON for the derivation: a reader who finds only
-    the rule learns nothing about why a hand-set floor is not an acceptable
-    substitute.
-
-    ONE IMPLEMENTATION IS THE POINT (task 4320). Task 3703 fixed the pair in ONE
-    file, and nothing enforced the same property for the rest of the family —
-    the two remaining members went on spelling the derivation for themselves,
-    one as a copied ``def _min_budget`` and one inlined. The guard that consumes
-    this function evaluates each publisher's floor expression in a namespace
-    holding only ``min_budget`` and the published worst, WITHOUT
-    ``__builtins__``, so a locally re-spelled derivation raises ``NameError``
-    there even when it computes the right number today. That is what promotes
-    "the family shares one expression" from a convention to a property.
-
-    TWO SUB-CLAIMS OF THE MOVED TEXT ARE DELIBERATELY NOT CARRIED OVER, because
-    they were already false when task 4320 moved it. ``test_module_verify_
-    budgets._min_budget``'s docstring said the tests/scripts sibling "now holds
-    ``MEASURED_SUITE_WORST_SECS = 233.50``" (task 4320 re-measured it to a
-    larger figure, and quoting any figure here would recreate the lockstep copy
-    ``MEASURED_BY_SIBLING_GUARD`` exists to refuse), and that its derivation
-    test "pins the shape with ``_min_budget(930.59) == 1800`` against the
-    sibling's published pair" (that test switched to SYNTHETIC cases during task
-    3703's own amendment pass, for exactly the same second-copy reason). Both
-    are recorded as corrected rather than silently dropped: a claim that reads
-    as authoritative and is not true is the defect this family exists to remove,
-    and text does not stop being subject to that rule by being relocated.
-
-    ROUNDS DOWN, AND DEGENERATES TO ZERO for cheap suites: ``min_budget(22.49)
-    == 0``, the case sampler was in until task 5280 re-measured its W (see
-    ``test_module_verify_budgets.py``), where a ``budget >= floor`` assertion
-    becomes VACUOUSLY true for any declared value.
-    Publishers whose suites sit above that regime pin it explicitly rather than
-    assuming it — see ``test_min_module_budget_is_derived_from_the_measured_
-    worst_run``'s non-degeneracy assertion.
-    """
-    return (int(2 * worst) // 100) * 100
-
-
-def census_budget_floor(worst: float) -> int:
-    """1.5x the census-measured worst run, rounded UP to the nearest 100s.
-
-    ORIGIN: ruling D17 (Leo, 2026-09-14), task 3353 scope D'. THE canonical
-    spelling of that derivation — the budget census
-    (``scripts/verify_budget_census.py``) imports this rather than re-spelling
-    ``1.5 * max``, so the report an operator runs and the gate that holds a
-    budget up cannot drift apart.
-
-    WHY 1.5 AND NOT ``min_budget``'s 2. D17 rejected the 2x multiple for the
-    orchestrator module specifically: against a still-growing unsharded suite,
-    2x a worst run is a moving target that ratchets the budget upward every
-    time the suite gets slower, so the floor chases the regression instead of
-    bounding it. The replacement is a tighter multiple over a SHORTER,
-    REGIME-SCOPED window — a different trade, not a weakening. The 2x-over-
-    all-time form buys more headroom from a figure that may be a year old and
-    from a configuration that no longer exists; this buys less headroom from a
-    dated distribution under the PREVAILING config. Which is stronger depends
-    on which failure you are guarding against, and D17 names the one that
-    matters here: a budget in the band where green runs already land.
-
-    WHY IT ROUNDS UP WHERE ``min_budget`` ROUNDS DOWN. This floor is derived
-    from a measured TAIL, and truncating it would put the floor BELOW the very
-    run it was derived from — e.g. a 4667s worst would truncate to 7000 when
-    1.5x is 7000.5. ``min_budget`` rounds down because it is an "at least
-    roughly 2x" sanity check whose slack absorbs the truncation; there is no
-    slack here by construction. ``census_budget_floor(w) > w`` for every
-    positive w, which ``min_budget`` does not guarantee (it degenerates to 0
-    below 50s).
-
-    DELIBERATELY NOT ADDED to ``HELPER_NAME`` or the canonical-expression
-    guard's evaluation namespace. That namespace holds only ``min_budget`` and
-    the published worst, without ``__builtins__``, precisely so a re-spelled
-    derivation raises ``NameError`` there. Putting a SECOND callable in it
-    would let a publisher's ``MIN_MODULE_BUDGET_SECS`` silently switch
-    derivations and still evaluate green — the exact drift that namespace
-    exists to catch. This function has one consumer pair (the census report and
-    ``test_module_verify_budgets``' excepted branch) and is imported by name at
-    both.
-    """
-    return math.ceil(1.5 * worst / 100) * 100
 
 
 class PublishedPair(NamedTuple):
@@ -320,7 +228,7 @@ def _non_canonical_min_budget_binding(tree: ast.Module) -> str | None:
     a DIFFERENT name impossible; without this one, re-spelling it under the
     SAME name was free.
 
-    CANONICAL means ``from module_budget_family import min_budget`` — the
+    CANONICAL means ``from verify_budget_policy import min_budget`` — the
     module and the name spelled exactly, with no ``as`` clause (importing
     something else AS ``min_budget`` binds the name to a different object).
     Repeating that import is harmless and is not flagged; anything else that
@@ -425,7 +333,7 @@ def published_pairs(
     while that module's own floor was whatever the shadow returned. The
     namespace closes re-spellings under a DIFFERENT name;
     ``_non_canonical_min_budget_binding`` closes re-spellings under the SAME
-    name, by requiring the name to come from ``from module_budget_family import
+    name, by requiring the name to come from ``from verify_budget_policy import
     min_budget`` and to be rebound nowhere in module scope. Neither half
     subsumes the other, and the guard reports both through ``error``.
 

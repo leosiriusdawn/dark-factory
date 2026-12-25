@@ -61,16 +61,21 @@ logger = logging.getLogger('orchestrator.merge_lane')
 #   REIFY_GUI_RETRY_SPECS         SPACE-delimited {failed gui spec files}.
 #
 #     SPACE, not comma — reify WORD-SPLITS both values:
-#       verify.sh:2579  _mk_ra_toks=(${REIFY_RUN_ALL_MEMBER_SUBSET})
-#       verify.sh:2141  for _gui_retry_tok in $_gui_retry_specs
-#     and the gui shell-safety allowlist is [A-Za-z0-9._/ -], which EXCLUDES
-#     ','.  A comma-joined gui value is therefore rejected wholesale (loud full
-#     fallback, :2156) and a comma-joined run_all value collapses into one
-#     unmatchable token.
+#       run_all  tests/infra/run_all.sh builds its ``_ra_member_subset`` set
+#                from the unquoted ``${REIFY_RUN_ALL_MEMBER_SUBSET:-}``
+#                (tests/infra/run_all.sh::_ra_in_member_subset);
+#       gui      scripts/reify_verify/build.py::VitestArm.command hands the
+#                specs raw to scripts/gui-vitest-run.sh, word-split under bash -c;
+#     and the gui shell-safety allowlist, build.py::VITEST_SPEC_CHARS
+#     ([A-Za-z0-9._/ -], enforced by VitestArm.of, which also refuses a token
+#     beginning with '-'), EXCLUDES ','.  A comma-joined gui value is therefore
+#     rejected wholesale (loud full fallback, build.py::GUI_SPECS_REJECTED) and
+#     a comma-joined run_all value collapses into one unmatchable token.
 #
 #     An EMPTY value is the deliberate SAFE fallback meaning "run this suite in
-#     FULL", never "run nothing": verify.sh:2545 and :2127 both gate the subset
-#     on the value being non-empty.
+#     FULL", never "run nothing": run_all.sh's member-subset branch engages only
+#     on a non-empty set, and VitestArm.command runs the bare gui-vitest-run.sh,
+#     the full gui suite, when the specs are empty.
 #   REIFY_VERIFY_RETRY_TREE_OID   the attempt-0-pinned content-tree OID, taken
 #                                 from reify's own ``git rev-parse HEAD:`` stamp
 #                                 in target/reify-verify-attempt.json and
@@ -89,8 +94,9 @@ logger = logging.getLogger('orchestrator.merge_lane')
 _RETRY_FILTER_SUBDIR = '.reify-verify-retry'
 
 # DF-side MIRROR of reify's REIFY_VERIFY_RETRY_MAX_SUBSET storm-escape ceiling
-# (verify.sh:1703, default 5000).  reify refuses to narrow a profile whose
-# subset reaches it and runs that profile in FULL — so a subset at or above the
+# (scripts/reify_verify/knobs.py::RETRY_MAX_SUBSET, default 5000, enforced in
+# scripts/reify_verify/retry.py::subset).  reify refuses to narrow a profile
+# whose subset exceeds it and runs that profile in FULL — so a subset above the
 # ceiling is not a narrowed retry, and DF must not charge it to the larger
 # narrowed budget.  Mirrored (not read from reify) because this is a DF-side
 # COST decision; a drift in reify's default only makes DF conservative.
@@ -104,12 +110,12 @@ def _materially_narrows(planned: Sequence[str], subset: Sequence[str]) -> bool:
     reify run the profile in FULL:
 
     * **empty** — reify's per-profile "retry refused: no subset" fallback fires
-      (``verify.sh:1698``);
+      (``scripts/reify_verify/retry.py::subset``);
     * **the whole plan** — reachable whenever attempt-0 reds before any test
       line is emitted (compile-gate red, ``env_transient``,
       ``semaphore_timeout``): ``parse_per_test_results`` returns ``{}``, so
       every planned test is ``'not-started'``;
-    * **at/over the ceiling** — reify rejects it wholesale
+    * **over the ceiling** — reify rejects it wholesale
       (:data:`_REIFY_VERIFY_RETRY_MAX_SUBSET`).
 
     Each is SAFE (the retry runs everything), but calling any of them
@@ -230,7 +236,7 @@ async def assemble_retry_verify_env(
     corroboration, not a match) fails safe: log a WARNING and return None so the
     caller leaves the spec untouched and the existing ``_reverify_rebased_tree``
     (M4) route runs a FULL re-verify.  reify then independently re-checks the
-    same pin from its own side (verify.sh's ``_RETRY_SUBSET_ELIGIBLE`` guard), so
+    same pin from its own side (``scripts/reify_verify/retry.py::eligibility``), so
     the tree is corroborated on both sides of the seam.
 
     On a match, builds the per-profile {did-not-pass} nextest subsets via
@@ -327,10 +333,12 @@ async def assemble_retry_verify_env(
 
 # reify's attempt-0 sidecar — the REAL one, relative to the worktree root.
 #
-# Producer: reify ``scripts/verify.sh`` ``add_test_passes()``, which stamps it as
-# its FIRST plan line so the pin survives a RED psi-gate / compile-gate / nextest
-# pole (reify task 5548).  ``verify.sh:738`` defines the path as
-# ``_ATTEMPT_SIDECAR_PATH="${REIFY_VERIFY_ATTEMPT_SIDECAR:-target/reify-verify-attempt.json}"``.
+# Producer: reify's attempt-stamp step (``scripts/reify_verify/plan.py::AttemptStamp``),
+# which ``scripts/reify_verify/testregion.py::steps`` emits FIRST in the test
+# region, ahead of the psi and compile gates, so the pin survives a RED psi-gate /
+# compile-gate / nextest pole (reify task 5548); ``render.py::_attempt_stamp``
+# renders it as a printf.  The path defaults to ``target/reify-verify-attempt.json``
+# (``scripts/reify_verify/knobs.py::ATTEMPT_SIDECAR``).
 #
 # Schema (exactly three keys; see tests/fixtures/reify_verify_retry/ for the
 # verbatim captured bytes and PROVENANCE.md)::
@@ -353,9 +361,11 @@ _REIFY_ATTEMPT_SIDECAR_RELPATH = 'target/reify-verify-attempt.json'
 # A `profiles` value naming anything outside this set aborts to a full verify:
 # there is no REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE_<X> key for a third
 # profile, so DF could not satisfy reify's "a filter file for EVERY profile
-# named in `profiles`, or fall back to a full verify" obligation
-# (verify.sh:219-230), and silently ignoring it would narrow a profile whose
-# attempt-0 pass never ran.
+# named in `profiles`, or fall back to a full verify" obligation, and silently
+# ignoring it would narrow a profile whose attempt-0 pass never ran: reify's
+# scripts/reify_verify/retry.py::subset falls back to the base
+# REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE for a profile whose own filter-file
+# knob is unset, and cannot tell "passed" from "never ran".
 _KNOWN_REIFY_PROFILES = frozenset({'debug', 'release'})
 
 
@@ -393,7 +403,7 @@ def _load_reify_attempt_sidecar(merge_wt: Path) -> _ReifyAttemptSidecar | None:
         raw = path.read_text()
     except OSError:
         # An absent sidecar is an ordinary outcome (non-reify project, or a
-        # verify that died before add_test_passes) — no warning, just full.
+        # verify that died before its attempt-stamp step ran) — no warning, just full.
         return None
     try:
         data = json.loads(raw)
@@ -668,10 +678,13 @@ async def build_attempt0_payload(
     single blended blob across BOTH nextest passes, and the verdict key
     (``"<binary-id> <test-name>"``) does not carry the profile.  So a ``pass``
     observed in profile 1 is INDISTINGUISHABLE from a test that never ran in
-    profile 2.  ``verify.sh:219-230`` makes "never narrow a profile that never
-    ran" DF's seam obligation.  Therefore **only the FIRST profile named in the
-    sidecar is narrowed**; every later profile gets an empty subset, which reify
-    turns into its loud per-profile "retry refused: no subset" FULL fallback.
+    profile 2.  reify cannot tell either: ``scripts/reify_verify/retry.py::subset``
+    narrows any profile handed a non-empty filter file (falling back to the base
+    file when the profile's own knob is unset), which makes "never narrow a
+    profile that never ran" DF's seam obligation.  Therefore **only the FIRST
+    profile named in the sidecar is narrowed**; every later profile gets an
+    empty subset, which reify turns into its loud per-profile "retry refused:
+    no subset" FULL fallback.
 
     Under fail-fast the red lands in the first (debug) pass, which is where the
     savings are, so the capability still fires meaningfully.
@@ -758,7 +771,8 @@ async def build_attempt0_payload(
         run_all_members=select_failed_run_all_members(verify.test_output, verify.run_all_failed_members),
         # Deliberately empty (task 3059): no real reify gui failure log was
         # available to pin a fixture to, and authoring one from prose is the
-        # drift class this leaf corrects.  verify.sh:2127-2158 treats an empty
+        # drift class this leaf corrects.  reify's
+        # scripts/reify_verify/build.py::VitestArm.command treats an empty
         # value as "run the FULL gui suite" — unambiguously safe.
         gui_specs=[],
     )

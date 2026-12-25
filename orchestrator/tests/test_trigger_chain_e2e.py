@@ -527,7 +527,11 @@ class TestSupersede:
     ) -> None:
         chain = await rig.file_final_chain(RUN)
         await rig.call_ok(
-            'set_task_status', id=chain.completion_id, status='cancelled', project_root=str(rig.root)
+            'set_task_status',
+            id=chain.completion_id,
+            status='cancelled',
+            project_root=str(rig.root),
+            children={chain.human_id: {'action': 'keep'}},
         )
 
         assignment, _ = await rig.dispatch()

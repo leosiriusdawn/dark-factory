@@ -107,7 +107,7 @@ async def sweep_zot_duplicate(
     task_id: str,
     title: str,
     description: str,
-    files_to_modify: list[str],
+    files: list[str],
     read_statuses: Callable[[list[str]], Awaitable[Mapping[str, str]]],
     threshold: float,
     limit: int,
@@ -119,7 +119,7 @@ async def sweep_zot_duplicate(
     and nothing flaggable was found; any read failure propagates.
     """
     hits = await curator.search_corpus(
-        embedding_text(title, description, files_to_modify, subject=task_id),
+        embedding_text(title, description, files, subject=task_id),
         project_id,
         limit=limit,
         score_threshold=threshold,

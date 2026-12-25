@@ -156,7 +156,7 @@ def stub_stage_runs(
     """Replace ``run`` on every pipeline stage class with *fake_run* until test teardown.
 
     *fake_run* has the signature
-    ``(self, events, watermark, prior_reports, run_id, model=None)``.
+    ``(self, events, watermark, prior_reports, run)``.
     """
     for stage_class in _PIPELINE_STAGE_CLASSES:
         monkeypatch.setattr(stage_class, 'run', fake_run)

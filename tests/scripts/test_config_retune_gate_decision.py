@@ -91,7 +91,7 @@ def test_every_discovered_module_config_is_reachable_at_the_operational_lock_dep
     """
     discovered = discover_module_configs()
     assert discovered, (
-        'config._discover_module_configs found no module configs, so this guard '
+        'config.discover_module_configs found no module configs, so this guard '
         'would pass vacuously.'
     )
 

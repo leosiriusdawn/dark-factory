@@ -14,6 +14,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, TypeVar
 
+from shared.project_layout import offline_lane_dir
 from shared.safe_io import atomic_write_text
 
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key
@@ -85,7 +86,7 @@ def records_root(project_root: str | Path | None) -> Path:
             fallback,
         )
         return fallback
-    return Path(project_root, 'data', 'orchestrator', 'offline-lane')
+    return offline_lane_dir(project_root)
 
 
 def pass_id_for(started_at: datetime, head: str) -> str:

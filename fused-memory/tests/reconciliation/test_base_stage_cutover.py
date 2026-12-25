@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -16,15 +17,23 @@ from fused_memory.models.reconciliation import (
     RunType,
     StageAgentOutcome,
     StageId,
+    StageReport,
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.harness_fixtures import make_harness, open_journal
-from reconciliation.stage_builders import build_stage, run_stage
+from reconciliation.harness_fixtures import (
+    make_harness,
+    make_harness_config,
+    open_harness,
+    open_journal,
+    stub_stage_runs,
+)
+from reconciliation.stage_builders import PinnedStages, build_stage, run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -41,8 +50,8 @@ class _StubStage(BaseStage):
     def get_report_schema(self) -> dict:
         return STAGE_REPORT_SCHEMA
 
-    async def assemble_payload(self, events, watermark, prior_reports) -> str:
-        return 'test payload'
+    async def assemble_payload(self, events, watermark, prior_reports, run) -> PayloadResult[Any]:
+        return PayloadResult(text='test payload', stats={})
 
 
 def _make_stage(
@@ -350,43 +359,46 @@ class TestAgentOutcomeStamped:
 class TestHarnessForwardsReconState:
     """ReconciliationHarness must accept recon_report_state and forward it to all stages."""
 
-    def _make_harness(self, state):
-        from fused_memory.config.schema import FusedMemoryConfig
+    @staticmethod
+    async def _built_stages(tmp_path, monkeypatch, state):
+        """The stages a real full cycle builds for a harness given *state*."""
 
-        harness = make_harness(
-            journal=AsyncMock(),
-            event_buffer=MagicMock(),
-            memory_service=AsyncMock(),
-            taskmaster=None,
-            config=FusedMemoryConfig(),
+        async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
+            now = datetime.now(UTC)
+            return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
+
+        stub_stage_runs(monkeypatch, fake_run)
+        stages = PinnedStages()
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
+        async with open_harness(
+            tmp_path,
+            taskmaster=taskmaster,
+            config=make_harness_config(judge_enabled=False),
+            known_projects={'test_project': '/tmp/test'},
             recon_report_state=state,
-        )
-        # Task 2146 β: the harness no longer pre-builds a long-lived `self.stages`
-        # list at construction — every cycle builds fresh stages via
-        # `_make_stages(scope)`. Build one here and stash it so this fixture's
-        # callers keep their `harness.stages[N]` access pattern.
-        harness.stages = harness._make_stages(
-            ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test'))
-        )
-        return harness
+            stage_factory=stages,
+        ) as harness:
+            await harness.run_full_cycle('test_project', 'test-trigger')
+        return stages.builds[0].stages
 
-    def test_stages_receive_recon_report_state(self):
-        """All three stages get _recon_report_state set to the injected state object."""
+    @pytest.mark.asyncio
+    async def test_stages_receive_recon_report_state(self, tmp_path, monkeypatch):
+        """All three stages are built with the injected state object in their recon-report endpoint."""
         state = _FakeReconState()
-        harness = self._make_harness(state)
-        for stage in harness.stages:
-            assert stage._recon_report_state is state, (
-                f'Stage {stage.stage_id} must have _recon_report_state set'
+        for stage in await self._built_stages(tmp_path, monkeypatch, state):
+            assert stage.collaborators.recon_report.state is state, (
+                f'Stage {stage.stage_id} must carry the injected recon-report state'
             )
 
-    def test_stages_receive_recon_report_port_from_config(self):
-        """All three stages get _recon_report_port from config.server.recon_report_port."""
+    @pytest.mark.asyncio
+    async def test_stages_receive_recon_report_port_from_config(self, tmp_path, monkeypatch):
+        """All three stages get their recon-report port from config.server.recon_report_port."""
         state = _FakeReconState()
-        harness = self._make_harness(state)
         # Default ServerConfig has recon_report_port=8003
-        for stage in harness.stages:
-            assert stage._recon_report_port == 8003, (
-                f'Stage {stage.stage_id} must have _recon_report_port=8003 from config'
+        for stage in await self._built_stages(tmp_path, monkeypatch, state):
+            assert stage.collaborators.recon_report.port == 8003, (
+                f'Stage {stage.stage_id} must have recon-report port 8003 from config'
             )
 
 

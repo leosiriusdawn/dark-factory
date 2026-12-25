@@ -55,6 +55,7 @@ from .architect_eval import (
 from .cell_run_limit import CellRunLimit, WallClockLimit
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import (
+    CANDIDATE_ENDPOINT_PRICES,
     EVAL_CONFIGS,
     JUDGE_OFAT_IMPLEMENTER_PIN,
     EvalConfig,
@@ -213,6 +214,25 @@ def _cell_routing(
         'rules': _without_rule_models(routing.rules),
         'per_model_daily_ceiling_usd': {},
     })
+
+
+def _seeds_candidate_prices(config: EvalConfig, architect_config: EvalConfig | None) -> bool:
+    """Whether the cell's ``config.prices`` gets ``claude_endpoint_price_table()``.
+
+    Two reasons, one per clause. A PROXIED endpoint is seeded because its CLI
+    cost figure is untrusted: ``is_proxied_endpoint`` is also the
+    ``cli_cost_untrusted`` flag every ``resolve_cost_usd`` caller passes, so
+    seed and flag cannot disagree. A PRICED candidate is seeded even unproxied
+    (a vendor harness on its own plan, e.g. Gemini 4 Neon through agy, whose
+    CLI reports no dollars): ``resolve_cost_usd`` prefers a listed price
+    whatever the flag says, so the seed alone decides its cost source and the
+    flag stays the proxy signal alone.
+    """
+    legs = [leg for leg in (config, architect_config) if leg is not None]
+    return any(
+        is_proxied_endpoint(leg.env_overrides) or leg.model in CANDIDATE_ENDPOINT_PRICES
+        for leg in legs
+    )
 
 
 def build_eval_orch_config(
@@ -412,12 +432,16 @@ def build_eval_orch_config(
     # figure must never disagree. Without this, an operator who forgets to seed
     # prices manually silently gets cost_source='unpriced_proxy' (there's
     # already a loud WARNING on that fallback, so this is convenience
-    # hardening, not a silent-fail fix). Merge, not replace: profiled.prices
-    # (the base/manually-seeded table) wins on conflict, mirroring
-    # claude_endpoint_price_table()'s own default-table-then-candidate-table
-    # override order. An architect candidate's env reaches its architect
-    # through role_env_overrides, so a proxied architect seeds the table too.
-    if is_proxied_endpoint(config.env_overrides) or is_proxied_endpoint(architect_env):
+    # hardening, not a silent-fail fix). Task 14533: a candidate whose model
+    # has a CANDIDATE_ENDPOINT_PRICES row seeds too, proxied or not, or an
+    # unproxied vendor harness (agy) would price at FALLBACK_PRICE; see
+    # _seeds_candidate_prices for why the trust flag is unaffected. Merge, not
+    # replace: profiled.prices (the base/manually-seeded table) wins on
+    # conflict, mirroring claude_endpoint_price_table()'s own
+    # default-table-then-candidate-table override order. An architect
+    # candidate's env reaches its architect through role_env_overrides, so a
+    # proxied or priced architect seeds the table too.
+    if _seeds_candidate_prices(config, architect_config):
         seeded_prices = {
             model: PriceEntry(**rates)
             for model, rates in claude_endpoint_price_table().items()
@@ -560,9 +584,13 @@ async def run_architect_eval(
     ``invoke_architect`` → ``read_reference_diff`` → ``classify_attempt`` →
     ``judge_plan`` (only when judged) → ``assemble_metrics``, over *deps*
     (production defaults, persisting into *store*, or
-    :meth:`ResultStore.packaged` when neither is given). Rationale:
-    docs/plan-scoring-and-judge.md, "The architect cell: invoke, classify,
-    assemble (task 6737)".
+    :meth:`ResultStore.packaged` when neither is given). The cell's one
+    usage gate (*usage_gate*, or one built from *deps*' factory and torn
+    down here) spans the architect and the plan judge, so both ride it.
+    Building it is outside the architect call's harness-error handling, so
+    a ``deps.gate_factory`` that raises propagates and persists no cell.
+    Rationale: docs/plan-scoring-and-judge.md, "The architect cell: invoke,
+    classify, assemble (task 6737)".
 
     The cell's config is built once, by *profile*'s builder (``None``: the
     corpus profile), before a worktree is cut, so a builder's refusal stops
@@ -586,18 +614,21 @@ async def run_architect_eval(
     label = cell_label(task, config)
     logger.info(f'Starting architect eval: {label} (trial {trial})')
     start_ms = int(time.monotonic() * 1000)
-    attempt = await invoke_architect(
-        task, config, deps,
-        build_orch_config=lambda: orch_config,
-        usage_gate=usage_gate,
-        timeout_minutes=timeout_minutes,
-    )
-    reference_diff = await read_reference_diff(task, deps)
-    scoring = classify_attempt(attempt)
-    judgement = (
-        await judge_plan(attempt.plan, reference_diff, task, deps)
-        if scoring is PlanScoring.JUDGE else None
-    )
+    async with owned_usage_gate(
+        usage_gate, orch_config, factory=deps.gate_factory, label=label,
+    ) as gate:
+        attempt = await invoke_architect(
+            task, config, deps,
+            build_orch_config=lambda: orch_config,
+            usage_gate=gate,
+            timeout_minutes=timeout_minutes,
+        )
+        reference_diff = await read_reference_diff(task, deps)
+        scoring = classify_attempt(attempt)
+        judgement = (
+            await judge_plan(attempt.plan, reference_diff, task, deps, usage_gate=gate)
+            if scoring is PlanScoring.JUDGE else None
+        )
     metrics = assemble_metrics(attempt, scoring, judgement)
     wall_clock_ms = int(time.monotonic() * 1000) - start_ms
     result = EvalResult(
@@ -813,6 +844,7 @@ def _cell_workflow(
         briefing=briefing,
         mcp=eval_mcp_lifecycle(orch_config),
         initial_plan=initial_plan,
+        initial_plan_origin='injected',
         usage_gate=usage_gate,
         escalation_queue=writers.escalation_queue,
         steward_factory=writers.steward_factory,
@@ -1667,7 +1699,9 @@ class _EvalMcpStub:
     def __init__(self, url: str):
         self.url = url
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {}
 
 

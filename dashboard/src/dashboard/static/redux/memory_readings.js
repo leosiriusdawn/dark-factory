@@ -1,7 +1,10 @@
 // memory_readings.js — the ONE client reader of the two memory payloads, read
 // by MemoryTab, the Overview and the topbar alike so they cannot disagree:
-//   - the write queue, served by /memory as one Datum
+//   - the write queue, served by /memory as one Datum whose value names the
+//     fused-memory paths that failed before the answering one
 //     (dashboard/src/dashboard/data/memory.py::write_queue_datum);
+//   - the Graphiti and Mem0 store totals, served by /memory as Datums
+//     (dashboard/src/dashboard/data/memory.py::store_total_datum);
 //   - the plan route's cap latch, served by /memory as one Datum
 //     (data/memory.py::plan_route_datum);
 //   - the window's memory operations, served by /memory-graphs as MEMORY_OPS
@@ -73,12 +76,20 @@ function queueCountsText(counts) {
   );
 }
 
+// '' when no path failed, or when the value predates failed_paths.
+function failedPathsText(value) {
+  const failed = value.failed_paths;
+  return Array.isArray(failed) && failed.length > 0 ? 'failed path: ' + failed.join(', ') : '';
+}
+
 function queueHint(queue) {
   if (viewOfMemoryDatum(queue).isHole) return null;
   const parked = servedQueueCount(queue.value, 'parked');
   const oldest = queue.value.oldest_pending_age_seconds;
   const age = oldest === null || oldest === undefined ? 'idle' : oldest + 's oldest';
-  return parked > 0 ? parked + ' parked · ' + age : age;
+  const hint = parked > 0 ? parked + ' parked · ' + age : age;
+  const failed = failedPathsText(queue.value);
+  return failed ? hint + ' · ' + failed : hint;
 }
 
 // Red is a MEASURED fault: a write waiting on a human. Amber is anything short
@@ -94,6 +105,26 @@ function queueHealth(queue) {
       pending > 5 || retry > 0
     ),
   };
+}
+
+// ── The store totals ──
+
+function servedStoreTotal(data, store, countKey) {
+  const served = (((data.MEMORY_STATUS || {})[store]) || {})[countKey];
+  return servedMemoryDatum(
+    served,
+    MEMORY_ENDPOINT,
+    'the /memory payload has no ' + store + '.' + countKey + ' Datum',
+    memoryReceipts(data),
+  );
+}
+
+function graphitiNodes(data) {
+  return servedStoreTotal(data, 'graphiti', 'node_count');
+}
+
+function mem0Memories(data) {
+  return servedStoreTotal(data, 'mem0', 'memory_count');
 }
 
 // ── The plan route's cap latch ──
@@ -222,6 +253,8 @@ const MEMORY_READINGS_API = {
   queueCountsText,
   queueHint,
   queueHealth,
+  graphitiNodes,
+  mem0Memories,
   planRoute,
   planRouteText,
   planRouteHealth,

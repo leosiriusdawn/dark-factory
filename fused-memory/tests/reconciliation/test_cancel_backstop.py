@@ -42,6 +42,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.project_layout import escalation_queue_dir
+from shared.task_transitions import ActorClass
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import ProjectRoot
@@ -153,7 +154,7 @@ async def _bypass_cancel(stack: Stack, parent: str, superseded_by: Collection[st
             metadata=json.dumps({'superseded_by': [int(task) for task in superseded_by]}),
             metadata_mode='merge',
         )
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
 
 
 async def _statuses(stack: Stack, *tasks: str) -> dict[str, str]:
@@ -478,11 +479,12 @@ async def test_a_failed_block_stamp_keeps_the_status_flip_and_says_so(
     unstamped = await stack.read(family.dependent)
     assert (unstamped['status'], _block_stamp(unstamped)) == ('blocked', {})
     by_task = {action['task_id']: action for action in _of_type(result, 'descendant_blocked')}
-    assert by_task[family.dependent]['metadata_stamp'] == 'failed'
+    # update_task answers a raising backend write as a refusal dict (task 9195).
+    assert by_task[family.dependent]['metadata_stamp'] == 'rejected'
     assert 'metadata_stamp' not in by_task[family.both]
     [skipped] = await _journal_details(reconciler, stack, 'skip', 'taskmaster', 'update_task')
     assert (skipped['type'], skipped['task_id']) == ('block_metadata_stamp', family.dependent)
-    assert 'injected update_task failure' in skipped['error']
+    assert skipped['error'] == 'RuntimeError'
 
 
 # Row 35: a co_cancelled child whose own cancel did not land is residue, and says so.
@@ -800,7 +802,7 @@ async def test_a_candidate_cancelled_before_the_re_read_is_skipped_as_settled(
     parent, child = await _parent_with_one_dependent(stack)
 
     async def cancel_child() -> None:
-        await stack.backend.set_task_status(child, 'cancelled', stack.root)
+        await stack.backend.set_task_status(child, 'cancelled', stack.root, actor=ActorClass.HUMAN)
 
     swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, cancel_child), parent)
 
@@ -857,7 +859,9 @@ async def test_a_parent_reopened_before_the_re_read_stops_the_block_route_and_th
     parent, child = await _parent_with_one_dependent(stack)
 
     async def reopen_parent() -> None:
-        await stack.backend.set_task_status(parent, 'pending', stack.root)
+        await stack.backend.set_task_status(
+            parent, 'pending', stack.root, actor=ActorClass.HUMAN, reopen_reason='reopened mid-sweep',
+        )
 
     swept = await _sweep(stack, tmp_path, _BeforeReread(stack.interceptor, reopen_parent), parent)
 

@@ -2182,12 +2182,12 @@ class TestOpenGraphiti:
     """
 
     @pytest.mark.asyncio
-    async def test_dry_run_builds_lean_graphiti_backend_with_skip_maintenance(
+    async def test_dry_run_builds_a_lean_graphiti_backend(
         self, mock_config, monkeypatch,
     ):
         """Dry-run (args.apply=False): construct a lean GraphitiBackend,
-        await its initialize(skip_maintenance=True), and never construct a
-        full MemoryService. The backend itself is yielded, and closed when
+        await its bare initialize(), and never construct a full
+        MemoryService. The backend itself is yielded, and closed when
         the block exits."""
         backend_instance = AsyncMock()
         backend_cls = MagicMock(return_value=backend_instance)
@@ -2204,7 +2204,7 @@ class TestOpenGraphiti:
 
         async with _mod.open_graphiti(args, config) as result:
             backend_cls.assert_called_once_with(config)
-            backend_instance.initialize.assert_awaited_once_with(skip_maintenance=True)
+            backend_instance.initialize.assert_awaited_once_with()
             memory_service_cls.assert_not_called()
             assert result is backend_instance
             assert backend_instance.close.await_count == 0
@@ -2246,13 +2246,12 @@ class TestOpenGraphiti:
             assert result is graphiti
 
     @pytest.mark.asyncio
-    async def test_apply_opens_the_full_memory_service_without_skip(
+    async def test_apply_opens_the_full_memory_service(
         self, mock_config, monkeypatch, stub_maintenance_backends,
     ):
         """--apply (args.apply=True): the store factory constructs the full
-        MemoryService and awaits its initialize() with no skip_maintenance
-        override (the real MemoryService.initialize() takes no arguments at
-        all), and closes it on exit."""
+        MemoryService and awaits its initialize() with no arguments, and
+        closes it on exit."""
         graphiti_cls, _ = stub_maintenance_backends
         memory_instance = AsyncMock()
         memory_service_cls = MagicMock(return_value=memory_instance)

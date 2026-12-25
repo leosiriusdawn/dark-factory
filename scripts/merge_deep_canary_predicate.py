@@ -11,16 +11,21 @@ Usage:
         [--now EPOCH_SECS]
 
 STORES. Each ``--runs-db`` names one orchestrator runs.db, the append-only
-sqlite event store. Every store is opened read-only (a ``mode=ro`` URI) and
+sqlite event store. Every store is read through shared.runs_read
+(shared/src/shared/runs_read/query.py::read_runs_db opens it read-only), and
 nothing is written or migrated. Every leg pools across the stores, and each
 store also gets its own ``store <path>: n_deep=<k>`` line. A store named twice
-(by resolved path) is refused: it would double every count.
+(by resolved path) is refused: it would double every count. A row no producer
+could have written (a payload that is not a JSON object, a timestamp that is
+not ISO-8601) is an infra fault naming ``events row <id>``, never a verdict.
 
 WINDOW. Rows count when ``now - N days < timestamp <= now``. ``--now`` is the
 reference instant in epoch seconds and defaults to the current time, so a
-``--now`` re-run reproduces a gate's verdict. The bounds are rendered in
-EventStore.emit's own UTC ISO-8601 layout, so the lexical comparison against
-events.timestamp is exact.
+``--now`` re-run reproduces a gate's verdict. The read model's window is
+half-open, ``since <= timestamp < until``, with bounds in the producers' own
+spelling (shared/src/shared/runs_read/query.py::producer_timestamp). Producer
+stamps have microsecond resolution, so since = now - N days + 1us and
+until = now + 1us admit exactly the interval above.
 
 DEEP VERIFY. A merge_verify whose payload ``chain_items`` is an int >= 2: the
 verified tree carried two or more chained items.
@@ -100,9 +105,7 @@ EXIT CODES. The DeterministicRunner decides by exit code only:
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import sqlite3
 import sys
 import time
 import traceback
@@ -111,7 +114,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _checkout as _checkout
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, MalformedEventRow, events_of_types
+from shared.runs_read.query import Absent, Read, read_runs_db
+
 ITEM_ATTRIBUTION_HORIZON = timedelta(hours=6)
+
+_STAMP_RESOLUTION = datetime.resolution
+"""The producers' timestamp resolution: shifting a bound by it turns (lo, hi] into [lo + it, hi + it)."""
 
 
 def pct(xs: Sequence[float], q: float) -> float | None:
@@ -129,10 +140,12 @@ class PredicateFault(Exception):
 
 @dataclass(frozen=True)
 class Window:
+    """``as_of - days < timestamp <= as_of``, carried as the read model's half-open ``[since, until)``."""
+
     days: float
     as_of: datetime
-    lo: str
-    hi: str
+    since: datetime
+    until: datetime
 
 
 @dataclass(frozen=True)
@@ -244,11 +257,11 @@ def _window(raw_days: str, raw_now: str | None) -> Window:
     now_epoch = time.time() if raw_now is None else _finite('--now', raw_now)
     try:
         as_of = datetime.fromtimestamp(now_epoch, UTC)
-        lo = (as_of - timedelta(days=days)).isoformat(timespec='microseconds')
-        hi = as_of.isoformat(timespec='microseconds')
+        since = as_of - timedelta(days=days) + _STAMP_RESOLUTION
+        until = as_of + _STAMP_RESOLUTION
     except (OverflowError, OSError, ValueError) as exc:
         raise PredicateFault(f'--now/--window-days put the window out of range: {exc}') from exc
-    return Window(days=days, as_of=as_of, lo=lo, hi=hi)
+    return Window(days=days, as_of=as_of, since=since, until=until)
 
 
 def _stores(paths: Sequence[str]) -> tuple[str, ...]:
@@ -300,46 +313,29 @@ def _settings(argv: Sequence[str]) -> Settings:
     )
 
 
-def _payload(raw: object) -> dict[str, object]:
-    try:
-        parsed = json.loads(raw) if isinstance(raw, str) and raw else {}
-    except json.JSONDecodeError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _int_field(data: dict[str, object], key: str) -> int | None:
+def _int_field(data: Mapping[str, object], key: str) -> int | None:
     value = data.get(key)
     return value if isinstance(value, int) else None
 
 
-def _str_field(data: dict[str, object], key: str) -> str | None:
+def _str_field(data: Mapping[str, object], key: str) -> str | None:
     value = data.get(key)
     return value if isinstance(value, str) else None
 
 
-def _payload_secs(data: dict[str, object]) -> float | None:
+def _payload_secs(data: Mapping[str, object]) -> float | None:
     ms = data.get('duration_ms')
     if isinstance(ms, bool) or not isinstance(ms, (int, float)) or not math.isfinite(ms):
         return None
     return ms / 1000.0
 
 
-def _instant(timestamp: object) -> datetime | None:
-    """An events.timestamp as an aware datetime; None when it is not one."""
-    try:
-        parsed = datetime.fromisoformat(timestamp) if isinstance(timestamp, str) else None
-    except ValueError:
-        return None
-    return parsed if parsed is not None and parsed.tzinfo is not None else None
-
-
-def _verify_row(store: str, timestamp: object, task_id: object, raw: object) -> VerifyRow:
-    data = _payload(raw)
+def _verify_row(store: str, event: EventRow) -> VerifyRow:
+    data = event.data
     return VerifyRow(
         store=store,
-        stamped_at=_instant(timestamp),
-        task_id=None if task_id is None else str(task_id),
+        stamped_at=event.timestamp if event.timestamp.tzinfo is not None else None,
+        task_id=event.task_id,
         runner=_str_field(data, 'runner'),
         merge_sha=_str_field(data, 'merge_sha'),
         passed=data.get('passed') is True,
@@ -349,8 +345,8 @@ def _verify_row(store: str, timestamp: object, task_id: object, raw: object) -> 
     )
 
 
-def _landed_via_chain(raw: object) -> int:
-    landed = _int_field(_payload(raw), 'landed_via_chain')
+def _landed_via_chain(data: Mapping[str, object]) -> int:
+    landed = _int_field(data, 'landed_via_chain')
     return landed if landed is not None and landed >= 1 else 0
 
 
@@ -412,29 +408,23 @@ def _sample(path: str, verifies: Sequence[VerifyRow], landed_via_chain: int, as_
     )
 
 
-def _window_rows(conn: sqlite3.Connection, event_type: str, window: Window) -> list[tuple[object, ...]]:
-    return conn.execute(
-        'SELECT timestamp, task_id, data FROM events '
-        'WHERE event_type=? AND timestamp > ? AND timestamp <= ? ORDER BY id',
-        (event_type, window.lo, window.hi),
-    ).fetchall()
-
-
 def _load_store(path: str, window: Window) -> StoreSample:
-    uri = f'{Path(path).resolve().as_uri()}?mode=ro'
+    query = events_of_types(
+        [EventType.merge_verify, EventType.merge_finalized], since=window.since, until=window.until,
+    )
     try:
-        conn = sqlite3.connect(uri, uri=True)
-        try:
-            verify_events = _window_rows(conn, 'merge_verify', window)
-            finalized = _window_rows(conn, 'merge_finalized', window)
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
+        result = read_runs_db(path, query)
+    except MalformedEventRow as exc:
         raise PredicateFault(f'cannot read runs.db {path}: {exc}') from exc
+    if not isinstance(result, Read):
+        reason = 'no such file' if isinstance(result, Absent) else result.reason
+        raise PredicateFault(f'cannot read runs.db {path}: {reason}')
     return _sample(
         path,
-        [_verify_row(path, ts, task_id, data) for ts, task_id, data in verify_events],
-        landed_via_chain=sum(_landed_via_chain(data) for _, _, data in finalized),
+        [_verify_row(path, row) for row in result.value if row.event_type is EventType.merge_verify],
+        landed_via_chain=sum(
+            _landed_via_chain(row.data) for row in result.value if row.event_type is EventType.merge_finalized
+        ),
         as_of=window.as_of,
     )
 

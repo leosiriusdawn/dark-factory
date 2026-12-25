@@ -23,6 +23,8 @@ from typing import Any, Union, get_args, get_origin
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from fused_memory.utils.safe_yaml import SAFE_YAML_LOADER
+
 OVERLAY_ENV_VAR = 'FUSED_MEMORY_CONFIG_OVERLAY'
 
 PROVENANCE_FIELD = 'config_overlay'
@@ -162,7 +164,7 @@ def _read(path: str) -> tuple[float, Any]:
     try:
         with open(path, 'rb') as handle:
             mtime = os.fstat(handle.fileno()).st_mtime
-            return mtime, yaml.safe_load(handle)
+            return mtime, yaml.load(handle, Loader=SAFE_YAML_LOADER)
     except FileNotFoundError as exc:
         raise _refused(OverlayRefusalReason.FILE_MISSING, path, str(exc)) from exc
     except (yaml.YAMLError, OSError, UnicodeDecodeError) as exc:

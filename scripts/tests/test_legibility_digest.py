@@ -3030,7 +3030,7 @@ class TestRenderDigest:
         assert meta['date'] == '2026-07-11'
         assert meta['agent_class'] == 'interactive'
         # No transcript path given -> encoded_dir falls back to
-        # inventory.encode_cwd (every '/', '.' and '_' maps to '-').
+        # shared.session.records.encode_cwd (every '/', '.' and '_' maps to '-').
         assert meta['encoded_dir'] == '-home-leo-src-dark-factory'
 
     # Observed on-disk ~/.claude/projects dir names, hard-coded as literals:

@@ -40,6 +40,7 @@ from _preserved_specimen_fixtures import (
     corroboration_reads,
     reset_gate_description,
     reset_gate_metadata,
+    reset_gate_prompt,
     reset_gate_title,
     specimen_memory,
 )
@@ -74,7 +75,12 @@ def _carrier(
     subject_key: str = 'gate_subject',
     subject: str = '5879',
 ) -> dict[str, Any]:
-    """A persisted human-gate carrier row in the `_row_to_task` wire shape."""
+    """A persisted human-gate carrier row in the `_row_to_task` wire shape.
+
+    Its metadata is what inject_operational_routing stored at submit: a stored
+    row is a carrier only when it is a human gate on that stored shape
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``).
+    """
     return {
         'id': task_id,
         'title': 'GATE: stranded task 5879 needs a human ruling',
@@ -82,6 +88,8 @@ def _carrier(
         'metadata': {
             'execution_class': 'operational',
             'operational_mode': 'gate',
+            'task_kind': 'deterministic',
+            'always_escalates': True,
             subject_key: subject,
         },
     }
@@ -309,6 +317,23 @@ class TestSubmitTaskPreservedSpecimenWiring:
         mock_ti.submit_task.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_prompt_only_reset_gate_for_preserved_specimen_is_rejected_before_persistence(
+        self,
+    ):
+        server, mock_ti = self._server(specimen_memory())
+
+        result = await server._tool_manager.call_tool(
+            'submit_task',
+            _reset_gate_submission(title=None, description=None, prompt=reset_gate_prompt()),
+        )
+
+        parsed = _parse_tool_result(result)
+        assert parsed.get('error_type') == 'PreservedSpecimenResetViolation', f'got {parsed!r}'
+        assert parsed.get('gate_subject') == '3105', f'got {parsed!r}'
+        assert parsed.get('preservation_citation') == SPECIMEN_MEMORY_ID, f'got {parsed!r}'
+        mock_ti.submit_task.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_corroboration_read_is_scoped_to_the_submitting_project(self):
         from fused_memory.models.scope import resolve_project_id
 
@@ -410,7 +435,7 @@ class TestSubmitTaskPreservedSpecimenWiring:
 
     @pytest.mark.asyncio
     async def test_llm_mode_reset_gate_for_preserved_specimen_is_refused(self):
-        """operational+'llm' escalates, though is_gate_submission does not cover it."""
+        """operational+'llm' is coerced into a human gate, so is_gate_submission covers it."""
         server, mock_ti = self._server(specimen_memory())
 
         result = await server._tool_manager.call_tool(
@@ -597,7 +622,10 @@ class TestRecurringGateEndToEnd:
         cancelled = _parse_tool_result(
             await server._tool_manager.call_tool(
                 'set_task_status',
-                {'id': first['task_id'], 'status': 'cancelled', 'project_root': root},
+                {
+                    'id': first['task_id'], 'status': 'cancelled', 'project_root': root,
+                    'cancel_reason': {'kind': 'moot'},
+                },
             )
         )
         assert 'error' not in cancelled, f'got {cancelled!r}'

@@ -1139,8 +1139,7 @@ def test_a_missing_shared_import_is_exit_two_and_never_exit_one(tmp_path: Path):
     sibling strata resolve from ``sys.path[0]``, which is the copied entry
     script's own directory, so copying that script alone would fail its first
     sibling import with an unrelated exit 1.  No member ``src/`` exists in the
-    copy, so ``_checkout`` binds nothing and the ``<repo>/shared/src`` the
-    bootstrap resolves from ``__file__`` is absent too.  The run gets ``-S``
+    copy, so ``_checkout`` binds nothing.  The run gets ``-S``
     because the workspace member is editable-installed in the venv and
     ``PYTHONPATH`` alone cannot hide it.  A generous subprocess ``timeout``
     rather than any wall-clock assertion, per this module's docstring.

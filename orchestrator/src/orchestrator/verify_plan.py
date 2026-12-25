@@ -2,8 +2,8 @@
 
 Unifies the twice-fixed scope decision between ``scope_module_config`` and
 ``_build_fallback_config`` (verify.py) behind a single pure
-``derive_verify_plan``: file classification happens EXACTLY ONCE via
-``FileKind``, so the class of bug independently fixed in both call sites
+``derive_verify_plan``: file classification has ONE decision tree,
+``classify_file``'s ``FileKind`` ladder, so the class of bug independently fixed in both call sites
 (task-1077 conftest, task-1852 data-module) closes by construction.
 """
 
@@ -23,10 +23,13 @@ from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    LocatedPytestConfig,
+    NoPytestConfig,
+    PytestConfigLookup,
     _module_scope_statements,
     addopts_tokens,
     deselecting_expression_for_targets,
-    locate_pytest_config,
+    lookup_pytest_config,
 )
 from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
 from orchestrator.verify_artifact_consumers import (
@@ -40,14 +43,17 @@ from orchestrator.verify_cmd import (
     describe_dropped_clauses,
     has_unpreserved_chain_clauses,
     keyword_truncation_end,
+    names_a_config_file,
     parse_config_command,
     promote_cwd_to_project,
     render,
+    retargetable_pytest_parse,
     scope_to,
     split_chain_tail,
     strip_cwd,
 )
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_exclusion import LeftOut, exclude
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
@@ -181,12 +187,13 @@ def _is_test_file(path: str) -> bool:
 
 
 class ScopeKind(StrEnum):
-    """The four outcomes ``derive_verify_plan`` can assign a (module, tool) slot."""
+    """The five outcomes ``derive_verify_plan`` can assign a (module, tool) slot."""
 
     FULL_SUITE = 'full_suite'
     FILE_SCOPED = 'file_scoped'
     SKIPPED = 'skipped'
     TRIVIAL = 'trivial'
+    SCHEDULED = 'scheduled'
 
 
 def _verify_cmd_to_dict(cmd: VerifyCmd) -> dict:
@@ -280,7 +287,14 @@ class PlannedRun:
     pinned by tests for the reason above. It is provenance, so
     ``verify_evidence.plan_hash`` ignores it like ``reason``.
     ``widened_to_full_suite`` is the one way to unscope a run, and it clears
-    both ``scoped_targets`` and ``kept_by``.
+    ``scoped_targets``, ``kept_by`` and both exclusion fields below.
+
+    ``excluded_targets`` are the repo-relative files the run's command leaves
+    out with ``--ignore``, and ``trimmed_exclusions`` how many left-out files
+    were dropped so the command fits one argument; both empty unless SCHEDULED.
+    A rewrite away from SCHEDULED (``widened_to_full_suite``,
+    ``PytestSlotRewrite.applied_to``) clears them; its caller supplies the
+    rewritten ``cmd``, as verify.py::_executed_fallback_plan does.
     """
 
     module_prefix: str
@@ -289,10 +303,12 @@ class PlannedRun:
     reason: str
     scoped_targets: tuple[str, ...] = ()
     kept_by: tuple[tuple[str, SelectionReason], ...] = ()
+    excluded_targets: tuple[str, ...] = ()
+    trimmed_exclusions: int = 0
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — see ``_verify_cmd_to_dict``."""
-        return {
+        record = {
             'module_prefix': self.module_prefix,
             'cmd': _verify_cmd_to_dict(self.cmd) if self.cmd is not None else None,
             'scope_kind': str(self.scope_kind),
@@ -300,10 +316,17 @@ class PlannedRun:
             'scoped_targets': list(self.scoped_targets),
             'kept_by': [[target, str(reason)] for target, reason in self.kept_by],
         }
+        if self.scope_kind is ScopeKind.SCHEDULED:
+            record['excluded_targets'] = list(self.excluded_targets)
+            record['trimmed_exclusions'] = self.trimmed_exclusions
+        return record
 
     def widened_to_full_suite(self, reason: str) -> PlannedRun:
         """This run unscoped to its full suite, so it names and keeps no targets."""
-        return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
+        return replace(
+            self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=(),
+            excluded_targets=(), trimmed_exclusions=0,
+        )
 
 
 _PYTEST_REASON_PREFIX = 'pytest:'
@@ -332,7 +355,7 @@ class PytestSlotRewrite:
             return run.widened_to_full_suite(self.reason)
         return replace(
             run, scope_kind=ScopeKind.FILE_SCOPED, reason=self.reason,
-            scoped_targets=self.scoped_targets, kept_by=self.kept_by,
+            scoped_targets=self.scoped_targets, kept_by=self.kept_by, excluded_targets=(), trimmed_exclusions=0,
         )
 
 
@@ -482,14 +505,19 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     commands; ``verify._scope_to_keyword`` is this function rendered to a
     string.
 
-    Within the matched segment, *raw* is ALWAYS truncated to everything up to
-    and including the first occurrence of *keyword* before being (re-)parsed,
-    regardless of whether the untruncated segment would itself have parsed as
-    one structured command. Any flags trailing the target are therefore
-    dropped: a value-taking flag after the target (e.g. ``'ruff check src/
+    A pytest command that ``verify_cmd.py::retargetable_pytest_parse``
+    accepts is scoped WHOLE: its targets are replaced and every flag is kept,
+    so a module's ``-n auto --dist loadgroup`` reaches each of its scoped runs
+    (task 14032), and every pytest consumer of this function inherits that.
+    The flake-confirm isolation re-run deliberately does not call it: see
+    :func:`scope_truncated_to_keyword`.
+    Everything else — the ruff and pyright slots, chains, OPAQUE commands and
+    the pytest commands that function refuses — is truncated within the
+    matched segment to everything up to and including the first occurrence of
+    *keyword* before being (re-)parsed, dropping any flags trailing the
+    target: a value-taking flag after the target (e.g. ``'ruff check src/
     --select E'``) would otherwise have its value misread as an extra target
-    by ``scope_to``, so truncating first — not scoping the whole parsed
-    command — is what keeps this safe as well as byte-identical.
+    by ``scope_to``.
 
     A trailing ``&&``-chained clause is decided by the gate, not by that
     truncation. A SIBLING CHECKER (a different tool, no ``cd`` sequencing —
@@ -539,6 +567,21 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     argv-equivalent, not guaranteed byte-identical, to the original string
     (e.g. a ``--directory`` flag renders back as a leading ``cd``).
     """
+    whole = retargetable_pytest_parse(raw) if keyword == 'pytest' else None
+    if whole is not None:
+        return strip_cwd(promote_cwd_to_project(scope_to(whole, files)))
+    return scope_truncated_to_keyword(raw, keyword, files)
+
+
+def scope_truncated_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyCmd:
+    """Scope *raw* to *files* after truncating it at *keyword*, for every command.
+
+    :func:`scope_prefix_to_keyword` without its whole-parse pytest branch: the
+    flags trailing *keyword* are dropped even for a retargetable pytest
+    command. That function's docstring holds the truncation and chain rules.
+    Its one direct pytest caller is the flake-confirm isolation re-run
+    (``verify.py::_isolation_scope_str``), whose docstring says why.
+    """
     parsed = parse_config_command(raw)
     unscoped = parsed if parsed.raw is not None else VerifyCmd(tool=parsed.tool, raw=raw)
 
@@ -568,13 +611,6 @@ def scope_prefix_to_keyword(raw: str, keyword: str, files: list[str]) -> VerifyC
     return VerifyCmd(tool=scoped.tool, raw=f'{render(scoped)} {tail}')
 
 
-def names_a_config_file(flag: str) -> bool:
-    """True for an explicit ``-c``/``--config-file`` in any spelling, which overrides pytest's walk."""
-    if flag == '--config-file' or flag.startswith('--config-file='):
-        return True
-    return flag.startswith('-c') and not flag.startswith('--')
-
-
 def escapes_reader_root(path: str) -> bool:
     """True for a normalised path that is absolute or climbs above a worktree reader's root."""
     return posixpath.isabs(path) or path == '..' or path.startswith('../')
@@ -595,7 +631,16 @@ def pytest_config_path_for_command(
     cmd: VerifyCmd,
     worktree_reader: Callable[[str], str | None],
 ) -> str | None:
-    """The worktree-relative config file pytest reads for *cmd*, else None.
+    """The path projection of :func:`pytest_config_lookup_for_command`: the config's path, else None."""
+    found = pytest_config_lookup_for_command(cmd, worktree_reader)
+    return found.path if isinstance(found, LocatedPytestConfig) else None
+
+
+def pytest_config_lookup_for_command(
+    cmd: VerifyCmd,
+    worktree_reader: Callable[[str], str | None],
+) -> PytestConfigLookup:
+    """The worktree-relative config file pytest reads for *cmd*, as a structured outcome.
 
     THE one answer to "where is the ini file", shared by the marker-deselection
     probe (:func:`deselecting_expression_for_command`) and the serial-recovery
@@ -621,10 +666,12 @@ def pytest_config_path_for_command(
     the root's.
 
     BOUNDED at the reader's root: the walk never looks above it, so any config
-    it finds is the same one pytest finds first, and finding none refuses —
-    correct-or-None (``pytest_markers.py::locate_pytest_config``).
+    it finds is the same one pytest finds first, and the walk's other outcomes
+    (NONE_IN_TREE, MALFORMED) say why it found none
+    (``pytest_markers.py::lookup_pytest_config``).
 
-    REFUSES rather than guesses, each fail-safe for every consumer:
+    Answers ``NoPytestConfig.REFUSED`` rather than guesses, without a read,
+    each fail-safe for every consumer:
 
     1. a *cmd* that is not PYTEST at all (``npm test``, a shell script): a
        pyproject's ``addopts`` describe a suite this command never invokes;
@@ -637,19 +684,19 @@ def pytest_config_path_for_command(
     4. a target or cwd that is absolute or escapes the reader's root.
     """
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
-        return None
+        return NoPytestConfig.REFUSED
     if any(names_a_config_file(flag) for flag in cmd.base_flags):
-        return None
+        return NoPytestConfig.REFUSED
     cwd = posixpath.normpath(cmd.cwd_rel or '.')
     paths = _resolved_target_paths(cmd)
     if escapes_reader_root(cwd) or any(escapes_reader_root(path) for path in paths):
-        return None
+        return NoPytestConfig.REFUSED
     start_dirs = [
         posixpath.dirname(path) if worktree_reader(path) is not None else path
         for path in paths
     ]
     start = posixpath.commonpath(start_dirs) if start_dirs else cwd
-    return locate_pytest_config(start, worktree_reader)
+    return lookup_pytest_config(start, worktree_reader)
 
 
 def _governing_pyproject(
@@ -1321,17 +1368,28 @@ def with_demanded_modules(
 ) -> list[ModuleConfig]:
     """*module_configs* widened by every registered module the verify plan demands: the one home of the task-role module set.
 
-    Two sources demand a module: the consumers of a touched behavioural
-    artifact (:func:`with_artifact_consumer_modules`), and the registered
-    modules holding runnable ids of *screen*, the attempt's one
-    :func:`task_screen` evaluation (``plans/merge-pre-verify-screen-prd.md``
-    decision 2, task 7920). The screen side asks the same
-    :func:`_task_screen_applies` that :func:`derive_verify_plan` consults, so
-    the executor and the planner agree by construction. Merge role and the
-    kill switch leave the artifact widening unchanged. Idempotent, so a
-    boundary may resolve it once and the executor's own call is then a no-op.
+    Three sources demand a module: the consumers of a touched behavioural
+    artifact (:func:`with_artifact_consumer_modules`); every registered
+    never-cached module when :func:`_never_cached_trigger` fires, whatever
+    the screen, asking the same predicate :func:`derive_verify_plan` plans
+    its full suite on (docs/task-role-pytest-floor.md);
+    and the registered modules holding runnable ids of *screen*, the
+    attempt's one :func:`task_screen` evaluation
+    (``plans/merge-pre-verify-screen-prd.md`` decision 2, task 7920). The
+    screen side asks the same :func:`_task_screen_applies` that
+    :func:`derive_verify_plan` consults, so the executor and the planner
+    agree by construction. Merge role adds no module; the kill switch adds
+    no screen module. Idempotent, so a boundary may resolve it once and the
+    executor's own call is then a no-op.
     """
     widened = with_artifact_consumer_modules(config, module_configs, existing_files, role)
+    present = {mc.prefix for mc in widened}
+    never_cached = [
+        mc for mc in config.module_configs_or_empty.values()
+        if _runs_on_every_production_diff(mc) and mc.prefix not in present
+    ]
+    if never_cached and _never_cached_trigger(existing_files, widened, role) is not None:
+        widened = [*widened, *never_cached]
     if not _task_screen_applies(existing_files, widened, config, role):
         return widened
     runnable = screen.node_ids_by_module
@@ -1348,6 +1406,7 @@ def with_demanded_modules(
 def _derive_full_suite_runs(
     mc: ModuleConfig,
     role: Literal['merge', 'task'] = 'merge',
+    selection: LeftOut | None = None,
 ) -> list[PlannedRun]:
     """One ModuleConfig's PlannedRuns under the broad ``merge_verify_breadth='full'``
     gate (λ, task 2589, R1).
@@ -1369,7 +1428,9 @@ def _derive_full_suite_runs(
         ('pytest', 'test_command'),
     ):
         cmd_str: str | None = getattr(mc, attr)
-        if cmd_str:
+        if cmd_str and tool_word == 'pytest' and selection is not None:
+            runs.append(_scheduled_pytest_run(mc, cmd_str, role, selection))
+        elif cmd_str:
             runs.append(PlannedRun(
                 mc.prefix, parse_config_command(cmd_str), ScopeKind.FULL_SUITE,
                 f'{tool_word}: {role} role, full breadth — registered-module full suite',
@@ -1379,6 +1440,20 @@ def _derive_full_suite_runs(
                 mc.prefix, None, ScopeKind.SKIPPED, f'{tool_word}: no {attr} configured',
             ))
     return runs
+
+
+def _scheduled_pytest_run(
+    mc: ModuleConfig, cmd_str: str, role: Literal['merge', 'task'], selection: LeftOut,
+) -> PlannedRun:
+    """*mc*'s full-breadth pytest run leaving out *selection*'s files it collects."""
+    exclusion = exclude(parse_config_command(cmd_str), _collection_roots(mc), selection)
+    trimmed = f', {exclusion.trimmed} dropped to fit one argument' if exclusion.trimmed else ''
+    return PlannedRun(
+        mc.prefix, exclusion.cmd, ScopeKind.SCHEDULED,
+        f'pytest: {role} role, full breadth — registered-module suite with '
+        f'{len(exclusion.excluded)} scheduled file(s) left out{trimmed}',
+        excluded_targets=exclusion.excluded, trimmed_exclusions=exclusion.trimmed,
+    )
 
 
 # THE fallback module prefix: the no-module_configs branch here,
@@ -1742,6 +1817,53 @@ def _merge_into_pytest_slot(
         else run
         for run in runs
     ]
+
+
+def _runs_on_every_production_diff(mc: ModuleConfig) -> bool:
+    """True for a leg every task-role production diff runs in full (docs/task-role-pytest-floor.md)."""
+    return mc.verify_cache == 'never'
+
+
+def _never_cached_trigger(
+    files: Sequence[str],
+    module_configs: Sequence[ModuleConfig],
+    role: Literal['merge', 'task'],
+) -> str | None:
+    """The file that makes a *role* verify of *files* over *module_configs* run every never-cached leg, else None.
+
+    The one home of that rule's trigger: :func:`with_demanded_modules` asks
+    it to add the module, :func:`derive_verify_plan` to plan its full suite,
+    so the two cannot drift apart (docs/task-role-pytest-floor.md). Today it
+    is the first of *files* that is production code under a passed module's
+    prefix, at role='task' only. Content-free, so arm 3's SOURCE ∪
+    STRUCTURAL trigger reads as SOURCE here.
+    """
+    if role != 'task':
+        return None
+    return next(
+        (
+            path for mc in module_configs for path in _touched_py_under(mc.prefix, files)
+            if classify_file(path, None) is FileKind.SOURCE
+        ),
+        None,
+    )
+
+
+_NEVER_CACHED_ONLY_SKIP_REASON = 'never-cached leg only — no touched .py file under prefix'
+
+
+def _with_never_cached_suite(runs: list[PlannedRun], mc: ModuleConfig, trigger: str) -> list[PlannedRun]:
+    """*mc*'s *runs* with its pytest slot widened to the full suite, because production file *trigger* was touched."""
+    if mc.test_command is None:
+        return runs
+    test_command = mc.test_command
+    return _merge_into_pytest_slot(
+        runs, mc, _NEVER_CACHED_ONLY_SKIP_REASON,
+        lambda _prior: PlannedRun(
+            mc.prefix, parse_config_command(test_command), ScopeKind.FULL_SUITE,
+            f'pytest: production file {trigger} touched — never-cached leg runs its full suite at task role',
+        ),
+    )
 
 
 def _slot_targets(prior: PlannedRun | None, extra: Sequence[str]) -> tuple[str, ...]:
@@ -2125,15 +2247,19 @@ def derive_verify_plan(
     list_py_under: Callable[[str], list[str]] | None = None,
     fallback_test_floor: bool = True,
     screen: TaskScreen | None = None,
+    selection: LeftOut | None = None,
 ) -> VerifyPlan:
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
     Unifies the twice-fixed scope decision (``scope_module_config`` +
-    ``_build_fallback_config``) behind one pure decision layer: file
-    classification happens EXACTLY ONCE per file via :func:`classify_file`,
-    so D1 (CONFTEST/TEST_DATA -> full-suite pytest) and D2 (STRUCTURAL ->
-    unscoped pyright) are each expressed a single time instead of being
-    reimplemented per call site.
+    ``_build_fallback_config``) behind one pure decision layer: every file
+    classification goes through ONE decision tree, :func:`classify_file`,
+    with no hand-mirrored classifier beside it, so D1 (CONFTEST/TEST_DATA ->
+    full-suite pytest) and D2 (STRUCTURAL -> unscoped pyright) are each
+    expressed a single time instead of being reimplemented per call site.
+    A touched file may be classified more than once: when a never-cached
+    module is passed, :func:`_never_cached_trigger` asks the same ladder
+    again, content-free.
 
     TRIVIAL short-circuit (:func:`is_trivial_diff`): when *existing_files* is
     prose-only — no ``.py``/``.rs`` file and, at role='task', no behavioural
@@ -2155,7 +2281,10 @@ def derive_verify_plan(
     the consumer tests of a touched behavioural artifact join its pytest slot
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
-    module at its 'no files under prefix' run for the caller's full fan-out. *list_py_under*
+    module at its 'no files under prefix' run for the caller's full fan-out.
+    A passed never-cached module runs its full suite whenever
+    :func:`_never_cached_trigger` fires (docs/task-role-pytest-floor.md).
+    *list_py_under*
     (a worktree-root-relative path to the root-relative ``.py`` files at or
     under it, collectable or not) is how the task-role floor enumerates a
     module's whole-tree guard family; without it that floor stays the
@@ -2207,6 +2336,10 @@ def derive_verify_plan(
     plan, never a failing run, and so is a runnable check whose module
     *module_configs* lacks. When the predicate is False the plan carries no
     screen, whatever *screen* was passed.
+
+    With a *selection*, the full-breadth merge plan's pytest runs become
+    SCHEDULED, leaving out the selection's files with ``--ignore``; it
+    reshapes nothing else.
     """
     present = {mc.prefix for mc in module_configs}
     if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
@@ -2234,16 +2367,24 @@ def derive_verify_plan(
             {} if _source_owned_by_no_module(existing_files, module_configs)
             else _artifact_consumer_demand(existing_files, module_configs, role)
         )
+        never_cached_trigger = (
+            _never_cached_trigger(existing_files, module_configs, role)
+            if any(_runs_on_every_production_diff(mc) for mc in module_configs)
+            else None
+        )
         for mc in module_configs:
             if merge_full:
-                runs.extend(_derive_full_suite_runs(mc, role))
+                runs.extend(_derive_full_suite_runs(mc, role, selection))
             else:
+                module_runs = _derive_module_runs(
+                    mc, existing_files, worktree_reader, role=role,
+                    list_py_under=list_py_under,
+                )
+                if never_cached_trigger and _runs_on_every_production_diff(mc):
+                    module_runs = _with_never_cached_suite(module_runs, mc, never_cached_trigger)
                 runs.extend(_with_screen_tests(
                     _with_consumer_tests(
-                        _derive_module_runs(
-                            mc, existing_files, worktree_reader, role=role,
-                            list_py_under=list_py_under,
-                        ),
+                        module_runs,
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),
                     mc,

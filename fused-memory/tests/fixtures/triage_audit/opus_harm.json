@@ -1,0 +1,18 @@
+{
+  "id": "msg_synthetic_02",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-opus-5-5",
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"id\": \"{{ITEM_ID}}\", \"home\": \"YES\", \"conflict\": \"NO\", \"loss\": \"YES\", \"loss_spans\": [\"keyctl rotate --all run with --grace 300\"], \"reason\": \"Both describe key rotation; CHILD adds the grace flag the rotation needs.\"}"
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 1840,
+    "output_tokens": 96
+  }
+}

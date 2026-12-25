@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 import pydantic
 import yaml
 from escalation.models import CheckSidecarSite, DeliveredCheckOwner, SidecarOnMain
-from shared.capability_manifest import parse_capability_manifest, sidecar_path
+from shared.capability_manifest import parse_capability_manifest, sidecar_for
 from shared.delivered_check_polarity import GATE_REF, CheckOutcome, evaluate_path_at_tree
 
 _GIT_SHOW_TIMEOUT_SECS = 30
@@ -26,7 +27,10 @@ _SIDECAR_LINE: dict[SidecarOnMain, str] = {
         'check it before editing.'
     ),
 }
-_NO_SIDECAR_LINE = 'Sidecar: none (task {o} has no prd_path); the task metadata is the only site.'
+_NO_SIDECAR_LINE = (
+    'Sidecar: none (task {o} has no prd_path naming a sidecar in this project); '
+    'the task metadata is the only site.'
+)
 _OWNER_LINES = (
     'Check owner: task {o}, the dependency. The blocked task does not declare this check.',
     "Declared in: task {o} metadata.delivered_checks, entry {check_name!r}.",
@@ -52,15 +56,15 @@ def derive_check_owner(
     dep_id: str,
     dep_metadata: Mapping[str, Any],
     check_name: str,
+    project_root: str | os.PathLike[str],
 ) -> DeliveredCheckOwner:
     """The owner of *check_name*, with its sidecar path derived and unverified.
 
-    ``prd_path`` is admitted exactly as the stamper admits it: a non-empty str.
+    ``prd_path`` is admitted through :func:`shared.capability_manifest.sidecar_for`
+    under *project_root*, as the commit_planning stamper admits it.
     """
-    prd_path = dep_metadata.get('prd_path')
-    sidecar: CheckSidecarSite | None = None
-    if isinstance(prd_path, str) and prd_path:
-        sidecar = {'path': sidecar_path(prd_path), 'on_main': 'unverified'}
+    rel = sidecar_for(dep_metadata.get('prd_path'), project_root)
+    sidecar: CheckSidecarSite | None = None if rel is None else {'path': rel, 'on_main': 'unverified'}
     return {'task_id': dep_id, 'check_name': check_name, 'sidecar': sidecar}
 
 

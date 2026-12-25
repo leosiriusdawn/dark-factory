@@ -25,7 +25,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
     TreeRun,
 )
-from orchestrator.merge_lane.observation import write_merge_observation
+from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.rule_rates import (
     FALLBACK_ROWS,
@@ -236,7 +236,7 @@ class _Rows:
     def observe(self, facts: VerdictFacts) -> str:
         observation_id = write_merge_observation(
             self.store, task_id='t1', request_id='r-owner', merge_commit='m1', tree=None, facts=facts,
-            rule_plan=None,
+            rule_plan=None, chain_build=ChainBuild(reserved=1, built=1, truncated_reason=None),
         )
         assert observation_id is not None
         return observation_id

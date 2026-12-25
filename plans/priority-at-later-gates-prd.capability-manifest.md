@@ -27,7 +27,7 @@ leaf). Each is wired as a real dependency of the task that needs it.
 | Capability | Binding | Verdict |
 |---|---|---|
 | The value and the injected lookup exist to extend | producer:task-9908 upstream | PASS |
-| Pin rows can be read at construction | `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.get_overrides` | PASS |
+| Pin rows can be read at construction | `grep:shared/src/shared/scheduler_overrides.py::OverrideStore.get_overrides` | PASS |
 | The scheduler writes the state file α1 reads back | `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.get_state_snapshot` | PASS |
 | `order_key`, `GATE_RANK`, the `merge_pool` config, `age_from` on `merge_queued` | built here; four mechanical greps, absent today | PASS |
 

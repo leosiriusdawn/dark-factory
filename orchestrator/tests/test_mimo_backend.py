@@ -14,10 +14,10 @@ from pathlib import Path
 import pytest
 from _mimo_fixture import measured_export
 from _plan_tools_mcp_fixture import plan_tools_mcp
-from shared.cli_invoke import (
-    AgentFailureKind,
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.cli_result import (
+    CliSubtype,
     SubprocessResult,
-    classify_agent_failure,
     is_timed_out_with_progress,
     is_zero_output_timeout,
 )
@@ -304,7 +304,7 @@ class TestParseMimoSessions:
     def test_one_completed_session(self):
         result = _parse([measured_export()])
         assert result.success is True
-        assert result.subtype == 'success'
+        assert result.subtype is CliSubtype.SUCCESS
         assert result.output == 'probe complete'
         assert result.session_id == 'ses_x'
         assert result.turns == 2
@@ -346,7 +346,7 @@ class TestParseMimoSessions:
         with caplog.at_level(logging.WARNING, logger='orchestrator.agents.mimo_backend'):
             result = _parse([child], _subprocess_result(stdout=_jsonl('ses_x')))
         assert result.success is False
-        assert result.subtype == 'error_no_root_session'
+        assert result.subtype is CliSubtype.ERROR_NO_ROOT_SESSION
         assert result.session_id == 'ses_x'
         assert result.input_tokens == 1400
         assert 'ses_child' in caplog.text
@@ -356,7 +356,7 @@ class TestParseMimoSessions:
         with caplog.at_level(logging.WARNING, logger='orchestrator.agents.mimo_backend'):
             result = _parse([child])
         assert result.success is False
-        assert result.subtype == 'error_no_root_session'
+        assert result.subtype is CliSubtype.ERROR_NO_ROOT_SESSION
         assert result.input_tokens == 1400
         assert 'ses_child' in caplog.text
 
@@ -364,7 +364,7 @@ class TestParseMimoSessions:
         with caplog.at_level(logging.WARNING, logger='orchestrator.agents.mimo_backend'):
             result = _parse([measured_export('ses_a'), measured_export('ses_b')])
         assert result.success is False
-        assert result.subtype == 'error_no_root_session'
+        assert result.subtype is CliSubtype.ERROR_NO_ROOT_SESSION
         assert result.input_tokens == 2800
         assert 'ses_a' in caplog.text
         assert 'ses_b' in caplog.text
@@ -372,7 +372,7 @@ class TestParseMimoSessions:
     def test_a_root_that_reached_the_step_cap_is_error_max_turns(self):
         result = _parse([measured_export()], max_turns=2)
         assert result.success is False
-        assert result.subtype == 'error_max_turns'
+        assert result.subtype is CliSubtype.ERROR_MAX_TURNS
         assert result.turns == 2
         assert result.input_tokens == 1400
         assert 'probe complete' in result.output
@@ -389,7 +389,7 @@ class TestParseMimoSessions:
         )
         result = _parse([export])
         assert result.success is False
-        assert result.subtype == 'error'
+        assert result.subtype is CliSubtype.ERROR
         assert result.api_error_status == 401
         assert 'm' in result.output
 
@@ -409,7 +409,7 @@ class TestParseMimoSessions:
     def test_no_session_is_a_failure_with_no_tokens(self):
         result = _parse([])
         assert result.success is False
-        assert result.subtype == 'error_no_session'
+        assert result.subtype is CliSubtype.ERROR_NO_SESSION
         assert result.input_tokens is None
         assert result.output_tokens is None
         assert result.cache_read_tokens is None

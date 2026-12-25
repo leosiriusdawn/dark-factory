@@ -27,7 +27,6 @@ def test_merge_types_exports_moved_public_symbols() -> None:
         SoloVerifyResult,
         SpeculativeItem,
         TerminalOutcomeRecord,
-        TerminalOutcomeRetention,
         TrainCallbackFactory,
         TrainCallbacks,
         WaiterRecord,
@@ -46,7 +45,6 @@ def test_merge_types_exports_moved_public_symbols() -> None:
         "SoloVerifyResult": SoloVerifyResult,
         "SpeculativeItem": SpeculativeItem,
         "TerminalOutcomeRecord": TerminalOutcomeRecord,
-        "TerminalOutcomeRetention": TerminalOutcomeRetention,
         "TrainCallbackFactory": TrainCallbackFactory,
         "TrainCallbacks": TrainCallbacks,
         "WaiterRecord": WaiterRecord,
@@ -121,133 +119,41 @@ class TestQueuedBranch:
         with pytest.raises(dataclasses.FrozenInstanceError):
             qb.bare_id = 'x'  # type: ignore[misc]
 
+    @pytest.mark.parametrize(
+        'ref', ['docs/fallback-soundness-evidence', '_solo-b2', 'prd/foo'],
+    )
+    def test_of_ref_names_a_non_task_ref_as_is(self, ref: str) -> None:
+        """of_ref on a ref outside the prefix namespace keeps it as the full name and the bare id."""
+        from orchestrator.merge_lane.types import QueuedBranch
 
-# ---------------------------------------------------------------------------
-# TestTerminalOutcomeForget — task ε (2928) step-1 RED / step-2 GREEN
-# ---------------------------------------------------------------------------
+        qb = QueuedBranch.of_ref(ref, 'task/')
+        assert qb.full_name == ref
+        assert qb.bare_id == ref
 
+    def test_of_ref_on_a_task_ref_equals_parse(self) -> None:
+        """A task ref keeps parse()'s canonical value, so its bookkeeping key is unchanged."""
+        from orchestrator.merge_lane.types import QueuedBranch
 
-class TestTerminalOutcomeForget:
-    """Unit tests for ``TerminalOutcomeRetention.forget(request_id)``.
+        assert QueuedBranch.of_ref('task/4778', 'task/') == QueuedBranch.parse('4778', 'task/')
 
-    ``forget`` is the "sticky per-task result cleared" primitive used by
-    ``merge_cancel`` retirement (task ε).  It removes a record from
-    ``_index`` and, under an object-identity guard mirroring ``record()``'s
-    eviction guard, from the ``_by_branch`` / ``_by_task`` secondary indexes;
-    it also drops any alias whose key OR value is the forgotten request_id.
-    The deque slot is intentionally left in place (lossy-eviction contract)
-    but becomes unreachable through every lookup.  ``forget`` returns whether
-    a record was removed from ``_index``.
-    """
+    def test_of_ref_round_trips_the_full_name(self) -> None:
+        """of_ref(qb.full_name) reproduces qb for a task branch and a non-task branch."""
+        from orchestrator.merge_lane.types import QueuedBranch
 
-    @staticmethod
-    def _rec(request_id: str, branch: str, task_id: str, state: str = 'abandoned'):
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
+        task_branch = QueuedBranch.parse('4778', 'task/')
+        non_task_branch = QueuedBranch.of_ref('prd/foo', 'task/')
+        assert QueuedBranch.of_ref(task_branch.full_name, 'task/') == task_branch
+        assert QueuedBranch.of_ref(non_task_branch.full_name, 'task/') == non_task_branch
 
-        return TerminalOutcomeRecord(
-            request_id=request_id,
-            task_id=task_id,
-            branch=branch,
-            state=state,
-        )
+    def test_of_ref_empty_prefix_equals_parse(self) -> None:
+        """An empty branch_prefix gives the same value as parse()."""
+        from orchestrator.merge_lane.types import QueuedBranch
 
-    def test_forget_removes_from_all_indexes_and_returns_true(self) -> None:
-        """(a) forget clears _index / _by_branch / _by_task and returns True."""
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
+        assert QueuedBranch.of_ref('4778', '') == QueuedBranch.parse('4778', '')
 
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = self._rec('mr-a', branch='B', task_id='T')
-        ring.record(rec)
-        # Pre-condition: all three lookups resolve to rec.
-        assert ring.get('mr-a') is rec
-        assert ring.get_by_branch('B') is rec
-        assert ring.get_by_task('T') is rec
+    def test_of_ref_of_the_bare_prefix_raises(self) -> None:
+        """The prefix alone strips to an empty bare id, which the existing guard refuses."""
+        from orchestrator.merge_lane.types import QueuedBranch
 
-        assert ring.forget('mr-a') is True
-
-        # Post-condition: every lookup is now a miss.
-        assert ring.get('mr-a') is None
-        assert ring.get_by_branch('B') is None
-        assert ring.get_by_task('T') is None
-
-    def test_forget_identity_guard_preserves_newer_secondary_entry(self) -> None:
-        """(b) forget(old) must NOT drop a secondary entry owned by a newer record."""
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
-
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec1 = self._rec('mr-old', branch='B', task_id='T', state='blocked')
-        rec2 = self._rec('mr-new', branch='B', task_id='T', state='abandoned')
-        ring.record(rec1)
-        ring.record(rec2)  # newest-wins: _by_branch['B'] and _by_task['T'] are rec2
-        assert ring.get_by_branch('B') is rec2
-        assert ring.get_by_task('T') is rec2
-
-        # Forgetting the OLD record must leave the newer record's secondary
-        # ownership intact (identity guard).
-        assert ring.forget('mr-old') is True
-        assert ring.get('mr-old') is None
-        assert ring.get('mr-new') is rec2
-        assert ring.get_by_branch('B') is rec2
-        assert ring.get_by_task('T') is rec2
-
-    def test_forget_drops_alias_whose_target_is_request_id(self) -> None:
-        """(c) forget(primary) drops an alias whose value points to it."""
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
-
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = self._rec('mr-a', branch='B', task_id='T')
-        ring.record(rec)
-        ring.record_alias('mr-coalesced', 'mr-a')
-        assert ring.get('mr-coalesced') is rec  # alias resolves pre-forget
-
-        assert ring.forget('mr-a') is True
-        assert ring.get('mr-a') is None
-        assert ring.get('mr-coalesced') is None  # alias dropped (target forgotten)
-
-    def test_forget_drops_alias_whose_key_is_request_id(self) -> None:
-        """(c2) forget(alias_key) drops the alias registered under that key.
-
-        The key has no direct ``_index`` record, so forget returns False, but
-        the alias itself must still be removed.
-        """
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
-
-        ring = TerminalOutcomeRetention(maxlen=10)
-        primary = self._rec('mr-primary', branch='P', task_id='TP', state='done')
-        ring.record(primary)
-        ring.record_alias('mr-x', 'mr-primary')
-        assert ring.get('mr-x') is primary  # resolves via alias pre-forget
-
-        assert ring.forget('mr-x') is False  # no _index record for mr-x
-        assert ring.get('mr-x') is None  # alias keyed by 'mr-x' is gone
-        assert ring.get('mr-primary') is primary  # primary untouched
-
-    def test_forget_unknown_returns_false_noop(self) -> None:
-        """(d) forget on an unknown request_id returns False and changes nothing."""
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
-
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec = self._rec('mr-keep', branch='K', task_id='TK', state='done')
-        ring.record(rec)
-
-        assert ring.forget('mr-unknown') is False
-        # Existing record untouched.
-        assert ring.get('mr-keep') is rec
-        assert ring.get_by_branch('K') is rec
-        assert ring.get_by_task('TK') is rec
-
-    def test_forget_then_fresh_record_same_branch_task_resolves_fresh(self) -> None:
-        """(e) After forget, a fresh record for the same branch/task resolves cleanly."""
-        from orchestrator.merge_lane.types import TerminalOutcomeRetention
-
-        ring = TerminalOutcomeRetention(maxlen=10)
-        rec_a = self._rec('mr-a', branch='B', task_id='T', state='abandoned')
-        ring.record(rec_a)
-        assert ring.forget('mr-a') is True
-
-        rec_fresh = self._rec('mr-fresh', branch='B', task_id='T', state='done')
-        ring.record(rec_fresh)
-        assert ring.get('mr-fresh') is rec_fresh
-        assert ring.get_by_branch('B') is rec_fresh
-        assert ring.get_by_task('T') is rec_fresh
-        assert ring.get('mr-a') is None
+        with pytest.raises(ValueError):
+            QueuedBranch.of_ref('task/', 'task/')

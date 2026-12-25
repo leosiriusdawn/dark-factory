@@ -10,7 +10,7 @@ These tests drive the public seam
 
 from __future__ import annotations
 
-from typing import Any, cast
+import operator
 from unittest.mock import AsyncMock
 
 import pytest
@@ -142,11 +142,9 @@ class TestSubjectSnapshot:
     async def test_the_subjects_records_are_read_only(self) -> None:
         subject = _subject(plan=_plan())
 
-        with pytest.raises(TypeError):
-            cast(Any, subject.task)['title'] = 'x'
+        pytest.raises(TypeError, operator.setitem, subject.task, 'title', 'x')
         assert subject.plan is not None
-        with pytest.raises(TypeError):
-            cast(Any, subject.plan)['analysis'] = 'x'
+        pytest.raises(TypeError, operator.setitem, subject.plan, 'analysis', 'x')
 
 
 @pytest.mark.asyncio

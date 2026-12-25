@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
@@ -24,6 +25,7 @@ from shared.uuid_prefix import (
     UUID_PREFIX_OVERRIDE_KEY,
     PrefixToken,
     WalkableArguments,
+    could_prefix_canonical_uuid,
     find_prefix_tokens,
     strip_uuid_prefix_override,
     substitute,
@@ -959,3 +961,56 @@ class TestAJsonStringMetadataIsWalkedAsStructure:
         assert [t.token for t in find_prefix_tokens({'metadata': raw})] == ['b18e5b292']
         found = find_prefix_tokens(WalkableArguments({'metadata': raw}).view)
         assert [(t.path, t.token) for t in found] == [(('metadata', 'note'), '18e5b292')]
+
+
+# --- could_prefix_canonical_uuid ------------------------------------------
+
+_LAYOUT_SUBJECTS = (
+    uuid.UUID('bff81530-70e5-4ab6-939e-507299d1bcd2'),
+    uuid.UUID('48433882-ee71-480d-aff7-c91aa4640ff5'),
+)
+
+
+@pytest.mark.parametrize('subject', _LAYOUT_SUBJECTS, ids=str)
+@pytest.mark.parametrize('length', range(8, 32))
+def test_a_hyphen_free_run_qualifies_exactly_when_the_canonical_rendering_starts_with_it(
+    subject: uuid.UUID, length: int
+) -> None:
+    """The expected value is the stdlib's own rendering, not a restatement of the layout."""
+    token = subject.hex[:length]
+    assert could_prefix_canonical_uuid(token) == str(subject).startswith(token)
+
+
+@pytest.mark.parametrize('subject', _LAYOUT_SUBJECTS, ids=str)
+def test_only_the_eight_hex_run_is_a_prefix_of_its_own_canonical_rendering(subject: uuid.UUID) -> None:
+    starting = [length for length in range(8, 32) if str(subject).startswith(subject.hex[:length])]
+    assert starting == [8]
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        pytest.param('bff81530', id='first-group'),
+        pytest.param('bff81530-70e5', id='first-two-groups'),
+        pytest.param('bff81530-70e5-4ab6-939e-507299d1bcd2', id='full-canonical'),
+    ],
+)
+def test_could_prefix_canonical_uuid_accepts(text: str) -> None:
+    assert could_prefix_canonical_uuid(text) is True
+
+
+@pytest.mark.parametrize(
+    'text',
+    [
+        pytest.param('ec8d5eb6d9', id='storm-sha-10'),
+        pytest.param('31a51f11b9a', id='storm-sha-11-a'),
+        pytest.param('7e8f404d82c', id='storm-sha-11-b'),
+        pytest.param('13f39889b2d', id='storm-sha-11-c'),
+        pytest.param(HEX31, id='31-hex'),
+        pytest.param(_LAYOUT_SUBJECTS[0].hex, id='32-hex-undashed-uuid'),
+        pytest.param(str(_LAYOUT_SUBJECTS[0]) + '0', id='longer-than-a-canonical-uuid'),
+        pytest.param('bff8-1530', id='hyphen-in-the-wrong-place'),
+    ],
+)
+def test_could_prefix_canonical_uuid_rejects(text: str) -> None:
+    assert could_prefix_canonical_uuid(text) is False

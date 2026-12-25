@@ -1,0 +1,30 @@
+{
+  "task_id": "10214",
+  "reason": "Net-additive: the intake takes a merge's file hold before the journalled put and gives it back if the put fails (_take_hold, _abandon_hold, _put_holding), merge_queued carries the hold's receipt, and MergeHold.as_payload groups holders per key. enqueue_merge_request itself was kept flat by the _put_holding extraction.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py",
+      "baseline": 96,
+      "current": 103
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py::_emit_merge_queued",
+      "baseline": 6,
+      "current": 7
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 129,
+      "current": 131
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6493,
+      "current": 6502
+    }
+  ]
+}

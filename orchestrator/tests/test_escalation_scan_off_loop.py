@@ -22,6 +22,7 @@ import test_deterministic_runner as _det
 import test_harness_deterministic_recon_sweep as _recon
 import test_suggestion_triage as _triage
 import test_workflow_infra_thrash as _infra
+from _iteration_log_fixtures import work_entries
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from test_workflow_escalated_steward_stall import _build_workflow, _make_advanced_worktree
@@ -132,7 +133,7 @@ class TestWorkflowScansRunOffLoop:
                     'last_infra_resume_iteration_count': 5,
                 },
             },
-            iteration_log=[{'iteration': i} for i in range(5)],
+            iteration_log=work_entries(5),
         )
         f.wf.escalation_queue = probe
 

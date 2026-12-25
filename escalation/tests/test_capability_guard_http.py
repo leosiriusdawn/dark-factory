@@ -15,19 +15,26 @@ Seven boundary scenarios, each mapped to its asserting test class:
   1. Deny an out-of-set resolve on an L2 record            -> TestLevelForbidden
   2. Deny an out-of-set park on an L2 record                -> TestLevelForbidden
   3. Allowed L1 resolve + X-Escalation-Identity override    -> TestIdentityOverride
-  4. promote_to_l2 is never gated by X-Escalation-Levels    -> TestIdentityOverride
+  4. promote_to_l2 refuses a levels-only connection whose
+     ceiling lacks level 2 (S2 PRD row 18, superseding the
+     2041 "never gated by levels" contrast)                 -> TestIdentityOverride
   5. Header-less (human) connection keeps FULL L2 authority
      (resume / park / close_only all succeed; resolved_by
      comes from the tool arg, not a server override)        -> TestHumanUnrestrictedFullAuthority
-  6. l2-cascade member resolution is unaffected by the
+  6. L2 cascade member resolution is unaffected by the
      capability guard for a permitted header-less resolve   -> TestCascadeIntactHeaderless
   7. A malformed X-Escalation-Levels header fails closed
      (bad_capability_header, no mutation)                   -> TestMalformedHeaderFailsClosed
 
-Two-way lockstep (beyond the seven scenarios above): the REAL orchestrator
-constant ``orchestrator.harness._WATCHER_ESCALATION_HEADERS`` is imported and
-driven against this running server, proving the client-side header contract
-and the server-side header parser stay in lockstep -> TestWatcherConstantLockstep.
+Boundary row 16 (beyond the seven scenarios above; PRD
+plans/review-all-s3-escalation-server-and-queue-boundary-prd.md §κ): the
+mapping ``escalation.authority.watcher_connection_headers()`` returns -- the
+exact title-case headers the harness puts in the supervised watcher's
+mcp_config -- is sent verbatim to this running server, which reads it through
+``escalation.models.parse_caller_identity`` after fastmcp lower-cases the names
+-> TestWatcherConnectionHeaders. Every other call here that impersonates the
+watcher sends the same mapping, so this module imports nothing from
+orchestrator.
 
 See plans/escalation-connection-capability-guard-prd.md (tasks alpha/beta/gamma).
 """
@@ -43,7 +50,8 @@ from _escalation_seed import seed_escalation
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from escalation.models import Escalation
+from escalation.authority import watcher_connection_headers
+from escalation.models import WATCHER_AUTO_IDENTITY, Escalation
 from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -70,9 +78,9 @@ pytestmark = pytest.mark.medium
 # ``_escalation_seed.seed_escalation``. The ``async def`` partials and ``_seed``
 # below survive on purpose: each is a single delegation carrying one
 # per-module fact (per-tool intent in a docstring, or a default summary), so
-# there is nothing left that could drift. The CALL half's single-source
-# property is asserted, not merely asserted-to:
-# ``test_escalation_http_helper.py`` AST-scans this directory for it.
+# there is nothing left that could drift. That no module here spells a header
+# name as a literal is asserted: ``test_escalation_http_helper.py`` AST-scans
+# this directory for it.
 # ---------------------------------------------------------------------------
 
 
@@ -145,8 +153,8 @@ async def _resolve_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
 
 
 async def _promote_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
-    """``promote_to_l2`` over real HTTP — used to prove it is never gated by
-    X-Escalation-Levels (it is intentionally left ungated)."""
+    """``promote_to_l2`` over real HTTP — used to prove a levels-only connection
+    whose ceiling lacks level 2 may not mint an L2 (S2 PRD row 18)."""
     return await escalation_http_call(base_url, 'promote_to_l2', **kwargs)
 
 
@@ -273,16 +281,17 @@ class TestLevelForbidden:
 
 # ---------------------------------------------------------------------------
 # TestIdentityOverride: X-Escalation-Identity overrides resolved_by on an
-# allowed resolve; promote_to_l2 stays ungated by X-Escalation-Levels.
+# allowed resolve; a levels-only '0,1' promote_to_l2 is level_forbidden
+# (S2 PRD row 18).
 # ---------------------------------------------------------------------------
 
 
 class TestIdentityOverride:
-    """X-Escalation-Identity wins over the resolved_by tool arg; promote_to_l2
-    is never gated by X-Escalation-Levels (contrast)."""
+    """X-Escalation-Identity wins over the resolved_by tool arg; a levels-only
+    '0,1' promote_to_l2 is level_forbidden (S2 PRD row 18)."""
 
     @pytest.mark.asyncio
-    async def test_identity_override_and_promote_ungated_contrast(
+    async def test_identity_override_and_levels_only_promote_refused(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         base_url, queue = http_server
@@ -290,7 +299,7 @@ class TestIdentityOverride:
         # (a) Identity header wins over the tool-arg resolved_by on an allowed resolve.
         esc_l1 = _seed(queue, level=1, task_id='task-l1-identity')
         result_a = await _resolve_over_http(
-            base_url, levels='0,1', identity='orchestrator-escalation-watcher-auto',
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_l1.id, resolution='fixed', action='resume',
             resolved_by='spoofed-by-agent',
         )
@@ -300,11 +309,14 @@ class TestIdentityOverride:
         reread = queue.get(esc_l1.id)
         assert reread is not None
         assert reread.status == 'resolved', f'Expected resolved, got: {reread.status}'
-        assert reread.resolved_by == 'orchestrator-escalation-watcher-auto', (
+        assert reread.resolved_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the header identity to win over the tool arg, got: {reread.resolved_by!r}'
         )
 
-        # (b) Contrast: promote_to_l2 is never gated by X-Escalation-Levels.
+        # (b) A levels-only '0,1' promote is refused and mints no L2: PRD
+        # plans/review-all-s2-typed-escalation-record-facts-prd.md row 18 and
+        # lead ruling S2/OQ-9 (as amended) supersede the 2041 contrast that
+        # promote_to_l2 is never gated by X-Escalation-Levels.
         m1 = _seed(queue, level=1, task_id='task-promote-m1')
         m2 = _seed(queue, level=1, task_id='task-promote-m2')
         result_b = await _promote_over_http(
@@ -313,8 +325,11 @@ class TestIdentityOverride:
             member_ids=[m1.id, m2.id], root_cause='rc-α', evidence='e',
             options=['A', 'B'], summary='cluster',
         )
-        assert result_b.get('status') in {'created', 'updated'}, (
-            f"Expected status in {{'created','updated'}}, got: {result_b}"
+        assert result_b.get('code') == 'level_forbidden', (
+            f"Expected code='level_forbidden', got: {result_b}"
+        )
+        assert queue.find_pending_l2_by_root_cause('rc-α') is None, (
+            'a refused promote must mint no L2'
         )
 
 
@@ -457,19 +472,26 @@ class TestHumanUnrestrictedFullAuthority:
             f'Expected tool-arg resolved_by (no Identity header), got: {reread_c.resolved_by!r}'
         )
 
+        # S2 ε (row 18a): each header-less success keeps its authority but is
+        # warned until ο refuses it.
+        assert all('identity_warning' in result for result in (result_a, result_b, result_c)), (
+            f'Expected identity_warning on every header-less success, got: '
+            f'{[sorted(result) for result in (result_a, result_b, result_c)]}'
+        )
+
 
 # ---------------------------------------------------------------------------
-# TestCascadeIntactHeaderless: l2-cascade member resolution is unaffected by
+# TestCascadeIntactHeaderless: L2 cascade member resolution is unaffected by
 # the capability guard for a permitted header-less parent-L2 resolve.
 # ---------------------------------------------------------------------------
 
 
 class TestCascadeIntactHeaderless:
     """A header-less caller resolving an L2 that carries member L1s still
-    triggers the l2-cascade member resolution (queue.py:483-499): each
-    member is archived with resolved_by=f'l2-cascade:{l2_id}', proving the
-    pre-existing cascade is unaffected by the capability guard on a
-    permitted (header-less) parent-L2 resolve.
+    triggers the member cascade (``EscalationQueue.resolve``): each member is
+    archived with the L2's resolver and ``cascade_parent_id`` naming the L2,
+    proving the pre-existing cascade is unaffected by the capability guard on
+    a permitted (header-less) parent-L2 resolve.
     """
 
     @pytest.mark.asyncio
@@ -507,46 +529,54 @@ class TestCascadeIntactHeaderless:
             assert reread_member.status in {'resolved', 'dismissed'}, (
                 f'Expected member {member.id} archived, got: {reread_member.status}'
             )
-            assert reread_member.resolved_by == f'l2-cascade:{l2.id}', (
-                f'Expected the cascade stamp to override the tool arg for member '
-                f'{member.id}, got: {reread_member.resolved_by!r}'
+            assert reread_member.cascade_parent_id == l2.id, (
+                f'Expected member {member.id} to name its parent L2, got: '
+                f'{reread_member.cascade_parent_id!r}'
+            )
+            assert reread_member.resolved_by == reread_l2.resolved_by, (
+                f"Expected the L2's resolver on member {member.id}, got: "
+                f'{reread_member.resolved_by!r}'
             )
 
 
 # ---------------------------------------------------------------------------
-# TestWatcherConstantLockstep: the REAL orchestrator constant
-# (_WATCHER_ESCALATION_HEADERS) is driven against this running server,
-# proving the client-side header contract and the server-side header parser
-# stay in lockstep.
+# TestWatcherConnectionHeaders: boundary row 16 -- the watcher's connection
+# headers, sent verbatim in title case, are read by the running server after
+# fastmcp lower-cases them.
 # ---------------------------------------------------------------------------
 
 
-class TestWatcherConstantLockstep:
-    """Drives the actual ``orchestrator.harness._WATCHER_ESCALATION_HEADERS``
-    constant against the running escalation server: its Levels='0,1' denies
-    an L2 resolve and its Identity stamps resolved_by on an allowed L1
-    resolve, overriding a spoofed tool arg.
+class TestWatcherConnectionHeaders:
+    """Row 16: ``watcher_connection_headers()`` sent verbatim over real HTTP.
 
-    Closes the gap flagged at orchestrator/src/orchestrator/harness.py:206-211
-    ('No test in this repo exercises this constant against the live server
-    parser') — this is the genuine two-way (client-constant <-> server-
-    enforcement) half of the boundary gate, beyond the seven scenarios above.
+    That mapping is exactly what the harness puts in the supervised watcher's
+    mcp_config. The watcher identity's ``ROLE_LEVEL_ALLOWLIST`` ceiling refuses
+    a ``close_only`` resolve on an L2, and the identity stamps ``resolved_by``
+    on an allowed L1 resolve, overriding a spoofed tool arg. So this pins the
+    title-case to lower-case fold of ``IDENTITY_HEADER`` end to end.
+
+    It does NOT observe the levels header: the identity ceiling refuses the L2
+    whether or not a levels value arrives (see
+    ``TestIdentityDerivedCeiling::test_real_watcher_identity_still_capped_without_levels_header``),
+    so part (a) would stay green if that header were lost or widened. The
+    levels value equals the ceiling by construction
+    (``test_authority.py::TestWatcherConnectionHeaders``), and the levels
+    header's case fold is pinned by the cases that send ``LEVELS_HEADER``
+    through ``capability_headers``:
+    ``TestIdentityDerivedCeiling::test_mapped_identity_levels_header_narrows_ceiling``
+    and ``TestMalformedHeaderFailsClosed``.
     """
 
     @pytest.mark.asyncio
     async def test_real_watcher_headers_deny_l2_and_stamp_l1_identity(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
 
-        # (a) Real watcher headers deny a close_only resolve on an L2 — no mutation.
+        # (a) The watcher identity's ceiling denies a close_only resolve on an L2 — no mutation.
         esc_l2 = _seed(queue, level=2, task_id='task-lockstep-l2')
         result_a = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_l2.id, resolution='x', action='close_only',
         )
         assert result_a.get('code') == 'level_forbidden', (
@@ -566,7 +596,7 @@ class TestWatcherConstantLockstep:
         # stamps resolved_by, overriding a spoofed tool arg.
         esc_l1 = _seed(queue, level=1, task_id='task-lockstep-l1')
         result_b = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_l1.id, resolution='fixed', action='resume',
             resolved_by='spoofed-by-agent',
         )
@@ -576,7 +606,7 @@ class TestWatcherConstantLockstep:
         reread_b = queue.get(esc_l1.id)
         assert reread_b is not None
         assert reread_b.status == 'resolved', f'Expected resolved, got: {reread_b.status}'
-        assert reread_b.resolved_by == identity, (
+        assert reread_b.resolved_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the header identity to win over the spoofed tool arg, got: '
             f'{reread_b.resolved_by!r}'
         )
@@ -609,7 +639,7 @@ class TestIdentityDerivedCeiling:
         esc = _seed(queue, level=2, task_id='task-ceiling-c2')
 
         result = await _resolve_over_http(
-            base_url, identity='orchestrator-escalation-watcher-auto',
+            base_url, identity=WATCHER_AUTO_IDENTITY,
             escalation_id=esc.id, resolution='x', action='close_only',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -634,7 +664,7 @@ class TestIdentityDerivedCeiling:
         esc = _seed(queue, level=2, task_id='task-ceiling-c3-widen')
 
         result = await _resolve_over_http(
-            base_url, levels='0,1,2', identity='orchestrator-escalation-watcher-auto',
+            base_url, levels='0,1,2', identity=WATCHER_AUTO_IDENTITY,
             escalation_id=esc.id, resolution='x', action='close_only',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -656,7 +686,7 @@ class TestIdentityDerivedCeiling:
         esc = _seed(queue, level=1, task_id='task-ceiling-narrow')
 
         result = await _resolve_over_http(
-            base_url, levels='0', identity='orchestrator-escalation-watcher-auto',
+            base_url, levels='0', identity=WATCHER_AUTO_IDENTITY,
             escalation_id=esc.id, resolution='x', action='close_only',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -678,7 +708,7 @@ class TestIdentityDerivedCeiling:
         esc = _seed(queue, level=1, task_id='task-ceiling-positive')
 
         result = await _resolve_over_http(
-            base_url, identity='orchestrator-escalation-watcher-auto',
+            base_url, identity=WATCHER_AUTO_IDENTITY,
             escalation_id=esc.id, resolution='fixed', action='resume',
             resolved_by='spoofed',
         )
@@ -688,7 +718,7 @@ class TestIdentityDerivedCeiling:
         reread = queue.get(esc.id)
         assert reread is not None
         assert reread.status == 'resolved', f'Expected resolved, got: {reread.status}'
-        assert reread.resolved_by == 'orchestrator-escalation-watcher-auto', (
+        assert reread.resolved_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the identity to stamp resolved_by, got: {reread.resolved_by!r}'
         )
 
@@ -739,14 +769,11 @@ class TestIdentityDerivedCeiling:
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         """Proves the deployed watcher is still capped if it drops its levels header."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
         esc = _seed(queue, level=2, task_id='task-ceiling-real-watcher-no-levels')
 
         result = await _resolve_over_http(
-            base_url, identity=identity,
+            base_url, identity=WATCHER_AUTO_IDENTITY,
             escalation_id=esc.id, resolution='x', action='close_only',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -815,15 +842,12 @@ class TestPromoteL2Gate:
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         """No-op regression guard: the deployed watcher can still mint L2."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
         m1 = _seed(queue, level=1, task_id='task-promote-gate-realwatcher-m1')
         root_cause = 'rc-promote-gate-realwatcher'
 
         result = await _promote_over_http(
-            base_url, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             task_id='task-promote-gate-realwatcher', agent_role='escalation-watcher-auto',
             member_ids=[m1.id], root_cause=root_cause, evidence='e',
             options=['A', 'B'], summary='cluster',
@@ -849,11 +873,16 @@ class TestL2AutoCloseCarveout:
     """Task 2630's narrow ``close_only``-only carve-out above the auto-watcher's
     ``{0,1}`` level ceiling (``escalation.authority.l2_auto_close_class``).
 
-    Unless noted, these drive the REAL
-    ``orchestrator.harness._WATCHER_ESCALATION_HEADERS`` constant
-    (levels='0,1', identity='orchestrator-escalation-watcher-auto') against
-    the running server — the same header pair the deployed watcher sends —
-    for two-way lockstep fidelity (mirrors TestWatcherConstantLockstep).
+    Unless noted, these send ``watcher_connection_headers()`` to the running
+    server -- the same header pair the deployed watcher sends (mirrors
+    TestWatcherConnectionHeaders, boundary row 16).
+
+    Classes (a) superseded_main_sweep and (b) self_cleared_infra are authorised
+    by the evidence quoted in ``resolution``. Class (c) stale_task_scoped is
+    authorised by no text at all: only the task store reading the subject task
+    done or cancelled (task 9765). This module's server is served with no
+    task-status lookup, so every class (c) close here is refused; its closes
+    are driven in ``tests/test_corroborated_auto_close.py``.
 
     RED at this step: ``resolve_issue`` does not yet consult
     ``l2_auto_close_class``, so both positive scenarios below (which must
@@ -869,11 +898,7 @@ class TestL2AutoCloseCarveout:
         both close (dismissed, resolution_action='close_only') with
         resolved_by stamped from the identity header — NOT the spoofed tool
         arg — and the record archived out of the queue root."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
 
         # (a) superseded_main_sweep — newer sweep esc id + ancestor/green proof,
         # mirrors harness._close_superseded_main_sweep_escalations's own filing
@@ -883,7 +908,7 @@ class TestL2AutoCloseCarveout:
             agent_role='orchestrator-main-sweep', category='infra_issue',
         )
         result_a = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_a.id, action='close_only',
             resolution=(
                 'Superseded by newer sweep escalation esc-main-sweep-9f8e7d6c5b4a; '
@@ -902,7 +927,7 @@ class TestL2AutoCloseCarveout:
         assert reread_a.resolution_action == 'close_only', (
             f"Expected resolution_action='close_only', got: {reread_a.resolution_action!r}"
         )
-        assert reread_a.resolved_by == 'orchestrator-escalation-watcher-auto', (
+        assert reread_a.resolved_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the identity header to stamp resolved_by (not the spoofed '
             f'tool arg), got: {reread_a.resolved_by!r}'
         )
@@ -917,7 +942,7 @@ class TestL2AutoCloseCarveout:
             agent_role='escalation-watcher-auto', category='infra_issue',
         )
         result_b = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_b.id, action='close_only',
             resolution='live probe: curator paused=false — transient infra self-cleared',
             resolved_by='spoofed-by-agent',
@@ -932,7 +957,7 @@ class TestL2AutoCloseCarveout:
         assert reread_b.resolution_action == 'close_only', (
             f"Expected resolution_action='close_only', got: {reread_b.resolution_action!r}"
         )
-        assert reread_b.resolved_by == 'orchestrator-escalation-watcher-auto', (
+        assert reread_b.resolved_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the identity header to stamp resolved_by, got: {reread_b.resolved_by!r}'
         )
         assert not (queue.queue_dir / f'{esc_b.id}.json').exists(), (
@@ -940,67 +965,20 @@ class TestL2AutoCloseCarveout:
         )
 
     @pytest.mark.asyncio
-    async def test_stale_task_scoped_non_infra_category_closes_over_http(
-        self, http_server: tuple[str, EscalationQueue],
-    ) -> None:
-        """(1b) Class (c) stale_task_scoped is the broadest, category-agnostic
-        class — unlike (a)/(b) it can auto-close non-infra categories too
-        (e.g. task_failure). Verify the full end-to-end mutation (dismissed,
-        resolution_action stamped, resolved_by from the identity header,
-        archived out of the queue root) over HTTP, not just the pure
-        ``l2_auto_close_class`` unit return value."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
-        base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
-
-        esc = _seed(
-            queue, level=2, task_id='task-stale-task-scoped',
-            agent_role='implementer', category='task_failure',
-        )
-        result = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
-            escalation_id=esc.id, action='close_only',
-            resolution='Subject task status=done per get_task; escalation moot.',
-            resolved_by='spoofed-by-agent',
-            resolution_class='benign',
-        )
-        assert 'code' not in result and 'error' not in result, (
-            f'Expected a clean success (stale_task_scoped class + evidence), got: {result}'
-        )
-        reread = queue.get(esc.id)
-        assert reread is not None
-        assert reread.status == 'dismissed', f'Expected dismissed, got: {reread.status}'
-        assert reread.resolution_action == 'close_only', (
-            f"Expected resolution_action='close_only', got: {reread.resolution_action!r}"
-        )
-        assert reread.resolved_by == 'orchestrator-escalation-watcher-auto', (
-            f'Expected the identity header to stamp resolved_by (not the spoofed '
-            f'tool arg), got: {reread.resolved_by!r}'
-        )
-        assert not (queue.queue_dir / f'{esc.id}.json').exists(), (
-            'Expected the auto-closed record archived out of the queue root'
-        )
-
-    @pytest.mark.asyncio
     async def test_non_allowlisted_category_still_forbidden(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
-        """(2) A category outside the allowlist (scope_violation, no class-c
-        status citation either) stays level_forbidden — no mutation."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
+        """(2) A category outside classes (a) and (b) (scope_violation), on a
+        server with no task-status lookup to corroborate class (c), stays
+        level_forbidden — no mutation."""
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
         esc = _seed(
             queue, level=2, task_id='task-non-allowlisted-category',
             agent_role='implementer', category='scope_violation',
         )
 
         result = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc.id, action='close_only', resolution='x',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -1023,11 +1001,7 @@ class TestL2AutoCloseCarveout:
         """(3) An otherwise-matching record (infra_issue + valid probe evidence)
         stays level_forbidden when action is 'resume' or 'park' — only
         close_only is carved out."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
         probe_resolution = 'live probe: curator paused=false — transient infra self-cleared'
 
         esc_resume = _seed(
@@ -1035,7 +1009,7 @@ class TestL2AutoCloseCarveout:
             agent_role='implementer', category='infra_issue',
         )
         result_resume = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_resume.id, action='resume', resolution=probe_resolution,
         )
         assert result_resume.get('code') == 'level_forbidden', (
@@ -1055,7 +1029,7 @@ class TestL2AutoCloseCarveout:
             agent_role='implementer', category='infra_issue',
         )
         result_park = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_park.id, action='park', resolution=probe_resolution,
         )
         assert result_park.get('code') == 'level_forbidden', (
@@ -1077,18 +1051,14 @@ class TestL2AutoCloseCarveout:
     ) -> None:
         """(4) An allowlisted category (infra_issue) with close_only but a
         resolution carrying no structural evidence token stays level_forbidden."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
         esc = _seed(
             queue, level=2, task_id='task-missing-evidence',
             agent_role='implementer', category='infra_issue',
         )
 
         result = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc.id, action='close_only', resolution='looks fine now',
         )
         assert result.get('code') == 'level_forbidden', (
@@ -1109,24 +1079,23 @@ class TestL2AutoCloseCarveout:
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         """(5) The denylist wins even when a class predicate would otherwise
-        match: a design_concern record carrying valid class-c evidence, and an
-        orchestrator-deterministic-filed infra_issue carrying valid class-b
-        evidence, both stay level_forbidden."""
-        from orchestrator.harness import _WATCHER_ESCALATION_HEADERS
-
+        match: a design_concern record whose resolution cites a terminal task
+        status, and an orchestrator-deterministic-filed infra_issue carrying
+        valid class-b evidence, both stay level_forbidden."""
         base_url, queue = http_server
-        levels = _WATCHER_ESCALATION_HEADERS['X-Escalation-Levels']
-        identity = _WATCHER_ESCALATION_HEADERS['X-Escalation-Identity']
 
         # (a) design_concern — a born-at-L2 human-judgment category — is never
-        # auto-closable even though the resolution cites a terminal task status
-        # (class (c)'s evidence).
+        # auto-closable even though the resolution cites a terminal task status.
+        # Class (c) is authorised by the task store, not by that text, and this
+        # module's server has no lookup, so here (a) only re-proves that refusal.
+        # The denylist is driven against a store that reads the task done in
+        # tests/test_corroborated_auto_close.py::test_the_denylist_refuses_the_watchers_stale_close_before_the_store_is_read.
         esc_design = _seed(
             queue, level=2, task_id='task-denylist-design-concern',
             agent_role='implementer', category='design_concern',
         )
         result_design = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_design.id, action='close_only',
             resolution='Subject task main-sweep-abc status=done (terminal); safe to close.',
         )
@@ -1150,7 +1119,7 @@ class TestL2AutoCloseCarveout:
             agent_role='orchestrator-deterministic', category='infra_issue',
         )
         result_deterministic = await _resolve_over_http(
-            base_url, levels=levels, identity=identity,
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc_deterministic.id, action='close_only',
             resolution='live probe: ActiveState=active',
         )
@@ -1232,7 +1201,7 @@ class TestTriageAnnotationUngated:
         # triaged_by is server-attributed from the identity header, winning
         # over a spoofed tool arg.
         result_a = await _stamp_triage_over_http(
-            base_url, levels='0,1', identity='orchestrator-escalation-watcher-auto',
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc.id,
             triaged_by='spoofed-by-agent',
             triage_note='task-604 status==done | probe: get_task 604 -> status=done',
@@ -1243,7 +1212,7 @@ class TestTriageAnnotationUngated:
         assert 'error' not in result_a, f'Unexpected error: {result_a}'
         assert result_a['id'] == esc.id
         assert result_a['triaged_at'] is not None
-        assert result_a['triaged_by'] == 'orchestrator-escalation-watcher-auto', (
+        assert result_a['triaged_by'] == WATCHER_AUTO_IDENTITY, (
             f'Expected the identity header to win over the spoofed tool arg, got: '
             f"{result_a['triaged_by']!r}"
         )
@@ -1256,7 +1225,7 @@ class TestTriageAnnotationUngated:
         assert reread_a is not None
         assert reread_a.status == 'pending'
         assert reread_a.triaged_at is not None
-        assert reread_a.triaged_by == 'orchestrator-escalation-watcher-auto', (
+        assert reread_a.triaged_by == WATCHER_AUTO_IDENTITY, (
             f'Expected the on-disk record to carry the header-attributed identity, '
             f'got: {reread_a.triaged_by!r}'
         )
@@ -1268,7 +1237,7 @@ class TestTriageAnnotationUngated:
         # (b) The SAME capped connection is still denied a resolve (action=
         # 'resume') on the same record — no mutation, triaged_at unchanged.
         result_b = await _resolve_over_http(
-            base_url, levels='0,1', identity='orchestrator-escalation-watcher-auto',
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc.id, resolution='x', action='resume',
         )
         assert result_b.get('code') == 'level_forbidden', (
@@ -1335,7 +1304,7 @@ class TestAmendAnnotationUngated:
         esc = _seed(queue, level=2, task_id='task-amend-identity')
 
         result = await _amend_over_http(
-            base_url, levels='0,1', identity='orchestrator-escalation-watcher-auto',
+            base_url, headers=watcher_connection_headers(),
             escalation_id=esc.id, summary='attributed ruling',
             agent_role='spoofed-by-agent',
         )
@@ -1344,7 +1313,7 @@ class TestAmendAnnotationUngated:
         reread = queue.get(esc.id)
         assert reread is not None
         [entry] = reread.amendments
-        assert entry['agent_role'] == 'orchestrator-escalation-watcher-auto', (
+        assert entry['agent_role'] == WATCHER_AUTO_IDENTITY, (
             f'Expected the identity header to win over the spoofed tool arg, '
             f"got: {entry['agent_role']!r}"
         )

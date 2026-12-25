@@ -5,7 +5,8 @@ Description=Daily timer for the legibility trickle health probe (%i)
 # THE NIGHTLY LADDER (OPERATIONS.md §12 carries the authoritative table):
 #   03:00  legibility-trickle@            -- the night's run
 #   03:30  fused-memory-flag-marker-sweep
-#   04:00  reclaim-orphaned-worktrees + legibility-transcript-check (double-booked)
+#   04:00  orphaned-worktree-reclaim + legibility transcript check recurrence
+#          chains (tasks, not timers)
 #   04:30  THIS PROBE
 #   05:00  memory-metadata-coverage-census
 #

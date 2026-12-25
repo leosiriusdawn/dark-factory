@@ -217,7 +217,7 @@ class TestB6CollectionWidth:
         config = _config(mock_config, width=NARROW)
         embedder = MagicMock()
         embedder.create = AsyncMock(return_value=_vector(NARROW))
-        candidate = CandidateTask(title='t', description='d', files_to_modify=[], priority='low')
+        candidate = CandidateTask(title='t', description='d', files=[], priority='low')
 
         with _live_collection(collection, size=WIDE) as qdrant:
             curator = TaskCurator(

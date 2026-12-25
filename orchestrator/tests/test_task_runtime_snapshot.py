@@ -8,9 +8,8 @@ output, and never the raw accessor called in isolation from the tool.
 
 This closes a seam neither leg's own unit tests exercise alone:
 
-- ``escalation/tests/test_task_runtime_state_tool.py`` stubs the harness
-  with ``types.SimpleNamespace`` stand-ins for ``TaskRuntimeState`` and never
-  touches real disk.
+- ``test_ops_tools.py``'s get_task_runtime_state tests stub the harness
+  with hand-built ``TaskRuntimeState`` entries and never touch real disk.
 - ``orchestrator/tests/test_task_runtime.py`` calls
   ``build_task_runtime_snapshot`` directly and never goes through the tool.
 
@@ -28,17 +27,16 @@ test passes on arrival).
 from __future__ import annotations
 
 import asyncio
-import types
 from pathlib import Path
 
 import pytest
+from _escalation_server_factory import StubHarnessOps, dark_factory_server
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 from _task_runtime_fixtures import make_task_artifacts, warm_config
 from escalation.queue import EscalationQueue
-from escalation.server import create_server
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.lane_lifecycle import LaneState
@@ -83,10 +81,10 @@ def _tool_runtime_tasks(git_ops: GitOps, tmp_path: Path) -> tuple[dict[int, dict
     as emitted server-side — the dashboard synthesizes ``True`` client-side
     when the escalation server itself is unreachable).
     """
-    fixture = types.SimpleNamespace(
+    fixture = StubHarnessOps(
         task_runtime_snapshot=lambda: build_task_runtime_snapshot(git_ops=git_ops, event_store=None),
     )
-    server = create_server(EscalationQueue(tmp_path / 'esc'), harness=fixture)
+    server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), ops=fixture)
     tool = asyncio.run(server.get_tool('get_task_runtime_state'))
     assert tool is not None
     result = tool.fn()  # type: ignore[union-attr]
@@ -111,9 +109,9 @@ class TestB1PooledRoundtrip:
         lifecycle.note_assigned('_lane-3', task_id='42')
         ta = make_task_artifacts(worktree_base, '_lane-3', '42')
         ta.write_plan({'steps': [{'id': 's1', 'status': 'done'}]})
-        ta.append_iteration_log({'note': 'iter-1'})
-        ta.append_iteration_log({'note': 'iter-2'})
-        ta.append_iteration_log({'note': 'iter-3'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=2, summary='iter-2'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=3, summary='iter-3'))
         ta.write_review('reviewer-a', {'verdict': 'PASS', 'issues': []})
 
         by_task, offline = _tool_runtime_tasks(git_ops, tmp_path)
@@ -149,8 +147,8 @@ class TestB2NonPooled:
             {'id': 's1', 'status': 'done'},
             {'id': 's2', 'status': 'pending'},
         ]})
-        ta.append_iteration_log({'note': 'iter-1'})
-        ta.append_iteration_log({'note': 'iter-2'})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='iter-1'))
+        ta.append_iteration_entry(ImplementerIteration(iteration=2, summary='iter-2'))
 
         by_task, offline = _tool_runtime_tasks(git_ops, tmp_path)
 

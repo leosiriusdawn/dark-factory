@@ -24,7 +24,7 @@ from _injected_backends import injected_backends
 from _queued_write_fixtures import envelope, episode_write
 
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.dependency_direction_check import (
+from fused_memory.recon_state.dependency_direction_check import (
     REVERSED,
     SIBLING_SEQUENTIAL,
     UNSUPPORTED,

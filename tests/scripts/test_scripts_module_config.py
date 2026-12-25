@@ -67,11 +67,11 @@ from typing import Any
 
 import pytest
 import verify_command_invariants as vci
-from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from verify_budget_policy import min_budget
 
-from orchestrator import verify, verify_cmd, verify_plan
+from orchestrator import verify_budget, verify_cmd, verify_plan
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -730,7 +730,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
     single observable signal that the ambient dependency exists.
 
     The post-fix GREEN is reachable rather than assumed, measured at the same
-    base: ``_discover_module_configs``, ``derive_verify_plan`` and
+    base: ``config.discover_module_configs``, ``derive_verify_plan`` and
     ``verify._executed_module_configs_from_plan`` are unaffected by the
     poisoned env.
 
@@ -898,7 +898,7 @@ def test_scripts_diff_is_lint_gated(
     # POSIX prefix that for_module resolves by.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3445), so nothing below can '
+        f'config.discover_module_configs walk (task 3445), so nothing below can '
         f'gate a {MODULE_PREFIX}/ diff. Discovered: {sorted(discovered)}'
     )
 
@@ -913,7 +913,7 @@ def test_scripts_diff_is_lint_gated(
     # verify. A prefix deeper than lock_depth is honoured by
     # run_full_verification (which iterates module_configs.values() directly)
     # but unreachable via scheduler/workflow, which pass normalize_lock-
-    # truncated keys; config._discover_module_configs only WARNS, it does not
+    # truncated keys; config.discover_module_configs only WARNS, it does not
     # fail, so nothing but this assertion would surface the mismatch.
     cfg = OrchestratorConfig(project_root=REPO_ROOT)
     prefix_depth = len(MODULE_PREFIX.split('/'))
@@ -923,7 +923,7 @@ def test_scripts_diff_is_lint_gated(
         'workflow._resolve_module_configs truncate module paths to lock_depth '
         'components via shared.locking.normalize_lock, so this config would be '
         'unreachable through the path that dispatches verify — '
-        'config._discover_module_configs logs a warning for exactly this case '
+        'config.discover_module_configs logs a warning for exactly this case '
         'and carries on'
     )
 
@@ -1301,7 +1301,7 @@ def test_type_gates_resolve_pyright_without_npx(
     candidate for this. That file's
     ``test_no_discovered_module_config_shells_a_guarded_command_through_npx``
     and ``test_every_discovered_pyright_type_gate_resolves_through_uv_run``
-    walk all nine configs ``config._discover_module_configs`` returns, and it
+    walk all nine configs ``config.discover_module_configs`` returns, and it
     was GENERALISED FROM these per-module guards after both existed rather
     than bolted on ahead of them. Only two of this guard's five assertions
     were promoted repo-wide: the exact-token ``npx`` ban, and the "pyright
@@ -1343,7 +1343,7 @@ def test_type_gates_resolve_pyright_without_npx(
         mc = discovered.get(prefix)
         assert mc is not None, (
             f'{prefix}/orchestrator.yaml is no longer discovered by '
-            '_discover_module_configs, so its type gate cannot be checked '
+            'config.discover_module_configs, so its type gate cannot be checked '
             '(task 4358)'
         )
         cmd = mc.type_check_command
@@ -1502,7 +1502,7 @@ def test_scripts_full_suite_pytest_covers_scripts_tests(
     # TypeError rather than on the claim.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk, so nothing below can gate a '
+        f'config.discover_module_configs walk, so nothing below can gate a '
         f'{MODULE_PREFIX}/ diff. Discovered: {sorted(discovered)}'
     )
     mc = discovered[MODULE_PREFIX]
@@ -1765,7 +1765,7 @@ def test_root_fleet_chain_and_scripts_module_agree_on_the_scripts_suites(
     discovered = discover_module_configs()
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk. Discovered: {sorted(discovered)}'
+        f'config.discover_module_configs walk. Discovered: {sorted(discovered)}'
     )
     mc = discovered[MODULE_PREFIX]
     assert mc.test_command, (
@@ -1836,7 +1836,7 @@ MEASURED_SUITE_WORST_SECS = 1757.7066225456074
 # tests/scripts/test_module_verify_budgets.py — so that a re-measurement over
 # there does not have to be chased into this comment, which is the lockstep
 # duplication that table's own comment exists to refuse. Importing
-# module_budget_family.min_budget imports an EXPRESSION, not a MEASUREMENT: this
+# verify_budget_policy.min_budget imports an EXPRESSION, not a MEASUREMENT: this
 # module's worst-run figure above stays this module's own, and the sibling's
 # stays the sibling's.
 #
@@ -1893,7 +1893,7 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     (task 5280), not by a yaml budget.
 
     (d) exercises the REAL precedence mechanism
-    (``verify._resolve_verify_timeout``) rather than restating it, so the
+    (``verify_budget.resolve_verify_timeout``) rather than restating it, so the
     assertion cannot drift from the code that implements it.
     """
     mc = discover_module_configs()[MODULE_PREFIX]
@@ -1935,9 +1935,9 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     )
 
     # (d) verify.py's documented precedence actually honours it, warm.
-    resolved = verify._resolve_verify_timeout(cfg, mc, is_cold=False)
+    resolved = verify_budget.resolve_verify_timeout(cfg, mc, is_cold=False, merge_cold=False)
     assert resolved == mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout returned {resolved} for a warm verify, not '
+        f'verify_budget.resolve_verify_timeout returned {resolved} for a warm verify, not '
         f'the module budget {mc.verify_command_timeout_secs} (task 3458) — the '
         'per-module override is not reaching the code path that enforces it'
     )
@@ -1947,7 +1947,7 @@ def test_scripts_module_carries_its_own_measured_verify_budget(
     # specific failure mode (module override not reaching the resolver)
     # rather than making a reader re-derive it from (c).
     assert resolved != root_warm, (
-        f'_resolve_verify_timeout returned the repo-root global {root_warm} '
+        f'verify_budget.resolve_verify_timeout returned the repo-root global {root_warm} '
         f'rather than the module budget for {MODULE_PREFIX}'
     )
 
@@ -1983,11 +1983,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
 
     Task 3458 declares ``verify_command_timeout_secs`` but leaves
     ``verify_cold_command_timeout_secs`` UNSET on this module (no build step
-    to budget for). Per ``verify._resolve_verify_timeout``'s documented
+    to budget for). Per ``verify_budget.resolve_verify_timeout``'s documented
     cascade, an unset module cold knob falls through to
     ``config.verify_cold_command_timeout_secs`` (the repo-root
     ``dark-factory-orchestrator.yaml::verify_cold_command_timeout_secs``) —
-    NOT to the new warm value — and ``is_merge_verify=True`` wins first with
+    NOT to the new warm value — and ``merge_cold=True`` wins first with
     ``config.merge_verify_cold_command_timeout_secs`` (shipped by the
     package-bundled ``orchestrator/src/orchestrator/defaults.yaml`` and not
     overridden by the root yaml).
@@ -2024,11 +2024,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     # (b) Warm (non-merge) cold verify falls through to the ROOT cold ceiling,
     # NOT the new warm value.
     root_cold = cfg.verify_cold_command_timeout_secs
-    resolved_cold = verify._resolve_verify_timeout(
-        cfg, mc, is_cold=True, is_merge_verify=False
+    resolved_cold = verify_budget.resolve_verify_timeout(
+        cfg, mc, is_cold=True, merge_cold=False
     )
     assert resolved_cold == root_cold, (
-        f'_resolve_verify_timeout(is_cold=True) returned {resolved_cold}, not '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned {resolved_cold}, not '
         f'the repo-root verify_cold_command_timeout_secs={root_cold} (task '
         f'3458). {MODULE_PREFIX}/orchestrator.yaml leaves its own cold knob '
         'UNSET deliberately, so a cold verify must fall through to the root '
@@ -2043,14 +2043,14 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
     # — only if root_cold >= root_warm is also assumed, which is true on this
     # config but is not itself asserted anywhere.)
     assert resolved_cold != mc.verify_command_timeout_secs, (
-        f'_resolve_verify_timeout(is_cold=True) returned the module\'s WARM '
+        f'verify_budget.resolve_verify_timeout(is_cold=True) returned the module\'s WARM '
         f'budget ({mc.verify_command_timeout_secs}) rather than falling '
         'through to the root cold ceiling (task 3458) — this is precisely the '
         'misreading this guard exists to make un-silent: an unset cold knob '
         'does not "inherit" the new warm budget'
     )
 
-    # (c) The merge-cold knob wins first when is_merge_verify=True.
+    # (c) The merge-cold knob wins first when merge_cold=True.
     merge_cold = cfg.merge_verify_cold_command_timeout_secs
     assert merge_cold is not None, (
         'config.merge_verify_cold_command_timeout_secs is None — the '
@@ -2058,11 +2058,11 @@ def test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling(
         'expected to ship this (task 3458), so there is nothing for the '
         'merge-cold assertion below to check against'
     )
-    resolved_merge_cold = verify._resolve_verify_timeout(
-        cfg, mc, is_cold=True, is_merge_verify=True
+    resolved_merge_cold = verify_budget.resolve_verify_timeout(
+        cfg, mc, is_cold=True, merge_cold=True
     )
     assert resolved_merge_cold == merge_cold, (
-        f'_resolve_verify_timeout(is_cold=True, is_merge_verify=True) returned '
+        f'verify_budget.resolve_verify_timeout(is_cold=True, merge_cold=True) returned '
         f'{resolved_merge_cold}, not '
         f'config.merge_verify_cold_command_timeout_secs={merge_cold} (task '
         '3458) — the merge-cold knob should win before the module/root cold '

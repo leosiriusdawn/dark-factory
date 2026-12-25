@@ -44,6 +44,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 
+from escalation.action_effects import RESOLVE_ACTIONS
 from escalation.authority import (
     L2_AUTO_CLOSE_DENY_CATEGORIES,
     L2_AUTO_CLOSE_DENY_ROLES,
@@ -53,7 +54,7 @@ from escalation.authority import (
 )
 from escalation.classify import HUMAN_RULED, resolver_tier
 from escalation.models import Escalation
-from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
+from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
@@ -163,13 +164,8 @@ _MILESTONE_CATEGORIES: frozenset[str] = frozenset({
 #: report also needs the observed side to be present, and counts both absences
 #: in the same ``not_comparable`` bucket.
 #:
-#: Must equal ``REVERSIBLE_ACTIONS & set(escalation.server.RESOLVE_ACTIONS)``,
-#: and is pinned in lockstep by a cross-module TEST import rather than derived
-#: by a production one — importing the MCP server here would invert the layer
-#: direction and pull fastmcp into every reader of the archive. This mirrors the
-#: convention ``escalation/src/escalation/authority.py`` already uses for the
-#: watcher identity string and ``action_effects.py`` for its target statuses.
-COMPARABLE_ACTIONS: frozenset[str] = frozenset({'close_only', 'resume'})
+#: Derived from ``escalation/src/escalation/action_effects.py::RESOLVE_ACTIONS``.
+COMPARABLE_ACTIONS: frozenset[str] = frozenset(str(a) for a in RESOLVE_ACTIONS if a in REVERSIBLE_ACTIONS)
 
 #: The C1 ``resolution_action`` a proposal is scored against when it is not
 #: itself a C1 value but ends in one. A ``done_flip`` marks the task done and
@@ -544,9 +540,9 @@ def _resolved_at(record: Escalation) -> datetime | None:
 
 
 #: The CONTENT faults the sweep treats as "skip this record", passed to
-#: ``escalation/src/escalation/queue.py::read_escalation_for_scan`` rather than
+#: ``escalation/src/escalation/scan.py::read_escalation_for_scan`` rather than
 #: hard-coded there — queue.py and sweep.py deliberately catch different tuples.
-#: ``ValueError`` is a deliberate member and wider than queue.py's own tuple:
+#: ``ValueError`` is a deliberate member and wider than scan.py's default tuple:
 #: ``UnicodeDecodeError`` on a truncated or binary file subclasses it, and this
 #: sweep must survive one, since a single escaping exception anywhere in a
 #: 5000-record queue costs the entire weekly measurement.
@@ -561,13 +557,13 @@ def agreement_report(
     """Count how often the shadow proposals matched what actually happened.
 
     Sweeps the queue root and its archive through
-    ``escalation/src/escalation/queue.py::iter_all_escalation_paths``, which
+    ``escalation/src/escalation/scan.py::iter_all_escalation_paths``, which
     already handles root-wins-on-collision, archive-only multi-date duplicates
     and a missing directory (yields nothing rather than raising). Records with
     no parsable shadow ruling are skipped — the overwhelming majority carry
     none.
 
-    Each file is read through ``queue.py::read_escalation_for_scan``, the
+    Each file is read through ``scan.py::read_escalation_for_scan``, the
     audited helper every unlocked glob-then-read scan in this package uses, NOT
     an inline ``read_text``. This is a snapshot-then-read over a LIVE tree: the
     skill points the operator at ``<project_root>/data/escalations``, and a
@@ -598,7 +594,7 @@ def agreement_report(
 
     ``self_resolved`` — ``triaged_by is not None and triaged_by ==
     resolved_by`` — is the bucket task 5361 made necessary.
-    ``escalation/src/escalation/classify.py::_HUMAN_RESOLVERS`` contains
+    ``escalation/src/escalation/authority.py::HUMAN_IDENTITIES`` contains
     ``escalation-watcher``, so a watcher that stamps a proposal and then closes
     the record itself under that standing rule would otherwise be read back as
     a human agreeing with itself, inflating the very ``design_concern`` class

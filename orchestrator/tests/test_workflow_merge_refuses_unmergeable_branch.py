@@ -34,6 +34,7 @@ from _workflow_helpers import _bind_landed_row, _Fixture, _make, _make_git_ops
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+from orchestrator.artifacts import ImplementerIteration
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -85,11 +86,10 @@ class _Scene:
         wf.scheduler.get_task = AsyncMock(return_value={'id': TASK_ID, 'metadata': {}})
         wf._ensure_steward_started = AsyncMock()
         wf._await_steward_completion = AsyncMock()
-        self.fixture.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': self.task_commit,
-        })
+        self.fixture.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit=self.task_commit, summary='s1',
+        ))
         self.submit = AsyncMock(return_value=WorkflowOutcome.REQUEUED)
         wf._submit_to_merge_queue = self.submit
 

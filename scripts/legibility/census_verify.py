@@ -3,14 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
-from pathlib import Path
 
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-if (_ORCH_SRC := str(Path(__file__).resolve().parents[2] / "orchestrator" / "src")) not in sys.path:
-    sys.path.insert(0, _ORCH_SRC)
-
+import _checkout as _checkout
 from legibility import census_headroom, census_verdicts, coder
 from legibility import verdict as verdict_mod
 from orchestrator.agents import code_quality

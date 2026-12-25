@@ -1,13 +1,11 @@
 """Regression-guard tests for mcp_lifecycle constants and helpers.
 
-TestApplyMcpStartupEnv — MCP_STARTUP_TIMEOUT_MS constant and
-apply_mcp_startup_env() helper (step-1/step-2).
-
 TestMcpConfigServerSet — mcp_config_json() assembles exactly fused-memory,
 plus escalation when a URL is given, and no other server.
 
-TestInvokeInjectsMcpStartupTimeout — _invoke_claude_with_sandbox injects
-MCP_TIMEOUT into env_overrides (step-5/step-6).
+TestMcpConfigEscalationIdentity — every escalation block carries an identity
+header; a URL without one is refused (task 9817, S2 PRD mu, C6). The tracked
+.mcp.json files expand ESCALATION_IDENTITY_ENV with a human default.
 
 TestManagedRuntimeDataDirs — managed_runtime_data_dirs() pure helper: XDG
 override, home fallback, and not-under-project-root (task 2439 step-1/step-2).
@@ -29,6 +27,7 @@ scheduler.py and agents/memory_recall.py, so no second copy can drift
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,56 +35,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import shared.mcp_envelope
 from _orch_helpers import pydantic_spec
+from escalation.authority import HUMAN_IDENTITIES, watcher_connection_headers
+from escalation.models import IDENTITY_HEADER, parse_caller_identity
 
 import orchestrator.mcp_lifecycle
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp_lifecycle import (
+    ESCALATION_IDENTITY_ENV,
     plan_tools_mcp_server,
     verdict_tools_mcp_server,
 )
-
-# ---------------------------------------------------------------------------
-# Step-1/Step-2: apply_mcp_startup_env + MCP_STARTUP_TIMEOUT_MS
-# ---------------------------------------------------------------------------
-
-
-class TestApplyMcpStartupEnv:
-    """apply_mcp_startup_env injects MCP_TIMEOUT, is copy-safe, and lets
-    explicit caller values win."""
-
-    def test_none_input_returns_dict_with_mcp_timeout(self):
-        """apply_mcp_startup_env(None) returns dict containing MCP_TIMEOUT==MCP_STARTUP_TIMEOUT_MS."""
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS, apply_mcp_startup_env
-
-        result = apply_mcp_startup_env(None)
-        assert isinstance(result, dict)
-        assert 'MCP_TIMEOUT' in result
-        assert result['MCP_TIMEOUT'] == MCP_STARTUP_TIMEOUT_MS
-
-    def test_existing_keys_are_preserved(self):
-        """Passed keys survive; result also gains MCP_TIMEOUT."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'FOO': 'bar'})
-        assert result['FOO'] == 'bar'
-        assert 'MCP_TIMEOUT' in result
-
-    def test_input_dict_is_not_mutated(self):
-        """apply_mcp_startup_env returns a copy; the original dict is unchanged."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        original = {'FOO': 'bar'}
-        result = apply_mcp_startup_env(original)
-        assert result is not original
-        assert 'MCP_TIMEOUT' not in original
-
-    def test_explicit_mcp_timeout_wins(self):
-        """An explicit MCP_TIMEOUT value in env_overrides is not overwritten."""
-        from orchestrator.mcp_lifecycle import apply_mcp_startup_env
-
-        result = apply_mcp_startup_env({'MCP_TIMEOUT': '5'})
-        assert result['MCP_TIMEOUT'] == '5'
-
 
 # ---------------------------------------------------------------------------
 # mcp_config_json server set
@@ -110,171 +69,159 @@ class TestMcpConfigServerSet:
 
         mock_orch_config.fused_memory.url = 'http://localhost:8000'
         lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
+        out = lifecycle.mcp_config_json(
+            escalation_url='http://h:9999/mcp', escalation_identity='claude-task-9-steward',
+        )
 
         assert set(out['mcpServers']) == {'fused-memory', 'escalation'}
 
 
 # ---------------------------------------------------------------------------
-# Step-1/Step-2 (task 2042): mcp_config_json escalation_headers
+# mcp_config_json escalation identity (task 9817, S2 PRD mu, C6, row 26)
 # ---------------------------------------------------------------------------
 
+_ESC_URL = 'http://h:9999/mcp'
 
-class TestMcpConfigEscalationHeaders:
-    """mcp_config_json() attaches escalation_headers to the escalation block
-    only when BOTH escalation_url and escalation_headers are supplied; the
-    default (no headers) output stays byte-for-byte unchanged so every other
-    caller (steward, review-checkpoint, workflow, dry-run-unblock) keeps
-    full-authority, header-less connections."""
 
-    def test_headers_and_url_both_present_in_escalation_block(self, mock_orch_config):
-        """escalation_headers + escalation_url -> escalation block carries both url and the exact headers dict."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
+def _lifecycle(mock_orch_config):
+    from orchestrator.mcp_lifecycle import McpLifecycle
 
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {
-            'X-Escalation-Levels': '0,1',
-            'X-Escalation-Identity': 'orchestrator-escalation-watcher-auto',
+    mock_orch_config.fused_memory.url = 'http://localhost:8000'
+    return McpLifecycle(mock_orch_config)
+
+
+class TestMcpConfigEscalationIdentity:
+    """Every escalation block mcp_config_json() builds carries an identity,
+    taken from escalation_identity or escalation_headers; a URL without one
+    is refused."""
+
+    def test_identity_kwarg_becomes_the_identity_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation'] == {
+            'type': 'http',
+            'url': _ESC_URL,
+            'headers': {IDENTITY_HEADER: 'claude-task-9-steward'},
         }
-        out = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
+
+    @pytest.mark.parametrize('identity', [None, '', '   '])
+    def test_url_without_identity_is_refused(self, mock_orch_config, identity):
+        with pytest.raises(ValueError, match='escalation_identity'):
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
+            )
+
+    def test_identity_from_headers_alone_is_accepted(self, mock_orch_config):
+        headers = watcher_connection_headers()
+
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL, escalation_headers=headers,
         )
 
-        escalation = out['mcpServers']['escalation']
-        assert escalation['url'] == 'http://h:9999/mcp'
-        assert escalation['headers'] == headers
+        assert out['mcpServers']['escalation']['headers'] == dict(headers)
 
-    def test_no_headers_kwarg_leaves_escalation_block_byte_for_byte(self, mock_orch_config):
-        """escalation_url alone (no escalation_headers) -> escalation block has NO 'headers' key."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
+    def test_conflicting_identities_are_refused_naming_both(self, mock_orch_config):
+        with pytest.raises(ValueError) as excinfo:
+            _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL,
+                escalation_headers={IDENTITY_HEADER: 'orchestrator-escalation-watcher-auto'},
+                escalation_identity='claude-task-9-steward',
+            )
 
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        out = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
+        assert 'orchestrator-escalation-watcher-auto' in str(excinfo.value)
+        assert 'claude-task-9-steward' in str(excinfo.value)
 
-        escalation = out['mcpServers']['escalation']
-        assert escalation == {'type': 'http', 'url': 'http://h:9999/mcp'}
-        assert 'headers' not in escalation
-
-    def test_headers_without_url_ignored_no_escalation_block(self, mock_orch_config):
-        """No escalation_url -> no 'escalation' key at all, even if escalation_headers is passed (no crash)."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-
-        out_bare = lifecycle.mcp_config_json()
-        assert 'escalation' not in out_bare['mcpServers']
-
-        out_headers_only = lifecycle.mcp_config_json(
-            escalation_headers={'X-Escalation-Levels': '0,1'}
-        )
-        assert 'escalation' not in out_headers_only['mcpServers']
-
-    def test_headers_do_not_alter_other_server_blocks(self, mock_orch_config):
-        """escalation_headers only touches the escalation block; the fused-memory block is unaffected."""
-        from orchestrator.mcp_lifecycle import McpLifecycle
-
-        mock_orch_config.fused_memory.url = 'http://localhost:8000'
-        lifecycle = McpLifecycle(mock_orch_config)
-        headers = {'X-Escalation-Levels': '0,1'}
-
-        baseline = lifecycle.mcp_config_json(escalation_url='http://h:9999/mcp')
-        with_headers = lifecycle.mcp_config_json(
-            escalation_url='http://h:9999/mcp',
-            escalation_headers=headers,
+    def test_same_identity_in_both_is_one_header(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1', IDENTITY_HEADER: 'claude-task-9-steward'},
+            escalation_identity='claude-task-9-steward',
         )
 
-        assert with_headers['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    def test_identity_key_in_any_case_is_re_emitted_under_the_header_name(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER.lower(): 'claude-task-9-steward'},
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: 'claude-task-9-steward'}
+
+    def test_blank_identity_header_yields_to_the_identity_kwarg(self, mock_orch_config):
+        out = _lifecycle(mock_orch_config).mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={IDENTITY_HEADER: '  ', 'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert out['mcpServers']['escalation']['headers'] == {
+            'X-Escalation-Levels': '0,1',
+            IDENTITY_HEADER: 'claude-task-9-steward',
+        }
+
+    @pytest.mark.parametrize('identity', ['', ' ', '\t\n', 'a', ' claude-task-9-steward '])
+    def test_refusal_agrees_with_the_server_identity_rule(self, mock_orch_config, identity):
+        server_reads = parse_caller_identity(
+            {IDENTITY_HEADER.lower(): identity}, in_request=True,
+        ).identity
+
+        try:
+            out = _lifecycle(mock_orch_config).mcp_config_json(
+                escalation_url=_ESC_URL, escalation_identity=identity,
+            )
+        except ValueError:
+            assert server_reads is None
+        else:
+            assert out['mcpServers']['escalation']['headers'] == {IDENTITY_HEADER: server_reads}
+
+    def test_no_url_builds_no_escalation_server(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        assert 'escalation' not in lifecycle.mcp_config_json()['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+        )['mcpServers']
+        assert 'escalation' not in lifecycle.mcp_config_json(
+            escalation_identity='claude-task-9-steward',
+        )['mcpServers']
+
+    def test_identity_does_not_alter_the_fused_memory_block(self, mock_orch_config):
+        lifecycle = _lifecycle(mock_orch_config)
+
+        baseline = lifecycle.mcp_config_json()
+        with_identity = lifecycle.mcp_config_json(
+            escalation_url=_ESC_URL,
+            escalation_headers={'X-Escalation-Levels': '0,1'},
+            escalation_identity='claude-task-9-steward',
+        )
+
+        assert with_identity['mcpServers']['fused-memory'] == baseline['mcpServers']['fused-memory']
 
 
 # ---------------------------------------------------------------------------
-# Step-5/Step-6: _invoke_claude_with_sandbox injects MCP_TIMEOUT
+# Tracked client configs expand ESCALATION_IDENTITY_ENV (task 9817, row 27)
 # ---------------------------------------------------------------------------
 
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 
-class TestInvokeInjectsMcpStartupTimeout:
-    """_invoke_claude_with_sandbox transforms env_overrides before delegating.
 
-    Both test cases use sandbox_modules=None, which exercises the non-sandbox
-    delegate path (invoke_claude_agent).  The injection site is at the top of
-    the function — before the branch — so it covers both paths by construction,
-    but only the delegate path is directly observed here.
-    """
+@pytest.mark.parametrize('relpath', ['.mcp.json', 'recon-watch/mcp.json'])
+def test_tracked_config_escalation_entry_expands_the_spawn_identity_variable(relpath):
+    """The variable every spawn sets is the one each tracked config expands,
+    and an unset variable falls back to a human identity."""
+    servers = json.loads((_CHECKOUT_ROOT / relpath).read_text())['mcpServers']
 
-    @pytest.mark.asyncio
-    async def test_none_env_overrides_gets_mcp_timeout(self, tmp_path):
-        """With env_overrides=None, the delegate receives MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
-
-        mock_agent = AsyncMock(return_value=MagicMock())
-        monkeypatch_target = 'orchestrator.agents.invoke.invoke_claude_agent'
-
-        import unittest.mock as um
-        with um.patch(monkeypatch_target, mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides=None,
-                runner=AsyncMock(),
-            )
-
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_existing_env_overrides_preserved_and_mcp_timeout_added(self, tmp_path):
-        """With env_overrides={'FOO': 'bar'}, delegate gets FOO and MCP_TIMEOUT."""
-        import orchestrator.agents.invoke as inv_mod
-        from orchestrator.mcp_lifecycle import MCP_STARTUP_TIMEOUT_MS
-
-        mock_agent = AsyncMock(return_value=MagicMock())
-
-        import unittest.mock as um
-        with um.patch('orchestrator.agents.invoke.invoke_claude_agent', mock_agent):
-            await inv_mod._invoke_claude_with_sandbox(
-                prompt='hello',
-                system_prompt='be helpful',
-                cwd=tmp_path,
-                model='claude-opus-4-5',
-                max_turns=1,
-                max_budget_usd=0.01,
-                allowed_tools=None,
-                disallowed_tools=None,
-                mcp_config=None,
-                output_schema=None,
-                permission_mode='bypassPermissions',
-                sandbox_modules=None,
-                effort=None,
-                env_overrides={'FOO': 'bar'},
-                runner=AsyncMock(),
-            )
-
-        mock_agent.assert_awaited_once()
-        _, kwargs = mock_agent.call_args
-        env = kwargs.get('env_overrides', {}) or {}
-        assert env.get('FOO') == 'bar', f"Expected FOO='bar' in env_overrides, got {env!r}"
-        assert env.get('MCP_TIMEOUT') == MCP_STARTUP_TIMEOUT_MS, (
-            f"Expected MCP_TIMEOUT={MCP_STARTUP_TIMEOUT_MS!r} in env_overrides, got {env!r}"
-        )
+    default = 'interactive'
+    assert servers['escalation']['headers'] == {
+        IDENTITY_HEADER: '${' + ESCALATION_IDENTITY_ENV + ':-' + default + '}',
+    }
+    assert default in HUMAN_IDENTITIES
 
 
 # ---------------------------------------------------------------------------

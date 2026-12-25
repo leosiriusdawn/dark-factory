@@ -146,7 +146,8 @@ class ScanInput:
     ``tip_commit`` is the tree the verify ran on; ``members`` are the own
     members in land order. ``red_test_modules`` are the modules whose test
     unit ran red in the verify: an id whose path exists in several modules
-    is mapped to the one of them in this set.
+    is mapped to the one of them in this set. ``tree_task_ids`` are the
+    tasks of every member of the tested tree, built-on members included.
     """
 
     observation_id: str
@@ -157,6 +158,7 @@ class ScanInput:
     checks: tuple[Check, ...]
     complete: bool
     red_test_modules: frozenset[str] = frozenset()
+    tree_task_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         for name in ('observation_id', 'root_commit', 'base_commit', 'tip_commit'):
@@ -209,6 +211,7 @@ def scan_input(
         checks=failing.checks,
         complete=failing.complete,
         red_test_modules=red_test_modules,
+        tree_task_ids=tree.task_ids,
     )
 
 

@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from shared.session_trigger import SessionTrigger
+
 from orchestrator.artifacts import TaskArtifacts
 
 logger = logging.getLogger(__name__)
@@ -18,6 +20,7 @@ class InvocationSidecar:
     role: str
     planned_session_id: str
     planned_resume_count: int
+    trigger: SessionTrigger
     started_session_id: str | None = None
 
     @classmethod
@@ -30,6 +33,7 @@ class InvocationSidecar:
         planned_session_id: str,
         planned_resume_count: int,
         resuming: bool,
+        trigger: SessionTrigger,
     ) -> InvocationSidecar:
         """Settle the sidecar at the resume/fresh decision point.
 
@@ -43,6 +47,7 @@ class InvocationSidecar:
             role=role,
             planned_session_id=planned_session_id,
             planned_resume_count=planned_resume_count,
+            trigger=trigger,
         )
         if resuming:
             sidecar.record_start(planned_session_id)
@@ -64,6 +69,7 @@ class InvocationSidecar:
                 datetime.now(UTC).isoformat(),
                 task_id=self.task_id,
                 resume_count=resume_count,
+                trigger=self.trigger.to_event_data(),
             )
         self.started_session_id = session_id
         return resume_count

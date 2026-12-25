@@ -28,6 +28,11 @@ Decompose-mode overrides, applied when producing the leaf batch:
   must be serialized by real `add_dependency` edges (worktree rebase collisions).
 - **Keep integration-gate leaves** where the decomposition carries one; sizing bands never
   delete the gate.
+- **Stamp the leaf-owner path on ruling D10's band:** set `metadata.execution_path="leaf_owner"`
+  on every `task_kind='normal'` code leaf whose expected scope is ≤ ~1,500 changed LOC and
+  that declares ≤ 12 files. Larger leaves within the target band stay on the pipeline. Never
+  stamp it on a `complexity='simple'` or a `task_kind='deterministic'` leaf. Outside this
+  overlay the path is opt-in per task; see `docs/task-authoring.md` §4.
 
 Measured basis (dark-factory, 1,120 tasks implemented by claude-opus-5-5 and landed
 2026-10-07..11-19; cost is summed `invocations.cost_usd`; the same shapes hold in reify):

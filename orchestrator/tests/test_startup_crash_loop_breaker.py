@@ -245,14 +245,14 @@ class TestCrashOutsideAnyStep:
             with pytest.raises(RuntimeError, match='fm down'):
                 await h.run(prd_path=None)
 
-        assert _runs(h) == [(None, 'startup_crash:after-1c1i')] * CRASH_LOOP_THRESHOLD
+        assert _runs(h) == [(None, 'startup_crash:after-1c1j-agent-cgroups')] * CRASH_LOOP_THRESHOLD
 
         healthy = make_harness()
-        slice_weight = AsyncMock()
-        healthy._ensure_project_slice_weight = slice_weight
+        agent_cgroups_step = AsyncMock()
+        healthy._prepare_agent_cgroups = agent_cgroups_step
         await healthy.run(prd_path=None, dry_run=True)
 
-        slice_weight.assert_awaited_once()
+        agent_cgroups_step.assert_awaited_once()
 
 
 @pytest.mark.asyncio

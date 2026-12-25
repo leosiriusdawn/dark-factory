@@ -103,7 +103,8 @@ def build_intake(
         frozen_prefix_tip=lambda sha: sha,
         retire_item=lifecycle.retire,
         assert_merger_owns=lambda structure: None,
-        is_reserved=lambda request_id: False,
+        is_chain_reserved=lambda request_id: False,
+        is_in_scan=lambda request_id: False,
         **sink_kwarg,
     )
 

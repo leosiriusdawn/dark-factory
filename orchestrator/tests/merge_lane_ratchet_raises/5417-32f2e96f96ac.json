@@ -1,0 +1,18 @@
+{
+  "task_id": "5417",
+  "reason": "net-additive: harness_gate_would_take.py gains record_would_take, the never-raising recorder of the merge_gate_would_take row; no existing path changes",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py",
+      "baseline": 30,
+      "current": 37
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7296,
+      "current": 7303
+    }
+  ]
+}

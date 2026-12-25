@@ -692,7 +692,7 @@ CORRECTION_BANNER_SPECIMENS = {
 
 #: Bodies that must NOT match. The AMENDMENT idiom is the load-bearing one: 53
 #: live dark_factory records open with it, and it is benign ACCRETION rather
-#: than retraction — `server/grouped_read.py::AMENDMENT_KIND` treats it as a
+#: than retraction — `memory_metadata.py::AMENDMENT_KIND` treats it as a
 #: first-class child kind. Matching it would refuse the majority of real
 #: clusters and turn the auto path back into the gate flood the PRD ends.
 BENIGN_ACCRETION_SPECIMENS = {

@@ -23,8 +23,8 @@ inject their failure before ``subprocess.Popen``, monkeypatch
 ``_cli_version``/``_oauth_token`` and pin ``TaskConfigDir`` at ``tmp_path``, so
 nothing spawns a CLI, nothing spends money and no real token is ever read.
 Sandboxed is the third leg and not automatic: ``run_live_probe`` opens with a
-dead-PID sweep that recursively deletes under the real system tempdir, so the
-autouse ``_confine_stale_dir_sweep`` fixture re-bases it under ``tmp_path``.  No
+dead-PID sweep that recursively deletes under the system tempdir, which the
+suite-wide ``df_pytest_isolation.py::private_tempdir`` re-points per test.  No
 test in this module may delete anything it did not itself create — nor LEAVE
 anything it did: the probe's stub dirs are ``mkdtemp``'d in the SYSTEM tempdir,
 which pytest never reclaims, so ``probe_recorder`` rmtree's every one it saw
@@ -123,60 +123,17 @@ def _minimal_observation(**overrides: Any) -> dict[str, Any]:
     return observation
 
 
-@pytest.fixture
-def sweep_root(tmp_path) -> Path:
-    """The directory the dead-PID sweep is confined to for the duration of a test."""
-    root = tmp_path / 'sweep-root'
-    root.mkdir()
-    return root
-
-
 @pytest.fixture(autouse=True)
-def _confine_stale_dir_sweep(monkeypatch, sweep_root) -> Iterator[None]:
-    """Re-base the dead-PID sweep under ``tmp_path`` for EVERY test in this module.
+def _fresh_probe_sweep_mark() -> Iterator[None]:
+    """Make each test's probe genuinely sweep, whichever test consumed the once-per-process mark first.
 
-    ``run_live_probe``'s first statement is ``_sweep_stale_probe_dirs_once()``,
-    which recursively deletes ``claude-config-startup-probe-*`` dirs under the
-    real system tempdir.  Nothing in the fixtures used to stop it, so every test
-    reaching ``run_live_probe`` destroyed files OUTSIDE the pytest sandbox —
-    measured, not theorised: a planted ``/tmp/claude-config-startup-probe-healthy
-    -999999`` was gone after one ``pytest`` run of this module.  The plausible
-    victim is a dir an operator deliberately kept with ``--keep-config-dir``, and
-    it also falsified this module's "fast and OFFLINE" claim.
-
-    AUTOUSE and module-wide rather than folded into ``probe_recorder``, because
-    the hazard belongs to the module, not to one fixture: a future test that
-    calls ``_sweep_stale_probe_dirs_once`` directly would otherwise re-open it.
-
-    Confined rather than stubbed out, mirroring how ``probe_recorder`` keeps the
-    REAL ``TaskConfigDir`` and only re-bases it: the production sweep still runs,
-    so its prefix/PID-suffix wiring stays genuinely exercised (see
-    ``test_a_dead_pid_probe_dir_is_really_reclaimed``), it just cannot reach
-    anything it did not create.  ``sweep_calls`` layers its recording stub on top
-    for the tests that assert on call counts.
-
-    The ``reset_sweep_once_state`` calls keep the once-per-process mark from
-    making a test's behaviour depend on which test ran first.  Cleared on the way
-    out as well as in, because the mark lives in ``shared.config_dir`` and would
-    otherwise leak past this module entirely.
-
+    Cleared on the way out as well as in, because the mark lives in
+    ``shared.config_dir`` and would otherwise leak past this module entirely.
     SCOPED to this module's OWN prefix, never the bare ``reset_sweep_once_state()``
-    that clears every prefix.  The bare form also drops
-    ``claude-config-usage-gate-probe-``, which this module does not own, and
-    clearing another module's state is a widening.  That prefix's sweep needs no
-    help from here: ``df_pytest_isolation.py::arm_usage_gate_sweep_confinement``,
-    armed by conftest.py, confines every gate's sweep in this package.
+    that also drops prefixes this module does not own. Where the sweep runs is
+    not this fixture's business: ``df_pytest_isolation.py::private_tempdir``,
+    armed by conftest.py, re-points the tempdir it defaults to for every test.
     """
-    real_sweep = probe.sweep_stale_pid_dirs
-
-    def _confined_sweep(prefix: str, **kwargs: Any) -> int:
-        # A DEDICATED root, not tmp_path itself: the probe's own live config dir
-        # is created under tmp_path, and a sweep that could see it would be one
-        # PID-liveness guard away from deleting the very dir under test.
-        kwargs.setdefault('base_dir', sweep_root)
-        return real_sweep(prefix, **kwargs)
-
-    monkeypatch.setattr(probe, 'sweep_stale_pid_dirs', _confined_sweep, raising=False)
     reset_sweep_once_state(probe._PROBE_DIR_PREFIX)
     yield
     reset_sweep_once_state(probe._PROBE_DIR_PREFIX)
@@ -1347,7 +1304,7 @@ class TestConfigDirLifetime:
         )
 
     def test_a_kept_config_dir_is_outside_the_swept_namespace(
-        self, probe_recorder, monkeypatch, tmp_path, sweep_root
+        self, probe_recorder, monkeypatch, tmp_path, private_tempdir
     ):
         """The DEAD-PID SWEEP must honour ``--keep-config-dir`` too, not just atexit.
 
@@ -1377,10 +1334,10 @@ class TestConfigDirLifetime:
         # The dead-PID dir is the anti-vacuity control — without it, a sweep that
         # silently did nothing at all would look like a sweep that spared the
         # kept dir on purpose.
-        kept = sweep_root / name
+        kept = private_tempdir / name
         kept.mkdir()
         (kept / '.credentials.json').write_text('{}')
-        stale = sweep_root / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}'
+        stale = private_tempdir / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}'
         stale.mkdir()
         for planted in (kept, stale):
             os.utime(planted, (0, 0))
@@ -1396,26 +1353,6 @@ class TestConfigDirLifetime:
             'the sweep reclaimed a --keep-config-dir dir: the atexit half honours '
             'the flag and the sweep half does not'
         )
-
-
-@pytest.fixture
-def sweep_calls(monkeypatch, probe_recorder) -> list[str]:
-    """Record ``sweep_stale_pid_dirs`` calls and reset the once-per-process mark.
-
-    The reset matters: without it the mark's presence would depend on whether an
-    earlier test in this process already consumed it, and these tests would pass
-    or fail by ordering rather than by behaviour.  Scoped to the probe's own
-    prefix for the reason ``_confine_stale_dir_sweep``'s docstring gives.
-    """
-    calls: list[str] = []
-
-    def _recording_sweep(prefix: str) -> int:
-        calls.append(prefix)
-        return 0
-
-    monkeypatch.setattr(probe, 'sweep_stale_pid_dirs', _recording_sweep, raising=False)
-    reset_sweep_once_state(probe._PROBE_DIR_PREFIX)
-    return calls
 
 
 class TestStaleProbeDirSweep:
@@ -1447,45 +1384,6 @@ class TestStaleProbeDirSweep:
         once.assert_called_once()
         assert once.call_args.args[0] == probe._PROBE_DIR_PREFIX
 
-    def test_the_module_level_sweep_name_is_still_the_interception_point(
-        self, monkeypatch
-    ):
-        """`probe.sweep_stale_pid_dirs` must stay what actually runs.
-
-        The stakes here are higher than in ``usage_gate``. The AUTOUSE,
-        module-wide ``_confine_stale_dir_sweep`` fixture is the ONLY thing
-        keeping every test in this file from rmtree-ing real
-        ``/tmp/claude-config-startup-probe-*`` dirs — its docstring records that
-        this was MEASURED, not theorised (a planted
-        ``/tmp/claude-config-startup-probe-healthy-999999`` was gone after one
-        pytest run), and names the plausible victim: a dir an operator
-        deliberately kept with ``--keep-config-dir``, which costs a real-money
-        live run to retake.
-
-        That confinement works by monkeypatching THIS module-level name. If the
-        hoisted helper ever resolved the sweep out of ``shared.config_dir``'s own
-        globals instead — whether by a def-time default parameter, which cannot
-        be intercepted at all, or by calling that module's global by name, which
-        merely moves the single interception point there — the fixture would
-        silently stop intercepting: green tests, real deletions.  Both routes and
-        why each was rejected are in ``sweep_stale_pid_dirs_once``'s docstring.
-        """
-        calls: list[str] = []
-
-        def _recording_sweep(prefix: str, **kwargs) -> int:
-            calls.append(prefix)
-            return 0
-
-        monkeypatch.setattr(probe, 'sweep_stale_pid_dirs', _recording_sweep)
-        probe._sweep_stale_probe_dirs_once()
-
-        assert calls == [probe._PROBE_DIR_PREFIX], (
-            'the sweep patched onto probe.sweep_stale_pid_dirs was not what ran — '
-            '_confine_stale_dir_sweep has stopped intercepting, and this module '
-            'is now deleting real /tmp/claude-config-startup-probe-* dirs, '
-            'including any an operator kept with --keep-config-dir'
-        )
-
     def test_swept_prefix_and_created_names_are_the_same_string(self):
         # Not a tautology: it pins that the sweep key is DERIVED from the task-id
         # stem rather than retyped, which is how the two silently drift apart.
@@ -1508,13 +1406,11 @@ class TestStaleProbeDirSweep:
         )
         assert match.group(1) == str(os.getpid())
 
-    def test_a_dead_pid_probe_dir_is_really_reclaimed(self, sweep_root):
-        # The end-to-end complement to the string-equality test above, and the
-        # only test that runs the REAL sweep: every other one stubs it, so a
-        # prefix that matched by string but not by what sweep_stale_pid_dirs
-        # actually globs would go unnoticed.  Confined to sweep_root by the
-        # autouse _confine_stale_dir_sweep fixture.
-        stale = sweep_root / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}'
+    def test_a_dead_pid_probe_dir_is_really_reclaimed(self, private_tempdir):
+        # The end-to-end complement to the string-equality test above: a prefix
+        # that matched by string but not by what sweep_stale_pid_dirs actually
+        # globs would go unnoticed.
+        stale = private_tempdir / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}'
         stale.mkdir()
         (stale / '.credentials.json').write_text('{}')
         # Clear the mtime floor: the sweep deliberately ignores anything younger
@@ -1527,10 +1423,10 @@ class TestStaleProbeDirSweep:
         )
         assert not stale.exists()
 
-    def test_a_live_pid_probe_dir_is_left_alone(self, sweep_root):
+    def test_a_live_pid_probe_dir_is_left_alone(self, private_tempdir):
         # The other half of the contract: reclaiming a LIVE process's dir would
         # pull the config dir out from under a concurrent probe.
-        live = sweep_root / f'{probe._PROBE_DIR_PREFIX}healthy-{os.getpid()}'
+        live = private_tempdir / f'{probe._PROBE_DIR_PREFIX}healthy-{os.getpid()}'
         live.mkdir()
         os.utime(live, (0, 0))
 
@@ -1538,46 +1434,60 @@ class TestStaleProbeDirSweep:
         assert live.exists(), 'a live-PID dir must never be reclaimed'
 
     def test_run_live_probe_sweeps_once_with_the_probe_prefix(
-        self, probe_recorder, sweep_calls, monkeypatch, tmp_path
+        self, probe_recorder, monkeypatch, tmp_path, private_tempdir
+    ):
+        stale = _plant_aged(private_tempdir / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}')
+        exc_type = _inject('build_argv', monkeypatch, probe_recorder)
+        with pytest.raises(exc_type, match='injected'):
+            _run_probe(tmp_path)
+        assert not stale.exists()
+
+    def test_the_sweep_is_once_per_process(
+        self, probe_recorder, monkeypatch, tmp_path, private_tempdir
     ):
         exc_type = _inject('build_argv', monkeypatch, probe_recorder)
         with pytest.raises(exc_type, match='injected'):
             _run_probe(tmp_path)
-        assert sweep_calls == [probe._PROBE_DIR_PREFIX]
-
-    def test_the_sweep_is_once_per_process(
-        self, probe_recorder, sweep_calls, monkeypatch, tmp_path
-    ):
-        exc_type = _inject('build_argv', monkeypatch, probe_recorder)
-        for _ in range(2):
-            with pytest.raises(exc_type, match='injected'):
-                _run_probe(tmp_path)
+        late = _plant_aged(private_tempdir / f'{probe._PROBE_DIR_PREFIX}healthy-{_DEAD_PID}')
+        with pytest.raises(exc_type, match='injected'):
+            _run_probe(tmp_path)
         # The sweep reclaims OTHER (dead) processes' leftovers, so re-running it
         # per probe re-scans /tmp for no benefit.
-        assert sweep_calls == [probe._PROBE_DIR_PREFIX]
+        assert late.exists()
 
     def test_a_raising_sweep_does_not_fail_the_probe(
-        self, probe_recorder, sweep_calls, monkeypatch, tmp_path
+        self, probe_recorder, monkeypatch, tmp_path
     ):
-        def _exploding_sweep(prefix: str) -> int:
-            sweep_calls.append(prefix)
+        calls: list[str] = []
+
+        def _exploding_sweep(prefix: str, **kwargs: Any) -> int:
+            calls.append(prefix)
             raise RuntimeError('sweep exploded')
 
-        monkeypatch.setattr(probe, 'sweep_stale_pid_dirs', _exploding_sweep, raising=False)
+        # Fault injection at the sweep's one public call-time name: the real sweep
+        # contains every OSError itself, so only an unforeseen error gets this far.
+        monkeypatch.setattr('shared.config_dir.sweep_stale_pid_dirs', _exploding_sweep)
         _inject('build_argv', monkeypatch, probe_recorder)
         # The INJECTED failure must surface, not the sweep's: tmp hygiene must
         # never be able to fail a capture that has already been paid for.
         with pytest.raises(RuntimeError, match='injected: _build_argv'):
             _run_probe(tmp_path)
-        assert sweep_calls == [probe._PROBE_DIR_PREFIX]
+        assert calls == [probe._PROBE_DIR_PREFIX]
         # The mark is set BEFORE the call, so a sweep that raises every time
-        # still cannot re-run.  Asserted BEHAVIOURALLY now that the flag it used
-        # to read is gone: calling again must not reach the sweep.
+        # still cannot re-run: calling again must not reach the sweep.
         probe._sweep_stale_probe_dirs_once()
-        assert sweep_calls == [probe._PROBE_DIR_PREFIX], (
+        assert calls == [probe._PROBE_DIR_PREFIX], (
             'the mark must be set BEFORE the call, or a raising sweep re-runs on '
             'every subsequent probe'
         )
+
+
+def _plant_aged(path: Path) -> Path:
+    """Make *path* as an attributable probe dir aged past the sweep's mtime floor."""
+    path.mkdir()
+    (path / '.credentials.json').write_text('{}')
+    os.utime(path, (0, 0))
+    return path
 
 
 # ---------------------------------------------------------------------------

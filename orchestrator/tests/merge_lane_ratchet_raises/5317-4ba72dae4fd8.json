@@ -1,0 +1,24 @@
+{
+  "task_id": "5317",
+  "reason": "Net-additive defect coverage for task 5317: backend-state tests for the narrowed _check_merge_outcome_thrash and _stamp_merge_phase_entered writes drive the same private seams their sibling tests already use; no production code gained private reads.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_phase_liveness.py",
+      "baseline": 60,
+      "current": 65
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_thrash.py",
+      "baseline": 66,
+      "current": 67
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6251,
+      "current": 6257
+    }
+  ]
+}

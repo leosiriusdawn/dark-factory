@@ -11,8 +11,8 @@ import json
 
 import pytest
 
-from fused_memory.middleware import candidate_key_escalation as cke_mod
-from fused_memory.middleware.candidate_key_escalation import (
+from fused_memory.escalators import candidate_key_escalation as cke_mod
+from fused_memory.escalators.candidate_key_escalation import (
     emit_residual_candidate_key_escalation,
 )
 

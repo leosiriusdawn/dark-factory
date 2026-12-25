@@ -417,6 +417,33 @@ class TestRetryDueMem0Intents:
         assert summary == Mem0RetryPassSummary(due=1, reconciled=1)
 
     @pytest.mark.asyncio
+    async def test_a_landed_retry_stamps_its_landed_ids(self, journal):
+        """Task 14596: a late landing is a durable receipt naming what it stored."""
+        _, write_op_id = await _seed_retrying(journal)
+
+        await _run_pass(journal, _Reissue())
+
+        receipt = await journal.mem0_receipt(write_op_id)
+        assert [(i.status, i.memory_ids) for i in receipt.intents] == [
+            (Mem0IntentStatus.COMPLETED, _LANDED_LATE.memory_ids),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_reconciled_retry_stamps_no_ids(self, journal):
+        """A success backend_op proves a landing but names no id: the stamp claims none."""
+        _, write_op_id = await _seed_retrying(journal)
+        await journal.log_backend_op(
+            write_op_id=write_op_id, backend='mem0', operation='add', success=True
+        )
+
+        await _run_pass(journal, _Reissue())
+
+        receipt = await journal.mem0_receipt(write_op_id)
+        assert [(i.status, i.memory_ids) for i in receipt.intents] == [
+            (Mem0IntentStatus.COMPLETED, None),
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_failed_backend_op_does_not_count_as_landed(self, journal):
         intent_id, write_op_id = await _seed_retrying(journal)
         await journal.log_backend_op(

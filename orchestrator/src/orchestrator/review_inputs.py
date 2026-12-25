@@ -29,13 +29,23 @@ _GIT_TIMEOUT_SECS = 120.0
 
 
 async def collect_review_change(checkout: Path, base: str) -> ReviewChange:
-    """The change ``<base>...HEAD`` in *checkout*: its diff and every path it touches."""
+    """The change ``<base>...HEAD`` in *checkout*: its diff and every path it touches.
+
+    The two git calls run concurrently. When one fails, the other is
+    cancelled and its child killed and reaped before the failure is raised.
+    """
     span = f'{base}...HEAD'
-    diff, numstat = await asyncio.gather(
-        _git_output(checkout, base, ['git', 'diff', '--no-renames', span]),
-        _git_output(checkout, base, ['git', 'diff', '--no-renames', '--numstat', '-z', span]),
-    )
-    return ReviewChange(base_sha=base, diff=diff, files=_parse_numstat(numstat))
+    try:
+        async with asyncio.TaskGroup() as group:
+            diff = group.create_task(
+                _git_output(checkout, base, ['git', 'diff', '--no-renames', span]),
+            )
+            numstat = group.create_task(
+                _git_output(checkout, base, ['git', 'diff', '--no-renames', '--numstat', '-z', span]),
+            )
+    except ExceptionGroup as failed:
+        raise failed.exceptions[0] from None
+    return ReviewChange(base_sha=base, diff=diff.result(), files=_parse_numstat(numstat.result()))
 
 
 def load_review_conventions(path: Path) -> tuple[ReviewConvention, ...]:

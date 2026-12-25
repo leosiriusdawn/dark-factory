@@ -463,6 +463,22 @@ class TestRecoveryVetoStreakTrackerAdopt:
         assert obs.streak == 1
         assert obs.changed is True
 
+    def test_span_runs_from_adoption_until_the_first_observe_restarts_it(self):
+        now = [100.0]
+        tracker = _tracker(clock=lambda: now[0])
+        site = RecoverySite.reconcile_sweep
+
+        tracker.adopt(site, 'T1')
+        now[0] = 150.0
+        assert tracker.streak(site, 'T1') == 0
+        assert tracker.span(site, 'T1') == 50.0
+
+        now[0] = 200.0
+        obs = tracker.observe(site, 'T1', 'pinned|esc-1')
+        assert (obs.streak, obs.changed) == (1, True)
+        now[0] = 230.0
+        assert tracker.span(site, 'T1') == 30.0
+
     def test_adopt_never_overwrites_a_live_streak(self):
         tracker = _tracker()
         tracker.observe(RecoverySite.reconcile_sweep, 'T1', 'pinned|esc-1')
@@ -1193,7 +1209,11 @@ class TestResolveStreakWrappersAndEchoes:
         assert _status(queue, wrapper.id) != 'pending'
 
     def test_the_own_alarm_is_resolved_before_its_wrapper(self, tmp_path):
-        """(c) Attribution stays the detector's, not ``l2-cascade:<id>``."""
+        """(c) The detector closes its own alarm directly, not through the wrapper's cascade.
+
+        A cascade close would carry the detector's resolver too, so the alarm
+        naming no cascade parent is what shows it was closed first.
+        """
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path)
@@ -1208,6 +1228,7 @@ class TestResolveStreakWrappersAndEchoes:
         resolved_alarm = queue.get(alarm.id)
         assert resolved_alarm is not None
         assert resolved_alarm.resolved_by == _streak_role()
+        assert resolved_alarm.cascade_parent_id is None
 
     def test_a_wrapper_outliving_its_operator_resolved_member_is_discharged(
         self, tmp_path,

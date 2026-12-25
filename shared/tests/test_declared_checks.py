@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from shared.declared_checks import DeclaredChecks, declared_checks
+from shared.declared_checks import PRODUCER, SUBSTRATE, DeclaredChecks, check_role, declared_checks
 
 _A = {'name': 'cap-a', 'kind': 'grep', 'pattern': 'A', 'expect': 'present'}
 _B = {'name': 'cap-b', 'kind': 'grep', 'pattern': 'B', 'expect': 'absent'}
@@ -84,3 +84,22 @@ def test_a_list_of_only_unreadable_entries_is_not_empty() -> None:
     assert declared.checks == ()
     assert declared.unreadable == ('x', None, 3)
     assert declared.is_empty is False
+
+
+def test_check_role_reads_an_explicit_substrate() -> None:
+    assert check_role({**_A, 'role': 'substrate'}) == SUBSTRATE == 'substrate'
+
+
+@pytest.mark.parametrize(
+    'check',
+    [
+        _A,
+        {**_A, 'role': 'producer'},
+        {**_A, 'role': 'Substrate'},
+        {**_A, 'role': 5},
+        {**_A, 'role': None},
+    ],
+    ids=['absent', 'explicit-producer', 'wrong-case', 'int', 'none'],
+)
+def test_check_role_reads_every_other_value_as_producer(check: dict[str, Any]) -> None:
+    assert check_role(check) == PRODUCER == 'producer'

@@ -86,7 +86,7 @@ class _Laptop:
     async def cancel_verify(self) -> int:
         return self.cancel_rc
 
-    async def reap_idle_gates(self) -> None:
+    async def launch_remote_reapers(self) -> None:
         return None
 
     async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:

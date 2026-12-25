@@ -85,6 +85,7 @@ BASH_CAPABLE_UNPINNED_ROLES = frozenset({
     'debugger',
     'deep_reviewer',
     'implementer',
+    'leaf_owner',
     'merger',
     'simple_task',
     'steward',

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.reviewer_failure import (

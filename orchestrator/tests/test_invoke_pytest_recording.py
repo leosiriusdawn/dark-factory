@@ -14,10 +14,12 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _agent_cli_guard import BACKEND_BINARIES
+from _agy_signin_fixture import provision_agy_signin
 from _operator_home_fixture import OPERATOR_ENV_VARS, write_operator_home
 from _zcode_fixture import BASE_URL as ZCODE_BASE_URL
 from shared.agent_pytest_recording import RECORD_DIR_ENV, RECORDER_DIR
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
@@ -35,7 +37,7 @@ def operator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     bin_dir = tmp_path / 'bin'
     bin_dir.mkdir()
     for name in _NON_CLAUDE:
-        executable = bin_dir / name
+        executable = bin_dir / BACKEND_BINARIES[name]
         executable.write_text(f'#!{sys.executable} -I\n')
         executable.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
@@ -44,6 +46,7 @@ def operator_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv('GIT_CONFIG_COUNT', raising=False)
     for name in OPERATOR_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    provision_agy_signin(monkeypatch, tmp_path / 'antigravity')
     pin_claude_binary(monkeypatch, tmp_path)
 
 

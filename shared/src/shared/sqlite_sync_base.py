@@ -19,7 +19,7 @@ import sqlite3
 
 # Re-export CheckpointResult from the async sibling — single definition, no duplication.
 from shared.async_sqlite_base import CheckpointResult
-from shared.sqlite_durability import DURABILITY_TRIAD, require_wal_journal_mode
+from shared.sqlite_durability import active_triad, require_wal_journal_mode
 
 __all__ = ['apply_full_durability_pragmas_sync', 'CheckpointResult']
 
@@ -36,7 +36,8 @@ def apply_full_durability_pragmas_sync(
     1. ``PRAGMA journal_mode=WAL`` — enable WAL journal mode; raises ``RuntimeError``
        if the filesystem cannot support WAL (result != 'wal').
     2. ``PRAGMA busy_timeout={busy_timeout_ms}`` — milliseconds to wait for a locked DB.
-    3. ``shared/src/shared/sqlite_durability.py::DURABILITY_TRIAD``, in order.
+    3. ``shared/src/shared/sqlite_durability.py::active_triad``, in order:
+       ``DURABILITY_TRIAD`` unless a test session selected ``SCRATCH``.
 
     Args:
         conn: An open sqlite3.Connection.
@@ -48,5 +49,5 @@ def apply_full_durability_pragmas_sync(
     """
     require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
     conn.execute(f'PRAGMA busy_timeout={busy_timeout_ms}')
-    for pragma in DURABILITY_TRIAD:
+    for pragma in active_triad():
         conn.execute(pragma.statement)

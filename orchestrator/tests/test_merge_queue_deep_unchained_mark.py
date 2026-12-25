@@ -23,20 +23,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _merge_deep_scene import (
+    LiveLaneScene,
+    _lane_time_passes,
+    _reservations,
+    _verify_events_for,
+    deep_config,
+    lane_request,
+    lane_requests,
+    lane_until,
+    live_lane_scene,
+    running_live_lane,
+)
 from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, fails, no_tree, passes, times_out
 from _orch_helpers import wait_responsive
-from test_merge_queue_deep_reservation import (
-    _deep,
-    _lane_time_passes,
-    _request,
-    _requests,
-    _reservations,
-    _running,
-    _Scene,
-    _scene,
-    _until,
-    _verify_events_for,
-)
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
@@ -61,11 +61,7 @@ def _chains(lane: MergeLane) -> Chains:
     return [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(lane)]
 
 
-async def _high(scene: _Scene, name: str) -> MergeRequest:
-    return dataclasses.replace(await _request(scene, name), lane='high')
-
-
-def _resubmission(scene: _Scene, request: MergeRequest) -> MergeRequest:
+def _resubmission(scene: LiveLaneScene, request: MergeRequest) -> MergeRequest:
     """A fresh request for *request*'s task and branch, as a resubmission makes."""
     return MergeRequest(
         task_id=request.task_id, branch=request.branch, worktree=request.worktree,
@@ -74,12 +70,12 @@ def _resubmission(scene: _Scene, request: MergeRequest) -> MergeRequest:
     )
 
 
-def _chain_items(scene: _Scene, task_id: str) -> list[int]:
+def _chain_items(scene: LiveLaneScene, task_id: str) -> list[int]:
     """The ``chain_items`` of every verify *task_id* owned, in order."""
     return [e['data']['chain_items'] for e in _verify_events_for(scene, {task_id})]
 
 
-def _cancelled_verifies(scene: _Scene, task_id: str) -> list[dict[str, Any]]:
+def _cancelled_verifies(scene: LiveLaneScene, task_id: str) -> list[dict[str, Any]]:
     return [
         e for e in scene.events.fetch_events_by_type(EventType.merge_verify_cancelled)
         if e.get('task_id') == task_id
@@ -114,17 +110,15 @@ class TestAVoidedVerifyKeepsTheRequestAlone:
         alone in the frontier with G1-G3 chainable behind it, must still build
         no chain; S then blocks on its own verify, and its resubmission, a new
         request, chains."""
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep(6))
-        reqs = {
-            'S': await _high(scene, 'S'), 'F1': await _high(scene, 'F1'),
-            **await _requests(scene, 'F2', 'F3', 'G1', 'G2', 'G3'),
-        }
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config(6))
+        reqs = await lane_requests(scene, 'S', 'F1', 'F2', 'F3', 'G1', 'G2', 'G3')
+        reqs |= {name: dataclasses.replace(reqs[name], lane='high') for name in ('S', 'F1')}
         f1_entered, release_f1 = asyncio.Event(), asyncio.Event()
         remote = TreeKeyedRemote(
             'ahead-host', scene.git_ops.project_root, verdict=_times_out_alone,
             hold=_f1_alone, release=release_f1, entered=f1_entered,
         )
-        async with _running(
+        async with running_live_lane(
             scene, verifier=TreeKeyedVerifier(_verdict), remotes=[remote], speculation_depth=2,
         ) as run:
             first_wave = tuple(reqs[name] for name in ('S', 'F1', 'F2', 'F3'))
@@ -134,13 +128,13 @@ class TestAVoidedVerifyKeepsTheRequestAlone:
                 label='F1 verifying alone on the remote after the red tip',
                 unresolved=first_wave,
             )
-            await _until(
+            await lane_until(
                 lambda: len(_verify_events_for(scene, {'S'})) == 2,
                 label='S verified alone behind F1',
             )
             assert _chain_items(scene, 'S') == [4, 1], 'the red tip, then S alone'
             run.put(reqs['G1'], reqs['G2'], reqs['G3'])
-            await _until(
+            await lane_until(
                 lambda: run.lane.unfrozen_suffix() == tuple(
                     reqs[name].request_id for name in ('F3', 'G1', 'G2', 'G3')
                 ),
@@ -163,7 +157,7 @@ class TestAVoidedVerifyKeepsTheRequestAlone:
             for name in ('F2', 'F3', 'G1', 'G2', 'G3'):
                 assert (await _outcome(reqs[name], name)).status == 'done', name
 
-            again, h1 = _resubmission(scene, reqs['S']), await _request(scene, 'H1')
+            again, h1 = _resubmission(scene, reqs['S']), await lane_request(scene, 'H1')
             run.put(again, h1)
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'
             assert (await _outcome(h1, 'H1')).status == 'done'
@@ -204,10 +198,10 @@ class TestADroppedRequestLeavesTheLane:
         """S owns a red tip over B1, so both are alone. S's alone verify is
         cancelled by its waiter and the request is dropped; S's resubmission
         is a new request and chains H1."""
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
-        reqs = await _requests(scene, 'S', 'B1')
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config())
+        reqs = await lane_requests(scene, 'S', 'B1')
         verifier = _SecondSVerifyHangs()
-        async with _running(scene, verifier=verifier, remotes=[], speculation_depth=1) as run:
+        async with running_live_lane(scene, verifier=verifier, remotes=[], speculation_depth=1) as run:
             verifier.observe = lambda: _chains(run.lane)
             run.put(reqs['S'], reqs['B1'])
             await wait_responsive(verifier.hanging.wait(), label="S's un-chained verify hanging")
@@ -215,7 +209,7 @@ class TestADroppedRequestLeavesTheLane:
             await wait_responsive(verifier.torn_down.wait(), label="S's verify torn down")
             assert (await _outcome(reqs['B1'], 'B1')).status == 'done'
 
-            again, h1 = _resubmission(scene, reqs['S']), await _request(scene, 'H1')
+            again, h1 = _resubmission(scene, reqs['S']), await lane_request(scene, 'H1')
             run.put(again, h1)
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'
             assert (await _outcome(h1, 'H1')).status == 'done'
@@ -236,10 +230,10 @@ class TestBAChainArmErrorStillTerminates:
         lands on its own round. S's alone verify raises too, and since it was
         not chained that error is S's own: S blocks, after exactly two
         verifies. A resubmission is a new request, so it chains H1."""
-        scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
-        reqs = await _requests(scene, 'S', 'B1')
+        scene = live_lane_scene(tmp_path, monkeypatch, merge_deep=deep_config())
+        reqs = await lane_requests(scene, 'S', 'B1')
         verifier = TreeKeyedVerifier(_verdict, raising=lambda files: 'S.txt' in files)
-        async with _running(scene, verifier=verifier, remotes=[], speculation_depth=2) as run:
+        async with running_live_lane(scene, verifier=verifier, remotes=[], speculation_depth=2) as run:
             verifier.observe = lambda: _chains(run.lane)
             run.put(reqs['S'], reqs['B1'])
             outcome = await _outcome(reqs['S'], 'S')
@@ -252,7 +246,7 @@ class TestBAChainArmErrorStillTerminates:
                 'one chained round that raised, then one un-chained round that blocks'
             )
 
-            again, h1 = _resubmission(scene, reqs['S']), await _request(scene, 'H1')
+            again, h1 = _resubmission(scene, reqs['S']), await lane_request(scene, 'H1')
             verifier.raising = no_tree
             run.put(again, h1)
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'

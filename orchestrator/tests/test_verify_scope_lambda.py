@@ -35,7 +35,7 @@ WHERE that helper's registry comes FROM when the merge runs off-host —
 i.e. for the Lever C consumer, ``verify_runner.run_merge_verify_on_worktree``
 (the CLI ``verify-merge`` subcommand's host entry). The helper reads
 ``config.module_configs_or_empty``, which on that leg used to be the REMOTE
-host's own ``_discover_module_configs`` walk, so a stale/divergent laptop
+host's own ``discover_module_configs`` walk, so a stale/divergent laptop
 checkout silently decided the merge — both DROPPING modules the spec named
 (the task-2822 false-green class) and INJECTING modules it never did. The
 dispatcher's spec is authoritative for the module SET, so these tests drive
@@ -1140,7 +1140,7 @@ class TestRemoteSpecAuthoritativeModuleRegistry:
     — but under ``merge_verify_breadth='full'``
     ``verify_plan.effective_merge_module_configs`` prefers
     ``config.module_configs_or_empty``, which on this leg is the REMOTE host's
-    own ``_discover_module_configs`` walk. So the passed set was thrown away
+    own ``discover_module_configs`` walk. So the passed set was thrown away
     and a divergent laptop checkout decided the merge.
 
     Each test below pins BOTH halves of the infidelity, which are distinct

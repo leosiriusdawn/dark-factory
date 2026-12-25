@@ -6,7 +6,9 @@ by ``(project_id, task_id, escalation_id)`` and submits one info-severity
 
 * Grouping by metadata + correct row-stamping after submit.
 * Cooldown stamping that suppresses re-escalation of the same group.
-* Pass-through of ``failed/server_restart`` rows.
+* Pass-through of ``failed/server_restart_retries_exhausted`` and
+  ``failed/worker_dead_retries_exhausted`` rows.
+* The worker-dead reaper re-parking a dead worker's pending rows for replay.
 * Fallback for ``failed/bad_candidate_json`` (unparseable JSON).
 * No-orchestrator path: tickets stay un-escalated and retry next tick.
 """
@@ -55,6 +57,15 @@ pytestmark = [pytest.mark.whole_tree_guard]
 @pytest_asyncio.fixture
 async def store(tmp_path):
     s = TicketStore(tmp_path / 'tickets.db')
+    await s.initialize()
+    yield s
+    await s.close()
+
+
+@pytest_asyncio.fixture
+async def exhausting_store(tmp_path):
+    """A store whose recovery replays no orphan: it fails each one ``<cause>_retries_exhausted`` at once."""
+    s = TicketStore(tmp_path / 'tickets.db', orphan_replay_limit=0)
     await s.initialize()
     yield s
     await s.close()
@@ -275,8 +286,9 @@ async def test_no_orchestrator_leaves_rows_for_retry(store, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_server_restart_rows_get_escalated(store, tmp_path):
-    """Rows produced by ``flush_pending_on_startup`` are picked up normally."""
+async def test_server_restart_exhausted_rows_get_escalated(exhausting_store, tmp_path):
+    """Rows ``recover_pending_on_startup`` fails past the replay bound are picked up normally."""
+    store = exhausting_store
     handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
     try:
         project_id = _project_id_for(tmp_path)
@@ -284,10 +296,10 @@ async def test_server_restart_rows_get_escalated(store, tmp_path):
             project_id=project_id,
             candidate_json=_candidate_blob(task_id='t', escalation_id='e'),
         )
-        # Simulate a clean restart: flush_pending_on_startup() turns this row
-        # into status='failed' / reason='server_restart'.
-        n = await store.flush_pending_on_startup()
-        assert n == 1
+        # Simulate a restart with no replays left: recover_pending_on_startup()
+        # turns this row into status='failed' / reason='server_restart_retries_exhausted'.
+        recovery = await store.recover_pending_on_startup()
+        assert recovery.failed_ids == (a,)
 
         janitor = TicketJanitor(store, primary_project_root=str(tmp_path))
         await janitor.tick()
@@ -297,7 +309,7 @@ async def test_server_restart_rows_get_escalated(store, tmp_path):
         body = json.loads(files[0].read_text())
         detail = json.loads(body['detail'])
         assert detail[0]['ticket_id'] == a
-        assert detail[0]['reason'] == 'server_restart'
+        assert detail[0]['reason'] == 'server_restart_retries_exhausted'
     finally:
         handle.close()
 
@@ -360,12 +372,11 @@ async def test_idempotency_hit_rows_excluded(store, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_worker_dead_marks_pending_tickets_failed_worker_dead(store, tmp_path):
+async def test_worker_dead_reparks_pending_tickets_for_replay(store, tmp_path):
     """When a project's curator worker is dead (no live asyncio.Task and no
-    ``_worker_intent`` placeholder), pending tickets for that project must be
-    terminalised as ``failed/worker_dead`` and surface as a single
-    ``ticket_failure`` escalation grouped by
-    ``(project_id, ticket_janitor._ANCHOR_TASK_ID, _no_escalation_)``.
+    ``_worker_intent`` placeholder), pending tickets for that project are
+    re-parked ``awaiting_curation``, due now, for the drain to replay. Nothing
+    failed, so no ``ticket_failure`` escalation is filed.
     """
     handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
     try:
@@ -385,18 +396,48 @@ async def test_worker_dead_marks_pending_tickets_failed_worker_dead(store, tmp_p
         )
         await janitor.tick()
 
-        # Both rows must now be terminal failed/worker_dead.
+        # Both rows are parked for replay, due now.
         for tid in (a, b):
             row = await store.get(tid)
-            assert row['status'] == 'failed', f'{tid}: {row}'
-            assert row['reason'] == 'worker_dead', f'{tid}: {row["reason"]!r}'
+            assert (row['status'], row['reason'], row['next_attempt_at'], row['orphan_replays']) == (
+                TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead', None, 1,
+            ), f'{tid}: {row}'
 
-        # And exactly one escalation file must have been emitted (grouped).
+        files = sorted((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
+        assert files == [], [f.name for f in files]
+    finally:
+        handle.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_dead_exhausted_rows_surface_as_one_ticket_failure(exhausting_store, tmp_path):
+    """Pending tickets of a dead worker that have no replays left are failed
+    ``worker_dead_retries_exhausted`` and surface as a single
+    ``ticket_failure`` escalation grouped by
+    ``(project_id, ticket_janitor._ANCHOR_TASK_ID, _no_escalation_)``.
+    """
+    store = exhausting_store
+    handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
+    try:
+        project_id = _project_id_for(tmp_path)
+        a = await store.submit(project_id=project_id, candidate_json=_candidate_blob(title='Aa'))
+        b = await store.submit(project_id=project_id, candidate_json=_candidate_blob(title='Bb'))
+
+        janitor = TicketJanitor(
+            store, primary_project_root=str(tmp_path),
+            liveness_probe=lambda pid: False,  # always dead
+        )
+        await janitor.tick()
+
+        for tid in (a, b):
+            row = await store.get(tid)
+            assert (row['status'], row['reason']) == ('failed', 'worker_dead_retries_exhausted'), row
         files = sorted((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
         assert len(files) == 1, [f.name for f in files]
         body = json.loads(files[0].read_text())
         assert body['category'] == 'ticket_failure'
         assert body['task_id'] == ticket_janitor._ANCHOR_TASK_ID
+        assert {entry['reason'] for entry in json.loads(body['detail'])} == {'worker_dead_retries_exhausted'}
     finally:
         handle.close()
 
@@ -462,11 +503,12 @@ async def test_worker_intent_present_treated_as_alive(store, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_worker_dead_escalations_respect_cooldown(store, tmp_path):
+async def test_worker_dead_escalations_respect_cooldown(exhausting_store, tmp_path):
     """Two ticks back-to-back with the same dead-worker project must not emit
     duplicate escalations — the existing per-group cooldown still applies to
-    rows the reaper terminalises.
+    rows the reaper fails as ``worker_dead_retries_exhausted``.
     """
+    store = exhausting_store
     handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
     try:
         project_id = _project_id_for(tmp_path)
@@ -498,7 +540,7 @@ async def test_worker_dead_escalations_respect_cooldown(store, tmp_path):
         assert len(second) == 1, 'cooldown must suppress the re-escalation'
         row_b = await store.get(b)
         assert row_b['status'] == 'failed'
-        assert row_b['reason'] == 'worker_dead'
+        assert row_b['reason'] == 'worker_dead_retries_exhausted'
         assert row_b['escalated_at'] is not None
     finally:
         handle.close()
@@ -1111,9 +1153,9 @@ async def test_startup_nudge_emitted_once_across_two_constructions(
 
 @pytest.mark.asyncio
 async def test_worker_dead_reap_invokes_signal_callback_per_ticket(store, tmp_path):
-    """When the reaper terminalises pending tickets for a dead worker, the
+    """When the reaper re-parks pending tickets for a dead worker, the
     injected signal_ticket_resolved callback is invoked exactly once per
-    reaped ticket id — no more, no less.
+    re-parked ticket id — no more, no less.
 
     RED until TicketJanitor accepts signal_ticket_resolved and invokes it.
     """
@@ -1146,11 +1188,12 @@ async def test_worker_dead_reap_invokes_signal_callback_per_ticket(store, tmp_pa
             f'Expected exactly 2 callback invocations; got {len(signalled)}'
         )
 
-        # Rows are terminal failed/worker_dead.
+        # Rows are parked for replay.
         for tid in (a, b):
             row = await store.get(tid)
-            assert row['status'] == 'failed', f'{tid}: {row}'
-            assert row['reason'] == 'worker_dead', f'{tid}: {row["reason"]!r}'
+            assert (row['status'], row['reason']) == (
+                TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead',
+            ), f'{tid}: {row}'
     finally:
         handle.close()
 
@@ -1158,7 +1201,7 @@ async def test_worker_dead_reap_invokes_signal_callback_per_ticket(store, tmp_pa
 @pytest.mark.asyncio
 async def test_worker_dead_reap_no_signal_callback_is_safe(store, tmp_path):
     """With the default signal_ticket_resolved=None, the reaper still
-    terminalises pending tickets and tick() does not raise — back-compat.
+    re-parks pending tickets and tick() does not raise — back-compat.
     """
     handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
     try:
@@ -1177,8 +1220,9 @@ async def test_worker_dead_reap_no_signal_callback_is_safe(store, tmp_path):
         await janitor.tick()  # must not raise
 
         row = await store.get(a)
-        assert row['status'] == 'failed'
-        assert row['reason'] == 'worker_dead'
+        assert (row['status'], row['reason']) == (
+            TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead',
+        )
     finally:
         handle.close()
 
@@ -1715,7 +1759,7 @@ class TestCurationDrain:
         assert events == [f'requeue:{ticket}', f'probe:{pid}']
 
     @pytest.mark.asyncio
-    async def test_reaper_signals_reparked_and_failed(self, store, tmp_path):
+    async def test_reaper_signals_every_reparked_row(self, store, tmp_path):
         pid = _project_id_for(tmp_path)
         never_deferred = await store.submit(project_id=pid, candidate_json=_candidate_blob(title='new'))
         deferred_in_flight = await _park(store, pid, title='requeued')
@@ -1729,9 +1773,27 @@ class TestCurationDrain:
         await janitor.tick()
 
         assert sorted(signalled) == sorted([never_deferred, deferred_in_flight])
-        failed, reparked = await store.get(never_deferred), await store.get(deferred_in_flight)
-        assert (failed['status'], failed['reason']) == ('failed', 'worker_dead')
+        fresh, reparked = await store.get(never_deferred), await store.get(deferred_in_flight)
+        assert (fresh['status'], fresh['reason'], fresh['attempts']) == (
+            TicketStatus.AWAITING_CURATION, 'curation-replay: worker_dead', 0,
+        )
         assert (reparked['status'], reparked['attempts']) == (TicketStatus.AWAITING_CURATION, 1)
+
+    @pytest.mark.asyncio
+    async def test_reaper_signals_rows_failed_past_the_replay_bound(self, exhausting_store, tmp_path):
+        pid = _project_id_for(tmp_path)
+        doomed = await exhausting_store.submit(project_id=pid, candidate_json=_candidate_blob(title='new'))
+        signalled: list[str] = []
+
+        janitor = TicketJanitor(
+            exhausting_store, known_projects={}, liveness_probe=lambda _pid: False,
+            signal_ticket_resolved=signalled.append,
+        )
+        await janitor.tick()
+
+        assert signalled == [doomed]
+        row = await exhausting_store.get(doomed)
+        assert (row['status'], row['reason']) == ('failed', 'worker_dead_retries_exhausted')
 
 
 # scripts/sitting/inventory.py::ESC_ID_RE

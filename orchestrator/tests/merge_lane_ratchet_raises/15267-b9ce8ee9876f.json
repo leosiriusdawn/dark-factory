@@ -1,0 +1,12 @@
+{
+  "task_id": "15267",
+  "reason": "Net-additive measurement only: orchestrator/tests/test_workflow_merge_retry_resume_merge_entry.py now imports orchestrator.merge_lane, because a real MergeOutcome replaces a SimpleNamespace double that had drifted from it (esc-3962-8). That brings the file into the cluster's measured tests. Its one counted private read is the wf._resume_merge_retry_if_pending call under test, already on main, so no private access was added.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6239,
+      "current": 6240
+    }
+  ]
+}

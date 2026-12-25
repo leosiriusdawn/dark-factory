@@ -205,6 +205,26 @@ async def test_b5_producer_wire_entry_populates_row_via_join(dummy_client, monke
     assert row['runtime_status'] == 'ok'
 
 
+@pytest.mark.asyncio
+async def test_b5_producer_wire_queued_work_reaches_the_row(dummy_client, monkeypatch, tmp_path):
+    """A producer-shaped entry carrying the queued_work facet (task 12593)
+    decodes through the shared contract and reaches the row as its JSON."""
+    edge = {'task_id': '41', 'attempt': 3, 'kind': 'lock', 'state': 'sealed'}
+    facet = {'built_on': [edge], 'sealed_holders': {'f.py': ['41']}, 'merge_entry_wait': [edge]}
+    entry = {**_producer_wire_entry(42, phase='EXECUTE'), 'queued_work': facet}
+    snapshot = _decode(_producer_wire_dict(tasks=[entry]))
+
+    _register_fetch_tasks(monkeypatch, [_shape_task(42, 'queued task', 'in-progress')])
+    root = _project_root(tmp_path, 'queued')
+    active, _unit = await _acquire_and_shape(
+        dummy_client, DashboardConfig(project_root=root), root,
+        now=datetime(2026, 7, 16, 12, 0, 0, tzinfo=UTC), runtime=snapshot,
+    )
+
+    [row] = active
+    assert row['queued_work'] == facet
+
+
 # ---------------------------------------------------------------------------
 # B6 — Consumer offline degradation (+ honest-empty contrast)
 # ---------------------------------------------------------------------------

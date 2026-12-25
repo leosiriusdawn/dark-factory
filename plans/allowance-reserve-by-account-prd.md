@@ -149,8 +149,8 @@ Design decisions taken in authoring (Leo has not ruled these one by one; each is
 - **D5. Callers say what the work is; the gate decides.** A caller passes a `WorkClass`. The admission rule lives in
   one pure module. No caller tests the calendar or the table.
 - **D6. Three kinds of work.** *Task*: acts for one task, admitted by its tier. *Essential*: admitted always.
-  *Background*: never admitted before the release. A caller that passes nothing is treated as background and
-  recorded as unclassified. The assignment is section 6.1's table.
+  *Background*: before the release, admitted only by a role the block lists (D16). A caller that passes nothing
+  is treated as background and recorded as unclassified. The assignment is section 6.1's table.
 - **D7. The tier is the effective tier.** A low task that a critical task waits on is admitted. The scheduler
   already computes it. Where it is unknown the task's own tier is used, and failing that `medium`. A waiting
   task's tier is read again while it waits, so raising it (an operator's boost, or a critical task coming to
@@ -181,6 +181,10 @@ Design decisions taken in authoring (Leo has not ruled these one by one; each is
   stays inside the 2026-11-12 ruling against a cap file or cap authority.
 - **D15. Approach: contract and two-way boundary tests (B + H).** The change crosses `shared/`, `orchestrator/`,
   `fused-memory/` and `scripts/`, and the gate is a load-bearing seam.
+- **D16. Reconciliation is admitted (amendment, Leo 2026-12-17, task 14415).** The reserve block lists background
+  roles it admits in the protected window, `admit_background_roles: [reconciliation]`, so reconciliation keeps
+  running on the reserve once every other account is capped. D13's step-aside now applies only to a background role
+  the block does not list; removing `reconciliation` from the list brings it back.
 
 ## 4. Pre-conditions (G3)
 
@@ -237,7 +241,7 @@ In a new module `shared/src/shared/account_reserve.py`:
 class WorkKind(StrEnum):
     TASK = 'task'              # acts for one task; admitted by tier
     ESSENTIAL = 'essential'    # always admitted
-    BACKGROUND = 'background'  # never admitted before the release
+    BACKGROUND = 'background'  # before the release, admitted only by a listed role (D16)
 
 @dataclass(frozen=True)
 class WorkClass:
@@ -245,7 +249,7 @@ class WorkClass:
     project_id: str | None = None
     tier: str | None = None        # effective tier; meaningful for TASK only
     task_id: str | None = None     # for the record only; never read by the rule
-    role: str | None = None        # for the record only: 'implementer', 'steward', 'curator', ...
+    role: str | None = None        # 'implementer', 'steward', 'curator', ...; read for BACKGROUND only (D16)
 ```
 
 `invoke_with_cap_retry(..., work_class=None)` forwards the keyword to `UsageGate.invoke_slot`, then
@@ -268,7 +272,7 @@ Assignment, by call site:
 | The whole-project review checkpoint (`review_checkpoint.py`): the main loop awaits it and dispatches nothing meanwhile, so refusing it would stop the project | essential |
 | The task curator, the pack judge and the path-scope adjudicator (`fused-memory`): task filing for every project stops without them | essential |
 | The module tagger (`harness.py`, switched off today) | background |
-| Reconciliation stages, agent loop and judge (`fused-memory`) | background |
+| Reconciliation stages, agent loop and judge (`fused-memory`) | background, role `reconciliation`: admitted while the block lists it (D16) |
 | Evals (`orchestrator/evals/measurement.py`, `architect_eval.py`, `reviewer_trial/runner.py`) | background |
 | The nightly census and the return-brief preparer (`scripts/legibility/session_runner.py`, `scripts/sitting/nightly_prepare.py`) | background |
 
@@ -288,6 +292,7 @@ reserve:
     default: [pinned, critical, high]
     # per project_id, when a ranking exists:
     # dark_factory: [critical, high, medium]
+  admit_background_roles: [reconciliation]   # D16; optional, empty by default
 ```
 
 Invariants:
@@ -305,7 +310,8 @@ Invariants:
    hours of a configured reset but more than 30 minutes from it, the gate records `reserve_schedule_drift`, at most
    once per week.
 6. **Admission.** `admits(config, work_class, now)` is true in the release window; otherwise true for essential
-   work, true for task work whose tier is in the project's list (or the default list), and false for the rest.
+   work, true for task work whose tier is in the project's list (or the default list), true for background work
+   whose role is in `admit_background_roles` (D16), and false for the rest.
 7. **An unusable reserve protects nothing.** While the reserve account is failing authentication the rule is off:
    no caller is refused on its account.
 
@@ -369,9 +375,10 @@ Three consumers:
   at that point (the status change, the claimant and the worktree come later). The put-back does not undo what
   choosing the task already settled inside the scheduler: its fairness skip count and parks, its starvation
   anchor, and the dispatch stamp. That is accepted for the task or two per dry spell it affects.
-- **Reconciliation** (D13). It asks for background work at both places a cycle drains events (the project loop
-  and the backlog chunk runner). The backlog runner drains twice: per chunk and in its final consolidation, so a
-  refusal between chunks ends the iteration as the budget yield does, with the final consolidation skipped.
+- **Reconciliation** (D13; while the block lists its role it is admitted and never refused, D16). It asks for
+  background work at both places a cycle drains events (the project loop and the backlog chunk runner). The
+  backlog runner drains twice: per chunk and in its final consolidation, so a refusal between chunks ends the
+  iteration as the budget yield does, with the final consolidation skipped.
   Refused, it starts no cycle, writes no run row, and logs the deferral at most
   once every ten minutes, because its loop comes round every few seconds while events are buffered. A judge that
   falls due while refused keeps its pending marker and is fired by the existing pending-judge recovery pass, which
@@ -447,7 +454,9 @@ memory service's curator store. For each of the reserve's weeks (reset to reset)
 
 Three states are kept apart: a store with no `reserve_config` row since the reference time prints "reserve not
 active in this process"; an active reserve with no waits prints zero; a consumer that keeps no store
-(reconciliation, the nightly census, evals) is listed as "not recorded". Every store it could not read is named.
+(the nightly census, evals) is listed as "not recorded". Every store it could not read is named. Reconciliation's
+gate records to the curator's store (D16), and each week prints its protected-window calls on a line of their own,
+which reads "not read" when that store is not given.
 
 `--state` prints only the state each store's process last reported, and exits non-zero if any store has no `active`
 row newer than `--since`.

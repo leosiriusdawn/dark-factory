@@ -24,21 +24,27 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _main_probe_doubles import MainProbeHarness
+from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.chain_telemetry import RedMainAttribution
 from shared.elision import elision_marker
+from shared.runs_read.merge_lane import chain_telemetry_in_window
+from shared.runs_read.query import Read, read_runs_db
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import EphemeralWorktreeError, GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.main_health_probe import (
@@ -237,14 +243,14 @@ def _git_ops_answering(tmp_path: Path, *main_shas: str) -> GitOps:
 
 def _settle_deferred_probe(
     tmp_path: Path, git_ops: GitOps, handles: MainHealthProbeHandles,
-    queue: EscalationQueue | None = None,
+    queue: EscalationQueue | None = None, event_store: EventStore | None = None,
 ) -> None:
     config = _config(tmp_path)
 
     async def spawn_and_settle() -> None:
         assert spawn_main_health_probe(
             handles, git_ops, _request(tmp_path, config), COMPILE_ERROR,
-            escalation_queue=queue,
+            escalation_queue=queue, event_store=event_store,
         )
         await asyncio.gather(*handles.background_tasks)
 
@@ -463,6 +469,108 @@ class TestDeferredProbesTakeTurns:
 
 
 # ---------------------------------------------------------------------------
+# (f) The answer hook hears an answer, never a dropped probe (review:12427:62f66a42cf8f)
+
+
+class _Heard:
+    """An ``on_answer`` hook that records what it hears."""
+
+    def __init__(self) -> None:
+        self.heard: list[bool] = []
+
+    async def __call__(self, is_preexisting: bool) -> None:
+        self.heard.append(is_preexisting)
+
+
+def _main_sha_raises(git_ops: GitOps) -> None:
+    git_ops.get_main_sha = AsyncMock(side_effect=RuntimeError('main sha unreadable'))
+
+
+def _main_sha_empty(git_ops: GitOps) -> None:
+    git_ops.get_main_sha = AsyncMock(return_value='')
+
+
+def _probe_worktree_unavailable(git_ops: GitOps) -> None:
+    git_ops.ephemeral_worktree = MagicMock(side_effect=EphemeralWorktreeError('worktree add failed'))
+
+
+_DROPPED = pytest.mark.parametrize(
+    'drop',
+    [
+        pytest.param(_main_sha_raises, id='main sha raises'),
+        pytest.param(_main_sha_empty, id='main sha empty'),
+        pytest.param(_probe_worktree_unavailable, id='probe worktree add fails'),
+    ],
+)
+
+
+class TestTheProbeTellsOnlyAnAnswer:
+    @pytest.mark.parametrize('fails', [True, False])
+    def test_an_answered_probe_tells_its_answer(self, tmp_path: Path, fails: bool) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=fails)
+        hook = _Heard()
+
+        asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR, on_answer=hook,
+        ))
+
+        assert hook.heard == [fails]
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @_DROPPED
+    def test_a_dropped_probe_tells_nothing(self, tmp_path: Path, drop) -> None:
+        config = _config(tmp_path)
+        git_ops = _git_ops(tmp_path)
+        drop(git_ops)
+        hook = _Heard()
+
+        outcome = asyncio.run(classify_main_health_red(
+            git_ops, _request(tmp_path, config), COMPILE_ERROR, on_answer=hook,
+        ))
+
+        assert outcome is None
+        assert hook.heard == []
+
+    def _settle_deferred(self, tmp_path: Path, git_ops: GitOps, hook: _Heard, queue: EscalationQueue) -> None:
+        config = _config(tmp_path)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def spawn_and_settle() -> None:
+            assert spawn_main_health_probe(
+                handles, git_ops, _request(tmp_path, config), COMPILE_ERROR,
+                escalation_queue=queue, on_answer=hook,
+            )
+            in_flight = set(handles.background_tasks)
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probe finished')
+
+        asyncio.run(spawn_and_settle())
+
+    def test_an_answered_deferred_probe_tells_its_answer(self, tmp_path: Path) -> None:
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        hook = _Heard()
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        self._settle_deferred(tmp_path, _git_ops(tmp_path), hook, queue)
+
+        assert hook.heard == [False]
+        assert queue.get_pending() == []
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @_DROPPED
+    def test_a_dropped_deferred_probe_tells_nothing(self, tmp_path: Path, drop) -> None:
+        git_ops = _git_ops(tmp_path)
+        drop(git_ops)
+        hook = _Heard()
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        self._settle_deferred(tmp_path, git_ops, hook, queue)
+
+        assert hook.heard == []
+        assert queue.get_pending() == []
+
+
+# ---------------------------------------------------------------------------
 # (d) file_main_health_escalation
 
 
@@ -592,3 +700,151 @@ class TestMainHealthTriageText:
 
         [esc] = queue.get_pending()
         assert esc.summary == outcome.reason
+
+
+# ---------------------------------------------------------------------------
+# (g) Each merge-lane guard call writes one main_probe row and one INFO line (task 12045)
+
+
+def _probe_rows(store: EventStore) -> list[dict]:
+    return store.fetch_events_by_type(EventType.main_probe)
+
+
+def _info_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.main_probe_events' and r.getMessage().startswith('contagion_guard ')
+    ]
+
+
+@pytest.fixture
+def info(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.INFO, logger='orchestrator.main_probe_events')
+    return caplog
+
+
+def _generation_request(tmp_path: Path, config: OrchestratorConfig) -> MergeRequest:
+    return dataclasses.replace(_request(tmp_path, config), generation=3)
+
+
+class TestMergeLaneMainProbeEvents:
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
+    def test_the_synchronous_classifier_records_one_row_and_one_line(self, tmp_path: Path, info) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        req = _generation_request(tmp_path, config)
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        outcome = asyncio.run(classify_main_health_red(_git_ops(tmp_path), req, COMPILE_ERROR, store))
+
+        assert outcome is not None
+        [row] = _probe_rows(store)
+        assert (row['task_id'], row['role'], row['phase']) == (req.task_id, 'merge', 'verify')
+        data = row['data']
+        assert (data['attempt'], data['path'], data['verdict'], data['origin_host']) == (
+            3, 'probe_cache_hit', 'inherited', 'local',
+        )
+        [line] = _info_lines(info)
+        assert f'task={req.task_id} role=merge attempt=3 ' in line
+
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
+    def test_a_remote_origin_is_recorded_as_remote(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR, store,
+            origin_is_local=False,
+        ))
+
+        [row] = _probe_rows(store)
+        assert row['data']['origin_host'] == 'remote'
+
+    @pytest.mark.medium  # the sink runs git for main_tip_age_secs
+    def test_the_deferred_probe_records_its_verdict_and_origin(self, tmp_path: Path, info) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=False, main_sha=MAIN_SHA)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def spawn_and_settle() -> None:
+            assert spawn_main_health_probe(
+                handles, _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR,
+                event_store=store, origin_is_local=False,
+            )
+            await asyncio.gather(*handles.background_tasks)
+
+        asyncio.run(spawn_and_settle())
+
+        [row] = _probe_rows(store)
+        assert (row['role'], row['data']['verdict'], row['data']['origin_host']) == (
+            'merge', 'task_own', 'remote',
+        )
+        assert len(_info_lines(info)) == 1
+
+    @pytest.mark.parametrize('category', sorted(PREEXISTING_BREAK_SKIP_CATEGORIES))
+    def test_a_classification_skip_writes_no_row(self, tmp_path: Path, category: str, info) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        verify = dataclasses.replace(COMPILE_ERROR, category=str(category))
+
+        outcome = asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), verify, store,
+        ))
+
+        assert outcome is None
+        assert _probe_rows(store) == []
+        assert _info_lines(info) == []
+
+
+# ---------------------------------------------------------------------------
+# (h) A main_health_red merge_attempt row names the main SHA it judged red (task 7925)
+
+
+def _main_health_red_rows(store: EventStore) -> list[dict]:
+    return [
+        row['data'] for row in store.fetch_events_by_type(EventType.merge_attempt)
+        if row['data']['outcome'] == 'main_health_red'
+    ]
+
+
+def _read_red_main_attribution(store: EventStore) -> RedMainAttribution:
+    """The store's red mains as the shared chain-telemetry reader counts them."""
+    result = read_runs_db(
+        store.db_path, chain_telemetry_in_window(since=datetime(2000, 1, 1, tzinfo=UTC)),
+    )
+    assert isinstance(result, Read), f'{result=}'
+    return result.value.red_main_attribution
+
+
+class TestMainHealthRedNamesItsMainSha:
+    @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
+    def test_the_synchronous_classifier_names_the_red_main(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR, store,
+        ))
+
+        [data] = _main_health_red_rows(store)
+        assert data['main_sha'] == MAIN_SHA
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)
+
+    @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
+    def test_the_deferred_probe_names_the_red_main(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        _settle_deferred_probe(
+            tmp_path, _git_ops_answering(tmp_path, MAIN_SHA, MAIN_SHA),
+            MainHealthProbeHandles(background_tasks=set()), event_store=store,
+        )
+
+        [data] = _main_health_red_rows(store)
+        assert (data['main_sha'], data['origin_host'], data['probe_host']) == (
+            MAIN_SHA, 'local', 'local',
+        )
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)

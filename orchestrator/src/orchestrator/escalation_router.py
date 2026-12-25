@@ -39,7 +39,18 @@ from escalation.disposition import (
     StatusInfo,
     route_info_l0,
 )
-from escalation.models import Escalation, normalised_severity
+from escalation.filing import (
+    Contained,
+    EscalationDraft,
+    EscalationFiler,
+    Filed,
+    FilingFailed,
+    FilingOutcome,
+    FilingPolicy,
+    SentinelSubject,
+    subject_for,
+)
+from escalation.models import Escalation, Sentinel, normalised_severity
 from escalation.queue import EscalationQueue, ResolveOutcome
 from shared.eval_lane import eval_lane_provenance
 from shared.mcp_envelope import parse_tool_result
@@ -255,12 +266,20 @@ def classify_ticket(rpc_body: object) -> TicketVerdict:
     return Undecided(f'status={status!r} reason={reason!r}')
 
 
+def _status_info_subject(class_key: str) -> SentinelSubject:
+    return SentinelSubject(Sentinel.INFO_L0_STATUS_INFO, f'{class_key}__')
+
+
 def status_info_sentinel(class_key: str) -> str:
     """The task id that keys one status-info class's aggregate L1 (D8)."""
-    return f'__info_l0_status_info_{class_key}__'
+    return _status_info_subject(class_key).task_id
 
 
-OVERFLOW_SENTINEL = '__info_l0_conversion_overflow__'
+OVERFLOW_SENTINEL = Sentinel.INFO_L0_CONVERSION_OVERFLOW.value
+
+#: Both router filings (the D5 fallback and the D8/D12 aggregates) write a
+#: level-1 record of their own; the aggregate's amend-first logic is the router's.
+_L1_POLICY = FilingPolicy.none(level=1)
 
 
 class DispatchTool(Protocol):
@@ -367,7 +386,7 @@ async def _apply(
                 'by': context.by, 'exit_kind': str(context.exit_kind),
             },
         )
-        applied = _recover(action, record, ports, context)
+        applied = await _recover(action, record, ports, context)
     _emit(applied, record.task_id, ports, by=context.by, exit_kind=context.exit_kind)
     return applied
 
@@ -388,11 +407,11 @@ async def _perform(
         case ConvertViaCurator(payload=candidate):
             return await _convert(record, candidate, ports, context)
         case PromoteWithHint(reason=reason):
-            return _promote(record, reason, ports, context)
+            return await _promote(record, reason, ports, context)
         case Defer(reason=reason):
             return Applied(record.id, Outcome.DEFERRED, reason=str(reason))
         case _HoldOutcome(hold=hold, verdict=verdict):
-            return _finish(record, hold, verdict, ports, context)
+            return await _finish(record, hold, verdict, ports, context)
         case _:
             assert_never(action)
 
@@ -445,7 +464,7 @@ async def _convert(
     except Exception as exc:
         logger.warning('info-l0-router: submit_task for %s raised', record.id, exc_info=True)
         cause = f'submit_task dispatch raised {type(exc).__name__}: {exc}'
-        applied = _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
+        applied = await _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
         return replace(applied, curator_unreachable=True)
     match parse_submit_task_result(response):
         case SubmittedTicket(ticket_id=ticket):
@@ -458,7 +477,7 @@ async def _convert(
         case SubmittedTask(task_id=task_id):
             return _close_converted(record, task_id, None, ports, context)
         case SubmitFailed(reason=cause):
-            return _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
+            return await _promote(record, PromoteReason.TICKET_FAILED, ports, context, cause=cause)
         case unreachable:
             assert_never(unreachable)
 
@@ -493,7 +512,7 @@ def _close_converted(
     return replace(closed, ticket=ticket)
 
 
-def _finish(
+async def _finish(
     record: Escalation, hold: RouterHold, verdict: TicketVerdict, ports: RouterPorts,
     context: RouteContext,
 ) -> Applied:
@@ -509,50 +528,100 @@ def _finish(
         case _:
             assert_never(verdict)
     cause = f'curator ticket {hold.ticket}: {why}'
-    return replace(_promote(record, reason, ports, context, cause=cause), ticket=hold.ticket)
+    promoted = await _promote(record, reason, ports, context, cause=cause)
+    return replace(promoted, ticket=hold.ticket)
 
 
-def _promote(
+async def _promote(
     record: Escalation, reason: PromoteReason, ports: RouterPorts, context: RouteContext,
     *, cause: str = '',
 ) -> Applied:
     """The D5 fallback: the L0 dismissed citing one L1 that hints conversion.
 
-    The dismissal is written first, so a record no pass can dismiss is never
-    promoted again by the next one; an L1 that then fails to file leaves the
-    note's full text in the ERROR log.
+    The L1 is filed first, because the filing door mints its id and the
+    dismissal's resolution names it: that is how a reader gets from the
+    dismissed note to the L1 carrying it.  An L1 that cannot be filed leaves
+    the note pending (``ROUTER_ERROR``), so its finding stays in the queue;
+    so does one whose write was not confirmed (``Unpersisted``), and the
+    record that write may have left is withdrawn, so the next pass does not
+    stack a second L1 on the same finding.
+    If the dismissal then raises, or another writer closed the note first, the
+    just-filed L1 is withdrawn, so a note no pass can dismiss is never left
+    promoted, and a note someone else closed gains no L1.  A dismissal that
+    raises answers ``ROUTER_ERROR`` rather than re-raising: ``_apply`` would
+    otherwise send the same note through ``_recover`` and file, and withdraw,
+    a second L1 in the same pass.
     """
-    l1 = Escalation(
-        id=ports.queue.make_id(record.task_id),
-        task_id=record.task_id,
+    filer = EscalationFiler(ports.queue)
+    try:
+        outcome = await filer.file(_fallback_draft(record, reason, cause, context, ports), _L1_POLICY)
+    except FilingFailed:
+        logger.exception(
+            'info-l0-router: could not file the fallback L1 for %s; the note stays pending',
+            record.id,
+        )
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    if not isinstance(outcome, Filed | Contained):
+        logger.error(
+            'info-l0-router: the fallback L1 for %s was not confirmed (%r); the note stays pending',
+            record.id, outcome,
+        )
+        await _withdraw(filer, outcome, record, 'its L1 was not confirmed')
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    dismissal = _resolve_outcome()
+    try:
+        ports.queue.resolve(
+            record.id,
+            f'Promoted by the info-L0 router ({context.by}) to {outcome.id}: {reason}',
+            dismiss=True, resolved_by=ROUTER_ID, outcome=dismissal,
+        )
+    except Exception:
+        logger.exception(
+            'info-l0-router: dismissing %s after filing %s failed (by=%s, exit_kind=%s); '
+            'the note stays pending',
+            record.id, outcome.id, context.by, context.exit_kind,
+            extra={'escalation_id': record.id, 'by': context.by, 'exit_kind': str(context.exit_kind)},
+        )
+        await _withdraw(filer, outcome, record, 'its dismissal failed')
+        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
+    if not dismissal['applied']:
+        await _withdraw(filer, outcome, record, 'another writer closed it first')
+        return Applied(record.id, Outcome.ALREADY_TERMINAL, reason=str(reason))
+    return Applied(record.id, Outcome.PROMOTED, reason=str(reason), promoted_to=outcome.id)
+
+
+def _fallback_draft(
+    record: Escalation, reason: PromoteReason, cause: str, context: RouteContext,
+    ports: RouterPorts,
+) -> EscalationDraft:
+    return EscalationDraft(
+        subject=subject_for(record.task_id),
         agent_role=AGGREGATE_ROLE,
         severity=record.severity,
-        category=_filing_category(record.category),
+        category=EscalationCategory(_filing_category(record.category)),
         summary=f'Info note not converted to a task ({reason}): {record.summary}'[:200],
         detail=_fallback_detail(record, reason, cause, context),
         suggested_action=FALLBACK_ACTION,
         workflow_state=record.workflow_state,
-        level=1,
         filing_claimant_run_id=ports.filing_claimant_run_id,
     )
-    dismissal = _resolve_outcome()
-    ports.queue.resolve(
-        record.id,
-        f'Promoted by the info-L0 router ({context.by}) to {l1.id}: {reason}',
-        dismiss=True, resolved_by=ROUTER_ID, outcome=dismissal,
-    )
-    if not dismissal['applied']:
-        return Applied(record.id, Outcome.ALREADY_TERMINAL, reason=str(reason))
+
+
+async def _withdraw(
+    filer: EscalationFiler, outcome: FilingOutcome, record: Escalation, why: str,
+) -> None:
+    """Resolve the fallback L1 filed for *record*, which was not dismissed; never raises."""
     try:
-        ports.queue.submit(l1)
+        await filer.resolve_filed(
+            outcome,
+            f'Withdrawn by the info-L0 router: {record.id} was not dismissed ({why}), '
+            'so this L1 does not carry it',
+            resolution_class='benign', resolved_by=ROUTER_ID,
+        )
     except Exception:
         logger.exception(
-            'info-l0-router: dismissed %s but could not file its fallback L1 %s; the '
-            'note survives only in this log line: %s',
-            record.id, l1.id, l1.detail,
+            'info-l0-router: could not withdraw the fallback L1 filed for %s (%s)', record.id, why,
         )
-        return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(reason))
-    return Applied(record.id, Outcome.PROMOTED, reason=str(reason), promoted_to=l1.id)
 
 
 def _filing_category(category: str) -> str:
@@ -583,13 +652,13 @@ def _fallback_detail(
     return '\n'.join(lines)
 
 
-def _recover(
+async def _recover(
     action: _Action, record: Escalation, ports: RouterPorts, context: RouteContext,
 ) -> Applied:
     if isinstance(action, PromoteWithHint):
         return Applied(record.id, Outcome.ROUTER_ERROR, reason=str(action.reason))
     try:
-        return _promote(
+        return await _promote(
             record, PromoteReason.ROUTER_ERROR, ports, context,
             cause=f'applying {action!r} failed',
         )
@@ -787,17 +856,22 @@ class InfoL0Sweep:
         self._tally[applied.event_class] += 1
         return applied
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """File or amend this pass's aggregates and log its tally.  Never raises."""
         for class_key, records in self._status_info.items():
-            self._file_or_amend(
-                status_info_sentinel(class_key), records,
+            try:
+                subject = _status_info_subject(class_key)
+            except ValueError:
+                logger.exception('info-l0-router: no aggregate id for status-info class %r', class_key)
+                continue
+            await self._file_or_amend(
+                subject, records,
                 summary=f'{len(records)} {class_key} info notice(s) closed status-info ({self._by})',
                 suggested_action='acknowledge_status_info',
             )
         if self._overflow:
-            self._file_or_amend(
-                OVERFLOW_SENTINEL, self._overflow,
+            await self._file_or_amend(
+                SentinelSubject(Sentinel.INFO_L0_CONVERSION_OVERFLOW), self._overflow,
                 summary=(
                     f'{len(self._overflow)} info note(s) over the per-sweep conversion cap of '
                     f'{self._max_conversions} promoted with {FALLBACK_ACTION} ({self._by})'
@@ -844,16 +918,18 @@ class InfoL0Sweep:
             return Undecided(f'resolve_ticket dispatch raised {type(exc).__name__}')
         return classify_ticket(body)
 
-    def _file_or_amend(
-        self, sentinel: str, records: list[Escalation], *, summary: str, suggested_action: str,
+    async def _file_or_amend(
+        self, subject: SentinelSubject, records: list[Escalation], *, summary: str,
+        suggested_action: str,
     ) -> None:
-        """Amend the newest open aggregate for *sentinel*, or file a fresh one.
+        """Amend the newest open aggregate for *subject*, or file a fresh one.
 
         A fresh one is filed when none is open, when the newest has no
         amendment left before the queue would shed an earlier pass's listing,
         and when the amend did not land (the aggregate closed meanwhile).
         """
         queue = self._ports.queue
+        sentinel = subject.task_id
         listing = '\n'.join(f'{r.id} (task {r.task_id})' for r in records)
         try:
             newest = max(
@@ -871,17 +947,15 @@ class InfoL0Sweep:
                 )
                 if amended['status'] in ('amended', 'repeat_framing'):
                     return
-            queue.submit(Escalation(
-                id=queue.make_id(sentinel),
-                task_id=sentinel,
+            await EscalationFiler(queue).file(EscalationDraft(
+                subject=subject,
                 agent_role=AGGREGATE_ROLE,
                 severity='info',
-                category=AGGREGATE_CATEGORY,
+                category=EscalationCategory(AGGREGATE_CATEGORY),
                 summary=summary[:200],
                 detail=f'{summary}.  Records:\n{listing}',
                 suggested_action=suggested_action,
-                level=1,
                 filing_claimant_run_id=self._ports.filing_claimant_run_id,
-            ))
+            ), _L1_POLICY)
         except Exception:
             logger.exception('info-l0-router: filing or amending the aggregate for %s failed', sentinel)

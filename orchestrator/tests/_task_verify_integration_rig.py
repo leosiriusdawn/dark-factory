@@ -49,7 +49,7 @@ import pytest
 import yaml
 from _gate_fixtures import TEST_DEPLOYED_SHA, ensure_reply, is_ensure, is_gate_publish
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import branch_merge_request
+from _merge_lane_fakes import FakeVerifier, branch_merge_request
 from _orch_helpers import CANCEL_SCOPE_BARRIER_TIMEOUT, wait_responsive
 from _workflow_helpers import E2E_REPO_SEED, PLAN, AgentStub, FakeBriefing, FakeMcp, FakeScheduler
 from click.testing import CliRunner
@@ -910,7 +910,7 @@ def _harness(config: OrchestratorConfig) -> Harness:
     with patch('orchestrator.harness.McpLifecycle'), \
          patch('orchestrator.harness.Scheduler'), \
          patch('orchestrator.harness.BriefingAssembler'):
-        return Harness(config, deployed_sha=TEST_DEPLOYED_SHA)
+        return Harness(config, deployed_sha=TEST_DEPLOYED_SHA, merge_verifier=FakeVerifier())
 
 
 @contextlib.asynccontextmanager

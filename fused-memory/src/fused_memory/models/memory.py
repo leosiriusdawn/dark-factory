@@ -14,6 +14,7 @@ from fused_memory.models.enums import (
     QueryType,
     SourceStore,
 )
+from fused_memory.utils.referent_resolution import DeclaredLink
 
 
 class EpisodeStatus(StrEnum):
@@ -65,6 +66,10 @@ class MemoryResult(BaseModel):
     # rank, so `relevance_score` is not meaningful for it. Always present in model_dump()
     # so consumers can read it unconditionally.
     topic_anchored: bool = False
+    # COMPUTED RETRIEVAL STATE, never on the wire: the task links this hit's writer declared
+    # (a note's stored declaration, or the union over a graph hit's provenance episodes).
+    # Readers meet them once, as task_facts.tasks[].links keyed by result id.
+    declared_links: tuple[DeclaredLink, ...] = Field(default=(), exclude=True)
 
 
 class HitAttribution(TypedDict):

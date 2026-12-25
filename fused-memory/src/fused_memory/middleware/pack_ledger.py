@@ -317,6 +317,28 @@ CREATE TABLE IF NOT EXISTS outcomes (
 CREATE INDEX IF NOT EXISTS outcomes_by_proposal ON outcomes (proposal_id, outcome_id);
 """
 
+#: RewrittenTask's files field was named this before task 9307; PackLedger renames it in stored rows at open.
+_PRE_9307_REWRITE_FILES_KEY: Final = 'files_to_modify'
+
+
+def _rename_pre_9307_rewrite_files_key(conn: sqlite3.Connection) -> None:
+    """Rename the pre-9307 files key in every stored ``rewrite_json`` that still carries it.
+
+    Rows without the old key are never rewritten, so running this again leaves the db unchanged.
+    """
+    rows = conn.execute(
+        'SELECT proposal_id, rewrite_json FROM proposals WHERE rewrite_json IS NOT NULL',
+    ).fetchall()
+    for proposal_id, text in rows:
+        rewrite = json.loads(text)
+        if _PRE_9307_REWRITE_FILES_KEY not in rewrite:
+            continue
+        rewrite['files'] = rewrite.pop(_PRE_9307_REWRITE_FILES_KEY)
+        conn.execute(
+            'UPDATE proposals SET rewrite_json = ? WHERE proposal_id = ?',
+            (json.dumps(rewrite), proposal_id),
+        )
+
 
 def _stored_time(moment: datetime) -> str:
     """*moment* as UTC ISO text of fixed width, so text order is time order."""
@@ -457,13 +479,17 @@ def _run_record(row: sqlite3.Row) -> RunRecord:
 
 
 class PackLedger:
-    """The sweep's sqlite ledger at *db_path*, created with its parent directory on construction."""
+    """The sweep's sqlite ledger at *db_path*, created with its parent directory on construction.
+
+    Construction also renames the pre-9307 files key in stored proposals' ``rewrite``.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as conn:
             conn.executescript(_SCHEMA)
+            _rename_pre_9307_rewrite_files_key(conn)
 
     @contextlib.contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:

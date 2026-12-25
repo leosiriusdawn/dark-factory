@@ -112,6 +112,14 @@ ALLOWED_UNCONDITIONALLY = {
         'plans/followup-packing-sweep-prd.packs-a2c2.csv, the expected packs '
         'test_followup_packing.py asserts against; same reasoning as above'
     ),
+    'docs/resume-charter-breach-audit-2026-12/population.json': (
+        'FROZEN measurement artifact — task 3992\'s window roster: the census '
+        'output for 2026-07-27..2026-08-10, which quotes each watcher '
+        'rotation\'s tool-call input verbatim, pinned by sha256 in the '
+        'sibling provenance.json. A 2026-08 escalation input that names the '
+        'retired wiring is data, not a live reference; editing it would break '
+        'the pinned sha and falsify the audit population (task 14164)'
+    ),
 }
 
 # A second allowlist, merged into the same exclusion set as the dict above:

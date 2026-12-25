@@ -4,7 +4,8 @@ Drives ``MemoryService.add_memory`` and ``add_system_record`` on a real service
 and asserts on the metadata the injected Mem0 backend receives. A graph write
 keeps its task links in the declared link registry, under the uuid of the
 episode graphiti_core actually minted; those rows run the queued write through
-a real backend over the stateful ``FakeGraphitiClient``, as
+a real backend over the stateful ``FakeGraphitiClient``
+(``tests/_declared_link_graph_writes.py``), as
 ``tests/test_add_episode_uuid_identity.py`` does.
 """
 
@@ -15,13 +16,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _declared_link_graph_writes import enqueued_write, graph_write_service, run_enqueued_write
 from _fm_helpers import mock_memory_backends
-from _graphiti_fake import FakeGraphitiClient
 
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
 from fused_memory.services.declared_link_registry import DeclaredLinkRegistry
-from fused_memory.services.queued_writes import QueuedEpisodeWrite, QueuedGraphitiMemoryWrite
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import DeclaredLink, Relation
@@ -220,43 +220,14 @@ class _FailingRegistry:
         raise OSError('disk full')
 
 
-def _graph_service(build_memory_service, config, journal, registry, make_backend_over_fake_graphiti):
-    fake = FakeGraphitiClient()
-    svc = build_memory_service(
-        config,
-        graphiti=make_backend_over_fake_graphiti(config, fake),
-        mem0=MagicMock(),
-        write_journal=journal,
-        declared_link_registry=registry,
-    )
-    svc.durable_queue = MagicMock()
-    svc.durable_queue.enqueue = AsyncMock(return_value=1)
-    return svc, fake
-
-
 @pytest.fixture
 def graph_service(
     build_memory_service, mock_config, write_journal, link_registry, make_backend_over_fake_graphiti,
 ):
-    return _graph_service(
+    return graph_write_service(
         build_memory_service, mock_config, write_journal, link_registry,
         make_backend_over_fake_graphiti,
     )
-
-
-def _enqueued(svc) -> QueuedEpisodeWrite | QueuedGraphitiMemoryWrite:
-    svc.durable_queue.enqueue.assert_called_once()
-    value = svc.durable_queue.enqueue.call_args.args[0]
-    assert isinstance(value, QueuedEpisodeWrite | QueuedGraphitiMemoryWrite)
-    return value
-
-
-async def _execute(svc, fake) -> tuple[str, QueuedEpisodeWrite | QueuedGraphitiMemoryWrite]:
-    """Run the enqueued write; the uuid graphiti_core minted, and the value run."""
-    value = _enqueued(svc)
-    await svc._execute_graphiti_write(value)
-    [episode_uuid] = fake.episodes
-    return episode_uuid, value
 
 
 @pytest.mark.asyncio
@@ -269,7 +240,7 @@ async def test_a_graph_memory_keeps_its_link_under_the_minted_episode(graph_serv
         project_id=_PROJECT,
         declared_referents=[{'id': 3127, 'relation': 'fix'}],
     )
-    episode_uuid, _ = await _execute(svc, fake)
+    episode_uuid, _ = await run_enqueued_write(svc, fake)
 
     assert await link_registry.links_for_episodes([episode_uuid]) == {
         episode_uuid: (DeclaredLink(Referent(number='3127', project_id=_PROJECT), Relation.FIX),),
@@ -285,7 +256,7 @@ async def test_an_episode_with_a_bare_declaration_records_no_relation(graph_serv
         project_id=_PROJECT,
         declared_referents=[{'id': 3127}],
     )
-    episode_uuid, _ = await _execute(svc, fake)
+    episode_uuid, _ = await run_enqueued_write(svc, fake)
 
     assert await link_registry.links_for_episodes([episode_uuid]) == {
         episode_uuid: (DeclaredLink(Referent(number='3127', project_id=_PROJECT), None),),
@@ -306,7 +277,7 @@ async def test_only_a_declaration_is_a_declared_link(graph_service, link_registr
         project_id=_PROJECT,
         metadata=metadata,
     )
-    episode_uuid, value = await _execute(svc, fake)
+    episode_uuid, value = await run_enqueued_write(svc, fake)
 
     assert value.referents.refs, 'the write resolved no referent; this row tests nothing'
     assert await link_registry.links_for_episodes([episode_uuid]) == {episode_uuid: ()}
@@ -316,7 +287,7 @@ async def test_only_a_declaration_is_a_declared_link(graph_service, link_registr
 async def test_a_failing_registry_costs_the_links_not_the_write(
     build_memory_service, mock_config, write_journal, make_backend_over_fake_graphiti,
 ):
-    svc, fake = _graph_service(
+    svc, fake = graph_write_service(
         build_memory_service, mock_config, write_journal, _FailingRegistry(),
         make_backend_over_fake_graphiti,
     )
@@ -327,7 +298,7 @@ async def test_a_failing_registry_costs_the_links_not_the_write(
         project_id=_PROJECT,
         declared_referents=[{'id': 3127, 'relation': 'fix'}],
     )
-    value = _enqueued(svc)
+    value = enqueued_write(svc)
     await svc._execute_graphiti_write(value)
 
     assert len(fake.episodes) == 1

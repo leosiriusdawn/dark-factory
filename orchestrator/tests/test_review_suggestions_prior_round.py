@@ -229,3 +229,59 @@ class TestBuildResettledAdjudicatorPrompt:
         # the adjudicator does not treat every prior suggestion as resolved.
         assert 'deferred' in prompt
         assert 'resolved' in prompt
+
+    def test_renders_the_branch_commits_head_first_before_current(self):
+        """(e) Branch commits render as `<12-char sha> <subject>`, HEAD-first,
+        in a block before CURRENT SUGGESTIONS, and the prompt says a commit
+        applying a prior fix is evidence that concern was resolved (task 14135)."""
+        newest = ('a' * 40, 'amend: name the parity fixture and both guards')
+        oldest = ('b' * 40, 'feat: first cut')
+        prompt = self._fn()(
+            [_issue('suggestion', 'c')], [_issue('suggestion', 'p')],
+            branch_commits=[newest, oldest],
+        )
+
+        newest_line = f'{"a" * 12} {newest[1]}'
+        oldest_line = f'{"b" * 12} {oldest[1]}'
+        assert newest_line in prompt
+        assert oldest_line in prompt
+        assert 'a' * 13 not in prompt
+        assert prompt.index(newest_line) < prompt.index(oldest_line)
+        assert prompt.index(oldest_line) < prompt.index('CURRENT SUGGESTIONS')
+
+    def test_without_branch_commits_the_block_reads_none(self):
+        """(f) Omitted branch_commits renders the block as '(none)'."""
+        prompt = self._fn()([_issue('suggestion', 'c')], [_issue('suggestion', 'p')])
+
+        block = prompt[prompt.index("COMMITS ON THIS TASK'S BRANCH"):prompt.index('CURRENT SUGGESTIONS')]
+        assert '(none)' in block
+
+    def test_a_long_branch_lists_only_the_newest_commits_then_counts_the_rest(self):
+        """(g) The commit block is capped so a long branch cannot grow every
+        adjudication prompt without bound; the dropped commits are counted."""
+        from orchestrator.review_suggestions.prior_round import MAX_BRANCH_COMMITS_SHOWN
+
+        commits = [(f'{i:02x}' * 20, f'subject {i:03d}') for i in range(MAX_BRANCH_COMMITS_SHOWN + 3)]
+        prompt = self._fn()(
+            [_issue('suggestion', 'c')], [_issue('suggestion', 'p')], branch_commits=commits,
+        )
+
+        block = prompt[prompt.index("COMMITS ON THIS TASK'S BRANCH"):prompt.index('CURRENT SUGGESTIONS')]
+        shown = [f'{sha[:12]} {subject}' for sha, subject in commits[:MAX_BRANCH_COMMITS_SHOWN]]
+        for line in shown:
+            assert line in block
+        for sha, subject in commits[MAX_BRANCH_COMMITS_SHOWN:]:
+            assert f'{sha[:12]} {subject}' not in block
+        assert block.index(shown[-1]) < block.index('(+3 older)')
+
+    def test_a_branch_at_the_cap_has_no_older_line(self):
+        """(h) Exactly MAX_BRANCH_COMMITS_SHOWN commits are all listed, with no count line."""
+        from orchestrator.review_suggestions.prior_round import MAX_BRANCH_COMMITS_SHOWN
+
+        commits = [(f'{i:02x}' * 20, f'subject {i:03d}') for i in range(MAX_BRANCH_COMMITS_SHOWN)]
+        prompt = self._fn()(
+            [_issue('suggestion', 'c')], [_issue('suggestion', 'p')], branch_commits=commits,
+        )
+
+        assert f'{commits[-1][0][:12]} {commits[-1][1]}' in prompt
+        assert 'older)' not in prompt

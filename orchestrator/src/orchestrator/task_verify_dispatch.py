@@ -35,6 +35,7 @@ from typing import (
 from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
+from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
 from orchestrator.cold_fallback import reporter_or_log_only
 from orchestrator.config import VerifyTaskHostPolicy
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
@@ -47,7 +48,7 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityWiring, report_pick
 from orchestrator.verify_cache.remote_view import RemoteCache
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_plan import (
     NO_SCREEN,
@@ -341,7 +342,7 @@ class _VerifyCall:
         reason: dict[str, Any] = {}
         if dispatch_reason is not None:
             reason['dispatch_reason'] = dispatch_reason
-        return await port(
+        result = await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
             attempt_id=self.attempt_id,
@@ -354,6 +355,10 @@ class _VerifyCall:
             admission_plan=admission_plan,
             **reason,
         )
+        await observe_verify(
+            result.build_cache, VerifyOrigin(host=None, role='task', task_id=self.task_id, merge_commit=None),
+        )
+        return result
 
 
 @dataclass(frozen=True)
@@ -441,10 +446,16 @@ def _worktree_reader(worktree: Path) -> Callable[[str], str | None]:
 
 
 def _infra_transient_unavailability(host: str, result: VerifyResult) -> RunnerUnavailable:
+    """The unavailability an infra-transient remote red reports, by its classified category.
+
+    A ``disk_full`` red is 'host_disk_pressure', so the merge lane benches the
+    host in the 'disk' class, re-probed by its disk reading, rather than the
+    'skew' class, whose ensure-gate would re-admit a full host (task 7038).
+    """
     return RunnerUnavailable(
         f'{host!r} returned an infra-transient verify (category {result.category!r}): '
         f'{result.summary}',
-        kind='no_verdict',
+        kind='host_disk_pressure' if result.category == FailureCategory.DISK_FULL else 'no_verdict',
     )
 
 
@@ -551,7 +562,9 @@ class TaskVerifyDispatcher(DispatchRecords):
     grant.  Each routed call leaves a dispatch sidecar beside its verify logs,
     and each remote verdict's lane facts go to *lane_alarm*, which reports a
     lane wanted and not obtained as a cold-build fallback (``cold_fallback.py``).
-    With none given, the alarm's reporter is unbound and only logs.
+    With none given, the alarm's reporter is unbound and only logs.  Every
+    verdict's build_cache facts, local or remote, go to the process observer
+    (``build_cache_observer.py``).
     """
 
     def __init__(
@@ -785,7 +798,7 @@ class TaskVerifyDispatcher(DispatchRecords):
                     call.config.verify_cache,
                 ),
             ))
-            return await self._remote_verdict(verifying, host, draft)
+            return await self._remote_verdict(verifying, host, draft, task_id=call.task_id)
         finally:
             if remote is not None and not remote.done():
                 await asyncio.shield(self._pool.cancel_in_flight(
@@ -794,7 +807,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             draft.lease_held_secs = time.monotonic() - started
 
     async def _remote_verdict(
-        self, remote: asyncio.Future[VerifyResult], host: str, draft: _DecisionDraft,
+        self, remote: asyncio.Future[VerifyResult], host: str, draft: _DecisionDraft, *, task_id: str,
     ) -> VerifyResult | FallbackReason:
         started = time.monotonic()
         try:
@@ -804,6 +817,9 @@ class TaskVerifyDispatcher(DispatchRecords):
             return 'runner_unavailable'
         finally:
             draft.remote_wall_secs = time.monotonic() - started
+        await observe_verify(
+            result.build_cache, VerifyOrigin(host=host, role='task', task_id=task_id, merge_commit=None),
+        )
         if not result.passed and result.category in INFRA_TRANSIENT_CATEGORIES:
             self._pool.mark_unavailable(host, _infra_transient_unavailability(host, result))
             return 'infra_transient'

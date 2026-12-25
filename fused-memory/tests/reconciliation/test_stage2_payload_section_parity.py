@@ -110,7 +110,7 @@ class TestDiscoveryItself:
     re-verified against ``task_knowledge_sync.py``:
 
     * SELECTS ``TaskKnowledgeSync.assemble_payload``
-      ('## Stage 2: Task-Knowledge Sync').
+      ('## Stage 2: Task-Knowledge Sync', a ``PayloadResult``'s text).
     * REJECTS ``_build_live_workflow_section`` (returns an ``Await``) and
       ``_render_required_sections`` (returns a ``Call``).
     * Never scans ``IntegrityCheck.assemble_payload`` ('## Stage 3: …'),

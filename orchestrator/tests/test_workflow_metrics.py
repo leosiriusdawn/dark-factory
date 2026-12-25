@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.agents.token_pricing import TokenUsage

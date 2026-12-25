@@ -172,7 +172,7 @@ class TestSeriesCarriesSplitAndCap:
     async def test_legacy_unmigrated_db_still_yields_its_zones(self, tmp_path):
         """An un-migrated peer DB must degrade to unknown, NOT to a blank chart.
 
-        ``_burndown_dbs`` opens OTHER projects' burndown.db files through the
+        ``burndown_dbs`` opens OTHER projects' burndown.db files through the
         read-only pool, and nothing migrates those.  A bare widened SELECT
         would raise ``no such column`` there, hit the except-and-return-empty
         guard, and silently blank that project's whole burndown — losing the

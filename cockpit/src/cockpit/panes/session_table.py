@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from orchestrator.session_records import TERMINAL_STATUSES, SessionRecord, Status
+from shared.session.records import TERMINAL_STATUSES, SessionRecord, Status
 from textual.widgets import DataTable
 from textual.widgets.data_table import RowDoesNotExist
 

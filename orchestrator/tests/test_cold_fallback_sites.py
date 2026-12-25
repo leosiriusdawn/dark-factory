@@ -7,6 +7,7 @@ docstring (Leo's ruling 2026-11-23, task 11488).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,6 +31,8 @@ pytestmark = pytest.mark.medium
 
 # The real script's disk guard refuses below 50 GiB free with rc 75.
 _REFUSING_SEED_SCRIPT = '#!/usr/bin/env bash\nexit 75\n'
+# A seed the kernel ends by SIGTERM, as systemd's stop does to the whole cgroup: rc -15.
+_SIGTERMED_SEED_SCRIPT = '#!/usr/bin/env bash\nkill -TERM $$\nsleep 5\n'
 _PASSING_RESULT = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='', summary='ok',
 )
@@ -182,6 +185,64 @@ class TestWarmSeedSites:
         [record] = stores.all_pending()
         assert stores.pending(
             ColdFallbackSite.MAIN_SWEEP_SEED, ShortfallReason.SEED_FAILED,
+        ) == [record]
+
+    @pytest.mark.asyncio
+    async def test_a_seed_sigtermed_by_orchestrator_shutdown_files_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo = make_seed_test_repo(tmp_path)
+        await commit_seed_script(repo, _SIGTERMED_SEED_SCRIPT)
+        stores = bound_reporter(tmp_path / 'stores', stopping=lambda: True)
+        git_ops = _warm_pool_git_ops(repo, stores)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.cold_fallback'):
+            async with git_ops.ephemeral_worktree(
+                WorktreeKind.MAIN_PROBE, await _head(repo), warm_seed=True,
+            ):
+                pass
+
+        assert stores.all_pending() == []
+        assert stores.events() == []
+        [suppressed] = [r for r in caplog.records if r.name == 'orchestrator.cold_fallback']
+        assert suppressed.levelno == logging.INFO
+        assert isinstance(suppressed.args, tuple)
+        assert ColdFallbackSite.MAIN_PROBE_SEED.value in suppressed.args
+
+    @pytest.mark.asyncio
+    async def test_a_seed_sigtermed_while_not_shutting_down_files_one_l1(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = make_seed_test_repo(tmp_path)
+        await commit_seed_script(repo, _SIGTERMED_SEED_SCRIPT)
+        stores = bound_reporter(tmp_path / 'stores', stopping=lambda: False)
+        git_ops = _warm_pool_git_ops(repo, stores)
+
+        async with git_ops.ephemeral_worktree(
+            WorktreeKind.MAIN_PROBE, await _head(repo), warm_seed=True,
+        ):
+            pass
+
+        [record] = stores.all_pending()
+        assert stores.pending(
+            ColdFallbackSite.MAIN_PROBE_SEED, ShortfallReason.SEED_FAILED,
+        ) == [record]
+
+    @pytest.mark.asyncio
+    async def test_a_seed_refusal_during_shutdown_is_still_reported(self, tmp_path: Path) -> None:
+        repo = make_seed_test_repo(tmp_path)
+        await commit_seed_script(repo, _REFUSING_SEED_SCRIPT)
+        stores = bound_reporter(tmp_path / 'stores', stopping=lambda: True)
+        git_ops = _warm_pool_git_ops(repo, stores)
+
+        async with git_ops.ephemeral_worktree(
+            WorktreeKind.MAIN_PROBE, await _head(repo), warm_seed=True,
+        ):
+            pass
+
+        [record] = stores.all_pending()
+        assert stores.pending(
+            ColdFallbackSite.MAIN_PROBE_SEED, ShortfallReason.SEED_FAILED,
         ) == [record]
 
     @pytest.mark.asyncio

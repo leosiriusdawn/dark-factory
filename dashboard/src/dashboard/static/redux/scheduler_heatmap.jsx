@@ -13,7 +13,7 @@
    The truncation caption is describeHeatmapCap's, composed beside the
    selection it describes.
 
-   Exports: window.DF_SCHED_HEATMAP = { SchedulerHeatmap, HeatmapCell, cellStateFor }
+   Exports: window.DF_SCHED_HEATMAP = { SchedulerHeatmap, HeatmapCell, cellStateFor, pinnedTierBadge }
 */
 
 // Module-scope destructure with no `|| {}` fallback, matching tab_scheduler.jsx:15.
@@ -21,6 +21,21 @@
 // before every Babel-transformed tag; the ordering is enforced by
 // test_index_html.py::test_scheduler_heatmap_bounds_js_loads_before_scheduler_heatmap.
 const { boundHeatmapAxes, rowTouchesModule, describeHeatmapCap } = window.DF_SCHED_HEATMAP_BOUNDS;
+
+// ── The pinned-tier badge (task 9939; no React deps) ──
+//
+// A pinned-tier row is a pinned task or an unfinished prerequisite of one,
+// at its pin order, own or inherited. Returns null for any other row, else
+// the badge's label and, when the row has no pin of its own, a title naming
+// the inherited pin (null otherwise). The heatmap row and the drawer header
+// both draw this one badge; the drawer reads it from window.DF_SCHED_HEATMAP.
+function pinnedTierBadge(row) {
+  if (row.effective_priority !== 'pinned' || row.pin_order == null) return null;
+  return {
+    label: `pinned #${row.pin_order}`,
+    title: row.pinned ? null : 'Pinned tier, inherited from a pinned dependent',
+  };
+}
 
 // ── Pure cell classifier (no React deps) ──
 //
@@ -118,6 +133,7 @@ const SchedulerHeatmap = React.memo(function SchedulerHeatmap({ rows, modules, o
         <tbody>
           {bounded.rows.map(row => {
             const isSelected = row.task_id === selectedTaskId;
+            const pinBadge = pinnedTierBadge(row);
             return (
               <tr
                 key={`${row.project || ''}/${row.task_id}`}
@@ -133,9 +149,10 @@ const SchedulerHeatmap = React.memo(function SchedulerHeatmap({ rows, modules, o
                     {row.priority_differs && (
                       <span
                         className="badge warn sched-badge"
-                        title={`Priority override: declared=${row.declared_priority} effective=${row.effective_priority}`}
+                        title={(pinBadge && pinBadge.title)
+                          || `Priority override: declared=${row.declared_priority} effective=${row.effective_priority}`}
                       >
-                        ↑{row.effective_priority}
+                        {pinBadge ? pinBadge.label : `↑${row.effective_priority}`}
                       </span>
                     )}
                     {row.pinned && (
@@ -166,4 +183,4 @@ const SchedulerHeatmap = React.memo(function SchedulerHeatmap({ rows, modules, o
   );
 });
 
-window.DF_SCHED_HEATMAP = { SchedulerHeatmap, HeatmapCell, cellStateFor };
+window.DF_SCHED_HEATMAP = { SchedulerHeatmap, HeatmapCell, cellStateFor, pinnedTierBadge };

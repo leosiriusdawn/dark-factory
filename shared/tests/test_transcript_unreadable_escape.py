@@ -33,7 +33,7 @@ import logging
 
 import pytest
 
-from shared.cli_invoke import note_unreadable_transcript
+from shared.transcript import note_unreadable_transcript
 
 _GRACE = 120.0
 
@@ -57,7 +57,7 @@ def test_inside_grace_is_silent(caplog):
     WARNING once on every healthy invocation, which is how a warning gets tuned
     out — the precise failure mode this escape exists to avoid.
     """
-    with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+    with caplog.at_level(logging.WARNING, logger='shared.transcript'):
         for elapsed in (0.0, 1.0, _GRACE / 2, _GRACE - 0.001):
             assert _note(elapsed) is False, (
                 f'elapsed {elapsed} < grace {_GRACE} must not fire'
@@ -75,7 +75,7 @@ def test_at_grace_fires_one_actionable_warning(caplog):
     have killed on an explicit 0-turn read, so an unreadable transcript there is
     a defect rather than patience.
     """
-    with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+    with caplog.at_level(logging.WARNING, logger='shared.transcript'):
         fired = note_unreadable_transcript(
             _GRACE,
             grace_secs=_GRACE,
@@ -107,7 +107,7 @@ def test_past_grace_fires_because_the_latch_is_the_callers(caplog):
     (``test_cli_invoke.py::TestUnreadableTranscriptEscapeWiring``) pins that the
     real caller does latch, so a wedged run emits ONE record and not hundreds.
     """
-    with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+    with caplog.at_level(logging.WARNING, logger='shared.transcript'):
         for elapsed in (_GRACE, _GRACE + 1.0, _GRACE * 10):
             assert _note(elapsed) is True, f'elapsed {elapsed} >= grace must fire'
 
@@ -127,7 +127,7 @@ def test_bound_is_the_callers_grace_not_a_constant_of_its_own(grace, caplog):
     that patience rather than second-guess it from a poll count that means a
     different duration in each watchdog regime.
     """
-    with caplog.at_level(logging.WARNING, logger='shared.cli_invoke'):
+    with caplog.at_level(logging.WARNING, logger='shared.transcript'):
         just_under = _note(max(grace - 0.001, 0.0) if grace else -1.0, grace=grace)
         at_bound = _note(grace, grace=grace)
 

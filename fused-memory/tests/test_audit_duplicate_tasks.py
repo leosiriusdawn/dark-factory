@@ -15,7 +15,11 @@ from _fm_helpers import (
     make_populated_task_store,
     make_zero_byte_task_store,
 )
+from shared.task_priorities import PRIORITY_TIERS
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_duplicate_tasks.py'
@@ -510,7 +514,7 @@ class TestPickSurvivorMissingPriority:
         assert survivor['id'] == '231'
 
     def test_none_priority_ranks_below_low(self):
-        """priority=None is treated the same as absent (rank=0)."""
+        """priority=None is treated the same as absent (below every tier)."""
         group = [
             {'id': '240', 'title': 'Task Y', 'priority': None},
             _task('241', 'Task Y', priority='low'),
@@ -526,6 +530,36 @@ class TestPickSurvivorMissingPriority:
         ]
         survivor, losers = pick_survivor(group)
         assert survivor['id'] == '250'
+
+    def test_polish_priority_ranks_above_absent(self):
+        """'polish' is a priority tier, so it beats a task with no priority field."""
+        group = [
+            {'id': '260', 'title': 'Task W'},                   # no priority key
+            _task('261', 'Task W', priority='polish'),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '261'
+
+    def test_unknown_priority_ranks_below_polish(self):
+        """A non-tier priority string ranks below 'polish', even from the lower id."""
+        group = [
+            _task('280', 'Task U', priority='urgent'),
+            _task('281', 'Task U', priority='polish'),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '281'
+
+    @pytest.mark.parametrize(
+        'better,worse', list(zip(PRIORITY_TIERS, PRIORITY_TIERS[1:], strict=False)),
+    )
+    def test_each_tier_outranks_the_next(self, better, worse):
+        """Each shared tier beats the next one down, even from the higher id."""
+        group = [
+            _task('270', 'Task V', priority=worse),
+            _task('271', 'Task V', priority=better),
+        ]
+        survivor, losers = pick_survivor(group)
+        assert survivor['id'] == '271'
 
 
 class TestPickSurvivorEdgeCases:
@@ -723,6 +757,28 @@ class TestApplyChangesCancellations:
         for c in calls:
             assert c.args[2] == '/project'
             assert c.args[3] == 'master'
+            # The backend's transition verdict judges a named actor (task 9248).
+            assert c.kwargs['actor'] is ActorClass.HUMAN
+
+    async def test_cancels_land_on_a_real_backend(self, tmp_path):
+        """A real SqliteTaskBackend accepts the script's cancels from pending and in-progress."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            pending = (await backend.add_task(project_root=root, title='loser one'))['id']
+            live = (await backend.add_task(project_root=root, title='loser two'))['id']
+            await backend.set_task_status(live, 'in-progress', root, actor=ActorClass.HUMAN)
+
+            plan = {'cancellations': [pending, live], 'dependency_updates': []}
+            result = await apply_changes(backend, root, plan)
+
+            assert result['cancelled'] == 2
+            assert result['cancel_errors'] == 0
+            statuses = await backend.get_statuses(root)
+            assert (statuses[pending], statuses[live]) == ('cancelled', 'cancelled')
+        finally:
+            await backend.close()
 
     async def test_no_cancellations_set_task_status_not_called(self):
         """Empty cancellations list → set_task_status never awaited."""
@@ -795,7 +851,7 @@ class TestApplyChangesDependencyUpdates:
 
         backend = MagicMock()
 
-        async def _cancel(tid, status, pr, tag=None):
+        async def _cancel(tid, status, pr, tag=None, *, actor):
             call_order.append(f'cancel:{tid}')
             return {}
 

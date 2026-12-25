@@ -64,6 +64,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
     item_merge_wt,
 )
+from orchestrator.merge_verify_facts import BaseRelation
 
 pytestmark = pytest.mark.medium
 
@@ -1199,6 +1200,78 @@ class TestDropGuardJudgesTheMergedBranch:
                 ['git', 'worktree', 'remove', '--force', str(reused)],
                 cwd=git_ops.project_root,
             )
+
+    async def test_a_speculative_conflict_on_a_dead_base_is_recorded_stale(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        """A conflict against a speculative base that never landed and is on
+        no in-flight frontier names that base, and relates it as stale (task 10719)."""
+        spec_base, outcome = await _conflict_on_a_dead_base(git_ops, config, tmp_path)
+
+        base = outcome.conflict_base
+        assert base is not None
+        assert (base.sha, base.relation, base.depth) == (spec_base, BaseRelation.STALE, 0)
+
+    async def test_a_conflict_whose_main_cannot_be_read_stays_a_conflict(
+        self, git_config: GitConfig, git_repo: Path, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        """Recording the base never costs the conflict its outcome: a main that
+        cannot be read leaves the base's relation unknown (task 10719)."""
+        git_ops = MainUnreadableOnceMerged(git_config, git_repo)
+
+        spec_base, outcome = await _conflict_on_a_dead_base(git_ops, config, tmp_path)
+
+        base = outcome.conflict_base
+        assert base is not None
+        assert (base.sha, base.relation) == (spec_base, None)
+        assert 'relation unknown' in outcome.reason, outcome.reason
+
+
+class MainUnreadableOnceMerged(GitOps):
+    """A GitOps whose main can no longer be read once a merge has been attempted."""
+
+    merged = False
+
+    async def merge_to_main(
+        self, worktree: Path, branch: str, base_sha: str | None = None,
+    ) -> MergeResult:
+        result = await super().merge_to_main(worktree, branch, base_sha)
+        self.merged = True
+        return result
+
+    async def get_main_sha(self) -> str:
+        if self.merged:
+            raise OSError('main cannot be read')
+        return await super().get_main_sha()
+
+
+async def _conflict_on_a_dead_base(
+    git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+) -> tuple[str, MergeOutcome]:
+    """Merge a README edit speculatively onto a side commit that edits it too; the side commit and the conflict."""
+    from orchestrator.merge_lane.worker import classify_and_merge
+
+    side_wt = (await git_ops.create_worktree('dead-base')).path
+    (side_wt / 'README.md').write_text('# Dead base version\n')
+    spec_base = await git_ops.commit(side_wt, 'Dead base: edit README.md')
+    assert spec_base
+
+    worktree = (await git_ops.create_worktree('stale-conflict')).path
+    (worktree / 'README.md').write_text('# Task version\n')
+    await git_ops.commit(worktree, 'Task: edit README.md')
+
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    worker = SpeculativeMergeWorker(git_ops, queue, event_store=_make_event_store(tmp_path))
+    req = _make_request('stale-conflict', 'stale-conflict', worktree, config)
+
+    result = await classify_and_merge(
+        worker, req, spec_base, speculative=True, started_monotonic=time.monotonic(),
+    )
+    if isinstance(result, MergedOk) and result.merge_wt:
+        await git_ops.cleanup_merge_worktree(result.merge_wt)
+    assert isinstance(result, Decided), result
+    assert result.outcome.status == 'conflict', result.outcome
+    return spec_base, result.outcome
 
 
 # ---------------------------------------------------------------------------

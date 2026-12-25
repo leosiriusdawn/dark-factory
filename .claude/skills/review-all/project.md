@@ -16,7 +16,7 @@ Project specialization for the generic `/review-all` skill (source `skills/revie
 - **Instrument report homes**: hotspot `plans/bug-hotspot-survey-*` (+ findings artefact), review `review/reports/`, codebook `docs/legibility/confusion-codebook.yaml`, previous review-all `plans/review-all-dark_factory-*`, metrics `plans/quality-metrics/*.json`.
 - **Staleness thresholds**: defaults (hotspot ≥ 50 source commits or its gate `done`; review on any source change).
 - **First run**: the first `/review-all` refreshes the hotspot survey inside its own Phase 2 (`/hotspot-survey --refresh`, stale by the default threshold since the 2026-07-06 survey); nothing waits for a separate hotspot run first (Leo, 2026-10-05).
-- **Output**: `plans/`, committed with `git commit --only` (CLAUDE.md §Working in the main checkout; direct commits race the live merge queue).
+- **Output**: `plans/`, committed on a landing branch in the session's own worktree and landed through `/merge-queue`, published with `program_doc.py --publish --into <worktree>` (CLAUDE.md §Working in the main checkout).
 - **Cross lenses**: the four defaults.
 - **Fable**: synthesis and critic pre-authorised on fable — a STANDING ruling (Leo, 2026-10-05), so no per-run `--fable` is needed. Opus / xhigh is the fallback only when fable is unavailable, and the report's `cost` line says so.
 - **Known-context sources**: fused-memory `search` plus the auto-memory index `~/.claude/projects/-home-leo-src-dark-factory/memory/MEMORY.md` (standing rulings, accepted gaps, incident families) → `leads`.

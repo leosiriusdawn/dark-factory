@@ -1,8 +1,8 @@
 // Module-contract tests for escalation_focus.js — resolving a cross-tab focus
 // `{queue, id}` (the memory-evals escalation link, handed over by app.jsx) to
-// one row of the ESCALATIONS payload. tab_escalations.jsx is
-// `type="text/babel"` and cannot run under node; its wiring is pinned
-// structurally in test_tab_escalations.py.
+// one row of the ESCALATIONS payload. The tab's wiring of it (waiting,
+// opening, miss and ambiguity notices) is rendered in
+// render_escalation_tabs.test.mjs.
 //
 // THE FIXTURE IS THE MEASURED LIVE COLLISION (2026-10-06): esc-3169-1 sits in
 // both the dark-factory orchestrator queue and the reconciliation queue, and

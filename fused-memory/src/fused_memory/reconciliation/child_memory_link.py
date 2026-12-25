@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from fused_memory.server.grouped_read import PARENT_ID_KEY, child_parent_id
+from fused_memory.memory_metadata import PARENT_ID_KEY, child_parent_id
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

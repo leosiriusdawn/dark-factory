@@ -64,7 +64,7 @@ Substrate rows are `manual` (a present-check on existing substrate is vacuous an
 | Census emitter copy gone — `discard-helper-copy-removed` | anti-inversion | PASS (γ delivers) |
 | Interceptor parser gone — `interceptor-parse-helper-removed` | anti-inversion | PASS (γ delivers) |
 | One success predicate — `csv-success-predicate-unified` | anti-inversion; the `_consolidation_not_closed_error` docstring is rewritten too | PASS (γ delivers) |
-| Deterministic invariants on update — `deterministic-invariants-on-update` | producer: `deterministic_task_error(` called in `task_interceptor.py` | PASS (γ delivers) |
+| Deterministic invariants on update — `deterministic-invariants-on-update` | producer: `judge_update_write, merged,` called in `task_interceptor.py` (it runs `deterministic_task_guard.py`'s invariants) | PASS (γ delivers) |
 
 ## π — Prose callers of `update_task` state the two axes
 

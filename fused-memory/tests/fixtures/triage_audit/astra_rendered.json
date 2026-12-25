@@ -1,0 +1,36 @@
+{
+  "id": "resp_synthetic_03",
+  "object": "response",
+  "created_at": 1766000003,
+  "model": "gpt-6.3-astra-2026-11-15",
+  "status": "completed",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_out_03",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "{\"id\": \"{{ITEM_ID}}\", \"missing_detail\": \"NO\", \"previews\": \"{{PREVIEWS:DISTRACTING}}\", \"reason\": \"The preview restates the rotation without a useful fact.\"}",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "parallel_tool_calls": false,
+  "tool_choice": "auto",
+  "tools": [],
+  "usage": {
+    "input_tokens": 1910,
+    "output_tokens": 412,
+    "total_tokens": 2322,
+    "input_tokens_details": {
+      "cached_tokens": 0
+    },
+    "output_tokens_details": {
+      "reasoning_tokens": 300
+    }
+  }
+}

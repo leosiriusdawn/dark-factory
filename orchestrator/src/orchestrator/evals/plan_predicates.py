@@ -10,6 +10,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypeGuard
 
+from orchestrator.architect_phase_verdict import is_confirmed
+from orchestrator.artifacts import Plan
+
 
 def is_scorable_plan(plan: object) -> TypeGuard[dict]:
     """True iff *plan* is a dict carrying at least one step.
@@ -25,13 +28,16 @@ def is_scorable_plan(plan: object) -> TypeGuard[dict]:
     return isinstance(plan, dict) and bool(plan.get('steps'))
 
 
-def plan_confirmed(plan: dict) -> bool:
-    """True when the plan carries the ``_finalized_at`` completeness marker.
+def plan_confirmed(plan: object) -> bool:
+    """True iff *plan* is a plan document whose PlanState reads confirmed or stamped.
 
-    ``confirm_plan`` (and ``artifacts.stamp_plan_provenance``) stamp it once the
-    architect finalizes a complete plan.
+    That is a plan with steps and a confirmation. The confirmers are
+    ``plan_tools._confirm_plan`` (the architect's ``confirm_plan``) and
+    ``TaskArtifacts.confirm_injected_plan`` (a plan the orchestrator handed
+    in). A stepless plan is a SHELL whatever it carries, and a non-mapping is
+    no plan at all.
     """
-    return bool(plan.get('_finalized_at'))
+    return isinstance(plan, Mapping) and is_confirmed(Plan.from_json(plan))
 
 
 def produced_a_plan(metrics: Mapping[str, Any]) -> bool:

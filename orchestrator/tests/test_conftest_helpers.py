@@ -27,7 +27,7 @@ and are NOT already covered by other tests:
 
 5. **``mock_orch_config.overrides_db_path`` is a real ``Path``** — the
    fixture must set a concrete ``Path`` under ``tmp_path`` for
-   ``overrides_db_path`` so ``OverrideStore.from_config(config)`` can call
+   ``overrides_db_path`` so ``OverrideStore(config.overrides_db_path)`` can call
    ``.parent.mkdir()`` and ``sqlite3.connect(str(...))`` without crashing.
 
 6. **``make_steward`` owns its worktree** — the shared steward factory (the
@@ -56,11 +56,13 @@ are deliberately omitted — they would just duplicate literals from
 
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from _orch_helpers import _init_harness_state_for_test
 
-from orchestrator.config import load_config
+from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.harness import Harness
 from orchestrator.verify_host_roster_file import roster_file_path
 
 
@@ -137,7 +139,7 @@ def test_pydantic_spec_exposes_user_property_descriptors():
     """pydantic_spec exposes @property descriptors declared on the user's pydantic model.
 
     Regression pin for the bug introduced by task 1313: ``Harness.__init__:218``
-    calls ``OverrideStore.from_config(config)``, which dereferences
+    calls ``OverrideStore(config.overrides_db_path)``, which dereferences
     ``config.overrides_db_path`` — a ``@property`` on ``OrchestratorConfig``
     (config.py:741).  Without this fix, ``MagicMock(spec_set=pydantic_spec(
     OrchestratorConfig))`` rejects both read and write of ``overrides_db_path``
@@ -314,12 +316,31 @@ class TestInitHarnessStateForTest:
         _init_harness_state_for_test(h)    # first call — sets defaults
         _init_harness_state_for_test(h)    # second call — must not raise
 
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.asyncio
+    async def test_a_bare_harness_can_be_reloaded_with_no_remote_verify_host(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        h = Harness.__new__(Harness)
+        _init_harness_state_for_test(h)
+        h.config = OrchestratorConfig(project_root=tmp_path)
+        h.event_store = None
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(tmp_path / 'orchestrator.yaml'))
+
+        with patch(
+            'orchestrator.harness.load_config',
+            return_value=OrchestratorConfig(project_root=tmp_path),
+        ):
+            report = await h.reload_config()
+
+        assert report['reloaded'] is True
+
 
 def test_mock_orch_config_overrides_db_path_default(mock_orch_config, tmp_path):
     """mock_orch_config seeds overrides_db_path with a real Path under tmp_path.
 
     Guards the fixture-level cleanup (step-4): ``Harness.__init__`` calls
-    ``OverrideStore.from_config(config)`` unconditionally, which does
+    ``OverrideStore(config.overrides_db_path)`` unconditionally, which does
     ``self.db_path.parent.mkdir(...)`` and ``sqlite3.connect(str(self.db_path))``.
     A child ``MagicMock`` value for ``overrides_db_path`` would let ``.parent``
     and ``.mkdir()`` silently no-op but then cause ``sqlite3.connect`` to open a

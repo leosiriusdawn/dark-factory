@@ -120,6 +120,9 @@ def _make_busy_on_older_l0_steward(
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         def _publish(self, esc_id: str, text: str) -> None:
             assert self._outcome_channel is not None
             self._outcome_channel.put_nowait(

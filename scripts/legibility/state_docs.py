@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -23,9 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Generic, Protocol, TypeVar
 
-# Bind `shared` to the SAME checkout as this script.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared' / 'src'))
-
+import _checkout as _checkout
 from shared.safe_io import atomic_write_text, load_json_or_warn
 
 logger = logging.getLogger(__name__)

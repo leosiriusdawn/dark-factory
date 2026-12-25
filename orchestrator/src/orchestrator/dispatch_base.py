@@ -191,10 +191,11 @@ async def settle_base_conflict(
 async def _merge_main_in(
     git_ops: GitOps, worktree: Path, conflict: BaseConflict, branch: str, merger: MergerCall,
 ) -> Settlement:
-    merge = await run_git(
-        ['git', 'merge', '--no-ff', '-m', f'Merge main into {branch}', conflict.main_sha],
-        cwd=worktree, timeout=_MERGE_TIMEOUT_SECS, bounded=False,
-    )
+    async with git_ops.skip_worktree_cleared(worktree):
+        merge = await run_git(
+            ['git', 'merge', '--no-ff', '-m', f'Merge main into {branch}', conflict.main_sha],
+            cwd=worktree, timeout=_MERGE_TIMEOUT_SECS, bounded=False,
+        )
     if merge.ok:
         return await _checked_settlement(git_ops, worktree, conflict, branch)
     paths = await _unmerged_paths(git_ops, worktree)

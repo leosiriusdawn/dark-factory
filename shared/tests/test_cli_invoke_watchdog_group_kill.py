@@ -25,7 +25,8 @@ from pathlib import Path
 import pytest
 from _pidfd_kernel import needs_group_pidfd_signals
 
-from shared.cli_invoke import ArgvWrapper, SubprocessResult, TranscriptWatch, run_cli_subprocess
+from shared.claude_runner import ArgvWrapper, TranscriptWatch, run_cli_subprocess
+from shared.cli_result import SubprocessResult
 from shared.proc_group import pid_running, process_group_members
 from shared.testing_own_time import OwnTimeExceeded, WallLimitExceeded, run_on_own_time
 

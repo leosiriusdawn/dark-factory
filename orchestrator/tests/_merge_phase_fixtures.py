@@ -355,6 +355,9 @@ def _make_silent_steward() -> type:
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             self.started = True
 

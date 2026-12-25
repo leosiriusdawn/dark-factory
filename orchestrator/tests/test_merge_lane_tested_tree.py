@@ -168,6 +168,9 @@ class TestTheOwnerAndTheVerifiedCommit:
     def test_the_verified_commit_is_the_last_own_members_merge_commit(self) -> None:
         assert self._tree().verified_commit == 'c-k'
 
+    def test_task_ids_names_every_member_s_task_built_on_included(self) -> None:
+        assert self._tree().task_ids == frozenset({'b', 'o', 'k'})
+
     def test_a_matching_owner_and_commit_pass(self) -> None:
         assert self._tree().require_verifies('r-o', 'c-k') is None
 

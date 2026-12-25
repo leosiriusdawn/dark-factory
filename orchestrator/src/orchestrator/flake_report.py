@@ -291,6 +291,9 @@ class GateBlindCounter:
     is separate from ``exceeds_threshold`` so the renderer can say "insufficient
     observations" rather than "below threshold".  Those two states mean opposite things
     to an operator: one is "the gate looks fine", the other is "we cannot tell".
+    ``not_applicable_reason`` names why the call site's isolated rerun cannot run any of the
+    project's tests (``isolated_rerun_reach.py``); the rate is still counted, but
+    :attr:`raises_alarm` is then false.
     """
 
     unconfirmable: int
@@ -303,6 +306,12 @@ class GateBlindCounter:
     exceeds_threshold: bool
     window_hours: int
     truncated: bool
+    not_applicable_reason: str | None = None
+
+    @property
+    def raises_alarm(self) -> bool:
+        """The one class-1 alarm predicate: over threshold at a call site it applies to."""
+        return self.exceeds_threshold and self.not_applicable_reason is None
 
 
 def compute_gate_blind(
@@ -312,6 +321,7 @@ def compute_gate_blind(
     min_observations: int = DEFAULT_GATE_BLIND_MIN_OBSERVATIONS,
     window_hours: int = DEFAULT_GATE_BLIND_WINDOW_HOURS,
     truncated: bool = False,
+    not_applicable_reason: str | None = None,
 ) -> GateBlindCounter:
     """Count ``unconfirmable`` against confirmed verdicts over *occurrences*.
 
@@ -348,6 +358,7 @@ def compute_gate_blind(
         exceeds_threshold=sufficient and rate is not None and rate > threshold,
         window_hours=window_hours,
         truncated=truncated,
+        not_applicable_reason=not_applicable_reason,
     )
 
 
@@ -815,9 +826,11 @@ def _counters_by_call_site(
     gate_blind_min_observations: int,
     systemic_distinct_tests: int,
     systemic_window_minutes: int,
+    rerun_unreachable_by_call_site: Mapping[str, str],
 ) -> tuple[dict[str, GateBlindCounter], dict[str, SystemicCounter]]:
     """The gate-blind and systemic counters, computed once per call site over its own
-    rows (an empty group for a call site with none in the window)."""
+    rows (an empty group for a call site with none in the window).  A call site keyed in
+    *rerun_unreachable_by_call_site* gets that reason as its gate-blind ``not_applicable_reason``."""
     groups = _group_by_call_site(occurrences)
     keys = _call_site_keys(groups)
     gate_blind = {
@@ -827,6 +840,7 @@ def _counters_by_call_site(
             min_observations=gate_blind_min_observations,
             window_hours=window_hours,
             truncated=truncated,
+            not_applicable_reason=rerun_unreachable_by_call_site.get(key),
         )
         for key in keys
     }
@@ -853,6 +867,7 @@ def _unmeasured_report(
     gate_blind_min_observations: int,
     systemic_distinct_tests: int,
     systemic_window_minutes: int,
+    rerun_unreachable_by_call_site: Mapping[str, str],
 ) -> FlakeLedgerReport:
     """An empty report for a ledger that was never read — absent, tableless, unreadable.
 
@@ -868,6 +883,7 @@ def _unmeasured_report(
         gate_blind_min_observations=gate_blind_min_observations,
         systemic_distinct_tests=systemic_distinct_tests,
         systemic_window_minutes=systemic_window_minutes,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
     )
     return FlakeLedgerReport(
         db_path=db_path,
@@ -894,6 +910,7 @@ def build_report(
     systemic_distinct_tests: int = DEFAULT_SYSTEMIC_DISTINCT_TESTS,
     systemic_window_minutes: int = DEFAULT_SYSTEMIC_WINDOW_MINUTES,
     occurrence_limit: int = DEFAULT_OCCURRENCE_READ_LIMIT,
+    rerun_unreachable_by_call_site: Mapping[str, str] = MappingProxyType({}),
 ) -> FlakeLedgerReport:
     """Read the ledger at *db_path* and aggregate it into a :class:`FlakeLedgerReport`.
 
@@ -901,6 +918,10 @@ def build_report(
     names; the only SQL of this module's own is :func:`probe_ledger`'s ``sqlite_master``
     SELECT, which decides whether those readers are safe to call at all.  *now* defaults to the wall clock and is injectable so the
     whole report is deterministic under test.
+
+    *rerun_unreachable_by_call_site* maps a call site to why its isolated rerun cannot run any of
+    the project's tests (``isolated_rerun_reach.py::rerun_unreachable_by_call_site``).  Empty, the
+    default, declares no call site not applicable.
 
     The occurrence read is bounded on BOTH axes: ``since`` (so the counters divide by a
     known window) and ``limit`` (because ``flake_occurrence`` is append-only and
@@ -937,6 +958,7 @@ def build_report(
             gate_blind_min_observations=gate_blind_min_observations,
             systemic_distinct_tests=systemic_distinct_tests,
             systemic_window_minutes=systemic_window_minutes,
+            rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
         )
 
     # READ-ONLY GUARD — load-bearing, not defensive.  Every one of α's readers routes
@@ -976,6 +998,7 @@ def build_report(
         gate_blind_min_observations=gate_blind_min_observations,
         systemic_distinct_tests=systemic_distinct_tests,
         systemic_window_minutes=systemic_window_minutes,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
     )
 
     # The chain build reads debt for every test in the universe, and it must cost a
@@ -1035,13 +1058,15 @@ def build_configured_report(
     *,
     now: datetime | None = None,
     window_hours: int | None = None,
+    rerun_unreachable_by_call_site: Mapping[str, str] = MappingProxyType({}),
 ) -> FlakeLedgerReport:
     """:func:`build_report` against *cfg*'s thresholds — the ONE mapping from config
     leaves to its keywords.
 
     The CLI and the health sweep both build their report here, so the operator report
     and the sweep agree on what "over threshold" means.  *window_hours* overrides
-    ``cfg.gate_blind_window_hours`` as the bound of the occurrence read.
+    ``cfg.gate_blind_window_hours`` as the bound of the occurrence read, and
+    *rerun_unreachable_by_call_site* passes through to :func:`build_report`.
     """
     return build_report(
         db_path,
@@ -1052,6 +1077,7 @@ def build_configured_report(
         gate_blind_min_observations=cfg.gate_blind_min_observations,
         systemic_distinct_tests=cfg.systemic_distinct_tests,
         systemic_window_minutes=cfg.systemic_window_minutes,
+        rerun_unreachable_by_call_site=rerun_unreachable_by_call_site,
     )
 
 
@@ -1222,6 +1248,9 @@ def _gate_blind_lines(gb: GateBlindCounter, *, measured: bool) -> list[str]:
         # `ok` is a claim about the ledger, and there is no ledger reading to make it
         # from.  Saying "not measured" is the whole point of the guards in build_report.
         lines.append('        status: not measured (no ledger reading)')
+    elif gb.not_applicable_reason is not None:
+        # The rate above is still a true count; at this call site it is not an alarm.
+        lines.append(f'        status: not applicable ({gb.not_applicable_reason})')
     elif not gb.sufficient:
         # DISTINCT from "below threshold": those two states mean opposite things.
         lines.append(

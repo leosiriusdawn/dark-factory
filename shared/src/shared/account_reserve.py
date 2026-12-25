@@ -1,7 +1,7 @@
 """The reserve rule: which work may use the reserve account, and when.
 
 One account of the shared pool can be held back for urgent work until shortly before its weekly
-reset. This module is the rule of plans/allowance-reserve-by-account-prd.md §6.1-6.2, the
+reset; background work may use it then only by a role the block lists. This module is the rule of plans/allowance-reserve-by-account-prd.md §6.1-6.2, the
 reserve-refused definition of §6.3, and the event names and detail shapes of §6.6, as pure
 functions of a config, a work class and a clock: nothing is stored here, and nothing here logs or
 does I/O.
@@ -14,12 +14,13 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
-from typing import ClassVar, TypeAlias, assert_never
+from typing import Annotated, ClassVar, TypeAlias, assert_never
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StringConstraints,
     ValidationError,
     field_serializer,
     field_validator,
@@ -38,6 +39,7 @@ __all__ = [
     'ReserveEvent',
     'ReserveRefusal',
     'ReserveState',
+    'ReserveWait',
     'ReserveWaitEnd',
     'ScheduleDrift',
     'WeeklyReset',
@@ -176,6 +178,7 @@ class ReserveConfig(BaseModel):
     weekly_reset_utc: WeeklyReset
     release_hours: int = Field(gt=0, lt=168, strict=True)
     admit_tiers: AdmitTiers = Field(default_factory=AdmitTiers)
+    admit_background_roles: tuple[Annotated[str, StringConstraints(min_length=1)], ...] = ()
 
     @field_validator('weekly_reset_utc', mode='plain')
     @classmethod
@@ -211,7 +214,7 @@ def admits(config: ReserveConfig, work_class: WorkClass, now: datetime) -> bool:
         case WorkKind.ESSENTIAL:
             return True
         case WorkKind.BACKGROUND:
-            return False
+            return work_class.role is not None and work_class.role in config.admit_background_roles
         case WorkKind.TASK:
             tier = work_class.tier or TIER_WHEN_UNKNOWN
             return tier in config.admit_tiers.for_project(work_class.project_id)
@@ -230,6 +233,15 @@ def refuses_account(
 class ReserveRefusal:
     account: str
     release_at: datetime
+
+
+@dataclass(frozen=True)
+class ReserveWait:
+    """A caller in a reserve wait now: its class and the refusal it waits under, as its last pass
+    read them."""
+
+    caller: WorkClass
+    refused: ReserveRefusal
 
 
 def refusal(
@@ -417,6 +429,7 @@ def config_event_details(reserve: Reserve, now: datetime) -> dict[str, object]:
                 'next_reset': config.next_reset(now).isoformat(),
                 'release_at': config.release_at(now).isoformat(),
                 'admit_tiers': config.admit_tiers.model_dump(mode='json'),
+                'admit_background_roles': list(config.admit_background_roles),
             }
         case InvalidReserve(reason=reason):
             return {
@@ -426,6 +439,7 @@ def config_event_details(reserve: Reserve, now: datetime) -> dict[str, object]:
                 'next_reset': None,
                 'release_at': None,
                 'admit_tiers': None,
+                'admit_background_roles': None,
             }
     assert_never(reserve)
 

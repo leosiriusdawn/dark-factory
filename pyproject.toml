@@ -17,7 +17,7 @@ members = [
 ]
 
 [tool.pyright]
-include = ["conftest.py", "df_pytest_isolation.py", "df_pytest_child_env.py", "df_pytest_cost_class.py", "df_pytest_interception.py", "df_verify_cache_plugin.py", "df_access_classes.py", "df_test_observer.py", "df_observation_file.py", "df_test_environment.py", "df_child_trace.py"]
+include = ["conftest.py", "df_pytest_isolation.py", "df_pytest_child_env.py", "df_pytest_cost_class.py", "df_pytest_interception.py", "df_verify_cache_plugin.py", "df_access_classes.py", "df_test_observer.py", "df_observation_file.py", "df_test_environment.py", "df_child_trace.py", "df_pytest_scratch_temp.py", "df_pytest_stable_ids.py"]
 extraPaths = [
     # scripts/ is a flat script directory rather than a package src root, so
     # it is listed explicitly. scripts/tests/conftest.py performs the same
@@ -166,7 +166,7 @@ timeout_method = "signal"
 #
 # WHY NOT A PER-DIRECTORY ruff.toml OR A scripts/pyproject.toml. A
 # scripts/pyproject.toml is NOT a safe vehicle: orchestrator.config's
-# _discover_module_configs and verify._single_subproject_prefix both key on
+# discover_module_configs and verify._single_subproject_prefix both key on
 # pyproject.toml PRESENCE, so adding one would silently re-route verify for
 # scripts/ diffs. Two ruff.toml files would patch today's two directories and
 # leave the NEXT non-member directory to re-open the same gap silently -- the

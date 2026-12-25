@@ -457,7 +457,7 @@ def _make_consumer_fixture(
     )
 
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path(f'/tmp/wt-{task_id}')
     wf.event_store = None
 
@@ -720,7 +720,7 @@ async def test_consumer_no_merge_worker_preserves_existing_path(
         # merge_worker intentionally omitted → None
     )
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path('/tmp/wt-103-noworker')
     wf.event_store = None
 
@@ -807,3 +807,47 @@ async def test_escalate_train_halt_releases_orphan_halt_on_submit_failure(
         f'the un-halt must cite the orphan-halt guard\'s own reason '
         f'(halt_escalation_submit_failed); got {unhalts!r}'
     )
+
+
+# ---------------------------------------------------------------------------
+# Task 4838 (#4256 item 3): the train halt block spawns no dry-run investigation.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_train_halt_spawns_no_dry_run_investigation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    workflow: TaskWorkflow,
+    fake_worker: MergeLane,
+) -> None:
+    """``_escalate_train_halt`` parks the tip without a dry-run investigation.
+
+    The halt's cause is project_root, outside the task worktree, so a
+    worktree-scoped investigation cannot unblock it.  ``unblock_auto`` is ON
+    and the worktree is set, so only the block's own choice stops the spawn.
+    """
+    from orchestrator.config import UnblockAutoConfig
+
+    calls: list[dict] = []
+
+    async def _spy(**kwargs) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr('orchestrator.workflow.run_dry_run_unblock', _spy)
+    workflow.config.unblock_auto = UnblockAutoConfig(enabled=True)
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    workflow.worktree = worktree
+    fake_worker.halt_for_wip('stash_failed')
+
+    outcome = await workflow._escalate_train_halt(
+        MergeOutcome(status='stash_failed', dirty_files=['README.md']), 'T-dry',
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+    pending = list(workflow._background_tasks)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert calls == [], f'a train halt block must not spawn run_dry_run_unblock: {calls!r}'

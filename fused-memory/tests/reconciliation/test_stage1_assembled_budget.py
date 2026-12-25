@@ -8,7 +8,6 @@ The next cap re-evaluation reads that stat from runs.stage_reports
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -20,11 +19,9 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     StageId,
     StageReport,
-    Watermark,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import finish_stage
 
 
 def _buffered_event(n: int) -> ReconciliationEvent:
@@ -63,14 +60,11 @@ async def _run_with_assembled_payload(assembled_payload: AssembledPayload | None
         items_flagged=[],
         stats={},
     )
-    with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-        return await run_stage(
-            stage,
-            events=[],
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
-            run_id='run-assembled-budget',
-        )
+    return await finish_stage(
+        stage,
+        base_report,
+        run_id='run-assembled-budget',
+    )
 
 
 class TestRunRecordsAssembledBudget:

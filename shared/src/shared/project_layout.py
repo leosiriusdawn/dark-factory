@@ -10,18 +10,23 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
+from shared.eval_lane import eval_worktree_root_of
+
 __all__ = [
     'ESCALATION_QUEUE_RELPATH',
     'KNOWN_PROJECT_ROOTS_ENV',
     'MARKUP_GUARD_JOURNAL_RELPATH',
+    'RECONCILIATION_ESCALATION_QUEUE_RELPATH',
     'USAGE_ACCOUNTS_FILE_ENV',
     'USAGE_ACCOUNTS_RELPATH',
+    'VERIFY_LOGS_RELPATH',
     'CheckoutRootError',
     'StrPath',
     'agent_transcripts_dir',
     'default_project_root',
     'escalation_queue_dir',
     'known_project_roots',
+    'landing_test_probe_db',
     'main_checkout_of',
     'markup_guard_journal_dir',
     'offline_lane_dir',
@@ -30,6 +35,7 @@ __all__ = [
     'reconciliation_escalation_queue_dir',
     'reconciliation_ledger_db',
     'reconciliation_tickets_db',
+    'resume_record_db',
     'runs_db',
     'scheduler_eligibility_db',
     'scheduler_overrides_db',
@@ -40,13 +46,16 @@ __all__ = [
     'usage_accounts_file',
     'verify_logs_dir',
     'verify_outcomes_db',
+    'worktree_store_root',
 ]
 
 ESCALATION_QUEUE_RELPATH = 'data/escalations'
+RECONCILIATION_ESCALATION_QUEUE_RELPATH = 'data/reconciliation/escalations'
 MARKUP_GUARD_JOURNAL_RELPATH = 'data/orchestrator/markup-guard'
 KNOWN_PROJECT_ROOTS_ENV = 'DASHBOARD_KNOWN_PROJECT_ROOTS'
 USAGE_ACCOUNTS_RELPATH = 'config/usage-accounts.yaml'
 USAGE_ACCOUNTS_FILE_ENV = 'USAGE_ACCOUNTS_FILE'
+VERIFY_LOGS_RELPATH = 'data/verify-logs'
 
 StrPath = str | os.PathLike[str]
 
@@ -73,7 +82,7 @@ def markup_guard_journal_dir(root: StrPath) -> Path:
 
 
 def verify_logs_dir(root: StrPath) -> Path:
-    return Path(root) / 'data' / 'verify-logs'
+    return Path(root) / VERIFY_LOGS_RELPATH
 
 
 def runs_db(root: StrPath) -> Path:
@@ -100,8 +109,16 @@ def scheduler_eligibility_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'scheduler_eligibility.db'
 
 
+def resume_record_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'resume_record.db'
+
+
 def verify_outcomes_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'verify_outcomes.db'
+
+
+def landing_test_probe_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'landing_test_probe.db'
 
 
 def usage_accounts_file(root: StrPath) -> Path:
@@ -124,7 +141,12 @@ def reconciliation_ledger_db(root: StrPath) -> Path:
 
 def reconciliation_escalation_queue_dir(root: StrPath) -> Path:
     """fused-memory's recon escalation queue (reconciliation.escalation_queue_dir) at its DEFAULT, beside the recon ledger; a configured queue dir moves it."""
-    return Path(root) / 'data' / 'reconciliation' / 'escalations'
+    return Path(root) / RECONCILIATION_ESCALATION_QUEUE_RELPATH
+
+
+def worktree_store_root(worktree: StrPath, main_checkout: StrPath) -> Path:
+    """The root an agent working in *worktree* keeps its per-agent stores under: the eval worktree root for an eval worktree (Leo's hermeticity rule, plans/review-all-s1-one-escalation-filing-entry-point-prd.md D14), else *main_checkout*."""
+    return eval_worktree_root_of(worktree) or Path(main_checkout)
 
 
 def known_project_roots(environ: Mapping[str, str] = os.environ) -> tuple[Path, ...]:

@@ -73,9 +73,8 @@ class DivergenceStreak:
 
     @property
     def is_persistent(self) -> bool:
-        # The age floor rides out GitOps's lane re-seed and steal-retry, which
-        # hold map and record apart across awaits while an escalation burst
-        # can fire two digests.
+        # An escalation burst can fire two digests seconds apart; the age
+        # floor keeps such a pair from making a divergence persistent.
         return (
             self.consecutive_digests >= PERSISTENT_DIVERGENCE_DIGESTS
             and self.last_seen - self.first_seen >= PERSISTENT_DIVERGENCE_MIN_AGE

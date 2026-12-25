@@ -37,7 +37,11 @@ import pytest
 from polarity_fixture_repo import commit_all, init_git_repo, run_git
 from pydantic import ValidationError
 
-from shared.capability_manifest import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
+from shared.delivered_check import (
+    DEFAULT_SWEEP_CHECK_TIMEOUT_SECS,
+    MECHANICAL_CHECK_KINDS,
+    DeliveredCheckMeta,
+)
 from shared.delivered_check_polarity import (
     GATE_REF,
     CheckFinding,
@@ -440,6 +444,122 @@ class TestNonVacuityRule:
 
         assert [f.check_name for f in findings] == ['vacuous', 'also-vacuous']
         assert {f.code for f in findings} == {'vacuous_present'}
+
+
+# ---------------------------------------------------------------------------
+# TestScriptTimeoutAboveSweepBound (task 15423)
+# ---------------------------------------------------------------------------
+
+
+def _script_check(**overrides: object) -> dict[str, object]:
+    """A well-formed ``metadata.delivered_checks`` script entry, above the sweep bound."""
+    check: dict[str, object] = {
+        'name': 'slow',
+        'kind': 'script',
+        'script': 'scripts/x.sh',
+        'timeout_secs': DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1,
+    }
+    check.update(overrides)
+    return check
+
+
+_SWEEP_TIMEOUT_CODE = 'timeout_above_sweep_bound'
+
+
+class TestScriptTimeoutAboveSweepBound:
+    """A script check's ``timeout_secs`` above the scheduler sweep's per-check
+    bound is never reached: the sweep cuts the run off first. The lint warns,
+    and never rejects, because a large declared value is not a slow script."""
+
+    def test_above_the_bound_is_one_warning(self, tmp_path):
+        findings = lint_delivered_checks([_script_check()], files=[], repo_root=tmp_path)
+
+        assert [(f.check_name, f.severity, f.code) for f in findings] == [
+            ('slow', 'warn', _SWEEP_TIMEOUT_CODE)
+        ]
+        message = findings[0].message
+        assert str(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1) in message
+        assert str(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS) in message
+        assert 'check_timeout_secs' in message
+
+    def test_the_reify_6964_specimen_warns(self, tmp_path):
+        """Reify task 6964 declared 600 and held five dependents behind 235
+        timed-out sweeps."""
+        findings = lint_delivered_checks(
+            [_script_check(timeout_secs=600)], files=[], repo_root=tmp_path
+        )
+
+        assert [f.code for f in findings] == [_SWEEP_TIMEOUT_CODE]
+        assert '600' in findings[0].message
+
+    @pytest.mark.parametrize(
+        'timeout_secs',
+        [DEFAULT_SWEEP_CHECK_TIMEOUT_SECS, DEFAULT_SWEEP_CHECK_TIMEOUT_SECS - 1, 1],
+    )
+    def test_at_or_below_the_bound_is_silent(self, tmp_path, timeout_secs):
+        findings = lint_delivered_checks(
+            [_script_check(timeout_secs=timeout_secs)], files=[], repo_root=tmp_path
+        )
+
+        assert findings == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            pytest.param(
+                {'name': 'slow', 'kind': 'script', 'script': 'scripts/x.sh'},
+                id='missing',
+            ),
+            pytest.param(_script_check(timeout_secs=None), id='none'),
+            pytest.param(_script_check(timeout_secs='600'), id='string'),
+            pytest.param(_script_check(timeout_secs=True), id='bool'),
+            pytest.param(_script_check(timeout_secs=float('nan')), id='nan'),
+            pytest.param(_script_check(name=None), id='nameless'),
+            pytest.param(_script_check(name=''), id='empty-name'),
+        ],
+    )
+    def test_a_malformed_entry_yields_no_timeout_finding(self, tmp_path, check):
+        """Shape validation belongs to the write-path guard; the lint never
+        raises and reports nothing it cannot address to a usable value."""
+        findings = lint_delivered_checks([check], files=[], repo_root=tmp_path)
+
+        assert [f for f in findings if f.code == _SWEEP_TIMEOUT_CODE] == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            pytest.param(
+                _grep_check(timeout_secs=DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1), id='grep'
+            ),
+            pytest.param(
+                {
+                    'name': 'cap',
+                    'kind': 'path',
+                    'expect': 'present',
+                    'paths': ['src/producer.py'],
+                    'timeout_secs': DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1,
+                },
+                id='path',
+            ),
+        ],
+    )
+    def test_grep_and_path_checks_are_unaffected(self, authoring_repo, check):
+        """The bound is a script-runner fact; grep and path verdicts depend on
+        the tree, so only the timeout code is asserted absent."""
+        findings = lint_delivered_checks(
+            [check], files=['src/producer.py'], repo_root=authoring_repo
+        )
+
+        assert _SWEEP_TIMEOUT_CODE not in [f.code for f in findings]
+
+    def test_a_script_only_batch_still_costs_no_subprocess(self, tmp_path):
+        with patch(
+            'shared.delivered_check_polarity.subprocess.run',
+            side_effect=AssertionError('lint must not shell out for a script check'),
+        ):
+            findings = lint_delivered_checks([_script_check()], files=[], repo_root=tmp_path)
+
+        assert [f.code for f in findings] == [_SWEEP_TIMEOUT_CODE]
 
 
 # ---------------------------------------------------------------------------
@@ -1222,7 +1342,7 @@ class TestEveryPolarityKindIsLinted:
     2x2 — a new one added to the schema must be wired here, not skipped.
 
     The kind vocabulary is read from
-    :data:`shared.capability_manifest.MECHANICAL_CHECK_KINDS`, its single
+    :data:`shared.delivered_check.MECHANICAL_CHECK_KINDS`, its single
     home; the only kind exempted is one the schema itself forbids an
     ``expect`` on, which the last test measures rather than asserts.
     """
@@ -1365,3 +1485,92 @@ class TestReferenceTreeIsTheGateRef:
         )
 
         assert findings == []
+
+
+# ---------------------------------------------------------------------------
+# TestSubstrateRole (task 7150 — step-3 RED / step-4 GREEN)
+# ---------------------------------------------------------------------------
+
+
+class TestSubstrateRole:
+    """A ``role='substrate'`` check inverts the producer 2x2: it asserts a
+    precondition the task relies on, so it must already hold at authoring,
+    and a miss is ``substrate_not_green`` (docs/task-authoring.md §3.3)."""
+
+    def _lint(self, check: dict[str, object], root: Path) -> list[CheckFinding]:
+        return lint_delivered_checks([check], files=['src/producer.py'], repo_root=root, ref='HEAD')
+
+    @staticmethod
+    def _codes(findings: list[CheckFinding]) -> list[tuple[str, str]]:
+        return [(f.severity, f.code) for f in findings]
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            _grep_check(role='substrate'),
+            _grep_check(role='substrate', pattern='not_yet_landed_symbol', expect='absent'),
+            _path_check(role='substrate'),
+            _path_check(role='substrate', expect='absent', paths=['src/new_module.py']),
+        ],
+        ids=['grep-present-matches', 'grep-absent-no-match', 'path-present-exists', 'path-absent-gone'],
+    )
+    def test_a_substrate_green_at_authoring_is_accepted(self, authoring_repo, check):
+        assert self._lint(check, authoring_repo) == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            _grep_check(role='substrate', pattern='not_yet_landed_symbol'),
+            _grep_check(role='substrate', expect='absent'),
+            _path_check(role='substrate', paths=['src/new_module.py']),
+            _path_check(role='substrate', expect='absent'),
+        ],
+        ids=['grep-present-no-match', 'grep-absent-matches', 'path-present-missing', 'path-absent-exists'],
+    )
+    def test_a_substrate_red_at_authoring_is_rejected(self, authoring_repo, check):
+        findings = self._lint({**check, 'name': 'floor'}, authoring_repo)
+
+        assert self._codes(findings) == [('reject', 'substrate_not_green')]
+        assert findings[0].check_name == 'floor'
+        assert 'substrate' in findings[0].message
+
+    def test_the_substrate_reject_enters_polarity_error(self, authoring_repo):
+        findings = self._lint(
+            _grep_check(name='floor', role='substrate', pattern='not_yet_landed_symbol'),
+            authoring_repo,
+        )
+
+        payload = polarity_error(findings, task_id='7150')
+
+        assert [c['code'] for c in payload['checks']] == ['substrate_not_green']
+        assert [c['name'] for c in payload['checks']] == ['floor']
+
+    @pytest.mark.parametrize('role', [{'role': 'producer'}, {}], ids=['explicit', 'absent'])
+    def test_the_producer_rule_is_unchanged(self, authoring_repo, role):
+        findings = self._lint(_grep_check(**role), authoring_repo)
+
+        assert self._codes(findings) == [('reject', 'vacuous_present')]
+
+    @pytest.mark.parametrize(
+        ('check', 'code'),
+        [
+            (_grep_check(), 'vacuous_present'),
+            (_grep_check(pattern='not_yet_landed_symbol', expect='absent'), 'vacuous_absent'),
+            (_path_check(), 'vacuous_present'),
+            (_path_check(expect='absent', paths=['src/new_module.py']), 'vacuous_absent'),
+        ],
+        ids=['grep-present', 'grep-absent', 'path-present', 'path-absent'],
+    )
+    def test_the_vacuous_messages_point_at_the_substrate_role(self, authoring_repo, check, code):
+        findings = self._lint(check, authoring_repo)
+
+        assert self._codes(findings) == [('reject', code)]
+        assert 'substrate' in findings[0].message
+
+    def test_an_unevaluable_substrate_stays_errored(self, tmp_path):
+        not_a_repo = tmp_path / 'not-a-repo'
+        not_a_repo.mkdir()
+
+        findings = self._lint(_grep_check(role='substrate'), not_a_repo)
+
+        assert self._codes(findings) == [('errored', 'unevaluable')]

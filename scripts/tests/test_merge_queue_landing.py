@@ -1080,6 +1080,24 @@ def _bare(branch):
     return branch.removeprefix("task/")
 
 
+def test_an_ambient_git_dir_does_not_redirect_a_reclaim(repo, tmp_path, monkeypatch, private_tempdir):
+    """An inherited GIT_DIR naming another repo must not make the reclaim
+    enumerate, ask about or tear down that repo's deploys."""
+    decoy_parent = tmp_path / "decoy"
+    decoy_parent.mkdir()
+    decoy = init_repo(decoy_parent)
+    commit_config(decoy, SEED)
+    decoy_branch, _ = retained_deploy(decoy, {CONFIG: EDITED}, label=LABEL)
+
+    with monkeypatch.context() as ambient:
+        ambient.setenv("GIT_DIR", str(decoy / ".git"))
+        kept, calls = _reclaim(repo)
+
+    assert kept == ()
+    assert calls == []
+    git(decoy, "show-ref", "--verify", f"refs/heads/{decoy_branch}")
+
+
 def test_a_repo_without_a_retained_deploy_reclaims_nothing_and_asks_nothing(repo, private_tempdir):
     kept, calls = _reclaim(repo)
 

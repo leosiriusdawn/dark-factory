@@ -30,10 +30,9 @@ from escalation.amendments import (
     RepeatScope,
 )
 from escalation.dedupe import DedupeConfig
-from escalation.models import Amendment, Escalation
+from escalation.models import Amendment, Escalation, Sentinel
 from escalation.queue import AmendResult, EscalationQueue
 from escalation.server import (
-    _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
     _AMENDMENT_TRUNCATION_STORM_THRESHOLD,
     create_server,
 )
@@ -530,5 +529,5 @@ class TestAmendTruncationStorm:
         assert storm is not None
         assert storm.severity == 'info'
         assert storm.category == 'infra_issue'
-        assert storm.task_id == _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID
+        assert storm.task_id == Sentinel.L2_AMENDMENT_TRUNCATION.value
         assert l2.id in storm.summary

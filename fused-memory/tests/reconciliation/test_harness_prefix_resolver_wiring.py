@@ -22,9 +22,11 @@ from _id_resolver_fakes import FakeGraphiti, FakeMem0, make_resolver
 from shared.escalation_project_scope import escalation_project_headers
 from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
 
-from reconciliation.consolidator_fixtures import make_consolidator
+from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.escalation_server_capture import create_escalation_server_kwargs
 from reconciliation.harness_fixtures import make_harness_config, make_memory_service, open_harness
+from reconciliation.stage_builders import build_stage, mock_stage_deps
 
 FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
 PREVIEW = 'the dead repair'
@@ -99,7 +101,13 @@ async def test_the_server_may_be_scoped_to_every_known_project(tmp_path: Path):
 
 
 def test_a_stage_sends_its_project_on_the_escalation_connection():
-    stage = make_consolidator(project_id='reify', escalation_url='http://127.0.0.1:8103/mcp')
+    stage = build_stage(
+        TaskKnowledgeSync,
+        mock_stage_deps(),
+        scope=ProjectScope(ProjectId('reify'), ProjectRoot('/tmp/test')),
+        escalation_url='http://127.0.0.1:8103/mcp',
+        escalation_queue=MagicMock(),
+    )
 
     entry = stage._build_mcp_config()['mcpServers']['escalation']
 

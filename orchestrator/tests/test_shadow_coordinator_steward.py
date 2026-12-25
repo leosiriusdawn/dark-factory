@@ -49,7 +49,7 @@ from orchestrator.event_store import EventType
 from orchestrator.mcp.escalation_recorder import RecorderNeverServed
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import StewardShapeDeps
-from orchestrator.shadow_run_contract import runner_raised_reason
+from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, runner_raised_reason
 from orchestrator.shadow_steward import load_steward_result, steward_arm_config
 from orchestrator.shadow_types import (
     ReferenceKind,
@@ -172,12 +172,24 @@ class _StewardRig:
 
 
 class _LineageSpy:
-    """The steward deps' lineage lifecycle, delegated to the real runner; ``ended`` is set once
-    an ``end_lineage`` has returned."""
+    """The real steward runner at both of the coordinator's seams: its ShadowRunner and the steward
+    deps' lineage lifecycle. ``joined`` lists the escalation of each cell whose drive has called
+    ``prepare``, so that cell is on its lineage; ``ended`` is set once an ``end_lineage`` has returned."""
 
     def __init__(self, runner: StewardShadowRunner) -> None:
         self._runner = runner
+        self.joined: list[str | None] = []
         self.ended = asyncio.Event()
+
+    async def prepare(self, request: CellRequest) -> Path:
+        self.joined.append(request.cell.escalation_id)
+        return await self._runner.prepare(request)
+
+    async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        return await self._runner.run(request, worktree)
+
+    async def release(self, request: CellRequest, worktree: Path) -> None:
+        await self._runner.release(request, worktree)
 
     async def end_lineage(self, lineage_id: str) -> None:
         await self._runner.end_lineage(lineage_id)
@@ -239,7 +251,7 @@ def _build(
         tmp_path,
         costs,
         config=shadow_config(shapes=shapes or [ShadowShape.STEWARD], sample_rate=1.0, **config),
-        runner=runner,
+        runner=lineages,
         isolation_probe=isolation,
         steward=deps if with_steward else None,
     )
@@ -608,7 +620,7 @@ class TestLifetime:
         assert rig.workspace.removed == [lineage_dir]
 
     async def test_a_give_up_queued_behind_the_lineage_when_it_ends_still_settles(self, tmp_path, costs):
-        rig = _build(tmp_path, costs, max_concurrent=4)
+        rig = _build(tmp_path, costs)
         rig.agent.block = asyncio.Event()
         first = rig.file_l0()
         rig.coord.coordinator.notify_steward_l0(rig.l0(first, production_mode='fresh_per_l0'))
@@ -616,8 +628,8 @@ class TestLifetime:
         give_up = rig.file_l0()
         rig.coord.coordinator.notify_steward_l0(rig.l0(give_up, production_mode='fresh_per_l0'))
         await poll_responsive(
-            lambda: any(cell.escalation_id == give_up.id for cell in rig.cells()),
-            label='the give-up cell to open',
+            lambda: give_up.id in rig.lineages.joined,
+            label='the give-up cell to join the lineage',
         )
 
         rig.queue.resolve(
@@ -635,6 +647,7 @@ class TestLifetime:
         assert cell.state is _S.SETTLED
         assert cell.reference_kind is ReferenceKind.L0_ESCALATED
         assert len(rig.agent.invocations) == 2
+        assert rig.agent.invocations[1].get('resume_session_id') == 's1'
         assert len(rig.workspace.removed) == 1
 
     async def test_aclose_removes_lingering_lineage_worktrees(self, rig):

@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _merge_tool_calls import call_merge_cancel, call_merge_request, call_merge_status
+from _submit_callers import record_submit_callers
 from orchestrator.config import (
     GitConfig,
     OrchestratorConfig,
@@ -1032,6 +1033,40 @@ class TestMergeCancelThroughTheLane:
         assert escalation.level == 1
         assert request.request_id in escalation.summary
         assert _TASK in escalation.summary
+
+    async def test_the_workflowless_cancel_l1_files_through_the_door(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Row 10: the L1's persisted fields are unchanged, and the filer writes it."""
+        _, current = _event_stores(tmp_path)
+        request = _lane_request(tmp_path)
+        server = await self._lane_holding(tmp_path, current, request)
+        callers = record_submit_callers(monkeypatch)
+
+        response = await call_merge_cancel(server, request_id=request.request_id)
+
+        assert response['cancelled'] is True
+        [escalation] = self._escalations(tmp_path)
+        assert escalation.task_id == _TASK
+        assert escalation.agent_role == 'escalation-server'
+        assert escalation.severity == 'blocking'
+        assert escalation.category == 'merge_cancelled_by_operator'
+        assert escalation.level == 1
+        assert escalation.status == 'pending'
+        assert escalation.filing_claimant_run_id is None
+        assert escalation.summary == (
+            f'Merge request {request.request_id} for task {_TASK} cancelled by an '
+            'operator (merge_cancel); no workflow awaited it and the branch '
+            'was not merged. A later workflow for this task may resubmit; '
+            'block the task to stop it'
+        )
+        assert escalation.detail == (
+            f'request_id={request.request_id} branch={request.branch.bare_id} task_id={_TASK}. The '
+            'request was submitted with no TaskWorkflow awaiting it (journal '
+            'recovery, the stranded-branch reaper, or an MCP merge_request '
+            'whose submitter is gone).'
+        )
+        assert callers == ['escalation.filing']
 
     async def test_an_attached_workflow_peer_receives_the_operator_cancel(
         self, tmp_path: Path,

@@ -1,10 +1,11 @@
-"""Tests for shared.cgroup_slice's per-project slice name rule: the builder and its recogniser."""
+"""Tests for shared.cgroup_slice's topology names: the per-project slice rule's builder and
+recogniser, and the agent child prefix."""
 
 from __future__ import annotations
 
 import pytest
 
-from shared.cgroup_slice import is_project_slice_name, project_slice_name
+from shared.cgroup_slice import AGENT_CHILD_PREFIX, is_project_slice_name, project_slice_name
 
 
 @pytest.mark.parametrize(
@@ -61,3 +62,7 @@ def test_every_built_slice_name_is_recognised(project_id: str) -> None:
 )
 def test_names_the_rule_never_builds_are_rejected(name: str) -> None:
     assert not is_project_slice_name(name)
+
+
+def test_the_agent_child_prefix_is_pinned_as_an_on_disk_contract() -> None:
+    assert AGENT_CHILD_PREFIX == 'agent-'

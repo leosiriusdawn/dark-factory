@@ -96,6 +96,7 @@ from orchestrator.b3_gate import ABORT, FRESH, POST_MERGE_RED_MAIN_REASON_PREFIX
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.dry_run_unblock import run_dry_run_unblock
 from orchestrator.git_ops import PROTECTED_PREFIXES, GitOps, WorktreeKind
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.worker import MergeRequest, QueuedBranch
@@ -809,8 +810,8 @@ class TestMergeVerifyBlockProducesGateableProposal:
             reqs.append(req)
             with (
                 patch(
-                    'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                    new=AsyncMock(return_value=(False, '')),
+                    'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                    new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.NOT_MAIN)),
                 ),
                 patch(
                     'orchestrator.dry_run_unblock.invoke_agent',

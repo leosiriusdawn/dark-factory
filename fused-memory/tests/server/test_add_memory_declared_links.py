@@ -1,10 +1,7 @@
-"""A note's declared links are found by the lookup tool (task 12464, PRD C2 rows B1, B5, B7).
+"""A note's declared links are found by the lookup tool and survive update_memory (plans/fused-recall-relations-and-routes-prd.md C2, rows B1, B5, B7 and B15).
 
 Through ``create_mcp_server`` tool calls on a real ``MemoryService`` whose Mem0
-double keeps its points and answers ``scroll_by_metadata`` with Qdrant's
-MatchValue semantics: a filter value matches an equal scalar or a member of a
-list payload (pinned against real Qdrant by
-``tests/test_mem0_client.py::TestScrollByMetadataMatchesAListMember``).
+double is ``server/notes_store_harness.py::NotesStore``.
 """
 
 from __future__ import annotations
@@ -20,6 +17,7 @@ import pytest_asyncio
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
+from server.notes_store_harness import NotesStore
 from server.write_triage_harness import T_HIGH, search_candidate
 
 _PROJECT_ID = 'dark_factory'
@@ -28,45 +26,6 @@ _REF = f'{_PROJECT_ID}:{_TASK}'
 _PATH = 'orchestrator/src/orchestrator/verify.py'
 _CONTENT = f'On 2026-12-13 task {_TASK} kept the merge lane parked behind verify.'
 _DECLARED = [{'id': _TASK, 'relation': 'blocker'}, {'kind': 'file', 'path': _PATH}]
-
-
-def _matches(payload_value: Any, wanted: Any) -> bool:
-    return payload_value == wanted or (isinstance(payload_value, list) and wanted in payload_value)
-
-
-class NotesStore:
-    """Mem0 at the backend seam: keeps points and serves a MatchValue payload-filter scroll."""
-
-    def __init__(self) -> None:
-        self.points: dict[str, dict[str, Any]] = {}
-
-    def put(self, memory_id: str, payload: dict[str, Any]) -> None:
-        self.points[memory_id] = payload
-
-    async def add(self, content: str, scope: Any, metadata: dict[str, Any] | None = None) -> dict:
-        memory_id = str(uuid.uuid4())
-        self.put(memory_id, {
-            **(metadata or {}),
-            'project_id': scope.project_id,
-            'data': content,
-            'created_at': datetime.now(UTC).isoformat(),
-        })
-        return {'results': [{'id': memory_id, 'memory': content, 'event': 'ADD'}]}
-
-    async def get_point_by_id(self, memory_id: str, scope: Any) -> dict | None:
-        payload = self.points.get(memory_id)
-        return None if payload is None else dict(payload)
-
-    async def scroll_by_metadata(
-        self, scope: Any, filters: dict[str, Any], limit: int = 1000, *, with_vectors: bool = False,
-    ) -> list[dict[str, Any]]:
-        rows = [
-            {'id': memory_id, 'created_at': payload['created_at'], 'metadata': dict(payload)}
-            for memory_id, payload in self.points.items()
-            if payload['project_id'] == scope.project_id
-            and all(_matches(payload.get(key), value) for key, value in filters.items())
-        ]
-        return rows[:limit]
 
 
 @pytest_asyncio.fixture
@@ -167,3 +126,40 @@ async def test_a_write_triage_attach_child_keeps_its_links(mock_config, service,
     assert child['metadata']['parent_id'] == canonical_id
     assert child['metadata']['task_link_relations'] == {_REF: 'blocker'}
     assert child['metadata']['file_links'] == [_PATH]
+
+
+class TestB15UpdateMemoryCannotTouchLinks:
+    _FORGED = f'{_PROJECT_ID}:1'
+
+    async def _update(self, server, memory_id: str, **arguments: Any) -> None:
+        updated = await server._tool_manager.call_tool('update_memory', {
+            'memory_id': memory_id, 'store': 'mem0', 'project_id': _PROJECT_ID,
+            'agent_id': 'recon-stage-12467', **arguments,
+        })
+        assert updated.get('status') == 'updated', updated
+
+    async def _assert_links_unchanged(self, server, memory_id: str) -> None:
+        [found] = await _found(server, {'task_links': _REF})
+        assert found['id'] == memory_id
+        assert found['metadata']['topic'] == 'cgl-omega'
+        assert found['metadata']['task_link_relations'] == {_REF: 'blocker'}
+        assert found['metadata']['file_links'] == [_PATH]
+        assert await _found(server, {'task_links': self._FORGED}) == []
+
+    @pytest.mark.asyncio
+    async def test_a_merge_patch_naming_a_link_key_changes_no_link(self, service, journal):
+        server = create_mcp_server(service, write_journal=journal)
+        [memory_id] = (await _add_memory(server))['memory_ids']
+
+        await self._update(server, memory_id, metadata_patch={'task_links': [self._FORGED], 'topic': 'cgl-omega'})
+
+        await self._assert_links_unchanged(server, memory_id)
+
+    @pytest.mark.asyncio
+    async def test_a_replace_omitting_the_link_keys_keeps_every_link(self, service, journal):
+        server = create_mcp_server(service, write_journal=journal)
+        [memory_id] = (await _add_memory(server))['memory_ids']
+
+        await self._update(server, memory_id, metadata_mode='replace', metadata_patch={'topic': 'cgl-omega'})
+
+        await self._assert_links_unchanged(server, memory_id)

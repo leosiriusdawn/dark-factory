@@ -13,7 +13,7 @@ always loses to an existing ``config.prices`` entry).
 
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 
 from shared.vllm_bridge_route import bridge_off_env
@@ -38,7 +38,9 @@ class EvalConfig:
     """One model/backend configuration for evaluation."""
 
     name: str
-    backend: str          # 'claude' | 'codex' | 'gemini' | 'pi' | 'zcode' | 'mimo'
+    # 'claude' | 'codex' | 'gemini' | 'pi' | 'zcode' | 'mimo'. 'gemini' is
+    # Google's Gemini models through the Antigravity CLI (agy).
+    backend: str
     model: str            # model name for that backend
     effort: str | None    # backend-specific effort/reasoning level
     # Which ROLE this candidate puts under test (eval-revival θ / C4 OFAT
@@ -523,7 +525,9 @@ def get_config_by_name(name: str) -> EvalConfig | None:
     """Look up an eval config by name (implementer, architect, named native implementer candidates, OR ν/ξ candidates).
 
     ν's ``claude_endpoint_candidates()``, ξ's ``codex_pi_candidates()``,
-    ω's ``zcode_candidates()`` and ``mimo_code_candidates()`` bundles are searched LAST, and built only when no static config matched:
+    ω's ``zcode_candidates()`` and ``mimo_code_candidates()``,
+    ``antigravity_candidates()`` and ``vendor_architect_candidates()`` bundles
+    are searched LAST, and built only when no static config matched:
     they are built fresh per call, and building a ν bundle logs a WARNING for
     each missing credential or base URL, which a static lookup must not emit.
     This stays the single by-name resolver for every eval config family
@@ -584,10 +588,35 @@ def registered_configs() -> Iterator[EvalConfig]:
     yield from codex_pi_candidates()
     yield from zcode_candidates()
     yield from mimo_code_candidates()
+    yield from antigravity_candidates()
+    yield from vendor_architect_candidates()
 
 
 def _find_registered(name: str) -> EvalConfig | None:
     return next((cfg for cfg in registered_configs() if cfg.name == name), None)
+
+
+class IncumbentImplementerUnresolved(ValueError):
+    """``shadow_eval.consequence_implementer`` names no implementer-role ``EvalConfig``."""
+
+    def __init__(self, name: str, found: EvalConfig | None) -> None:
+        what = 'no EvalConfig' if found is None else f'a {found.role.value}-role EvalConfig'
+        super().__init__(
+            f'shadow_eval.consequence_implementer={name!r} names {what} '
+            f'(evals/configs.py::get_config_by_name); consequence leg 2 needs an implementer-role incumbent'
+        )
+        self.name = name
+        self.found = found
+
+
+def resolve_incumbent_implementer(
+    name: str, resolve: Callable[[str], EvalConfig | None] = get_config_by_name,
+) -> EvalConfig:
+    """The implementer-role ``EvalConfig`` that *resolve* finds for *name*; raises otherwise."""
+    found = resolve(name)
+    if found is None or found.role is not RoleUnderTest.IMPLEMENTER:
+        raise IncumbentImplementerUnresolved(name, found)
+    return found
 
 
 # ===== μ OFAT→matrix→confirm driver substrate (eval-revival μ / C4) =====
@@ -709,12 +738,11 @@ def matrix_pairs(
 
 # Official Anthropic-format base URLs (public; safe to commit). DeepSeek
 # matches the literal already load-bearing in task 2460's test_workflow_e2e.py
-# / this PRD's reuse notes; MiniMax and Moonshot/Kimi are this module's own
-# best-effort literal (operator-adjustable, like the GPU/quantization choices
-# in VLLM_EVAL_CONFIGS above).
+# / this PRD's reuse notes; MiniMax is this module's own best-effort literal
+# (operator-adjustable, like the GPU/quantization choices in VLLM_EVAL_CONFIGS
+# above).
 DEEPSEEK_BASE_URL = 'https://api.deepseek.com/anthropic'
 MINIMAX_BASE_URL = 'https://api.minimax.io/anthropic'
-KIMI_BASE_URL = 'https://api.moonshot.ai/anthropic'
 
 # Z.ai GLM access is a GLM Coding Plan (Leo, 2026-09-11), and a Coding Plan key
 # answers ONLY on the Plan's two coding endpoints: GLM_BASE_URL, the Anthropic
@@ -741,19 +769,23 @@ MIMO_BASE_URL_ENV = 'MIMO_ANTHROPIC_BASE_URL'
 GLM_AUTH_TOKEN_ENV = 'ZAI_API_KEY'
 DEEPSEEK_AUTH_TOKEN_ENV = 'DEEPSEEK_API_KEY'
 MINIMAX_AUTH_TOKEN_ENV = 'MINIMAX_API_KEY'
-KIMI_AUTH_TOKEN_ENV = 'MOONSHOT_API_KEY'
 MIMO_AUTH_TOKEN_ENV = 'MIMO_API_KEY'
 
 # Provider model ids, used verbatim as the Claude Code ``model`` value AND
 # (see CANDIDATE_ENDPOINT_PRICES below) as the price-table key — the two MUST
 # stay in lockstep or resolve_cost_usd falls back to 'unpriced_proxy'.
 MINIMAX_MODEL = 'MiniMax-M3.1-Flash'
-GLM_MODEL = 'glm-5.3'
+GLM_MODEL = 'glm-5.4'
+# There is no GLM-5.4 Flash, so the Flash line stays on 5.3 (and
+# 'glm-5.3-flash-endpoint' is a running campaign arm).
 GLM_FLASH_MODEL = 'glm-5.3-flash'
 DEEPSEEK_MODEL = 'deepseek-flash'
-KIMI_MODEL = 'kimi-latest'
 MIMO_PRO_MODEL = 'mimo-v2.6-pro'
 MIMO_FLASH_MODEL = 'mimo-v2.6-flash'
+# Gemini 4 Neon, admitted at gate 5393 by Leo's ruling only on the Antigravity
+# plan sign-in, never the metered key. agy resolves this id with --effort to a
+# listed variant (gemini-4-neon-high): plans/antigravity-harness-probe-2026-12.md.
+GEMINI_NEON_MODEL = 'gemini-4-neon'
 
 
 def _mimo_base_url() -> str:
@@ -813,7 +845,7 @@ def _claude_endpoint_config(
 
 def _glm_endpoint_config() -> EvalConfig:
     return _claude_endpoint_config(
-        'glm-5.3-endpoint', GLM_MODEL,
+        'glm-5.4-endpoint', GLM_MODEL,
         base_url=GLM_BASE_URL, auth_token_env=GLM_AUTH_TOKEN_ENV,
     )
 
@@ -828,7 +860,7 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
     """Incumbents (native cloud Opus/Sonnet) + the non-incumbent endpoint bundles.
 
     Each non-incumbent bundle is a (harness, model) candidate — Claude Code
-    driving MiniMax M3.1 Flash / GLM-5.3 / GLM-5.3-Flash / DeepSeek V4.1 Flash / Kimi /
+    driving MiniMax M3.1 Flash / GLM-5.4 / GLM-5.3-Flash / DeepSeek V4.1 Flash /
     MiMo V2.6 Pro / MiMo V2.6 Flash via their official Anthropic-format
     endpoint (PRD C5). ADDITIVE to
     :func:`ofat_candidates`:
@@ -859,10 +891,6 @@ def claude_endpoint_candidates() -> list[EvalConfig]:
         _claude_endpoint_config(
             'deepseek-v4.1-flash-endpoint', DEEPSEEK_MODEL,
             base_url=DEEPSEEK_BASE_URL, auth_token_env=DEEPSEEK_AUTH_TOKEN_ENV,
-        ),
-        _claude_endpoint_config(
-            'kimi-endpoint', KIMI_MODEL,
-            base_url=KIMI_BASE_URL, auth_token_env=KIMI_AUTH_TOKEN_ENV,
         ),
         _mimo_endpoint_config('mimo-v2.6-pro-endpoint', MIMO_PRO_MODEL),
         _mimo_endpoint_config('mimo-v2.6-flash-endpoint', MIMO_FLASH_MODEL),
@@ -902,14 +930,16 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     # MiniMax's native list rate from the 2026-11-01 frontier check (task
     # 8086), no long-context surcharge.
     MINIMAX_MODEL: CandidateEndpointPrice(0.15, 0.60, CostBasis.METERED),
-    # GLM cache rates from https://docs.z.ai/guides/overview/pricing, retrieved
-    # 2026-11-15: cached input $0.26 / $0.03 per 1M, cache storage limited-time
-    # free. No cache-write price is listed, so writes bill at the input rate.
+    # GLM-5.4 rates from https://docs.z.ai/guides/overview/pricing, retrieved
+    # 2026-12-17: cached input $0.26 per 1M, cache storage limited-time free.
+    # No cache-write price is listed, so writes bill at the input rate.
     GLM_MODEL: CandidateEndpointPrice(
         1.40, 4.40, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.26, cache_write_per_1m=1.40,
     ),
     # LIST price. The 50% promo (0.075/0.25) expired 2026-09-09 24:00 UTC+8;
-    # aggregator pages still quote it.
+    # aggregator pages still quote it. Cache rates from
+    # https://docs.z.ai/guides/overview/pricing, retrieved 2026-11-15: cached
+    # input $0.03 per 1M; no cache-write price, so writes bill at input.
     GLM_FLASH_MODEL: CandidateEndpointPrice(
         0.15, 0.50, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.03, cache_write_per_1m=0.15,
     ),
@@ -921,11 +951,18 @@ CANDIDATE_ENDPOINT_PRICES: dict[str, CandidateEndpointPrice] = {
     DEEPSEEK_MODEL: CandidateEndpointPrice(
         0.30, 1.20, CostBasis.METERED, cached_input_per_1m=0.006, cache_write_per_1m=0.30,
     ),
-    KIMI_MODEL: CandidateEndpointPrice(0.60, 2.50, CostBasis.METERED),
     # Imputed list prices from https://mimo.mi.com/docs/en-US/pricing, retrieved
     # 2026-10-31; the Token Plan bills credits (PRD decision 16).
     MIMO_PRO_MODEL: CandidateEndpointPrice(0.435, 0.87, CostBasis.SUBSCRIPTION),
     MIMO_FLASH_MODEL: CandidateEndpointPrice(0.14, 0.28, CostBasis.SUBSCRIPTION),
+    # Gemini 4 Neon's list rates from https://ai.google.dev/gemini-api/docs/pricing,
+    # retrieved 2026-12-17. Google caches implicitly only; cache writes bill at
+    # 1.25x input from 2027-01-12, and agy reports no cache-write class, so no
+    # cache-write rate is set. The Antigravity plan bills an opaque quota, not
+    # these dollars, so the cell's dollars are imputed (PRD decision 16).
+    GEMINI_NEON_MODEL: CandidateEndpointPrice(
+        3.00, 15.00, CostBasis.SUBSCRIPTION, cached_input_per_1m=0.15,
+    ),
 }
 
 
@@ -958,23 +995,24 @@ def claude_endpoint_price_table() -> dict[str, dict[str, float]]:
 # dispatch an evaluate-only backend in every default `--matrix` run and
 # perturb the OFAT incumbent floor).
 #
-#   - codex: a two-arm price/capability ladder (Sol / Terra), effort held at
-#     'xhigh' on every arm so only the model varies.
+#   - codex: a two-arm slate (Sol / Astra), effort held at 'xhigh' on every
+#     arm so only the model varies.
 #   - pi + Sonnet: harness-isolating control — same model+effort as the
 #     claude-sonnet-max incumbent, only the backend varies, isolating
 #     harness effect from model effect.
 
-# Codex model ids from the 2026-11-25 frontier check (task 11726); list prices
+# Codex model ids from the 2026-12-17 frontier check (task 14532); list prices
 # live in config.py::_DEFAULT_PRICES.
 #   - Sol is the Rust implementer, evaluate-only (RUST CAUTION, PRD decision
 #     14 — Claude leads the only Rust-bearing public benchmarks and open-model
 #     Rust evidence is thin, so no architect-role variant and no production
 #     wiring).
-#   - Terra is the mid-price control.
+#   - Astra is readmitted at gate 5393 as an implementer arm; Leo's reason is
+#     recorded in plans/live-shadow-eval-prd.md decision 12.
 # A candidate name embeds its model id and is never re-pointed:
 # plans/live-shadow-eval-prd.md decision 12.
 CODEX_SOL_MODEL = 'gpt-6.2-sol'
-CODEX_TERRA_MODEL = 'gpt-6.1-terra'
+CODEX_ASTRA_MODEL = 'gpt-6.3-astra'
 
 # Mirrors the claude-sonnet-max incumbent's model literal EXACTLY so the pi
 # vs claude delta attributes cleanly to harness effect rather than a model
@@ -995,10 +1033,7 @@ def codex_pi_candidates() -> list[EvalConfig]:
             'codex-gpt6.2-sol', 'codex', CODEX_SOL_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
             endpoint_kind=EndpointKind.VENDOR_CLOUD,
         ),
-        EvalConfig(
-            'codex-gpt6.1-terra', 'codex', CODEX_TERRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
-            endpoint_kind=EndpointKind.VENDOR_CLOUD,
-        ),
+        _codex_astra_config(),
         # effort 'max' matches the claude-sonnet-max incumbent exactly (and is
         # a valid _pi_thinking level) — model+effort held constant, backend
         # varied, so any quality/cost delta attributes to harness effect.
@@ -1008,9 +1043,21 @@ def codex_pi_candidates() -> list[EvalConfig]:
     ]
 
 
+def _codex_astra_config() -> EvalConfig:
+    return EvalConfig(
+        'codex-gpt6.3-astra', 'codex', CODEX_ASTRA_MODEL, 'xhigh', role=RoleUnderTest.IMPLEMENTER,
+        endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def _glm_zcode_config(endpoint: EvalConfig | None = None) -> EvalConfig:
+    """GLM-5.4 on ZCode, built from *endpoint*, its endpoint control, when the caller already holds it."""
+    return replace(endpoint or _glm_endpoint_config(), name='glm-5.4-zcode', backend='zcode')
+
+
 def zcode_candidates() -> list[EvalConfig]:
-    """GLM-5.3 on ZCode, its official harness; glm-5.3-endpoint is its mandatory paired control."""
-    return [replace(_glm_endpoint_config(), name='glm-5.3-zcode', backend='zcode')]
+    """GLM-5.4 on ZCode, its official harness; glm-5.4-endpoint is its mandatory paired control."""
+    return [_glm_zcode_config()]
 
 
 def mimo_code_candidates() -> list[EvalConfig]:
@@ -1018,4 +1065,36 @@ def mimo_code_candidates() -> list[EvalConfig]:
     return [
         replace(_mimo_endpoint_config(f'{stem}-endpoint', model), name=f'{stem}-mimocode', backend='mimo')
         for stem, model in (('mimo-v2.6-pro', MIMO_PRO_MODEL), ('mimo-v2.6-flash', MIMO_FLASH_MODEL))
+    ]
+
+
+def antigravity_candidates() -> list[EvalConfig]:
+    """Gemini 4 Neon on the Antigravity CLI (agy), signed in to the Antigravity plan.
+
+    No Claude-harness control exists: Google serves no Anthropic-format
+    endpoint, so the arm is compared with production only (PRD decision 15).
+    The sign-in, not an env credential, is what the open policy checks
+    (shadow_open_policy.py::candidate_has_credentials).
+    """
+    return [_gemini_neon_config()]
+
+
+def _gemini_neon_config() -> EvalConfig:
+    return EvalConfig(
+        'gemini-4-neon-high-antigravity', 'gemini', GEMINI_NEON_MODEL, 'high',
+        role=RoleUnderTest.IMPLEMENTER, endpoint_kind=EndpointKind.VENDOR_CLOUD,
+    )
+
+
+def antigravity_plan_models() -> frozenset[str]:
+    """The models an Antigravity-plan sign-in buys: they bill the plan's quota, never credits."""
+    return frozenset(c.model for c in antigravity_candidates())
+
+
+def vendor_architect_candidates() -> list[EvalConfig]:
+    """The non-Claude architect arms Leo ruled in at gate 5393, each its implementer sibling at role architect and never in ofat_candidates."""
+    glm = _glm_endpoint_config()
+    return [
+        replace(sibling, name=f'architect-{sibling.name}', role=RoleUnderTest.ARCHITECT)
+        for sibling in (_codex_astra_config(), glm, _glm_zcode_config(glm), _gemini_neon_config())
     ]

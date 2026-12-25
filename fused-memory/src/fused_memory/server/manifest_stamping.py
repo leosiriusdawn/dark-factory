@@ -8,7 +8,7 @@ each batch task whose metadata carries both ``prd_path`` and
 the matching label entry (written back to disk — the decompose session
 commits it, this module never does), and copy that label's MECHANICAL
 ``delivered_checks`` (every ``DeliveredCheckMeta`` kind — ``manual`` alone
-is dropped; see :data:`shared.capability_manifest.MECHANICAL_CHECK_KINDS`)
+is dropped; see :data:`shared.delivered_check.MECHANICAL_CHECK_KINDS`)
 into the producer task's ``metadata.delivered_checks`` via the interceptor's
 per-project write lock.
 
@@ -28,13 +28,17 @@ out-of-plan follow-up legitimately carries ``prd_path`` without a
 ``prd_task_label`` — so a block would reject correct batches with no override.
 Loud instead. The stamper returns ``None`` (the caller attaches no
 ``manifest_stamping`` key) only when no batch task carries ``prd_path``, or
-every derived sidecar path escapes the sidecar root. Otherwise it returns a
+no batch task's prd_path admits an in-root sidecar. Each task's sidecar is
+:func:`shared.capability_manifest.sidecar_for`'s answer, the one home of the
+derivation and its containment, so two spellings of one PRD name one sidecar
+under its normalized path. Otherwise it returns a
 batch envelope ``{sidecars, errors}``. ``sidecars`` holds one per-sidecar
-report for every distinct derived sidecar that exists under the root
+report for every distinct admitted sidecar that exists under the root
 searched, in rel-path order, so a batch spanning several PRDs stamps all of
 their sidecars in one call. The envelope's ``errors`` holds what belongs to
-no single sidecar: derived paths refused for escaping the root, or the
-never-raise backstop's message. A failure inside one sidecar's steps,
+no single sidecar: the prd_paths ``sidecar_for`` refused (a non-str, an
+unresolvable path, or one escaping the root), or the never-raise backstop's
+message. A refused task costs only itself. A failure inside one sidecar's steps,
 anticipated or not, is that sidecar's report's error alone, so the batch's
 other sidecars still stamp and report. A derived sidecar absent from the root
 searched is named under the envelope's conditional ``sidecar_not_found`` key
@@ -62,6 +66,12 @@ task store, the polarity lint and corpus indexing stay on ``project_root``.
 Which worktrees are accepted is :mod:`fused_memory.server.manifest_root`'s
 contract.
 
+Each delivered_checks write also carries ``delivered_checks_stamp``
+(:class:`shared.delivered_check.DeliveredChecksStamp`), in the same
+``update_task`` call, whenever ``main`` resolves: it is the base the manifest
+re-sync merges from, and that rule's home is
+:mod:`fused_memory.server.manifest_resync`.
+
 I/O contract: every filesystem and YAML step runs in an ``asyncio.to_thread``
 hop — one to locate the batch's sidecars, then one per sidecar — and a
 process-wide lock serializes each sidecar read-modify-write.
@@ -70,7 +80,8 @@ DELIVERED-CHECK POLARITY REFUSAL (task 3500). Every mechanical check is
 linted by :func:`shared.delivered_check_polarity.lint_delivered_checks`
 against the authoring tree before it is copied, and a check the lint
 REJECTS is dropped from the copy and named in its sidecar report's
-``errors``.
+``errors``. The screening itself is
+:func:`fused_memory.server.manifest_check_screen.screen_label_checks`.
 
 One reject is repaired instead (task 6035): a grep naming a file the task
 declares carries a structured ``path_remedy``, the ``kind='path'``,
@@ -118,18 +129,21 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
-    DeliveredCheckMeta,
     ManifestTask,
-    metadata_check_entry,
+    checks_digest,
+    mechanical_check_entries,
     parse_capability_manifest,
+    sidecar_for,
     sidecar_path,
 )
-from shared.delivered_check_polarity import GATE_REF, CheckFinding, lint_delivered_checks
+from shared.delivered_check import DeliveredChecksStamp
+from shared.delivered_check_polarity import GATE_REF, CheckFinding
+from shared.delivered_check_scope import resolve_commit
 from shared.safe_io import atomic_write_text
 
 from fused_memory.middleware.task_interceptor import interceptor_write_succeeded
+from fused_memory.server.manifest_check_screen import screen_label_checks
 from fused_memory.server.manifest_sidecar_text import SidecarStampRefused, stamp_task_ids
 
 logger = logging.getLogger(__name__)
@@ -157,7 +171,12 @@ _GREEK_LETTER_NAMES = {
 
 @dataclass(frozen=True)
 class _PrdBoundTask:
-    """A batch task carrying ``prd_path``, and how — if at all — it names its label.
+    """A batch task carrying a truthy ``prd_path``, and how — if at all — it names its label.
+
+    ``sidecar_rel`` is :func:`shared.capability_manifest.sidecar_for`'s answer
+    for ``prd_path``: the root-relative sidecar, or ``None`` when it refused
+    the value (a non-str, an unresolvable path, or one escaping the sidecar
+    root). ``prd_path`` is kept verbatim so a refusal can be named.
 
     At most one of ``label`` (the exact ``prd_task_label``, which binds) and
     ``near_miss`` (the ``(key, value)`` of a misspelt label key) is set;
@@ -165,18 +184,22 @@ class _PrdBoundTask:
     """
 
     task_id: str
-    sidecar_rel: str
+    sidecar_rel: str | None
+    prd_path: Any
     label: Any = None
     near_miss: tuple[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class _SidecarPartition:
-    """Step 2: every distinct derived sidecar path, resolved under ``root``.
+    """Step 2: every distinct admitted sidecar path under ``root``, and every refusal.
 
-    ``existing`` (in rel-path order) and ``not_found`` are contained under
-    ``root`` and split by whether the file is there; ``refused`` escape it.
-    The last two keep batch order.
+    ``existing`` (in rel-path order) and ``not_found`` are the sidecars
+    :func:`shared.capability_manifest.sidecar_for` admitted, split by whether
+    the file is there. ``refused`` names each task whose prd_path it refused (a
+    non-str, an unresolvable path, or one escaping the root) as
+    ``task <id>: <name>``. The last two
+    keep batch order.
     """
 
     root: Path
@@ -189,14 +212,17 @@ class _SidecarPartition:
 class _BatchContext:
     """What every sidecar's delivered_checks copy needs from the batch.
 
-    ``project_root`` is the task-store and polarity-lint root, and
-    ``files_by_task_id`` each batch task's declared ``metadata.files``.
+    ``project_root`` is the task-store and polarity-lint root,
+    ``files_by_task_id`` each batch task's declared ``metadata.files``, and
+    ``main_at_stamp`` the commit ``main`` resolved to for this batch, or
+    ``None`` when it could not be resolved (then no stamp is written).
     """
 
     project_root: str
     files_by_task_id: Mapping[str, list[str]]
     task_interceptor: Any
     agent_id: str | None
+    main_at_stamp: str | None = None
 
 
 @dataclass(frozen=True)
@@ -244,7 +270,7 @@ async def stamp_capability_manifests(
 
     Returns:
         ``None`` when no batch task carries a non-empty ``prd_path``, or
-        when every derived sidecar path escapes the sidecar root — a
+        when no batch task's prd_path admits an in-root sidecar — a
         complete no-op in both cases. Otherwise the batch envelope
         ``{sidecars, errors}``, plus ``sidecar_not_found`` (``{root,
         paths}``: the root searched and the derived sidecars absent from
@@ -256,9 +282,9 @@ async def stamp_capability_manifests(
         ``substitutions`` (``{task_id, label, name, code, replaced,
         substitute}``: a declared-filename grep copied as the
         ``kind='path'`` check it prescribes) when non-empty. The
-        envelope's ``errors`` names derived paths refused for escaping the
-        root, or carries the backstop's message below; see the module
-        docstring.
+        envelope's ``errors`` names the prd_paths ``sidecar_for`` refused
+        (a non-str, an unresolvable path, or one escaping the root), or
+        carries the backstop's message below; see the module docstring.
 
     This is a thin never-raising wrapper around
     :func:`_stamp_capability_manifests_impl`. The implementation already
@@ -310,23 +336,22 @@ async def _stamp_capability_manifests_impl(
     sidecar report's ``errors``; :func:`_stamp_sidecar_isolated` keeps any
     other failure inside one sidecar to that sidecar's report too.
     """
-    # 1. Classify every PRD-bound batch task (non-empty prd_path; one
-    #    without cannot derive a sidecar and stays out of the report) as
-    #    labeled, near-miss key, or unlabeled. The BINDING admission —
-    #    truthy prd_path AND truthy prd_task_label — is unchanged, because
-    #    scripts/audit_manifest_descriptor_drift.py::_manifest_binding
-    #    mirrors it. The sidecar path is derived from prd_path via
-    #    shared.capability_manifest.sidecar_path, the one home of that rule —
-    #    drift-immune vs the historically drifting .md filename.
-    prd_bound = _prd_bound_tasks(ids, tasks_data)
+    # 1. Classify every PRD-bound batch task (truthy prd_path; one without
+    #    cannot derive a sidecar and stays out of the report) as labeled,
+    #    near-miss key, or unlabeled, and derive its sidecar with
+    #    shared.capability_manifest.sidecar_for — the one home of the
+    #    prd_path -> sidecar rule and its containment, which
+    #    scripts/audit_manifest_descriptor_drift.py calls too. sidecar_for
+    #    resolves the path, which touches the filesystem, so this step runs
+    #    off the event loop.
+    sidecar_root = manifest_root or Path(project_root)
+    prd_bound = await asyncio.to_thread(_prd_bound_tasks, ids, tasks_data, sidecar_root)
     if not prd_bound:
         return None
 
     # 2. Locating the sidecars touches the filesystem, so it runs off the
     #    event loop — see _partition_sidecars.
-    partition = await asyncio.to_thread(
-        _partition_sidecars, manifest_root or Path(project_root), prd_bound,
-    )
+    partition = await asyncio.to_thread(_partition_sidecars, sidecar_root, prd_bound)
     if partition is None:
         return None
 
@@ -337,6 +362,7 @@ async def _stamp_capability_manifests_impl(
         files_by_task_id=_declared_files_by_task_id(ids, tasks_data),
         task_interceptor=task_interceptor,
         agent_id=agent_id,
+        main_at_stamp=await asyncio.to_thread(_resolve_main, project_root),
     )
     sidecar_reports = [
         await _stamp_sidecar_isolated(
@@ -352,6 +378,23 @@ async def _stamp_capability_manifests_impl(
     return report
 
 
+def _resolve_main(project_root: str) -> str | None:
+    """The commit ``main`` names in *project_root*, or ``None`` when it does not resolve.
+
+    Run via ``asyncio.to_thread``. ``None`` costs only the stamp: such a
+    block falls back to the re-sync's unstamped rules, and the flip and the
+    copy go ahead.
+    """
+    commit = resolve_commit(project_root, GATE_REF)
+    if commit is None:
+        logger.info(
+            'stamp_capability_manifests: %s does not resolve in %s, so no '
+            'delivered_checks_stamp is written',
+            GATE_REF, project_root,
+        )
+    return commit
+
+
 def _batch_report(
     partition: _SidecarPartition, sidecar_reports: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -359,9 +402,7 @@ def _batch_report(
     errors: list[str] = []
     if partition.refused:
         extra = ', '.join(partition.refused)
-        errors.append(
-            f'sidecar path(s) resolved outside the sidecar root {partition.root}, refused: {extra}'
-        )
+        errors.append(f'{_refusal_cause(partition.root)}: {extra}')
     report: dict[str, Any] = {'sidecars': list(sidecar_reports), 'errors': errors}
     if partition.not_found:
         report['sidecar_not_found'] = {
@@ -447,10 +488,12 @@ async def _copy_delivered_checks(
 
     Mechanical is not an enumeration kept here — it is every
     DeliveredCheckMeta kind, since a metadata entry IS a copied check; only
-    'manual' is dropped. The rule is imported as MECHANICAL_CHECK_KINDS
-    rather than restated, so a new kind cannot be added to the schema and
-    silently missed here (a dropped check is one the δ gate never sees, which
-    reads as ungated rather than as failing). A manual-only (or checkless)
+    'manual' is dropped. The rule is
+    shared.capability_manifest.mechanical_check_entries, the list the re-sync
+    also compares against, rather than restated, so a new kind cannot be
+    added to the schema and silently missed here (a dropped check is one the
+    δ gate never sees, which reads as ungated rather than as failing). A
+    manual-only (or checkless)
     label collects an empty list and is skipped, leaving the δ gate a
     status-only no-op for it.
 
@@ -480,12 +523,7 @@ async def _copy_delivered_checks(
         # sidecar stamp already committed to disk, nor blocking sibling
         # labels.
         try:
-            mechanical: list[dict[str, Any]] = []
-            for cap in task.capabilities:
-                check = cap.delivered_check
-                if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
-                    continue
-                mechanical.append(metadata_check_entry(cap.name, check))
+            mechanical = mechanical_check_entries(task)
             if not mechanical:
                 continue
             tid = bound[task.label]
@@ -494,7 +532,7 @@ async def _copy_delivered_checks(
             # rejected check is never persisted. Git-shelling, hence one
             # asyncio.to_thread hop; never raises.
             screened = await asyncio.to_thread(
-                _screen_label_checks,
+                screen_label_checks,
                 mechanical,
                 files=batch.files_by_task_id.get(tid, []),
                 sidecar_rel=sidecar_rel,
@@ -530,15 +568,28 @@ async def _copy_delivered_checks(
                 {'task_id': tid, 'label': task.label, **substitution}
                 for substitution in screened.substitutions
             ]
+            sidecar_entries = mechanical
             mechanical = list(screened.copied)
             # An all-refused label writes nothing at all — the same arm a
             # checkless label takes.
             if not mechanical:
                 continue
+            payload: dict[str, Any] = {'delivered_checks': mechanical}
+            if batch.main_at_stamp is not None:
+                # One call, so the copy and its re-sync base are never
+                # written apart.
+                payload['delivered_checks_stamp'] = DeliveredChecksStamp(
+                    sidecar=sidecar_rel,
+                    label=task.label,
+                    sidecar_digest=checks_digest(sidecar_entries),
+                    copied_digest=checks_digest(mechanical),
+                    main_at_stamp=batch.main_at_stamp,
+                ).model_dump()
             resp = await batch.task_interceptor.update_task(
                 tid,
                 batch.project_root,
-                metadata=json.dumps({'delivered_checks': mechanical}),
+                metadata=json.dumps(payload),
+                metadata_mode='merge',
                 agent_id=batch.agent_id,
             )
         except Exception as exc:
@@ -643,125 +694,6 @@ def _sidecar_action_lines(report: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-@dataclass(frozen=True)
-class _Refusal:
-    """A check the lint rejected, with the substitute's own reject when its
-    prescribed ``kind='path'`` replacement was rejected too."""
-
-    finding: CheckFinding
-    substitute_reject: CheckFinding | None = None
-
-    @property
-    def reason(self) -> str:
-        reason = f'[{self.finding.code}] {self.finding.message}'
-        if self.substitute_reject is None:
-            return reason
-        return (
-            f"{reason} Its prescribed kind='path' substitute was rejected too — "
-            f'[{self.substitute_reject.code}] {self.substitute_reject.message}'
-        )
-
-
-@dataclass(frozen=True)
-class _ScreenedChecks:
-    """One label's mechanical checks after the polarity lint: what to copy,
-    and what to report."""
-
-    copied: tuple[dict[str, Any], ...]
-    refused: tuple[_Refusal, ...]
-    substitutions: tuple[dict[str, Any], ...]
-    warnings: tuple[CheckFinding, ...]
-    errored: tuple[CheckFinding, ...]
-
-
-def _lint(
-    entries: Sequence[dict[str, Any]],
-    *,
-    files: Sequence[str],
-    sidecar_rel: str | None,
-    project_root: str,
-) -> list[CheckFinding]:
-    """``manifest_path`` rides along only for the lint's self-reference
-    classifier; it is not a ``DeliveredCheckMeta`` field and never reaches
-    metadata."""
-    return lint_delivered_checks(
-        [{**entry, 'manifest_path': sidecar_rel} for entry in entries],
-        files=files,
-        repo_root=project_root,
-        ref=GATE_REF,
-    )
-
-
-def _screen_label_checks(
-    mechanical: Sequence[dict[str, Any]],
-    *,
-    files: Sequence[str],
-    sidecar_rel: str | None,
-    project_root: str,
-) -> _ScreenedChecks:
-    """Lint one label's copies; substitute a declared-filename reject's
-    prescribed path check when it lints clean, and refuse every other reject.
-
-    Refusal is per CHECK, not per label: dropping a whole label would strip a
-    sound gate along with the unsound one.
-    """
-    findings = _lint(mechanical, files=files, sidecar_rel=sidecar_rel, project_root=project_root)
-    rejects: dict[str, list[CheckFinding]] = {}
-    for finding in findings:
-        if finding.severity == 'reject':
-            rejects.setdefault(finding.check_name, []).append(finding)
-    copied: list[dict[str, Any]] = []
-    refused: list[_Refusal] = []
-    substitutions: list[dict[str, Any]] = []
-    for entry in mechanical:
-        entry_rejects = rejects.get(str(entry.get('name')))
-        if not entry_rejects:
-            copied.append(entry)
-            continue
-        prescribing = next((f for f in entry_rejects if f.path_remedy), None)
-        substitute = _path_substitute(entry, prescribing) if prescribing else None
-        sub_findings = (
-            _lint([substitute], files=files, sidecar_rel=sidecar_rel, project_root=project_root)
-            if substitute is not None
-            else []
-        )
-        sub_reject = next((f for f in sub_findings if f.severity == 'reject'), None)
-        if substitute is None or prescribing is None or sub_reject is not None:
-            refused.append(_Refusal(prescribing or entry_rejects[-1], sub_reject))
-            continue
-        copied.append(substitute)
-        substitutions.append(
-            {'name': prescribing.check_name, 'code': prescribing.code,
-             'replaced': entry, 'substitute': substitute}
-        )
-        findings.extend(sub_findings)
-    return _ScreenedChecks(
-        copied=tuple(copied),
-        refused=tuple(refused),
-        substitutions=tuple(substitutions),
-        warnings=tuple(f for f in findings if f.severity == 'warn'),
-        errored=tuple(f for f in findings if f.severity == 'errored'),
-    )
-
-
-def _path_substitute(entry: Mapping[str, Any], finding: CheckFinding) -> dict[str, Any] | None:
-    """The ``kind='path'``, ``expect='present'`` entry *finding* prescribes
-    for *entry*, as the stamper persists every copied check; ``None`` when it
-    does not validate."""
-    try:
-        return DeliveredCheckMeta.model_validate(
-            {**entry, 'kind': 'path', 'pattern': None, 'expect': 'present',
-             'paths': list(finding.path_remedy)}
-        ).model_dump()
-    except ValidationError:
-        logger.warning(
-            'stamp_capability_manifests: the path substitute for delivered_check %r '
-            'does not validate; refusing the original instead',
-            finding.check_name, exc_info=True,
-        )
-        return None
-
-
 def _polarity_warning_entry(task_id: str, label: str, finding: CheckFinding) -> dict[str, Any]:
     return {
         'task_id': task_id,
@@ -779,20 +711,45 @@ def _warn_if_action_required(report: Mapping[str, Any]) -> None:
         logger.warning('stamp_capability_manifests: batch needs action:\n%s', '\n'.join(action))
 
 
-def _prd_bound_tasks(ids: list[str], tasks_data: list[Any]) -> list[_PrdBoundTask]:
-    """Step 1: every batch task whose metadata carries a non-empty ``prd_path``, classified."""
+def _prd_bound_tasks(
+    ids: list[str], tasks_data: list[Any], sidecar_root: Path,
+) -> list[_PrdBoundTask]:
+    """Step 1: every batch task whose metadata carries a truthy ``prd_path``, classified.
+
+    Each task's sidecar is ``sidecar_for(prd_path, sidecar_root)``, ``None``
+    when refused. Run via ``asyncio.to_thread``; never call it on the event
+    loop.
+    """
     prd_bound: list[_PrdBoundTask] = []
     for tid, task in zip(ids, tasks_data, strict=False):
         meta = task.get('metadata') if isinstance(task, dict) else None
         if not isinstance(meta, dict) or not meta.get('prd_path'):
             continue
-        rel = sidecar_path(meta['prd_path'])
+        prd_path = meta['prd_path']
+        rel = sidecar_for(prd_path, sidecar_root)
         label = meta.get('prd_task_label')
         if label:
-            prd_bound.append(_PrdBoundTask(tid, rel, label=label))
+            prd_bound.append(_PrdBoundTask(tid, rel, prd_path, label=label))
         else:
-            prd_bound.append(_PrdBoundTask(tid, rel, near_miss=_near_miss_label_key(meta)))
+            prd_bound.append(
+                _PrdBoundTask(tid, rel, prd_path, near_miss=_near_miss_label_key(meta)),
+            )
     return prd_bound
+
+
+def _refusal_name(task: _PrdBoundTask) -> str:
+    """How a refused task is named: its id, then its derived sidecar path or, for a non-str, ``repr``."""
+    prd_path = task.prd_path
+    name = sidecar_path(prd_path) if isinstance(prd_path, str) else repr(prd_path)
+    return f'task {task.task_id}: {name}'
+
+
+def _refusal_cause(root: Path) -> str:
+    """What every refusal violated: the three things ``sidecar_for`` refuses."""
+    return (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root})'
+    )
 
 
 def _near_miss_label_key(meta: Mapping[str, Any]) -> tuple[str, Any] | None:
@@ -896,35 +853,33 @@ def _declared_files_by_task_id(ids: list[str], tasks_data: list[Any]) -> dict[st
 def _partition_sidecars(
     sidecar_root: Path, prd_bound: Sequence[_PrdBoundTask]
 ) -> _SidecarPartition | None:
-    """Step 2, synchronous: resolve every distinct derived sidecar path under *sidecar_root*.
+    """Step 2, synchronous: split every distinct admitted sidecar path under *sidecar_root*.
 
-    Returns None when every path escapes the root — the coroutine's complete
-    no-op. Run via ``asyncio.to_thread``; never call it on the event loop.
+    Returns None when no batch task's prd_path admits an in-root sidecar —
+    the coroutine's complete no-op. Run via ``asyncio.to_thread``; never call
+    it on the event loop.
     """
     # prd_path is author-controlled task metadata (set by the /prd decompose
-    # skill, read here without re-validation) — an absolute path or one
-    # containing '../' would otherwise let both the read and the step-4
-    # write-back escape the sidecar root, so every candidate is resolved and
-    # containment-checked before it is ever stat-ed.
+    # skill, read here without re-validation). Step 1's sidecar_for already
+    # refused every value that is not a str, cannot be resolved, or escapes
+    # the root, so no refused candidate is ever stat-ed, read or written.
     root = sidecar_root.resolve()
     existing: list[str] = []
     not_found: list[str] = []
-    refused: list[str] = []
+    refused = list(dict.fromkeys(
+        _refusal_name(task) for task in prd_bound if task.sidecar_rel is None
+    ))
     for rel in dict.fromkeys(task.sidecar_rel for task in prd_bound):
-        resolved = (root / rel).resolve()
-        if not resolved.is_relative_to(root):
-            refused.append(rel)
-            continue
-        (existing if resolved.is_file() else not_found).append(rel)
+        if rel is not None:
+            (existing if (root / rel).is_file() else not_found).append(rel)
     if not existing and not not_found:
         if refused:
-            # No derived path inside the root, so nothing to attach a report
-            # to (the no-op contract), but a path-traversal attempt is worth
-            # a server-side signal even so.
+            # No admitted sidecar, so nothing to attach a report to (the
+            # no-op contract), but a prd_path the stamper had to refuse is
+            # worth a server-side signal even so.
             logger.warning(
-                'stamp_capability_manifests: derived sidecar path(s) resolve '
-                'outside the sidecar root %s, refusing to read/write: %r',
-                root, refused,
+                'stamp_capability_manifests: %s, refusing to read/write: %r',
+                _refusal_cause(root), refused,
             )
         return None
     return _SidecarPartition(

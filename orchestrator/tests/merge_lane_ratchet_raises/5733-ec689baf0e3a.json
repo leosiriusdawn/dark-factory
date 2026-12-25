@@ -1,0 +1,12 @@
+{
+  "task_id": "5733",
+  "reason": "merge_finalized records the conflicted paths a conflict outcome already carries (task 5733): net-additive observability; the one new branch is the None guard in outcome_facts.conflict_event_payload, and gates._emit_merge_attempt loses its own",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/outcome_facts.py",
+      "baseline": 1,
+      "current": 2
+    }
+  ]
+}

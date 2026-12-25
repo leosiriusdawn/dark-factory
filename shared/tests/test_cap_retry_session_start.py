@@ -17,21 +17,19 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from shared.cli_invoke import (
-    AgentResult,
-    SubprocessResult,
-    invoke_with_cap_retry,
-    parse_claude_output,
-)
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult, SubprocessResult, parse_claude_output
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CLI_INPUT_REQUIRED_MARKERS
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.usage_gate import AccountVerdict
 
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
 
@@ -43,7 +41,9 @@ def _ok() -> AgentResult:
 
 
 def _capped(session_id: str) -> AgentResult:
-    return AgentResult(success=False, output='usage limit', cost_usd=0.5, session_id=session_id)
+    return AgentResult(
+        success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], cost_usd=0.5, session_id=session_id,
+    )
 
 
 def _cli_input_rejected() -> AgentResult:
@@ -162,7 +162,7 @@ class TestOnSessionStart:
         gate = make_gate_mock(
             account_count=2,
             before_invoke=AsyncMock(side_effect=['tok-0', 'tok-1']),
-            detect_cap_hit=MagicMock(side_effect=[True, False]),
+            verdicts=[AccountVerdict.CAPPED, AccountVerdict.SERVED],
         )
 
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):

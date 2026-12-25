@@ -275,7 +275,7 @@ no-claimant branches for exactly this reason. Recorded, not waived.
 
 - **`serial-worker-copy-removed`** — PASS
   - binding: rejection-mechanism (expect absent) — orchestrator/tests/_serial_merge_worker.py (393 lines) exists on main today and anchors ~89 test constructions; δ deletes it and re-homes the behaviours
-  - delivered_check: `grep _serial_merge_worker` in `orchestrator/` — expect **absent**
+  - delivered_check: `grep ^[^#]*_serial_merge_worker` in `orchestrator/` (comment-only lines excluded) — expect **absent**
 - **`reachback-patch-guard-retired`** — PASS
   - binding: rejection-mechanism (expect absent) — orchestrator/tests/test_merge_queue_reachback_patch_guard.py (632 lines) exists today; δ deletes it ONLY once the ratchet patch-target measure is 0, so α's count supersedes the allowlist (plans/merge-queue-reliability-prd.md scope ε)
   - delivered_check: `grep test_merge_queue_reachback_patch_guard` in `orchestrator/` — expect **absent**

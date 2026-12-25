@@ -17,21 +17,31 @@ from uuid import uuid4
 
 import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
+from _codex_login_fixture import CountingLoginProbe
+from _eval_refusal import codex_launch_failure
 from _git_fixtures import seed_repo
 from _steward_shadow_doubles import l0_of_cell
 from _workflow_helpers import PLAN
-from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_result import AgentResult, CliSubtype
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
+from shared.testing import make_gate_mock
+from shared.usage_gate import UsageGate
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import open_eval_artifacts
-from orchestrator.evals.configs import EvalConfig, get_config_by_name
+from orchestrator.evals.configs import (
+    EvalConfig,
+    IncumbentImplementerUnresolved,
+    get_config_by_name,
+)
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.judge import PlanQualityVerdict
-from orchestrator.evals.measurement import Scored
+from orchestrator.evals.measurement import Scored, UnmeasuredCause
 from orchestrator.evals.metrics import RoleUnderTest
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import (
@@ -39,9 +49,9 @@ from orchestrator.evals.shadow_architect_runner import (
     ArchitectShadowRunner,
 )
 from orchestrator.evals.shadow_cell import ShapeNotWired
-from orchestrator.evals.shadow_runner import IncumbentImplementerUnresolved
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
+from orchestrator.shadow_open_policy import cost_basis_of
 from orchestrator.shadow_run_contract import CellRequest, RunEnd
 from orchestrator.shadow_scoring import consequence_leg_warranted
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape, ShadowSubject
@@ -58,6 +68,14 @@ _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
 def _candidate() -> EvalConfig:
     config = get_config_by_name('architect-opus-max')
     assert config is not None
+    return config
+
+
+def _codex_architect() -> EvalConfig:
+    config = get_config_by_name('architect-codex-gpt6.3-astra')
+    assert config is not None
+    assert config.backend == 'codex'
+    assert config.role is RoleUnderTest.ARCHITECT
     return config
 
 
@@ -147,15 +165,17 @@ class _Rig:
 
     def runner(
         self, architect: _Architect, *, clock: Callable[[], datetime] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None, usage_gate: UsageGate | None = None,
     ) -> ArchitectShadowRunner:
         return ArchitectShadowRunner(
             self.base,
-            usage_gate=None,
+            usage_gate=usage_gate,
             results=self.results,
             verify_commands=lambda _project: dict(_GATES),
             invoke=architect,
             judge=self.judge,
             clock=clock,
+            chatgpt_login=chatgpt_login,
         )
 
     def request(
@@ -217,6 +237,23 @@ async def test_run_asks_the_architect_once_in_the_prepared_worktree_and_carries_
     assert outcome.served_model == _SERVED_MODEL
     assert consequence_leg_warranted(outcome.metrics)
     assert worktree.is_dir()
+
+
+@pytest.mark.asyncio
+async def test_the_runners_gate_is_the_plan_judges_gate(rig: _Rig) -> None:
+    """The architect and the plan judge ride the runner's one borrowed gate (task 14765)."""
+    gate = make_gate_mock()
+    architect = _Architect(plan=_planned())
+    shadow = rig.runner(architect, usage_gate=gate)
+    request = rig.request()
+    worktree = await shadow.prepare(request)
+
+    await shadow.run(request, worktree)
+
+    rig.judge.assert_awaited_once()
+    assert rig.judge.call_args.kwargs['usage_gate'] is gate
+    assert [call['oauth_token'] for call in architect.calls] == ['tok']
+    gate.shutdown.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -290,6 +327,23 @@ async def test_a_never_asked_architect_is_not_scored_as_the_candidate(rig: _Rig)
 
 
 @pytest.mark.asyncio
+async def test_a_vendor_architect_that_runs_out_its_wall_clock_is_measured_not_refused(
+    rig: _Rig,
+) -> None:
+    """Zero turns and zero cost is what shared/cli_result.py::is_zero_output_timeout reads as a wedge."""
+    vendor = get_config_by_name('architect-gemini-4-neon-high-antigravity')
+    assert vendor is not None and vendor.backend == 'gemini'
+    timed_out = AgentResult(success=False, output='', timed_out=True, turns=0, cost_usd=0.0)
+    shadow = rig.runner(_Architect(answer=timed_out))
+    request = rig.request(candidate=vendor, cost_basis=CostBasis.SUBSCRIPTION)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
 async def test_a_never_asked_architect_names_the_result_that_holds_its_evidence(rig: _Rig) -> None:
     not_found = AgentResult(
         success=False, subtype='error', api_error_status=404,
@@ -305,6 +359,116 @@ async def test_a_never_asked_architect_names_the_result_that_holds_its_evidence(
 
     assert str(raised.value.result_path) in str(raised.value)
     assert raised.value.result_path.is_file()
+
+
+def _login_refusal() -> AgentResult:
+    """What ``agents/invoke.py::_invoke_codex`` answers, unspawned, when the ChatGPT login is absent."""
+    return AgentResult(
+        success=False, subtype=CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT,
+        output='codex ChatGPT login absent at /tmp/codex-home/auth.json; '
+               'an eval codex child runs on no other credential',
+        cost_usd=0.0, duration_ms=5, turns=0,
+    )
+
+
+def _codex_request(rig: _Rig) -> CellRequest:
+    candidate = _codex_architect()
+    return rig.request(candidate=candidate, cost_basis=cost_basis_of(candidate))
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_refused_for_want_of_its_login_ends_chatgpt_login_absent(rig: _Rig) -> None:
+    architect = _Architect(answer=_login_refusal())
+    shadow = rig.runner(architect, chatgpt_login=CountingLoginProbe(present=False))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.CHATGPT_LOGIN_ABSENT
+    assert outcome.metrics is not None
+    assert not outcome.plan
+    assert architect.calls[0]['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_that_fails_with_its_login_present_is_a_scored_failure(rig: _Rig) -> None:
+    shadow = rig.runner(_Architect(answer=_login_refusal()), chatgpt_login=CountingLoginProbe(present=True))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_whose_child_died_at_init_is_not_scored_as_the_candidate(rig: _Rig) -> None:
+    shadow = rig.runner(_Architect(answer=codex_launch_failure()), chatgpt_login=CountingLoginProbe(present=True))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    with pytest.raises(ArchitectNotMeasured, match='launch_failed') as raised:
+        await shadow.run(request, worktree)
+
+    assert raised.value.cause is UnmeasuredCause.LAUNCH_FAILED
+
+
+@pytest.mark.asyncio
+async def test_a_failing_claude_architect_never_reads_the_codex_login(rig: _Rig) -> None:
+    failed = AgentResult(
+        success=False, subtype='error', output='gave up', cost_usd=0.4, duration_ms=900, turns=7,
+    )
+    probe = CountingLoginProbe(present=False)
+    shadow = rig.runner(_Architect(answer=failed), chatgpt_login=probe)
+    request = rig.request()
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
+    assert probe.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_a_codex_architect_that_plans_never_reads_the_login(rig: _Rig) -> None:
+    probe = CountingLoginProbe(present=False)
+    shadow = rig.runner(_Architect(plan=_planned()), chatgpt_login=probe)
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.COMPLETED
+    assert probe.reads == 0
+
+
+@pytest.mark.asyncio
+async def test_an_absent_login_explains_a_codex_architect_never_asked_before_the_refusal_does(rig: _Rig) -> None:
+    not_found = AgentResult(
+        success=False, subtype='error', api_error_status=404,
+        output='model_not_found: The model `gpt-6.3-astra` does not exist', cost_usd=0.0,
+        duration_ms=100, turns=0,
+    )
+    shadow = rig.runner(_Architect(answer=not_found), chatgpt_login=CountingLoginProbe(present=False))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.CHATGPT_LOGIN_ABSENT
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_pool_ends_a_codex_architect_on_the_cap_whatever_its_login(rig: _Rig) -> None:
+    capped = AllAccountsCappedException(3, 12.0, 'Architect eval probe')
+    shadow = rig.runner(_Architect(raises=capped), chatgpt_login=CountingLoginProbe(present=False))
+    request = _codex_request(rig)
+    worktree = await shadow.prepare(request)
+
+    outcome = await shadow.run(request, worktree)
+
+    assert outcome.end is RunEnd.USAGE_CAP
 
 
 @pytest.mark.asyncio

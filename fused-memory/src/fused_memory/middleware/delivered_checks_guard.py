@@ -12,8 +12,8 @@ from __future__ import annotations
 from typing import Any
 
 from pydantic import ValidationError
-from shared.capability_manifest import DeliveredCheckMeta
 from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
+from shared.delivered_check import DeliveredCheckMeta
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 

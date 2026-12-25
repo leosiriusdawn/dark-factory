@@ -33,7 +33,6 @@ from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from shared.routing_split import split_bucket
 
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY
 from fused_memory.middleware.curator_complexity_hint import with_complexity_hint
 from fused_memory.middleware.curator_types import CandidateTask, CuratorDecision
@@ -43,6 +42,7 @@ from fused_memory.middleware.task_curator import (
     CURATOR_OUTPUT_SCHEMA,
     TaskCurator,
 )
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 PROJECT_ID = 'p'
 CURATION_ROOT = '/x'

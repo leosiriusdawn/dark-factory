@@ -754,8 +754,8 @@ def test_an_escalation_record_without_a_usable_field_is_an_escalation_failure(pr
     if value is not _ABSENT:
         reshaped[field] = value
 
-    def escalation(called: str, args: Mapping[str, object]) -> Mapping[str, object]:
-        return {'result': [reshaped]} if called == tool else stub.escalation(called, args)
+    def escalation(called: str, args: Mapping[str, object]) -> object:
+        return [reshaped] if called == tool else stub.escalation(called, args)
 
     ports = Ports(project_root, tasks_db_path(project_root), stub.fused_memory, escalation)
     with pytest.raises(SweepFailure) as excinfo:
@@ -763,6 +763,29 @@ def test_an_escalation_record_without_a_usable_field_is_an_escalation_failure(pr
 
     assert excinfo.value.stage is FailureStage.ESCALATION
     assert tool in excinfo.value.detail and f'`{field}`' in excinfo.value.detail
+    assert stub.tool_calls('escalate_info') == stub.tool_calls('submit_task') == []
+
+
+@pytest.mark.parametrize('tool', ['get_pending_escalations', 'get_task_escalations'])
+@pytest.mark.parametrize(
+    'answer',
+    [
+        pytest.param({'error': 'refused', 'error_type': 'ProjectRootMismatch'}, id='server-refusal'),
+        pytest.param({'result': []}, id='pre-6722-wrapper'),
+    ],
+)
+def test_a_list_read_answered_by_a_mapping_is_an_escalation_failure(project_root, seed, tool, answer):
+    stub = StubMcp(seed([{'id': 2733, 'status': 'done'}]))
+
+    def escalation(called: str, args: Mapping[str, object]) -> object:
+        return answer if called == tool else stub.escalation(called, args)
+
+    ports = Ports(project_root, tasks_db_path(project_root), stub.fused_memory, escalation)
+    with pytest.raises(SweepFailure) as excinfo:
+        sweep_once(INLINE_2733, ports)
+
+    assert excinfo.value.stage is FailureStage.ESCALATION
+    assert tool in excinfo.value.detail
     assert stub.tool_calls('escalate_info') == stub.tool_calls('submit_task') == []
 
 
@@ -1403,14 +1426,14 @@ def test_build_ports_reach_fused_memory_at_its_base_and_escalation_at_its_endpoi
     endpoint form escalation_url() returns, with or without a trailing slash."""
     with (
         StubMcpServer(stateful=False, payload={'tasks': []}) as fused_memory,
-        StubMcpServer(stateful=True, payload={'result': []}) as escalation,
+        StubMcpServer(stateful=True, tools=lambda name, arguments: []) as escalation,
     ):
         ports = build_ports(
             tmp_path, fused_memory_url=fused_memory.url, escalation_mcp_url=f'{escalation.url}{endpoint_suffix}'
         )
 
         assert ports.fused_memory('get_tasks', {'project_root': '/r'}) == {'tasks': []}
-        assert ports.escalation('get_pending_escalations', {'compact': True}) == {'result': []}
+        assert ports.escalation('get_pending_escalations', {'compact': True}) == []
 
     assert _served_tool_calls(fused_memory) == [('get_tasks', {'project_root': '/r'})]
     assert _served_tool_calls(escalation) == [('get_pending_escalations', {'compact': True})]

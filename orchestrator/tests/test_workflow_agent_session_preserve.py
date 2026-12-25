@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _orch_helpers import wait_responsive
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
@@ -129,7 +130,7 @@ async def _make_workflow(config, git_ops, task_assignment, resume_session_id=Non
 
 async def _invoke(workflow: TaskWorkflow, cwd: Path) -> AgentResult:
     """The one place this file drives the private ``TaskWorkflow._invoke``."""
-    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 def _last_invoked_session(workflow: TaskWorkflow) -> str | None:
@@ -183,7 +184,7 @@ class TestSidecarV2Wiring:
             await _invoke(workflow, cwd)
 
         assert seen['task_id'] == str(workflow.task_id)
-        assert seen['schema_version'] == 2
+        assert seen['schema_version'] == 3
         assert seen['resume_count'] == 0
 
     async def test_invoke_increments_resume_count_on_adopted_resume(
@@ -291,7 +292,7 @@ class TestPreserveOnCancellation:
         assert session is not None
         assert session.session_id == started[0]
         assert session.task_id == str(workflow.task_id)
-        assert session.schema_version == 2
+        assert session.schema_version == 3
 
         # Exactly one structured preserve fact, with its fields at the decision
         # point (task_id / session_id / role in extra).

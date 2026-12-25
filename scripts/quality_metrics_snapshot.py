@@ -61,23 +61,13 @@ class _FileImports:
     statements: tuple[source_measures.ImportStatement, ...]
 
 
-def _from_base(importer: str, is_package: bool, level: int, module: str | None) -> str | None:
-    """The absolute module a relative import names; None above the top package."""
-    package = importer.split('.') if is_package else importer.split('.')[:-1]
-    keep = len(package) - (level - 1)
-    if keep <= 0:
-        return None
-    base = '.'.join(package[:keep])
-    return f'{base}.{module}' if module else base
-
-
 def _from_module(node: ast.ImportFrom, source: _FileImports) -> str | None:
     """The absolute module *node* imports from; a tests file's relative imports never resolve."""
     if node.level == 0:
         return node.module
     if source.module is None:
         return None
-    return _from_base(source.module, source.is_package, node.level, node.module)
+    return source_measures.absolute_import_from(node, source.module, is_package=source.is_package)
 
 
 def _from_targets(node: ast.ImportFrom, resolved: str | None, known: frozenset[str]) -> list[str]:

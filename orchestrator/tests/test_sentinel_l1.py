@@ -177,6 +177,42 @@ def test_a_sentinel_without_gc_facts_files_none(queue):
     assert record.task_meta_gc_failure is None
 
 
+def test_a_sentinel_target_is_refused_at_construction():
+    with pytest.raises(ValueError, match='__scheduler__'):
+        SentinelL1(
+            sentinel='__progress_stall__42',
+            category='workflow_progress_stalled',
+            summary='no progress',
+            detail='The task makes no progress.',
+            suggested_action='none',
+            target_task_id='__scheduler__',
+        )
+
+
+def test_the_target_task_persists_on_the_filed_record(tmp_path):
+    esc_dir = tmp_path / 'esc'
+    l1 = SentinelL1(
+        sentinel='__progress_stall__42',
+        category='workflow_progress_stalled',
+        summary='no progress',
+        detail='The task makes no progress.',
+        suggested_action='none',
+        target_task_id='42',
+    )
+
+    file_sentinel_l1(EscalationQueue(esc_dir), l1)
+
+    [record] = EscalationQueue(esc_dir).get_by_task('__progress_stall__42', status='pending')
+    assert record.target_task_id == '42'
+
+
+def test_a_sentinel_without_a_target_files_none(queue):
+    file_sentinel_l1(queue, _l1('__s__'))
+
+    [record] = queue.get_by_task('__s__', status='pending')
+    assert record.target_task_id is None
+
+
 class TestAnotherFilingRole:
     ROLE = 'orchestrator-x'
     EVIDENCE: EvidenceEntry = {

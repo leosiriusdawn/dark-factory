@@ -7,9 +7,10 @@
 // Babel compile once, so render tests share as few files as possible: this
 // one, jsx_render_quality.test.mjs for the quality dashboard's seams,
 // jsx_render_memory.test.mjs for MemoryTab's, jsx_render_overview.test.mjs
-// for the Overview's Host load card, and jsx_render_task_deps.test.mjs for the
-// dependency chips' seam. The window/act/fetch plumbing they use is
-// _render_helpers.mjs.
+// for the Overview's Host load card, jsx_render_task_deps.test.mjs for the
+// dependency chips' seam, jsx_render_escalations.test.mjs for the
+// Escalations sidebar's, and jsx_render_merge.test.mjs for MergeTab's. The
+// window/act/fetch plumbing they use is _render_helpers.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -17,38 +18,34 @@ import { caughtFrom } from './_caught.mjs';
 import {
   NOTICE_SELECTOR,
   UNIT_NOTICE_TESTID,
-  allowAsyncAct,
   assertReportsOnlyContainedThrows,
   assertSiblingRenders,
   click,
   failureNotices,
+  fillStorageToQuota,
   graphNode,
   listFlat,
+  moduleLocksSection,
   mountInsideBoundary,
   noticeLines,
   openContainingWindow,
   openTab,
   openWindow,
   orchTaskRow,
-  settle,
-  stubFetch,
+  panelTitled,
+  spansDescribedBy,
+  statTile,
+  storedKeys,
+  styledColor,
   taskDetailOf,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
   escalationAnalytics,
-  escalationRow,
-  escalationsPayload,
-  memoryEvalCard,
-  memoryEvalEscalation,
-  memoryEvalMetric,
-  memoryEvalVerdict,
-  memoryEvalsPayload,
-  mergeActiveRow,
-  mergeQueueBlock,
-  mergeRecentRow,
+  memoryStatus,
   openEscalationItem,
   orchestratorRow,
   performanceEntry,
@@ -57,7 +54,6 @@ import {
   schedulerLockRow,
   schedulerModule,
   schedulerSnapshot,
-  servingEndpoint,
   taskCensus,
   taskRow,
   tasksSnapshotEntry,
@@ -66,15 +62,6 @@ import {
 
 const PROJECT = 'p';
 const TAB_PROPS = { projectFilter: [], search: '' };
-
-function spansDescribedBy(root, descriptor) {
-  return [...root.querySelectorAll('span')].filter(
-    span =>
-      span.title === descriptor.title &&
-      span.textContent === descriptor.label &&
-      descriptor.cls.split(' ').every(cls => span.classList.contains(cls)),
-  );
-}
 
 // ── Decision 1: the stranded badge (task_row_cells.js::strandBadgeState) ──
 
@@ -208,14 +195,6 @@ function mountBurnView(harness, show) {
   const { container } = harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS);
   show(harness.window, container);
   return statusMixPanel(container);
-}
-
-// A colour as the window's CSSOM serialises a style value: oklch(0.80 ...)
-// reads back as oklch(0.8 ...).
-function styledColor(window, color) {
-  const probe = window.document.createElement('span');
-  probe.style.background = color;
-  return probe.style.background;
 }
 
 function filledPathColors(panel) {
@@ -441,14 +420,6 @@ function pinningItems(pins) {
   ];
 }
 
-function statTile(container, label) {
-  const tiles = [...container.querySelectorAll('.kpi')].filter(
-    tile => tile.querySelector('.lbl')?.firstChild?.textContent === label,
-  );
-  assert.equal(tiles.length, 1, `expected exactly one "${label}" StatTile`);
-  return tiles[0];
-}
-
 for (const { pinned, pins } of PINNING_TILE_FIXTURES) {
   test(`tab_escalations.jsx::EscalationsTab pinning tile renders pinningSummary's count and ${pinned}`, t => {
     const harness = openWindow(t);
@@ -470,258 +441,6 @@ for (const { pinned, pins } of PINNING_TILE_FIXTURES) {
       hint.endsWith(` ${pinnedTaskCount} ${noun}`),
       `the hint "${hint}" must count pinningSummary().pinnedTaskCount = ${pinnedTaskCount} ${noun}`,
     );
-  });
-}
-
-// ── The throughput panel's trailing window (merge_queue.js::landingRateCaption) ──
-// The panel names the trailing window the server counted each point over; a
-// rate that names none names no window.
-
-for (const trailingMinutes of [1440, 10080, null]) {
-  test(`tabs.jsx::MergeTab titles its throughput panel with landingRateCaption for trailing_minutes ${trailingMinutes}`, t => {
-    const harness = openWindow(t);
-    const block = mergeQueueBlock({ bucketMinutes: 60, trailingMinutes });
-    seedDashboardData(harness.window, {
-      MERGE_QUEUE: { [PROJECT]: block },
-      __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MERGE_QUEUE']),
-    });
-    const { container } = harness.mount(harness.window.DF_TABS.MergeTab, { projectFilter: [] });
-
-    const titles = [...container.querySelectorAll('.panel-head > .title')]
-      .map(title => title.textContent)
-      .filter(text => text.startsWith('Throughput'));
-    const caption = harness.window.DF_MERGE_QUEUE.landingRateCaption(block.landing_rate.value);
-    assert.deepEqual(titles, [`Throughput · ${caption}`]);
-  });
-}
-
-// ── An unread runs.db (merge_queue.js::attemptsOver, worstP95Over, projectAttempts) ──
-// A project whose runs.db could not be read renders every runs.db reading as
-// unknown: no measured-looking 0, and no chart drawn over nothing.
-
-function mountMergeTab(t, block) {
-  const harness = openWindow(t);
-  seedDashboardData(harness.window, {
-    MERGE_QUEUE: { [PROJECT]: block },
-    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MERGE_QUEUE']),
-  });
-  const { container } = harness.mount(harness.window.DF_TABS.MergeTab, { projectFilter: [] });
-  return { harness, container };
-}
-
-function panelTitled(container, prefix) {
-  const titles = [...container.querySelectorAll('.panel-head > .title')].filter(title => title.textContent.startsWith(prefix));
-  assert.equal(titles.length, 1, `expected exactly one panel titled "${prefix}…"`);
-  return titles[0].closest('.panel');
-}
-
-test('tabs.jsx::MergeTab renders an unread runs.db as unknown, never as measured zeros', t => {
-  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, unread: true }));
-  const DF = harness.window.DF_DATA;
-  const { attemptsOver, worstP95Over, projectAttempts } = harness.window.DF_MERGE_QUEUE;
-  const { datumView, EM_DASH } = harness.window.DF_DATUM;
-
-  const merges = datumView(attemptsOver(DF, null)).text;
-  assert.equal(merges, EM_DASH);
-  assert.equal(statTile(container, 'Merges (window)').querySelector('.val').textContent, merges);
-  const worst = datumView(worstP95Over(DF, null)).text;
-  assert.equal(worst, EM_DASH);
-  assert.equal(statTile(container, 'p95 latency · worst project').querySelector('.val').textContent, worst);
-
-  const pips = [...container.querySelectorAll('.pip')].map(pip => pip.textContent);
-  assert.ok(pips.includes(`${datumView(projectAttempts(DF, PROJECT)).text} attempts`), JSON.stringify(pips));
-  assert.ok(!pips.some(text => text.startsWith('0 attempts')), `an unread project reads a measured 0: ${JSON.stringify(pips)}`);
-  for (const prefix of ['Outcomes', 'Throughput']) {
-    assert.equal(panelTitled(container, prefix).querySelector('svg'), null, `${prefix} draws a chart over an unread window`);
-  }
-});
-
-test('tabs.jsx::MergeTab counts a measured window\'s attempts with attemptCount', t => {
-  const block = mergeQueueBlock({ bucketMinutes: 60, outcomes: { done: 3, conflict: 2 } });
-  const { harness, container } = mountMergeTab(t, block);
-
-  const count = harness.window.DF_MERGE_QUEUE.attemptCount(block.attempts.value);
-  assert.equal(count, 5);
-  assert.equal(statTile(container, 'Merges (window)').querySelector('.val').textContent, String(count));
-  for (const prefix of ['Outcomes', 'Throughput']) {
-    assert.notEqual(panelTitled(container, prefix).querySelector('svg'), null, `${prefix} draws no chart over a measured window`);
-  }
-});
-
-// ── The headline totals over several projects (merge_queue.js::totalHint) ──
-// A present-but-unread project makes a total a '≥' over the readable ones,
-// and the tile's hint names it; a project with no runs.db file is outside the
-// runs.db totals, so it is named nowhere. Its own pips still read unknown.
-
-test('tabs.jsx::MergeTab serves a lower-bound total naming the unreadable project, and leaves a project with no runs.db out', t => {
-  const harness = openWindow(t);
-  const stoppedProbe = wireDatum(null, { as_of: null, state: 'unknown', reason: 'connect refused; no sample in the history window' });
-  seedDashboardData(harness.window, {
-    MERGE_QUEUE: {
-      [PROJECT]: mergeQueueBlock({ bucketMinutes: 60, outcomes: { done: 3 } }),
-      hive: { ...mergeQueueBlock({ bucketMinutes: 60, unread: true }), in_queue: stoppedProbe, active_spark: { labels: [], values: [] } },
-      ghost: mergeQueueBlock({ bucketMinutes: 60, noRunsDb: true }),
-    },
-    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MERGE_QUEUE']),
-  });
-  const { container } = harness.mount(harness.window.DF_TABS.MergeTab, { projectFilter: [] });
-  const DF = harness.window.DF_DATA;
-  const { attemptsOver, inQueueOver, projectAttempts, totalHint } = harness.window.DF_MERGE_QUEUE;
-  const { datumView, LOWER_BOUND_PREFIX, EM_DASH } = harness.window.DF_DATUM;
-  const hintOf = tile => tile.querySelector('.lbl > span')?.textContent ?? '';
-
-  const mergesTile = statTile(container, 'Merges (window)');
-  const merges = attemptsOver(DF, null);
-  assert.equal(mergesTile.querySelector('.val').textContent, datumView(merges).text);
-  assert.ok(datumView(merges).text.startsWith(LOWER_BOUND_PREFIX), datumView(merges).text);
-  const mergesHint = hintOf(mergesTile);
-  assert.ok(mergesHint.endsWith(totalHint(merges)), `"${mergesHint}" must end with totalHint()`);
-  assert.ok(mergesHint.includes('hive'), mergesHint);
-  assert.ok(!mergesHint.includes('ghost'), `a project with no runs.db is named: ${mergesHint}`);
-
-  const queueTile = statTile(container, 'In queue now');
-  const inQueue = inQueueOver(DF, null);
-  assert.equal(queueTile.querySelector('.val').textContent, datumView(inQueue).text);
-  assert.ok(datumView(inQueue).text.startsWith(LOWER_BOUND_PREFIX), datumView(inQueue).text);
-  assert.equal(hintOf(queueTile), ` · ${totalHint(inQueue)}`);
-
-  const pips = [...container.querySelectorAll('.pip')].map(pip => pip.textContent);
-  const hivePip = `${datumView(projectAttempts(DF, 'hive')).text} attempts`;
-  assert.equal(hivePip, `${EM_DASH} attempts`);
-  assert.ok(pips.includes(hivePip), JSON.stringify(pips));
-});
-
-function withDepthValues(block, values) {
-  return { ...block, depth: { ...block.depth, value: { ...block.depth.value, values } } };
-}
-
-function panelMeta(container, prefix) {
-  return panelTitled(container, prefix).querySelector('.panel-head > .meta').textContent;
-}
-
-// The throughput panel reads its served rate (merge_queue.js::landingRateReading):
-// a window with no landings is a measured zero, read as one and drawn as nothing.
-test('tabs.jsx::MergeTab reads a window with no landings as a measured zero and draws no chart', t => {
-  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, rates: [] }));
-
-  const meta = panelMeta(container, 'Throughput');
-  assert.ok(meta.startsWith('0/day · no landings in this window'), meta);
-  assert.equal(panelTitled(container, 'Throughput').querySelector('svg'), null);
-});
-
-test('tabs.jsx::MergeTab reads the throughput panel as the newest rate and the served window mean', t => {
-  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, rates: [2, 3], meanPerDay: 2 / 7 }));
-
-  const meta = panelMeta(container, 'Throughput');
-  assert.ok(meta.startsWith('now 3/day · mean 0.29/day'), meta);
-});
-
-test('tabs.jsx::MergeTab gives a window one attempt count, whatever the depth series sums to', t => {
-  const block = withDepthValues(mergeQueueBlock({ bucketMinutes: 60, buckets: 3, outcomes: { done: 1 } }), [1, 0, 1]);
-  const { harness, container } = mountMergeTab(t, block);
-  const count = harness.window.DF_MERGE_QUEUE.attemptCount(block.attempts.value);
-
-  const pips = [...container.querySelectorAll('.pip')].map(pip => pip.textContent);
-  assert.ok(pips.includes(`${count} attempts`), JSON.stringify(pips));
-  const outcomes = panelMeta(container, 'Outcomes');
-  assert.ok(outcomes.startsWith(`${count} merges`), outcomes);
-  assert.equal(statTile(container, 'Merges (window)').querySelector('.val').textContent, String(count));
-  const throughput = panelMeta(container, 'Throughput');
-  assert.doesNotMatch(throughput, /\battempts\b/);
-  assert.doesNotMatch(throughput, /\bmerges\b/);
-});
-
-// ── A project's Merge-tab layout: one row of number cards, then each table on its own row ──
-// jsdom lays nothing out, so the layout is read from what the browser lays it
-// out by: the cards' shared row, each card's inline flex weight, and the
-// tables' column spans in the project's 12-column grid.
-
-const panelTitleOf = panel => panel.querySelector('.panel-head > .title')?.textContent;
-
-function numberCell(card, label) {
-  const cells = [...card.querySelector('.panel-body').children].filter(cell => [...cell.children].some(line => line.textContent === label));
-  assert.equal(cells.length, 1, `expected exactly one number labelled "${label}"`);
-  return cells[0];
-}
-
-test('tabs.jsx::MergeTab sets Latency centiles, Speculative merge and Live merge metrics in one row, each card weighted by its count of numbers', t => {
-  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60 }));
-  const titles = ['Latency centiles', 'Speculative merge', 'Live merge metrics'];
-  const cards = titles.map(title => panelTitled(container, title));
-
-  const row = cards[0].parentElement;
-  assert.ok(cards.every(card => card.parentElement === row), 'the number cards must share one row');
-  assert.ok(row.classList.contains('number-cards'), 'the shared row must be a .number-cards flex row');
-  assert.ok(row.classList.contains('col-span-12'), 'the number-card row must span the whole project row');
-  assert.ok(row.parentElement.classList.contains('cols-12'), "the number-card row must sit in the project's 12-column grid");
-  assert.deepEqual([...row.children].map(panelTitleOf), titles, 'the row must hold exactly the three number cards, in order');
-  const counts = cards.map(card => card.querySelector('.panel-body').children.length);
-  assert.deepEqual(counts, [4, 3, 2]);
-  assert.deepEqual(cards.map(card => Number(card.style.flexGrow)), counts, 'each card must be weighted by its count of numbers');
-  const basisPerNumber = cards.map((card, i) => parseFloat(card.style.flexBasis) / counts[i]);
-  assert.ok(basisPerNumber[0] > 0, `each card must carry a positive flex basis: ${cards.map(card => card.style.flexBasis)}`);
-  assert.ok(basisPerNumber.every(basis => basis === basisPerNumber[0]), `each card's flex basis must be proportional to its count of numbers: ${cards.map(card => card.style.flexBasis)}`);
-});
-
-const LIVE_METRIC_ARMS = [
-  {
-    arm: 'measured',
-    metrics: { retries_per_landing: 1.5, landings_total: 4, drift_at_detection: { count: 2, last: 3 } },
-    retries: 1.5, drift: 3, hints: ['4 landings', '2 detections'], texts: ['1.50', '3'],
-  },
-  {
-    arm: 'empty',
-    metrics: {},
-    retries: undefined, drift: null, hints: ['offline', 'no conflicts'], holeTitles: ['no value in the payload', 'no drift detections'],
-  },
-];
-
-for (const { arm, metrics, retries, drift, hints, texts, holeTitles } of LIVE_METRIC_ARMS) {
-  test(`tabs.jsx::MergeTab renders Live merge metrics as compact readings with their hints, ${arm}`, t => {
-    const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, metrics }));
-    const { plainDatum, derivedDatum, datumView, EM_DASH } = harness.window.DF_DATUM;
-    const { stateKey } = servingEndpoint(harness.window.DF_DATA_LOADER, 'MERGE_QUEUE');
-    const panel = panelTitled(container, 'Live merge metrics');
-    assert.ok(panel.querySelector('.kpi') === null, 'Live merge metrics must render compact readings, not StatTiles');
-    assert.ok(panel.querySelector('.spark') === null, 'Live merge metrics must draw no empty spark slot');
-
-    const views = [
-      datumView(plainDatum(retries, stateKey), { format: n => Number(n).toFixed(2) }),
-      datumView(derivedDatum(drift, stateKey, 'no drift detections')),
-    ];
-    if (texts) assert.deepEqual(views.map(view => view.text), texts);
-    else assert.deepEqual(views.map(view => [view.text, view.title]), holeTitles.map(title => [EM_DASH, title]));
-
-    ['Retries / landing', 'Drift @ detect'].forEach((label, i) => {
-      const cell = numberCell(panel, label);
-      assert.ok(cell.textContent.includes(hints[i]), `"${label}" must show its hint "${hints[i]}": ${cell.textContent}`);
-      const reading = cell.querySelector('.mono > span');
-      assert.equal(reading.firstChild.textContent, views[i].text, `"${label}" reading`);
-      assert.equal(reading.title, views[i].title ?? '', `"${label}" reading's title`);
-    });
-  });
-}
-
-for (const queued of [true, false]) {
-  test(`tabs.jsx::MergeTab gives Currently queued and Recent merges each a full row${queued ? ', queued first' : ', with nothing queued'}`, t => {
-    const block = mergeQueueBlock({ bucketMinutes: 60, active: queued ? [mergeActiveRow()] : [], recent: [mergeRecentRow({ taskId: '2' })] });
-    const { harness, container } = mountMergeTab(t, block);
-    const recent = panelTitled(container, 'Recent merges');
-    const grid = recent.parentElement;
-    assert.ok(grid.classList.contains('cols-12'), "Recent merges must sit in the project's 12-column grid");
-    assert.ok(recent.classList.contains('col-span-12'), 'Recent merges must span the whole row');
-    assert.equal(recent.querySelectorAll('tbody tr').length, 1, 'Recent merges must render its one fixture row');
-
-    if (queued) {
-      const queuedPanel = panelTitled(container, 'Currently queued');
-      assert.ok(queuedPanel.parentElement === grid, "Currently queued must sit in the project's 12-column grid");
-      assert.ok(queuedPanel.classList.contains('col-span-12'), 'Currently queued must span the whole row');
-      assert.ok(queuedPanel.compareDocumentPosition(recent) & harness.window.Node.DOCUMENT_POSITION_FOLLOWING, 'Currently queued must come before Recent merges');
-      assert.equal(queuedPanel.querySelectorAll('tbody tr').length, 1, 'Currently queued must render its one fixture row');
-    } else {
-      const titles = [...container.querySelectorAll('.panel-head > .title')].map(title => title.textContent);
-      assert.ok(!titles.some(text => text.startsWith('Currently queued')), `nothing is queued, yet: ${JSON.stringify(titles)}`);
-    }
   });
 }
 
@@ -1061,239 +780,11 @@ test("app.jsx leaves a full-page notice naming the error when App's own body thr
   assertReportsOnlyContainedThrows(page.consoleErrors);
 });
 
-// ── Decision 7: the sidebar's check-owner section (escalation_check_owner.js::checkOwnerPanel) ──
-// A dependency_capability record names two tasks: its own task_id is the
-// blocked dependent, and delivered_check_owner.task_id is the owner whose
-// declaration sites are edited. The fixture ids differ, so a swap is caught.
-
-const CHECK_OWNER_TASK = '7514';
-const CHECK_DEPENDENT_TASK = '7600';
-const CHECK_SIDECAR_PATH = 'plans/x.capabilities.yaml';
-
-function checkOwnerRow(deliveredCheckOwner) {
-  return escalationRow({
-    id: `esc-${CHECK_DEPENDENT_TASK}-1`,
-    taskId: CHECK_DEPENDENT_TASK,
-    summary: 'delivered check graph-index-provisioned fails on main',
-    project: PROJECT,
-    deliveredCheckOwner,
-  });
-}
-
-function declaredCheckOwner(sidecar) {
-  return { task_id: CHECK_OWNER_TASK, check_name: 'graph-index-provisioned', sidecar };
-}
-
-function shownTaskId(window, id) {
-  return `T-${window.DF_SHELL.taskId(id)}`;
-}
-
-// Land `row` as the only escalation, open the tab, click the row, and return
-// the sidebar it opens.
-function openSidebar(harness, row) {
-  const { window } = harness;
-  seedDashboardData(window, {
-    ESCALATIONS: escalationsPayload([{ project: PROJECT, rows: [row] }]),
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['ESCALATIONS']),
-  });
-  const { container } = harness.mount(window.DF_TABS.EscalationsTab, { projectFilter: [] });
-  const tableRow = [...container.querySelectorAll('tbody tr')].find(
-    tr => tr.querySelector('td')?.textContent === shownTaskId(window, row.task_id),
-  );
-  assert.ok(tableRow, "the escalation's row did not render, so its sidebar cannot be opened");
-  click(window, tableRow);
-  const dialog = container.querySelector('[role="dialog"]');
-  assert.ok(dialog, 'clicking the row opened no sidebar');
-  return dialog;
-}
-
-function oneByTestId(root, testId) {
-  const found = root.querySelectorAll(`[data-testid="${testId}"]`);
-  assert.equal(found.length, 1, `expected exactly one [data-testid="${testId}"], found ${found.length}`);
-  return found[0];
-}
-
-test("tab_escalations.jsx::EscalationSidebar renders checkOwnerPanel's owner, check, declaration sites and dependent", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({ path: CHECK_SIDECAR_PATH, on_main: 'declares' }));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  const owner = shownTaskId(harness.window, panel.ownerTaskId);
-  const dependent = shownTaskId(harness.window, panel.dependentTaskId);
-  assert.notEqual(owner, dependent, 'the fixture must make the owner and the dependent differ');
-  const section = oneByTestId(dialog, 'esc-check-owner');
-
-  const ownerLine = oneByTestId(section, 'esc-check-owner-owner').textContent;
-  assert.ok(ownerLine.includes(owner) && ownerLine.includes(panel.checkName), ownerLine);
-  assert.ok(!ownerLine.includes(dependent), `the owner line names the dependent: ${ownerLine}`);
-
-  const metadataSite = oneByTestId(section, 'esc-check-owner-metadata').textContent;
-  assert.ok(metadataSite.includes(owner) && metadataSite.includes(panel.checkName), metadataSite);
-
-  const sidecarSite = oneByTestId(section, 'esc-check-owner-sidecar').textContent;
-  assert.ok(sidecarSite.includes(panel.sidecarPath) && sidecarSite.includes(panel.sidecarCaption), sidecarSite);
-
-  const dependentLine = oneByTestId(section, 'esc-check-owner-dependent').textContent;
-  assert.ok(dependentLine.includes(dependent), dependentLine);
-  assert.ok(!dependentLine.includes(owner), `the dependent line names the owner: ${dependentLine}`);
-});
-
-test("tab_escalations.jsx::EscalationSidebar tones an unverified sidecar's caption with checkOwnerPanel's tone", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({ path: CHECK_SIDECAR_PATH, on_main: 'unverified' }));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  assert.ok(panel.sidecarTone, 'the fixture must be a toned sidecar state');
-  const captions = [...oneByTestId(dialog, 'esc-check-owner-sidecar').querySelectorAll('span')].filter(
-    span => span.textContent === panel.sidecarCaption,
-  );
-  assert.equal(captions.length, 1, 'the sidecar site must render its caption in exactly one span');
-  assert.ok(captions[0].classList.contains(panel.sidecarTone), captions[0].className);
-});
-
-test("tab_escalations.jsx::EscalationSidebar renders checkOwnerPanel's no-sidecar caption and no sidecar path", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner(null));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  assert.equal(panel.sidecarPath, null);
-  const sidecarSite = oneByTestId(dialog, 'esc-check-owner-sidecar');
-  assert.ok(sidecarSite.textContent.includes(panel.sidecarCaption), sidecarSite.textContent);
-  assert.equal(sidecarSite.querySelector('.mono'), null, 'a site with no sidecar renders no sidecar path');
-  assert.ok(!dialog.textContent.includes(CHECK_SIDECAR_PATH), 'the sidebar names a sidecar path it was not given');
-  oneByTestId(dialog, 'esc-check-owner-owner');
-});
-
-test("tab_escalations.jsx::EscalationSidebar renders a sidecar with no path or on_main as a sidecar, in checkOwnerPanel's words", t => {
-  const harness = openWindow(t);
-  const row = checkOwnerRow(declaredCheckOwner({}));
-  const dialog = openSidebar(harness, row);
-
-  const panel = harness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(row);
-  const sidecarSite = oneByTestId(dialog, 'esc-check-owner-sidecar');
-  assert.equal(sidecarSite.querySelector('.mono')?.textContent, panel.sidecarPath, 'a pathless sidecar must keep its path slot');
-  assert.ok(sidecarSite.textContent.includes(panel.sidecarCaption), sidecarSite.textContent);
-  assert.ok(!dialog.textContent.includes('undefined'), dialog.textContent);
-});
-
-test('tab_escalations.jsx::EscalationSidebar renders no check-owner section without an owner, the same for an absent key as for null', t => {
-  const absentHarness = openWindow(t);
-  const absent = checkOwnerRow(undefined);
-  assert.equal('delivered_check_owner' in absent, false, 'the fixture must make absence real, not undefined-valued');
-  const absentDialog = openSidebar(absentHarness, absent);
-  assert.equal(absentHarness.window.DF_ESCALATION_CHECK_OWNER.checkOwnerPanel(absent), null);
-  assert.equal(absentDialog.querySelector('[data-testid="esc-check-owner"]'), null);
-
-  const nullHarness = openWindow(t);
-  const nullDialog = openSidebar(nullHarness, checkOwnerRow(null));
-
-  assert.equal(nullDialog.innerHTML, absentDialog.innerHTML);
-});
-
-// ── The sidebar's linked-task description (data.js::ON_DEMAND_KEYS.taskProse) ──
-// Task rows carry no prose, so the drawer reads the linked task's description
-// through the on-demand read the Task Detail pane uses, addressed by the uid
-// active_tasks.task_uid builds: `<project>/T-<id>`.
-
-const PROSE_TASK = '7700';
-const PROSE_URL_PREFIX = '/api/v2/dashboard/task/';
-
-function linkedTaskRow(task) {
-  return escalationRow({ id: `esc-${PROSE_TASK}-1`, taskId: PROSE_TASK, summary: 'needs a ruling', project: PROJECT, task });
-}
-
-// Answers the taskProse url for `uid` with `response`, a fetch Response or a
-// promise of one. Returns every url asked for.
-function stubProseFetch(window, uid, response) {
-  return stubFetch(window, { [window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.url(uid)]: response });
-}
-
-function proseResponse(window, uid, prose) {
-  const { key } = window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse;
-  return { ok: true, status: 200, json: async () => ({ [key(uid)]: prose }) };
-}
-
-const PROSE_UNAVAILABLE = 'The description of this task could not be fetched.';
-
-test("tab_escalations.jsx::EscalationSidebar renders the linked task's description from the taskProse on-demand read", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  const asked = stubProseFetch(window, uid, proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  const row = linkedTaskRow(undefined);
-  assert.equal('description' in row.task.value, false, 'the card itself must carry no description');
-
-  const dialog = openSidebar(harness, row);
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes('why it exists'), dialog.textContent);
-  assert.deepEqual(
-    asked.filter(url => url.startsWith(PROSE_URL_PREFIX)),
-    [window.DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.url(uid)],
-  );
-});
-
-test('tab_escalations.jsx::EscalationSidebar requests no taskProse for a card that is a hole', async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  const asked = stubProseFetch(window, uid, proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  const row = linkedTaskRow(wireDatum(null, { state: 'unknown', reason: 'the task could not be read' }));
-
-  const dialog = openSidebar(harness, row);
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes('the task could not be read'), dialog.textContent);
-  assert.deepEqual(asked.filter(url => url.startsWith(PROSE_URL_PREFIX)), []);
-});
-
-test("tab_escalations.jsx::EscalationSidebar shows loading… until the linked task's taskProse read answers", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  let answer;
-  stubProseFetch(window, uid, new Promise(resolve => { answer = resolve; }));
-
-  const dialog = openSidebar(harness, linkedTaskRow(undefined));
-  await settle(window);
-  assert.ok(dialog.textContent.includes('loading…'), dialog.textContent);
-
-  answer(proseResponse(window, uid, { description: 'why it exists', details: '' }));
-  await settle(window);
-  assert.ok(dialog.textContent.includes('why it exists'), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
-});
-
-test("tab_escalations.jsx::EscalationSidebar says the linked task's description could not be fetched when its taskProse read fails", async t => {
-  const harness = openWindow(t);
-  const { window } = harness;
-  allowAsyncAct(window);
-  const uid = `${PROJECT}/T-${PROSE_TASK}`;
-  stubProseFetch(window, uid, { ok: false, status: 503, json: async () => ({}) });
-
-  const dialog = openSidebar(harness, linkedTaskRow(undefined));
-  await settle(window);
-
-  assert.ok(dialog.textContent.includes(PROSE_UNAVAILABLE), dialog.textContent);
-  assert.equal(dialog.textContent.includes('loading…'), false, dialog.textContent);
-});
-
 // ── Decision 8: the Tasks tab's preferences go through persisted_state.js ──
 // A key exists only while its value differs from its default, and a write the
 // browser refuses is reported on console.warn rather than swallowed.
 
 const TASKS_PREFERENCE_KEYS = ['df.tasksOpen', 'df.tasksGroupByPrd', 'df.tasks.views'];
-
-function storedKeys(window) {
-  const { localStorage } = window;
-  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
-}
 
 function viewButton(window, container, key) {
   const { label } = window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.find(view => view.key === key);
@@ -1309,26 +800,6 @@ function mountTasks(harness) {
   const handle = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
   assert.ok(graphNode(handle.container, task), 'the seeded task never reached the graph');
   return handle;
-}
-
-// Fills storage until jsdom's own quota refuses a single character more, and
-// returns the error that refusal threw.
-function fillStorageToQuota(storage) {
-  let refusal = null;
-  let written = 0;
-  for (let size = 1 << 20; size >= 1; size >>= 1) {
-    const chunk = 'x'.repeat(size);
-    for (;;) {
-      try {
-        storage.setItem(`fill.${written}`, chunk);
-        written += 1;
-      } catch (error) {
-        refusal = error;
-        break;
-      }
-    }
-  }
-  return refusal;
 }
 
 test('tab_tasks.jsx::TasksTab stores none of its preferences while each is at its default', t => {
@@ -1538,13 +1009,6 @@ function seedTaskWithScheduler(window, task, scheduler) {
   seedDashboardData(window, { SCHEDULER: scheduler, __receipt: receiptsFor(window.DF_DATA_LOADER, ['SCHEDULER']) });
 }
 
-// The "Module locks" label and the element it heads, or null when the pane
-// draws no such section.
-function moduleLocksSection(detail) {
-  const label = [...detail.querySelectorAll('.section-lbl')].find(lbl => lbl.textContent.startsWith('Module locks'));
-  return label ? { label, body: label.nextElementSibling } : null;
-}
-
 // What the section is asked to draw, as the helpers it calls answer it.
 function expectedLocksCell(window, task) {
   const D = window.DF_DATA;
@@ -1621,6 +1085,11 @@ test('tab_tasks.jsx::TaskDetail draws each lock chip in the class lockChipStateF
 
 // An inline classifier answers as lockChipStateFor does until the two drift, so
 // the public seam is swapped for a sentinel: a chip it did not classify shows.
+// The swap happens after the build, so it reaches ModuleLocksSection only
+// because the section reads window.DF_SCHED_UTILS at render time. If
+// tab_tasks.jsx bound lockChipStateFor when it loads, that hoist would defeat
+// the swap, not the classifier, and this case would fail without any
+// classifier having been bypassed.
 test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCHED_UTILS.lockChipStateFor, with no classifier of its own', t => {
   const harness = openWindow(t);
   const { window } = harness;
@@ -1637,7 +1106,8 @@ test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCH
   assert.equal(chips.length, lockSet.length, 'the section must draw one chip per locked path');
   for (const chip of chips) {
     assert.deepEqual([...chip.classList].filter(cls => cls.startsWith('lock-')), ['lock-probe'],
-      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor`);
+      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor, or the section ` +
+      'binds lockChipStateFor at load, so the post-build swap could not reach it');
   }
 });
 
@@ -1754,219 +1224,6 @@ test('tabs.jsx::LocksCell draws a key held against the task before a key shared 
   assert.deepEqual(chipPaths, [full.path, shared.path], 'the key held against the task must draw first');
 });
 
-// ── The memory-eval section (tab_memory_evals.jsx::MemoryEvalsSection) ──
-
-const MEMORY_EVAL_ID = 'e1-retrieval-health';
-const TRIPWIRE = 'topic-canonical-present';
-
-// The section mounted over `payload`, with every onNavigate call recorded.
-function mountMemoryEvals(t, payload) {
-  const harness = openWindow(t);
-  const { window } = harness;
-  seedDashboardData(window, {
-    MEMORY_EVALS: payload,
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_EVALS']),
-  });
-  const navigations = [];
-  const { container } = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, {
-    onNavigate: (...args) => navigations.push(args),
-  });
-  return { window, container, navigations };
-}
-
-const STORM_NOTE = 'link suppressed — storm aggregate';
-
-const ownVerdicts = metric => metric.verdicts.filter(verdict => verdict.item == null);
-const itemVerdicts = metric => metric.verdicts.filter(verdict => verdict.item != null);
-
-// The rendered table rows in payload order: per metric, one row holding the
-// verdicts that judge the metric as a whole, then one row per item verdict.
-function metricRowElements(container, metrics) {
-  const trs = [...container.querySelectorAll('tbody tr')];
-  const expected = metrics.flatMap(metric => [
-    { metric, item: null, verdicts: ownVerdicts(metric) },
-    ...itemVerdicts(metric).map(verdict => ({ metric, item: verdict.item, verdicts: [verdict] })),
-  ]);
-  assert.equal(trs.length, expected.length, 'each metric must render one row plus one row per item verdict');
-  return expected.map((row, i) => ({ ...row, tr: trs[i] }));
-}
-
-function escalationLinks(root) {
-  return [...root.querySelectorAll('[data-testid="memory-eval-escalation-link"]')];
-}
-
-function occurrences(text, needle) {
-  return text.split(needle).length - 1;
-}
-
-// The one span in `tr` that renders verdictBadge(verdict): its words, its
-// classes, and the evaluator's verdict_detail as its title.
-function renderedBadge(window, tr, verdict) {
-  const badge = window.DF_MEMORY_EVALS_FMT.verdictBadge(verdict);
-  const spans = spansDescribedBy(tr, { ...badge, title: verdict.verdict_detail || '' });
-  assert.equal(spans.length, 1, `${verdict.item ?? 'item-less'}: expected one span reading "${badge.label}"`);
-  return spans[0];
-}
-
-// What every rendered row must show of its own verdicts, and nothing more: each
-// verdict's badge, a link only for a linked verdict, the storm note only on a
-// storm_collapsed one, the fingerprint only where the entry carries one, and a
-// trend chart in the metric's own row alone.
-function assertRendersItsVerdicts(window, row) {
-  const { metric, item, verdicts, tr } = row;
-  const where = `${metric.metric_id} ${item ?? '(metric row)'}`;
-  for (const verdict of verdicts) renderedBadge(window, tr, verdict);
-
-  const linked = verdicts.filter(verdict => verdict.escalation);
-  const links = escalationLinks(tr);
-  assert.equal(links.length, linked.length, `${where} renders ${links.length} escalation links`);
-  linked.forEach((verdict, i) => assert.ok(links[i].textContent.includes(verdict.escalation.id), links[i].textContent));
-
-  assert.equal(
-    occurrences(tr.textContent, STORM_NOTE),
-    verdicts.filter(verdict => verdict.parity === 'storm_collapsed').length,
-    `${where}: the storm-suppression note and the storm_collapsed verdicts disagree`,
-  );
-
-  for (const verdict of verdicts) {
-    if (verdict.fingerprint) assert.ok(tr.textContent.includes(`fp ${verdict.fingerprint}`), `${where}: no fp line`);
-  }
-  if (verdicts.every(verdict => !verdict.fingerprint)) {
-    assert.ok(!tr.textContent.includes('fp '), `${where} renders an fp line for no fingerprint: ${tr.textContent}`);
-  }
-
-  const charts = tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length;
-  assert.equal(charts, item === null ? 1 : 0, `${where} renders ${charts} trend charts`);
-}
-
-// Each item row names its own item and no other; the metric's own row names none.
-function assertItemsNamed(rows) {
-  const items = rows.map(row => row.item).filter(item => item !== null);
-  for (const row of rows) {
-    const firstCell = row.tr.querySelector('td').textContent;
-    if (row.item === null) assert.ok(firstCell.includes(row.metric.metric_id), firstCell);
-    else assert.ok(firstCell.includes(`item ${row.item}`), `the item is not named in its row: ${firstCell}`);
-    for (const other of items) {
-      assert.equal(row.tr.textContent.includes(other), other === row.item, `the ${row.item ?? 'metric'} row and ${other} disagree`);
-    }
-  }
-}
-
-test("tab_memory_evals.jsx::MemoryEvalsSection renders each parity state in verdictBadge's words and links only open escalations", t => {
-  const alarmed = memoryEvalEscalation('esc-alarmed');
-  const recovered = memoryEvalEscalation('esc-recovered');
-  const metrics = [
-    memoryEvalMetric({
-      limit_ref: 'alpha=0.002777777777777778',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'alarm', verdict_detail: '12/30 against a pooled baseline of 72/90 over 3 run(s).',
-        fingerprint: alarmed.dedupe_fingerprint, escalation: alarmed, parity: 'alarmed_open',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: 'dangling-pointers', kind: 'count', rule_kind: 'count',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'no_alarm', fingerprint: recovered.dedupe_fingerprint, escalation: recovered, parity: 'recovered_open',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: 'superseded-above-successor', kind: 'count', rule_kind: 'count',
-      verdicts: [memoryEvalVerdict({ verdict: 'insufficient_data', fingerprint: 'fp-insufficient', parity: 'insufficient_data' })],
-    }),
-    memoryEvalMetric({
-      metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire',
-      verdicts: [{ item: 't-recon-watcher-triage', verdict: 'grandfathered', parity: 'grandfathered', escalation: null }],
-    }),
-  ];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] });
-  const { window, container, navigations } = mountMemoryEvals(t, payload);
-
-  const rows = metricRowElements(container, metrics);
-  for (const row of rows) {
-    assertRendersItsVerdicts(window, row);
-    for (const verdict of row.verdicts) {
-      const badge = renderedBadge(window, row.tr, verdict);
-      if (!verdict.escalation) assert.ok(!badge.classList.contains('bad'), `${verdict.parity} renders alarm-shaped: ${badge.className}`);
-    }
-  }
-  assert.equal(occurrences(container.textContent, metrics[0].limit_ref), 1, 'limit_ref renders once, on its metric row');
-  assert.ok(rows[0].tr.textContent.includes(metrics[0].limit_ref));
-
-  click(window, escalationLinks(rows[0].tr)[0]);
-  assert.equal(navigations.length, 1);
-  const [view, target] = navigations[0];
-  assert.equal(view, 'esc');
-  assert.deepEqual({ ...target }, { queue: payload.escalation_queue, id: alarmed.id });
-});
-
-test('tab_memory_evals.jsx::MemoryEvalsSection under a storm renders one aggregate banner and no per-metric links', t => {
-  const aggregate = memoryEvalEscalation('esc-storm-aggregate');
-  const storm = {
-    triggered: true, alarm_count: 3, aggregate_fingerprint: aggregate.dedupe_fingerprint, escalation: aggregate,
-  };
-  const collapsed = ['canonical-in-top-5', 'dangling-pointers'].map(metricId =>
-    memoryEvalMetric({
-      metric_id: metricId,
-      verdicts: [memoryEvalVerdict({ verdict: 'alarm', fingerprint: `fp-${metricId}`, parity: 'storm_collapsed' })],
-    }),
-  );
-  const tripwire = memoryEvalMetric({
-    metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire',
-    verdicts: [
-      memoryEvalVerdict({ item: 't-alpha', verdict: 'alarm', fingerprint: 'fp-t-alpha', parity: 'storm_collapsed' }),
-      { item: 't-recon-watcher-triage', verdict: 'grandfathered', parity: 'grandfathered', escalation: null },
-    ],
-  });
-  const metrics = [...collapsed, tripwire];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)], storm_escape: storm });
-  const { window, container } = mountMemoryEvals(t, payload);
-
-  const banner = oneByTestId(container, 'memory-eval-storm-banner');
-  assert.ok(banner.textContent.includes(`${storm.alarm_count} alarms`), banner.textContent);
-  const bannerLinks = escalationLinks(banner);
-  assert.equal(bannerLinks.length, 1, 'the banner must link the aggregate escalation');
-  assert.ok(bannerLinks[0].textContent.includes(aggregate.id), bannerLinks[0].textContent);
-
-  for (const row of metricRowElements(container, metrics)) assertRendersItsVerdicts(window, row);
-  assert.equal(occurrences(container.textContent, STORM_NOTE), 3, 'one storm note per storm_collapsed verdict');
-  assert.equal(escalationLinks(container).length, 1, 'only the banner may link an escalation under a storm');
-});
-
-test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdicts as one row per item under its metric", t => {
-  const alarmed = memoryEvalEscalation('esc-item-1');
-  const limitRef = `grandfather_set_hash=${'f8c4'.repeat(16)}`;
-  const metrics = [
-    memoryEvalMetric({
-      limit_ref: 'alpha=0.002777777777777778',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'no_alarm', verdict_detail: '12/30 against a pooled baseline.', fingerprint: 'fp-window', parity: 'clear',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire', value: 1, limit_ref: limitRef,
-      trend: { labels: ['20260704T031500Z', '20260705T031500Z'], values: [1, 1] },
-      verdicts: [
-        memoryEvalVerdict({
-          item: 't-alpha', verdict: 'alarm', verdict_detail: "Item 't-alpha' newly fails and is not grandfathered.",
-          fingerprint: alarmed.dedupe_fingerprint, escalation: alarmed, parity: 'alarmed_open',
-        }),
-        { item: 't-beta', verdict: 'grandfathered', parity: 'grandfathered', escalation: null },
-      ],
-    }),
-  ];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] });
-  const { window, container } = mountMemoryEvals(t, payload);
-
-  const rows = metricRowElements(container, metrics);
-  assert.deepEqual(rows.map(row => [row.metric.metric_id, row.item]), [
-    ['canonical-in-top-5', null], [TRIPWIRE, null], [TRIPWIRE, 't-alpha'], [TRIPWIRE, 't-beta'],
-  ]);
-  for (const row of rows) assertRendersItsVerdicts(window, row);
-  assertItemsNamed(rows.filter(row => row.metric.metric_id === TRIPWIRE));
-  assert.equal(occurrences(container.textContent, limitRef), 1, "the tripwire's limit_ref renders once");
-  assert.ok(rows[1].tr.textContent.includes(limitRef), 'limit_ref renders on the metric row, not an item row');
-});
-
 // ── Decision 12: the filed cell (task_row_cells.js::filedCellState) ──
 
 // TaskDetail's 'filed' kv row: its key span and the value span beside it.
@@ -2009,8 +1266,77 @@ for (const { name, task: buildTask, recorded } of FILED_CASES) {
       assert.notEqual(expected.text, harness.window.DF_DATUM.EM_DASH, 'fixture: the filing time is recorded');
       assert.ok(
         !detail.querySelector('.sub').textContent.includes(expected.text),
-        "the filing time is rendered on the .sub line beside fmtAge's unlabelled reading",
+        "the filing time is rendered on the .sub line beside taskAgeText's unlabelled reading",
       );
     }
   });
 }
+
+// ── Decision 13: the store totals (memory_readings.js::graphitiNodes / mem0Memories) ──
+// MemoryTab's Graphiti and Mem0 tiles each render their served total through
+// its reader: a hole reads as a dash titled with the server's reason, a lower
+// bound as a floor, and neither tile carries a hint nothing measures.
+
+// MEMORY_STATUS with an unmeasured Graphiti total and a partial Mem0 total.
+function storeTotalsStatus() {
+  return memoryStatus({
+    graphiti: {
+      connected: false,
+      error: 'falkordb down',
+      node_count: wireDatum(null, { as_of: null, state: 'unknown', reason: 'graphiti not connected: falkordb down' }),
+    },
+    mem0: {
+      connected: true,
+      memory_count: wireDatum(7, {
+        state: 'lower_bound',
+        reason: 'the total excludes the projects whose mem0_memories failed: reify',
+      }),
+    },
+  });
+}
+
+function mountStoreTotals(t) {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MEMORY_STATUS: storeTotalsStatus(),
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MEMORY_STATUS']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+  return { window: harness.window, container };
+}
+
+// What the tab's count formatter makes of `reader`'s Datum over the seeded data.
+function storeTotalReading(window, reader) {
+  return view(window, window.DF_MEMORY_READINGS[reader](window.DF_DATA), n => n.toLocaleString());
+}
+
+// The `label` tile reads exactly `reading`, titled with its reason, with no
+// hint beside its label.
+function assertStoreTotalTile(container, label, reading) {
+  const tile = statTile(container, label);
+  const value = tile.querySelector('.val');
+  assert.equal(value.textContent, reading.text, `the ${label} tile reads ${value.textContent}, not ${reading.text}`);
+  assert.equal(value.title, reading.title || '', `the ${label} tile is not titled with the served reason`);
+  assert.equal(tile.querySelector('.lbl').textContent, label, `the ${label} tile carries a hint nothing measures`);
+}
+
+test("tabs.jsx::MemoryTab's 'Graphiti nodes' tile renders graphitiNodes: an unmeasured total is a titled dash", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'graphitiNodes');
+  assert.equal(reading.text, window.DF_DATUM.EM_DASH, 'precondition: the fixture makes the Graphiti total a hole');
+  assert.ok(reading.title, 'precondition: the hole carries the served reason');
+
+  assertStoreTotalTile(container, 'Graphiti nodes', reading);
+});
+
+test("tabs.jsx::MemoryTab's 'Mem0 memories' tile renders mem0Memories: a partial total is a floor", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'mem0Memories');
+  assert.ok(
+    reading.text.startsWith(window.DF_DATUM.LOWER_BOUND_PREFIX),
+    'precondition: the fixture makes the Mem0 total a floor',
+  );
+  assert.ok(reading.title, 'precondition: the floor carries the served reason');
+
+  assertStoreTotalTile(container, 'Mem0 memories', reading);
+});

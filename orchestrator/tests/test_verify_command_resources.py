@@ -47,15 +47,22 @@ from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
-from orchestrator.verify import _run_cmd, run_verification
+from orchestrator.verify import VerifyResult, _run_cmd, run_verification
 from orchestrator.verify_command_resources import (
     Capture,
     CommandCapture,
     CommandResources,
     allocate_command_capture,
+    command_resources_from_wire,
     resources_from_reading,
     watch_relocations,
     wrapped_command,
+)
+from orchestrator.verify_runner import (
+    result_from_dict,
+    result_from_json,
+    result_to_dict,
+    result_to_json,
 )
 
 pytestmark = pytest.mark.medium
@@ -159,7 +166,7 @@ def _exit_record(**overrides) -> CommandResources:
     fields = {
         'capture': Capture.EXIT,
         'capture_reason': 'read at exit',
-        'relocated_scopes': frozenset(),
+        'relocated_scopes': (),
         'cpu_usec': 1,
         'user_usec': 1,
         'system_usec': 0,
@@ -194,7 +201,7 @@ class TestCommandResourcesRecord:
     def test_to_dict_is_json_native_and_round_trips(self):
         record = _exit_record(
             capture=Capture.RELOCATED,
-            relocated_scopes=frozenset({'run-b.scope', 'run-a.scope'}),
+            relocated_scopes=('run-a.scope', 'run-b.scope'),
         )
         as_dict = record.to_dict()
 
@@ -235,6 +242,37 @@ class TestCommandResourcesRecord:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(record, field, 2)
 
+    def test_a_relocated_record_survives_the_generic_wire_codec(self):
+        record = _exit_record(
+            capture=Capture.RELOCATED,
+            relocated_scopes=('run-a.scope', 'run-b.scope'),
+        )
+
+        wired = json.loads(json.dumps(dataclasses.asdict(record)))
+
+        assert CommandResources.from_dict(wired) == record
+
+    def test_from_dict_accepts_the_un_jsoned_asdict_form(self):
+        record = _exit_record(
+            capture=Capture.RELOCATED,
+            relocated_scopes=('run-a.scope', 'run-b.scope'),
+        )
+        as_dict = dataclasses.asdict(record)
+        assert isinstance(as_dict['relocated_scopes'], tuple)
+        assert isinstance(as_dict['capture'], Capture)
+
+        assert CommandResources.from_dict(as_dict) == record
+
+    def test_relocated_scopes_is_a_tuple_sorted_by_name(self, tmp_path):
+        record = resources_from_reading(
+            _reading(tmp_path, SCOPE_FILES),
+            capture=Capture.RELOCATED,
+            reason='work ran in other scopes',
+            relocated={'run-b.scope', 'run-a.scope'},
+        )
+
+        assert record.relocated_scopes == ('run-a.scope', 'run-b.scope')
+
 
 class TestCommandResourcesInvariants:
     def test_an_empty_reason_is_refused(self):
@@ -245,7 +283,7 @@ class TestCommandResourcesInvariants:
         'capture', [Capture.EXIT, Capture.BEFORE_KILL, Capture.RELOCATED]
     )
     def test_a_measured_capture_needs_cpu(self, capture):
-        relocated = frozenset({'run-u1.scope'}) if capture is Capture.RELOCATED else frozenset()
+        relocated = ('run-u1.scope',) if capture is Capture.RELOCATED else ()
         with pytest.raises(ValueError, match='cpu_usec'):
             _exit_record(capture=capture, relocated_scopes=relocated, cpu_usec=None)
 
@@ -259,12 +297,26 @@ class TestCommandResourcesInvariants:
 
     def test_relocated_names_its_scopes(self):
         with pytest.raises(ValueError, match='relocated_scopes'):
-            _exit_record(capture=Capture.RELOCATED, relocated_scopes=frozenset())
+            _exit_record(capture=Capture.RELOCATED, relocated_scopes=())
+
+    @pytest.mark.parametrize(
+        'scopes',
+        [
+            ('run-b.scope', 'run-a.scope'),
+            ('run-a.scope', 'run-a.scope'),
+            frozenset({'run-a.scope'}),
+            ['run-a.scope'],
+        ],
+        ids=['unsorted', 'duplicated', 'frozenset', 'list'],
+    )
+    def test_relocated_scopes_must_be_a_sorted_distinct_tuple(self, scopes):
+        with pytest.raises(ValueError, match='relocated_scopes'):
+            _exit_record(capture=Capture.RELOCATED, relocated_scopes=scopes)
 
     @pytest.mark.parametrize('capture', [Capture.EXIT, Capture.BEFORE_KILL])
     def test_a_launch_scope_capture_names_no_relocated_scope(self, capture):
         with pytest.raises(ValueError, match='run-u1.scope'):
-            _exit_record(capture=capture, relocated_scopes=frozenset({'run-u1.scope'}))
+            _exit_record(capture=capture, relocated_scopes=('run-u1.scope',))
 
     @pytest.mark.parametrize('value', [-1, True, 1.5, '7'])
     def test_a_counter_must_be_a_non_negative_int(self, value):
@@ -287,6 +339,137 @@ class TestCommandResourcesInvariants:
         as_dict = {**_exit_record().to_dict(), 'cpu_usec': -4}
         with pytest.raises(ValueError, match='cpu_usec'):
             CommandResources.from_dict(as_dict)
+
+
+_LOGGER = 'orchestrator.verify_command_resources'
+
+
+def _relocated_record() -> CommandResources:
+    return _exit_record(
+        capture=Capture.RELOCATED,
+        capture_reason='work also ran in other scopes',
+        relocated_scopes=('run-a.scope', 'run-b.scope'),
+        leg='lint',
+    )
+
+
+def _own_warnings(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [r.levelno for r in caplog.records if r.name == _LOGGER and r.levelno >= logging.WARNING]
+
+
+class TestCommandResourcesFromWire:
+    def test_none_is_none(self):
+        assert command_resources_from_wire(None) is None
+
+    @pytest.mark.parametrize('container', [list, tuple])
+    def test_records_pass_through_unchanged(self, container):
+        records = (_exit_record(), _relocated_record())
+
+        decoded = command_resources_from_wire(container(records))
+
+        assert decoded == records
+        assert all(got is want for got, want in zip(decoded or (), records, strict=True))
+
+    @pytest.mark.parametrize(
+        'encode', [CommandResources.to_dict, dataclasses.asdict], ids=['to_dict', 'asdict']
+    )
+    def test_dicts_decode_to_equal_records(self, encode):
+        records = (_exit_record(), _relocated_record())
+
+        decoded = command_resources_from_wire([encode(r) for r in records])
+
+        assert decoded == records
+        assert all(isinstance(r.capture, Capture) for r in decoded or ())
+
+    @pytest.mark.parametrize(
+        ('spoil', 'named'),
+        [
+            pytest.param(lambda d: d.pop('oom_kills'), 'oom_kills', id='missing-key'),
+            pytest.param(lambda d: d.update(capture='bogus'), 'bogus', id='bogus-capture'),
+        ],
+    )
+    def test_an_undecodable_record_reads_unavailable_naming_the_error(
+        self, spoil, named, caplog
+    ):
+        bad = _exit_record().to_dict()
+        spoil(bad)
+        good = _relocated_record()
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire([good.to_dict(), bad, good.to_dict()])
+
+        assert decoded is not None
+        assert (decoded[0], decoded[2]) == (good, good)
+        assert decoded[1].capture is Capture.UNAVAILABLE
+        assert 'did not decode' in decoded[1].capture_reason
+        assert named in decoded[1].capture_reason
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+    @pytest.mark.parametrize('raw', [{'a': 1}, 'x', 7], ids=['mapping', 'string', 'int'])
+    def test_a_non_sequence_is_none_with_one_warning(self, raw, caplog):
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire(raw)
+
+        assert decoded is None
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+    def test_a_non_mapping_element_reads_unavailable(self, caplog):
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            decoded = command_resources_from_wire([7, _exit_record().to_dict()])
+
+        assert decoded is not None
+        assert decoded[0].capture is Capture.UNAVAILABLE
+        assert decoded[1] == _exit_record()
+        assert _own_warnings(caplog) == [logging.WARNING]
+
+
+def _verdict(command_resources: tuple[CommandResources, ...] | None = None) -> VerifyResult:
+    return VerifyResult(
+        passed=True,
+        test_output='',
+        lint_output='',
+        type_output='',
+        summary='green',
+        command_resources=command_resources,
+    )
+
+
+class TestOnTheVerifyResultWire:
+    def test_records_cross_typed_and_equal(self):
+        records = (_exit_record(), _relocated_record())
+
+        parsed = result_from_json(result_to_json(_verdict(command_resources=records)))
+
+        assert parsed.command_resources == records
+        assert all(isinstance(r, CommandResources) for r in parsed.command_resources or ())
+        assert all(isinstance(r.capture, Capture) for r in parsed.command_resources or ())
+
+    def test_dicts_are_rebuilt_at_construction(self):
+        records = (_exit_record(), _relocated_record())
+
+        fields = {**result_to_dict(_verdict()), 'command_resources': [r.to_dict() for r in records]}
+
+        verdict = result_from_dict(fields)
+
+        assert verdict.command_resources == records
+        assert all(isinstance(r, CommandResources) for r in verdict.command_resources or ())
+
+    def test_a_payload_without_the_key_parses_with_none(self):
+        wire = json.loads(result_to_json(_verdict(command_resources=(_exit_record(),))))
+        del wire['command_resources']
+
+        assert result_from_json(json.dumps(wire)).command_resources is None
+
+    def test_no_records_cross_as_no_records_not_as_none(self):
+        assert result_from_json(result_to_json(_verdict(command_resources=()))).command_resources == ()
+
+    def test_results_differing_only_in_records_compare_equal(self):
+        verdict = _verdict(command_resources=(_exit_record(),))
+
+        assert verdict == dataclasses.replace(verdict, command_resources=None)
+
+    def test_the_default_is_none(self):
+        assert _verdict().command_resources is None
 
 
 def _reading(tmp_path: Path, files: dict[str, str]) -> CgroupReading:
@@ -343,7 +526,7 @@ class TestResourcesFromReading:
             reason='work ran in other scopes',
             relocated=frozenset({'run-u1.scope'}),
         )
-        assert record.relocated_scopes == frozenset({'run-u1.scope'})
+        assert record.relocated_scopes == ('run-u1.scope',)
 
 
 class TestRecordAtExit:
@@ -390,7 +573,7 @@ class TestRecordAtExit:
 
         assert record.capture is Capture.UNAVAILABLE
         assert 'ended before its capture completed' in record.capture_reason
-        assert record.relocated_scopes == frozenset({'run-u1.scope'})
+        assert record.relocated_scopes == ('run-u1.scope',)
 
     def test_a_complete_capture_reads_exit(self, tmp_path):
         record = _launched_capture(_exit_capture_dir(tmp_path)).record(**IDENTITY)
@@ -401,7 +584,7 @@ class TestRecordAtExit:
         assert record.memory_peak_bytes == 209715200
         assert record.oom_kills == 1
         assert record.scope_unit == LAUNCHED
-        assert record.relocated_scopes == frozenset()
+        assert record.relocated_scopes == ()
 
     def test_a_noted_relocation_reads_relocated_keeping_the_numbers(self, tmp_path):
         capture = _launched_capture(_exit_capture_dir(tmp_path))
@@ -410,7 +593,7 @@ class TestRecordAtExit:
         record = capture.record(**IDENTITY)
 
         assert record.capture is Capture.RELOCATED
-        assert record.relocated_scopes == frozenset({'run-u1.scope'})
+        assert record.relocated_scopes == ('run-u1.scope',)
         assert 'run-u1.scope' in record.capture_reason
         assert record.cpu_usec == 4200000
         assert record.memory_peak_bytes == 209715200
@@ -423,7 +606,7 @@ class TestRecordAtExit:
 
         record = capture.record(**IDENTITY)
 
-        assert record.relocated_scopes == frozenset({'run-u1.scope', 'run-u2.scope'})
+        assert record.relocated_scopes == ('run-u1.scope', 'run-u2.scope')
 
     def test_complete_without_cpu_stat_is_unavailable_naming_it(self, tmp_path):
         files = {k: v for k, v in SCOPE_FILES.items() if k != 'cpu.stat'}
@@ -491,7 +674,7 @@ class TestReadBeforeKill:
         record = capture.record(**IDENTITY)
 
         assert record.capture is Capture.RELOCATED
-        assert record.relocated_scopes == frozenset({'run-u7.scope'})
+        assert record.relocated_scopes == ('run-u7.scope',)
         assert record.cpu_usec == 4200000
 
     @pytest.mark.parametrize('unused', ['memory.stat', 'memory.current', 'memory.swap.current'])
@@ -617,7 +800,7 @@ class TestWatchRelocations:
 
         assert asked_at == [1.0, 3.0, 7.0]
         assert record.capture is Capture.RELOCATED
-        assert record.relocated_scopes == frozenset({'run-u1.scope', 'run-u2.scope'})
+        assert record.relocated_scopes == ('run-u1.scope', 'run-u2.scope')
 
     @virtual_clock_test
     async def test_a_child_that_never_relocates_reads_exit(self, tmp_path):
@@ -669,7 +852,7 @@ class TestWatchRelocations:
 
         assert asked_at == [1.0, 3.0]
         assert record.capture is Capture.RELOCATED
-        assert record.relocated_scopes == frozenset({'run-u1.scope'})
+        assert record.relocated_scopes == ('run-u1.scope',)
 
 
 CAPTURED_FILES = frozenset(

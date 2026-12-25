@@ -101,6 +101,7 @@ class _PassStamp:
             psi_cpu_some10=self.psi_cpu_some10,
             unconfirmable_reason=reason,
             evidence=self.evidence(nodes),
+            command=self.observation.command,
         )
 
 
@@ -120,16 +121,23 @@ def _by_reason(nodes: Sequence[str], observation: PassObservation) -> dict[str, 
 
 
 def _confirmed(outcome: Confirmed, stamp: _PassStamp) -> Iterator[FlakeSuppression]:
+    """One suppression per verdict *outcome* names, and the numeric leg's unnamed clear.
+
+    The numeric leg names its clears only through reify's outcome record
+    (``offline_lane_confirm.py::_confirm_numeric``).  An older reify writes none, so its
+    confirm names no test and is still recorded as the unnamed clear, as before.
+    """
     observation = stamp.observation
     reproduced = _named(outcome.reproduced, observation)
     cleared = _named(outcome.cleared, observation)
+    inconclusive = _named(outcome.inconclusive, observation)
     if reproduced:
         yield stamp.suppression(FlakeVerdict.fails_in_isolation, reproduced)
     if cleared:
         yield stamp.suppression(FlakeVerdict.passes_in_isolation, cleared)
-    for reason, nodes in _by_reason(_named(outcome.inconclusive, observation), observation).items():
+    for reason, nodes in _by_reason(inconclusive, observation).items():
         yield stamp.suppression(FlakeVerdict.unconfirmable, nodes, reason)
-    if outcome.mode is ConfirmMode.LEG_NATIVE and not reproduced:
+    if outcome.mode is ConfirmMode.LEG_NATIVE and not (reproduced or cleared or inconclusive):
         yield stamp.suppression(FlakeVerdict.unconfirmable, (), NUMERIC_UNNAMED_CLEAR)
 
 

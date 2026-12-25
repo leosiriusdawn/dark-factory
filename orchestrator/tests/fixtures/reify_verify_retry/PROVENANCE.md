@@ -22,7 +22,7 @@ fails a test instead of silently narrowing a retry.
 | **Grounding** | **Captured run** (strongest) |
 | **Source path** | `/home/leo/src/warm-lanes/worktrees/_lane-43/target/reify-verify-attempt.json` |
 | **Captured** | 2026-07-30 |
-| **Producing code site** | `reify` `scripts/verify.sh`, function `add_test_passes()` — the `printf` to `_ATTEMPT_SIDECAR_PATH` (`verify.sh:738` defines `_ATTEMPT_SIDECAR_PATH="${REIFY_VERIFY_ATTEMPT_SIDECAR:-target/reify-verify-attempt.json}"`). Landed by reify task **#5548**. |
+| **Producing code site** | `reify` `scripts/reify_verify/testregion.py::steps`, which emits the `scripts/reify_verify/plan.py::AttemptStamp` step first in the test region, rendered by `scripts/reify_verify/render.py::_attempt_stamp` as the `printf` of `{tree_oid, profiles, timestamp}`. The path defaults to `target/reify-verify-attempt.json` (`scripts/reify_verify/knobs.py::ATTEMPT_SIDECAR`). Landed by reify task **#5548**; the code moved from bash `scripts/verify.sh` to Python at reify **#9112**. |
 | **Bytes** | `{"tree_oid":"39476eca69c4f4c10fb2cca86c4f36fe3aa41a36","profiles":"debug release","timestamp":"2026-07-30T04:56:41Z"}` + a single trailing newline |
 
 Copied **verbatim**: not reformatted, re-indented, key-reordered, or
@@ -38,8 +38,8 @@ Load-bearing facts a reader must not re-derive from prose:
 * `tree_oid` is reify's `git rev-parse HEAD:` — the same value DF's
   `git_ops.get_head_tree_hash` produces, which is what makes the INV-3
   corroboration two genuinely independent reads.
-* `add_test_passes()` stamps the sidecar as its **first** plan line, so it
-  survives a RED psi-gate / compile-gate / nextest pole. Consequence: `profiles`
+* The attempt-stamp step (`testregion.py::steps`) is the test region's
+  **first** step, so it survives a RED psi-gate / compile-gate / nextest pole. Consequence: `profiles`
   records what the attempt **planned** to run — it is never proof a profile
   actually executed.
 
@@ -76,8 +76,9 @@ cargo nextest list -E 'test(=mymod::mytest)'          -> MATCHES
 cargo nextest list -E 'test(=nxprobe mymod::mytest)'  -> MATCHES NOTHING
 ```
 
-reify wraps every filter-file line as `test(=<line>)` (`verify.sh`
-`emit_nextest_pass`). So writing DF's `"<binary-id> <test-name>"` parse key into
+reify wraps every filter-file line as `test(=<line>)`
+(`scripts/reify_verify/render.py::_filter_fragments`, for the pass
+`scripts/reify_verify/nextest.py::emit_pass` builds). So writing DF's `"<binary-id> <test-name>"` parse key into
 a filter file yields a file that is **non-empty** (reify's "retry refused: no
 subset" loud fallback therefore never fires) and matches **zero tests** — a
 narrowed retry that runs nothing and reports PASS. That is a latent **FALSE
@@ -190,8 +191,9 @@ rather than deleted so the mis-analysis stays on the record:
 
 * **Empty `_names` — a total FALSE GREEN, not noise.** The marker is
   `FAILED (partial)` with no real names at all, so the parse is `['(partial)']`
-  and the subset is the single bogus token. Non-empty means verify.sh:2545's
-  `[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]` gate PASSES, so the safe
+  and the subset is the single bogus token. Non-empty means run_all.sh's
+  member-subset branch ENGAGES on its non-empty `_ra_member_subset` set
+  (`tests/infra/run_all.sh::_ra_in_member_subset`), so the safe
   full-suite fallback never fires; run_all then warns-and-ignores the only
   member it was given and runs **zero** members, reporting green with no
   coverage. The warning is the mechanism of the false green, not a mitigation
@@ -210,8 +212,9 @@ probe routing to a full verify, and the first-profile-only rule).
 
 ## Deliberately absent: a gui / vitest fixture
 
-`REIFY_GUI_RETRY_SPECS` ships **empty** in this leaf, which `verify.sh:2127-2158`
-treats as "run the full `npm test` suite" — unambiguously safe. No real reify
+`REIFY_GUI_RETRY_SPECS` ships **empty** in this leaf, which
+`scripts/reify_verify/build.py::VitestArm.command` treats as "run the bare
+`scripts/gui-vitest-run.sh`", the full gui vitest suite — unambiguously safe. No real reify
 gui failure log was available to pin a fixture to, and authoring one from prose
 is precisely the drift class this task corrects. A follow-up captures real gui
 bytes and adds the parser; until then there is no gui subset to get wrong.

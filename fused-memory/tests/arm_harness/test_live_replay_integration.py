@@ -1,7 +1,7 @@
 """Live end-to-end arm replay: a real FalkorDB, a mock OpenAI endpoint (boundary rows 6 and 7).
 
-Runs the REAL path: open_arm_backend -> GraphitiBackend.initialize(skip_maintenance=True,
-llm_client=...) -> run_llm_arm, onto two ``evalmem_test_`` scratch graphs, then reads
+Runs the REAL path: open_arm_backend -> GraphitiBackend.initialize(llm_client=...)
+-> run_llm_arm, onto two ``evalmem_test_`` scratch graphs, then reads
 the journal, probes the indices, hashes the topology and tears both graphs down.
 Deselected by the default addopts; run it with ``uv run pytest -m integration
 tests/arm_harness``.

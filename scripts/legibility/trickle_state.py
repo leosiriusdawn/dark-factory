@@ -69,8 +69,8 @@ OTHER value as malformed rather than guessing at unknown fields.
 Fields added after the first writer are ADDITIVE and do not bump it:
 ``consecutive_failed_runs``, ``consecutive_deferred_runs``, ``capped``,
 ``retry_backlog``, ``last_scheduled_target_date``, ``census_fired``,
-``census_fire_streak``, ``barren_escalated``, ``completion_error_streak``
-and ``completion_escalated``.
+``census_fire_streak``, ``barren_escalated``, ``completion_error_streak``,
+``completion_escalated`` and ``deferral_release_at``.
 :meth:`TrickleState.from_json` reads an absent one as its default, and an
 absent ``barren_escalated`` as ``None`` (unrecorded). Bumping for such a
 field would make every live state file read malformed on the first
@@ -606,7 +606,9 @@ class TrickleState:
     ``barren_escalated`` is ``None`` for a document written before the
     field existed: UNRECORDED, which a reader must not take for False.
     ``completion_escalated`` is whether an escalation of the current
-    completion error streak has landed; it clears with the streak."""
+    completion error streak has landed; it clears with the streak.
+    ``deferral_release_at`` is the earliest release the pool promised the
+    standing deferral streak, so it is set only while that streak stands."""
 
     project_id: str
     target_date: date
@@ -629,8 +631,15 @@ class TrickleState:
     barren_escalated: bool | None
     completion_error_streak: int
     completion_escalated: bool
+    deferral_release_at: datetime | None
 
     def __post_init__(self) -> None:
+        if self.deferral_release_at is not None and self.consecutive_deferred_runs == 0:
+            raise ValueError(
+                'TrickleState invariant deferral-release-implies-deferred-streak '
+                f'violated: consecutive_deferred_runs={self.consecutive_deferred_runs} '
+                f'deferral_release_at={self.deferral_release_at.isoformat()}'
+            )
         object.__setattr__(
             self, 'retry_backlog', MappingProxyType(dict(self.retry_backlog))
         )
@@ -688,6 +697,9 @@ class TrickleState:
             completion_escalated=defaulted(
                 doc, 'completion_escalated', state_docs.as_bool, False
             ),
+            deferral_release_at=defaulted(
+                doc, 'deferral_release_at', state_docs.as_datetime, None
+            ),
         )
 
     def to_json(self) -> dict[str, object]:
@@ -719,6 +731,7 @@ class TrickleState:
             'barren_escalated': self.barren_escalated,
             'completion_error_streak': self.completion_error_streak,
             'completion_escalated': self.completion_escalated,
+            'deferral_release_at': isoformat_or_none(self.deferral_release_at),
         }
 
 
@@ -827,7 +840,11 @@ class NightRun:
 
     ``census`` has no default: ``None`` means the census trigger was not
     evaluated, and a defaulted ``None`` would silently blind
-    ``check_census_progress.py`` into a permanent OK."""
+    ``check_census_progress.py`` into a permanent OK.
+
+    ``deferral_clears_at`` is the instant the pool promised a DEFERRED
+    night's refusal lifts (``coder.RunResult.clears_at``); only a deferred
+    night may carry one."""
 
     target_date: date
     recorded_at: datetime
@@ -839,6 +856,15 @@ class NightRun:
     budget_suppressed: bool = False
     capped: bool = False
     scheduled: bool = False
+    deferral_clears_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.deferral_clears_at is not None and self.outcome != RunOutcome.DEFERRED:
+            raise ValueError(
+                'NightRun invariant deferral-clears-at-implies-deferred violated: '
+                f'outcome={self.outcome.value} '
+                f'deferral_clears_at={self.deferral_clears_at.isoformat()}'
+            )
 
     @property
     def outcome(self) -> RunOutcome:
@@ -856,6 +882,13 @@ def read_prior(project_id: str) -> TrickleState | None:
             return state
         case _:
             return None
+
+
+def standing_deferral_release(prior: TrickleState | None) -> datetime | None:
+    """The release *prior* recorded as promised to its standing deferral
+    streak, or ``None`` when there is no prior or no promise: the one reading
+    :func:`fold_night` and :func:`deferral_escalation_due` share."""
+    return None if prior is None else prior.deferral_release_at
 
 
 @dataclasses.dataclass(frozen=True)
@@ -879,15 +912,15 @@ def fold_night(
     nothing. ``state.barren_escalated`` is False here; :func:`write_night`
     records the real value.
 
-    ==========  =============  =============  ===============  ========================
-    outcome     barren streak  failed streak  deferred streak  last_productive_at
-    ==========  =============  =============  ===============  ========================
-    productive  reset          reset          reset            stamped with recorded_at
-    quiet       reset          reset          reset            carried
-    barren      +1             reset          reset            carried
-    failed      carried        +1             carried          carried
-    deferred    carried        carried        +1               carried
-    ==========  =============  =============  ===============  ========================
+    ==========  =============  =============  ===============  ========================  =====================
+    outcome     barren streak  failed streak  deferred streak  last_productive_at        deferral_release_at
+    ==========  =============  =============  ===============  ========================  =====================
+    productive  reset          reset          reset            stamped with recorded_at  cleared
+    quiet       reset          reset          reset            carried                   cleared
+    barren      +1             reset          reset            carried                   cleared
+    failed      carried        +1             carried          carried                   carried
+    deferred    carried        carried        +1               carried                   earliest promised
+    ==========  =============  =============  ===============  ========================  =====================
 
     A failed night is evidence about the run, not about signal; a deferred
     night coded nothing, so it observed neither. Moving the barren or
@@ -961,6 +994,7 @@ def fold_night(
         completion_escalated=(
             completion_streak > 0 and prior is not None and prior.completion_escalated
         ),
+        deferral_release_at=_fold_deferral_release(prior, run),
     )
     return NightFold(prior, run, state, never_run, MappingProxyType(retry.abandoned))
 
@@ -993,6 +1027,25 @@ def _fold_streaks(prior: TrickleState | None, outcome: RunOutcome) -> Streaks:
             return carried._replace(deferred=carried.deferred + 1)
         case RunOutcome.PRODUCTIVE | RunOutcome.QUIET:
             return Streaks(0, 0, 0)
+        case _:
+            assert_never(outcome)
+
+
+def _fold_deferral_release(
+    prior: TrickleState | None, run: NightRun
+) -> datetime | None:
+    """The release to record after *run*, per :func:`fold_night`'s table:
+    it follows the deferred streak."""
+    standing = standing_deferral_release(prior)
+    outcome = run.outcome
+    match outcome:
+        case RunOutcome.DEFERRED:
+            promised = [at for at in (standing, run.deferral_clears_at) if at is not None]
+            return min(promised, default=None)
+        case RunOutcome.FAILED:
+            return standing
+        case RunOutcome.PRODUCTIVE | RunOutcome.QUIET | RunOutcome.BARREN:
+            return None
         case _:
             assert_never(outcome)
 
@@ -1077,6 +1130,19 @@ def completion_error_streak_reached(
     threshold = DEFAULT_MAX_COMPLETION_ERRORS if max_errors is None else max_errors
     state = night.state
     return state.completion_error_streak >= threshold and not state.completion_escalated
+
+
+def deferral_escalation_due(
+    prior: TrickleState | None, *, clears_at: datetime | None, at: datetime
+) -> bool:
+    """Whether a deferred pass at *at*, whose pool refusal lifts at
+    *clears_at*, must escalate. A deferral the pool promised to lift is
+    weather; one with no promise (*clears_at* ``None``), or one whose streak
+    has outlived the earliest release promised to it on *prior*, is stuck."""
+    if clears_at is None:
+        return True
+    standing = standing_deferral_release(prior)
+    return standing is not None and standing <= at
 
 
 # ---------------------------------------------------------------------------

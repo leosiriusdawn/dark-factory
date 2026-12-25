@@ -1,0 +1,12 @@
+{
+  "task_id": "13293",
+  "reason": "Net-additive measurement (task 13293): new merge_lane/lineage.py (pure lineage judge) and merge_lane/lineage_shadow.py (shadow observer and row codec) add their own cognitive score; worker.py gains only one-statement shadow calls, no branch; contained_entries._built_on_commits is published as built_on_commits, unchanged.",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6563,
+      "current": 6720
+    }
+  ]
+}

@@ -19,7 +19,6 @@ from fused_memory.memory_metadata import BLESSED_METADATA_KEYS
 from fused_memory.middleware import (
     gitignored_deliverable_guard,
     operational_suggestion_guard,
-    recon_claim_verification_guard,
     routing_intent_guard,
 )
 from fused_memory.middleware.cancelled_premise_blocklist import load_blocklist
@@ -92,13 +91,14 @@ FLAG_DEDUP_CEILING_CATEGORIES = governed_exceptions(
     default_covers=2,
 )
 
-INTERNAL_WRITER_PREFIXES = governed_exceptions(
-    'fused_memory.reconciliation.internal_writers.INTERNAL_WRITER_AGENT_ID_PREFIXES',
-    'An agent_id prefix that identifies a memory write as house-operated, so a '
-    'possible-injection or fabricated-content flag citing that write is dropped.',
-    sorted(internal_writers.INTERNAL_WRITER_AGENT_ID_PREFIXES),
+INTERNAL_WRITER_KINDS = governed_exceptions(
+    'fused_memory.reconciliation.internal_writers.INTERNAL_WRITER_KINDS',
+    'An agent kind (shared.agent_identity.AgentKind) that identifies a memory write as '
+    'house-operated, so a possible-injection or fabricated-content flag citing that '
+    'write is dropped.',
+    sorted(k.value for k in internal_writers.INTERNAL_WRITER_KINDS),
     default=Policy('inv12-internal-writer-agent-id-prefixes'),
-    default_covers=5,
+    default_covers=4,
 )
 
 MEM0_TOMBSTONE_PROTECTED_AUDIT_KINDS = governed_exceptions(
@@ -116,15 +116,6 @@ OPERATIONAL_SUGGESTION_WEAK_MARKERS = governed_exceptions(
     'names a code-level artifact.',
     sorted(operational_suggestion_guard._WEAK_MARKER_LABELS),
     default=Policy('inv12-operational-suggestion-weak-markers'),
-    default_covers=3,
-)
-
-CLAIM_VERIFICATION_EXCLUDED_PATHSPECS = governed_exceptions(
-    'fused_memory.middleware.recon_claim_verification_guard._EXCLUDED_PATHSPECS',
-    'A pathspec excluded from the recon claim-verification presence probe, so an example '
-    'token there never verifies a fabricated claim.',
-    sorted(recon_claim_verification_guard._EXCLUDED_PATHSPECS),
-    default=Policy('inv12-claim-verification-excluded-pathspecs'),
     default_covers=3,
 )
 

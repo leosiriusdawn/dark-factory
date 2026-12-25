@@ -12,6 +12,7 @@ import errno
 import logging
 import os
 import signal
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
@@ -86,6 +87,40 @@ async def test_a_held_leader_pidfd_sigkills_the_group_after_the_leader_is_reaped
     finally:
         if helper is not None and pid_running(helper):
             os.kill(helper, signal.SIGKILL)
+
+
+@needs_group_pidfd_signals
+@pytest.mark.timing(reason="a group SIGKILL reaching the reaped Popen leader's survivor is the behaviour under test")
+def test_a_held_leader_pidfd_sigkills_a_popen_leaders_group_after_it_is_reaped() -> None:
+    """A synchronous ``subprocess.Popen`` is as much a killable child as asyncio's Process."""
+    helper = None
+    proc = subprocess.Popen(
+        ['sh', '-c', 'sleep 60 >/dev/null 2>&1 & echo $!; read _'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        with open_leader_pidfd(proc) as fd:
+            assert fd is not None
+            out, _ = proc.communicate(b'go\n')
+            helper = int(out)
+            assert pid_running(helper), 'the helper died on its own; nothing left to prove'
+
+            dispatch = sigkill_process_group(proc, proc.pid, leader_pidfd=fd)
+
+        assert dispatch is SigkillDispatch.GROUP_KILLED
+        assert wait_pid_gone(helper, timeout=5.0), (
+            f'helper pid {helper} survived a group SIGKILL through the pidfd of its reaped Popen leader'
+        )
+    finally:
+        if helper is not None and pid_running(helper):
+            os.kill(helper, signal.SIGKILL)
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            proc.wait()
 
 
 @needs_group_pidfd_signals

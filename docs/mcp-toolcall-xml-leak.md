@@ -733,6 +733,13 @@ behind (unlike the Mem0 path, which must delete-then-re-add to re-embed). It
 refuses loudly on a blank replacement, on a replacement that itself still
 carries a leak, and on an absent uuid — a typo can never read as a success.
 
+A reconciliation agent that holds an episode uuid reads that episode's current
+text with the `get_episode_by_uuid` MCP tool before it redacts (task 4119).
+`get_episodes` is a recency read and cannot reach an aged episode. The
+by-uuid read is scoped as the redaction is, by uuid *and* group_id, so it
+never offers text the write cannot reach. The procedure the agents follow is
+`fused-memory/src/fused_memory/reconciliation/prompts/__init__.py::STALE_KNOWLEDGE_ANNOTATION_NORM`.
+
 ### Discovery: finding which episodes carry a leak (task 3233)
 
 `MemoryService.scan_episode_toolcall_leaks(project_id)` delegates to

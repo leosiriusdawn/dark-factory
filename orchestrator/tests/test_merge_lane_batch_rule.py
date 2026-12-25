@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.merge_evidence import MergeEvidenceDecodeError
 
-from orchestrator.config import MergeDeepConfig
 from orchestrator.merge_lane.batch_rule import (
     BatchRuleViolation,
     Candidate,
@@ -287,8 +287,17 @@ class TestPlanBatchEqualsTheReference:
             assert (plan.new, plan.cleared) == expected, (front, waiting)
 
 
+#: Task 10920's depth table, (min_pass_estimate, depth) rows: the shipped
+#: merge_deep.depth_table until task 11055 removed it (plans/merge-lane-policy-prd.md
+#: D7, amended 2026-11-19). B1 says the rule reproduces it when each member verifies alone.
+_TASK_10920_DEPTH_TABLE = (
+    (0.992, 12), (0.990, 11), (0.988, 10), (0.984, 9), (0.979, 8),
+    (0.972, 7), (0.959, 6), (0.934, 5), (0.876, 4), (0.75, 3),
+)
+
+
 def _table_depth(pass_estimate: float) -> int:
-    return next(row.depth for row in MergeDeepConfig().depth_table if pass_estimate >= row.min_pass_estimate)
+    return next(depth for threshold, depth in _TASK_10920_DEPTH_TABLE if pass_estimate >= threshold)
 
 
 class TestPlanBatchSpecialCases:
@@ -296,7 +305,7 @@ class TestPlanBatchSpecialCases:
         def alone(n: int, p: float, costs: GoingCosts) -> float:
             return float(n)
 
-        thresholds = {row.min_pass_estimate for row in MergeDeepConfig().depth_table}
+        thresholds = {threshold for threshold, _depth in _TASK_10920_DEPTH_TABLE}
         checked = 0
         for i in range(751, 996):
             pass_estimate = i / 1000
@@ -395,3 +404,44 @@ class TestPlanMembers:
             'rates': rates.to_wire(),
         }
         assert plan.pass_chance == pytest.approx(0.86 ** 3)
+
+
+class TestRulePlanWire:
+    _COUNTS = RateCounts(defect_rate=50, cleared_defect_rate=30, unscannable_share=3, scan_tree_cost=20)
+
+    def _plan(self) -> RulePlan:
+        rates = Rates(
+            defect_rate=0.14, cleared_defect_rate=0.01, unscannable_share=0.15,
+            scan_tree_cost=0.05, n=self._COUNTS,
+        )
+        waiting = (Candidate('c1', _CLEARED), Candidate('n1', _NEW), Candidate('c2', _CLEARED))
+        return plan_members(Candidate('front', _NEW), waiting, rates, caps=_CAPS, scanning=True)
+
+    def test_a_plan_decodes_from_its_own_wire_form(self) -> None:
+        plan = self._plan()
+        assert {member.kind for member in plan.members} == {_NEW, _CLEARED}
+        assert RulePlan.from_wire(plan.to_wire(), 'rule_plan') == plan
+
+    def test_an_unknown_member_kind_is_refused_by_its_path(self) -> None:
+        wire = self._plan().to_wire()
+        wire['members'] = [{'request_id': 'front', 'kind': 'stale'}]
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            RulePlan.from_wire(wire, 'rule_plan')
+        assert raised.value.field == 'rule_plan.members[0].kind'
+
+    def test_missing_rates_are_refused_by_their_path(self) -> None:
+        wire = self._plan().to_wire()
+        del wire['rates']
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            RulePlan.from_wire(wire, 'rule_plan')
+        assert raised.value.field == 'rule_plan.rates'
+
+    def test_an_out_of_range_rate_is_refused_not_built(self) -> None:
+        wire = self._plan().to_wire()
+        rates = dict(self._plan().rates.to_wire())
+        rates['defect_rate'] = 1.5
+        wire['rates'] = rates
+        with pytest.raises(MergeEvidenceDecodeError) as raised:
+            RulePlan.from_wire(wire, 'rule_plan')
+        assert raised.value.field == 'rule_plan.rates'
+        assert 'defect_rate=1.5' in str(raised.value)

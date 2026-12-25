@@ -19,8 +19,10 @@ from _qdrant_width import qdrant_reporting_width
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
+from fused_memory.server.grouped_read import GROUPED_SEARCH_HIT_CEILING, GroupedSearchReply
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_reads import SearchResults
+from server.grouped_read_doubles import child_row, childless_read_service, stub_service
 
 _PROJECT_ID = 'dark_factory'
 
@@ -31,7 +33,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_degraded_search_includes_degraded_keys(self):
         """When service.search returns degraded=True, response has degraded=True and failed_stores."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=True, failed_stores=['mem0'])
         )
@@ -61,7 +63,7 @@ class TestSearchToolDegradedSurfacing:
 
         Fault-only loudness: happy-path MCP response shape unchanged.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -98,7 +100,7 @@ class TestSearchToolDegradedSurfacing:
             'project_id': 'dark_factory',
             'error': 'boom',
         }]
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults(
                 [],
@@ -126,7 +128,7 @@ class TestSearchToolDegradedSurfacing:
     async def test_clean_search_omits_failed_store_diagnostics_key(self):
         """Fault-only loudness: a clean (non-degraded) response must NOT contain
         the 'failed_store_diagnostics' key."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(
             return_value=SearchResults([], degraded=False, failed_stores=[])
         )
@@ -145,7 +147,7 @@ class TestSearchToolDegradedSurfacing:
     @pytest.mark.asyncio
     async def test_plain_list_back_compat_does_not_add_degraded_keys(self):
         """When service.search returns a plain list (back-compat), response has no degraded keys."""
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         mock_service.search = AsyncMock(return_value=[])
         server = create_mcp_server(mock_service)
 
@@ -200,26 +202,16 @@ def _service_with_a_parented_canonical(**search_kwargs) -> AsyncMock:
         for sight_id in _SIGHT_IDS
     ]
     rows = [
-        {
-            'id': amend_id,
-            'created_at': f'2026-08-0{index + 1}T00:00:00+00:00',
-            'metadata': {'data': 'a correction', 'parent_id': _CANONICAL_ID, 'kind': 'amendment'},
-        }
+        child_row(
+            amend_id, _CANONICAL_ID, 'amendment', 'a correction',
+            f'2026-08-0{index + 1}T00:00:00+00:00',
+        )
         for index, amend_id in enumerate(_AMEND_IDS)
     ]
+    rows += [child_row(sight_id, _CANONICAL_ID, 'sighting', 'seen again') for sight_id in _SIGHT_IDS]
 
-    def _count(*, project_id: str, filters: dict):
-        if filters.get('parent_id') != _CANONICAL_ID:
-            return 0
-        return {'sighting': 3, 'amendment': 2}.get(filters.get('kind', ''), 5)
-
-    def _scroll(*, project_id: str, filters: dict, limit: int = 1000):
-        return rows[:limit]
-
-    service = AsyncMock()
+    service = stub_service(rows)
     service.search = AsyncMock(return_value=SearchResults(hits, **search_kwargs))
-    service.count_memories_by_metadata = AsyncMock(side_effect=_count)
-    service.get_memories_by_metadata = AsyncMock(side_effect=_scroll)
     return service
 
 
@@ -274,12 +266,11 @@ class TestSearchToolGroupedReads:
         assert [r['id'] for r in result['results']] == [_CANONICAL_ID]
 
     @pytest.mark.asyncio
-    async def test_childless_results_are_byte_identical_to_today(self):
-        """Zero-child corpus (today's fleet): no grouped key anywhere."""
-        mock_service = AsyncMock()
+    async def test_childless_results_dump_ungrouped(self):
+        """A childless canonical: no grouped key anywhere."""
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -288,7 +279,7 @@ class TestSearchToolGroupedReads:
         )
 
         assert result['results'] == [plain.model_dump()], (
-            f'A childless result must dump exactly as today, got {result["results"]!r}'
+            f'A childless result must dump exactly as ungrouped, got {result["results"]!r}'
         )
         assert mock_service.get_memories_by_metadata.await_count == 0, (
             'The zero-child common path must issue no scroll'
@@ -303,7 +294,7 @@ class TestSearchToolGroupedReads:
         This is the fault the grouping layer handles ITSELF; the tool-level
         fallback is exercised separately below, because nothing here reaches it.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
         mock_service.count_memories_by_metadata = AsyncMock(
@@ -337,15 +328,14 @@ class TestSearchToolGroupedReads:
         calls — the belt-and-braces path is otherwise untestable, and untested
         belt-and-braces is just an untested branch.
         """
-        mock_service = AsyncMock()
+        mock_service = childless_read_service()
         plain = _hit('44444444-4444-4444-8444-444444444444', 'a plain memory', 0.5, {})
         mock_service.search = AsyncMock(return_value=SearchResults([plain]))
-        mock_service.count_memories_by_metadata = AsyncMock(return_value=0)
 
         async def _boom(*args, **kwargs):
             raise RuntimeError('grouping exploded')
 
-        monkeypatch.setattr('fused_memory.server.tools.group_search_results', _boom)
+        monkeypatch.setattr('fused_memory.server.tools.group_search_reply', _boom)
         server = create_mcp_server(mock_service)
 
         result = await server._tool_manager.call_tool(
@@ -360,6 +350,58 @@ class TestSearchToolGroupedReads:
             'The fallback must be the PLAIN ungrouped list — exactly what the tool '
             f'returned before grouping existed, got {result["results"]!r}'
         )
+
+
+class TestSearchToolGroupingCeiling:
+    """A search too wide to group says so, rather than looking childless."""
+
+    @staticmethod
+    async def _search_over(hit_count: int) -> dict:
+        mock_service = childless_read_service()
+        hits = [
+            _hit(f'55555555-5555-4555-8555-{index:012d}', f'hit {index}', 0.5, {})
+            for index in range(hit_count)
+        ]
+        mock_service.search = AsyncMock(return_value=SearchResults(hits))
+        server = create_mcp_server(mock_service)
+        return await server._tool_manager.call_tool(
+            'search', {'query': 'test query', 'project_id': _PROJECT_ID, 'limit': 1000},
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_search_above_the_ceiling_is_marked_grouping_skipped(self):
+        result = await self._search_over(GROUPED_SEARCH_HIT_CEILING + 1)
+
+        assert result['grouping_skipped'] == {
+            'hit_count': GROUPED_SEARCH_HIT_CEILING + 1,
+            'ceiling': GROUPED_SEARCH_HIT_CEILING,
+        }, f'An ungrouped wide reply must say so, got keys {sorted(result)!r}'
+        assert len(result['results']) == GROUPED_SEARCH_HIT_CEILING + 1
+
+    @pytest.mark.asyncio
+    async def test_a_default_sized_search_carries_no_marker(self):
+        result = await self._search_over(10)
+
+        assert 'grouping_skipped' not in result, (
+            f'Fault-only loudness: a grouped reply carries no marker, got {sorted(result)!r}'
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_reply_stamps_the_marker_grouping_reported(self, monkeypatch):
+        """The marker is what the grouping layer REPORTED, never re-derived by the tool.
+
+        A small hit list paired with a reported skip: a tool that recomputed the
+        marker from the hit count would drop it.
+        """
+        reported = {'hit_count': 3, 'ceiling': 2}
+
+        async def _reports_a_skip(_service, _project_id, results, **_kwargs):
+            return GroupedSearchReply([hit.model_dump() for hit in results], reported)
+
+        monkeypatch.setattr('fused_memory.server.tools.group_search_reply', _reports_a_skip)
+        result = await self._search_over(3)
+
+        assert result['grouping_skipped'] == reported, f'got keys {sorted(result)!r}'
 
 
 class TestSearchToolBackendReadTimeoutSurfacing:

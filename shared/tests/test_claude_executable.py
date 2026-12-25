@@ -60,7 +60,7 @@ def test_a_surface_never_reads_another_surfaces_override(surface, other_surface)
 
 
 def test_fleet_binding_ignores_the_spawn_override(monkeypatch):
-    from shared.cli_invoke import claude_binary_spec
+    from shared.claude_argv import claude_binary_spec
 
     monkeypatch.setenv('CLAUDE_SPAWN_CLAUDE_BIN', '/opt/pool/claude-pool')
     monkeypatch.delenv('CLAUDE_BINARY', raising=False)

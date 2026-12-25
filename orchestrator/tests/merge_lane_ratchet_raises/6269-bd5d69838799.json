@@ -1,0 +1,18 @@
+{
+  "task_id": "6269",
+  "reason": "review amendment, observability: the advance INFO line again marks contention. Both CAS port adapters log through one _log_contended_advance, whose single branch keeps the first, uncontended advance silent, as the base's lost-CAS-only lines were",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1525,
+      "current": 1526
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6076,
+      "current": 6077
+    }
+  ]
+}

@@ -444,5 +444,24 @@
     "strict_confirm": true,
     "expected": "Failure",
     "provenance": "task 5403 review: a failed reply that discusses rate limits, then fails on codex-cli 0.154.0's context-window error, is not a cap (no confirm keyword)"
+  },
+  {
+    "id": "zcode_status_429_is_cap",
+    "backend": "zcode",
+    "stderr": "    'request-id': '2026111318183197e9e68bf57f4d46',\n    'retry-after': '9827',\n    server: 'ESA',\n    'x-site-cache-status': 'DYNAMIC'\n  },\n  responseStatus: 429,\n  statusCode: undefined\n}\nError: Turn execution failed (traceId: 0d7110fd-887e-4e63-837a-7efac0dcb30e)\n",
+    "api_error_status": 429,
+    "strict_confirm": true,
+    "expected": "CapHit",
+    "resets_at": "none",
+    "provenance": "task 14767; plans/zcode-harness-probe-2026-11.md"
+  },
+  {
+    "id": "pi_status_429_alone_is_failure",
+    "backend": "pi",
+    "output": "some unrelated text",
+    "api_error_status": 429,
+    "strict_confirm": true,
+    "expected": "Failure",
+    "provenance": "task 14767: a pool backend keeps the banner-only rule (cf. auth_status_429_alone_is_failure)"
   }
 ]

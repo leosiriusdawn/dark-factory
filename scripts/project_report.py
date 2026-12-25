@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Protocol, TextIO, TypeVar
 
+import _checkout as _checkout
 import deferral_store
 import orchestrator_projects
 from orchestrator_projects import ProjectTarget

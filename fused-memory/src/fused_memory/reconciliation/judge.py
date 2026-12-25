@@ -11,17 +11,14 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from pydantic import ValidationError
-from shared.cli_invoke import (
+from shared.agent_failure import (
     AgentFailureKind,
-    AgentResult,
-    AllAccountsCappedException,
     build_failure_message,
     classify_agent_failure,
-    classify_cap_kill,
-    invoke_with_cap_retry,
-    no_mcp_servers_config,
-    transcript_evidence_for_session,
 )
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult, classify_cap_kill
 from shared.config_dir import ambient_config_dir
 from shared.cost_store import CapReason, CostStore
 from shared.phantom_verdict import (
@@ -31,6 +28,7 @@ from shared.phantom_verdict import (
     is_phantom_verdict_row,
 )
 from shared.streak import KeyedStreaks
+from shared.transcript import transcript_evidence_for_session
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.invocation_ledger import (
@@ -41,7 +39,7 @@ from fused_memory.models.invocation_ledger import (
 from fused_memory.models.reconciliation import (
     JudgeInvocation,
     JudgeVerdict,
-    StageReport,
+    ReconciliationRun,
     VerdictAction,
     VerdictSeverity,
 )
@@ -49,7 +47,6 @@ from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import (
     RECONCILIATION_CLI_ENV_OVERRIDES,
     RECONCILIATION_CLI_SETTING_SOURCES,
-    RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
 )
 from fused_memory.reconciliation.prompts.judge import JUDGE_SYSTEM_PROMPT
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
@@ -632,7 +629,7 @@ class Judge:
             )
         return NoVerdict(run_id, reason, detail)
 
-    def _build_review_prompt(self, run, recent_verdicts,
+    def _build_review_prompt(self, run: ReconciliationRun, recent_verdicts,
                              combined_actions: list[dict] | None = None) -> str:
         # recent_verdicts is intentionally NOT fed into the LLM prompt.
         # _check_error_trends handles systemic-pattern detection in code; exposing the
@@ -640,18 +637,19 @@ class Judge:
         # findings whenever prior verdicts were non-ok, keeping the streak alive.
         del recent_verdicts
 
-        stage_reports = {}
-        for stage_id, report in run.stage_reports.items():
-            if isinstance(report, StageReport):
-                stage_reports[stage_id] = {
-                    'items_flagged': len(report.items_flagged),
-                    'stats': report.stats,
-                    'llm_calls': report.llm_calls,
-                    'tokens_used': report.tokens_used,
-                }
-            else:
-                # Plain dict entries (e.g. _error injected by harness on failure)
-                stage_reports[stage_id] = report
+        stage_reports = {
+            str(stage_id): {
+                'items_flagged': len(report.items_flagged),
+                'stats': report.stats,
+                'llm_calls': report.llm_calls,
+                'tokens_used': report.tokens_used,
+            }
+            for stage_id, report in run.stage_reports.items()
+        }
+        run_error = (
+            json.dumps(run.error.model_dump(mode='json'), indent=2)
+            if run.error is not None else 'none'
+        )
 
         # Summarize MCP actions
         actions = combined_actions or []
@@ -677,6 +675,9 @@ class Judge:
 
 ### Stage Reports
 {json.dumps(stage_reports, indent=2, default=str)}
+
+### Run Error
+{run_error}
 
 ### MCP Actions ({len(action_summaries)} total)
 {json.dumps(action_summaries, indent=2, default=str)}
@@ -802,13 +803,16 @@ Review this run and provide your verdict as JSON.
                 cwd=Path(self.config.explore_codebase_root),
                 setting_sources=list(RECONCILIATION_CLI_SETTING_SOURCES),
                 env_overrides=dict(RECONCILIATION_CLI_ENV_OVERRIDES),
-                cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
+                # Default cap patience: the judge is a fire-and-forget task, deduped per
+                # run, excluded from recon_busy, whose durable judge_pending marker
+                # survives a restart (harness.py::ReconciliationHarness._spawn_judge),
+                # so a cap wait holds nothing.
                 work_class=RECONCILIATION_WORK_CLASS,
                 **ledger_invoke_kwargs(self._invocation_ledger(run_id, project_id)),
             )
         except AllAccountsCappedException as e:
-            # Cap-wait exhaustion (all accounts capped past the 1800s recon
-            # sanity bound) is a transport/infra failure, not a verdict. Re-raise
+            # Cap-wait exhaustion (all accounts capped past invoke_with_cap_retry's
+            # 14-day sanity bound) is a transport/infra failure, not a verdict. Re-raise
             # as JudgeInfraError so review_run counts/backs-off/escalates it
             # identically to other transport failures, instead of letting it
             # propagate opaquely into review_run's broad except (which would

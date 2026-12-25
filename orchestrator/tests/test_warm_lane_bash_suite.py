@@ -203,6 +203,21 @@ SCRIPT_COVERAGE = {
 #: ported half, which still deducts its 8 root-guarded asserts, and the native
 #: floor is its measured count.  The decision is recorded in
 #: ``orchestrator/tests/warm-lane/README.md`` "Delta 10".
+#:
+#: Dark-factory task 14277 then ported reify task 8635's worktrees-dir env
+#: contract into ``warm-lane-gc.sh`` and ``warm-lane-gc-sweep.sh`` with its
+#: coverage — gc's A5 extra assert, A13 (reify's A11) and H7-H10, 37 asserts,
+#: and the sweep's Block E, 18 — so the floors moved 226 → 263 and 130 → 148.
+#: RE-MEASURED against the suites (``Results: 271 passed, 0 failed`` less
+#: S-discard3's 8 root-guarded asserts, and ``Results: 148 passed, 0
+#: failed``), not raised to absorb a red.  The new asserts carry no skip guard.
+#: NON-VACUOUS by construction: against the pre-port scripts the same files
+#: report ``248 passed, 23 failed`` and ``137 passed, 11 failed``.  Its review
+#: pass added gc's A14 and the sweep's A5, 3 asserts each, which pin that
+#: ``--help`` renders the retired names from the lib's array: the floors moved
+#: 263 → 266 and 148 → 151, re-measured as ``Results: 274 passed`` (less the
+#: same 8) and ``Results: 151 passed``.  Against the hand-typed ``--help`` lists
+#: each suite reported exactly 1 failure, the probe name assert.
 ASSERT_FLOORS = {
     'test_warm_lane_disk_guard.sh': 89,  # 79 + 10 (A10, task 5940)
     'test_warm_lane_degenerate_ref.sh': 95,  # 70 + 11 (K1-K6: the conventional-commit citation arm)
@@ -210,9 +225,11 @@ ASSERT_FLOORS = {
                                              # + 6 (M1-M3: merge arm from shared.merge_subject, task 6716)
                                              # + 5 (M4-M5: the lib refuses an empty merge arm, task 6716)
     'test_thin_warm_lane.sh': 74,  # 45 + 29 (A12 3, B3 2, B3b 6, Block F 18)
-    'test_warm_lane_gc.sh': 226,  # 234 measured − 8 (S-discard3, root-guarded)
+    'test_warm_lane_gc.sh': 266,  # 274 measured − 8 (S-discard3, root-guarded);
+                                  # incl. A5 extra, A13, A14, H7-H10 (40, task 14277)
     'test_warm_lane_gc_native.sh': 217,  # 215 moved from test_warm_lane_gc.sh + 2 (its own TRASH pair)
-    'test_warm_lane_gc_sweep.sh': 130,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
+    'test_warm_lane_gc_sweep.sh': 151,  # 99 + 3 (G6g, task 5940) + 28 (Z, task 7859)
+                                        # + 18 (Block E) + 3 (A5) (task 14277)
     'test_warm_lane_audit.sh': 232,  # 235 measured − 3 (L9, root-guarded); incl. Block R's 3 (task 10896)
     'test_warm_lane_sizing_lifecycle.sh': 65,
     'test_provision_warm_lane_fs.sh': 110,  # 115 measured − 5 (Block I, xfsprogs)
@@ -221,12 +238,14 @@ ASSERT_FLOORS = {
 #: ``test_helpers.sh::test_summary``'s pass/fail protocol line, verbatim.
 _RESULTS_RE = re.compile(r'^Results: (\d+) passed, (\d+) failed$', re.MULTILINE)
 
-#: Kept strictly BELOW the ``timeout(960)`` marker so a hung bash test fails as
-#: one clean pytest failure with its stdout/stderr captured, instead of
-#: pytest-timeout's thread method ``os._exit()``ing the whole xdist worker
-#: (``--max-worker-restart=0`` is set, so that death is unrecoverable).  The 60s
-#: gap is what the post-kill recovery ``communicate(timeout=30)`` below spends,
-#: doubled; it is the reason the pair moves together and never independently.
+#: Kept strictly BELOW the ``timeout(960, func_only=True)`` marker so a hung bash
+#: test fails as one clean pytest failure with its stdout/stderr captured.  The
+#: marker's alarm covers only the test function, so the kill path's
+#: ``pytest.fail`` is reported as one failed item however long pytest takes to
+#: format it (proof: test_warm_lane_bash_timeout_scope.py).  The 60s gap is what
+#: the kill plus the post-kill recovery ``communicate(timeout=30)`` below spend,
+#: doubled, so both finish inside the function's budget; it is the reason the
+#: pair moves together and never independently.
 #:
 #: 300 → 900 on 2026-07-30 (task 3075 debug leg), because 300 was calibrated
 #: against a measurement that no longer holds.  It dated from when
@@ -272,7 +291,7 @@ _HOSTILE_ENV_KEYS = ('GIT_DIR', 'GIT_WORK_TREE')
 #: A PREFIX rule, not a name list.  The relocated scripts read ~30 ``REIFY_*``
 #: override/seam variables (``REIFY_WARM_LANE_MOUNT``,
 #: ``REIFY_WARM_LANE_AUDIT_STATE_DIR``, ``REIFY_WARM_LANE_AUDIT_SAFETY``,
-#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_GC_MOUNT``,
+#: ``REIFY_WARM_LANE_GC_PROTECT_GLOB``, ``REIFY_WARM_LANE_WORKTREES``,
 #: ``REIFY_WARM_LANE_SUDO``, ``REIFY_WARM_LANE_ALLOW_MKFS``, …), and the reasoning
 #: that made ``REIFY_WARM_LANE_MOUNT`` hostile applies unchanged to every sibling:
 #: this host also develops reify, so an operator debugging warm lanes there may
@@ -282,11 +301,14 @@ _HOSTILE_ENV_KEYS = ('GIT_DIR', 'GIT_WORK_TREE')
 #: read from the ambient environment.
 _HOSTILE_ENV_PREFIXES = ('REIFY_',)
 
-# ``timeout(960)``: pytest-timeout ranks a marker above both the ini ``timeout =
-# 60`` and the ``--timeout=300`` every configured invocation passes on the CLI,
-# so a bare local ``pytest tests/warm-lane`` cannot silently get 60s.  It must
-# stay strictly ABOVE ``SUBPROC_TIMEOUT`` — see that constant for why the pair
-# moved 360/300 → 960/900 together, and why moving either alone is a bug.
+# ``timeout(960, func_only=True)``: pytest-timeout ranks a marker above both the
+# ini ``timeout`` and the CLI ``--timeout``, so a bare local
+# ``pytest tests/warm-lane`` cannot silently inherit the much smaller default
+# (orchestrator/pyproject.toml).  ``func_only`` confines the alarm to the test
+# function, so it cannot fire while pytest formats the kill path's failure
+# (test_warm_lane_bash_timeout_scope.py).  It must stay strictly ABOVE
+# ``SUBPROC_TIMEOUT`` — see that constant for why the pair moved 360/300 →
+# 960/900 together, and why moving either alone is a bug.
 # ``xdist_group``: reify classifies all of these as ``pool`` (serialised), and
 # ``lib_live_refs.sh`` walks ``/proc`` for live consumers, where a concurrently
 # running sibling's cwd could perturb a liveness probe.  ``--dist loadgroup`` is
@@ -296,11 +318,13 @@ PYTEST_TIMEOUT = 960
 
 # The ordering the two constants' comments assert, made checkable instead of
 # merely stated.  Raising ``SUBPROC_TIMEOUT`` to or past the marker is the exact
-# footgun the marker exists to prevent — pytest-timeout would fire FIRST and
-# ``os._exit()`` the whole xdist worker under ``--max-worker-restart=0``, losing
-# every remaining item in this serialised group instead of failing one test with
-# its output captured.  A module-level assert, not a test: it must fire at
-# COLLECTION, before a mis-set pair can kill a worker, and it adds no pytest item
+# footgun the marker exists to prevent — pytest-timeout would fire FIRST, while
+# the suite is still being awaited (or, within 30s of the marker, during the
+# post-kill recovery).  That fails the item with a bare timeout instead of the
+# suite's captured output, and an alarm before the ``killpg`` leaves the bash
+# process group running past the item, possibly still holding a lane flock.
+# A module-level assert, not a test: it must fire at
+# COLLECTION, before a mis-set pair can run, and it adds no pytest item
 # (the README's "12 pytest items … measured 47s" figure stays a true statement
 # about the same set).  The 30s margin is the post-kill recovery
 # ``communicate(timeout=30)`` in ``_run_bash_suite``, which must fit inside the
@@ -313,7 +337,7 @@ assert SUBPROC_TIMEOUT + 30 < PYTEST_TIMEOUT, (
 
 pytestmark = [
     pytest.mark.warm_lane_bash,
-    pytest.mark.timeout(PYTEST_TIMEOUT),
+    pytest.mark.timeout(PYTEST_TIMEOUT, func_only=True),
     pytest.mark.xdist_group('warm_lane_bash'),
 ]
 
@@ -405,7 +429,9 @@ def test_every_invocable_script_has_ported_coverage() -> None:
       relocated scripts) and therefore travels UNEXERCISED — the standing gap
       ``lib_portable.sh``'s ``allocate_free_port`` and ``portable_timeout``
       already carry, recorded in
-      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566).
+      ``orchestrator/scripts/warm-lane/README.md`` Delta 11 (task 5566);
+    * ``lib_warm_lane_worktrees.sh`` by ``test_warm_lane_gc.sh`` A13, A14 and
+      H7-H10, and by ``test_warm_lane_gc_sweep.sh`` A5 and Block E (task 14277).
     """
     invocable = {
         p.name for p in WARM_LANE_SCRIPT_DIR.glob('*.sh')
@@ -543,8 +569,8 @@ def _run_bash_suite(name: str) -> tuple[int, str, str]:
             # ``Popen.communicate``'s ``TimeoutExpired`` carries no output (only
             # ``subprocess.run`` repopulates it), so the resumed call is what
             # recovers the captured tail.  Bounded: a pipe held open by a
-            # survivor must not turn this into the >960s pytest-timeout worker
-            # kill that SUBPROC_TIMEOUT exists to stay clear of.
+            # survivor must not run this into the 960s pytest-timeout that
+            # SUBPROC_TIMEOUT exists to stay clear of.
             try:
                 stdout, stderr = proc.communicate(timeout=30)
             except subprocess.TimeoutExpired:  # pragma: no cover

@@ -1,7 +1,7 @@
 """T2: verify-admission config knobs + green-tier reload registration
 (task 2390; PRD plans/verify-oversubscription-control-prd.md).
 
-Fixtures are kept MODULE-LOCAL (not conftest.py) — a conftest.py edit trips
+Fixtures are kept out of conftest.py — a conftest.py edit trips
 verify.py's has_conftest and forces the merge-time verify to fall back to
 running the full owning-package suite instead of a scoped subset (mirrors
 test_config_psi_admission_reload.py's stated rationale).
@@ -9,12 +9,18 @@ test_config_psi_admission_reload.py's stated rationale).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import yaml
+from _gate_fixtures import TEST_DEPLOYED_SHA
+from _loop_settle import settle
+from _yaml_reload_harness import yaml_reload_harness
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -24,6 +30,12 @@ from orchestrator.config import (
     diff_config,
 )
 from orchestrator.verify import admission_policy
+from orchestrator.verify_admission_gate import (
+    AdmissionGate,
+    AdmissionPlan,
+    AdmissionPolicy,
+    gate_for,
+)
 
 
 @pytest.mark.usefixtures("code_default_config")
@@ -67,8 +79,8 @@ class TestVerifyAdmissionTaskSlotsValidation:
 
 
 class TestVerifyAdmissionReloadDisposition:
-    """Every verify_admission knob is green-tier: hot-reloadable without a
-    process restart, mirroring the psi_admission submodel-group pattern.
+    """Every verify_admission knob but the slots dir is green-tier: hot-reloadable
+    without a process restart, mirroring the psi_admission submodel-group pattern.
     """
 
     @pytest.mark.parametrize(
@@ -76,7 +88,6 @@ class TestVerifyAdmissionReloadDisposition:
         [
             'verify_admission_enabled',
             'verify_admission_task_slots',
-            'verify_admission_slots_dir',
             'verify_admission_nice_merge',
             'verify_admission_nice_task',
             'verify_admission_nice_background',
@@ -118,9 +129,12 @@ class TestVerifyAdmissionSlotsDirReload:
     """task 2501: the per-project derived default must survive an
     apply_reload round-trip (model_validate(model_dump()) re-runs the
     idempotent _default_verify_admission_slots_dir validator against an
-    already-derived, non-empty value), and an explicit override must still
-    hot-apply — the field stays on the green-tier RELOADABLE_FIELDS
-    allowlist (I3 under reload).
+    already-derived, non-empty value).
+
+    task 12399: the slots dir is restart-only. gate_for keys the in-process
+    admission gate by it, and the shared.verify_admission flock slots live in
+    it, so hot-applying a new dir would split both into two pools that each
+    admit up to the slot count.
     """
 
     def test_reload_of_sibling_field_preserves_derived_default(self):
@@ -134,14 +148,20 @@ class TestVerifyAdmissionSlotsDirReload:
         assert live.verify_admission_slots_dir == before
         assert live.verify_admission_slots_dir != f'/tmp/df-verify-slots-{os.getuid()}'
 
-    def test_reload_applies_explicit_override(self):
+    @pytest.mark.defect('explore:20261202T072310:2')
+    def test_a_slots_dir_change_is_restart_required(self):
         live = OrchestratorConfig()
-        fresh2 = OrchestratorConfig(verify_admission_slots_dir='/data/x/slots')
+        before = live.verify_admission_slots_dir
 
-        report = apply_reload(live, fresh2)
+        report = apply_reload(live, OrchestratorConfig(verify_admission_slots_dir='/data/x/slots'))
 
-        assert 'verify_admission_slots_dir' in report['applied']
-        assert live.verify_admission_slots_dir == '/data/x/slots'
+        assert 'verify_admission_slots_dir' in report['restart_required']
+        assert 'verify_admission_slots_dir' not in report['applied']
+        assert live.verify_admission_slots_dir == before
+
+    @pytest.mark.defect('explore:20261202T072310:2')
+    def test_the_slots_dir_is_not_reloadable(self):
+        assert 'verify_admission_slots_dir' not in RELOADABLE_FIELDS
 
 
 class TestVerifyAdmissionOrderingKnobs:
@@ -237,3 +257,123 @@ class TestVerifyAdmissionOrderingKnobs:
         ))
 
         assert admission_policy(live).priority_age_secs == 900.0
+
+
+_LAPTOP = 'laptop'
+_LAPTOP_RUNNER = {
+    'name': _LAPTOP, 'ssh_host': 'laptop.invalid', 'git_remote': 'laptop-remote',
+    'df_checkout_path': '/home/laptop/dark-factory',
+}
+
+
+def _admission_doc(
+    slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        'verify_admission_slots_dir': str(slots_dir),
+        'verify_admission_task_slots': task_slots,
+        'verify_admission_order': 'arrival',
+    }
+    if runners:
+        doc['verify_runners'] = list(runners)
+    return doc
+
+
+def _write_admission_yaml(
+    path: Path, slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
+) -> None:
+    path.write_text(yaml.safe_dump(_admission_doc(slots_dir, task_slots=task_slots, runners=runners)))
+
+
+class _Legs:
+    """Task-verify legs on one gate, each holding its turn until ``release``."""
+
+    def __init__(self, gate: AdmissionGate, policy: Callable[[], AdmissionPolicy]) -> None:
+        self._gate = gate
+        self._policy = policy
+        self._release = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
+        self.entered: dict[str, asyncio.Event] = {}
+
+    def start(self, *task_ids: str) -> None:
+        for task_id in task_ids:
+            self.entered[task_id] = asyncio.Event()
+            self._tasks.append(asyncio.create_task(self._leg(task_id)))
+
+    def holding(self, *task_ids: str) -> bool:
+        return all(self.entered[task_id].is_set() for task_id in task_ids)
+
+    async def release(self) -> None:
+        self._release.set()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _leg(self, task_id: str) -> None:
+        request = AdmissionPlan.begin(role='task', task_id=task_id).request(
+            module='orchestrator', scope_kind=None,
+        )
+        async with self._gate.admit(request, self._policy):
+            self.entered[task_id].set()
+            await self._release.wait()
+
+
+class TestReloadReoffersQueuedTurns:
+    """A reload that raises the slot count grants queued legs at once, with no
+    arrival or departure to run the gate's dispatch (task 12399)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_both_queued_waiters(self, tmp_path, monkeypatch):
+        harness, config_path = yaml_reload_harness(
+            tmp_path, monkeypatch, _admission_doc(tmp_path / 'slots', task_slots=1),
+        )
+        gate = gate_for(Path(harness.config.verify_admission_slots_dir))
+        legs = _Legs(gate, lambda: admission_policy(harness.config))
+
+        legs.start('H')
+        try:
+            await settle(lambda: legs.holding('H'), label='H holds the only slot')
+            legs.start('W1', 'W2')
+            await settle(lambda: gate.snapshot().depth == 2, label='W1 and W2 queue')
+
+            _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=3)
+            report = await harness.reload_config()
+
+            assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 3}
+            await settle(lambda: legs.holding('W1', 'W2'), label='the reload grants W1 and W2 a turn')
+            assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W1', 'W2']
+            assert gate.snapshot().depth == 0
+        finally:
+            await legs.release()
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('explore:20261202T072310:1')
+    async def test_a_raised_slot_count_grants_a_remote_hosts_queued_waiter(
+        self, tmp_path, monkeypatch,
+    ):
+        harness, config_path = yaml_reload_harness(
+            tmp_path, monkeypatch,
+            _admission_doc(tmp_path / 'slots', task_slots=1, runners=(_LAPTOP_RUNNER,)),
+            deployed_sha=TEST_DEPLOYED_SHA,
+        )
+        pool = harness._host_pool
+        assert pool.hosts == (_LAPTOP,)
+        gate = pool.gate(_LAPTOP)
+        legs = _Legs(gate, lambda: pool.policy(_LAPTOP, harness.config))
+
+        legs.start('H')
+        try:
+            await settle(lambda: legs.holding('H'), label='H holds the laptop slot')
+            legs.start('W')
+            await settle(lambda: gate.snapshot().depth == 1, label='W queues on the laptop')
+
+            _write_admission_yaml(
+                config_path, tmp_path / 'slots', task_slots=2, runners=(_LAPTOP_RUNNER,),
+            )
+            report = await harness.reload_config()
+
+            assert report['applied']['verify_admission_task_slots'] == {'old': 1, 'new': 2}
+            await settle(lambda: legs.holding('W'), label='the reload grants W a laptop turn')
+            assert [h.request.task_id for h in gate.snapshot().holders] == ['H', 'W']
+            assert gate.snapshot().depth == 0
+        finally:
+            await legs.release()

@@ -22,21 +22,38 @@ from orchestrator.verify import VerifyResult
 
 SHA = 'abc123'
 HOSTS = {DriftLeg.LOCAL: 'workstation', DriftLeg.REMOTE: 'laptop'}
-WIRE_RUN_KEYS = {'leg', 'host', 'sha', 'passed', 'category', 'completed', 'incomplete_causes'}
+WIRE_RUN_KEYS = {
+    'leg', 'host', 'sha', 'passed', 'category', 'completed', 'incomplete_causes',
+    'failing_names', 'archive_paths', 'cause_hint',
+}
 FINDING_KEYS = {
     'merge_sha', 'local_runner', 'remote_runner', 'local', 'remote', 'rerun', 'tip_run', 'reason',
 }
 
 
-def _result(*, passed: bool, category: str = '', incomplete_causes: list[str] | None = None) -> VerifyResult:
+def _result(
+    *,
+    passed: bool,
+    category: str = '',
+    incomplete_causes: list[str] | None = None,
+    test_output: str = '',
+    failing_test_ids: list[str] | None = None,
+    run_all_failed_members: list[str] | None = None,
+    archive_log_paths: list[str] | None = None,
+    cause_hint: str = '',
+) -> VerifyResult:
     return VerifyResult(
         passed=passed,
-        test_output='',
+        test_output=test_output,
         lint_output='',
         type_output='',
         summary='',
         category=category,
         incomplete_causes=incomplete_causes,
+        failing_test_ids=failing_test_ids,
+        run_all_failed_members=run_all_failed_members,
+        archive_log_paths=list(archive_log_paths or []),
+        cause_hint=cause_hint,
     )
 
 
@@ -200,6 +217,9 @@ async def test_event_data_carries_every_run_with_its_verdict_and_completion(fail
         'category': 'lint_error',
         'completed': True,
         'incomplete_causes': [],
+        'failing_names': None,
+        'archive_paths': [],
+        'cause_hint': '',
     }
 
 
@@ -361,3 +381,176 @@ def test_the_flake_suppression_footnote_appears_only_for_a_suppressed_run(passin
     detail = divergence_escalation(finding, escalation_id='esc-__drift__-1').detail
 
     assert ('apply_merge_flake_suppression' in detail) is footnoted
+
+
+# Task 8927: the evidence each drift run carries, and how the escalation reports it.
+
+BOOM = 'tests/test_x.py::test_boom'
+ARCHIVED = ['/srv/data/verify-logs/9827/drift/attempt-1.test-20261216.log']
+
+
+def test_a_passing_run_names_no_failing_tests_and_keeps_its_archive_and_hint():
+    result = _result(
+        passed=True, incomplete_causes=[], archive_log_paths=ARCHIVED, cause_hint='all green',
+    )
+
+    run = _run(DriftLeg.LOCAL, result)
+
+    assert run.failing_names == ()
+    assert run.archive_paths == tuple(result.archive_log_paths)
+    assert run.cause_hint == result.cause_hint
+
+
+@pytest.mark.parametrize(('result', 'names'), [
+    (_result(passed=False, category='test_failure', failing_test_ids=[BOOM]), (BOOM,)),
+    (
+        _result(
+            passed=False, category='test_failure', failing_test_ids=None,
+            test_output=f'FAILED {BOOM} - AssertionError',
+        ),
+        (BOOM,),
+    ),
+    (
+        # A multi-module merge verify unions its children's junit ids: a clean
+        # sibling ([]) beside a module whose junit was never collected leaves
+        # [] although the text names the failure.
+        _result(
+            passed=False, category='test_failure', failing_test_ids=[],
+            test_output=f'FAILED {BOOM} - Failed: Timeout',
+        ),
+        (BOOM,),
+    ),
+    (
+        _result(passed=False, category='test_failure', run_all_failed_members=['test_run_gui_scripts.sh']),
+        ('test_run_gui_scripts.sh',),
+    ),
+    (
+        _result(
+            passed=False, category='test_failure',
+            failing_test_ids=[BOOM, 'tests/test_y.py::test_bang'],
+            run_all_failed_members=['test_run_gui_scripts.sh', BOOM],
+        ),
+        (BOOM, 'tests/test_y.py::test_bang', 'test_run_gui_scripts.sh'),
+    ),
+], ids=[
+    'junit_ids', 'pytest_text_fallback', 'empty_junit_falls_back_to_pytest_text',
+    'run_all_members', 'ids_then_members_deduplicated',
+])
+def test_a_failing_run_names_its_failing_tests(result, names):
+    assert _run(DriftLeg.REMOTE, result).failing_names == names
+
+
+@pytest.mark.parametrize('failing_test_ids', [[], None], ids=['junit_empty', 'no_junit'])
+def test_a_failing_run_that_names_nothing_has_no_failing_names(failing_test_ids):
+    lint_red = _result(
+        passed=False, category='lint_error', failing_test_ids=failing_test_ids,
+        test_output='ruff: E501 line too long',
+    )
+
+    assert _run(DriftLeg.LOCAL, lint_red).failing_names is None
+
+
+@pytest.mark.parametrize(('passed', 'failing_names'), [
+    (True, ('x',)),
+    (False, ()),
+], ids=['pass_naming_a_test', 'failure_naming_an_empty_tuple'])
+def test_a_run_whose_names_contradict_its_verdict_is_refused(passed, failing_names):
+    with pytest.raises(ValueError) as raised:
+        DriftLegRun(
+            leg=DriftLeg.LOCAL,
+            host='workstation',
+            sha=SHA,
+            passed=passed,
+            category='',
+            incomplete_causes=(),
+            failing_names=failing_names,
+            archive_paths=(),
+            cause_hint='',
+        )
+
+    message = str(raised.value)
+    assert str(passed) in message
+    assert repr(failing_names) in message
+
+
+def test_the_wire_run_carries_names_archive_paths_and_cause_hint():
+    named = _run(DriftLeg.REMOTE, _result(
+        passed=False, category='test_failure', incomplete_causes=[], failing_test_ids=[BOOM],
+        archive_log_paths=ARCHIVED, cause_hint='FAILED test_warm_lane_audit.sh',
+    ))
+    unnamed = _run(DriftLeg.LOCAL, _result(passed=False, category='lint_error', incomplete_causes=[]))
+
+    wire, unnamed_wire = named.to_wire(), unnamed.to_wire()
+
+    assert set(wire) == WIRE_RUN_KEYS
+    assert wire['failing_names'] == [BOOM]
+    assert wire['archive_paths'] == ARCHIVED
+    assert wire['cause_hint'] == 'FAILED test_warm_lane_audit.sh'
+    assert unnamed_wire['failing_names'] is None
+    assert unnamed_wire['archive_paths'] == []
+
+
+MANY = [f'tests/test_many.py::test_n{index:02d}' for index in range(25)]
+HINT = 'FAILED test_warm_lane_audit.sh'
+
+
+def _diverged_with_evidence(failing: DriftLeg) -> DriftFinding:
+    """A DIVERGED finding whose failing runs carry names, archive paths and a cause hint.
+
+    The passing leg archived nothing, the re-run named nothing, and the tip run named 25 tests.
+    """
+    first = _result(
+        passed=False, category='test_failure', incomplete_causes=[], failing_test_ids=[BOOM],
+        archive_log_paths=ARCHIVED, cause_hint=HINT,
+    )
+    local, remote = _first_runs({failing: first, _other(failing): PASS})
+    return DriftFinding(
+        DriftOutcome.DIVERGED,
+        SHA,
+        local,
+        remote,
+        rerun=_run(failing, _result(passed=False, category='lint_error', incomplete_causes=[])),
+        tip_run=_run(
+            failing,
+            _result(passed=False, category='test_failure', incomplete_causes=[], failing_test_ids=MANY),
+            sha=TIP,
+        ),
+    )
+
+
+@pytest.mark.parametrize('failing', list(DriftLeg))
+def test_the_divergence_escalation_detail_names_failing_tests_archives_and_the_cause(failing):
+    detail = divergence_escalation(_diverged_with_evidence(failing), escalation_id='esc-__drift__-1').detail
+
+    assert BOOM in detail
+    for path in ARCHIVED:
+        assert path in detail
+    assert HINT in detail
+    assert 'no parseable failing test names' in detail
+    # A passing local leg archives its junit report and plan without reporting
+    # their paths, so the detail claims only that none were reported.
+    assert 'no archived log paths reported' in detail
+    assert 'no logs archived' not in detail
+    for name in MANY[:20]:
+        assert name in detail
+    for name in MANY[20:]:
+        assert name not in detail
+    assert '(+5 more)' in detail
+
+
+@pytest.mark.parametrize('failing', list(DriftLeg))
+def test_the_divergence_escalation_carries_one_evidence_entry_per_run(failing):
+    finding = _diverged_with_evidence(failing)
+
+    esc = divergence_escalation(finding, escalation_id='esc-__drift__-1')
+
+    runs = [finding.local, finding.remote, finding.rerun, finding.tip_run]
+    assert len(esc.evidence) == len(runs)
+    for entry, run in zip(esc.evidence, runs, strict=True):
+        assert run is not None
+        assert entry['observation'] in esc.detail
+        assert run.host in entry['observation']
+        assert run.sha in entry['observation']
+        assert run.sha in entry['measured_at']
+        assert str(run.leg) in entry['ref']
+        assert run.host in entry['ref']

@@ -11,15 +11,14 @@ exercises:
   - α's test_interactive_worktree.py::TestCreateInteractiveWorktreeIsolation
     already proves isolation invariant I1 at the raw git-primitive level
     (direct ``create_interactive_worktree`` + ``git worktree remove``).
-  - β's escalation/tests/test_warm_worktree_verbs.py already covers
-    claim/release verbs — but against a ``SimpleNamespace(git_ops=...)``
-    fake harness with NO real ``WarmLanePool``.
+  - β's verb tests (test_ops_tools.py) already cover claim/release —
+    but against a bare ``GitOps`` with NO real ``WarmLanePool``.
   - δ's test_harness_interactive_reaper.py covers the reaper pass on a bare
     ``Harness`` with no pool involved.
 
 This module drives claim/release THROUGH the β escalation verbs
-(``create_server(...)`` + the FastMCP ``_call_tool`` unit-invocation
-pattern) against a harness that ALSO carries a real ``WarmLanePool`` (K FREE
+(``_escalation_server_factory.py::dark_factory_server`` + the FastMCP
+``_call_tool`` unit-invocation pattern) against a harness that ALSO carries a real ``WarmLanePool`` (K FREE
 lanes) AND a seeded ``scheduler._dispatched`` set, proving I1 holds across
 the entire verb surface (the "B+H integration gate"), then composes the δ
 reaper (I2) into the same flow and re-asserts the pool is still untouched.
@@ -51,9 +50,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _escalation_server_factory import dark_factory_server
 from _git_fixtures import seed_repo
 from escalation.queue import EscalationQueue
-from escalation.server import create_server
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import _run
@@ -65,8 +64,7 @@ pytestmark = pytest.mark.medium
 # ---------------------------------------------------------------------------
 # Repo fixture helpers — copied/adapted per codebase convention (NOT
 # cross-imported from sibling test files; see test_interactive_worktree.py,
-# escalation/tests/test_warm_worktree_verbs.py,
-# test_harness_interactive_reaper.py, test_warm_lane_integration_gate.py).
+# test_ops_tools.py, test_harness_interactive_reaper.py, test_warm_lane_integration_gate.py).
 # ---------------------------------------------------------------------------
 
 
@@ -129,8 +127,7 @@ async def _registered_worktree_paths(repo: Path) -> set[str]:
 # ---------------------------------------------------------------------------
 # Harness + server builder — mirrors _build_harness/_make_orch_config from
 # test_warm_lane_integration_gate.py / test_harness_warm_lane_wiring.py, plus
-# the create_server(...)/_call_tool pattern from
-# escalation/tests/test_warm_worktree_verbs.py.
+# the dark_factory_server(...)/_call_tool pattern from test_ops_tools.py.
 # ---------------------------------------------------------------------------
 
 
@@ -177,12 +174,12 @@ def _build_harness_and_server(
     ``_build_harness``); a real sentinel set is assigned to
     ``harness.scheduler._dispatched`` so the I1 dispatch-capacity assertion
     is a byte-for-byte set-equality snapshot rather than resting on a
-    MagicMock auto-attribute. ``server`` is wired with ``harness=harness``
+    MagicMock auto-attribute. ``server`` is wired with ``harness.git_ops``
     so the β claim/release verbs operate on this exact GitOps/pool instance.
     """
     harness = _build_harness(config)
     harness.scheduler._dispatched = {'sentinel-a', 'sentinel-b'}
-    server = create_server(EscalationQueue(tmp_path / 'esc'), harness=harness)
+    server = dark_factory_server(EscalationQueue(tmp_path / 'esc'), git_ops=harness.git_ops)
     return harness, server
 
 
@@ -551,7 +548,7 @@ class TestColdFallbackNoHarness:
     async def test_claim_reports_structured_error_never_raises(
         self, tmp_path: Path,
     ) -> None:
-        server_no_harness = create_server(EscalationQueue(tmp_path / 'esc'))
+        server_no_harness = dark_factory_server(EscalationQueue(tmp_path / 'esc'))
 
         res = await _call_tool(
             server_no_harness, 'claim_warm_worktree',

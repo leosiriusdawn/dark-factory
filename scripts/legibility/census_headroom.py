@@ -3,13 +3,9 @@ from __future__ import annotations
 
 import enum
 import logging
-import sys
 from dataclasses import dataclass
-from pathlib import Path
 
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
+import _checkout as _checkout
 from shared.cap_markers import looks_like_blocking_banner
 
 logger = logging.getLogger("legibility.census.headroom")

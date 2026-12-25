@@ -16,12 +16,15 @@ import asyncio
 import contextlib
 import functools
 import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from _flake_golden import merge_gate_regression_detail
 from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitOutcome
 
@@ -98,6 +101,18 @@ class _FakeAncestry:
     async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None:
         self.calls.append((ancestor, descendant))
         return self.answers.get((ancestor, descendant), self.default)
+
+
+class _ThreadRecordingQueue(RecordingQueue):
+    """A recording queue that also keeps the thread each submit ran on, by record id."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.submit_threads: dict[str, int] = {}
+
+    def submit(self, escalation) -> str:
+        self.submit_threads[escalation.id] = threading.get_ident()
+        return super().submit(escalation)
 
 
 class _Clock:
@@ -522,6 +537,26 @@ class TestRegressionFromTheDrain:
             assert f'(cycle {cycle})' in summary, summary
             assert commit in ref, ref
 
+    async def test_the_regression_is_written_off_the_loop_through_the_registered_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        loop_thread = threading.get_ident()
+        db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
+        queue = _ThreadRecordingQueue(tmp_path / 'queue')
+
+        await self._regress(db, client, clock, queue)
+
+        (esc,) = queue.regressions()
+        assert queue.submit_threads[esc.id] != loop_thread
+        assert (esc.level, esc.severity, esc.agent_role) == (
+            2, 'critical', 'orchestrator-flake-ledger',
+        )
+        assert esc.task_id == f'flake-regressed-after-resolution:{A}:cycle-2'
+        assert esc.id.startswith('esc-flake-regressed-after-resolution-'), esc.id
+        subject = subject_for(esc.task_id)
+        assert isinstance(subject, SentinelSubject)
+        assert subject.sentinel is Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION
+
     async def test_a_commitless_resolution_is_named_as_such(self, tmp_path: Path) -> None:
         db, clock, client = _db(tmp_path), _Clock(), FakeLedgerTaskClient()
         queue = RecordingQueue(tmp_path / 'queue')
@@ -855,6 +890,27 @@ class TestStaleItemEscalation:
         assert resolved is not None and resolved.status == 'resolved'
         assert resolved.resolved_by == STALE_DUE_ESCALATION_ROLE
         assert len([e for e in queue.submitted if e.task_id == STALE_DUE_ESCALATION_SENTINEL]) == 2
+
+    async def test_the_stale_record_is_written_off_the_loop_carrying_the_claimant(
+        self, tmp_path: Path,
+    ) -> None:
+        loop_thread = threading.get_ident()
+        db, clock = _db(tmp_path), _Clock(T0 + timedelta(minutes=31))
+        client = FakeLedgerTaskClient(unreachable=True)
+        queue = _ThreadRecordingQueue(tmp_path / 'queue')
+        _enqueue(db, A, 0, at=T0)
+
+        await run_drain_pass(
+            db, PROJECT, task_client=client, git=None, escalation_queue=queue,
+            filing_claimant_run_id='run-9810', clock=clock,
+        )
+
+        (stale,) = queue.stale_records()
+        assert queue.submit_threads[stale.id] != loop_thread
+        assert stale.filing_claimant_run_id == 'run-9810'
+        assert (stale.level, stale.severity, stale.category, stale.agent_role) == (
+            1, 'blocking', 'infra_issue', STALE_DUE_ESCALATION_ROLE,
+        )
 
     async def test_a_parked_stale_record_closes_with_a_resolution_class(
         self, tmp_path: Path,

@@ -1,0 +1,18 @@
+{
+  "task_id": "15335",
+  "reason": "batch_state._tree_task_ids_from_wire decodes a scan written before task 15335 (no tree_task_ids key) as naming no tasks, following _uncounted_from_row; its one branch is the tolerance a pre-deploy checkpoint needs",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/batch_state.py",
+      "baseline": 103,
+      "current": 104
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7285,
+      "current": 7286
+    }
+  ]
+}

@@ -1,10 +1,10 @@
-"""Only a FAILED result is offered to the cap detector (task 6213).
+"""A successful reply that quotes a cap banner caps nothing (task 6213).
 
-``UsageGate.detect_cap_hit`` classifies a synthetic ``success=False`` result, so
-a successful reply that merely QUOTES a cap banner would read as a cap, bench a
-healthy account and discard the good reply. A genuine cap arrives as a failure
-(``shared/src/shared/cli_invoke.py::invoke_with_cap_retry``), so a successful
-result is returned unchanged and the detector is not asked, while a failed one
+The slot classifies each attempt once (``InvokeSlot.observe``, through
+``shared/src/shared/cli_invoke.py::invoke_with_cap_retry``), and a successful
+result is OK before any cap tier is read. So a reply that merely QUOTES a cap
+banner neither benches a healthy account nor loses the good reply: it is
+returned unchanged. A genuine cap arrives as a failure, and a failed result
 carrying a banner still caps and fails over.
 """
 
@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 from _usage_gate_test_helpers import make_gate
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry
+from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.testing_retry_clock import fake_retry_clock
 
 _BOUND_SECS = 2.0
 _BANNER = REAL_CLI_CAP_HIT_MESSAGES[0]
@@ -40,18 +41,19 @@ def _scripted(by_token):
 
 
 async def _run(gate, invoke_fn):
-    with patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock):
-        try:
-            return await asyncio.wait_for(
-                invoke_with_cap_retry(
-                    gate, 'lbl',
-                    invoke_fn=invoke_fn,
-                    prompt='p', system_prompt='s', cwd=Path('/tmp'),
-                ),
-                _BOUND_SECS,
-            )
-        finally:
-            await gate.shutdown()
+    fake, clock = fake_retry_clock()
+    try:
+        return await asyncio.wait_for(
+            invoke_with_cap_retry(
+                gate, 'lbl',
+                invoke_fn=invoke_fn,
+                clock=clock,
+                prompt='p', system_prompt='s', cwd=Path('/tmp'),
+            ),
+            _BOUND_SECS,
+        )
+    finally:
+        await gate.shutdown()
 
 
 async def test_a_successful_reply_quoting_a_banner_is_returned_and_caps_nothing():
@@ -61,14 +63,12 @@ async def test_a_successful_reply_quoting_a_banner_is_returned_and_caps_nothing(
         'fake-token-b': AgentResult(success=True, output=_PLAIN_VERDICT),
     })
 
-    with patch.object(gate, 'detect_cap_hit') as detect_cap_hit:
-        result = await _run(gate, invoke_fn)
+    result = await _run(gate, invoke_fn)
 
     assert result.output == _CAP_QUOTING_VERDICT
     assert calls == ['fake-token-a']
     assert gate.active_account_name == 'a'
     assert gate.soonest_resets_at is None
-    detect_cap_hit.assert_not_called()
 
 
 async def test_a_successful_reply_that_is_a_bare_banner_is_returned_unchanged():
@@ -78,12 +78,11 @@ async def test_a_successful_reply_that_is_a_bare_banner_is_returned_unchanged():
         'fake-token-b': AgentResult(success=True, output=_PLAIN_VERDICT),
     })
 
-    with patch.object(gate, 'detect_cap_hit') as detect_cap_hit:
-        result = await _run(gate, invoke_fn)
+    result = await _run(gate, invoke_fn)
 
     assert result.output == _BANNER
     assert calls == ['fake-token-a']
-    detect_cap_hit.assert_not_called()
+    assert gate.capped_account_names == ()
 
 
 async def test_a_failed_reply_carrying_a_banner_still_caps_and_fails_over():

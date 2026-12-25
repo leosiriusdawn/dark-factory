@@ -57,6 +57,7 @@ ALL_DISPATCHABLE_ROLES: tuple[str, ...] = (
     'deep_reviewer',
     'judge',
     'simple_task',
+    'leaf_owner',
 )
 
 # Deliberately nonsense -- config always wins for these 10 known roles (each

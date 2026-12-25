@@ -7,9 +7,9 @@ says whether it holds the home switch, is built through git. Imports no test mod
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
@@ -53,11 +53,14 @@ from orchestrator.verify_cache.observation_store import (
     Writer,
     observation_dir,
 )
+from orchestrator.verify_cache.run_budget import RunBudget
+from orchestrator.verify_cache.stage1.flagged_seconds import FlaggedSecondsMemo
 from orchestrator.verify_cache.stage1.home_switch import HOME_SWITCH_GUARD
 
 STARTED = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 HEAD = 'a' * 40
 WORKER = 'gw0'
+BUDGET_DEADLINE = datetime(2026, 12, 9, 11, 0, tzinfo=UTC)
 
 
 def header(
@@ -164,7 +167,8 @@ class Flags:
 
 @dataclass(frozen=True)
 class PassSpec:
-    """One observed pass: its start and head, its first run's modules and which left observations."""
+    """One observed pass: its start and head, its first run's modules and which left observations, and the CPU
+    of a module named in *cpu* (one user second otherwise)."""
 
     started_at: datetime = STARTED
     head: str = HEAD
@@ -173,6 +177,7 @@ class PassSpec:
     not_run: tuple[ModuleNotRun, ...] = ()
     silent: frozenset[str] = frozenset()
     flags: Flags = Flags()
+    cpu: Mapping[str, CpuTimes] = field(default_factory=dict)
 
 
 def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
@@ -185,7 +190,7 @@ def observed_pass(store: ObservationStore, spec: PassSpec) -> Path:
     modules = tuple(
         ModulePass(
             module,
-            CpuTimes(1.0, 0.0),
+            spec.cpu.get(module, CpuTimes(1.0, 0.0)),
             EndedBy.EXIT if module not in spec.incomplete else EndedBy.TIMEOUT,
             module not in spec.incomplete,
         )
@@ -224,3 +229,27 @@ def commit_home_switch_guard(repo: Path) -> str:
     git(repo, 'add', HOME_SWITCH_GUARD)
     git(repo, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'the home switch')
     return git(repo, 'rev-parse', 'HEAD')
+
+
+def budget_spent_once(event: Callable[[], bool]) -> RunBudget:
+    """A budget whose clock reads one second before its deadline until a reading finds *event()* true, and its
+    deadline at that reading and every later one. A test ties the cut to what the run has done, such as a module
+    delivered, never to how many times the run checks its budget."""
+    happened = False
+
+    def clock() -> datetime:
+        nonlocal happened
+        happened = happened or event()
+        return BUDGET_DEADLINE if happened else BUDGET_DEADLINE - timedelta(seconds=1)
+
+    return RunBudget(BUDGET_DEADLINE, clock)
+
+
+def spent_budget() -> RunBudget:
+    """A budget already spent at its first check."""
+    return budget_spent_once(lambda: True)
+
+
+def memo_beside(store: ObservationStore) -> FlaggedSecondsMemo:
+    """The flagged-seconds memo a test's read of *store* keeps, in the directory ``memo`` beside the store's root."""
+    return FlaggedSecondsMemo(store.root.parent / 'memo')

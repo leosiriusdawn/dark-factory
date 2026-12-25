@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -379,3 +379,24 @@ async def get_memory_by_id(
     if payload is None:
         return None
     return {'id': memory_id, 'content': mem0_payload_text(payload), 'metadata': payload}
+
+
+async def get_memories_by_ids(
+    mem0: Mem0Backend,
+    project_id: str,
+    memory_ids: Sequence[str],
+) -> dict[str, dict]:
+    """Several raw Mem0 point-id reads in ONE batched retrieve: ``{id: record}``.
+
+    The batched sibling of :func:`get_memory_by_id`: each record has the same
+    ``{'id', 'content', 'metadata'}`` shape, an absent id is omitted, no ids
+    is no read, and a backend fault propagates.
+    """
+    unique = list(dict.fromkeys(memory_ids))
+    if not unique:
+        return {}
+    payloads = await mem0.get_points_by_ids(unique, Scope(project_id=project_id))
+    return {
+        memory_id: {'id': memory_id, 'content': mem0_payload_text(payload), 'metadata': payload}
+        for memory_id, payload in payloads.items()
+    }

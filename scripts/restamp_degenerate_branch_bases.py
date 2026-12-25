@@ -55,14 +55,11 @@ from typing import Any
 
 import _checkout as _checkout
 from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata, tasks_db_path
-from migrate_metadata_modules_to_files import (
-    DEFAULT_SERVER,
-    FusedMemoryClient,
-    call_tool_with_retry,
-    write_failure_reason,
-)
+from migrate_metadata_modules_to_files import DEFAULT_SERVER, call_tool_with_retry
 from orchestrator.config import load_config
 from orchestrator.git_ops import CitationPatternInvalid, GitOps, GitQueryFailed
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpToolCaller, McpToolSession
 from shared.tasks_db_readonly import connect_ro
 
 CONFIG_FILENAME = 'dark-factory-orchestrator.yaml'
@@ -89,8 +86,8 @@ class BranchVerdict:
         return self.exclusion is None
 
 
-class RestampClient(FusedMemoryClient):
-    _client_name = 'restamp-degenerate-branch-bases'
+# The clientInfo.name fused-memory files this script's writes under.
+CLIENT_NAME = 'restamp-degenerate-branch-bases'
 
 
 async def judge_branch(
@@ -169,7 +166,7 @@ def _metadata_of(reply: Any) -> dict:
     return raw if isinstance(raw, dict) else decode_metadata(raw)
 
 
-async def _read_task(client: FusedMemoryClient, project_root: Path, task_id: int) -> dict | str:
+async def _read_task(client: McpToolCaller, project_root: Path, task_id: int) -> dict | str:
     """The task as the MCP server holds it now, or why it could not be read."""
     reply = await call_tool_with_retry(
         client, 'get_task', {'id': str(task_id), 'project_root': str(project_root)},
@@ -180,7 +177,7 @@ async def _read_task(client: FusedMemoryClient, project_root: Path, task_id: int
 
 
 async def restamp_one(
-    client: FusedMemoryClient, git_ops: GitOps, project_root: Path, prior: BranchVerdict,
+    client: McpToolCaller, git_ops: GitOps, project_root: Path, prior: BranchVerdict,
 ) -> str | None:
     """Re-check *prior*, write its tip, confirm; return why it failed, or None.
 
@@ -223,7 +220,7 @@ async def restamp_one(
 
 
 async def apply_restamps(
-    client: FusedMemoryClient,
+    client: McpToolCaller,
     git_ops: GitOps,
     project_root: Path,
     eligible: Iterable[BranchVerdict],
@@ -251,7 +248,7 @@ async def main_async(args: argparse.Namespace) -> int:
     print(render_report(project_root, await git_ops.get_main_sha(), verdicts))
     if not args.apply:
         return 0
-    async with RestampClient(args.server_url) as client:
+    async with McpToolSession(args.server_url, client_name=CLIENT_NAME) as client:
         failures = await apply_restamps(
             client, git_ops, project_root, [v for v in verdicts if v.eligible],
         )

@@ -472,12 +472,12 @@ type_check_command: "uv run --project shared pyright scripts/"
 #                  2026-12-13T10:29:56Z on task 5280's branch at its step-7
 #                  commit, loadavg 195.04 -> ~114-138 during the run.
 #                  Still running and at 47% of collected tests after 5562s, with
-#                  no failure printed. That already exceeds the 4100 below, so in
+#                  no failure printed. That already exceeds the 4300 below, so in
 #                  production this recovery form is killed at the budget.
 #
 # Any green run of this form is therefore at least 5562s, so
 # min_budget(S) >= 11100, past the 7200 that ruling D17 caps a leg budget at
-# (tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING).
+# (scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING).
 # No value of this key can cover it, so W and the key below are NOT raised.
 # OPEN GAP, owned by task 13829 (a bound of its own for the serial recovery
 # leg, fleet-wide): until task 13829 lands, ENV_TRANSIENT serial recovery of
@@ -506,15 +506,16 @@ type_check_command: "uv run --project shared pyright scripts/"
 # this command; runs 5-6 are otherwise the same command against the same two
 # target trees as runs 3-4.
 #
-# (2) THE SIZING ARITHMETIC (tasks 11916, 13082 and 13236). W = 1757.71s, run 8 of
+# (2) THE SIZING ARITHMETIC (tasks 11916, 13082, 13236 and 14174). W = 1757.71s, run 8 of
 # (1), the worst GREEN run on record, never the mean. The key declares the
 # larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W and
 # the sweep ceiling that is the CEILING FLOOR stated just above the key,
-# min_leg_budget_for_ceiling(W, ceiling) = 4100, above
+# min_leg_budget_for_ceiling(W, ceiling) = 4300, above
 # MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500. The ~2.6x multiple below is
-# this family's sizing habit, not a gate; 4100 is ~2.33x W.
+# this family's sizing habit, not a gate; 4300 is ~2.45x W.
 # W is the parallel form's archive worst only: the serial recovery form of
 # (1) has no green run and cannot fit under D17, an open gap task 13829 owns.
+# HISTORY (task 13236): the ceiling floor bound at 4100 while the ceiling was 2340.
 # HISTORY (task 13082): the ceiling floor bound at 3600 while the ceiling was 1800.
 # HISTORY (task 11916): min_budget bound at 3500 while the ceiling was <= 1560.
 # HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
@@ -575,7 +576,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 # GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_carries_its_own_measured_verify_budget (this value:
 # declared / measurement-derived floor / strictly below the root ceiling /
-# honoured by the real verify._resolve_verify_timeout resolver), by
+# honoured by the real verify_budget.resolve_verify_timeout resolver), by
 # test_scripts_module_cold_verify_falls_through_to_the_root_cold_ceiling
 # (point (5) above), and, for the CEILING FLOOR below, by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
@@ -586,5 +587,5 @@ type_check_command: "uv run --project shared pyright scripts/"
 # the longest anchored per-test ceiling they spell. Paragraph (2) holds the
 # arithmetic at the current W. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
-# Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
-verify_command_timeout_secs: 4100
+# Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
+verify_command_timeout_secs: 4300

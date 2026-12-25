@@ -19,12 +19,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _uv_index_failure_fixtures import INCIDENT_TYPE_LEG_OUTPUT
 from _verify_config_corpus import ROOT_LINT_COMMAND, ROOT_TYPE_CHECK_COMMAND
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import LegSlot, classify_leg
-from orchestrator.verify_categories import CATEGORY_POLICY, FailureCategory
+from orchestrator.verify_categories import (
+    CATEGORY_POLICY,
+    INFRA_TRANSIENT_CATEGORIES,
+    PREEXISTING_BREAK_SKIP_CATEGORIES,
+    FailureCategory,
+)
 from orchestrator.verify_classify import (
     is_external_kill_rc,
     is_shell_reported_external_kill,
@@ -259,6 +265,37 @@ class TestLegSlotNamesTheRedGate:
         report = result.failure_report()
         assert 'Category: lint_error' in report
         assert 'unknown_test_failure' not in report
+
+
+# The esc-460-5 incident's own three commands, one per slot.
+_INCIDENT_LEG_COMMANDS = (
+    pytest.param(LegSlot.TYPE, 'uv run --extra dev mypy', id='type'),
+    pytest.param(LegSlot.LINT, 'uv run --extra dev ruff check', id='lint'),
+    pytest.param(
+        LegSlot.TEST, "uv run --extra dev pytest -m 'not slow' -n auto --dist loadgroup",
+        id='test',
+    ),
+)
+
+
+@pytest.mark.defect('followup:2984:ecc0b4ab7bffee3d')
+class TestUvIndexFetchFailureIsNotABranchVerdict:
+    """uv failing to reach its package index before the tool ever ran says
+    nothing about the branch. Before task 13904 the type leg of esc-460-5
+    reported type_error, the lint leg lint_error and the test leg
+    unknown_test_failure, and the run was probed as a preexisting main
+    break."""
+
+    @pytest.mark.parametrize(('slot', 'cmd'), _INCIDENT_LEG_COMMANDS)
+    def test_incident_leg_is_env_transient(self, slot, cmd):
+        category = classify_leg(slot, 1, INCIDENT_TYPE_LEG_OUTPUT, False, cmd)
+        assert category == FailureCategory.ENV_TRANSIENT
+
+    @pytest.mark.parametrize(('slot', 'cmd'), _INCIDENT_LEG_COMMANDS)
+    def test_incident_leg_skips_the_main_break_probe_and_is_retried(self, slot, cmd):
+        category = classify_leg(slot, 1, INCIDENT_TYPE_LEG_OUTPUT, False, cmd)
+        assert category in PREEXISTING_BREAK_SKIP_CATEGORIES
+        assert category in INFRA_TRANSIENT_CATEGORIES
 
 
 _XDIST_ABORT_FIXTURES = Path(__file__).parent / 'fixtures' / 'verify_xdist_abort'
@@ -825,6 +862,16 @@ class TestTheWorstLegDecidesTheRun:
                 },
                 'unknown_test_failure', ['unknown_test_failure', 'env_transient'],
                 id='unknown_test_failure_outranks_env_transient',
+            ),
+            pytest.param(
+                {
+                    'test': (1, INCIDENT_TYPE_LEG_OUTPUT),
+                    'lint': (1, INCIDENT_TYPE_LEG_OUTPUT),
+                    'type_': (1, INCIDENT_TYPE_LEG_OUTPUT),
+                },
+                'env_transient', ['env_transient', 'env_transient', 'env_transient'],
+                id='uv_index_unreachable_on_every_leg_is_env_transient',
+                marks=pytest.mark.defect('followup:2984:ecc0b4ab7bffee3d'),
             ),
         ],
     )

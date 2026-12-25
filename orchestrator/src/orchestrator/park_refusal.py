@@ -2,7 +2,7 @@
 
 The class is a candidate whose modules are free of holders but covered by
 active parks, none of which outranks it: a same-tier peer's park, or a
-weaker one.  Only the scored scan's strict top earns skips and parks, so such
+weaker one.  Only the scored scan's strict top earns skips, so such
 a candidate earns nothing while it waits, and waits as long as the park owner
 does.  The scheduler makes that wait visible (``EventType.park_refused``)
 rather than reserving for it.

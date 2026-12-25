@@ -1,7 +1,8 @@
 """C4's settle and scoring rules for a shadow cell (plans/live-shadow-eval-prd.md C4).
 
 One purpose: which production outcome a phase cell settles against (a landing
-read from ``merge_finalized``, or a cancellation read from the task), and,
+read from ``merge_finalized`` or ``train_merged``, or a cancellation read from
+the task), and,
 given a cell's persisted ``EvalMetrics`` and that reference, what the cell
 scores. The coordinator consumes it for the
 consequence leg-2 gate, and theta1's report applies the same rules to the

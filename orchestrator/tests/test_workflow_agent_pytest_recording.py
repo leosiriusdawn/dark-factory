@@ -21,6 +21,7 @@ import pytest
 from _invoke_probe_fixtures import git_ops as git_ops
 from _invoke_probe_fixtures import git_repo as git_repo
 from _invoke_probe_fixtures import task_assignment as task_assignment
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import _config, _make_transcript_workflow, fixed_prompt
 from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.project_layout import verify_outcomes_db
@@ -94,7 +95,7 @@ async def _invoke(git_repo: Path, git_ops, task_assignment, then: Callable[[], A
     with patch(
         'orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock, side_effect=_agent(cwd, seen, then),
     ):
-        await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), cwd)
+        await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
     return config, cwd, seen
 
 

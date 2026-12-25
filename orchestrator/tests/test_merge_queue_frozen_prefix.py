@@ -59,10 +59,12 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     RecordingEscalations,
+    VerifyTasks,
+    inflight_entry,
     lane_scene_config,
     make_lane,
-    pending_verify_task,
 )
+from _merge_lane_fakes import verifies as verifies
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
@@ -204,27 +206,6 @@ def _make_fake_item(
     return req, item
 
 
-def _make_inflight_entry(
-    item: SpeculativeItem,
-    *,
-    verifying: bool = True,
-) -> InflightEntry:
-    """Build an InflightEntry for unit tests.
-
-    verifying=True  → a verify that never completes, so the entry is frozen
-                       and its verify is alive.
-    verifying=False → verify_task=None (passthrough entry; excluded from the
-                       frozen prefix by §5.3 definition).
-    """
-    return InflightEntry(
-        item=item,
-        lease=None,
-        verify_task=pending_verify_task() if verifying else None,
-        merge_wt=None,
-        was_speculative=False,
-    )
-
-
 # ── The lane-state seam, and the public observations that replace it ─────────
 #
 # §5.3's accessors are pure functions of the lane's in-flight region and its
@@ -362,7 +343,7 @@ class TestFrozenAndUnfrozenAccessors:
         assert worker.unfrozen_suffix() == ()
 
     async def test_two_verifying_inflight_in_frozen_prefix(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Two verifying InflightEntry items → frozen_prefix() == (rid_a, rid_b)."""
         worker = _make_worker(git_ops)
@@ -370,8 +351,8 @@ class TestFrozenAndUnfrozenAccessors:
                                     config=config, git_repo=git_repo)
         _, item_b = _make_fake_item('t-b', base_sha='aaa1', merge_commit='aaa2',
                                     config=config, git_repo=git_repo)
-        entry_a = _make_inflight_entry(item_a, verifying=True)
-        entry_b = _make_inflight_entry(item_b, verifying=True)
+        entry_a = inflight_entry(item_a, verify_task=verifies.pending())
+        entry_b = inflight_entry(item_b, verify_task=verifies.pending())
         _seed_frozen(worker, entry_a)
         _seed_frozen(worker, entry_b)
 
@@ -379,7 +360,7 @@ class TestFrozenAndUnfrozenAccessors:
         assert fp == (item_a.request.request_id, item_b.request.request_id)
 
     async def test_passthrough_excluded_from_frozen_prefix(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """A passthrough entry (verify_task=None) is EXCLUDED from frozen_prefix()."""
         worker = _make_worker(git_ops)
@@ -387,8 +368,8 @@ class TestFrozenAndUnfrozenAccessors:
                                     config=config, git_repo=git_repo)
         _, item_pass = _make_fake_item('t-pass', base_sha='aaa1', merge_commit=None,
                                        config=config, git_repo=git_repo)
-        entry_a = _make_inflight_entry(item_a, verifying=True)
-        entry_pass = _make_inflight_entry(item_pass, verifying=False)  # passthrough
+        entry_a = inflight_entry(item_a, verify_task=verifies.pending())
+        entry_pass = inflight_entry(item_pass, verify_task=None)  # passthrough
         _seed_frozen(worker, entry_a)
         _seed_frozen(worker, entry_pass)
 
@@ -416,14 +397,14 @@ class TestFrozenAndUnfrozenAccessors:
         assert hi_idx < n1_idx < n2_idx
 
     async def test_frozen_and_unfrozen_are_disjoint(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """frozen_prefix() and unfrozen_suffix() must be disjoint sets."""
         worker = _make_worker(git_ops)
         _, item_a = _make_fake_item('t-a', base_sha='aaa0', merge_commit='aaa1',
                                     config=config, git_repo=git_repo)
         _, item_b = _make_fake_item('t-b', config=config, git_repo=git_repo)
-        entry_a = _make_inflight_entry(item_a, verifying=True)
+        entry_a = inflight_entry(item_a, verify_task=verifies.pending())
         _seed_frozen(worker, entry_a)
         req_b = item_b.request
         _seed_suffix(worker, req_b)
@@ -451,18 +432,18 @@ class TestFrozenPrefixTip:
         assert worker.frozen_prefix_tip('mainsha0') == 'mainsha0'
 
     async def test_single_verifying_entry_returns_merge_commit(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """One verifying inflight entry → tip is its merge_commit."""
         worker = _make_worker(git_ops)
         _, item = _make_fake_item('t-x', base_sha='main0', merge_commit='commitX',
                                   config=config, git_repo=git_repo)
-        entry = _make_inflight_entry(item, verifying=True)
+        entry = inflight_entry(item, verify_task=verifies.pending())
         _seed_frozen(worker, entry)
         assert worker.frozen_prefix_tip('main0') == 'commitX'
 
     async def test_two_stacked_entries_returns_newest(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Two stacked entries: tip is the second (newest/top-of-stack) merge_commit."""
         worker = _make_worker(git_ops)
@@ -470,14 +451,14 @@ class TestFrozenPrefixTip:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='commitX', merge_commit='commitY',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_e, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         # Deque order: D (left/head) → E (right/tail); tip is E (last/newest)
         assert worker.frozen_prefix_tip('main0') == 'commitY'
 
     async def test_passthrough_entry_skipped(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Entry with no merge_commit (passthrough/conflict) skipped in tip walk."""
         worker = _make_worker(git_ops)
@@ -487,8 +468,8 @@ class TestFrozenPrefixTip:
         # A passthrough entry (merge_result=None → no merge_commit)
         _, item_p = _make_fake_item('t-p', base_sha='main0', merge_commit=None,
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_v, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_p, verifying=False))
+        _seed_frozen(worker, inflight_entry(item_v, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_p, verify_task=None))
 
         # The passthrough is not frozen; tip is still the verifying entry's commit
         assert worker.frozen_prefix_tip('main0') == 'commitV'
@@ -505,7 +486,7 @@ class TestCheckFrozenPrefixInvariant:
     """
 
     async def test_well_formed_stack_returns_empty(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """D.base==main_sha, D.merge_commit==Dc; E.base==Dc, E.merge_commit==Ec → []."""
         worker = _make_worker(git_ops)
@@ -514,14 +495,14 @@ class TestCheckFrozenPrefixInvariant:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='commitDc', merge_commit='commitEc',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_e, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         violations = worker.check_frozen_prefix_invariant(main_sha)
         assert violations == [], f'expected no violations, got: {violations}'
 
     async def test_broken_base_chain_returns_violation(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """E.base_sha is a speculative-only SHA (not D's merge_commit) → non-empty violations."""
         worker = _make_worker(git_ops)
@@ -532,8 +513,8 @@ class TestCheckFrozenPrefixInvariant:
         _, item_e = _make_fake_item('t-e', base_sha='wrong_speculative_sha',
                                     merge_commit='commitEc',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_e, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         violations = worker.check_frozen_prefix_invariant(main_sha)
         assert len(violations) > 0, 'expected a base-chain violation'
@@ -541,7 +522,7 @@ class TestCheckFrozenPrefixInvariant:
         assert item_e.request.request_id in ' '.join(violations)
 
     async def test_lone_head_off_main_is_intact(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """A lone head whose base is not main_sha, and not a recorded dead
         commit, breaks nothing: INV-3 is chain-intact, not base == main (task 5302).
@@ -549,19 +530,19 @@ class TestCheckFrozenPrefixInvariant:
         worker = _make_worker(git_ops)
         _, item_d = _make_fake_item('t-d', base_sha='older-main', merge_commit='commitDc',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         assert worker.check_frozen_prefix_invariant('main000') == []
 
     async def test_disjointness_violation(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """A request_id in BOTH frozen prefix and unfrozen suffix → disjointness violation."""
         worker = _make_worker(git_ops)
         main_sha = 'main000'
         req, item_d = _make_fake_item('t-d', base_sha=main_sha, merge_commit='commitDc',
                                       config=config, git_repo=git_repo)
-        entry = _make_inflight_entry(item_d, verifying=True)
+        entry = inflight_entry(item_d, verify_task=verifies.pending())
         _seed_frozen(worker, entry)
         # Same request also in lane buffer — violates frozen/suffix disjointness
         _seed_suffix(worker, req)
@@ -586,7 +567,7 @@ class TestFrozenPrefixPropertyTest:
     """
 
     async def test_inflight_immutable_under_suffix_reorder(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """(a) In-flight entries are unchanged after suffix reorder + recompute.
 
@@ -609,8 +590,8 @@ class TestFrozenPrefixPropertyTest:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='sha-Dc', merge_commit='sha-Ec',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_e, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         # F and G are lane-buffer items (simple MergeRequest objects; fake branches
         # that recompute_suffix_conflict_graph will fail-open on for edges/footprint,
@@ -664,7 +645,7 @@ class TestFrozenPrefixPropertyTest:
             )
 
     async def test_frozen_rid_excluded_from_suffix_graph(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """(b) Exclusion filter: a frozen rid pushed into the lane buffers is excluded.
 
@@ -681,7 +662,7 @@ class TestFrozenPrefixPropertyTest:
         req_d, item_d = _make_fake_item('t-d-excl', base_sha=main_sha,
                                         merge_commit='sha-Dc-excl',
                                         config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # Intentionally push the SAME request into the lane buffers (simulates the
         # bug this filter guards against: a frozen rid leaking into the suffix).
@@ -727,7 +708,7 @@ class TestSnapshotFrozenPrefixKey:
         }, f"unexpected frozen_prefix shape: {fp}"
 
     async def test_two_verifying_inflight_snapshot_shape(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Two verifying in-flight items → frozen_prefix reflects them."""
         worker = _make_worker(git_ops)
@@ -735,8 +716,8 @@ class TestSnapshotFrozenPrefixKey:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='Dc', merge_commit='Ec',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
-        _seed_frozen(worker, _make_inflight_entry(item_e, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         snap = worker.snapshot()
         fp = snap['frozen_prefix']
@@ -799,7 +780,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """Candidate base_sha != frozen_prefix_tip → exactly one WARNING logged."""
         import logging
@@ -811,7 +792,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # Candidate item: base_sha is a speculative-only SHA (not the frozen tip)
         req_e, item_e = _make_fake_item(
@@ -845,7 +826,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """Candidate base_sha == frozen_prefix_tip(main) → NO warning logged."""
         import logging
@@ -857,7 +838,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # Candidate item: base_sha == frozen_prefix_tip (correct)
         _, item_e = _make_fake_item(
@@ -905,7 +886,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
         self,
         git_ops: GitOps,
         config: OrchestratorConfig,
-        git_repo: Path,
+        git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """The dispatch guard never mutates worker state."""
         worker = _make_worker(git_ops)
@@ -913,7 +894,7 @@ class TestWarnIfVerifyBaseNotFrozenTip:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # Candidate with wrong base (triggers warning path)
         _, item_e = _make_fake_item(
@@ -953,7 +934,7 @@ class TestRemergeCarveOutAtDispatchGuard:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """CARVE-OUT: a recovery item with base != frozen tip logs NO warning."""
         import logging
@@ -966,7 +947,7 @@ class TestRemergeCarveOutAtDispatchGuard:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # A recovery re-merge that fell to main (here 'main0'), not onto the
         # frozen tip 'sha-Dc'.
@@ -991,7 +972,7 @@ class TestRemergeCarveOutAtDispatchGuard:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """CONTROL: the carve-out is narrow — an ordinary item still warns once.
 
@@ -1006,7 +987,7 @@ class TestRemergeCarveOutAtDispatchGuard:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         _, item_e = _make_fake_item(
             't-e', base_sha='main0', merge_commit='sha-Ec',
@@ -1028,7 +1009,7 @@ class TestRemergeCarveOutAtDispatchGuard:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """CONTROL: base == frozen tip → no warning, marker or not (unchanged path)."""
         import logging
@@ -1039,7 +1020,7 @@ class TestRemergeCarveOutAtDispatchGuard:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         for marked in (False, True):
             caplog.clear()
@@ -1097,7 +1078,7 @@ class TestGuardWarningCarriesCallTimeContext:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """(1) task_id, request_id, actual base, expected tip and verify_depth.
 
@@ -1121,7 +1102,7 @@ class TestGuardWarningCarriesCallTimeContext:
             't-d', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         req_e, item_e = _make_fake_item(
             't-e', base_sha='live-main-tip', merge_commit='sha-Ec',
@@ -1172,7 +1153,7 @@ class TestFinalizingHeadInFrozenPrefix:
     """
 
     async def test_verifying_finalizing_head_appears_first(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """_finalizing_head with phase='verifying' appears FIRST in frozen_prefix().
 
@@ -1185,8 +1166,8 @@ class TestFinalizingHeadInFrozenPrefix:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='sha-Dc', merge_commit='sha-Ec',
                                     config=config, git_repo=git_repo)
-        entry_d = _make_inflight_entry(item_d, verifying=True)  # phase='verifying'
-        entry_e = _make_inflight_entry(item_e, verifying=True)
+        entry_d = inflight_entry(item_d, verify_task=verifies.pending())  # phase='verifying'
+        entry_e = inflight_entry(item_e, verify_task=verifies.pending())
 
         _seed_finalizing_head(worker, entry_d)
         _seed_frozen(worker, entry_e)
@@ -1199,7 +1180,7 @@ class TestFinalizingHeadInFrozenPrefix:
         assert fp[1] == item_e.request.request_id
 
     async def test_verifying_finalizing_head_tip_is_inflight_newest(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """frozen_prefix_tip() returns the newest _inflight commit, not the
         finalizing_head commit.
@@ -1215,8 +1196,8 @@ class TestFinalizingHeadInFrozenPrefix:
                                     config=config, git_repo=git_repo)
         _, item_e = _make_fake_item('t-e', base_sha='sha-Dc', merge_commit='sha-Ec',
                                     config=config, git_repo=git_repo)
-        entry_d = _make_inflight_entry(item_d, verifying=True)
-        entry_e = _make_inflight_entry(item_e, verifying=True)
+        entry_d = inflight_entry(item_d, verify_task=verifies.pending())
+        entry_e = inflight_entry(item_e, verify_task=verifies.pending())
 
         _seed_finalizing_head(worker, entry_d)
         _seed_frozen(worker, entry_e)
@@ -1229,7 +1210,7 @@ class TestFinalizingHeadInFrozenPrefix:
         )
 
     async def test_passthrough_phase_finalizing_head_excluded(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """_finalizing_head with a non-qualifying phase is excluded from frozen_prefix().
 
@@ -1241,7 +1222,7 @@ class TestFinalizingHeadInFrozenPrefix:
 
         _, item_p = _make_fake_item('t-p', base_sha='main0', merge_commit='sha-Pc',
                                     config=config, git_repo=git_repo)
-        entry_p = _make_inflight_entry(item_p, verifying=True)
+        entry_p = inflight_entry(item_p, verify_task=verifies.pending())
         _seed_finalizing_head(
             worker, entry_p, phase=ItemLifecycleState.DISPATCHING,  # non-qualifying
         )
@@ -1255,7 +1236,7 @@ class TestFinalizingHeadInFrozenPrefix:
         assert worker.frozen_prefix_tip('main-sentinel') == 'main-sentinel'
 
     async def test_gate_reverify_finalizing_head_included(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """_finalizing_head with phase='gate_reverify' is included in frozen_prefix().
 
@@ -1265,7 +1246,7 @@ class TestFinalizingHeadInFrozenPrefix:
 
         _, item_g = _make_fake_item('t-g', base_sha='main0', merge_commit='sha-Gc',
                                     config=config, git_repo=git_repo)
-        entry_g = _make_inflight_entry(item_g, verifying=True)
+        entry_g = inflight_entry(item_g, verify_task=verifies.pending())
         # gate_reverify: a qualifying phase distinct from 'verifying'
         _seed_finalizing_head(
             worker, entry_g, then=ItemLifecycleState.GATE_REVERIFY,
@@ -1286,7 +1267,7 @@ class TestFinalizingHeadInFrozenPrefix:
         config: OrchestratorConfig,
         git_repo: Path,
         status: InflightStatus,
-        then: ItemLifecycleState | None,
+        then: ItemLifecycleState | None, verifies: VerifyTasks,
     ) -> None:
         """A vacated finalize head is not frozen, whatever its phase (task 5302).
 
@@ -1297,7 +1278,9 @@ class TestFinalizingHeadInFrozenPrefix:
         worker = _make_worker(git_ops)
         _, item_h = _make_fake_item('t-h', base_sha='main0', merge_commit='phantom-c',
                                     config=config, git_repo=git_repo)
-        entry_h = dataclasses.replace(_make_inflight_entry(item_h), status=status)
+        entry_h = dataclasses.replace(
+            inflight_entry(item_h, verify_task=verifies.pending()), status=status,
+        )
         _seed_finalizing_head(worker, entry_h, then=then)
 
         assert worker.frozen_prefix() == ()
@@ -1305,7 +1288,7 @@ class TestFinalizingHeadInFrozenPrefix:
         assert worker.frozen_prefix_tip('main0') == 'main0'
 
     async def test_vacated_finalizing_head_yields_to_live_deque_entry(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """Behind a vacated finalize head, the live deque entry is the whole prefix."""
         worker = _make_worker(git_ops)
@@ -1314,10 +1297,10 @@ class TestFinalizingHeadInFrozenPrefix:
         _, item_e = _make_fake_item('t-e', base_sha='main0', merge_commit='sha-Ec',
                                     config=config, git_repo=git_repo)
         entry_h = dataclasses.replace(
-            _make_inflight_entry(item_h), status=InflightStatus.REQUEUED,
+            inflight_entry(item_h, verify_task=verifies.pending()), status=InflightStatus.REQUEUED,
         )
         _seed_finalizing_head(worker, entry_h)
-        _seed_frozen(worker, _make_inflight_entry(item_e))
+        _seed_frozen(worker, inflight_entry(item_e, verify_task=verifies.pending()))
 
         assert worker.frozen_prefix() == (item_e.request.request_id,)
         assert worker.frozen_prefix_tip('main0') == 'sha-Ec'
@@ -1327,7 +1310,7 @@ class TestFinalizingHeadInFrozenPrefix:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """Replay of PRD §5.3 class (a): 2026-08-08, tasks 5687/5830.
 
@@ -1341,7 +1324,7 @@ class TestFinalizingHeadInFrozenPrefix:
         _, item_h = _make_fake_item('t-5687', base_sha='main0', merge_commit='phantom-c',
                                     config=config, git_repo=git_repo)
         entry_h = dataclasses.replace(
-            _make_inflight_entry(item_h), status=InflightStatus.REQUEUED,
+            inflight_entry(item_h, verify_task=verifies.pending()), status=InflightStatus.REQUEUED,
         )
         _seed_finalizing_head(worker, entry_h, then=ItemLifecycleState.FINALIZING)
         _, item_c = _make_fake_item('t-5830', base_sha='main0', merge_commit='sha-Cc',
@@ -1354,14 +1337,15 @@ class TestFinalizingHeadInFrozenPrefix:
         assert warnings == []
 
     async def test_live_finalizing_head_is_still_frozen(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """CONTROL: a finalize head that was not vacated stays frozen."""
         worker = _make_worker(git_ops)
         _, item_h = _make_fake_item('t-h', base_sha='main0', merge_commit='sha-Hc',
                                     config=config, git_repo=git_repo)
         _seed_finalizing_head(
-            worker, _make_inflight_entry(item_h), then=ItemLifecycleState.FINALIZING,
+            worker, inflight_entry(item_h, verify_task=verifies.pending()),
+            then=ItemLifecycleState.FINALIZING,
         )
 
         assert worker.frozen_prefix() == (item_h.request.request_id,)
@@ -1434,7 +1418,7 @@ class TestDispatchItemGuardWiring:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         """Guard fires a WARNING on the real VerifyDispatcher.dispatch path when base_sha ≠ frozen tip.
 
@@ -1453,7 +1437,7 @@ class TestDispatchItemGuardWiring:
             't-d-frozen', base_sha='main0', merge_commit='sha-Dc',
             config=config, git_repo=git_repo,
         )
-        _seed_frozen(worker, _make_inflight_entry(item_d, verifying=True))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
 
         # Dispatch item: base_sha='wrong-base' does not match frozen tip 'sha-Dc'.
         req_e, item_e = _make_fake_item(
@@ -1557,14 +1541,14 @@ class TestVerifyBaseDetectorKey:
 
     def _lane(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
-        escalations: RecordingEscalations | None = None,
+        verifies: VerifyTasks, escalations: RecordingEscalations | None = None,
     ) -> tuple[SpeculativeMergeWorker, RecordingEscalations]:
         """A lane whose frozen prefix is one verifying head with merge commit 'sha-Dc'."""
         escalations = RecordingEscalations() if escalations is None else escalations
         worker = _no_permit_lane(git_ops, escalations)
         _, item_d = _make_fake_item('t-d-frozen', base_sha='fake-main', merge_commit='sha-Dc',
                                     config=config, git_repo=git_repo)
-        _seed_frozen(worker, _make_inflight_entry(item_d))
+        _seed_frozen(worker, inflight_entry(item_d, verify_task=verifies.pending()))
         return worker, escalations
 
     def _candidate(
@@ -1575,9 +1559,9 @@ class TestVerifyBaseDetectorKey:
         return dataclasses.replace(item, speculative=True, merge_wt=git_repo)
 
     async def test_divergent_dispatch_is_published_and_escalated(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
-        worker, escalations = self._lane(git_ops, config, git_repo)
+        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
         item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
 
         entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
@@ -1594,11 +1578,11 @@ class TestVerifyBaseDetectorKey:
         git_ops: GitOps,
         config: OrchestratorConfig,
         git_repo: Path,
-        caplog: pytest.LogCaptureFixture,
+        caplog: pytest.LogCaptureFixture, verifies: VerifyTasks,
     ) -> None:
         import logging
 
-        worker, _ = self._lane(git_ops, config, git_repo, _FailingEscalations())
+        worker, _ = self._lane(git_ops, config, git_repo, verifies, _FailingEscalations())
         item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
@@ -1612,9 +1596,9 @@ class TestVerifyBaseDetectorKey:
         await _settle(entry)
 
     async def test_divergent_successor_reads_as_a_chain_link_break_not_a_verify_base_string(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
-        worker, _ = self._lane(git_ops, config, git_repo)
+        worker, _ = self._lane(git_ops, config, git_repo, verifies)
         item_e = self._candidate('t-e', 'wrong-base', config, git_repo)
 
         entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')
@@ -1626,12 +1610,12 @@ class TestVerifyBaseDetectorKey:
         await _settle(entry)
 
     async def test_open_l1_dedups_a_second_divergence(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
         """The second detection goes through the guard directly: the lane's one
         local host is still leased to the first verify, so a second full
         dispatch would be parked before reaching the guard."""
-        worker, escalations = self._lane(git_ops, config, git_repo)
+        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
         first = await _dispatch_on_main(
             worker, git_ops, self._candidate('t-e', 'wrong-base', config, git_repo), 'fake-main',
         )
@@ -1644,9 +1628,9 @@ class TestVerifyBaseDetectorKey:
         await _settle(first)
 
     async def test_dispatch_on_the_tip_records_nothing(
-        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path, verifies: VerifyTasks,
     ) -> None:
-        worker, escalations = self._lane(git_ops, config, git_repo)
+        worker, escalations = self._lane(git_ops, config, git_repo, verifies)
         item_e = self._candidate('t-e', 'sha-Dc', config, git_repo)
 
         entry = await _dispatch_on_main(worker, git_ops, item_e, 'fake-main')

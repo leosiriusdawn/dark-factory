@@ -472,7 +472,7 @@ async def test_planning_mode_operational_stamp_preserves_siblings_and_survives_u
     assert meta['human_decomposed'] is True, f'got {meta!r}'
 
     updated = await server._tool_manager.call_tool(
-        'update_task', {'id': task_id, 'project_root': root, 'metadata': {'x_followup': 1}},
+        'update_task', {'id': task_id, 'project_root': root, 'metadata': {'x_followup': 1}, 'metadata_mode': 'merge'},
     )
     assert 'error' not in updated, f'update_task failed unexpectedly: {updated!r}'
 

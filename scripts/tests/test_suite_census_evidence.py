@@ -10,6 +10,7 @@ import suite_census_evidence as ev
 import suite_census_outcomes as oc
 from orchestrator.flake_ledger import UNKNOWN_TEST_ID, FlakeCallSite
 from shared.project_layout import runs_db
+from shared.runs_read.flake import flake_test_occurrences
 from suite_census_fixtures import (
     flake_db,
     git_tree,
@@ -130,6 +131,22 @@ class TestPytestEvidence:
         (flake,) = [w for w in evidence.windows if w.source == 'flake_occurrence']
         assert (flake.present, flake.artefacts) == (False, 0)
         assert _observations(list(evidence.records()), 'flake_occurrence') == []
+
+    def test_the_flake_window_is_labelled_with_the_shared_query_it_reads(self, root):
+        (flake,) = [
+            w for w in ev.pytest_evidence(root, root).windows if w.source == 'flake_occurrence'
+        ]
+        assert flake.pattern == f'data/orchestrator/runs.db: {flake_test_occurrences().sql}'
+
+    def test_a_runs_db_that_is_not_a_database_is_an_absent_window_and_one_unresolved(self, root):
+        runs_db(root).write_bytes(b'this is not a sqlite database\n' * 64)
+        evidence = ev.pytest_evidence(root, root)
+        (flake,) = [w for w in evidence.windows if w.source == 'flake_occurrence']
+        assert (flake.present, flake.artefacts, flake.first, flake.last) == (False, 0, None, None)
+        records = list(evidence.records())
+        assert _observations(records, 'flake_occurrence') == []
+        (unresolved,) = _unresolved(records, 'flake_occurrence')
+        assert unresolved.startswith('data/orchestrator/runs.db: ')
 
     def test_a_corrupt_archive_is_unresolved_and_the_rest_still_read(self, root):
         corrupt = (

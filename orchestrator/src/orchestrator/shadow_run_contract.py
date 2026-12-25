@@ -19,7 +19,7 @@ from typing import Protocol
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.event_store import ShadowSkipReason
-from orchestrator.run_store import CellChange, ShadowCell
+from orchestrator.run_store import LOST_TO_RESTARTS_REASON, CellChange, ShadowCell
 from orchestrator.shadow_steward import StewardCellResult
 from orchestrator.shadow_types import ShadowCellState, ShadowSubject
 from orchestrator.workflow_types import StewardL0
@@ -43,19 +43,20 @@ class RunEnd(StrEnum):
     CREDITS_EXHAUSTED = 'credits_exhausted'
     PROVIDER_LIMIT = 'provider_limit'
     STUCK = 'stuck'
+    CHATGPT_LOGIN_ABSENT = 'chatgpt_login_absent'
 
 
 class CellEndReason(StrEnum):
     """The ``shadow_cells.reason`` of a cell that ended without settling (C1)."""
 
     SETTLE_DEADLINE = 'settle_deadline'
-    ORPHANED_BY_RESTART = 'orphaned_by_restart'
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = ShadowSkipReason.CREDITS_EXHAUSTED.value
     PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
-    CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
     STUCK = 'stuck'
+    LOST_TO_RESTARTS = LOST_TO_RESTARTS_REASON
+    CHATGPT_LOGIN_ABSENT = 'chatgpt_login_absent'
 
 
 def runner_raised_reason(exc: BaseException) -> str:
@@ -143,6 +144,7 @@ _CAP_REASONS: Mapping[RunEnd, CellEndReason] = MappingProxyType({
     RunEnd.CREDITS_EXHAUSTED: CellEndReason.CREDITS_EXHAUSTED,
     RunEnd.PROVIDER_LIMIT: CellEndReason.PROVIDER_LIMIT,
     RunEnd.STUCK: CellEndReason.STUCK,
+    RunEnd.CHATGPT_LOGIN_ABSENT: CellEndReason.CHATGPT_LOGIN_ABSENT,
 })
 
 

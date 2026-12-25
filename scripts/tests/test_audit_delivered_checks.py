@@ -699,7 +699,7 @@ def test_load_manifest_checks_carries_sidecar_path_capabilities(tmp_path):
 #
 # Subprocess rather than in-process for the same reason the exemplar
 # (scripts/tests/test_audit_combine_gate_marker_loss.py::_run_cli) does it: the flat-sibling
-# `from _task_db_scan import ...` contract and the `_SHARED_SRC` sys.path bind
+# `from _task_db_scan import ...` contract and the `_checkout` binding
 # are only genuinely exercised when sys.path[0] is scripts/ because the
 # interpreter put it there, not because a conftest did.
 # ---------------------------------------------------------------------------
@@ -822,32 +822,6 @@ class TestParserContract:
         # through to the env / default root".
         assert args.project_roots is None
         assert args.json is False
-
-
-class TestExitConstants:
-    def test_exit_constants_alias_the_shared_tier_3_codes(self):
-        """(b) The per-script EXIT_* names must BE the shared values, not
-        copies. Since the returns live in _task_db_scan.run_audit_cli, nothing
-        else stops this script redefining EXIT_OK = 9 while its epilog keeps
-        promising 0 — the exact drift the exemplar's
-        test_exit_constants_alias_the_shared_tier_3_codes exists to prevent."""
-        from _task_db_scan import (
-            AUDIT_EXIT_FINDINGS,
-            AUDIT_EXIT_NO_ROOT,
-            AUDIT_EXIT_NOTHING_AUDITED,
-            AUDIT_EXIT_OK,
-        )
-        from audit_delivered_checks import (
-            EXIT_DEFECTS,
-            EXIT_NO_ROOT,
-            EXIT_NOTHING_AUDITED,
-            EXIT_OK,
-        )
-
-        assert EXIT_OK == AUDIT_EXIT_OK
-        assert EXIT_DEFECTS == AUDIT_EXIT_FINDINGS
-        assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-        assert EXIT_NOTHING_AUDITED == AUDIT_EXIT_NOTHING_AUDITED
 
 
 class TestMainExitCodes:
@@ -1765,3 +1739,92 @@ class TestSupersessionAttribution:
     ])
     def test_non_attributing_subject_conventions(self, subject):
         assert _TASK_IN_SUBJECT_RE.search(subject) is None
+
+
+# ---------------------------------------------------------------------------
+# B7 of plans/review-all-s25-scripts-instruments-prd.md: a run that cannot list
+# the tracked sidecars is VISIBLE and never clean. An empty sidecar corpus and
+# an unlistable one must not look alike (docs/legibility/design-invariants.md,
+# no-silent-fail-soft), so a non-checkout root records the discovery failure
+# in COVERAGE and exits 1, while the tasks.db half is still audited.
+# ---------------------------------------------------------------------------
+
+
+def _non_checkout_root(tmp_path, make_tasks_db, project_root_with_tasks_db, tasks):
+    """A root holding a real tasks.db but no git repository.
+
+    Fixture order as _make_project's docstring records: the placeholder
+    first, the seeded rows second.
+    """
+    root = tmp_path / 'loose'
+    project_root_with_tasks_db(root)
+    make_tasks_db(tasks, directory=root / '.taskmaster' / 'tasks')
+    return root
+
+
+_PLAIN_TASK = {'id': 40, 'status': 'pending', 'metadata': {}}
+
+
+class TestSidecarDiscoveryFailure:
+    @pytest.mark.defect('finding:fk-bb8a584a8237')
+    def test_a_non_checkout_root_exits_with_the_findings_code_and_names_the_failure(
+        self, tmp_path, make_tasks_db, project_root_with_tasks_db
+    ):
+        root = _non_checkout_root(
+            tmp_path, make_tasks_db, project_root_with_tasks_db, [_PLAIN_TASK])
+
+        result = _run_cli('--project-root', str(root))
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        coverage = result.stdout[result.stdout.index('COVERAGE'):]
+        assert any(
+            line.strip().startswith('sidecar discovery failed') and line.strip().endswith('yes')
+            for line in coverage.splitlines()
+        ), coverage
+        assert any(
+            line.strip().startswith('- ') and str(root) in line
+            for line in coverage.splitlines()
+        ), coverage
+
+    @pytest.mark.defect('finding:fk-bb8a584a8237')
+    def test_the_json_coverage_carries_the_discovery_error(
+        self, tmp_path, make_tasks_db, project_root_with_tasks_db
+    ):
+        root = _non_checkout_root(
+            tmp_path, make_tasks_db, project_root_with_tasks_db, [_PLAIN_TASK])
+
+        result = _run_cli('--project-root', str(root), '--json')
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        (project,) = json.loads(result.stdout)['projects']
+        error = project['coverage']['sidecar_discovery_error']
+        assert isinstance(error, str)
+        assert str(root) in error
+
+    @pytest.mark.defect('finding:fk-bb8a584a8237')
+    def test_a_discovery_failure_keeps_the_tasks_db_half(
+        self, tmp_path, make_tasks_db, project_root_with_tasks_db
+    ):
+        root = _non_checkout_root(
+            tmp_path, make_tasks_db, project_root_with_tasks_db,
+            [{'id': 41, 'status': 'pending',
+              'metadata': _checks(_grep('metadata-half', 'Anything'))}],
+        )
+
+        audit = audit_project(str(root))
+
+        assert audit.coverage.sidecar_discovery_error is not None
+        assert str(root) in audit.coverage.sidecar_discovery_error
+        (finding,) = audit.findings
+        assert (finding.row.task_id, finding.row.name) == (41, 'metadata-half')
+        assert finding.disposition == DISPOSITION_UNEVALUABLE
+
+    def test_a_checkout_with_no_sidecars_lists_an_empty_corpus_cleanly(
+        self, tmp_path, make_tasks_db, project_root_with_tasks_db
+    ):
+        root = _make_project(
+            tmp_path, make_tasks_db, project_root_with_tasks_db, tasks=[_PLAIN_TASK])
+
+        assert audit_project(str(root)).coverage.sidecar_discovery_error is None
+        result = _run_cli('--project-root', str(root))
+        assert result.returncode == 0, result.stdout + result.stderr

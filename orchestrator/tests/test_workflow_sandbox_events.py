@@ -23,18 +23,19 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeScheduler, _init_git_repo, fixed_prompt
 from _write_set_helpers import make_write_set
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE, SIMPLE_TASK
 from orchestrator.agents.write_set import WriteSet, sandbox_tool_env
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import ARCHITECT, IMPLEMENTER, SIMPLE_TASK, TaskWorkflow
+from orchestrator.workflow import ARCHITECT, IMPLEMENTER, TaskWorkflow
 from orchestrator.workflow_types import WorkflowState, WorkflowStateMachine
 
 pytestmark = pytest.mark.medium
@@ -308,7 +309,7 @@ async def _invoke_unconfined(workflow: TaskWorkflow, role, cwd: Path) -> AsyncMo
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
     finally:
         sandbox_dispatch.set_backend(saved_backend)
     return mock_cap_retry

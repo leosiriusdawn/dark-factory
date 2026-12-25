@@ -1,0 +1,18 @@
+{
+  "task_id": "9175",
+  "reason": "Net-additive tests for task 9175 (S9 beta, PRD open question 1 and boundary row 5b): crash recovery now decides preservation on PlanState, so four new rows pin it, each driving the private seam its class already exists to test, and no source measure rises. test_crash_recovery.py private_reads 288 -> 301: test_recover_partial_no_done_preserved_for_the_completion_pass +3 (_recover_crashed_tasks, _recovered_plans, _preserved_worktrees) and test_recover_shell_plan_carrying_a_session_is_cleaned_up +3 (the same three), as every TestRecoverCrashedTasks row does; test_a_recovered_partial_plan_with_a_done_step_is_handed_in_as_recovered +2 (_recovered_plans seed, _run_slot), as the sibling recovered-plan _run_slot rows do; test_adopt_partial_zero_completed_preserves_for_the_completion_pass +5 (_lane_lifecycle, _is_registered_worktree, _recover_crashed_tasks, _recovered_plans, _preserved_worktrees), the TestRecordDrivenRecovery ADOPT scene its STAMPED sibling uses.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_crash_recovery.py",
+      "baseline": 288,
+      "current": 301
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6088,
+      "current": 6101
+    }
+  ]
+}

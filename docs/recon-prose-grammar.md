@@ -106,7 +106,7 @@ though it re-imports the dotted-token shatter as an accepted recall loss.
 Two consumers meet that test today; each states its own consequence at its
 point of use rather than repeating the argument above:
 
-- `middleware/dependency_direction_check.extract_dependency_assertions` —
+- `recon_state/dependency_direction_check.extract_dependency_assertions` —
   scopes a dependency-direction assertion that can end in a retired edge
 - `services/corroboration_commentary.py::is_corroboration_commentary` —
   scopes the corroboration-commentary match that deletes a freshly minted

@@ -1,0 +1,18 @@
+{
+  "task_id": "5353",
+  "reason": "Net-additive regression test for task 5353's review amendment: test_workflow_cancellation.py::TestRunSingleCatchHardCancel::test_hard_cancel_inside_mark_blocked_reports_the_pre_block_phase drives the real TaskWorkflow._mark_blocked from the VERIFY stand-in, so a hard cancel lands after _mark_blocked entered BLOCKED and the report must still name VERIFY. Calling the real method is what makes the pin track _mark_blocked's own ordering.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_cancellation.py",
+      "baseline": 43,
+      "current": 44
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6251,
+      "current": 6252
+    }
+  ]
+}

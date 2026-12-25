@@ -61,7 +61,7 @@ tasks:
           kind: "grep"
           pattern: "merge_observation"
           expect: "present"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
   - label: "σ1"
     task_id: 11050
     title: "Culprit scan engine: run a red batch's failing tests on the root, the base, the tip and each member alone"
@@ -148,7 +148,7 @@ tasks:
           kind: "grep"
           pattern: "merge_scan"
           expect: "present"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
       - name: "dark-factory-scans"
         binding: "built here: dark-factory-orchestrator.yaml sets merge_evidence.scan"
         verdict: PASS

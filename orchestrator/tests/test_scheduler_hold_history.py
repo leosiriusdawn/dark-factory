@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 
 import _hold_history_fixtures as F
 import pytest
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.hold_history import HoldHistory
@@ -52,25 +54,25 @@ class _StubEventStore:
         self.emitted.append((getattr(event_type, 'value', event_type), task_id, data))
 
 
-def _make_scheduler(**config_overrides) -> Scheduler:
+def _make_scheduler(schedulers: Schedulers, **config_overrides) -> Scheduler:
     config = OrchestratorConfig(max_per_module=1, **config_overrides)
-    return Scheduler(config, wall_time_source=lambda: FIXED_DT)
+    return schedulers.own(Scheduler(config, wall_time_source=lambda: FIXED_DT))
 
 
 # --- (a) construction and the seed point -----------------------------------
 
 
-def test_scheduler_builds_a_hold_history_without_an_event_store():
+def test_scheduler_builds_a_hold_history_without_an_event_store(schedulers: Schedulers):
     """The harness constructs the Scheduler with event_store=None
     (harness.py:1498-1514) and injects the store later.  The predictor must
     exist from the start regardless, so the live feed has somewhere to go."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
 
     assert isinstance(scheduler._hold_history, HoldHistory)
 
 
-def test_finish_startup_without_an_event_store_is_a_no_op():
-    scheduler = _make_scheduler()
+def test_finish_startup_without_an_event_store_is_a_no_op(schedulers: Schedulers):
+    scheduler = _make_scheduler(schedulers)
 
     scheduler.finish_startup()
 
@@ -78,14 +80,14 @@ def test_finish_startup_without_an_event_store_is_a_no_op():
     assert scheduler.started is True
 
 
-def test_finish_startup_seeds_from_an_event_store_attached_after_construction():
+def test_finish_startup_seeds_from_an_event_store_attached_after_construction(schedulers: Schedulers):
     """The harness order: construct (no store) -> attach store -> finish_startup.
 
     Seeding in ``__init__`` would read ``self.event_store is None`` and leave
     the predictor permanently empty in production while every
     store-in-constructor unit test looked fine.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     assert scheduler._hold_history.predicted_hold(['orchestrator/src']) is None
 
     # harness.py:2121-2122.  The stub is duck-typed, hence the assignment ignore
@@ -99,9 +101,9 @@ def test_finish_startup_seeds_from_an_event_store_attached_after_construction():
         ), module
 
 
-def test_finish_startup_is_idempotent_for_the_seed_too():
+def test_finish_startup_is_idempotent_for_the_seed_too(schedulers: Schedulers):
     """``finish_startup`` documents itself as idempotent; the seed must be too."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     scheduler.event_store = _StubEventStore()  # type: ignore[assignment]
 
     scheduler.finish_startup()
@@ -132,7 +134,7 @@ def _task(task_id: str, files: list[str]) -> dict:
     }
 
 
-def test_scheduler_predicted_hold_takes_a_TASK_and_resolves_its_modules():
+def test_scheduler_predicted_hold_takes_a_TASK_and_resolves_its_modules(schedulers: Schedulers):
     """The argument is a task dict, not a module list.
 
     Callers must not re-derive modules themselves: ``_get_modules`` applies the
@@ -140,7 +142,7 @@ def test_scheduler_predicted_hold_takes_a_TASK_and_resolves_its_modules():
     ``task-<id>`` fallback, and a caller that split paths its own way would key
     the history on strings the lock layer never uses.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     modules = scheduler._get_modules(task)
     for duration in (100.0, 200.0, 300.0):
@@ -150,15 +152,15 @@ def test_scheduler_predicted_hold_takes_a_TASK_and_resolves_its_modules():
     assert scheduler.predicted_hold(task) == pytest.approx(200.0)
 
 
-def test_scheduler_predicted_hold_refuses_for_a_task_with_no_history():
-    scheduler = _make_scheduler()
+def test_scheduler_predicted_hold_refuses_for_a_task_with_no_history(schedulers: Schedulers):
+    scheduler = _make_scheduler(schedulers)
 
     assert scheduler.predicted_hold(_task('1', ['orchestrator/src'])) is None
 
 
-def test_scheduler_predicted_hold_refuses_below_min_samples():
+def test_scheduler_predicted_hold_refuses_below_min_samples(schedulers: Schedulers):
     """The refusal contract survives the delegation — it is not swallowed here."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
     for module in scheduler._get_modules(task):
         scheduler._hold_history.record(module, 100.0)
@@ -166,19 +168,19 @@ def test_scheduler_predicted_hold_refuses_below_min_samples():
     assert scheduler.predicted_hold(task) is None
 
 
-def test_scheduler_predicted_remaining_refuses_for_a_task_holding_nothing():
-    scheduler = _make_scheduler()
+def test_scheduler_predicted_remaining_refuses_for_a_task_holding_nothing(schedulers: Schedulers):
+    scheduler = _make_scheduler(schedulers)
 
     assert scheduler.predicted_remaining('1') is None
 
 
-def test_scheduler_predicted_remaining_uses_the_schedulers_own_wall_clock():
+def test_scheduler_predicted_remaining_uses_the_schedulers_own_wall_clock(schedulers: Schedulers):
     """No ``now`` argument: the surface reads the injectable wall clock.
 
     A caller passing its own clock could pass a monotonic reading, which shares
     no epoch with the acquire timestamps and would produce a nonsense remainder.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     module = 'orchestrator/src'
     for duration in (100.0, 200.0, 300.0):
         scheduler._hold_history.record(module, duration)
@@ -190,7 +192,7 @@ def test_scheduler_predicted_remaining_uses_the_schedulers_own_wall_clock():
     assert scheduler.predicted_remaining('1') == pytest.approx(150.0)
 
 
-def test_scheduler_predicted_remaining_survives_a_stale_phantom_beside_a_live_hold():
+def test_scheduler_predicted_remaining_survives_a_stale_phantom_beside_a_live_hold(schedulers: Schedulers):
     """The per-key staleness sweep reaches the production consumer.
 
     ``_compute_provable_assembly_delay`` reads this surface; a task whose open
@@ -199,7 +201,7 @@ def test_scheduler_predicted_remaining_survives_a_stale_phantom_beside_a_live_ho
     ``stale_open_secs`` is not a scheduler knob, so the phantom is aged past the
     module default (86400s) directly.
     """
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     module = 'orchestrator/src'
     for duration in (100.0, 200.0, 300.0):
         scheduler._hold_history.record(module, duration)
@@ -215,7 +217,7 @@ def test_scheduler_predicted_remaining_survives_a_stale_phantom_beside_a_live_ho
 
 
 @pytest.mark.asyncio
-async def test_dispatch_then_release_lands_a_real_sample_in_the_history():
+async def test_dispatch_then_release_lands_a_real_sample_in_the_history(schedulers: Schedulers):
     """The round trip, through the real dispatch path — the feed is LIVE.
 
     Everything else here injects samples directly.  This is the only assertion
@@ -226,7 +228,7 @@ async def test_dispatch_then_release_lands_a_real_sample_in_the_history():
 
     wall = [FIXED_DT]
     config = OrchestratorConfig(max_per_module=1)
-    scheduler = Scheduler(config, wall_time_source=lambda: wall[0])
+    scheduler = schedulers.own(Scheduler(config, wall_time_source=lambda: wall[0]))
     scheduler.finish_startup()
 
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
@@ -293,13 +295,13 @@ async def _dispatch(scheduler: Scheduler, task: dict) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_a_refinement_widen_opens_the_widened_modules_in_the_history():
+async def test_a_refinement_widen_opens_the_widened_modules_in_the_history(schedulers: Schedulers):
     """A widen really does take a lock on ``additional``, so the predictor must
     see a start for it.  Without one the eventual full release names those
     modules (they ARE in ``lock_table._held``), the history has no matching open
     span, and they are discarded as orphan releases — refinement-acquired holds
     would contribute nothing to the window, forever."""
-    scheduler = _make_scheduler(lock_depth=_REFINEMENT_DEPTH)
+    scheduler = _make_scheduler(schedulers, lock_depth=_REFINEMENT_DEPTH)
     scheduler.event_store = _StubEventStore(rows=[])  # type: ignore[assignment]
     scheduler.finish_startup()
     task = _task('1', ['orchestrator/src/orchestrator/scheduler.py'])
@@ -314,11 +316,11 @@ async def test_a_refinement_widen_opens_the_widened_modules_in_the_history():
 
 
 @pytest.mark.asyncio
-async def test_the_widen_acquire_also_lands_in_the_durable_stream():
+async def test_the_widen_acquire_also_lands_in_the_durable_stream(schedulers: Schedulers):
     """Fed to the predictor AND emitted, not one or the other.  Feeding only the
     in-process history would make the live feed and ``seed_from_event_store``
     disagree about this hold — the drift INV-5 forbids."""
-    scheduler = _make_scheduler(lock_depth=_REFINEMENT_DEPTH)
+    scheduler = _make_scheduler(schedulers, lock_depth=_REFINEMENT_DEPTH)
     store = _StubEventStore(rows=[])
     scheduler.event_store = store  # type: ignore[assignment]
     scheduler.finish_startup()
@@ -339,12 +341,12 @@ async def test_the_widen_acquire_also_lands_in_the_durable_stream():
 
 
 @pytest.mark.asyncio
-async def test_a_refinement_shift_leaves_the_task_predictable():
+async def test_a_refinement_shift_leaves_the_task_predictable(schedulers: Schedulers):
     """The case task η must reason about.  In a pure SHIFT every original module
     is stale and every new one is additional, so without the widen feed the
     task's open-span set empties out entirely and ``predicted_remaining``
     refuses — for a task that is demonstrably holding locks right now."""
-    scheduler = _make_scheduler(lock_depth=_REFINEMENT_DEPTH)
+    scheduler = _make_scheduler(schedulers, lock_depth=_REFINEMENT_DEPTH)
     scheduler.event_store = _StubEventStore(rows=[])  # type: ignore[assignment]
     scheduler.finish_startup()
     for duration in (100.0, 200.0, 300.0):
@@ -363,11 +365,11 @@ async def test_a_refinement_shift_leaves_the_task_predictable():
 
 
 @pytest.mark.asyncio
-async def test_a_widened_hold_lands_a_real_sample_when_the_task_releases():
+async def test_a_widened_hold_lands_a_real_sample_when_the_task_releases(schedulers: Schedulers):
     """End to end: the widened module's hold becomes a SAMPLE, not an orphan."""
     wall = [FIXED_DT]
     config = OrchestratorConfig(max_per_module=1, lock_depth=_REFINEMENT_DEPTH)
-    scheduler = Scheduler(config, wall_time_source=lambda: wall[0])
+    scheduler = schedulers.own(Scheduler(config, wall_time_source=lambda: wall[0]))
     scheduler.event_store = _StubEventStore(rows=[])  # type: ignore[assignment]
     scheduler.finish_startup()
     held = await _dispatch(
@@ -391,13 +393,13 @@ async def test_a_widened_hold_lands_a_real_sample_when_the_task_releases():
 # ===========================================================================
 
 
-def test_release_drops_an_open_hold_the_lock_table_no_longer_knows_about():
+def test_release_drops_an_open_hold_the_lock_table_no_longer_knows_about(schedulers: Schedulers):
     """``release()`` drops ALL of a task's locks, so nothing of its may still be
     open afterwards.  Residue left behind is not inert: ``predicted_remaining``
     keeps answering for the phantom and, once elapsed exceeds the prediction,
     answers a floored 0.0 — "overdue holder" — forever, about a task that
     released long ago.  0.0 vs None is the whole contract."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     for duration in (100.0, 200.0, 300.0):
         scheduler._hold_history.record('ghost/src', duration)
     # A hold the history saw start and whose release never reached it.
@@ -412,11 +414,11 @@ def test_release_drops_an_open_hold_the_lock_table_no_longer_knows_about():
     assert scheduler.predicted_remaining('1') is None
 
 
-def test_release_reconciles_even_when_the_task_held_no_locks_at_all():
+def test_release_reconciles_even_when_the_task_held_no_locks_at_all(schedulers: Schedulers):
     """The ``if modules:`` guard skips the event — the reconciliation must not
     be skipped with it, since an empty lock table is exactly the state a lost
     release leaves behind."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     scheduler._hold_history.observe_acquired(
         '1', ['ghost/src'], at=FIXED_DT.timestamp(),
     )
@@ -427,11 +429,11 @@ def test_release_reconciles_even_when_the_task_held_no_locks_at_all():
     assert scheduler._hold_history.open_modules('1') == []
 
 
-def test_release_does_not_fabricate_a_sample_for_the_dropped_hold():
+def test_release_does_not_fabricate_a_sample_for_the_dropped_hold(schedulers: Schedulers):
     """Dropped, not closed at "now": an entry surviving to here means the
     bookkeeping for that key is already broken and its start may be arbitrarily
     stale."""
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     scheduler._hold_history.observe_acquired(
         '1', ['ghost/src'], at=FIXED_DT.timestamp() - 10.0,
     )
@@ -446,14 +448,14 @@ def test_release_does_not_fabricate_a_sample_for_the_dropped_hold():
 # ===========================================================================
 
 
-def test_emit_lock_event_rejects_a_non_lock_event():
+def test_emit_lock_event_rejects_a_non_lock_event(schedulers: Schedulers):
     """Loud, not fail-soft.  A caller routing some third event type through the
     lock chokepoint would have its payload emitted while the predictor saw
     nothing — precisely the drift INV-5 forbids, and precisely the misuse a
     silent fall-through would make invisible."""
     from orchestrator.event_store import EventType
 
-    scheduler = _make_scheduler()
+    scheduler = _make_scheduler(schedulers)
     store = _StubEventStore(rows=[])
     scheduler.event_store = store  # type: ignore[assignment]
 

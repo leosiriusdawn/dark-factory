@@ -70,6 +70,7 @@ from orchestrator.artifacts import (
 )
 from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_repair, plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 pytestmark = pytest.mark.medium
 
@@ -232,7 +233,9 @@ def _registered_plan_tool_names() -> frozenset[str]:
     functions only.
     """
     with tempfile.TemporaryDirectory() as root:
-        server = plan_tools.create_server(TaskArtifacts(Path(root)))
+        server = plan_tools.create_server(
+            TaskArtifacts(Path(root)), channels=MarkupChannels.production(),
+        )
         return frozenset(tool.name for tool in asyncio.run(server.list_tools()))
 
 
@@ -499,7 +502,7 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = 0
         elif name == 'kind':
             kwargs[name] = sorted(DEVIATION_KINDS)[0]
-        elif name == 'prose_only':
+        elif name in ('prose_only', 'request_growth_revalidation'):
             kwargs[name] = False
         elif name == 'reproduces':
             kwargs[name] = []

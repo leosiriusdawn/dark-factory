@@ -26,7 +26,7 @@ from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistr
 from fused_memory.services.write_journal import WriteJournal
 
 # ---------------------------------------------------------------------------
-# Shared assertion helper — imported by test_overrides_db_durability.py too
+# Shared assertion helper — imported by test_ticket_store.py too
 # ---------------------------------------------------------------------------
 
 

@@ -14,6 +14,7 @@ import pytest
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     _add_plan_step,
     _create_plan,
@@ -91,6 +92,7 @@ class TestRecordDescopedStep:
 
     def test_rescoped_by_is_the_agent_session_sidecar(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
         artifacts.write_agent_session('claude-sess-1', 'architect', '2026-10-30T07:00:00+00:00')
 
@@ -100,6 +102,7 @@ class TestRecordDescopedStep:
 
     def test_rescoped_by_falls_back_to_the_plan_session_id(self, artifacts):
         _seed_plan(artifacts)
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-1')
 
         _record(artifacts)
@@ -196,6 +199,7 @@ class TestStampingLeavesTheRecordAlone:
         _record(artifacts)
         before = json.dumps({key: artifacts.read_plan()[key] for key in DESCOPE_PLAN_KEYS})
 
+        artifacts.confirm_injected_plan()
         artifacts.stamp_plan_provenance('orch-sess-2', task_text_fp='tfp:abc')
         artifacts.bump_revalidation_stamp('orch-sess-3')
 
@@ -206,7 +210,7 @@ class TestStampingLeavesTheRecordAlone:
 @pytest.mark.asyncio
 async def test_the_tool_is_registered(artifacts):
     _seed_plan(artifacts)
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
     tool = await server.get_tool('record_descoped_step')
     assert tool is not None
 

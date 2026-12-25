@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from contextvars import ContextVar
 from typing import Final
 
-from fused_memory.backends.identity_holds import Hold, find_holder, hold_name, try_hold
+from fused_memory.backends.identity_holds import Hold, Holder, find_holder, hold_name, try_hold
 
 logger = logging.getLogger(__name__)
 
@@ -100,13 +100,30 @@ class IdentityLockOrder(RuntimeError):
         self.held = held
 
 
-def _validate_timeout(timeout: float | None) -> None:
-    if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int | float) or not timeout > 0
+class ForeignHoldDeferred(Exception):
+    """Another process held a group's host-wide name for the whole defer window.
+
+    Raised only to a caller that passed ``defer_foreign_after`` (the
+    durable-queue worker): its queued write was deferred, not attempted, and
+    nothing stays acquired.  ``window_s`` is the window that expired.
+    """
+
+    def __init__(self, group_id: str, *, window_s: float) -> None:
+        super().__init__(
+            f'identity hold for group {group_id!r} is held by another process past the '
+            f'{window_s:.3f}s defer window; the queued write was deferred, not attempted'
+        )
+        self.group_id = group_id
+        self.window_s = window_s
+
+
+def _validate_wait(parameter: str, seconds: float | None) -> None:
+    if seconds is not None and (
+        isinstance(seconds, bool) or not isinstance(seconds, int | float) or not seconds > 0
     ):
         raise ValueError(
-            f'identity_lock timeout must be None or a positive number of seconds, '
-            f'got {timeout!r}'
+            f'identity_lock {parameter} must be None or a positive number of seconds, '
+            f'got {seconds!r}'
         )
 
 
@@ -131,21 +148,40 @@ def held_here(namespace: str, group: str) -> bool:
     return (namespace, group) in _HELD.get()
 
 
+def _host_wide_name(namespace: str, group: str) -> str | None:
+    """*group*'s host-wide hold name, or None for the empty group of legacy queue rows.
+
+    identity_holds.hold_name refuses the empty group, so it has no host-wide
+    name: it is held in-process only, never foreign and never has a holder.
+    """
+    return hold_name(namespace, group) if group else None
+
+
 def foreign_hold(namespace: str, group: str) -> bool:
     """Whether another process holds *group*'s host-wide name in *namespace*, without waiting.
 
-    A hold of this process, by any task, is never foreign.  The probe binds the
-    name and releases it at once when it is free; IdentityHoldUnavailable
-    propagates.
+    A hold of this process, by any task, is never foreign, and the empty group
+    has no host-wide name to hold.  The probe binds the name and releases it at
+    once when it is free; IdentityHoldUnavailable propagates.
     """
-    name = hold_name(namespace, group)
-    if name in _names_held_by_this_process:
+    name = _host_wide_name(namespace, group)
+    if name is None or name in _names_held_by_this_process:
         return False
     probe = try_hold(name)
     if probe is None:
         return True
     probe.release()
     return False
+
+
+def identity_holder(namespace: str, group: str) -> Holder | None:
+    """The process holding *group*'s host-wide name in *namespace*, or None when none is visible.
+
+    The empty group has no host-wide name, so it has no holder.  Sync /proc
+    reads: async callers run it via asyncio.to_thread (INV-8).
+    """
+    name = _host_wide_name(namespace, group)
+    return None if name is None else find_holder(name)
 
 
 class _Deadline:
@@ -159,8 +195,18 @@ class _Deadline:
     def remaining(self) -> float | None:
         return None if self._expires is None else self._expires - self._loop.time()
 
+    def expired(self) -> bool:
+        remaining = self.remaining()
+        return remaining is not None and remaining <= 0
+
     def waited(self) -> float:
         return self._loop.time() - self._started
+
+
+def _poll_pause(*deadlines: _Deadline) -> float:
+    """A jittered poll pause, cut short so that no deadline is overslept."""
+    pause = _POLL_S * random.uniform(*_POLL_JITTER)
+    return min([pause, *(r for d in deadlines if (r := d.remaining()) is not None)])
 
 
 async def _acquire_in_process(lock: asyncio.Lock, group: str, deadline: _Deadline) -> None:
@@ -210,8 +256,12 @@ def _log_foreign_wait(namespace: str, group: str, name: str) -> None:
 
 
 async def _hold_all_host_wide(
-    namespace: str, names: dict[str, str], deadline: _Deadline,
+    namespace: str,
+    names: dict[str, str],
+    deadline: _Deadline,
+    defer_foreign_after: float | None,
 ) -> list[Hold]:
+    defer = _Deadline(defer_foreign_after)
     waiting = False
     while True:
         holds, refused = _try_hold_all(names)
@@ -220,14 +270,14 @@ async def _hold_all_host_wide(
         if not waiting:
             waiting = True
             _log_foreign_wait(namespace, refused, names[refused])
-        remaining = deadline.remaining()
-        if remaining is not None and remaining <= 0:
+        if deadline.expired():
             holder = await asyncio.to_thread(find_holder, names[refused])
             raise IdentityLockBusy(
                 refused, deadline.waited(), holder_pid=None if holder is None else holder.pid,
             )
-        pause = _POLL_S * random.uniform(*_POLL_JITTER)
-        await asyncio.sleep(pause if remaining is None else min(pause, remaining))
+        if defer_foreign_after is not None and defer.expired():
+            raise ForeignHoldDeferred(refused, window_s=defer_foreign_after)
+        await asyncio.sleep(_poll_pause(deadline, defer))
 
 
 @contextlib.asynccontextmanager
@@ -237,37 +287,45 @@ async def hold_groups(
     *,
     lock_for: Callable[[str], asyncio.Lock],
     timeout: float | None,
+    defer_foreign_after: float | None = None,
 ) -> AsyncIterator[None]:
     """Hold every canonical group in *groups*: the in-process locks in sorted order,
     then the host-wide holds all-or-none.
 
     Both halves wait under one deadline of *timeout* seconds (None waits
     unbounded); on expiry :class:`IdentityLockBusy` names the holder and
-    nothing stays acquired.  Before anything is acquired, re-entry by the
-    holding task (or a task spawned under its hold) raises
-    :class:`IdentityLockReentry`, and a group sorting at or below one the task
-    already holds raises :class:`IdentityLockOrder`.
+    nothing stays acquired.  *defer_foreign_after* bounds the host-wide half
+    alone, from the moment the in-process locks are held: a name still held
+    by another process when it expires raises :class:`ForeignHoldDeferred`,
+    again with nothing acquired.  Whichever bound expires first decides.
+
+    Before anything is acquired, re-entry by the holding task (or a task
+    spawned under its hold) raises :class:`IdentityLockReentry`, and a group
+    sorting at or below one the task already holds raises
+    :class:`IdentityLockOrder`.
 
     The first time the host-wide half finds a name held, the acquisition logs
     one ``identity_hold_foreign_wait`` record; the holder is named only on
     refusal, so a wait reads no /proc.
 
     The empty group, which legacy durable-queue rows still carry, has no
-    host-wide name (identity_holds.hold_name refuses it), so it is held
-    in-process only.
+    host-wide name (:func:`_host_wide_name`), so it is held in-process only.
     """
     ordered = sorted(set(groups))
-    _validate_timeout(timeout)
+    _validate_wait('timeout', timeout)
+    _validate_wait('defer_foreign_after', defer_foreign_after)
     held = _HELD.get()
     _refuse_reentry_or_disorder(namespace, ordered, held)
-    names = {group: hold_name(namespace, group) for group in ordered if group}
+    names = {
+        group: name for group in ordered if (name := _host_wide_name(namespace, group)) is not None
+    }
     deadline = _Deadline(timeout)
     async with contextlib.AsyncExitStack() as stack:
         for group in ordered:
             lock = lock_for(group)
             await _acquire_in_process(lock, group, deadline)
             stack.callback(lock.release)
-        for hold in await _hold_all_host_wide(namespace, names, deadline):
+        for hold in await _hold_all_host_wide(namespace, names, deadline, defer_foreign_after):
             stack.callback(hold.release)
         token = _HELD.set(held | {(namespace, group) for group in ordered})
         _names_held_by_this_process.update(names.values())

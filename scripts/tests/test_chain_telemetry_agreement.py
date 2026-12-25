@@ -1,10 +1,12 @@
 """Every deep merge-ahead chain-telemetry reader agrees with hand-derived truth on one fixture (task 3188 ε).
 
-The four readers are orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry
-(the operator digest), scripts/analyze_speculation_depth.py (the forensic miner),
+The five readers are shared/src/shared/chain_telemetry.py::summarize_chain_telemetry
+(the pure aggregation), shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window
+(the windowed read the dashboard's chains panel and the operator digest both
+share, task 9852), scripts/analyze_speculation_depth.py (the forensic miner),
 scripts/merge_lane_throughput.py::compute_chains (the throughput report) and
 scripts/merge-deep-canary-predicate.sh (the η1 canary gate, run here as shipped);
-an edit to any of them must keep this file green, or those four surfaces disagree.
+an edit to any of them must keep this file green, or those surfaces disagree.
 """
 from __future__ import annotations
 
@@ -19,8 +21,10 @@ import merge_lane_throughput
 import pytest
 from canary_predicate_summary import metric, n_deep_verifies, population
 from cli_subprocess_timeout import cli_timeout_from_env
-from orchestrator.chain_telemetry import ChainBucket, summarize_chain_telemetry
 from orchestrator.event_store import EventStore
+from shared.chain_telemetry import ChainBucket, summarize_chain_telemetry
+from shared.runs_read.merge_lane import chain_telemetry_in_window
+from shared.runs_read.query import Read, read_runs_db
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -55,6 +59,26 @@ def _rows(payloads: list[dict]) -> list[dict]:
     return [{'task_id': f't{i}', 'data': payload} for i, payload in enumerate(payloads)]
 
 
+def _write_fixture_store(db: Path, now: datetime) -> None:
+    """An EventStore-created runs.db holding MERGE_VERIFY then MERGE_FINALIZED, stamped back from *now*."""
+    EventStore(db, 'run-test')
+    rows = [
+        ('merge_verify', payload) for payload in MERGE_VERIFY
+    ] + [('merge_finalized', payload) for payload in MERGE_FINALIZED]
+    conn = sqlite3.connect(str(db))
+    try:
+        for i, (event_type, payload) in enumerate(rows):
+            conn.execute(
+                'INSERT INTO events (timestamp, run_id, task_id, event_type, data) '
+                'VALUES (?, ?, ?, ?, ?)',
+                ((now - timedelta(minutes=i)).isoformat(), 'run-test', f't{i}',
+                 event_type, json.dumps(payload)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class TestReaderAgreement:
     def test_digest_core_reports_the_truth(self):
         telemetry = summarize_chain_telemetry(MERGE_VERIFY, MERGE_FINALIZED)
@@ -85,25 +109,28 @@ class TestReaderAgreement:
         assert chains['chain_items']['n_deep'] == TRUE_DEEP_VERIFIES, f'{chains=}'
         assert chains['items_landed_via_chain'] == TRUE_ITEMS_LANDED, f'{chains=}'
 
+    def test_windowed_read_model_reports_the_truth(self, tmp_path: Path):
+        db = tmp_path / 'runs.db'
+        now = datetime.now(UTC)
+        _write_fixture_store(db, now)
+
+        result = read_runs_db(db, chain_telemetry_in_window(since=now - timedelta(hours=1)))
+
+        assert isinstance(result, Read), result
+        telemetry = result.value
+        assert telemetry.chain_items_histogram == TRUE_HISTOGRAM, f'{telemetry=}'
+        assert telemetry.deep_verifies == TRUE_DEEP_VERIFIES, f'{telemetry=}'
+        assert telemetry.deep_failures == TRUE_DEEP_FAILURES, f'{telemetry=}'
+        assert telemetry.deep_fail_rate == TRUE_DEEP_FAIL_RATE, f'{telemetry=}'
+        assert telemetry.items_landed_via_chain == TRUE_ITEMS_LANDED, f'{telemetry=}'
+        assert telemetry.items_landed_per_deep_verify == TRUE_ITEMS_LANDED_PER_DEEP_VERIFY, (
+            f'{telemetry=}'
+        )
+        assert telemetry.excluded_legacy_depth == TRUE_LEGACY_ROWS, f'{telemetry=}'
+
     def test_shipped_canary_predicate_reports_the_truth(self, tmp_path: Path):
         db = tmp_path / 'runs.db'
-        EventStore(db, 'run-test')
-        now = datetime.now(UTC)
-        rows = [
-            ('merge_verify', payload) for payload in MERGE_VERIFY
-        ] + [('merge_finalized', payload) for payload in MERGE_FINALIZED]
-        conn = sqlite3.connect(str(db))
-        try:
-            for i, (event_type, payload) in enumerate(rows):
-                conn.execute(
-                    'INSERT INTO events (timestamp, run_id, task_id, event_type, data) '
-                    'VALUES (?, ?, ?, ?, ?)',
-                    ((now - timedelta(minutes=i)).isoformat(), 'run-test', f't{i}',
-                     event_type, json.dumps(payload)),
-                )
-            conn.commit()
-        finally:
-            conn.close()
+        _write_fixture_store(db, datetime.now(UTC))
 
         result = subprocess.run(
             ['bash', str(_PREDICATE), '--runs-db', str(db), '--min-deep-verifies', '1'],

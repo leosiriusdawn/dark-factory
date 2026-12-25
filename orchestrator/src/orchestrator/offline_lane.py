@@ -62,7 +62,9 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
 from orchestrator import offline_lane_confirm, offline_lane_runs
+from orchestrator.build_canon import LegLauncher, resolve_leg_launcher_reaping_stamped
 from orchestrator.offline_lane_episodes import LaneEngine, LaneTaskClient
+from orchestrator.offline_lane_filing import BookOwners, no_book_owners
 from orchestrator.offline_lane_pass import (
     ConfirmSeam,
     DetectSeam,
@@ -127,6 +129,8 @@ class OfflineLaneWorker:
         task_client, escalation_queue: The engine's filing and escalation
             seams; without them it files and raises nothing, and logs so.
         pass_outcome_hooks: The section 5.7 hooks each red pass asks.
+        book_owners: For a command and the nodes about to be filed for, the ones the known-red book owns,
+            each to its fix task; the engine adopts that task rather than filing one.  Defaults to none.
         now: The clock the run records and the engine share.
         stopping: True while the lane's host is stopping; a sub-run a signal
             ended then leaves its pass with no effect.  Defaults to never.
@@ -150,6 +154,7 @@ class OfflineLaneWorker:
         task_client: LaneTaskClient | None = None,
         escalation_queue: EscalationQueue | None = None,
         pass_outcome_hooks: Sequence[PassOutcomeHook] = (),
+        book_owners: BookOwners = no_book_owners,
         now: Callable[[], datetime] | None = None,
         stopping: Callable[[], bool] = never_stopping,
         provision: offline_lane_runs.Provisioner = offline_lane_runs.provision_worktree,
@@ -164,19 +169,20 @@ class OfflineLaneWorker:
         self._pressure_meter = pressure_meter
         self.records = RunRecordStore(config.project_root, clock=self._now)
         self.suite_runner: SuiteRunner = suite_runner or offline_lane_runs.suite_runner(
-            self.records, self._run_timeout_secs, meter=pressure_meter,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self.infra_runner: SuiteRunner = infra_runner or offline_lane_runs.infra_runner(
-            self.records, self._run_timeout_secs, meter=pressure_meter,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self.command_runner: CommandRunner = command_runner or offline_lane_runs.command_runner(
-            self.records, self._run_timeout_secs, meter=pressure_meter,
+            self.records, self._run_timeout_secs, launcher_for=self._launcher_for, meter=pressure_meter,
         )
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
+            book_owners=book_owners,
         )
-        self._hooks = tuple(pass_outcome_hooks)
+        self.pass_outcome_hooks = tuple(pass_outcome_hooks)
 
         # Coalescing state — flipped by on_post_merge (and the poll
         # backstop), cleared at the START of _run_once (clear-before-snapshot).
@@ -334,6 +340,9 @@ class OfflineLaneWorker:
     def _run_timeout_secs(self) -> float:
         return self.config.git.offline_lane_run_timeout_secs
 
+    async def _launcher_for(self, wt: Path) -> LegLauncher:
+        return await resolve_leg_launcher_reaping_stamped(self.config.build_canon, wt, self.config.git.reap_build_artifact_dirs)
+
     def _enabled_legs(self) -> tuple[LaneLeg, ...]:
         git = self.config.git
         legacy = [
@@ -361,10 +370,11 @@ class OfflineLaneWorker:
                 confirm=self._confirm,
                 store=self.records,
                 engine=self._engine,
-                hooks=self._hooks,
+                hooks=self.pass_outcome_hooks,
                 run_bound=self._run_timeout_secs,
                 stopping=self.stopping,
                 meter=self._pressure_meter,
+                launcher_for=self._launcher_for,
             )
 
     # ------------------------------------------------------------------

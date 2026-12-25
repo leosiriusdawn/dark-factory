@@ -1,0 +1,12 @@
+{
+  "task_id": "12339",
+  "reason": "Net-additive work: task 12339 adds orchestrator/tests/_session_trigger_scene.py, the scene behind test_workflow_session_triggers.py and test_steward_session_trigger.py. It imports orchestrator.merge_lane.types.MergeOutcome to build the blocked-merge and conflict outcomes its merge_red and conflict legs hand the workflow, which makes it a lane-importing test file, and its private_reads +8 are the entry points those legs drive with no public counterpart: TaskWorkflow._execute_verify_review_loop, _handle_blocked_merge_outcome, _stop_and_clear_steward, _resolve_and_resubmit, _artifact_roots, _scope_drift_waiting and _config_dir, and TaskSteward._handle_escalation. Every such reach lives in this one scene so the test files read as postconditions only; the same shape as _task_verify_red_scene.py.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6252,
+      "current": 6260
+    }
+  ]
+}

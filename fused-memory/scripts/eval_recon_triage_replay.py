@@ -48,6 +48,7 @@ from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.maintenance._utils import override_config_path
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.scope import configured_known_projects_map
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE3_DISALLOWED,
@@ -57,12 +58,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.stage1_payload_format import format_memories
 from fused_memory.reconciliation.stages.base import recon_core_mcp_servers
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.write_triage import OUTCOME_AMENDED, OUTCOME_CONTESTED, OUTCOME_RESTATED
 from fused_memory.utils.script_loader import load_script
 

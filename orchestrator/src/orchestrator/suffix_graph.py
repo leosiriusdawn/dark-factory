@@ -201,11 +201,12 @@ class SuffixConflictTracker:
 
     Constructed with six narrow accessor callables — ``git_ops``,
     ``lane_buffers``, ``frozen_requests``, ``frozen_prefix_tip``,
-    ``retire_item``, ``is_reserved`` — instead of a worker reference, so the
+    ``retire_item``, ``is_hidden`` — instead of a worker reference, so the
     tracker is fully unit-testable without a :class:`SpeculativeMergeWorker`.
     ``retire_item`` is required: a request diverted out of its lane must leave
-    the caller's lifecycle registry too. ``is_reserved`` names the requests a
-    deep chain holds for its tip verify, which the bounce leaves alone.  All
+    the caller's lifecycle registry too. ``is_hidden`` names the requests the
+    bounce leaves alone: a deep chain's link under its tip verify, and a
+    member waiting in a culprit scan.  All
     six are captured as callables (not
     their values, and not a bound-method snapshot) so the tracker always
     re-reads the caller's live state at call time, including a
@@ -232,14 +233,14 @@ class SuffixConflictTracker:
         frozen_requests: Callable[[], tuple[MergeRequest, ...]],
         frozen_prefix_tip: Callable[[str], str],
         retire_item: Callable[[str], None],
-        is_reserved: Callable[[str], bool],
+        is_hidden: Callable[[str], bool],
         waiting: Callable[[], Iterable[MergeRequest]],
         settings: MergePoolConfig,
     ) -> None:
         self._git_ops = git_ops
         self._waiting = waiting
         self._settings = settings
-        self._is_reserved = is_reserved
+        self._is_hidden = is_hidden
         self._lane_buffers = lane_buffers
         self._frozen_requests = frozen_requests
         self._frozen_prefix_tip = frozen_prefix_tip
@@ -251,11 +252,36 @@ class SuffixConflictTracker:
         self._escalations_issued: int = 0
         self._incarnation: str = secrets.token_hex(4)
 
+    def _lane_holding(self, req: MergeRequest) -> str | None:
+        """The lane whose buffer holds *req* now (identity match), or None.
+
+        Read at the moment of use (task 7494).  The bounce runs on the merger
+        task and awaits a rebase per item; during that await two removers on
+        other coroutines can take a request out of the buffers: the verifier
+        task's deep-chain walk
+        (``orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.take_buffered``)
+        and ``stop()``'s ``MergeIntake.drain_lanes_for_shutdown``.  A relane
+        (``MergeIntake.relane_waiting``) changes only ``req.lane``: the
+        request stays in the buffer it sits in until the merger re-buckets it
+        at its next pick, so it is found there, whatever ``req.lane`` says.
+        """
+        buffers = self._lane_buffers()
+        for lane in MERGE_LANES:
+            if any(held is req for held in buffers[lane]):
+                return lane
+        return None
+
     def _escalate(
-        self, lane: str, req: MergeRequest, detail: str, evidence: ConflictEvidence | None,
-    ) -> int:
-        """Divert *req* out of *lane*, retire it from the caller's lifecycle
-        registry, and resolve it blocked; return the ordinal.
+        self, req: MergeRequest, detail: str, evidence: ConflictEvidence | None,
+    ) -> int | None:
+        """Divert *req* out of the lane holding it now, retire it from the
+        caller's lifecycle registry, and resolve it blocked; return the ordinal.
+
+        The lane is looked up at call time by identity, through
+        :meth:`_lane_holding`, not taken from the bounce's pre-loop index or
+        from ``req.lane``.  When no lane buffer holds *req* any more, whoever
+        took it out during an earlier await owns it, so return None without
+        retiring or resolving anything (task 7494).
 
         Its reason never repeats, not even across a restart (guard and why:
         ``orchestrator/tests/test_merge_queue_bounce.py::TestBounceEscalationsNeverFeedTheThrashLadder``).
@@ -266,6 +292,9 @@ class SuffixConflictTracker:
         item that never lands.  Accepted: the steward resolves it, and if the
         frozen item fails, the branch requeues without prejudice.
         """
+        lane = self._lane_holding(req)
+        if lane is None:
+            return None
         NEEDS_REBASE_REASON_PREFIX = _needs_rebase_reason_prefix()
         self._escalations_issued += 1
         ordinal = self._escalations_issued
@@ -378,10 +407,9 @@ class SuffixConflictTracker:
                 # SHA in the same pass avoids a redundant third rev-parse vs
                 # the previous resolve_queued_branch_ref + resolve_branch_sha
                 # pattern (each call forks a git subprocess).
-                # task ν: req.branch.full_name IS the canonical ref, so a single
-                # resolve replaces the old prefixed-then-bare try-both (the bare
-                # fallback only ever mattered for a non-task shape, which a typed
-                # QueuedBranch no longer produces).
+                # task ν: req.branch.full_name IS the branch's real ref (a
+                # non-task branch was resolved to it at intake), so a single
+                # resolve replaces the old prefixed-then-bare try-both.
                 prefixed = req.branch.full_name
                 sha = await self._git_ops().resolve_branch_sha(prefixed)
                 if sha is not None:
@@ -592,7 +620,15 @@ class SuffixConflictTracker:
         For each request_id in ``graph.conflicts_with_main``:
 
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
-           TRAIN_REBASE_CONFLICT path), and requests a deep chain reserves.
+           TRAIN_REBASE_CONFLICT path), requests a deep chain reserves, and
+           requests no lane buffer holds any more.  During an earlier item's
+           rebase await, the verifier task's deep-chain walk
+           (``MergeIntake.take_buffered``) or ``stop()``'s
+           ``MergeIntake.drain_lanes_for_shutdown`` can take a request out of
+           the buffers; its new owner has it, so it is neither rebased,
+           counted, retired nor resolved here.  A relane during that await
+           changes only ``req.lane``, so the request is bounced from the
+           buffer it still occupies (task 7494; :meth:`_lane_holding`).
         2. Emit a structured ``needs_rebase`` log line.
         3. Bump the bounce registry; if the count exceeds
            ``merge_pool.bounce_cap`` (read now, so a reload retunes it) → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
@@ -642,25 +678,31 @@ class SuffixConflictTracker:
 
         frozen_tip = self._frozen_prefix_tip(main_sha)
 
-        # Build a rid → (lane, MergeRequest) index over all lane buffers,
-        # keyed by the lane each request was FOUND in.
-        rid_to_req: dict[str, tuple[str, MergeRequest]] = {}
+        # A rid → MergeRequest index over all lane buffers, used only to find
+        # the request object.  Its buffer is looked up when the request is
+        # used: an earlier item's rebase await can let another coroutine take
+        # it out of the buffers (task 7494; _lane_holding names who).
+        rid_to_req: dict[str, MergeRequest] = {}
         for lane in MERGE_LANES:
             for req in self._lane_buffers()[lane]:
-                rid_to_req[req.request_id] = (lane, req)
+                rid_to_req[req.request_id] = req
 
         _any_bounced = False
 
         for rid in self.graph.conflicts_with_main:
-            found = rid_to_req.get(rid)
-            if found is None:
+            req = rid_to_req.get(rid)
+            if req is None:
                 continue  # item already gone (escalated or removed)
-            lane, req = found
             if isinstance(req, GroupMergeRequest):
                 continue  # trains keep their own TRAIN_REBASE_CONFLICT path
-            if self._is_reserved(rid):
-                # A deep chain's link (task 7720): its tree is under a tip
-                # verify, and the walk lands its built merge commit, not its branch.
+            if self._is_hidden(rid):
+                # A deep chain's link (task 7720) is under a tip verify, and
+                # the walk lands its built merge commit, not its branch; a
+                # culprit scan's member (task 11052) waits for its scan.
+                continue
+            if self._lane_holding(req) is None:
+                # Left the buffers during an earlier item's await: its new
+                # owner has it.
                 continue
 
             branch = req.branch.bare_id
@@ -677,14 +719,15 @@ class SuffixConflictTracker:
             if count > bounce_cap:
                 # Cap exceeded — escalate WITHOUT rebasing.
                 ordinal = self._escalate(
-                    lane, req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
+                    req, f'bounce cap exceeded (count={count}, cap={bounce_cap})',
                     self.graph.conflict_evidence.get(rid),
                 )
-                logger.warning(
-                    '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
-                    'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
-                    req.task_id, branch, count, bounce_cap, ordinal,
-                )
+                if ordinal is not None:
+                    logger.warning(
+                        '_bounce_conflicting_suffix_items: cap exceeded task_id=%s '
+                        'branch=%s count=%d cap=%d escalation=#%d; escalating without rebase',
+                        req.task_id, branch, count, bounce_cap, ordinal,
+                    )
                 continue
 
             # Attempt mechanical rebase onto the frozen tip.
@@ -711,13 +754,14 @@ class SuffixConflictTracker:
             else:
                 # Real conflict or wedged worktree — remove from lane buffer and escalate.
                 ordinal = self._escalate(
-                    lane, req, unlanded, self.graph.conflict_evidence.get(rid),
+                    req, unlanded, self.graph.conflict_evidence.get(rid),
                 )
-                logger.warning(
-                    '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
-                    'branch=%s onto=%s escalation=#%d; escalating: %s',
-                    req.task_id, branch, frozen_tip, ordinal, unlanded,
-                )
+                if ordinal is not None:
+                    logger.warning(
+                        '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
+                        'branch=%s onto=%s escalation=#%d; escalating: %s',
+                        req.task_id, branch, frozen_tip, ordinal, unlanded,
+                    )
 
         if _any_bounced:
             # Invalidate the debounce signature so the next recompute re-probes

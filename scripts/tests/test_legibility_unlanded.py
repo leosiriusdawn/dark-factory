@@ -139,6 +139,8 @@ def test_roll_back_never_touches_the_checkout_when_the_quarantine_cannot_be_writ
     assert rb.quarantine_dir is None
     assert rb.failure
     assert (repo / _CODEBOOK).read_bytes() == _REFUSED
+    assert rb.left_in == repo.resolve()
+    assert str(rb.left_in) in rb.describe()
 
 
 def _incomplete_rollback(tmp_path: Path) -> unlanded.Rollback:
@@ -158,6 +160,15 @@ def test_roll_back_keeps_the_quarantine_when_the_restore_fails(tmp_path):
     assert (tmp_path / 'not-a-repo' / 'written.yaml').read_bytes() == _REFUSED
     assert str(rb.quarantine_dir) in rb.describe()
     assert rb.failure in rb.describe()
+    assert rb.left_in == (tmp_path / 'not-a-repo').resolve()
+    assert str(rb.left_in) in rb.describe()
+
+
+def test_a_restored_rollback_leaves_nothing_behind(tmp_path):
+    rb = _restored_rollback(tmp_path)
+
+    assert rb.restored is True
+    assert rb.left_in is None
 
 
 def test_roll_back_returns_incomplete_when_git_hangs(tmp_path, monkeypatch):

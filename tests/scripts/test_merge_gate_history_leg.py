@@ -49,7 +49,8 @@ from git_history_census import (
     unaccounted_importer_failure,
     unaccounted_reader_failure,
 )
-from orchestrator.config import ModuleConfig, OrchestratorConfig, _discover_module_configs
+from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import discover_module_configs as discover_module_configs_under
 from orchestrator.pytest_markers import locate_pytest_config, resolve_marker_expression
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -104,7 +105,7 @@ def gate_test_roots(module_configs: Mapping[str, ModuleConfig]) -> frozenset[Gat
 
 @functools.cache
 def _live_sweep() -> Sweep:
-    return sweep(gate_test_roots(_discover_module_configs(REPO_ROOT)), repo_root=REPO_ROOT)
+    return sweep(gate_test_roots(discover_module_configs_under(REPO_ROOT)), repo_root=REPO_ROOT)
 
 
 def _registered_markers(pyproject_text: str) -> frozenset[str]:

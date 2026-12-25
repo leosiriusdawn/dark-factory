@@ -63,8 +63,10 @@ import re
 import sys
 from typing import NamedTuple
 
+import _checkout as _checkout
 from _task_db_scan import (
     SCAN_EXIT_CODE_EPILOG,
+    ScanExit,
     add_db_discovery_args,
     format_json,
     group_matches_by_db,
@@ -200,13 +202,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "check's raw stdout tail). Detection/reporting only -- never "
             'mutates task data.'
         ),
-        # The 0/1/2/3 codes are RETURNED BY run_scan_cli() in _task_db_scan.py,
-        # not by anything in this file -- SCAN_EXIT_CODE_EPILOG (defined there,
-        # beside NO_DB_RESOLVED_MESSAGE) is just a --help-visible copy of that
-        # contract, shared with scan_task_toolcall_leaks.py so the two
-        # scanners' epilogs cannot drift apart (task 3744, follow-up to 3547).
-        # main()'s docstring below restates the same numbers in its own prose,
-        # and nothing keeps the two in lockstep -- change them together.
+        # Rendered from _task_db_scan.SCAN_EXIT_MEANINGS; run_scan_cli() returns
+        # the matching _task_db_scan.ScanExit member.
         epilog=SCAN_EXIT_CODE_EPILOG,
     )
     add_db_discovery_args(
@@ -221,13 +218,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> ScanExit:
     """CLI entry point.
 
-    Exit codes: 0 = clean, 1 = at least one leak found, 2 = no tasks.db could
-    be resolved from --db / --project-root / DASHBOARD_KNOWN_PROJECT_ROOTS /
-    the dark-factory default, 3 = every resolved tasks.db was unreadable, so
-    NOTHING was scanned (never treat 3 as a clean run).
+    Exit codes: :class:`_task_db_scan.ScanExit`, with their meanings in
+    :data:`_task_db_scan.SCAN_EXIT_MEANINGS` (rendered into --help).
 
     A single unreadable database (e.g. a stale/corrupt file, or a transient
     "database is locked"/"file is not a database" condition) does not abort

@@ -22,7 +22,7 @@ import pytest
 from df_pytest_child_env import workspace_child_env
 
 from orchestrator.config import PRIORITY_RANK, OrchestratorConfig
-from orchestrator.lock_table import ModuleLockTable
+from orchestrator.lock_table import AdditionalAcquisition, ModuleLockTable
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
@@ -1068,6 +1068,66 @@ class TestTryAcquireAdmittedParks:
             'the expansion was refused but something was acquired anyway — '
             'try_acquire_additional must refuse before mutating _held'
         )
+
+
+class TestAcquireAdditional:
+    """A widen is decided and its refusal named in one call (task 5733)."""
+
+    def test_a_refused_widen_names_the_foreign_holder_and_takes_nothing(self):
+        lt = _lt()
+        assert lt.try_acquire('A', ['m1'])
+        assert lt.try_acquire('B', ['m0'])
+
+        assert lt.acquire_additional('B', ['m1']) == AdditionalAcquisition(
+            granted=False, blockers=(Blocker('m1', 'A', BlockerKind.HELD),)
+        )
+        assert lt.held_modules('B') == frozenset({'m0'})
+
+    def test_a_widen_refused_by_a_park_names_the_park_owner(self):
+        lt = _lt()
+        assert lt.try_acquire('C', ['m1'])
+        lt.install_parks('P', ['m2'], priority='medium')
+
+        widen = lt.acquire_additional('C', ['m2'])
+
+        assert widen.granted is False
+        assert widen.blockers == (Blocker('m2', 'P', BlockerKind.PARKED),)
+
+    def test_a_granted_widen_names_no_blockers_and_takes_the_key(self):
+        lt = _lt()
+        assert lt.try_acquire('C', ['m1'])
+
+        assert lt.acquire_additional('C', ['m2']) == AdditionalAcquisition(
+            granted=True, blockers=()
+        )
+        assert 'm2' in lt.held_modules('C')
+
+    @pytest.mark.parametrize('additional', [[], ['m1']])
+    def test_a_widen_adding_no_new_key_is_granted_unchanged(self, additional):
+        lt = _lt()
+        assert lt.try_acquire('C', ['m1'])
+
+        assert lt.acquire_additional('C', additional) == AdditionalAcquisition(
+            granted=True
+        )
+        assert lt.held_modules('C') == frozenset({'m1'})
+
+    def test_the_bool_view_agrees_with_the_deciding_call(self):
+        refused = _lt()
+        assert refused.try_acquire('A', ['m1'])
+        assert refused.try_acquire('B', ['m0'])
+        assert refused.try_acquire_additional('B', ['m1']) is False
+
+        free = _lt()
+        assert free.try_acquire('B', ['m0'])
+        assert free.try_acquire_additional('B', ['m1']) is True
+
+    def test_a_granted_widen_cannot_name_blockers(self):
+        with pytest.raises(ValueError) as error:
+            AdditionalAcquisition(
+                granted=True, blockers=(Blocker('m1', 'A', BlockerKind.HELD),)
+            )
+        assert 'm1' in str(error.value)
 
 
 # ===========================================================================

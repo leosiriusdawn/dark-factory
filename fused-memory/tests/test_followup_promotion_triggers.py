@@ -11,11 +11,19 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
+import aiosqlite
 import pytest
-from _submit_stack import CuratorScript, Stack, TwoProjects, pending_promotion_escalations
+from _submit_stack import (
+    CuratorScript,
+    Stack,
+    TwoProjects,
+    built_stack,
+    pending_promotion_escalations,
+)
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -23,13 +31,17 @@ from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 
+from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.middleware.followup_hold import (
     PromotionDeferral,
     register_promotion_guard,
     unregister_promotion_guard,
 )
-from fused_memory.models.reconciliation import EventType
+from fused_memory.models.reconciliation import LEDGER_EVENT_TYPES, EventType, ReconciliationEvent
+from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.backlog_policy import BacklogPolicy
+from fused_memory.recon_state.event_queue import EventQueue
 
 _FILE = 'src/app/a.py'
 _DEFERRAL = {'kind': 'until_condition', 'condition': 'x'}
@@ -278,7 +290,7 @@ async def test_a_guard_deferral_refuses_the_human_removal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'extra'), [
-    ('cancelled', {}),
+    ('cancelled', {'cancel_reason': {'kind': 'moot'}}),
     ('deferred', {'deferral': _DEFERRAL}),
 ], ids=['cancelled', 'deferred'])
 async def test_releasing_the_holder_promotes_every_active_held_task_by_human(
@@ -291,7 +303,7 @@ async def test_releasing_the_holder_promotes_every_active_held_task_by_human(
     ]
     _ok(await stack.call('add_dependency', id=held[2], depends_on=held[1]))
     dropped = await _file_held(stack, 'The retry budget is unnamed')
-    _ok(await stack.call('set_task_status', id=dropped, status='cancelled'))
+    _ok(await stack.call('set_task_status', id=dropped, status='cancelled', cancel_reason={'kind': 'moot'}))
     holder = await _holder(stack)
 
     _ok(await stack.call('set_task_status', id=holder, status=status, release_holder=True, **extra))
@@ -471,7 +483,7 @@ _REWRITE = RewrittenTask(
     title='Harden the retry path',
     description='Fold the retry follow-ups into one task.',
     details='- retry timeout\n- retry budget',
-    files_to_modify=[_FILE],
+    files=[_FILE],
     priority='low',
 )
 
@@ -542,7 +554,7 @@ def _deferring(task_id: str) -> Any:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('status', 'first', 'again'), [
-    ('cancelled', {}, {}),
+    ('cancelled', {'cancel_reason': {'kind': 'moot'}}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {}),
     ('deferred', {'deferral': _DEFERRAL}, {'deferral': _DEFERRAL}),
 ], ids=['cancelled', 'deferred', 'deferred-restamped'])
@@ -587,7 +599,7 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
 
     with monkeypatch.context() as patch:
         patch.setattr(stack.backend, 'get_dependency_edges', unreadable_once_cancelled)
-        answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
+        answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
 
     _ok(answer)
     assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'dependency table locked'}]
@@ -614,7 +626,7 @@ async def test_an_edge_whose_promotion_fails_escalates_and_a_later_trigger_finis
         raise RuntimeError('task table locked')
 
     with monkeypatch.context() as patch:
-        patch.setattr(stack.backend, 'update_task', refused)
+        patch.setattr(stack.backend, 'drop_edges_with_metadata', refused)
         answer = await stack.call('add_dependency', id=dependent, depends_on=held)
 
     _ok(answer)
@@ -659,7 +671,7 @@ async def test_an_update_writing_external_deps_promotes_the_held_task(
     dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
 
     _ok(await two_projects.other.call(
-        'update_task', id=dependent, metadata=json.dumps({'external_deps': [f'proj:{held}']}),
+        'update_task', id=dependent, metadata=json.dumps({'external_deps': [f'proj:{held}']}), metadata_mode='merge',
     ))
 
     await _assert_promoted_from(two_projects, held, dependent)
@@ -741,3 +753,140 @@ async def test_a_filing_in_another_project_citing_a_held_task_promotes_it(
     )
 
     await _assert_promoted_from(two_projects, held, dependent)
+
+
+# ── A release's journal write (task 11406) ─────────────────────────────
+
+_RELEASED = 6
+
+
+def _queue(stack: Stack) -> EventQueue:
+    assert stack.event_queue is not None
+    return stack.event_queue
+
+
+def _queue_depth(stack: Stack) -> int:
+    return _queue(stack).stats()['queue_depth']
+
+
+def _no_orchestrator(_project_root: str) -> bool:
+    return False
+
+
+async def _file_released(stack: Stack) -> tuple[list[str], str]:
+    held = [await _file_held(stack, f'The retry loop swallows timeout {n}') for n in range(_RELEASED)]
+    return held, await _holder(stack)
+
+
+def _record_enqueued(stack: Stack, monkeypatch: pytest.MonkeyPatch) -> list[ReconciliationEvent]:
+    """Every event journaled through the stack's queue from now on, in order."""
+    queue = _queue(stack)
+    enqueue = queue.enqueue
+    enqueued: list[ReconciliationEvent] = []
+
+    async def recording(event: ReconciliationEvent) -> bool:
+        enqueued.append(event)
+        return await enqueue(event)
+
+    monkeypatch.setattr(queue, 'enqueue', recording)
+    return enqueued
+
+
+@pytest.mark.asyncio
+async def test_a_release_journals_its_promotions_outside_the_queue_and_the_backlog(
+    tmp_path: Path, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with built_stack(tmp_path, queued=True) as stack:
+        held, holder = await _file_released(stack)
+        project_id = resolve_project_id(stack.root)
+        policy = BacklogPolicy(stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator)
+        backlog_before, depth_before = await policy.current_backlog(project_id), _queue_depth(stack)
+        enqueued = _record_enqueued(stack, monkeypatch)
+
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
+
+        for task_id in held:
+            await _assert_promoted(stack, task_id, by='human', ref='release_holder')
+        recorded = await stack.event_buffer.peek_recorded(project_id, 10_000)
+        assert sorted(
+            event.payload['task_id'] for event in recorded if event.type == EventType.followup_promoted
+        ) == sorted(held)
+        assert [event.type for event in enqueued if event.type in LEDGER_EVENT_TYPES] == []
+        assert {str(event.payload.get('task_id')) for event in enqueued} == {holder}, enqueued
+        assert _queue_depth(stack) - depth_before == len(enqueued)
+        assert await policy.current_backlog(project_id) - backlog_before == len(enqueued)
+        bounded = BacklogPolicy(
+            stack.event_buffer, _queue(stack), orchestrator_detector=_no_orchestrator,
+            hard_limit=backlog_before + _RELEASED - 1,
+        )
+        assert (await bounded.check(project_id, stack.root)).outcome == 'ok'
+
+
+@pytest.mark.asyncio
+async def test_a_release_whose_buffer_write_fails_journals_each_event_through_the_queue(
+    tmp_path: Path, curator_creates: list[PreparedCandidate],
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with built_stack(tmp_path, queued=True) as stack:
+        held, holder = await _file_released(stack)
+
+        async def unwritable(events: Sequence[ReconciliationEvent]) -> None:
+            raise aiosqlite.OperationalError('database is locked')
+
+        monkeypatch.setattr(stack.event_buffer, 'push_many', unwritable)
+        caplog.set_level(logging.WARNING, logger='fused_memory.middleware.task_interceptor')
+        depth_before = _queue_depth(stack)
+
+        _ok(await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
+
+        for task_id in held:
+            await _assert_promoted(stack, task_id, by='human', ref='release_holder')
+        assert _queue_depth(stack) - depth_before >= _RELEASED
+        assert any(
+            record.levelno == logging.WARNING and 'through the queue' in record.getMessage()
+            for record in caplog.records
+        ), caplog.text
+
+
+async def _held_behind_a_released_holder(stack: Stack) -> tuple[str, str]:
+    """A task still held behind a cancelled holder (a guard deferred it), and that holder's id."""
+    upstream = await _file_held(stack, 'The cache key ignores the tenant')
+    first_holder = await _holder(stack)
+    guard = _deferring(upstream)
+    register_promotion_guard(guard)
+    try:
+        _ok(await stack.call('set_task_status', id=first_holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True))
+    finally:
+        unregister_promotion_guard(guard)
+    await _assert_held(stack, upstream)
+    return upstream, first_holder
+
+
+@pytest.mark.asyncio
+async def test_a_release_whose_second_level_fails_still_journals_the_first_levels_promotions(
+    stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream, first_holder = await _held_behind_a_released_holder(stack)
+    dependent = await _file_held(stack, 'The tenant leaks into the log')
+    [holder] = [task_id for task_id in await stack.holder_ids() if task_id != first_holder]
+    _ok(await stack.call('add_dependency', id=dependent, depends_on=upstream))
+    await _assert_held(stack, upstream)
+    await _assert_held(stack, dependent)
+
+    drop = stack.backend.drop_edges_with_metadata
+
+    async def refusing_upstream(
+        project_root: str, drops: Sequence[EdgeDrop], *, tag: str | None = None,
+    ) -> dict[int, list[int]]:
+        if int(upstream) in [edge.task_id for edge in drops]:
+            raise RuntimeError('task table locked')
+        return await drop(project_root, drops, tag=tag)
+
+    monkeypatch.setattr(stack.backend, 'drop_edges_with_metadata', refusing_upstream)
+    answer = await stack.call('set_task_status', id=holder, status='cancelled', cancel_reason={'kind': 'moot'}, release_holder=True)
+
+    _ok(answer)
+    assert answer['post_write_warnings'] == [{'stage': 'promote_on_transition', 'error': 'task table locked'}]
+    await _assert_promoted(stack, dependent, by='human', ref='release_holder')
+    await _assert_held(stack, upstream)
+    assert await _promoted_events(stack) == [{'task_id': dependent, 'by': 'human', 'ref': 'release_holder'}]

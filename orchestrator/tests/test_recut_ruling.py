@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark, has_early_start_mark
 
+from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.recut_ruling import (
     RECUT_EXECUTED_KEY,
     RECUT_RULING_KEY,
@@ -19,6 +22,7 @@ from orchestrator.recut_ruling import (
     RecutRulingViolation,
     RecutState,
     RecutSupersession,
+    built_on_dependency_ruling,
     carries_recut_ruling,
     enforce_recut_ruling,
     execution_record,
@@ -29,7 +33,9 @@ from orchestrator.recut_ruling import (
     recut_supersession,
     ruling_patch,
     ruling_to_enforce,
+    with_ruling,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 RULING_ID = 'esc-2896-3/D11-A'
 RULED_AT = '2026-08-30T00:00:00Z'
@@ -234,14 +240,20 @@ class _RecordingOps:
         return self.evidence
 
 
+def _refusal() -> MetadataWriteFailed:
+    """The raise ``Scheduler.update_task`` makes when the task store refuses the write."""
+    return MetadataWriteFailed.refused(
+        '5516', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+    )
+
+
 def _persist(
-    calls: list[tuple[Any, ...]], *, result: bool = True, error: Exception | None = None,
+    calls: list[tuple[Any, ...]], *, error: Exception | None = None,
 ) -> AsyncMock:
-    async def _record(patch: dict[str, Any]) -> bool:
+    async def _record(patch: dict[str, Any]) -> None:
         calls.append(('persist', patch))
         if error is not None:
             raise error
-        return result
 
     return AsyncMock(side_effect=_record)
 
@@ -333,17 +345,15 @@ class TestEnforceRecutRuling:
             assert item in result.reason
         assert [call[0] for call in calls] == ['park', 'evidence']
 
-    @pytest.mark.parametrize(('result', 'error'), [
-        pytest.param(False, None, id='returns-false'),
-        pytest.param(True, RuntimeError('store down'), id='raises'),
+    @pytest.mark.parametrize('error', [
+        pytest.param(_refusal(), id='refused'),
+        pytest.param(RuntimeError('store down'), id='raises'),
     ])
-    async def test_persist_failure_refuses_naming_the_parked_ref(
-        self, result: bool, error: Exception | None,
-    ):
+    async def test_persist_failure_refuses_naming_the_parked_ref(self, error: Exception):
         calls: list[tuple[Any, ...]] = []
         gate = await enforce_recut_ruling(
             _task(_ruled()), ops=_RecordingOps(calls),
-            persist=_persist(calls, result=result, error=error), now=EXECUTED_AT,
+            persist=_persist(calls, error=error), now=EXECUTED_AT,
         )
         assert gate.verdict is GateVerdict.REFUSED
         assert PARKED.parked_branch is not None
@@ -393,13 +403,14 @@ class TestRulingPatch:
 @pytest.mark.asyncio
 class TestIssueRuling:
     async def test_durable_write_returns_none(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         assert await issue_ruling(ISSUED, persist=persist) is None
         persist.assert_awaited_once_with(ruling_patch(ISSUED))
 
-    async def test_store_reporting_failure_returns_a_reason(self):
-        failure = await issue_ruling(ISSUED, persist=AsyncMock(return_value=False))
-        assert isinstance(failure, str) and failure
+    async def test_store_refusing_returns_a_reason_naming_the_refusal(self):
+        failure = await issue_ruling(ISSUED, persist=AsyncMock(side_effect=_refusal()))
+        assert isinstance(failure, str)
+        assert 'LockCharterViolation' in failure
 
     async def test_store_raising_returns_a_reason_naming_the_exception(self):
         failure = await issue_ruling(
@@ -455,13 +466,13 @@ class TestIssuedRulingWasDropped:
 @pytest.mark.asyncio
 class TestReassertRuling:
     async def test_a_carried_ruling_is_not_rewritten(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         task = {'id': '5516', 'metadata': ruling_patch(ISSUED)}
         assert await reassert_ruling(task, ISSUED, persist=persist) is None
         persist.assert_not_awaited()
 
     async def test_an_older_ruling_restored_in_its_place_is_overwritten(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         metadata = {
             **ruling_patch(OLDER),
             RECUT_EXECUTED_KEY: execution_record(OLDER, PARKED, EXECUTED_AT),
@@ -471,10 +482,11 @@ class TestReassertRuling:
         persist.assert_awaited_once_with(ruling_patch(ISSUED))
 
     async def test_a_failed_re_issue_returns_the_reason(self):
-        persist = AsyncMock(return_value=False)
+        persist = AsyncMock(side_effect=_refusal())
         task = {'id': '5516', 'metadata': {}}
         failure = await reassert_ruling(task, ISSUED, persist=persist)
-        assert isinstance(failure, str) and failure
+        assert isinstance(failure, str)
+        assert 'LockCharterViolation' in failure
 
 
 class TestRecutSupersession:
@@ -550,3 +562,201 @@ class TestRecutSupersessionSupersedes:
         earlier = EXECUTED_AT - timedelta(days=1)
         assert supersession.supersedes(self.PARKED_REF, earlier)
         assert not supersession.supersedes(self.OTHER_REF, earlier)
+
+
+_STORED_PLACE = '1700000000.0'
+
+
+def _queued_metadata(**extra: Any) -> dict[str, Any]:
+    """A pending ruling over a branch started on queued work, whose first enqueue is stored."""
+    return {
+        **_ruled(),
+        'retry_ledger': {'merge_first_enqueued_at': _STORED_PLACE, 'consecutive_merge_thrash': 2},
+        EARLY_START_METADATA_KEY: early_start_mark(),
+        **extra,
+    }
+
+
+class _AppliedStore:
+    """A persist that applies each patch to one metadata dict with shallow merge semantics."""
+
+    def __init__(self, metadata: dict[str, Any], *, refuse: Callable[[dict[str, Any]], bool] = lambda _p: False) -> None:
+        self.metadata = dict(metadata)
+        self.patches: list[dict[str, Any]] = []
+        self._refuse = refuse
+
+    async def __call__(self, patch: dict[str, Any]) -> None:
+        self.patches.append(patch)
+        if self._refuse(patch):
+            raise _refusal()
+        self.metadata.update(patch)
+
+
+def _refuses_the_mark(patch: dict[str, Any]) -> bool:
+    return EARLY_START_METADATA_KEY in patch
+
+
+@pytest.mark.asyncio
+class TestARecutClearsTheFirstEnqueueTime:
+    """Row 47 (plans/start-on-queued-work-prd.md 5.7): a re-cut clears the stored first-enqueue time."""
+
+    async def _execute(self, store: _AppliedStore) -> GateVerdict:
+        result = await enforce_recut_ruling(
+            _task(dict(store.metadata)), ops=_RecordingOps([], evidence=()),
+            persist=store, now=EXECUTED_AT,
+        )
+        return result.verdict
+
+    async def test_the_place_is_the_next_submissions(self):
+        store = _AppliedStore(_queued_metadata())
+
+        assert await self._execute(store) is GateVerdict.EXECUTED
+
+        ledger = store.metadata['retry_ledger']
+        assert ledger['merge_first_enqueued_at'] is None
+        assert ledger['consecutive_merge_thrash'] == 2
+        assert store.metadata[RECUT_EXECUTED_KEY]['ruling_id'] == RULING_ID
+        assert first_enqueued_at('D', {'metadata': store.metadata}, now=5.0) == 5.0
+
+    async def test_the_clear_rides_the_execution_patch(self):
+        store = _AppliedStore(_queued_metadata())
+
+        await self._execute(store)
+
+        [execution] = [p for p in store.patches if RECUT_EXECUTED_KEY in p]
+        assert execution['retry_ledger']['merge_first_enqueued_at'] is None
+
+    async def test_a_legacy_top_level_place_is_cleared_too(self):
+        store = _AppliedStore(_queued_metadata(merge_first_enqueued_at=_STORED_PLACE))
+
+        await self._execute(store)
+
+        assert store.metadata['merge_first_enqueued_at'] is None
+        assert first_enqueued_at('D', {'metadata': store.metadata}, now=5.0) == 5.0
+
+    async def test_a_task_with_no_stored_place_gets_no_ledger_write(self):
+        store = _AppliedStore(_ruled())
+
+        assert await self._execute(store) is GateVerdict.EXECUTED
+
+        assert all('retry_ledger' not in patch for patch in store.patches)
+        assert all('merge_first_enqueued_at' not in patch for patch in store.patches)
+
+
+@pytest.mark.asyncio
+class TestARecutDropsTheEarlyStartMark:
+    async def test_the_mark_reads_dropped_after_execution(self):
+        store = _AppliedStore(_queued_metadata())
+
+        result = await enforce_recut_ruling(
+            _task(dict(store.metadata)), ops=_RecordingOps([]), persist=store, now=EXECUTED_AT,
+        )
+
+        assert result.verdict is GateVerdict.EXECUTED
+        assert has_early_start_mark(store.metadata) is False
+
+    async def test_a_refused_mark_write_still_executes(self):
+        store = _AppliedStore(_queued_metadata(), refuse=_refuses_the_mark)
+
+        result = await enforce_recut_ruling(
+            _task(dict(store.metadata)), ops=_RecordingOps([]), persist=store, now=EXECUTED_AT,
+        )
+
+        assert result.verdict is GateVerdict.EXECUTED
+        assert store.metadata[RECUT_EXECUTED_KEY]['ruling_id'] == RULING_ID
+        assert store.metadata['retry_ledger']['merge_first_enqueued_at'] is None
+
+    async def test_an_unmarked_task_gets_no_mark_write(self):
+        store = _AppliedStore(_ruled())
+
+        await enforce_recut_ruling(
+            _task(dict(store.metadata)), ops=_RecordingOps([]), persist=store, now=EXECUTED_AT,
+        )
+
+        assert all(EARLY_START_METADATA_KEY not in patch for patch in store.patches)
+
+
+@pytest.mark.asyncio
+class TestTheExecutionInMemory:
+    """The dispatch's own copy of the task holds what the execution cleared in the store, and nothing else."""
+
+    async def _executed(self, store: _AppliedStore) -> tuple[dict[str, Any], dict[str, Any]]:
+        task = _task(dict(store.metadata))
+        result = await enforce_recut_ruling(task, ops=_RecordingOps([]), persist=store, now=EXECUTED_AT)
+        assert result.verdict is GateVerdict.EXECUTED
+        return task, result.with_execution(task)
+
+    async def test_the_cleared_place_and_the_dropped_mark_are_mirrored(self):
+        store = _AppliedStore(_queued_metadata(merge_first_enqueued_at=_STORED_PLACE))
+
+        _, mirrored = await self._executed(store)
+
+        assert first_enqueued_at('D', mirrored, now=5.0) == 5.0
+        assert mirrored['metadata']['retry_ledger'] == store.metadata['retry_ledger']
+        assert has_early_start_mark(mirrored['metadata']) is False
+
+    async def test_a_refused_mark_write_leaves_the_mark_as_the_store_does(self):
+        store = _AppliedStore(_queued_metadata(), refuse=_refuses_the_mark)
+
+        _, mirrored = await self._executed(store)
+
+        assert has_early_start_mark(store.metadata) is True
+        assert has_early_start_mark(mirrored['metadata']) is True
+        assert first_enqueued_at('D', mirrored, now=5.0) == 5.0
+
+    async def test_the_pending_ruling_stays_for_worktree_creation_to_enforce(self):
+        store = _AppliedStore(_queued_metadata())
+
+        _, mirrored = await self._executed(store)
+
+        assert RECUT_EXECUTED_KEY not in mirrored['metadata']
+        assert ruling_to_enforce(mirrored) == RULING
+
+    async def test_a_task_with_nothing_to_clear_is_returned_as_is(self):
+        store = _AppliedStore(_ruled())
+
+        task, mirrored = await self._executed(store)
+
+        assert mirrored is task
+
+    async def test_a_proceed_clears_nothing(self):
+        task = _task({})
+
+        result = await enforce_recut_ruling(task, ops=_RecordingOps([]), persist=AsyncMock(), now=EXECUTED_AT)
+
+        assert result.verdict is GateVerdict.PROCEED
+        assert result.with_execution(task) is task
+
+
+_NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+class TestTheAutomaticIssuer:
+    """A dependency the task was built on will never land: the task is re-cut (PRD 5.8)."""
+
+    async def test_the_issued_ruling_is_the_one_to_enforce(self):
+        ruling = built_on_dependency_ruling(task_id='D', dependency='P', now=_NOW)
+        store = _AppliedStore({})
+
+        assert isinstance(ruling, RecutRuling)
+        assert await issue_ruling(ruling, persist=store) is None
+        assert ruling_to_enforce({'id': 'D', 'metadata': store.metadata}) == ruling
+        assert ruling.ruled_at == _NOW
+        assert 'D' in ruling.ruling_id and 'P' in ruling.ruling_id
+
+    async def test_two_rulings_for_one_task_are_distinct(self):
+        first = built_on_dependency_ruling(task_id='D', dependency='P', now=_NOW)
+        second = built_on_dependency_ruling(task_id='D', dependency='P', now=_NOW)
+
+        assert first.ruling_id != second.ruling_id
+
+    async def test_with_ruling_carries_it_into_a_copy(self):
+        ruling = built_on_dependency_ruling(task_id='D', dependency='P', now=_NOW)
+        task = {'id': 'D', 'metadata': {'files': ['a.py']}}
+
+        ruled = with_ruling(task, ruling)
+
+        assert carries_recut_ruling(ruled)
+        assert ruling_to_enforce(ruled) == ruling
+        assert task == {'id': 'D', 'metadata': {'files': ['a.py']}}

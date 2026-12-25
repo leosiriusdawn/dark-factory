@@ -2,7 +2,7 @@
 
 The ack describes the write and never rejects or rewrites it. ``child`` is
 claimed only when both halves the read path needs hold: the record is
-child-shaped by ``grouped_read.child_parent_id``, and it has a Mem0 record,
+child-shaped by ``memory_metadata.child_parent_id``, and it has a Mem0 record,
 because grouped reads find children only by scrolling Mem0 for their
 ``parent_id``.
 """
@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from fused_memory.memory_metadata import CHILD_KINDS, PARENT_ID_KEY, child_parent_id
 from fused_memory.models.memory import Mem0WriteState
-from fused_memory.server.grouped_read import CHILD_KINDS, PARENT_ID_KEY, child_parent_id
 
 __all__ = ['LINK_ACK_KEY', 'LinkAck', 'LinkStatus', 'link_ack']
 
@@ -44,15 +44,12 @@ def link_ack(
     *mem0_write_state* is the written response's own reading
     (``AddMemoryResponse.mem0_write_state``): a Mem0 leg queued for retry
     lands with its metadata, so only ``NOT_LANDED`` leaves the link unseen.
-
-    The ``str`` guard on ``kind`` exists because ``child_parent_id`` raises
-    ``TypeError`` on an unhashable one (task 6720 moves it there).
     """
     if not isinstance(metadata, Mapping) or metadata.get(PARENT_ID_KEY) is None:
         return None
     kind = metadata.get('kind')
     parent_id = metadata[PARENT_ID_KEY]
-    if not isinstance(kind, str) or child_parent_id(metadata) is None:
+    if child_parent_id(metadata) is None:
         return LinkAck(LinkStatus.INERT, _not_child_shaped_reason(kind, parent_id))
     if mem0_write_state is Mem0WriteState.NOT_LANDED:
         return LinkAck(
@@ -72,7 +69,7 @@ def _not_child_shaped_reason(kind: object, parent_id: object) -> str:
     if isinstance(kind, str) and kind in CHILD_KINDS:
         return (
             f'parent_id {parent_id!r} is not one the read path accepts '
-            '(grouped_read.child_parent_id), so it ignores the link; the '
+            '(memory_metadata.child_parent_id), so it ignores the link; the '
             'write is stored unchanged'
         )
     stated = 'no kind' if kind is None else f'kind {kind!r}'

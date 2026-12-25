@@ -1,8 +1,10 @@
 // Module-contract tests for persisted_state.js — the localStorage POLICY for
 // dashboard UI preferences, and the two React hooks built on it. The hooks are
 // driven through a stand-in for React's useState / useEffect, since the .jsx
-// that call them (`type="text/babel"`) are not runnable under node; that those
-// files take their hooks from here is pinned in test_persisted_state_consumers.py.
+// that call them are mounted elsewhere; that those files keep their
+// preferences through this module is rendered in
+// render_persisted_state_consumers.test.mjs and jsx_render.test.mjs
+// (Decision 8).
 //
 // The policy: a key exists only while its value differs from the default, and
 // a storage failure is reported, never swallowed. Every test drives the module

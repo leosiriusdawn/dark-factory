@@ -52,6 +52,7 @@ from typing import Any
 
 import pytest
 from _escalation_http import escalation_http_call
+from _submit_callers import record_submit_callers
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from shared.markup_residue_custody import (
@@ -74,6 +75,7 @@ from shared.toolcall_markup import (
     detect,
 )
 
+from escalation.filing import FilingFailed
 from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
@@ -618,6 +620,85 @@ class TestUnrepairableResidueIsPreserved:
         assert payload['escalation_id'] == residue.id
 
 
+class TestTheResidueRecordFilesThroughTheDoor:
+    """Row 10: the residue record's persisted fields, and the one writer of them.
+
+    The golden half pins today's record (every persisted field but id and
+    timestamp) so moving the write onto the filing door changes nothing a
+    reader sees; the door half asserts that the write is the filer's
+    (``escalation.filing``), not a direct ``queue.submit`` from the server.
+    """
+
+    async def _refuse(self, tmp_path: Path) -> EscalationQueue:
+        record = specimen(UNREPAIRABLE)
+        queue, server = build(tmp_path)
+        async with Client(server) as client:
+            with pytest.raises(ToolError):
+                await client.call_tool(
+                    'escalate_info', {**REQUIRED, record['param']: record['value']}
+                )
+        return queue
+
+    @pytest.mark.asyncio
+    async def test_the_persisted_record_is_unchanged(self, tmp_path: Path):
+        value = specimen(UNREPAIRABLE)['value']
+        queue = await self._refuse(tmp_path)
+
+        (residue,) = queue.get_pending()
+        assert residue.task_id == 'mcp-markup-residue'
+        assert residue.agent_role == 'harness-markup-guard'
+        assert residue.severity == 'critical'
+        assert residue.level == 2
+        assert residue.category == RESIDUE_CATEGORY
+        assert residue.status == 'pending'
+        assert residue.filing_claimant_run_id is None
+        assert residue.summary == (
+            "[3441] Unrepairable MCP envelope markup in escalate_info.detail \u2014 "
+            'the call was refused; this record carries its full raw payload'
+        )
+        assert residue.suggested_action == (
+            'Recover the raw_value for the caller if it is still needed, then chase '
+            'the harness serialization leak that produced it.'
+        )
+        header = '\n'.join([
+            "subject_task_id='3441'",
+            "subject_agent_role='implementer'",
+            'agent_id=None',
+            'project=None',
+            'override_swallowed=False',
+            f'owner={RESIDUE_OWNER!r}',
+            "tool='escalate_info'",
+            "field='detail'",
+            "matched_pattern='\x3c/detail>'",
+            f'raw_value_chars={len(value)}',
+            '',
+            'THE CALL WAS REFUSED. ',
+        ])
+        assert residue.detail.startswith(header)
+        tail = '\n'.join([
+            MARKUP_REFUSAL_CUSTODY_CAVEAT,
+            '',
+            'RAW PAYLOAD, VERBATIM AND ENTIRE. Recover it for the caller if it is '
+            'still needed, then chase the harness serialization leak that produced '
+            f'it and {MARKUP_RECURRENCE_ROUTING}.',
+            '',
+            value,
+        ])
+        assert residue.detail.endswith('\n\n' + tail)
+        # Nothing the golden does not name sits between the outcome and the custody.
+        middle = residue.detail[len(header):-len(tail)]
+        assert '\n\n' in middle and middle.count('\n\n') == 1
+
+    @pytest.mark.asyncio
+    async def test_the_record_is_written_by_the_filing_door(self, tmp_path: Path, monkeypatch):
+        callers = record_submit_callers(monkeypatch)
+
+        queue = await self._refuse(tmp_path)
+
+        assert len(queue.get_pending()) == 1
+        assert callers == ['escalation.filing']
+
+
 # ---------------------------------------------------------------------------
 # The regression pin: EVERY committed specimen, against the REAL server.
 # ---------------------------------------------------------------------------
@@ -741,7 +822,7 @@ class TestCorpusReplayAgainstRealServer:
 
 
 #: The synthetic anchor every burst alarm is filed under
-#: (``server._MARKUP_STORM_ANCHOR_TASK_ID``) and the category that identifies an
+#: (``Sentinel.MCP_MARKUP_STORM``) and the category that identifies an
 #: alarm AS one. Spelled out rather than imported for the same reason
 #: ``RESIDUE_CATEGORY`` is: these tests assert the registration site really put
 #: this vocabulary on a real record, and importing both sides of a contract lets
@@ -1192,10 +1273,10 @@ class TestAnUnknownResidueKindIsFiledVisibly:
         assert sink is not None
 
         with caplog.at_level('WARNING'):
-            # Sync on this server: the queue write is blocking file I/O,
-            # matching every other write here. The middleware awaits an
-            # awaitable and takes a value as-is (``_call_sink``).
-            esc_id = sink({
+            # Async on this server: the record files through the filing
+            # door's awaited entry, and the middleware awaits an awaitable
+            # sink (``_call_sink``).
+            esc_id = await sink({
                 'error_type': 'mcp_markup_something_new',
                 'category': RESIDUE_CATEGORY,
                 'owner': RESIDUE_OWNER,
@@ -1570,5 +1651,40 @@ class TestAResidueTheQueueCannotTakeSurvivesInTheLog:
         assert residue_record['error_type'] == call.error_type
         assert repr(call.raw) in line.getMessage()
         assert line.exc_info is not None
-        assert line.exc_info[0] is OSError
+        # The queue's OSError reaches the log as the cause the filing door
+        # chains under FilingFailed, so the journal's traceback still names it.
+        assert line.exc_info[0] is FilingFailed
+        assert isinstance(line.exc_info[1].__cause__, OSError)
         assert len(queue.get_by_task(REQUIRED['task_id'])) == call.caller_records_filed
+
+    @pytest.mark.asyncio
+    async def test_a_record_the_sink_cannot_draft_is_logged_whole(self, tmp_path: Path, caplog):
+        """Any failure, not only a refused draft or a failed write, reaches the custody log.
+
+        A non-numeric ``level`` raises ``ValueError`` from ``int()``, and a
+        list-typed one ``TypeError``; the latter is outside the draft's own
+        refusals, so it would otherwise escape to the middleware, which logs
+        only the record's error_type and loses the payload.
+        """
+        queue, server = build(tmp_path)
+        sink = guard_of(server)._escalation_sink
+        assert sink is not None
+        record = {
+            'error_type': MARKUP_UNREPAIRABLE_ERROR_TYPE,
+            'category': RESIDUE_CATEGORY,
+            'owner': RESIDUE_OWNER,
+            'level': [2],
+            'tool': 'escalate_info',
+            'field': 'detail',
+            'raw_value': 'the payload that must survive',
+        }
+
+        with caplog.at_level('ERROR', logger='escalation.server'):
+            preserved_in = await sink(record)
+
+        assert preserved_in is None
+        assert queue.get_pending() == []
+        [line] = [r for r in caplog.records if 'residue_record' in r.__dict__]
+        assert line.__dict__['residue_record']['raw_value'] == 'the payload that must survive'
+        assert line.exc_info is not None
+        assert line.exc_info[0] is TypeError

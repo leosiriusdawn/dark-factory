@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 
 class TestComputeCandidateKey:

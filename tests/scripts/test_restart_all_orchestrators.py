@@ -192,13 +192,12 @@ def _run_script(
     env["RESTART_VERIFY_GRACE_SECS"] = verify_grace
     if fresh_after_calls is not None:
         env["FAKE_SYSTEMCTL_FRESH_AFTER_CALLS"] = fresh_after_calls
-    # Per-test, always (task 4755). The session-wide redirect in
+    # Per-test, always (tasks 4755, 9754). The session-wide redirect in
     # df_pytest_isolation keeps a forgetful spawner off the LIVE lease path,
-    # but it is ONE path shared by the whole session -- a test that asserts on
-    # lease contents must own its own file, exactly as the clock tests above do.
-    if lease_file is not None:
-        env["ORCH_FLEET_LEASE"] = str(lease_file)
-        env["FAKE_SYSTEMCTL_LEASE_LOG"] = str(_lease_log_path(tmp_path))
+    # but it is ONE path shared by the whole session -- and the sweep locks
+    # sit beside the lease, so a test that shared it would contend for them.
+    env["ORCH_FLEET_LEASE"] = str(lease_file or tmp_path / "fleet_redeploy_lease.json")
+    env["FAKE_SYSTEMCTL_LEASE_LOG"] = str(_lease_log_path(tmp_path))
     if lease_swap is not None:
         env["FAKE_SYSTEMCTL_LEASE_SWAP"] = json.dumps(lease_swap)
     if no_units:
@@ -464,6 +463,10 @@ def _lease_log_path(tmp_path: Path) -> Path:
     return tmp_path / "lease_observations.log"
 
 
+def _sweep_lock_path(lease_file: Path) -> Path:
+    return Path(f"{lease_file}.orchestrator-fleet.sweep.lock")
+
+
 def _lease_observations(tmp_path: Path) -> list[tuple[str, dict]]:
     """Every (verb, lease body) the fake systemctl saw on disk, in call order."""
     log = _lease_log_path(tmp_path)
@@ -477,22 +480,29 @@ def _lease_observations(tmp_path: Path) -> list[tuple[str, dict]]:
 
 
 def _assert_held_mid_sweep(tmp_path: Path, result) -> list[tuple[str, dict]]:
-    """The sweep must have been holding a lease of its own while it ran."""
+    """The sweep must have been holding a keyed orchestrator-fleet entry of
+    its own while it ran; returns (verb, entry) per observation."""
     observations = _lease_observations(tmp_path)
     assert observations, (
         f"no systemctl call observed a lease on disk -- the sweep must hold one "
         f"for its whole run, or nothing below distinguishes 'released' from "
         f"'never acquired'. stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    for verb, lease in observations:
-        assert set(lease) == {"pid", "started_ts", "current_unit"}, (
-            f"lease body seen at `{verb}` must carry exactly "
-            f"pid/started_ts/current_unit; got {lease!r}"
+    entries = []
+    for verb, body in observations:
+        assert body.get("schema") == 1, (
+            f"lease body seen at `{verb}` must be the keyed schema-1 body; got {body!r}"
+        )
+        lease = body["tiers"]["orchestrator-fleet"]
+        entries.append((verb, lease))
+        assert set(lease) == {"pid", "started_ts", "current_units"}, (
+            f"orchestrator-fleet entry seen at `{verb}` must carry exactly "
+            f"pid/started_ts/current_units; got {lease!r}"
         )
         assert isinstance(lease["pid"], int) and lease["pid"] > 0, (
             f"lease seen at `{verb}` must name a positive pid; got {lease!r}"
         )
-    return observations
+    return entries
 
 
 def test_verified_fresh_exit_stamps_the_clock_and_then_releases_the_lease(
@@ -613,6 +623,9 @@ def test_unexpected_argument_exit_writes_no_lease_at_all(tmp_path: Path) -> None
         f"a rejected argument must leave no lease behind; got "
         f"{lease_file.read_text()!r}"
     )
+    assert not _sweep_lock_path(lease_file).exists(), (
+        "a rejected argument must not even create the sweep lock"
+    )
 
 
 @pytest.mark.parametrize(
@@ -647,6 +660,9 @@ def test_a_malformed_only_exits_2_and_writes_no_lease(
     assert b"--only" in result.stderr, context
     assert not lease_file.exists(), (
         f"a malformed --only must leave no lease behind; got {lease_file.read_text()!r}"
+    )
+    assert not _sweep_lock_path(lease_file).exists(), (
+        f"a malformed --only must not even create the sweep lock. {context}"
     )
     assert _lease_observations(tmp_path) == [], (
         f"no systemctl call may run while a lease is on disk: the rejection "
@@ -685,7 +701,9 @@ def test_an_only_run_takes_and_releases_the_lease_and_leaves_the_clock_alone(
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     observations = _assert_held_mid_sweep(only, result)
-    assert UNIT_NAME in {lease["current_unit"] for _, lease in observations}, observations
+    assert UNIT_NAME in {unit for _, lease in observations for unit in lease["current_units"]}, (
+        observations
+    )
     assert not only_lease.exists(), (
         f"the lease must be released after an --only run; it still holds "
         f"{only_lease.read_text()!r}"
@@ -724,19 +742,19 @@ def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(
     on its way out -- re-arming all three readers while units are still being
     restarted, which is exactly the collision being prevented.
 
-    The hand-over is staged mid-sweep rather than pre-seeded, because
-    acquisition is unconditional: a lease seeded BEFORE the run is clobbered by
-    this sweep's own `lease_acquire` and so proves nothing about the release.
-    os.getpid() is a live pid that is definitively not the script's, so the
-    handed-over lease also stays LIVE by the readers' pid-alive test.
+    The hand-over is staged mid-sweep rather than pre-seeded, because a keyed
+    entry seeded BEFORE the run is displaced by this sweep's own acquire and
+    so proves nothing about the release. os.getpid() is definitively not the
+    script's pid, so the release's pid match (L5) is what keeps it.
     """
     clock_file = tmp_path / "last_redeploy_orchestrator.json"
     lease_file = tmp_path / "fleet_redeploy_lease.json"
-    successor = {
+    successor_entry = {
         "pid": os.getpid(),
         "started_ts": 1.0,
-        "current_unit": "orchestrator-fake-successor.service",
+        "current_units": ["orchestrator-fake-successor.service"],
     }
+    successor = {"schema": 1, "tiers": {"orchestrator-fleet": successor_entry}}
 
     result = _run_script(
         tmp_path, scenario="fresh", clock_file=clock_file, lease_file=lease_file,
@@ -745,7 +763,7 @@ def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     observations = _assert_held_mid_sweep(tmp_path, result)
-    own_pids = {lease["pid"] for _, lease in observations} - {successor["pid"]}
+    own_pids = {lease["pid"] for _, lease in observations} - {successor_entry["pid"]}
     assert own_pids, (
         f"this sweep must have held its OWN lease before the hand-over, or the "
         f"survival below is vacuous; got {observations!r}"
@@ -757,3 +775,31 @@ def test_release_refuses_to_delete_a_lease_recorded_under_another_pid(
         f"the successor's lease must be byte-equal to what it wrote; got "
         f"{lease_file.read_text()!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [("--lease-wait",), ("--lease-wait", "soon"), ("--lease-wait", "-1"), ("--lease-wait", "")],
+    ids=["value-missing", "non-integer", "negative", "empty"],
+)
+def test_a_malformed_lease_wait_exits_2_and_writes_no_lease(
+    tmp_path: Path, extra_args: tuple[str, ...],
+) -> None:
+    """--lease-wait SECS takes a non-negative integer; anything else is a usage
+    error at the parse boundary, before the lock, the lease or any systemctl call."""
+    clock_file = tmp_path / "last_redeploy_orchestrator.json"
+    lease_file = tmp_path / "fleet_redeploy_lease.json"
+
+    result = _run_script(
+        tmp_path, scenario="fresh", clock_file=clock_file, lease_file=lease_file,
+        extra_args=extra_args,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert b"usage: restart-all-orchestrators.sh" in result.stderr, context
+    assert b"--lease-wait SECS" in result.stderr, context
+    assert not lease_file.exists(), context
+    assert not _sweep_lock_path(lease_file).exists(), context
+    assert _lease_observations(tmp_path) == [], context
+    assert not (tmp_path / "restarted.marker").exists(), context

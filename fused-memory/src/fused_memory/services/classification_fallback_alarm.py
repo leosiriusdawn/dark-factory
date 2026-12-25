@@ -17,7 +17,7 @@ from typing import Any
 
 from shared.storm_counter import KeyedStormCounters
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.models.enums import LLM_CLASSIFIER_FAILURES, ClassificationFallback
 from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
 

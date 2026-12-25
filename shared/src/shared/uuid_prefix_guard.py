@@ -28,7 +28,10 @@ lockstep duplication INV-5 forbids.
 WHAT ONE GUARDED CALL COSTS, stated because a middleware on every tool call
 owes its reader a bound. A call carrying no prefix pays ONE linear scan of its
 strings and nothing else — the INV-8 occupancy bound on that scan is
-``shared.uuid_prefix``'s to state. A call that DOES carry prefixes pays at most
+``shared.uuid_prefix``'s to state. Only tokens some canonical uuid rendering
+can start with are resolved; any other is a provable `none` and costs no walk
+(``plans/uuid-prefix-resolution-prd.md`` §4-C3, erratum 2026-12-24). A call
+that DOES carry such prefixes pays at most
 :data:`MAX_DISTINCT_PREFIXES_PER_CALL` resolver walks, overlapped
 :data:`MAX_CONCURRENT_RESOLUTIONS` at a time; beyond the ceiling it is
 forwarded unchanged with the reason on ``meta``. So the added latency is at
@@ -95,6 +98,7 @@ from shared.mcp_tool_schema import live_tool_parameters
 from shared.uuid_prefix import (
     PrefixToken,
     WalkableArguments,
+    could_prefix_canonical_uuid,
     find_prefix_tokens,
     strip_uuid_prefix_override,
     substitute_all,
@@ -492,6 +496,18 @@ def _distinct_sites(tokens: tuple[PrefixToken, ...]) -> dict[str, PrefixToken]:
     return sites
 
 
+def _canonically_prefixable(tokens: tuple[PrefixToken, ...]) -> tuple[PrefixToken, ...]:
+    """*tokens* minus those no canonical uuid can start with.
+
+    Such a token is a provable `none`, so it needs no lookup: it is forwarded
+    as written, emits no fact and does not count toward
+    :data:`MAX_DISTINCT_PREFIXES_PER_CALL`. The token string alone decides,
+    so each distinct string is classified once, however often it is cited.
+    """
+    kept = {text for text in {token.token for token in tokens} if could_prefix_canonical_uuid(text)}
+    return tuple(token for token in tokens if token.token in kept)
+
+
 def _applicable(prefix: str, resolution: Resolution) -> Resolution:
     """Demote a `unique` answer this guard could not actually apply to a `none`.
 
@@ -504,11 +520,9 @@ def _applicable(prefix: str, resolution: Resolution) -> Resolution:
     stricter rather than looser: the batch door validates every pair before it
     rebuilds anything, so ONE violating answer refuses the whole call's
     substitutions. It runs at the END of delivery, after the `expanded` facts
-    have already been published, so an injected resolver that normalised dashes
-    out before matching (the natural way to make a 12-char token like
-    ``ccf73ca48240`` match the canonical ``ccf73ca4-8240-...``) would take the
-    whole call down with an unhandled ValueError while the fact stream already
-    claimed the substitution had happened. Both halves of that are outcomes
+    have already been published, so a `unique` answer whose id does not start
+    with its token would take the whole call down with an unhandled ValueError
+    while the fact stream already claimed the substitution had happened. Both halves of that are outcomes
     this design rules out: the call is LOST, and the record of it is a lie. The guard is
     typed against a PORT, not against the one resolver that happens to use
     ``STARTS WITH`` today, and it is the guard that pays.
@@ -716,7 +730,8 @@ class UuidPrefixGuardMiddleware(Middleware):
         that scan is stated in ``shared.uuid_prefix``'s module docstring, and
         the bound on the resolution a call that DOES carry prefixes pays is
         :data:`MAX_DISTINCT_PREFIXES_PER_CALL` — enforced here, three lines
-        before the resolver is reached.
+        before the resolver is reached. Tokens no canonical uuid can start
+        with are dropped before that count, like declared-exempt paths.
 
         The two DECLARED bypasses come first, both ahead of the scan, which is
         also ``MarkupGuardMiddleware.on_call_tool``'s ordering. Neither is a
@@ -752,7 +767,7 @@ class UuidPrefixGuardMiddleware(Middleware):
             await self._apply_override(context, name, arguments)
             return await call_next(context)
 
-        tokens = self._repairable(name, find_prefix_tokens(walk.view))
+        tokens = _canonically_prefixable(self._repairable(name, find_prefix_tokens(walk.view)))
         if not tokens:
             return await call_next(context)
 

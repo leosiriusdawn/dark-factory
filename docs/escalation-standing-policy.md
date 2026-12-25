@@ -248,8 +248,9 @@ as `live` after a shadow period that only measures.
   superseded by a newer sweep on a main that is green again. Proposal: close it.
 - `self_cleared_infra` — a task-2630 carve-out class: an `infra_issue` whose
   quoted liveness probe now reads healthy. Proposal: close it.
-- `stale_task_scoped` — a task-2630 carve-out class: a record whose subject task
-  went terminal, was re-scoped or was re-dispatched. Proposal: close it.
+- `stale_task_scoped` — a task-2630 carve-out class: a record whose subject task,
+  and each pending member's, the task store reads done or cancelled. Proposal:
+  close it.
 - `applies_named_ruling` — item 6's carve-out half and item 7, the "applies a
   named ruling" row: a record that a dated, cited ruling already decides.
   Proposal: `close_only` or `resume`, as the ruling says.
@@ -339,7 +340,8 @@ has an {0,1} ceiling and the task-2630 `close_only` carve-out. The executor
 `off → shadow → live → shadow` only, and the storm escape drops a live class
 back to `shadow`. η flips classes live. The coordinator
 `interactive:coordinator` has full levels and is denied only on a record that
-carries a fresh executor claim. A header-less interactive connection is never
+carries a fresh executor claim on a class live on that queue. The executor
+drops its own claim with `release_policy_class`. A header-less interactive connection is never
 narrowed by that module — its own docstring says so, and that is the esc-2087-2
 human-channel guarantee.
 
@@ -362,7 +364,7 @@ Which arm you are extending decides whether `authority.py` is in your diff.
 
 **Never shadow-stamp a record this session will itself rule.**
 
-`escalation/src/escalation/classify.py::_HUMAN_RESOLVERS` contains
+`escalation/src/escalation/authority.py::HUMAN_IDENTITIES` contains
 `escalation-watcher`, so the session's own close is reported in the same `human`
 tier as a Leo ruling. A stamp plus a self-close is therefore the session
 agreeing with itself — and without a defence it would inflate a class toward its

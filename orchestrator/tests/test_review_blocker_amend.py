@@ -21,6 +21,7 @@ from _briefing_helpers import memory_transport
 from _review_fixtures import review_aggregation, review_issue
 from _review_loop_harness import review_loop_workflow
 from escalation.queue import EscalationQueue
+from shared.session_trigger import SessionCause, TriggerKind
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import BriefingAssembler
@@ -33,6 +34,7 @@ pytestmark = pytest.mark.asyncio
 _B1, _S1 = review_issue('b1', 'blocking'), review_issue('s1')
 _B2, _S2 = review_issue('b2', 'blocking'), review_issue('s2')
 _LOCKED_S = {**review_issue('s3'), 'location': 'src/foo/s3.py:2'}
+_CYCLE_1_REVIEW = SessionCause(TriggerKind.REVIEW_ISSUES, review_cycle=1)
 
 
 @pytest.fixture
@@ -96,7 +98,7 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
 
     assert outcome == WorkflowOutcome.BLOCKED
     cast(AsyncMock, wf._amend).assert_awaited_once_with(
-        [_B1], 1, findings=AmendmentFindings.BLOCKING_ISSUES,
+        [_B1], 1, findings=AmendmentFindings.BLOCKING_ISSUES, cause=_CYCLE_1_REVIEW,
     )
     assert _deferred_batches(wf) == [[_S1], [_S2]]
     assert mark_blocked.await_args is not None
@@ -144,7 +146,7 @@ async def test_a_suggestion_amendment_that_overwrote_the_plan_blocks_with_no_que
     outcome = await wf._execute_verify_review_loop()
 
     assert outcome == WorkflowOutcome.BLOCKED
-    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1, cause=_CYCLE_1_REVIEW)
     assert mark_blocked.await_args is not None
     assert _LOCKED_S['description'] in mark_blocked.await_args.kwargs['detail']
     assert wf.metrics.amendment_rounds == 0
@@ -161,5 +163,5 @@ async def test_a_suggestion_amendment_that_overwrote_the_plan_escalates_with_a_q
     outcome = await wf._execute_verify_review_loop()
 
     assert outcome == WorkflowOutcome.ESCALATED
-    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1)
+    cast(AsyncMock, wf._amend).assert_awaited_once_with([_LOCKED_S], 1, cause=_CYCLE_1_REVIEW)
     mark_blocked.assert_not_awaited()

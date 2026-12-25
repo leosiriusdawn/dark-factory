@@ -22,7 +22,7 @@ import pytest
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE, AgentResult
+from shared.cli_result import AgentResult, CliSubtype
 
 from orchestrator.steward import TaskSteward
 from orchestrator.workflow_types import (
@@ -413,7 +413,7 @@ class TestSinkNeverAffectsProduction:
 @pytest.mark.asyncio
 class TestInvocationEndData:
     @pytest.mark.parametrize(
-        ('subtype', 'killed'), [(BUDGET_EXHAUSTED_SUBTYPE, True), ('success', False), ('', False)],
+        ('subtype', 'killed'), [(CliSubtype.ERROR_MAX_BUDGET_USD, True), (CliSubtype.SUCCESS, False), ('', False)],
     )
     async def test_budget_killed_tracks_the_budget_exhausted_subtype(
         self, make_steward, queue, l0, subtype, killed,

@@ -46,7 +46,7 @@ from test_verify_main_tip_sweep import MAIN_SHA, _make_confirm_fake_run, _make_g
 from test_verify_merge_flake_suppression import _failing, _make_config, _result
 
 from orchestrator import verify, verify_plan
-from orchestrator.config import ModuleConfig, OrchestratorConfig, _discover_module_configs
+from orchestrator.config import ModuleConfig, OrchestratorConfig, discover_module_configs
 from orchestrator.verify import (
     VerifyResult,
     _scope_to_keyword,
@@ -67,7 +67,7 @@ def _module_test_commands() -> dict[str, str]:
     """``{prefix: test_command}`` for every discovered module config with one."""
     return {
         prefix: module_config.test_command
-        for prefix, module_config in _discover_module_configs(REPO_ROOT).items()
+        for prefix, module_config in discover_module_configs(REPO_ROOT).items()
         if module_config.test_command
     }
 

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.agents.steward_digest import HandledL0
 from orchestrator.config import OrchestratorConfig

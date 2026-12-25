@@ -4,14 +4,15 @@ Verifies the two genuinely new behaviors of _inject_plan_tools_mcp():
 1. _inject_plan_tools_mcp(None, worktree, role, task_root=...) creates an mcpServers dict
    with a 'plan-tools' entry equal to
    plan_tools_mcp_server(_ORCH_PROJECT_DIR, worktree, python_executable=sys.executable,
-   meta_root=_meta_root_for_worktree(worktree), task_root=task_root,
+   meta_root=meta_root_for_worktree(worktree), task_root=task_root,
    granted_tools=role.plan_tools_grants, caller_role=role.name)
    (single source of truth — no-uv hot path + worktree propagation guaranteed
    transitively; task 1776).  The 'command' key must equal sys.executable (not 'uv').
 2. A pre-existing server entry (e.g. fused-memory) is preserved alongside the
    new plan-tools entry.
 
-Also covers _meta_root_for_worktree() (task 2258, W11-ε1) — the single
+Also covers artifacts.meta_root_for_worktree() (task 2258, W11-ε1; moved
+from workflow.py by task 9175) — the single
 DRY seam used by both the orchestrator-side TaskArtifacts construction and
 this injection helper to derive the sibling `.task-meta` root for a worktree.
 """
@@ -22,12 +23,11 @@ import sys
 from pathlib import Path
 
 from orchestrator.agents.roles import IMPLEMENTER
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, meta_root_for_worktree
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 from orchestrator.workflow import (
     _ORCH_PROJECT_DIR,
     _inject_plan_tools_mcp,
-    _meta_root_for_worktree,
     compose_invocation_mcp_config,
 )
 
@@ -35,12 +35,12 @@ _TASK_ROOT = Path('/.task-meta/task-3155')
 
 
 class TestMetaRootForWorktree:
-    """_meta_root_for_worktree() derives the sibling `.task-meta` root
+    """meta_root_for_worktree() derives the sibling `.task-meta` root
     (worktree-lane-lifecycle PRD task ε1) via TaskArtifacts.meta_root_for —
     never by hand-joining '.task' or '.task-meta'."""
 
     def test_derives_sibling_task_meta_path(self):
-        assert _meta_root_for_worktree(Path('/base/wt')) == Path('/base/.task-meta/wt')
+        assert meta_root_for_worktree(Path('/base/wt')) == Path('/base/.task-meta/wt')
 
     def test_result_is_sibling_not_child_of_worktree(self):
         """The derived path must NOT live under the worktree itself — that's
@@ -48,7 +48,7 @@ class TestMetaRootForWorktree:
         worktree cannot reach a sibling path)."""
 
         worktree = Path('/base/wt')
-        meta_root = _meta_root_for_worktree(worktree)
+        meta_root = meta_root_for_worktree(worktree)
 
         assert worktree not in meta_root.parents
         assert meta_root.parent.parent == worktree.parent
@@ -61,7 +61,7 @@ class TestInjectPlanToolsMcp:
     def test_none_config_creates_plan_tools_entry(self):
         """Given mcp_config=None, result has mcpServers['plan-tools'] == helper output
         with python_executable=sys.executable (no-uv hot path, task 1776) and
-        meta_root=_meta_root_for_worktree(wt) (task 2258, W11-ε1)."""
+        meta_root=meta_root_for_worktree(wt) (task 2258, W11-ε1)."""
 
         wt = Path('/wt')
         out = _inject_plan_tools_mcp(None, wt, IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False)
@@ -69,7 +69,7 @@ class TestInjectPlanToolsMcp:
         assert 'mcpServers' in out
         expected = plan_tools_mcp_server(
             _ORCH_PROJECT_DIR, wt, python_executable=sys.executable,
-            meta_root=_meta_root_for_worktree(wt), task_root=_TASK_ROOT,
+            meta_root=meta_root_for_worktree(wt), task_root=_TASK_ROOT,
             granted_tools=IMPLEMENTER.plan_tools_grants, caller_role=IMPLEMENTER.name,
         )
         assert out['mcpServers']['plan-tools'] == expected
@@ -144,7 +144,8 @@ class TestASandboxedInvocationSpoolsItsMarkupRecords:
 
     def plan_tools_args(self, *, sandboxed: bool) -> list[str]:
         config = compose_invocation_mcp_config(
-            IMPLEMENTER, mcp=None, escalation_url=None, cwd=Path('/base/wt'),
+            IMPLEMENTER, mcp=None, escalation_url=None, escalation_identity=None,
+            cwd=Path('/base/wt'),
             task_root=_TASK_ROOT, strict_mcp_config=False, sandboxed=sandboxed,
         )
         assert config is not None

@@ -55,7 +55,10 @@ filterwarnings = [
 # The reason, the recorded set that pins it (RESTART_DISABLED_CONFIGS), and an
 # executable reproduction of the unattributed INTERNALERROR abort that permitted
 # restarts produce, live in tests/scripts/test_xdist_worker_restart_policy.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not integration and not large and not host'"
+# ``-n 8`` is task 3589's cap; layering and the merge re-pin: the
+# verify_admission_pytest_n block of dark-factory-orchestrator.yaml and
+# orchestrator/src/orchestrator/verify.py::_with_ini_worker_override_str.
+addopts = "-n 8 --dist loadgroup --max-worker-restart=0 -m 'not integration and not large and not host'"
 # Default per-test timeout — see shared/pyproject.toml for the full rationale
 # (UsageGate mock hang, make_gate_mock, asyncio-sleep footguns, and why this
 # is large rather than the original 60: the cap is WALL-CLOCK, so a healthy test

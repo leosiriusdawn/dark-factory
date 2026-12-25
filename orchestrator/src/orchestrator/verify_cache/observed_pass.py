@@ -690,9 +690,10 @@ def _iso(moment: datetime) -> str:
 
 
 def say(line: str) -> None:
-    """Print *line* as comments with no node separator, so the lane's failure parse reads nothing from it."""
+    """Print *line* as comments with no node separator, so the lane's failure parse reads nothing from it, and with
+    what UTF-8 cannot encode escaped, so an undecodable byte in an observed command or path cannot end the run."""
     for part in line.splitlines() or ['']:
-        print(f'# {unlinked(part)}', flush=True)
+        print(f'# {unlinked(part)}'.encode('utf-8', 'backslashreplace').decode('utf-8'), flush=True)
 
 
 #: How long the shim's compile may take before the pass goes on with children untraced.

@@ -157,7 +157,7 @@ def test_a_binding_ends_with_its_block() -> None:
     assert ledger.waited() == 0
 
 
-def test_a_nested_binding_restores_the_outer_ledger() -> None:
+def test_a_nested_binding_records_on_the_outer_ledger_too_and_then_restores_it() -> None:
     outer, clock = _ledger()
     inner = TimeLedger(clock)
 
@@ -167,7 +167,7 @@ def test_a_nested_binding_restores_the_outer_ledger() -> None:
         with waiting(SpanKind.LIMIT_WAIT):
             clock.advance(6)
 
-    assert (outer.waited(), inner.waited()) == (6, 4)
+    assert (outer.waited(), inner.waited()) == (10, 4)
 
 
 async def test_a_bound_ledger_reaches_tasks_created_inside_the_binding_only() -> None:

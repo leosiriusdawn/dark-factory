@@ -301,7 +301,7 @@ def _make_tracker(
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda _main_sha: frozen_tip,
         retire_item=_record,
-        is_reserved=lambda rid: rid in reserved,
+        is_hidden=lambda rid: rid in reserved,
         waiting=lambda: [req for lane in MERGE_LANES for req in lane_buffers[lane]],
         settings=MergePoolConfig() if settings is None else settings,
     )

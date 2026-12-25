@@ -1,17 +1,18 @@
 """Tests for orchestrator.evals.prompt_opt.optimizer — the frontier-optimizer reflection step (T6).
 
-Uses an injected async fake `invoke_fn`, mirroring
-orchestrator/tests/test_reviewer_trial_runner.py's SimpleNamespace/AsyncMock
-convention, so no real LLM call is made (hermetic).
+Uses an injected async fake `invoke_fn` answering real AgentResults (the
+cap-retry loop classifies them), so no real LLM call is made (hermetic).
 """
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from _eval_refusal import refused_agent_result
+from shared.cli_result import AgentResult
 
 from orchestrator.evals.prompt_opt.optimizer import propose_heuristics_edit
 from orchestrator.evals.prompt_opt.scorer import ScoredItem
@@ -22,8 +23,8 @@ from orchestrator.evals.prompt_opt.scorer import ScoredItem
 _SENTINEL_CONTRACT = 'SENTINEL-CONTRACT-TEXT-NEVER-SEEN-BY-OPTIMIZER'
 
 
-def _make_result(heuristics_text: str) -> SimpleNamespace:
-    return SimpleNamespace(
+def _make_result(heuristics_text: str) -> AgentResult:
+    return AgentResult(
         success=True,
         output=heuristics_text,
         structured_output=None,
@@ -111,7 +112,7 @@ class TestProposeHeuristicsEdit:
 
     @pytest.mark.asyncio
     async def test_returns_structured_output_heuristics_field_when_present(self) -> None:
-        fake_invoke = AsyncMock(return_value=SimpleNamespace(
+        fake_invoke = AsyncMock(return_value=AgentResult(
             success=True,
             output='fallback text',
             structured_output={'heuristics': 'STRUCTURED HEURISTICS'},
@@ -138,3 +139,30 @@ class TestProposeHeuristicsEdit:
 
         sig = inspect.signature(propose_heuristics_edit)
         assert sig.parameters['invoke_fn'].default is invoke_agent
+
+    @pytest.mark.defect('followup:14766:010fbf3dfec533f3')
+    @pytest.mark.asyncio
+    async def test_a_capped_call_is_waited_out_and_retried_fresh(self) -> None:
+        fake_invoke = AsyncMock(side_effect=[
+            dataclasses.replace(refused_agent_result(), session_id='sess-opt'),
+            AgentResult(success=True, output='THE NEW HEURISTICS'),
+        ])
+        sleep = AsyncMock()
+
+        with patch('shared.cli_invoke.asyncio.sleep', sleep):
+            result = await propose_heuristics_edit(
+                'current',
+                [],
+                [],
+                max_edits=4,
+                optimizer_model='frontier-y',
+                invoke_fn=fake_invoke,
+                cwd=Path('/tmp'),
+            )
+
+        assert result == 'THE NEW HEURISTICS'
+        assert fake_invoke.await_count == 2
+        first, second = fake_invoke.await_args_list
+        assert second.kwargs['prompt'] == first.kwargs['prompt']
+        assert second.kwargs.get('resume_session_id') is None
+        sleep.assert_awaited_once()

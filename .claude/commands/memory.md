@@ -173,7 +173,7 @@ search(query="how to run tests", project_id="dark_factory", categories=["procedu
 
 ### Working with memory_hints on tasks
 
-Tasks may carry `memory_hints` in their metadata — structured pointers for prefetching context:
+Reconciliation attaches `memory_hints` to some tasks' metadata: pointers for prefetching context.
 
 ```json
 {
@@ -184,9 +184,18 @@ Tasks may carry `memory_hints` in their metadata — structured pointers for pre
 }
 ```
 
-To execute hints:
-1. Run each query via `search(query=..., project_id="dark_factory")`
-2. Look up each entity via `get_entity(name=..., project_id="dark_factory")`
+Only the first three queries (`HINT_QUERIES_EXECUTED` in
+`shared/src/shared/memory_hints.py`) are ever executed, by reconciliation and by
+the dispatched-agent briefing alike. Most dispatched agents receive their results,
+less anything already in the `# Context` block, under `## Task Hints`: every
+task-scoped role plus the implementer and debugger. The amender, completion judge
+and scope-drift follow-up do not; run a hint with `search` there if you need it.
+
+To execute hints in an interactive session:
+1. Run each of the first three queries via `search(query=..., project_id="dark_factory")`
+2. Optionally look up an entity via `get_entity(name=..., project_id="dark_factory")`.
+   `entities` are reconciliation-internal pointers, often free-form strings rather
+   than graph node names, and are not part of the dispatched briefing.
 3. Compile results into working context before starting the task
 
 ### Filtering
@@ -216,10 +225,10 @@ To execute hints:
 
 1. **Recall memory context and the task tree:** run the queries in [Context Briefing](#context-briefing) below.
 
-2. **If working on a specific task**, fetch it and execute its memory_hints:
+2. **If working on a specific task** in an interactive session, fetch it and execute its memory_hints queries (most dispatched briefings already did, under `## Task Hints`):
    ```
    get_task(id="7", project_root="/home/leo/src/dark-factory")
-   # Then execute any memory_hints queries and entity lookups
+   # Then run its first three memory_hints queries with search
    ```
 
 ### During a session

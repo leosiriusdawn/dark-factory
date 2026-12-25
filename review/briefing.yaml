@@ -76,6 +76,9 @@ conventions:
   - rule: "The redux dashboard never renders synthetic, PRNG, or mockup data"
     why: "Hard product rule — operators distrust dashboards that lie. Empty state is '—' or empty spark, not a stand-in. Caught regressions in early-mockup PRs."
 
+  - rule: "A dashboard frontend test renders through the jsdom harness (dashboard/tests/js/dom_harness.mjs::buildDashboardWindow) in a dashboard/tests/js/*.test.mjs file and asserts on the rendered DOM and the classic scripts' public globals; no dashboard/tests Python module names a source-text helper or reads static/redux .js/.jsx text"
+    why: "S22 D14/C6 (plans/review-all-s22-dashboard-readers-and-aggregation-prd.md), ruled by Leo as OQ-4 option B: a source-text test pins script spelling, not behaviour. dashboard/tests/test_no_frontend_source_assertions.py fails on a new offender. The modules that still offend are owned debt in dashboard/tests/source_text_exemptions.py, each owned by its conversion task, and the list only shrinks: a new entry is a finding, never a fix."
+
 subprojects:
   fused-memory:
     purpose: >
@@ -309,7 +312,7 @@ subprojects:
         why: "Read-only URI mode (mode=ro) on the same DBs fused-memory, the orchestrator (runs.db) and the sampler write; avoids adding API endpoints for monitoring. The load-samples schema and metric vocabulary are imported from the sampler, never copied (see sampler key_decisions)."
 
       - decision: "Every operator control is a POST route that writes through one fused-memory MCP proxy, never a direct write to a store the dashboard does not own"
-        why: "dashboard/src/dashboard/app.py::_mcp_write_proxy is the single proxy behind the curator-cancel and scheduler write routes, so the fused-memory server that owns the state validates and records every change. Failover and no-retry semantics: that function's docstring. The missing retry on an ambiguous failure is deliberate, not a defect."
+        why: "dashboard/src/dashboard/api/write_proxy.py::_mcp_write_proxy is the single proxy behind the curator-cancel and scheduler write routes, so the fused-memory server that owns the state validates and records every change. Failover and no-retry semantics: that function's docstring. The missing retry on an ambiguous failure is deliberate, not a defect."
 
       - decision: "Fan-out across DASHBOARD_FUSED_MEMORY_URLS is failover-only, with first-success-per-root semantics"
         why: "Curator tickets live on a single instance (singleton-lock invariant), so a not_found from URL[0] short-circuits — no need to try other URLs. Avoids double-counting across failover URLs."

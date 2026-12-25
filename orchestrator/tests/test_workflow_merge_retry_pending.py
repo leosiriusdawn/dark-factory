@@ -23,6 +23,7 @@ module-level ``_run`` (git rev-parse) is controlled by monkeypatching
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,9 +31,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _stacked_repo import add_worktree, commit_files, make_repo, rev_parse
+from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.git_ops import ConflictProbe
+from orchestrator.git_ops import ConflictProbe, GitOps, TrainMembership
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import StewardResolved
 
@@ -170,10 +175,31 @@ class TestStampClearHelpers:
         assert mrp['branch_head'] == 'HEAD-SHA'
         assert mrp['base_sha'] == 'BASE-SHA'
         assert isinstance(mrp['resolved_at'], str) and mrp['resolved_at']
-        # Sibling metadata keys are preserved (read-modify-write, not clobber).
-        assert meta['retry_ledger'] == {'x': 1}
+        # The merge-mode payload holds only the stamp; siblings are kept by
+        # the backend's merge, and the in-memory mirror keeps them too.
+        assert list(meta) == ['merge_retry_pending']
+        assert f.wf.task['metadata']['retry_ledger'] == {'x': 1}
         # In-memory task metadata mirrors the persisted stamp.
         assert f.wf.task['metadata']['merge_retry_pending'] == mrp
+
+    @pytest.mark.asyncio
+    async def test_stamp_then_clear_on_a_task_carrying_defect_records(self, monkeypatch):
+        """Stamp and clear land on a task carrying the write-authority records, leaving them as stored."""
+        f = _make(metadata=metadata_with_write_authority_records())
+        backend = FakeMetadataBackend()
+        wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+        before = copy.deepcopy(backend.blob)
+        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+
+        await f.wf._stamp_merge_retry_pending()
+
+        assert backend.blob['merge_retry_pending']['branch_head'] == 'HEAD-SHA'
+
+        await f.wf._clear_merge_retry_pending()
+
+        assert 'merge_retry_pending' not in backend.blob
+        assert backend.update_task_calls[-1]['metadata_mode'] == 'replace'
+        assert backend.blob == before
 
     @pytest.mark.asyncio
     async def test_stamp_is_best_effort_and_does_not_raise_on_persist_failure(
@@ -227,17 +253,19 @@ class TestStampClearHelpers:
         assert f.wf.task['metadata']['merge_retry_pending'] == dict(_STAMP)
 
     @pytest.mark.asyncio
-    async def test_clear_leaves_stamp_when_update_task_reports_failure(self, caplog):
-        """update_task reports MCP failures by RETURNING FALSE, not by raising.
+    async def test_clear_leaves_stamp_when_update_task_refuses(self, caplog):
+        """A refused clear keeps the stamp in memory and names the task and reason.
 
-        ``Scheduler.update_task`` logs and returns ``False`` on an isError
-        response or a structured rejection (scheduler.py), so a clear that
-        ignored the boolean would treat a rejected write as a landed one: the
-        in-memory stamp would be dropped, the merge-success retry would be
+        ``Scheduler.update_task`` raises ``MetadataWriteFailed`` on a refusal,
+        so a clear that dropped the in-memory stamp anyway would treat a
+        refused write as a landed one: the merge-success retry would be
         skipped, and nothing in the log would say the obligation survived.
         """
         f = _make(metadata={'merge_retry_pending': dict(_STAMP)})
-        f.update_task.return_value = False
+        refusal = MetadataWriteFailed.refused(
+            f.wf.task_id, {'error': 'store refused the clear', 'error_type': 'X'},
+        )
+        f.update_task.side_effect = refusal
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             await f.wf._clear_merge_retry_pending()
@@ -245,9 +273,11 @@ class TestStampClearHelpers:
         f.update_task.assert_awaited_once()
         assert f.wf.task['metadata']['merge_retry_pending'] == dict(_STAMP)
         assert any(
-            'could not clear merge_retry_pending' in r.getMessage()
+            r.levelno == logging.WARNING
+            and f.wf.task_id in r.getMessage()
+            and 'store refused the clear' in r.getMessage()
             for r in caplog.records
-        ), f'a rejected write must be logged as a failure; records={caplog.records}'
+        ), f'a refused write must be logged as a failure; records={caplog.records}'
 
     # -- task 3024 step-11: 'replace' makes a STALE payload destructive --
 
@@ -257,8 +287,7 @@ class TestStampClearHelpers:
 
         ``metadata_mode='replace'`` changes the blast radius of a stale payload.
         ``_merge_fresh_metadata`` deliberately swallows a ``get_task`` failure and
-        returns the in-memory metadata ALONE (its own docstring warns
-        'memory_hints may be clobbered').  Under the old 'merge' mode that only
+        returns the in-memory metadata ALONE.  Under the old 'merge' mode that only
         risked the keys actually supplied; under 'replace' the same fallback
         DELETES every backend-only key — so the fix for a stamp that will not
         clear could destroy ``memory_hints`` re-attached by Stage-2 reconciliation.
@@ -845,3 +874,114 @@ class TestDrivePlacement:
         assert outcome == WorkflowOutcome.DONE
         guard.assert_awaited_once()
         plan_spy.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# task 6658: the stamp a train re-drive writes is one the resume guard accepts
+# ---------------------------------------------------------------------------
+
+
+class TestRedrivenTrainMemberResumes:
+    """Cross-module contract: harness re-drive stamp -> worktree reuse -> 2795 guard.
+
+    ``harness.py::build_train_callback_factory``'s ``redrive_member``
+    not-on-main arm re-pends a merge-deferred member and stamps its branch tip.
+    Between that stamp and the resume guard's HEAD comparison, the
+    re-dispatch's ``GitOps.create_worktree`` reuse moves the branch
+    (``git_ops.py::GitOps._move_reused_branch_onto_base``). Real temp git
+    repositories throughout, so the HEAD the guard reads is the one a
+    re-dispatch really produces:
+
+    * a declared-train tip (order > 0) is rebased onto its predecessor's tip,
+      a no-op while the predecessor is unchanged, so it resumes at the merge
+      phase even after main moved;
+    * a solo member is rebased onto current main, so once main moved after
+      the re-drive its SHA changes and the guard clears the stamp and runs
+      the full pipeline. This pins the stamp's documented limit.
+    """
+
+    _TRAIN: TrainMembership = {'id': 'T1', 'order': 1, 'members': ['5000', '5001']}
+
+    @staticmethod
+    async def _redrive(git_ops: GitOps, mid: str) -> dict:
+        """Re-pend *mid* through the real harness re-drive; return what it persisted."""
+        from _workflow_helpers import FakeScheduler
+
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status(mid, 'merge-deferred')
+        cbs = build_train_callback_factory(sched, git_ops)('T1')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member(mid, False, None)
+        assert sched.statuses[mid][-1] == 'pending'
+
+        persisted: dict = {}
+        for task_id, md in sched.update_task_calls:
+            if task_id == mid and isinstance(md, dict):
+                persisted.update(md)
+        assert 'merge_retry_pending' in persisted, sched.update_task_calls
+        return persisted
+
+    @staticmethod
+    async def _run_guard(
+        git_ops: GitOps, *, task_id: str, metadata: dict, worktree: Path,
+    ) -> tuple[WorkflowOutcome | None, _ResumeGuardSpies]:
+        """Run the 2795 resume guard on the re-dispatched worktree, real git."""
+        f = _make(task_id=task_id, metadata=metadata, worktree=worktree)
+        f.wf.git_ops = git_ops
+        f.wf.artifacts = MagicMock(
+            read_plan=MagicMock(return_value={'files': ['pkg/src/pkg/mod.py']}),
+        )
+        spies = _wire_resume_guard_spies(f)
+        outcome = await f.wf._resume_merge_retry_if_pending(f'task/{task_id}')
+        return outcome, spies
+
+    @pytest.mark.asyncio
+    async def test_a_train_tip_resumes_at_the_merge_phase_after_worktree_reuse(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = await make_repo(tmp_path / 'repo')
+        pred = await add_worktree(git_ops, '5000', 'main')
+        await commit_files(pred, {'p.txt': 'p\n'}, 'p1: write p.txt')
+        first = await git_ops.create_worktree('5001', train=self._TRAIN)
+        tip = await commit_files(first.path, {'m.txt': 'm\n'}, 'm1: write m.txt')
+
+        persisted = await self._redrive(git_ops, '5001')
+        assert persisted['merge_retry_pending']['branch_head'] == tip
+        # Main moves on while the member waits for re-dispatch.
+        await commit_files(git_ops.project_root, {'main.txt': 'main\n'}, 'main advances')
+
+        again = await git_ops.create_worktree('5001', train=self._TRAIN)
+        assert await rev_parse(again.path, 'HEAD') == tip
+
+        outcome, spies = await self._run_guard(
+            git_ops, task_id='5001', worktree=again.path,
+            metadata={'train': dict(self._TRAIN), **persisted},
+        )
+
+        assert outcome == WorkflowOutcome.DONE
+        spies.merge_and_finalise.assert_awaited_once_with('task/5001')
+
+    @pytest.mark.asyncio
+    async def test_a_solo_member_runs_the_full_pipeline_once_main_moved(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = await make_repo(tmp_path / 'repo')
+        first = await git_ops.create_worktree('5002')
+        tip = await commit_files(first.path, {'s.txt': 's\n'}, 's1: write s.txt')
+
+        persisted = await self._redrive(git_ops, '5002')
+        assert persisted['merge_retry_pending']['branch_head'] == tip
+        await commit_files(git_ops.project_root, {'main.txt': 'main\n'}, 'main advances')
+
+        again = await git_ops.create_worktree('5002')
+        assert await rev_parse(again.path, 'HEAD') != tip  # rebased onto the new main
+
+        outcome, spies = await self._run_guard(
+            git_ops, task_id='5002', worktree=again.path, metadata=persisted,
+        )
+
+        assert outcome is None
+        spies.merge_and_finalise.assert_not_awaited()
+        spies.clear_merge_retry_pending.assert_awaited_once()

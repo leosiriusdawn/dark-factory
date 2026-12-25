@@ -128,6 +128,9 @@ def _wip_interrupting_steward(queue: EscalationQueue) -> type:
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             assert self._channel is not None
             _publish_for_pending_l0s(
@@ -242,6 +245,9 @@ def _blocking_first_steward(queue: EscalationQueue, *, settles_info: bool, stops
             pass
 
         def set_wip_probe(self, probe) -> None:
+            pass
+
+        def set_cause_resolver(self, resolver) -> None:
             pass
 
         async def start(self) -> None:
@@ -364,6 +370,9 @@ def _deadline_straddling_steward(
             pass
 
         def set_wip_probe(self, probe) -> None:
+            pass
+
+        def set_cause_resolver(self, resolver) -> None:
             pass
 
         async def start(self) -> None:
@@ -727,6 +736,9 @@ def _recording_steward(started: list[str], queue: EscalationQueue) -> type:
             self._channel = channel
 
         def set_wip_probe(self, probe) -> None:
+            pass
+
+        def set_cause_resolver(self, resolver) -> None:
             pass
 
         async def start(self) -> None:

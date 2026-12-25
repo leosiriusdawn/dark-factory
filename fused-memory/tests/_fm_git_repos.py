@@ -1,6 +1,6 @@
 """Real-git fixtures for tests whose verdict is git semantics: throwaway repos
-(signing off, hooks disabled) plus a runner that scripts chosen git
-subcommands over them.
+(own commit identity, signing off, hooks disabled) plus a runner that scripts
+chosen git subcommands over them.
 
 Lives outside conftest.py, imported by name, under the convention stated in
 _fm_helpers' module docstring.
@@ -27,19 +27,28 @@ def git_stdout(path, *args) -> str:
     ).stdout.strip()
 
 
-def _init_single_commit_repo(path, files: dict[str, str], message: str) -> str:
-    """Create a repo at *path* whose ``main`` holds one commit writing *files*
-    (name -> content); return that commit's full SHA.
+def init_empty_repo(path, *, branch: str = 'main') -> None:
+    """Create a repo at *path* with no commits, on an unborn *branch*.
 
-    Signing is off and ``core.hooksPath`` points nowhere, so neither a
-    developer's global gpgsign setting nor any hook can hang or fail a later
-    git command in the repo.
+    The repo's own config carries a commit identity, turns signing off and
+    points ``core.hooksPath`` nowhere, so neither a missing global identity
+    nor a developer's global gpgsign setting nor any hook can hang or fail a
+    later git command in the repo.
     """
-    subprocess.run(['git', 'init', '-q', '-b', 'main', str(path)], check=True)
+    subprocess.run(['git', 'init', '-q', '-b', branch, str(path)], check=True)
     git_stdout(path, 'config', 'user.email', 't@e.example')
     git_stdout(path, 'config', 'user.name', 'T')
     git_stdout(path, 'config', 'commit.gpgsign', 'false')
     git_stdout(path, 'config', 'core.hooksPath', '/dev/null')
+
+
+def _init_single_commit_repo(path, files: dict[str, str], message: str) -> str:
+    """Create a repo at *path* whose ``main`` holds one commit writing *files*
+    (name -> content); return that commit's full SHA.
+
+    The repo is configured by :func:`init_empty_repo`.
+    """
+    init_empty_repo(path, branch='main')
     for name, content in files.items():
         (path / name).write_text(content)
     git_stdout(path, 'add', '-A')

@@ -208,7 +208,7 @@ class TestThresholdRangeValidation:
 
 class TestPsiAdmissionReloadDisposition:
     """Every psi_admission threshold is green-tier: hot-reloadable without a
-    process restart, mirroring the fairness/starvation_watchdog groups.
+    process restart, mirroring the starvation_watchdog group.
     """
 
     @pytest.mark.parametrize('leaf', list(PsiAdmissionConfig.model_fields))

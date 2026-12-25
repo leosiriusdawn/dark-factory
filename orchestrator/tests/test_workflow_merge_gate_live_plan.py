@@ -17,7 +17,7 @@ from _git_fixtures import RepoSeed, seed_repo
 from _merged_in_branch import git
 from _raising_merge_queue import Enqueued, RaisingMergeQueue
 from _workflow_helpers import _make, _make_git_ops
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 

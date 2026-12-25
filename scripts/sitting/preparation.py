@@ -22,6 +22,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import _checkout as _checkout
 from shared.safe_io import atomic_write_text
 from sitting.gates import UNKNOWN, Fact
 from sitting.inventory import ESC_ID_RE, ESCALATION_KIND, ItemKey, key_str, parse_key, parse_stamp

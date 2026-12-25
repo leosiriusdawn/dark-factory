@@ -352,7 +352,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "delivered_check_errored"
-          paths: ["orchestrator/src/orchestrator/event_store.py"]
+          paths: ["shared/src/shared/run_events.py"]
           expect: present
       - name: "errored-grace-config-field"
         binding: "capability→producer (δ2; C5) — DeliveredChecksConfig.errored_grace_sweeps beside grace_cycles replaces the module constant (S17-2, ruled)"

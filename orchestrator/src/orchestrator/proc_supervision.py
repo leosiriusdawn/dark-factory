@@ -36,7 +36,7 @@ Deliberately carries NO orchestrator-instance state (no
 DeterministicRunner/Harness/EscalationQueue handle) — mirrors
 systemd_inspect.py's statelessness. Escalations are filed from an
 ``EscalationSpec`` that itself carries ``queue_dir``+``task_id``: in-process
-(RP-1/RP-5) via ``EscalationQueue(Path(spec.queue_dir)).submit(spec.to_escalation(queue))``,
+(RP-1/RP-5) via ``EscalationFiler.for_queue_dir(Path(spec.queue_dir)).file(spec.to_draft(), ...)``,
 and in the RP-4 shell branch via ``spec.to_submit_argv(sys.executable)``
 (``python -m escalation submit ...``).
 
@@ -70,13 +70,21 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    Filed,
+    FilingPolicy,
+    OpenAtLevel,
+    Suppressed,
+    subject_for,
+)
+
 from orchestrator.systemd_inspect import _empty_baseline_fresh, inspect_systemd_unit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    from escalation.models import Escalation
-    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -245,27 +253,22 @@ class EscalationSpec:
     category: str = 'infra_issue'
     agent_role: str = 'orchestrator-deterministic'
 
-    def to_escalation(self, queue: EscalationQueue) -> Escalation:
-        """Build the in-process ``Escalation`` record (RP-1/RP-5 filing path).
+    def to_draft(self) -> EscalationDraft:
+        """Build the in-process filing draft (RP-1/RP-5 filing path).
 
-        ``level=2`` plus the sentinel ``agent_role`` default
-        ('orchestrator-deterministic') mirrors
-        ``DeterministicRunner._file_infra_issue_and_block``'s born-at-L2
-        pattern (deterministic_runner.py:587-641) — the id is minted from the
-        queue's durable per-task_id counter (``queue.make_id``), never
-        derived locally.
+        It carries no level: the filing door stamps level 2 for a born-at-L2
+        severity under a sentinel ``agent_role`` (the 'orchestrator-deterministic'
+        default, mirroring ``DeterministicRunner._file_infra_issue_and_block``'s
+        born-at-L2 pattern), and downgrades it to a blocking level-1 record
+        under any other role.  The door mints the id.
         """
-        from escalation.models import Escalation
-
-        return Escalation(
-            id=queue.make_id(self.task_id),
-            task_id=self.task_id,
+        return EscalationDraft(
+            subject=subject_for(self.task_id),
             agent_role=self.agent_role,
             severity=self.severity,
-            category=self.category,
+            category=EscalationCategory(self.category),
             summary=self.summary[:200],
             detail=self.detail,
-            level=2,
         )
 
     def to_submit_argv(self, python_exe: str) -> list[str]:
@@ -305,10 +308,13 @@ class EscalationSpec:
         ]
 
 
-def _file_inprocess_escalation(
+async def _file_inprocess_escalation(
     spec: EscalationSpec, *, summary: str | None = None, detail: str | None = None,
 ) -> bool:
-    """File *spec*'s L2 escalation in-process (RP-1/RP-5 filing path).
+    """File *spec*'s escalation in-process (RP-1/RP-5 filing path).
+
+    The filing door stamps its level: born at L2 under a harness sentinel
+    role (every production spec), a downgraded level-1 record otherwise.
 
     Reused by both the RP-1 fail-closed refuse and the RP-5 verify-fail/
     restart-fail branches — one filing routine for every in-process escalation
@@ -326,39 +332,42 @@ def _file_inprocess_escalation(
     ``DeterministicRunner._file_infra_issue_and_block`` (deterministic_runner.py:
     611-620): if a pending escalation already exists for ``spec.task_id`` +
     ``spec.agent_role``, filing is skipped so a crash-safe re-dispatch of the
-    same plan does not double-file L2 escalations.
+    same plan does not double-file its escalation.
 
     Returns ``True`` iff a NEW escalation was actually submitted this call,
     ``False`` when the dedup guard skipped filing because a pending
     escalation for ``spec.task_id``+``spec.agent_role`` already existed.
     Callers propagate this into ``RestartOutcome.escalated`` so ``escalated``
-    means "this call filed a new L2 escalation", never "an escalation exists
+    means "this call filed a new escalation", never "an escalation exists
     for this task" (which could also be true from an earlier call).
     """
-    from escalation.queue import EscalationQueue
-
-    queue = EscalationQueue(Path(spec.queue_dir))
-    existing_pending = queue.get_by_task(
-        spec.task_id, status='pending', agent_role=spec.agent_role,
-    )
-    if existing_pending:
-        logger.info(
-            'proc_supervision: task %s already has %d pending escalation(s) — '
-            'skipping re-file (dedup guard)',
-            spec.task_id, len(existing_pending),
-        )
-        return False
     if summary is not None or detail is not None:
         spec = replace(
             spec,
             summary=summary if summary is not None else spec.summary,
             detail=detail if detail is not None else spec.detail,
         )
-    esc = spec.to_escalation(queue)
-    queue.submit(esc)
+    outcome = await EscalationFiler.for_queue_dir(Path(spec.queue_dir)).file(
+        spec.to_draft(),
+        FilingPolicy(dedup=OpenAtLevel(any_level=True, agent_role=spec.agent_role)),
+    )
+    if isinstance(outcome, Suppressed):
+        logger.info(
+            'proc_supervision: task %s already has a pending escalation (%s) — '
+            'skipping re-file (dedup guard)',
+            spec.task_id, outcome.open_id,
+        )
+        return False
+    if not isinstance(outcome, Filed):
+        logger.warning(
+            'proc_supervision: filing a %s escalation for task %s did not '
+            'confirm a new record: %r',
+            spec.category, spec.task_id, outcome,
+        )
+        return False
     logger.info(
-        'proc_supervision: filed L2 %s escalation %s for task %s',
-        spec.category, esc.id, spec.task_id,
+        'proc_supervision: filed L%d %s escalation %s for task %s',
+        outcome.level, spec.category, outcome.id, spec.task_id,
     )
     return True
 
@@ -421,7 +430,8 @@ class RestartDisposition(StrEnum):
 class RestartOutcome:
     """Result of a ``RestartPlan.execute()`` call.
 
-    ``escalated`` means "this call itself filed a NEW L2 escalation" — not
+    ``escalated`` means "this call itself filed a NEW escalation" (born at L2
+    under a harness sentinel role, see ``_file_inprocess_escalation``) — not
     "an escalation exists for this task". When ``on_failure_escalation`` is
     configured but ``_file_inprocess_escalation``'s dedup guard skips filing
     because a pending escalation for the same task_id+agent_role already
@@ -550,7 +560,7 @@ class RestartPlan:
             )
             escalated = False
             if self.on_failure_escalation is not None:
-                escalated = _file_inprocess_escalation(self.on_failure_escalation)
+                escalated = await _file_inprocess_escalation(self.on_failure_escalation)
             else:
                 logger.warning(
                     'proc_supervision: RP-1 refused a blocking restart of %s '
@@ -601,7 +611,7 @@ class RestartPlan:
                 )
                 escalated = False
                 if self.on_failure_escalation is not None:
-                    escalated = _file_inprocess_escalation(self.on_failure_escalation)
+                    escalated = await _file_inprocess_escalation(self.on_failure_escalation)
                 else:
                     logger.warning(
                         'proc_supervision: refused a same-unit blocking restart '
@@ -707,7 +717,7 @@ class RestartPlan:
                 f'Cross-unit restart of {self.target_unit!r} failed: script '
                 f'exit code rc={rc}. Output:\n{tail}'
             )
-            escalated = self._file_verify_stage_escalation(
+            escalated = await self._file_verify_stage_escalation(
                 summary=f'Restart failed: {self.target_unit}',
                 detail=detail,
                 log_context=f'restart of {self.target_unit} failed (rc={rc})',
@@ -769,7 +779,7 @@ class RestartPlan:
                     f'and a strictly-later ActiveEnterTimestampMonotonic after '
                     f'the restart.'
                 )
-            escalated = self._file_verify_stage_escalation(
+            escalated = await self._file_verify_stage_escalation(
                 summary=f'Restart verify failed: {self.target_unit}',
                 detail=detail,
                 log_context=f'restart verify failed for {self.target_unit}',
@@ -782,7 +792,7 @@ class RestartPlan:
 
         return RestartOutcome(disposition=RestartDisposition.DEPLOYED_AND_VERIFIED)
 
-    def _file_verify_stage_escalation(
+    async def _file_verify_stage_escalation(
         self, *, summary: str, detail: str, log_context: str,
     ) -> bool:
         """File ``self.on_failure_escalation`` (if configured) and report whether a NEW escalation was filed.
@@ -816,7 +826,7 @@ class RestartPlan:
                 log_context,
             )
             return False
-        return _file_inprocess_escalation(
+        return await _file_inprocess_escalation(
             self.on_failure_escalation, summary=summary, detail=detail,
         )
 

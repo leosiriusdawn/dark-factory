@@ -1,0 +1,30 @@
+{
+  "task_id": "12439",
+  "reason": "known-red review amendments: the blame note naming main's armed checks, and a main probe for a non-collecting check left beside armed ones",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py",
+      "baseline": 66,
+      "current": 70
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 65,
+      "current": 69
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::_task_fault_outcome",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7081,
+      "current": 7089
+    }
+  ]
+}

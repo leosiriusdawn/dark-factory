@@ -60,6 +60,7 @@ _READS: list[tuple[str, tuple, dict[str, Any]]] = [
     ('get_memory', ('edge-2', 'graphiti', _PROJECT), {}),
     ('get_episodes', (), {'project_id': _PROJECT, 'last_n': 3}),
     ('get_episode_content', ('ep-1', _PROJECT), {}),
+    ('get_episode', ('ep-1', _PROJECT), {}),
     ('count_memories_by_metadata', (_PROJECT, {'kind': 'marker', 'task_id': 7}), {}),
     ('get_memories_by_metadata', (_PROJECT, {'kind': 'marker'}), {'limit': 2}),
     ('get_memory_by_id', (_PROJECT, 'mem-1'), {}),
@@ -222,17 +223,19 @@ async def _seed_presence(ledger: ReconLedgerStore, journal: ReconciliationJourna
         flag_type=_STAGE,
         run_id='run-present',
     ))
-    await journal.start_run(ReconciliationRun(
+    lost_write_run = ReconciliationRun(
         id='run-lost-write',
         project_id=_PROJECT,
         run_type=RunType.full,
         trigger_reason='test',
         started_at=now,
         status=RunStatus.running,
-    ))
-    await journal.update_run_stage_reports('run-lost-write', {
-        _STAGE: StageReport(stage=StageId.task_knowledge_sync, started_at=now, completed_at=now),
-    })
+    )
+    await journal.start_run(lost_write_run)
+    lost_write_run.stage_reports[StageId(_STAGE)] = StageReport(
+        stage=StageId.task_knowledge_sync, started_at=now, completed_at=now,
+    )
+    await journal.update_run_stage_reports(lost_write_run)
     await journal.complete_run('run-lost-write', 'completed')
 
 

@@ -382,8 +382,10 @@ class TestInFlightResolveWonTheRace:
 class TestAnAgentDismissalWonTheRace:
     """``resolve()`` returned a DISMISSED record attributed to the AGENT.
 
-    ``resolve_issue``'s dismissing actions (``abandon`` / ``close_only``, see
-    ``server._DISMISS_ACTIONS``) close the record as ``'dismissed'`` — the SAME
+    ``resolve_issue``'s dismissing actions (``abandon`` / ``close_only``, the
+    ``ARCHIVE_DISMISSED`` rows of
+    ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS``) close the
+    record as ``'dismissed'`` — the SAME
     terminal state the steward's own auto-dismiss produces, so only the
     attribution tells the two apart.  Reading the status alone therefore missed
     exactly half the race: the steward logged that it had dismissed an L0 whose
@@ -481,6 +483,24 @@ class TestAnAgentDismissalWonTheRace:
             'the record WAS dismissed by an equivalent automated sweep, so the '
             'give-up warning is still the true one'
         )
+
+    async def test_a_cascade_carrying_a_ruling_is_a_lost_race_not_a_sweep(self, steward):
+        """An L2 closed by a sweep's resolver cascades its ruling to the member (β2 shape).
+
+        The record names its cascade parent, so its closer was the cascade,
+        whatever the resolver string says: the ruling is published.
+        """
+        esc = _make_escalation()
+        channel = await self._drive(
+            steward, esc, _arm_timeout_cap,
+            status='dismissed', resolved_by='auto-dismissed',
+            cascade_parent_id='esc-9-1', resolution='cluster ruled by a human',
+        )
+
+        assert channel.get_nowait() == PublishedStewardOutcome(
+            esc.id, StewardResolved(resolution_text='cluster ruled by a human'),
+        )
+        assert channel.empty()
 
 
 # ---------------------------------------------------------------------------

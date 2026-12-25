@@ -452,6 +452,7 @@ class TestModelOverridesGuardWiring:
             id='1',
             project_root='/project',
             metadata={'model_overrides': {'implementer': 123}},
+            metadata_mode='merge',
             agent_id='claude-test',
         )
 
@@ -468,6 +469,7 @@ class TestModelOverridesGuardWiring:
             id='1',
             project_root='/project',
             metadata={'model_overrides': {'implementer': 'haiku'}},
+            metadata_mode='merge',
             agent_id='claude-test',
         )
 

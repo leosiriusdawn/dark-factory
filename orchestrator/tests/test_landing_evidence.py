@@ -1046,7 +1046,7 @@ def _grep_check(
 ) -> dict[str, object]:
     """A minimal, VALID ``metadata.delivered_checks`` grep entry.
 
-    Kept schema-valid (``shared.capability_manifest.DeliveredCheckMeta``)
+    Kept schema-valid (``shared.delivered_check.DeliveredCheckMeta``)
     rather than a bare stub: the differential hands these straight to
     ``run_delivered_check``, which re-validates, so an invalid fixture would
     degrade to ERRORED and silently test nothing.

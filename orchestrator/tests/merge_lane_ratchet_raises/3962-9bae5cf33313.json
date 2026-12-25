@@ -1,0 +1,42 @@
+{
+  "task_id": "3962",
+  "reason": "review amendments to the stale-candidate arm: the classifier now checks merge_sha is an unlanded merge before reading its second parent, the merge_finalized row names both tips of a stale red, and a workflow test drives the real merge-phase retry loop over stale reds (review:3962 amendment pass)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/stale_candidate.py::overtaken_candidate",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 136,
+      "current": 137
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::TerminalOutcomeRecord::merge_finalized_data",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_blocked_surfacing.py",
+      "baseline": 12,
+      "current": 13
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6750,
+      "current": 6751
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6141,
+      "current": 6142
+    }
+  ]
+}

@@ -52,7 +52,7 @@ from orchestrator.defect_tests import (
     plan_reproduces_declared_defects,
     recorded_retirements,
     undelivered_plan_declarations,
-    vetoes_simple_path,
+    vetoes_single_session_path,
     with_plan_declaration,
 )
 from orchestrator.defect_tests_config import DefectTestsMode
@@ -477,7 +477,7 @@ def action(
 class TestPlanCheckAction:
     def test_the_vocabularies(self):
         assert {site.value for site in PlanCheckSite} == {
-            'plan', 'replan', 'revalidation_skip', 'simple_task',
+            'plan', 'replan', 'revalidation_skip', 'simple_task', 'leaf_owner',
         }
         assert {member.value for member in PlanCheckAction} == {
             'proceed', 'repair', 'block', 'fall_through',
@@ -497,6 +497,9 @@ class TestPlanCheckAction:
 
     def test_the_simple_task_site_proceeds_in_enforce(self):
         assert action(site=PlanCheckSite.SIMPLE_TASK) is PlanCheckAction.PROCEED
+
+    def test_the_leaf_owner_site_proceeds_in_enforce(self):
+        assert action(site=PlanCheckSite.LEAF_OWNER) is PlanCheckAction.PROCEED
 
     def test_the_revalidation_skip_falls_through_in_enforce(self):
         assert action(site=PlanCheckSite.REVALIDATION_SKIP) is PlanCheckAction.FALL_THROUGH
@@ -521,9 +524,9 @@ class TestPlanCheckAction:
         assert action(site=site, live_records=False) is PlanCheckAction.PROCEED
 
 
-class TestVetoesSimplePath:
+class TestVetoesSingleSessionPath:
     def test_enforce_with_an_open_defect_vetoes(self):
-        assert vetoes_simple_path(DefectTestsMode.ENFORCE, (defect(),)) is True
+        assert vetoes_single_session_path(DefectTestsMode.ENFORCE, (defect(),)) is True
 
     @pytest.mark.parametrize(
         'status',
@@ -531,11 +534,11 @@ class TestVetoesSimplePath:
         ids=str,
     )
     def test_enforce_without_an_open_defect_does_not_veto(self, status):
-        assert vetoes_simple_path(DefectTestsMode.ENFORCE, (defect(status=status),)) is False
+        assert vetoes_single_session_path(DefectTestsMode.ENFORCE, (defect(status=status),)) is False
 
     @pytest.mark.parametrize('mode', [DefectTestsMode.SHADOW, DefectTestsMode.OFF], ids=str)
     def test_other_modes_never_veto(self, mode):
-        assert vetoes_simple_path(mode, (defect(),)) is False
+        assert vetoes_single_session_path(mode, (defect(),)) is False
 
 
 class TestPlanCheckRecord:

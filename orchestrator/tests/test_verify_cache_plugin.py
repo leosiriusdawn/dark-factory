@@ -87,7 +87,10 @@ class TestClassifyRead:
         assert 'untracked' in access.reason
 
     def test_a_home_path_is_unkeyable_naming_it(self, scope):
-        path = Path.home() / '.config' / 'systemd' / 'user' / 'x.service'
+        # A pure path, not Path.home(): the scope is synthetic, and a masked
+        # home lies in the real system tmp, which this scope does not name.
+        home = Path('/home/df-classify')
+        path = home / '.config' / 'systemd' / 'user' / 'x.service'
 
         access = _read(path, scope)
 
@@ -114,6 +117,26 @@ class TestClassifyRead:
 
         assert access.read_class is ReadClass.REPO
         assert access.repo_path == 'pkg/a.py'
+
+    @pytest.mark.defect('explore:13893-tmpfs-suite:1')
+    def test_a_repo_and_system_tmp_on_dev_shm_keep_their_classes(self):
+        # /dev/shm is a tmpfs of regular files, where df_pytest_scratch_temp.py
+        # puts a session's temp root. Pure paths: nothing is created there.
+        shm = Path('/dev/shm') / 'df-classify'
+        on_tmpfs = plugin.ObservationScope(
+            repo_root=shm / 'repo',
+            test_tmp=shm / 'basetemp',
+            system_tmp=shm / 'systmp',
+            environment_roots=(),
+            tracked=frozenset({'pkg/a.py'}),
+        )
+
+        repo_read = _read(on_tmpfs.repo_root / 'pkg' / 'a.py', on_tmpfs)
+
+        assert repo_read.read_class is ReadClass.REPO
+        assert repo_read.repo_path == 'pkg/a.py'
+        assert _read(on_tmpfs.system_tmp / 'f.txt', on_tmpfs).read_class is ReadClass.SCRATCH
+        assert _read('/dev/null', on_tmpfs).read_class is ReadClass.KERNEL
 
 
 class TestClassifySubprocess:

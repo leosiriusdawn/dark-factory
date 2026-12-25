@@ -26,6 +26,7 @@ from _orch_helpers import HermeticMcpSession
 from dashboard.data.tasks import task_is_stranded
 from shared.task_claimant import CLAIMANT_LIVENESS, compose_claimant_run_id
 
+from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.claimant_lease import ClaimantLease, Ownership, lease_claimant_run_id
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.types import InFlightMergeRegistry
@@ -95,6 +96,7 @@ class _Scene:
         assert self.registry.acquire(TID, TID, request, request_id='req-1', source='recovery')
         assert self.scheduler.restore_hold(
             TID, ['lib.py'], reason='recovered merge request', kind=RestoredHoldKind.RECOVERED_REQUEST,
+            attempt_origin=AttemptOrigin.RECOVERED_REQUEST,
         ).acquired
 
 

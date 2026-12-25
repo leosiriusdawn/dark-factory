@@ -94,11 +94,15 @@ def cache_config(
 
 def put_pytest_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A bare ``pytest`` on PATH running this interpreter's pytest: the launcher
-    the verify path injects ``--junitxml`` into (``python -m pytest`` gets none)."""
+    the verify path injects ``--junitxml`` into (``python -m pytest`` gets none).
+    It loads no autoloaded plugin but pytest-timeout."""
     bin_dir = tmp_path / 'pytest-bin'
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     shim = bin_dir / 'pytest'
-    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m pytest "$@"\n')
+    shim.write_text(
+        '#!/bin/sh\nPYTEST_DISABLE_PLUGIN_AUTOLOAD=1 '
+        f'exec {shlex.quote(sys.executable)} -m pytest -p pytest_timeout "$@"\n'
+    )
     shim.chmod(0o755)
     monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
 

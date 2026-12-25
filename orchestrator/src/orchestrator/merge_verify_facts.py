@@ -22,8 +22,9 @@ class RunnerReason(StrEnum):
     #: Local by rule: no remote configured, or a local-only caller
     #: (shadow, history leg, leaseless gate).
     LOCAL_ONLY_RULE = 'local_only_rule'
-    #: A gate re-verify on the head's held host.  Historical: produced
-    #: before task 8525 made that re-verify a dispatch of the rebased head.
+    #: A docs-class main delta's check on the remote the parked head holds
+    #: (task 14033).  Before task 8525 it also named the gate's full
+    #: re-verify, which is now a dispatch of the rebased head.
     GATE_ON_HEAD_HOST = 'gate_on_head_host'
     #: An in-place retry on the host attempt 0 held.
     RETRY_HELD_HOST = 'retry_held_host'
@@ -35,6 +36,10 @@ class RunnerReason(StrEnum):
     #: 2822).  Recorded in the per-test outcome store, never on a
     #: merge_verify row.
     CROSS_CHECK = 'cross_check'
+    #: A drift check's leg run, re-runs included (task 8927).  Like
+    #: CROSS_CHECK, recorded in the per-test outcome store and never on a
+    #: merge_verify row.
+    DRIFT_CHECK = 'drift_check'
 
 
 class BaseRelation(StrEnum):
@@ -62,33 +67,36 @@ class RemergeReason(StrEnum):
 
 
 class ChainDepthBasis(StrEnum):
-    """What the deep policy chose a verify's chain depth from."""
+    """What a verify's batch size was chosen from."""
 
-    #: The first depth-table row the rolling per-item pass estimate meets.
-    PASS_ESTIMATE = 'pass_estimate'
-    #: The window held no verdicts, so the first row applied.
-    NO_ESTIMATE = 'no_estimate'
+    #: The batch rule of plans/merge-pool-batches-prd.md 6.5 sized the batch.
+    COST_RULE = 'cost_rule'
 
 
 @dataclasses.dataclass(frozen=True)
 class ChainDepthReason:
-    """Why one dispatch verified the chain depth it did.
+    """Why one dispatch verified the batch it did.
 
-    *row* is the ``(min_pass_estimate, depth)`` row that applied, if any;
+    *pass_estimate* is the per-item pass chance the rule sized at;
     *queue_depth* counts the dispatching request and the chainable ones
-    queued behind it.
+    queued behind it. The wire form keeps a ``row`` key, always null, which
+    the retired depth table filled (plans/merge-pool-batches-prd.md 6.5 Recorded).
     """
 
     basis: ChainDepthBasis
-    pass_estimate: float | None
-    row: tuple[float, int] | None
+    pass_estimate: float
     queue_depth: int
+
+    @classmethod
+    def cost_rule(cls, *, pass_estimate: float, queue_depth: int) -> ChainDepthReason:
+        """The batch rule sized the batch at a per-item *pass_estimate*."""
+        return cls(basis=ChainDepthBasis.COST_RULE, pass_estimate=pass_estimate, queue_depth=queue_depth)
 
     def wire(self) -> dict[str, object]:
         return {
             'basis': self.basis.value,
             'pass_estimate': self.pass_estimate,
-            'row': None if self.row is None else list(self.row),
+            'row': None,
             'queue_depth': self.queue_depth,
         }
 

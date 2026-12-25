@@ -1,11 +1,10 @@
-"""Tests for the ``metadata.merge_retry_pending`` registered sub-model (task 2795).
+"""Tests for the ``metadata.merge_retry_pending`` typed slice (task 2795).
 
 ``merge_retry_pending`` is the durable record of a merge-phase resume
 obligation: when a merge-phase escalation is resolved via ``resume`` the
 orchestrator stamps ``{branch_head, base_sha, resolved_at}`` here so the
 in-place merge retry survives an orchestrator restart (Reify 5166). It is
-modelled as a *registered* metadata sub-model
-(``register_metadata_submodel('merge_retry_pending', MergeRetryPending)``)
+modelled as a typed metadata slice (a ``shared.task_metadata.SLICES`` row)
 mirroring the ``milestone`` / ``routing`` precedent — so it lands in
 ``parse_metadata``'s ``known_fields`` (no ``unknown_key`` census warning),
 is typed/validated at the fused-memory write boundary, and — unlike an
@@ -18,11 +17,8 @@ from __future__ import annotations
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from shared.task_metadata import (
-    MergeRetryPending,
-    TaskMetadata,
-    parse_metadata,
-)
+from shared.merge_retry_pending import MergeRetryPending
+from shared.task_metadata import TaskMetadata, parse_metadata
 
 _WELL_FORMED_SLICE = {
     'branch_head': 'a' * 40,
@@ -31,32 +27,13 @@ _WELL_FORMED_SLICE = {
 }
 
 
-class TestMergeRetryPendingModel:
-    """The MergeRetryPending sub-model in isolation."""
-
-    def test_constructs_with_required_fields(self):
-        m = MergeRetryPending(**_WELL_FORMED_SLICE)
-        assert m.branch_head == 'a' * 40
-        assert m.base_sha == 'b' * 40
-        assert m.resolved_at == '2026-07-20T05:00:00+00:00'
-
-    def test_missing_branch_head_raises(self):
-        with pytest.raises(ValidationError):
-            MergeRetryPending(base_sha='b' * 40, resolved_at='2026-07-20T05:00:00+00:00')  # type: ignore[call-arg]
-
-    def test_extra_fields_allowed_and_round_trip(self):
-        # extra='allow' so a newer writer's field survives round-trip.
-        m = MergeRetryPending(x_note='keep', **_WELL_FORMED_SLICE)  # type: ignore[call-arg]
-        assert m.model_dump()['x_note'] == 'keep'
-
-
 class TestMergeRetryPendingParse:
-    """parse_metadata behaviour for the registered merge_retry_pending slice."""
+    """parse_metadata behaviour for the merge_retry_pending slice."""
 
     def test_read_well_formed_slice_typed_and_no_unknown_key_warning(self):
         blob = {'merge_retry_pending': dict(_WELL_FORMED_SLICE)}
         model, warnings = parse_metadata(blob, direction='read')
-        # (a) typed slice attached (registered sub-model → __pydantic_extra__).
+        # (a) typed slice attached (a SLICES row → __pydantic_extra__).
         assert isinstance(model.merge_retry_pending, MergeRetryPending)  # type: ignore[attr-defined]
         assert model.merge_retry_pending.branch_head == 'a' * 40  # type: ignore[attr-defined]
         # (a) NO unknown_key warning for this key (it is in known_fields).
@@ -77,7 +54,7 @@ class TestMergeRetryPendingParse:
         assert not isinstance(dumped, BaseModel)
 
     def test_absent_slice_not_emitted_in_model_dump(self):
-        # (c) no None-noise: an unset registered sub-model is simply absent
+        # (c) no None-noise: an unset slice is simply absent
         # from model_dump(), unlike a `field | None = None` typed field.
         assert 'merge_retry_pending' not in TaskMetadata().model_dump()
         model, warnings = parse_metadata({'task_kind': 'normal'}, direction='read')

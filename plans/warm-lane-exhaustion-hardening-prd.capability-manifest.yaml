@@ -38,7 +38,7 @@ tasks:
       kind: grep
       pattern: get_warm_lane_status
       paths:
-      - escalation/src/escalation/
+      - orchestrator/src/orchestrator/mcp/
       expect: present
 - label: γ
   task_id: 2986

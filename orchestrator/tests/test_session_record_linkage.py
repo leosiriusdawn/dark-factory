@@ -17,10 +17,13 @@ from _reap_report_wait import await_reap_report
 from _session_hook_fixtures import launching_record, owner_ppid_env
 from _shared_host_fixtures import REQUIRES_PROC, running_shared_host, write_legacy_host_pointer
 from shared.process_identity import ProcessIdentity
+from shared.session import decisions as dr
+from shared.session import identity as session_identity
+from shared.session import leases as session_leases
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import decision_registry as dr
 from orchestrator import session_hooks as sh
-from orchestrator import session_identity, session_leases, session_reaper, session_records
 from orchestrator import session_registry as sr
 
 pytestmark = pytest.mark.medium

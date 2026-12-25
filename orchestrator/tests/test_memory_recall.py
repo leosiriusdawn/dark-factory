@@ -21,6 +21,7 @@ import pytest
 from _briefing_helpers import (
     AMENDMENT_BODY_FIXTURES,
     AMENDMENT_BULLET,
+    RELATED_NOTE_SCOPE,
     SUPERSEDED_CHILD_FIXTURES,
     WORST_CASE_AMENDMENT_LIST_CHARS,
     _edge,
@@ -29,6 +30,8 @@ from _briefing_helpers import (
     _node,
     _result,
     amendment_list_chars,
+    answering_by_tool,
+    memory_transport,
     recorded_search_text,
 )
 from _task_facts_helpers import LIVE_HEADER, LIVE_LABEL, found_task, task_facts_field
@@ -43,9 +46,11 @@ from orchestrator.agents.memory_recall import (
     MEMORY_CONTEXT_CAVEAT,
     MEMORY_EMPTY_NOTICE,
     MEMORY_OUTAGE_NOTICE,
+    MEMORY_OUTAGE_STREAK_THRESHOLD,
     FilteredResults,
     MemoryFailure,
     MemoryQueryOutcome,
+    MemoryRecall,
     RecallTally,
     SearchReply,
     UnparsedReply,
@@ -53,6 +58,7 @@ from orchestrator.agents.memory_recall import (
     parse_search_reply,
     render_context_block,
     render_entity_block,
+    render_hint_section,
     render_memory_results,
 )
 
@@ -577,6 +583,77 @@ class TestGroupedChildrenAreFiltered:
         for body in ('FOREIGN CANONICAL.', 'FOREIGN CHILD ONE',
                      'FOREIGN CHILD TWO', 'FOREIGN CHILD THREE'):
             assert body not in text, f'{body!r} must go with its parent'
+
+
+def _with_previews(previews: object) -> dict:
+    """A native earlier record carrying *previews* as fused-memory's ``related_notes`` field."""
+    entry = _result('e1', 'Native earlier advice.', metadata={'project_id': PROJECT}, source_store='mem0')
+    entry['related_notes'] = previews
+    return entry
+
+
+def _preview(id_: str, metadata: dict | None = None) -> dict:
+    preview = {'label': 'Related note (separate record)', 'id': id_,
+               'content': f'WARNING BODY {id_}', 'created_at': None}
+    if metadata is not None:
+        preview['metadata'] = metadata
+    return preview
+
+
+class TestRelatedNotesAreFiltered:
+    """A related-note preview is judged by the grouped-children rule (PRD write-triage-shadow §3).
+
+    A preview is a separate record shown beside a kept result, so it is a
+    nested record: a foreign one is dropped and counted as a nested drop.
+    """
+
+    def test_a_relocated_foreign_preview_is_dropped_and_native_ones_kept(self):
+        entry = _with_previews([
+            _preview('s1', {'src_project': 'reify', 'project_id': PROJECT}),
+            _preview('s2', {'project_id': 'dark-factory'}),
+            _preview('s3'),
+        ])
+
+        filtered = _filter([entry])
+
+        assert [p['id'] for p in filtered.kept[0]['related_notes']] == ['s2', 's3']
+        assert 'WARNING BODY s1' not in _all_text(filtered.kept)
+        assert (filtered.dropped, filtered.nested_dropped) == (0, 1)
+
+    def test_previews_and_grouped_children_are_counted_together(self):
+        entry = _grouped_parent()
+        entry['related_notes'] = [_preview('s1', {'src_project': 'reify'})]
+
+        filtered = _filter([entry])
+
+        assert filtered.nested_dropped == 3
+        assert filtered.kept[0]['related_notes'] == []
+
+    def test_the_callers_previews_are_never_mutated(self):
+        entry = _with_previews([_preview('s1', {'src_project': 'reify'}), _preview('s2')])
+
+        filtered = _filter([entry])
+
+        assert [p['id'] for p in entry['related_notes']] == ['s1', 's2']
+        assert filtered.kept[0] is not entry
+
+    def test_a_non_list_value_is_left_as_received(self, caplog):
+        entry = _with_previews('not a list')
+
+        with caplog.at_level(logging.WARNING):
+            filtered = _filter([entry])
+
+        assert filtered.kept[0]['related_notes'] == 'not a list'
+        assert filtered.nested_dropped == 0
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    def test_a_dropped_earlier_takes_its_previews_without_counting_them(self):
+        entry = _with_previews([_preview('s1', {'src_project': 'reify'})])
+        entry['metadata'] = {'src_project': 'reify'}
+
+        filtered = _filter([entry])
+
+        assert (filtered.dropped, filtered.nested_dropped) == (1, 0)
 
 
 class TestGroupedDescentIsSurgicalAndFailsOpen:
@@ -1387,3 +1464,73 @@ class TestRenderContextBlockLiveTaskStatus:
             RecallTally(searches=searches), PROJECT,
         )
         assert LIVE_LABEL not in render_context_block(with_facts, PROJECT)
+
+
+class TestRenderHintSection:
+    """``render_hint_section``: one ``## Task Hints`` section, one label per hint that added something."""
+
+    def test_nothing_rendered_is_no_section(self):
+        pairs = [
+            ('first hint', MemoryQueryOutcome()),
+            ('second hint', MemoryQueryOutcome(failure=MemoryFailure.TRANSPORT)),
+        ]
+
+        assert render_hint_section(pairs) == ''
+        assert render_hint_section([]) == ''
+
+    def test_labels_each_hint_with_output_and_skips_the_rest(self):
+        pairs = [
+            ('first hint', MemoryQueryOutcome(rendered='- [a · b · mem0] FIRST')),
+            ('empty hint', MemoryQueryOutcome()),
+            ('third hint', MemoryQueryOutcome(rendered='- [a · b · mem0] THIRD')),
+        ]
+
+        section = render_hint_section(pairs)
+
+        assert section.startswith('## Task Hints\n\n')
+        assert 'memory_hints.queries' in section
+        assert '**Hint:** first hint\n\n- [a · b · mem0] FIRST' in section
+        assert '**Hint:** third hint\n\n- [a · b · mem0] THIRD' in section
+        assert 'empty hint' not in section
+        assert section.index('first hint') < section.index('third hint')
+
+
+class TestOutageStreakErrorThroughRecall:
+    """The memory-outage ERROR, observed through ``MemoryRecall.context_block`` only."""
+
+    _OUTAGE_ERROR = 'consecutive dispatches recalled no memory at all'
+
+    async def _dispatch(self, recall: MemoryRecall, *, outage: bool) -> None:
+        transport = (
+            answering_by_tool({}, default=ConnectionError('memory down'))
+            if outage
+            else answering_by_tool({'search': {'results': [_result('m1', 'a recalled fact')]}})
+        )
+        with memory_transport(transport):
+            await recall.context_block(RELATED_NOTE_SCOPE, 'claude-task-6724-test')
+
+    def _error_count(self, caplog: pytest.LogCaptureFixture) -> int:
+        return sum(
+            1 for r in caplog.records
+            if r.levelno == logging.ERROR and self._OUTAGE_ERROR in r.getMessage()
+        )
+
+    @pytest.mark.asyncio
+    async def test_errors_at_each_threshold_multiple_and_a_recall_resets_the_run(self, caplog):
+        recall = MemoryRecall('http://memory.test', PROJECT)
+        threshold = MEMORY_OUTAGE_STREAK_THRESHOLD
+        errors_after: list[int] = []
+        with caplog.at_level(logging.ERROR, logger='orchestrator.agents.memory_recall'):
+            for _ in range(2 * threshold):
+                await self._dispatch(recall, outage=True)
+                errors_after.append(self._error_count(caplog))
+            assert errors_after == (
+                [0] * (threshold - 1) + [1] * threshold + [2]
+            ), errors_after
+
+            await self._dispatch(recall, outage=False)
+            for _ in range(threshold - 1):
+                await self._dispatch(recall, outage=True)
+            assert self._error_count(caplog) == 2, 'a recall must have reset the run'
+            await self._dispatch(recall, outage=True)
+            assert self._error_count(caplog) == 3

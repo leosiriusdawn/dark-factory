@@ -77,8 +77,6 @@ class TaskReport:
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block cause.
     charter_class: CharterClass | None = None
-    # Mapped from TerminalReport.merge_sha in _run_slot; the review checkpoint's merge-window input.
-    merge_sha: str | None = None
 
     @property
     def charter_class_value(self) -> str | None:

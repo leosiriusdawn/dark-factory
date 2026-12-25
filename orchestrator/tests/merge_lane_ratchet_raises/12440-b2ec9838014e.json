@@ -1,0 +1,30 @@
+{
+  "task_id": "12440",
+  "reason": "B4 review fixes: audit_book_owners resolves the lane's nodes through _candidate_checks (node_of retired); the leak tracker reads open entries and pending searches together",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_audit_hook.py",
+      "baseline": 32,
+      "current": 36
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_leaks.py",
+      "baseline": 44,
+      "current": 45
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_leaks.py::KnownRedLeakTracker::_search_episode",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7227,
+      "current": 7232
+    }
+  ]
+}

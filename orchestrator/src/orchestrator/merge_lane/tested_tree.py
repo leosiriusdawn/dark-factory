@@ -101,8 +101,18 @@ class TestedTree:
         return next(m for m in self.members if m.own)
 
     @property
+    def own_members(self) -> tuple[TreeMember, ...]:
+        """The verifying entry's own members, in land order; the built-on ones are left out."""
+        return tuple(m for m in self.members if m.own)
+
+    @property
     def verified_commit(self) -> str:
         return self.members[-1].merge_commit
+
+    @property
+    def task_ids(self) -> frozenset[str]:
+        """The task of every member, built-on members included."""
+        return frozenset(m.task_id for m in self.members)
 
     def members_through(self, merge_commit: str) -> tuple[TreeMember, ...] | None:
         """The members up to and including the one with *merge_commit*, as built on."""

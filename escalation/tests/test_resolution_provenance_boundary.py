@@ -16,8 +16,8 @@ from typing import Any
 import pytest
 from _escalation_http import escalation_http_call
 from _escalation_seed import seed_escalation
+from shared.escalation_layout import archive_dir_for_date
 
-from escalation.archive import archive_dir_for_date
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY
 from escalation.classify import resolver_tier
 from escalation.models import Escalation

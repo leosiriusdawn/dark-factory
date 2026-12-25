@@ -18,11 +18,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _gated_call_sites import make_review_checkpoint, watcher_rotation_harness
 from _run_loop_board import build_board_harness, fleet_dir_env
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _steward_helpers import _make_escalation
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.account_reserve import ReserveConfig, WorkClass, WorkKind, resolve_work_class
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
+from shared.scheduler_overrides import OverrideStore
 from shared.testing import make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
@@ -36,7 +38,6 @@ from shared.usage_gate import UsageGate
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.config import OrchestratorConfig, SandboxConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.reserve_work_class import admit_tiers_problem, task_work_class
 from orchestrator.review_checkpoint import ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment
@@ -248,7 +249,7 @@ class TestTaskRoles:
             'orchestrator.workflow.invoke_agent',
             new=AsyncMock(return_value=AgentResult(success=True, output='done')),
         ):
-            await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), tmp_path)
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         declared = gate.invoke_slot.call_args.kwargs['work_class']
         assert not isinstance(declared, WorkClass)

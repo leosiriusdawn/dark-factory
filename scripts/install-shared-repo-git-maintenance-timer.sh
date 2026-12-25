@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install-shared-repo-git-maintenance-timer.sh -- install (or re-install,
 # idempotently) the shared-repo-git-maintenance systemd user timer and kick
-# its first run (task 8076). Mirrors scripts/install-reclaim-orphaned-worktrees-timer.sh.
+# its first run (task 8076). Mirrors scripts/install-flag-marker-sweep-timer.sh.
 #
 # Usage: install-shared-repo-git-maintenance-timer.sh
 #

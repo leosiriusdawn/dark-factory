@@ -209,7 +209,7 @@ def _require_plain_fact(fact: object, analysis_name: str) -> None:
         for item in fact:
             _require_plain_fact(item, analysis_name)
         return
-    if dataclasses.is_dataclass(fact) and not isinstance(fact, type) and _is_frozen(fact):
+    if dataclasses.is_dataclass(fact) and not isinstance(fact, type) and is_frozen_dataclass(fact):
         for field in dataclasses.fields(fact):
             _require_plain_fact(getattr(fact, field.name), analysis_name)
         return
@@ -221,7 +221,7 @@ def _require_plain_fact(fact: object, analysis_name: str) -> None:
     )
 
 
-def _is_frozen(dataclass_instance: object) -> bool:
+def is_frozen_dataclass(dataclass_instance: object) -> bool:
     params = getattr(type(dataclass_instance), '__dataclass_params__', None)
     return params is not None and params.frozen
 

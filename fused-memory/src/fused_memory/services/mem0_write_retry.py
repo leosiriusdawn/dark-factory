@@ -240,6 +240,7 @@ async def _retry_one(
         Mem0IntentStatus.COMPLETED,
         reason=f'landed on retry attempt {attempt}',
         outcome=_RetryOutcome.LANDED,
+        memory_ids=landed.memory_ids,
     )
     if on_landed is not None:
         await report_mem0_landing(on_landed, intent, landed)
@@ -308,10 +309,19 @@ async def _stamp_retrying_intent(
     *,
     reason: str,
     outcome: _RetryOutcome,
+    memory_ids: Sequence[str] | None = None,
 ) -> _RetryOutcome:
-    """Stamp a still-``retrying`` intent ``status``; return ``outcome``, or UNSTAMPED if it missed."""
+    """Stamp a still-``retrying`` intent ``status``; return ``outcome``, or UNSTAMPED if it missed.
+
+    ``memory_ids`` names what a landing stored; a reconcile proves a landing
+    without naming its ids and passes none.
+    """
     if await journal.resolve_mem0_intent(
-        intent['id'], status, reason=reason, expected_status=Mem0IntentStatus.RETRYING
+        intent['id'],
+        status,
+        reason=reason,
+        expected_status=Mem0IntentStatus.RETRYING,
+        memory_ids=memory_ids,
     ):
         return outcome
     return _warn_unstamped(intent, status, outcome)

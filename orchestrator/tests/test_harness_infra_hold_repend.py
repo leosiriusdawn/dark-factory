@@ -32,6 +32,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _orch_helpers import (
     wire_clear_claim_then_set_status,
     wire_live_status_from_get_task,
@@ -368,7 +369,7 @@ class TestInfraHoldEscalationResolution:
         # Ensure orphan path: task not in _escalation_events
         harness._escalation_events.pop(tid, None)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Must NOT write 'in-progress': the orphan path stamps no claimant, so
@@ -419,7 +420,7 @@ class TestInfraHoldEscalationResolution:
 
         harness._escalation_events.pop(tid, None)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # Normal resume → flip to 'pending'
@@ -585,7 +586,7 @@ class TestCascadeUnblockKeysOnInfraHoldStatus:
         # Ensure orphan path: task not in _escalation_events
         harness._escalation_events.pop(tid, None)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         # The pre-gate fired and re-pended the row for dispatch.
@@ -624,7 +625,7 @@ class TestCascadeUnblockKeysOnInfraHoldStatus:
 
         harness._escalation_events.pop(tid, None)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(tid, 'pending')  # type: ignore[attr-defined]

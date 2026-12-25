@@ -988,7 +988,9 @@ class TestVetoStreakAlarmRecovery:
         """The whole point of the resolve half."""
         harness, clock = clocked
         stub = _bind_reports(harness, {'T1': _pinned_hold(escalations=[_ref('esc-1')])})
-        await _sweeps(harness, clock, 3)
+        # threshold + 3 sweeps of one identical veto: one run, one alarm.
+        await _sweeps(harness, clock, 3 + 3)
+        assert len(_alarms(harness)) == 1
         stub.reports['T1'] = _report(
             db_status=TaskStatus.BLOCKED,
             branch=BranchStateKind.EXISTS_OFF_MAIN, sha=None,
@@ -997,7 +999,7 @@ class TestVetoStreakAlarmRecovery:
         assert _alarms(harness) == [], 'precondition: the first alarm resolved'
 
         stub.reports['T1'] = _pinned_hold(escalations=[_ref('esc-1')])
-        await _sweeps(harness, clock, 3)
+        await _sweeps(harness, clock, 3 + 3)
 
         assert len(_alarms(harness)) == 1, (
             'a task that strands again must alarm again — a detector that '

@@ -12,7 +12,8 @@ dropped; a non-dict ledger is refused). A null counter carries no information
 and ``RetryLedger`` rejects it, so it is dropped, not nested (ruling
 esc-7135-5, reify #4880).
 
-It talks to the running fused-memory MCP server: targets come from
+It talks to the running fused-memory MCP server through
+``shared.mcp_session.McpToolSession``: targets come from
 ``find_tasks_by_metadata``, each raw blob from ``get_task``, and each write is
 a metadata-only ``update_task(metadata_mode='replace')`` checked by a fresh
 read-back. It is a dry run by default. ``--apply`` requires a ``--backup-path``
@@ -35,30 +36,23 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
-import httpx
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpCallError, McpFailureKind, McpToolCaller, McpToolSession
 from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
 
 from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
-from fused_memory.utils.script_loader import load_script
 
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
+#: clientInfo.name sent at handshake; fused-memory files this script's writes under it.
+CLIENT_NAME = 'nest-legacy-retry-ledger-counters'
 COUNTER_KEYS = ('consecutive_infra_resume_failures', 'last_infra_resume_iteration_count')
 REPLACE_STRIPPED_KEYS = _RESERVED_METADATA_CONTROL_KEYS
-
-
-class ToolClient(Protocol):
-    async def call_tool(self, name: str, arguments: dict) -> Any:
-        """The tool's reply.
-
-        Raises ``RuntimeError`` when the server answered with an error, and
-        ``httpx.HTTPError`` when the call failed in transport, which leaves
-        open whether the server acted on it.
-        """
-        ...
+#: Failures where the server answered and refused, so a write did not happen.
+#: Every other ``McpCallError`` kind leaves open whether the server acted on the call.
+REFUSED_KINDS = frozenset({McpFailureKind.TOOL_ERROR, McpFailureKind.JSON_RPC_ERROR})
 
 
 class MalformedRetryLedgerError(ValueError):
@@ -138,7 +132,7 @@ def _require_ok_reply(tool: str, project_root: str, reply: Any) -> dict:
     return reply
 
 
-async def _ids_carrying(client: ToolClient, project_root: str, key: str, *, page_size: int) -> set[int]:
+async def _ids_carrying(client: McpToolCaller, project_root: str, key: str, *, page_size: int) -> set[int]:
     found: set[int] = set()
     offset = 0
     while True:
@@ -155,7 +149,7 @@ async def _ids_carrying(client: ToolClient, project_root: str, key: str, *, page
         offset += pagination['returned']
 
 
-async def find_target_ids(client: ToolClient, project_root: str, *, page_size: int) -> list[str]:
+async def find_target_ids(client: McpToolCaller, project_root: str, *, page_size: int) -> list[str]:
     """Ids of every task in *project_root* carrying either counter at top level."""
     found: set[int] = set()
     for key in COUNTER_KEYS:
@@ -163,7 +157,7 @@ async def find_target_ids(client: ToolClient, project_root: str, *, page_size: i
     return [str(task_id) for task_id in sorted(found)]
 
 
-async def _read_metadata(client: ToolClient, project_root: str, task_id: str) -> dict:
+async def _read_metadata(client: McpToolCaller, project_root: str, task_id: str) -> dict:
     reply = _require_ok_reply('get_task', project_root, await client.call_tool(
         'get_task', {'id': task_id, 'project_root': project_root},
     ))
@@ -181,7 +175,7 @@ def _require_replace_writable(meta: dict) -> None:
         )
 
 
-async def _plan_target(client: ToolClient, project_root: str, task_id: str) -> Target | None:
+async def _plan_target(client: McpToolCaller, project_root: str, task_id: str) -> Target | None:
     before = await _read_metadata(client, project_root, task_id)
     plan = nest_counters(before)
     if plan is None:
@@ -191,7 +185,7 @@ async def _plan_target(client: ToolClient, project_root: str, task_id: str) -> T
 
 
 async def plan_root(
-    client: ToolClient, project_root: str, *, page_size: int,
+    client: McpToolCaller, project_root: str, *, page_size: int,
 ) -> tuple[list[Target], list[str]]:
     """Every migratable target in *project_root*, plus one problem per refused task."""
     try:
@@ -231,23 +225,23 @@ def write_backup(backup_path: Path, targets: Sequence[Target]) -> None:
         raise BackupRefusedError(f'cannot write backup {backup_path}: {exc}') from exc
 
 
-async def apply_target(client: ToolClient, target: Target, backup_path: Path) -> str | None:
+async def apply_target(client: McpToolCaller, target: Target, backup_path: Path) -> str | None:
     """Write *target*'s planned blob and read it back; the problem found, if any."""
     recover = f'the pre-write blob is in {backup_path}'
     try:
         reply = await client.call_tool(
             'update_task', build_update_payload(target.task_id, target.project_root, target.plan.after),
         )
-    except httpx.HTTPError as exc:
+    except McpCallError as exc:
+        if exc.kind in REFUSED_KINDS:
+            return f'{target.label}: update_task raised, nothing written: {exc}'
         return f'{target.label}: update_task did not complete ({exc!r}), so it may have landed; {recover}'
-    except RuntimeError as exc:
-        return f'{target.label}: update_task raised, nothing written: {exc}'
     reason = write_failure_reason(reply)
     if reason is not None:
         return f'{target.label}: update_task refused, nothing written: {reason}'
     try:
         stored = await _read_metadata(client, target.project_root, target.task_id)
-    except (RuntimeError, httpx.HTTPError) as exc:
+    except (ToolReplyError, McpCallError) as exc:
         return f'{target.label}: read-back failed ({exc!r}); {recover}'
     if stored != target.plan.after:
         return f'{target.label}: read-back differs from the planned blob; {recover}'
@@ -262,7 +256,7 @@ def _describe(target: Target) -> str:
 
 
 async def run(
-    client: ToolClient,
+    client: McpToolCaller,
     project_roots: Sequence[str],
     *,
     apply: bool,
@@ -310,15 +304,8 @@ async def run(
     return 1 if problems else 0
 
 
-def _load_sibling_client() -> type:
-    """``FusedMemoryClient`` from ``strip_leaked_control_keys.py``, loaded lazily by path."""
-    return load_script(
-        Path(__file__).parent / 'strip_leaked_control_keys.py', 'strip_leaked_control_keys',
-    ).FusedMemoryClient
-
-
 async def main_async(args: argparse.Namespace) -> int:
-    async with _load_sibling_client()(args.server_url) as client:
+    async with McpToolSession(args.server_url, client_name=CLIENT_NAME) as client:
         return await run(
             client, args.project_roots, apply=args.apply, backup_path=args.backup_path,
         )

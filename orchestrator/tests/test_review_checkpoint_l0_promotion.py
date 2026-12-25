@@ -64,23 +64,26 @@ class TestReviewerEscalationPromotion:
         cp.escalation_queue = EscalationQueue(tmp_path / 'escalations')
         return cp
 
-    def test_no_queue_is_noop(self, tmp_path: Path):
+    @pytest.mark.asyncio
+    async def test_no_queue_is_noop(self, tmp_path: Path):
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.project_root = tmp_path
         cp = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
         # escalation_queue defaults to None
-        assert cp._promote_reviewer_escalations('20260418T120000') == 0
+        assert await cp._promote_reviewer_escalations('20260418T120000') == 0
 
-    def test_no_pending_escalations(self, checkpoint: ReviewCheckpoint):
-        assert checkpoint._promote_reviewer_escalations('20260418T120000') == 0
+    @pytest.mark.asyncio
+    async def test_no_pending_escalations(self, checkpoint: ReviewCheckpoint):
+        assert await checkpoint._promote_reviewer_escalations('20260418T120000') == 0
 
-    def test_promotes_l0_to_l1(self, checkpoint: ReviewCheckpoint):
+    @pytest.mark.asyncio
+    async def test_promotes_l0_to_l1(self, checkpoint: ReviewCheckpoint):
         review_id = '20260418T120000'
         synthetic = review_escalation_task_id(review_id)
         assert checkpoint.escalation_queue is not None
         original = _submit_reviewer_escalation(checkpoint.escalation_queue, synthetic)
 
-        count = checkpoint._promote_reviewer_escalations(review_id)
+        count = await checkpoint._promote_reviewer_escalations(review_id)
         assert count == 1
 
         pending = checkpoint.escalation_queue.get_pending()
@@ -111,23 +114,26 @@ class TestReviewerEscalationPromotion:
         assert l1.id in refreshed.resolution
         assert WHY in refreshed.resolution
 
-    def test_only_matches_own_review_id(self, checkpoint: ReviewCheckpoint):
+    @pytest.mark.asyncio
+    async def test_only_matches_own_review_id(self, checkpoint: ReviewCheckpoint):
         """An escalation from a different review_id is not promoted."""
         assert checkpoint.escalation_queue is not None
         _submit_reviewer_escalation(
             checkpoint.escalation_queue,
             review_escalation_task_id('20260418T000000'),
         )
-        assert checkpoint._promote_reviewer_escalations('20260418T999999') == 0
+        assert await checkpoint._promote_reviewer_escalations('20260418T999999') == 0
 
-    def test_does_not_touch_l1(self, checkpoint: ReviewCheckpoint):
+    @pytest.mark.asyncio
+    async def test_does_not_touch_l1(self, checkpoint: ReviewCheckpoint):
         review_id = '20260418T120000'
         synthetic = review_escalation_task_id(review_id)
         assert checkpoint.escalation_queue is not None
         _submit_reviewer_escalation(checkpoint.escalation_queue, synthetic, level=1)
-        assert checkpoint._promote_reviewer_escalations(review_id) == 0
+        assert await checkpoint._promote_reviewer_escalations(review_id) == 0
 
-    def test_prompt_names_the_task_id_promotion_keys_on(
+    @pytest.mark.asyncio
+    async def test_prompt_names_the_task_id_promotion_keys_on(
         self, checkpoint: ReviewCheckpoint,
     ):
         review_id = '20260418T120000'
@@ -148,6 +154,6 @@ class TestReviewerEscalationPromotion:
 
         assert checkpoint.escalation_queue is not None
         _submit_reviewer_escalation(checkpoint.escalation_queue, tid, severity='info')
-        assert checkpoint._promote_reviewer_escalations(review_id) == 1
+        assert await checkpoint._promote_reviewer_escalations(review_id) == 1
         l1s = [e for e in checkpoint.escalation_queue.get_pending() if e.level == 1]
         assert [e.task_id for e in l1s] == [tid]

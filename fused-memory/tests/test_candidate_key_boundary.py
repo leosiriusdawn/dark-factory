@@ -34,6 +34,7 @@ import uuid
 import pytest
 import pytest_asyncio
 from _fm_helpers import submit_and_resolve
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_errors import DuplicateCandidateKeyError
@@ -362,7 +363,7 @@ async def test_bt_a5_cancel_then_refile_creates_new_row(real_stack):
     )
     assert first['id'] == '1', first
 
-    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root)
+    await backend.set_task_status(first['id'], 'cancelled', project_root=project_root, actor=ActorClass.HUMAN)
 
     second = await submit_and_resolve(
         interceptor, project_root,

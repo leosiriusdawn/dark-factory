@@ -104,6 +104,37 @@ class TestRegisteredGraphIds:
 
         assert backend.registered_graph_ids == frozenset({'my_project'})
 
+    def test_a_registry_root_named_after_a_falkordb_stopword_is_refused_with_an_error(
+        self, mock_config, roots, tmp_path, monkeypatch, caplog,
+    ):
+        """FalkorDB#3348: a stopword graph's IN-list reads would crash the server."""
+        stopword_root = tmp_path / 'It'
+        stopword_root.mkdir()
+        monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, f"{stopword_root},{roots['beta']}")
+        config = mock_config.model_copy(deep=True)
+        config.taskmaster = TaskmasterConfig(project_root=str(roots['Primary-Root']))
+
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            registered = GraphitiBackend(config).registered_graph_ids
+
+        assert registered == frozenset({'primary_root', 'beta'})
+        refusals = [
+            r for r in caplog.records
+            if r.name == _LOGGER and r.levelno == logging.ERROR
+            and "'it'" in r.getMessage() and 'FalkorDB#3348' in r.getMessage()
+        ]
+        assert len(refusals) == 1, 'the refused stopword id must be named in one ERROR'
+
+    def test_an_injected_registry_also_refuses_stopword_ids(self, mock_config, caplog):
+        with caplog.at_level(logging.ERROR, logger=_LOGGER):
+            backend = GraphitiBackend(mock_config, registered_graph_ids=['On', 'reg_a'])
+
+        assert backend.registered_graph_ids == frozenset({'reg_a'})
+        assert any(
+            r.name == _LOGGER and r.levelno == logging.ERROR and "'on'" in r.getMessage()
+            for r in caplog.records
+        ), 'the canonical stopword id must be named in an ERROR'
+
 
 class TestStartupSweep:
     """PRD D6, startup half: provision every registered graph that already exists."""
@@ -123,6 +154,25 @@ class TestStartupSweep:
         assert statements_written(graphs['reg_a']) == _plan_for(TRAP_PRESENT)
         # A registered but ABSENT graph is left to its first write (D6); an
         # unregistered one is never touched, whatever its name looks like (D5).
+        assert set(access.requested_group_ids) == {'reg_a'}
+
+    @pytest.mark.asyncio
+    async def test_a_registered_graph_named_after_a_stopword_is_never_provisioned(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        """FalkorDB#3348: indexing a stopword graph arms a server-wide crash."""
+        g_no = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
+        g_a = make_graph_mock(rows_for(TRAP_PRESENT), header=LIVE_HEADER)
+        access = FakeGraphAccess({'no': g_no, 'reg_a': g_a})
+        backend = make_backend(
+            mock_config, registered_graph_ids={'no', 'reg_a'}, graph_access=access,
+        )
+
+        await backend.provision_registered_graphs()
+
+        assert statements_written(g_no) == []
+        g_no.ro_query.assert_not_awaited()
+        assert statements_written(g_a) == _plan_for(TRAP_PRESENT)
         assert set(access.requested_group_ids) == {'reg_a'}
 
     @pytest.mark.asyncio

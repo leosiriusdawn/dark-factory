@@ -18,7 +18,6 @@ from shared.streak import KeyedStreaks
 
 from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
 )
@@ -26,7 +25,13 @@ from fused_memory.reconciliation.stages import memory_consolidator as consolidat
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.harness_fixtures import make_memory_service, open_harness
+from reconciliation.harness_fixtures import (
+    make_harness_config,
+    make_memory_service,
+    open_harness,
+    stub_stage_runs,
+)
+from reconciliation.stage_builders import PinnedStages
 
 _PROJECT = 'reify'
 _CATEGORY = 'reconciliation_degenerate_sweep_lock_busy'
@@ -135,14 +140,28 @@ class TestLockBusyStreak:
 
 
 @pytest.mark.asyncio
-async def test_every_cycles_consolidator_shares_the_harness_streak(tmp_path: Path):
-    async with open_harness(
-        tmp_path, taskmaster=AsyncMock(), memory_service=make_memory_service(),
-    ) as harness:
-        scope = ProjectScope(ProjectId(_PROJECT), ProjectRoot('/tmp/reify'))
-        first = harness._make_stages(scope)[0]
-        second = harness._make_stages(scope)[0]
+async def test_every_cycles_consolidator_shares_the_harness_streak(tmp_path: Path, monkeypatch):
+    async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
+        now = datetime.now(UTC)
+        return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
-    assert isinstance(first, MemoryConsolidator)
-    assert first.degenerate_lock_busy_streaks is second.degenerate_lock_busy_streaks
-    assert first.degenerate_lock_busy_streaks.count(_PROJECT) == 0
+    stub_stage_runs(monkeypatch, fake_run)
+    stages = PinnedStages()
+    taskmaster = AsyncMock()
+    taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
+    async with open_harness(
+        tmp_path,
+        taskmaster=taskmaster,
+        memory_service=make_memory_service(),
+        config=make_harness_config(judge_enabled=False),
+        known_projects={_PROJECT: '/tmp/reify'},
+        stage_factory=stages,
+    ) as harness:
+        await harness.run_full_cycle(_PROJECT, 'first')
+        await harness.run_full_cycle(_PROJECT, 'second')
+    first, second = (build.stages[0] for build in stages.builds)
+
+    assert isinstance(first, MemoryConsolidator) and isinstance(second, MemoryConsolidator)
+    streaks = first.collaborators.degenerate_lock_busy_streaks
+    assert streaks is second.collaborators.degenerate_lock_busy_streaks
+    assert streaks.count(_PROJECT) == 0

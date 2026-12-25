@@ -41,9 +41,12 @@ accounts:
 # The allowance reserve (plans/allowance-reserve-by-account-prd.md, section 6.2;
 # rulings Leo 2026-11-16, amended 2026-11-17). OPERATIONS.md
 # §"The allowance reserve" says how to read and turn it off.
+# Background work is admitted only by role: reconciliation, per Leo's ruling of
+# 2026-12-17 (task 14415); removing it from the list makes it step aside again.
 reserve:
   account: max-h
   weekly_reset_utc: "mon 21:00"
   release_hours: 36
   admit_tiers:
     default: [pinned, critical, high]
+  admit_background_roles: [reconciliation]

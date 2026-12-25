@@ -15,9 +15,17 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from orchestrator import mcp_lifecycle
-from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, ROLES, SIMPLE_TASK
+from orchestrator.agents.roles import (
+    ARCHITECT,
+    DEBUGGER,
+    IMPLEMENTER,
+    LEAF_OWNER,
+    ROLES,
+    SIMPLE_TASK,
+)
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.workflow import compose_invocation_mcp_config
 
 _DECLARATION_TOOLS = frozenset({'declare_not_reproducible', 'declare_withdrawn', 'retire_defect_test'})
@@ -28,7 +36,8 @@ _DEVIATION_ARGS = {
 
 
 async def _seed_plan(artifacts: TaskArtifacts) -> None:
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         await client.call_tool('create_plan', {
             'task_id': '42', 'title': 'X', 'analysis': 'a', 'files': ['x.py'],
         })
@@ -57,7 +66,10 @@ def artifacts(tmp_path: Path) -> TaskArtifacts:
 @pytest.mark.asyncio
 async def test_a_granted_server_lists_and_dispatches_only_its_grant(artifacts):
     await _seed_plan(artifacts)
-    server = plan_tools.create_server(artifacts, granted_tools=frozenset({'mark_step_done'}))
+    server = plan_tools.create_server(
+        artifacts, granted_tools=frozenset({'mark_step_done'}),
+        channels=MarkupChannels.production(),
+    )
 
     assert await _listed(server) == ['mark_step_done']
     async with Client(server) as client:
@@ -71,6 +83,7 @@ async def test_an_unknown_grant_is_dropped_with_a_warning(artifacts, caplog):
     with caplog.at_level(logging.WARNING, logger='orchestrator.mcp.plan_tools'):
         server = plan_tools.create_server(
             artifacts, granted_tools=frozenset({'mark_step_done', 'no_such_tool'}),
+            channels=MarkupChannels.production(),
         )
 
     assert await _listed(server) == ['mark_step_done']
@@ -84,14 +97,16 @@ async def test_an_unknown_grant_is_dropped_with_a_warning(artifacts, caplog):
 
 @pytest.mark.asyncio
 async def test_no_grant_argument_keeps_the_full_surface(artifacts):
-    names = await _listed(plan_tools.create_server(artifacts))
+    names = await _listed(plan_tools.create_server(artifacts, channels=MarkupChannels.production()))
 
     assert {
         'create_plan', 'add_plan_step', 'confirm_plan', 'mark_step_done',
         'record_step_deviation', 'report_missing_plan_file',
     } <= set(names)
     assert await _listed(
-        plan_tools.create_server(artifacts, granted_tools=frozenset(names)),
+        plan_tools.create_server(
+            artifacts, granted_tools=frozenset(names), channels=MarkupChannels.production(),
+        ),
     ) == names
 
 
@@ -171,7 +186,7 @@ def test_the_launcher_always_appends_the_marker_then_sorted_grant_pairs_after_th
     assert granted['args'] == [*plain['args'], '--grant', 'a', '--grant', 'b']
 
 
-_PLAN_TOOLS_ROLES = [ARCHITECT, IMPLEMENTER, DEBUGGER, SIMPLE_TASK]
+_PLAN_TOOLS_ROLES = [ARCHITECT, IMPLEMENTER, DEBUGGER, SIMPLE_TASK, LEAF_OWNER]
 _DEVIATION_RECORDERS = frozenset({IMPLEMENTER.name, DEBUGGER.name})
 
 
@@ -214,6 +229,15 @@ def test_the_plan_tools_family_is_exactly_the_roles_tested_here():
             {'create_plan', 'confirm_plan', 'mark_step_done', 'supersede_design_decision', *_DECLARATION_TOOLS},
             {'record_step_deviation', 'record_premise_correction'}, id='simple_task',
         ),
+        pytest.param(
+            LEAF_OWNER,
+            {
+                'create_plan', 'confirm_plan', 'update_plan_metadata', 'mark_step_done',
+                'mark_step_committed', 'supersede_design_decision', *_DECLARATION_TOOLS,
+            },
+            {'record_step_deviation', 'record_premise_correction', 'report_missing_plan_file'},
+            id='leaf_owner',
+        ),
     ],
 )
 def test_a_roles_grant_names_its_plan_tools_and_withholds_the_rest(role, granted, withheld):
@@ -230,7 +254,8 @@ async def test_a_dispatch_exposes_exactly_its_roles_plan_tools_allowlist(tmp_pat
     artifacts.init('42', 'X', 'desc')
     await _seed_plan(artifacts)
     config = compose_invocation_mcp_config(
-        role, mcp=None, escalation_url=None, cwd=worktree, task_root=artifacts.task_root,
+        role, mcp=None, escalation_url=None, escalation_identity=None,
+        cwd=worktree, task_root=artifacts.task_root,
         strict_mcp_config=False, sandboxed=role.sandboxed,
     )
     assert config is not None

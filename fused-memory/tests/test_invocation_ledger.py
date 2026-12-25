@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.models.invocation_ledger import (
     InvocationLedger,
@@ -27,6 +27,7 @@ class TestLedgerRole:
             'recon_judge',
             'recon_verify',
             'link_adjudicator',
+            'overtaken_claim_adjudicator',
         }
 
     @pytest.mark.parametrize(

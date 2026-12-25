@@ -31,16 +31,17 @@ from _merge_lane_fakes import (
     hangs_until,
     lane_scene_config,
     passes,
+    pinned_batch_size,
     running_lane,
 )
 from _merge_pool_fixtures import PriorityTable
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import (
-    DepthRow,
     GitConfig,
     MergeDeepConfig,
     OrchestratorConfig,
@@ -57,7 +58,6 @@ from orchestrator.merge_lane import (
     enqueue_merge_request,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
@@ -83,9 +83,7 @@ class _Scene:
         self.repo = seed_repo(root / 'repo')
         self.git_ops = GitOps(_GIT, self.repo)
         self.config = lane_scene_config(
-            self.repo, _GIT, merge_deep=MergeDeepConfig(
-                chain_cap=chain_cap, depth_table=[DepthRow(0.0, max(chain_cap, 2))],
-            ),
+            self.repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=chain_cap),
             merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
         )
         self.db_path = root / 'events.db'
@@ -104,6 +102,7 @@ class _Scene:
         return MergeLane(
             self.git_ops, self.queue, event_store=self.store, verifier=verifier,
             task_priority=task_priority, merge_pool=merge_pool,
+            merge_evidence=pinned_batch_size(max(self.config.merge_deep.chain_cap, 1)),
         )
 
     async def request(
@@ -362,7 +361,7 @@ class TestWaitingSetAtThePick:
         assert by_task['wb'] == {
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
-            'reserved': False, 'in_graph': True, 'rank': _RANK['medium'],
+            'reserved': False, 'in_scan': False, 'in_graph': True, 'rank': _RANK['medium'],
         }
         rounding = 0.001
         assert pick_not_before - _FIRST_SUBMITTED - rounding <= waited <= pick_not_after - _FIRST_SUBMITTED + rounding

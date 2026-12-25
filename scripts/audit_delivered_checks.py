@@ -86,40 +86,30 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
+import _checkout as _checkout
+from _exit_table import render_exit_table
+
 # Tier 1 (tasks.db discovery). The flat-sibling import contract the exemplar
 # records applies verbatim: _task_db_scan.py must stay a flat sibling in
 # scripts/, and this script must NEVER be invoked via `python -m` — the CLI
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
+    AuditExit,
+    audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
     format_kv_line,
     run_audit_cli,
     tasks_db_path,
 )
-from shared.tasks_db_readonly import connect_ro
-
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute. An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy of this script running from a worktree would evaluate descriptors using
-# the MAIN checkout's primitive. Same reasoning and same form as
-# scripts/audit_combine_gate_marker_loss.py::_SHARED_SRC. The shared.* imports below MUST
-# stay after this insert.
-# The shared.tasks_db_readonly import ABOVE is sound without it: importing
-# _task_db_scan already ran `import _checkout`, which bound this checkout's
-# shared/src.
-_SHARED_SRC = Path(__file__).resolve().parent.parent / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from shared.capability_manifest import load_capability_manifest  # noqa: E402
-from shared.delivered_check_polarity import (  # noqa: E402
+from shared.capability_manifest import (
+    SIDECAR_SUFFIX,
+    ManifestDiscoveryUnavailable,
+    load_capability_manifest,
+    tracked_sidecar_paths,
+)
+from shared.delivered_check_polarity import (
     GATE_REF,
     CheckOutcome,
     evaluate_grep_at_tree,
@@ -127,7 +117,7 @@ from shared.delivered_check_polarity import (  # noqa: E402
     extract_delivered_checks,
     lint_delivered_checks,
 )
-from shared.delivered_check_scope import (  # noqa: E402
+from shared.delivered_check_scope import (
     STALE_PATH_CODES,
     STALE_PATH_REASONS,
     ScopePath,
@@ -135,8 +125,7 @@ from shared.delivered_check_scope import (  # noqa: E402
     is_literal_scope_path,
     stale_scope_paths,
 )
-
-MANIFEST_SUFFIX = ".capability-manifest.yaml"
+from shared.tasks_db_readonly import connect_ro
 
 #: Statuses at which a producer has stopped promising anything. `done` and
 #: `cancelled` are BOTH terminal but mean opposite things here, which is why
@@ -239,6 +228,10 @@ class AuditCoverage(NamedTuple):
     unevaluable: int
     sidecars_unloadable: int
     scope_paths_unclassified: int = 0
+    #: ``None`` when git listed the tracked sidecars; otherwise the
+    #: ``shared.capability_manifest.ManifestDiscoveryUnavailable`` message, and
+    #: the sidecar half of this audit is absent rather than empty.
+    sidecar_discovery_error: str | None = None
 
 
 #: The lint codes that describe where a descriptor's matches LIE rather than
@@ -575,30 +568,6 @@ def load_task_index(db_path: str) -> TaskIndex:
 # ---------------------------------------------------------------------------
 
 
-def manifest_paths(project_root: str) -> list[Path]:
-    """Every tracked ``*.capability-manifest.yaml`` under *project_root*.
-
-    ``git ls-files``, never ``rglob`` — the same anti-worktree reasoning
-    ``shared/tests/cross_suite_helpers/capability_manifest_corpus.py`` records: ``.worktrees/`` is
-    gitignored and holds thousands of other tasks' checkouts, so an
-    rglob-based sweep would audit unrelated working copies. A non-checkout
-    yields ``[]`` rather than raising: the tasks.db half of the join is still
-    worth reporting.
-    """
-    try:
-        result = subprocess.run(
-            ["git", "-C", project_root, "ls-files", "-z", "--", f"*{MANIFEST_SUFFIX}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
-    return [Path(project_root) / rel for rel in sorted(set(result.stdout.split("\0"))) if rel]
-
-
 def load_manifest_checks(
     project_root: str, statuses: dict[int, tuple[str, str]]
 ) -> tuple[list[DescriptorRow], int]:
@@ -617,16 +586,22 @@ def load_manifest_checks(
     attributed message, and re-reporting it here would misattribute it. It is
     still COUNTED, so the coverage block can say how much of the corpus this
     run could not read.
+
+    The sidecars are the git-TRACKED ones,
+    ``shared.capability_manifest.tracked_sidecar_paths``, never an ``rglob``:
+    ``.worktrees/`` is gitignored and holds other tasks' checkouts. When git
+    cannot list them, that function's ``ManifestDiscoveryUnavailable``
+    propagates, because an unlistable corpus must not read as an empty one;
+    :func:`audit_project` records it in COVERAGE.
     """
     rows: list[DescriptorRow] = []
     unloadable = 0
-    for path in manifest_paths(project_root):
+    for rel in tracked_sidecar_paths(project_root):
         try:
-            doc = load_capability_manifest(path)
+            doc = load_capability_manifest(Path(project_root) / rel)
         except Exception:  # counted, never silent; see docstring
             unloadable += 1
             continue
-        rel = str(path.relative_to(project_root))
         for task in doc.tasks:
             task_id = getattr(task, "task_id", None)
             if task_id is None:
@@ -684,7 +659,7 @@ _TASK_IN_SUBJECT_RE = re.compile(r"task[\s/-]#?(\d+)")
 #: pattern and would be attributed as a superseding task. Excluded for the same
 #: reason the authoring gate carries a `self_referential` code: a descriptor
 #: matching its own declaration is evidence about nothing.
-_SUPERSESSION_EXCLUDE_PATHSPEC = f":(exclude)*{MANIFEST_SUFFIX}"
+_SUPERSESSION_EXCLUDE_PATHSPEC = f":(exclude)*{SIDECAR_SUFFIX}"
 
 
 def _grep_history_argv(row: DescriptorRow, repo_root: str, since: str) -> list[str] | None:
@@ -899,7 +874,14 @@ def audit_project(project_root: str, ref: str = GATE_REF) -> ProjectAudit:
     db = str(tasks_db_path(project_root))
     index = load_task_index(db)
     open_dependents = load_open_dependents(db)
-    manifest_rows, unloadable = load_manifest_checks(project_root, index.statuses)
+    sidecar_discovery_error = None
+    try:
+        manifest_rows, unloadable = load_manifest_checks(project_root, index.statuses)
+    except ManifestDiscoveryUnavailable as exc:
+        # The tasks.db half is still worth auditing; the failure is COVERAGE
+        # and exit 1 (see _is_dirty), never an empty sidecar corpus.
+        manifest_rows, unloadable = [], 0
+        sidecar_discovery_error = str(exc)
 
     polarity_manifest_rows = [r for r in manifest_rows if r.kind in POLARITY_SWEPT_KINDS]
     rows = [
@@ -967,6 +949,7 @@ def audit_project(project_root: str, ref: str = GATE_REF) -> ProjectAudit:
             ),
             sidecars_unloadable=unloadable,
             scope_paths_unclassified=stale.paths_unclassified,
+            sidecar_discovery_error=sidecar_discovery_error,
         ),
     )
 
@@ -1054,7 +1037,9 @@ _COVERAGE_CAVEAT = (
     "  classified against that unrelated task. The reconciliation record is\n"
     "  docs/sidecar-orphan-reconciliation-2026-09-29/investigation.md.\n"
     "  Separately, a scope path the STALE PATHS classifier could not answer\n"
-    "  for is counted, so a git failure never reads as nothing stale."
+    "  for is counted, so a git failure never reads as nothing stale.\n"
+    "  A failed listing of the tracked sidecars is counted too, never read as\n"
+    "  an empty corpus, and makes the run exit 1."
 )
 
 
@@ -1138,14 +1123,16 @@ def _coverage_details(audit: ProjectAudit) -> list[str]:
     A bare count tells an operator that coverage is incomplete but not where to
     look, which is a half-measure the shared block's own docstring calls out.
     """
-    details = []
-    for finding in audit.findings:
-        if finding.disposition == DISPOSITION_NO_TASK:
-            details.append(
-                f"no task row for task_id={finding.row.task_id} "
-                f"(capability {finding.row.name!r} in {finding.row.manifest})"
-            )
-    return sorted(details)
+    no_task = sorted(
+        f"no task row for task_id={finding.row.task_id} "
+        f"(capability {finding.row.name!r} in {finding.row.manifest})"
+        for finding in audit.findings
+        if finding.disposition == DISPOSITION_NO_TASK
+    )
+    error = audit.coverage.sidecar_discovery_error
+    if error is None:
+        return no_task
+    return [f"tracked sidecars could not be listed: {error}", *no_task]
 
 
 def format_report(audits: list[ProjectAudit]) -> str:
@@ -1176,6 +1163,8 @@ def format_report(audits: list[ProjectAudit]) -> str:
                 ("sidecars that would not load", audit.coverage.sidecars_unloadable),
                 ("scope paths git could not classify",
                  audit.coverage.scope_paths_unclassified),
+                ("sidecar discovery failed",
+                 "no" if audit.coverage.sidecar_discovery_error is None else "yes"),
             ),
             _coverage_details(audit),
         ))
@@ -1253,20 +1242,15 @@ def format_json(audits: list[ProjectAudit]) -> str:
 # CLI
 # ---------------------------------------------------------------------------
 
-# ALIASES, never re-spellings. The returns live in _task_db_scan.run_audit_cli,
-# so a local `EXIT_OK = 0` could drift from what actually gets returned while
-# the epilog below kept promising 0 — exactly the drift
-# test_exit_constants_alias_the_shared_tier_3_codes exists to catch, here and
-# in audit_combine_gate_marker_loss.py.
-EXIT_OK = AUDIT_EXIT_OK                        # audited; no ACTIONABLE defect
-EXIT_DEFECTS = AUDIT_EXIT_FINDINGS             # a broken, vacuous-live-gate or
-                                               # unwired-live-gate descriptor,
-                                               # or an actionable stale path,
-                                               # was found
-EXIT_NO_ROOT = AUDIT_EXIT_NO_ROOT              # no project root resolved to a
-                                               # readable tasks.db
-EXIT_NOTHING_AUDITED = AUDIT_EXIT_NOTHING_AUDITED  # roots resolved but EVERY
-                                                   # one failed to audit
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok="audited, no ACTIONABLE defect",
+    findings=(
+        "at least one actionable defect (broken, a vacuous live gate, an "
+        "unwired live gate, or a stale path on a live producer or on a done "
+        "one with open dependents), or the tracked sidecars could not be listed"
+    ),
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1285,12 +1269,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "Remediation is a separate, individually-reviewed follow-up."
         ),
         epilog=(
-            "exit codes: 0 = audited, no ACTIONABLE defect; 1 = at least one "
-            "actionable defect (broken, a vacuous live gate, an unwired live "
-            "gate, or a stale path on a live producer or on a done one with "
-            "open dependents); 2 = no project root resolved to a readable tasks.db; "
-            "3 = roots resolved but every one failed to audit, so NOTHING was "
-            "swept (never treat 3 as a clean run). Superseded, unevaluable, "
+            f"{render_exit_table(EXIT_MEANINGS)} Superseded, unevaluable, "
             "delivered, inert and stamped forward-looking rows, and report-only "
             "stale paths, are reported in full but never affect the exit code."
         ),
@@ -1346,20 +1325,24 @@ def _is_dirty(audits: list[ProjectAudit]) -> bool:
 
     An ACTIONABLE stale path (:func:`stale_path_is_actionable`) also exits 1;
     a report-only one, which holds nobody, does not.
+
+    A failed listing of the tracked sidecars (``sidecar_discovery_error``)
+    exits 1 as well, unlike ``unevaluable``: an unlistable sidecar corpus and
+    an empty one would otherwise produce the same clean report, so a
+    non-checkout root would read as a sweep that found nothing.
     """
-    return any(
-        f.disposition in DEFECT_DISPOSITIONS for a in audits for f in a.findings
-    ) or any(f.actionable for a in audits for f in a.stale_paths)
+    return (
+        any(f.disposition in DEFECT_DISPOSITIONS for a in audits for f in a.findings)
+        or any(f.actionable for a in audits for f in a.stale_paths)
+        or any(a.coverage.sidecar_discovery_error is not None for a in audits)
+    )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
-    Exit codes: 0 = audited, no actionable defect; 1 = at least one
-    ``broken``, ``vacuous_live_gate`` or ``unwired_live_gate`` descriptor, or
-    an actionable stale path; 2 = no project root resolved to a readable tasks.db; 3 = roots resolved
-    but every one failed to audit, so NOTHING was swept (never treat 3 as a
-    clean run).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help).
 
     A thin delegation to :func:`_task_db_scan.run_audit_cli` (Tier 3), shared
     with audit_combine_gate_marker_loss.py and audit_wiped_metadata_files.py.

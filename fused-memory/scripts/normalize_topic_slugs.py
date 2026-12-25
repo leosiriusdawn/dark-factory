@@ -62,6 +62,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from shared.mcp_session import McpToolSession
+
 from fused_memory.backends.mem0_client import (
     DEFAULT_SCROLL_MAX_PAGES,
     Mem0Backend,
@@ -99,6 +101,10 @@ if TYPE_CHECKING:
 # guarded script (and what the tests filter ``caplog`` on).
 logger = logging.getLogger('normalize_topic_slugs')
 
+DEFAULT_SERVER = 'http://127.0.0.1:8002'
+#: clientInfo.name sent at handshake; fused-memory files the gate patches under it.
+CLIENT_NAME = 'normalize-topic-slugs'
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CENSUS_SCRIPT_PATH = (
     _REPO_ROOT / 'fused-memory' / 'scripts' / 'census_memory_metadata.py'
@@ -117,8 +123,6 @@ __all__ = [
     'DEFAULT_MD_OUT',
     'DEFAULT_PROJECTS',
     'GateCensusIncomplete',
-    'load_mcp_client_class',
-    'load_mcp_client_module',
     'open_live_stores',
     'open_mcp_client',
     'DEFAULT_PAGE_SIZE',
@@ -405,31 +409,6 @@ async def enumerate_topic_bearing(
         'skips': skips,
         'complete': all(cell['complete'] for cell in coverage.values()),
     }
-
-
-def load_mcp_client_class() -> type:
-    """Reuse ``FusedMemoryClient`` from ``strip_leaked_control_keys.py``.
-
-    Loaded lazily and by path, exactly as
-    ``migrate_task_metadata_to_x_namespace._load_sibling_client`` does — that
-    script established this route for task-metadata writes, and there is ONE
-    JSON-RPC handshake in this repo (INV-5).  A second protocol client here
-    would be a second thing to keep in step with the server.
-
-    Lazy so the pure planner, the pairing and the CLI parser stay importable
-    with no HTTP dependency, and so the behavioural tests can inject a double
-    in its place.
-    """
-    return load_mcp_client_module().FusedMemoryClient
-
-
-def load_mcp_client_module() -> Any:
-    """The by-path-loaded ``strip_leaked_control_keys`` module itself.
-
-    Exposed so :func:`open_mcp_client` reads that module's ``DEFAULT_SERVER``
-    beside its client class, rather than restating the URL a third time.
-    """
-    return load_script(Path(__file__).parent / 'strip_leaked_control_keys.py', 'strip_leaked_control_keys')
 
 
 # ---------------------------------------------------------------------------
@@ -1151,7 +1130,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--server-url', default=None,
         help='Fused-memory MCP server URL for the gate census and the gate '
-             'patches (default: the JSON-RPC client module\'s DEFAULT_SERVER).',
+             f'patches (default: {DEFAULT_SERVER}).',
     )
     parser.add_argument(
         '--json-out', dest='json_out', default=DEFAULT_JSON_OUT,
@@ -1182,15 +1161,13 @@ async def open_live_stores():
         yield stores
 
 
-def open_mcp_client(server_url: str | None) -> Any:
-    """The production task-store client, at *server_url* or the default.
+def open_mcp_client(server_url: str | None) -> McpToolSession:
+    """The production task-store client, at *server_url* or :data:`DEFAULT_SERVER`.
 
-    ``FusedMemoryClient`` is itself an async context manager whose
+    The shared MCP session is itself an async context manager whose
     ``__aenter__`` performs the initialize handshake, so it is returned as-is.
-    The default URL is the loaded client module's own ``DEFAULT_SERVER``.
     """
-    url = load_mcp_client_module().DEFAULT_SERVER if server_url is None else server_url
-    return load_mcp_client_class()(url)
+    return McpToolSession(DEFAULT_SERVER if server_url is None else server_url, client_name=CLIENT_NAME)
 
 
 async def run_live(args, *, open_stores, open_client) -> dict:

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from shared.cli_invoke import SubprocessResult
+from shared.cli_result import SubprocessResult
 
 from orchestrator.agents.invoke import invoke_agent
 

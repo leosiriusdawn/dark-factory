@@ -17,12 +17,14 @@ from _harness_store_paths import point_harness_stores_at
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
+    give_lane_timing_inputs,
     make_placeholder_future,
     pydantic_spec,
     wait_responsive,
 )
 from escalation.models import BORN_AT_L2_SEVERITIES
 
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
@@ -1933,6 +1935,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         config.max_concurrent_tasks = 2
         config.project_root = tmp_path
         point_harness_stores_at(config, tmp_path)
+        give_lane_timing_inputs(config)
         config.git = GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
@@ -1953,6 +1956,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \
@@ -1963,7 +1968,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         fake_eq = MagicMock()
         h._escalation_queue = fake_eq
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()):
@@ -1992,6 +1997,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         config.max_concurrent_tasks = 2
         config.project_root = tmp_path
         point_harness_stores_at(config, tmp_path)
+        give_lane_timing_inputs(config)
         config.git = GitConfig(
             main_branch='main', branch_prefix='task/', remote='origin',
             worktree_dir='.worktrees',
@@ -2012,6 +2018,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \
@@ -2021,7 +2029,7 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # _escalation_queue is None by default (set in Harness.__init__)
         assert h._escalation_queue is None
 
-        with patch('orchestrator.merge_lane.worker.SpeculativeMergeWorker') as mock_smw_cls, \
+        with patch('orchestrator.harness.SpeculativeMergeWorker') as mock_smw_cls, \
              patch.object(h, '_build_service_restart_coordinator',
                           return_value=MagicMock()), \
              patch('asyncio.create_task', return_value=MagicMock()):
