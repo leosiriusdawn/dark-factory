@@ -23,6 +23,7 @@ module-level ``_run`` (git rev-parse) is controlled by monkeypatching
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from _stacked_repo import add_worktree, commit_files, make_repo, rev_parse
+from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import ConflictProbe, GitOps, TrainMembership
@@ -176,6 +179,25 @@ class TestStampClearHelpers:
         assert meta['retry_ledger'] == {'x': 1}
         # In-memory task metadata mirrors the persisted stamp.
         assert f.wf.task['metadata']['merge_retry_pending'] == mrp
+
+    @pytest.mark.asyncio
+    async def test_stamp_then_clear_on_a_task_carrying_defect_records(self, monkeypatch):
+        """Stamp and clear land on a task carrying the write-authority records, leaving them as stored."""
+        f = _make(metadata=metadata_with_write_authority_records())
+        backend = FakeMetadataBackend()
+        wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+        before = copy.deepcopy(backend.blob)
+        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+
+        await f.wf._stamp_merge_retry_pending()
+
+        assert backend.blob['merge_retry_pending']['branch_head'] == 'HEAD-SHA'
+
+        await f.wf._clear_merge_retry_pending()
+
+        assert 'merge_retry_pending' not in backend.blob
+        assert backend.update_task_calls[-1]['metadata_mode'] == 'replace'
+        assert backend.blob == before
 
     @pytest.mark.asyncio
     async def test_stamp_is_best_effort_and_does_not_raise_on_persist_failure(

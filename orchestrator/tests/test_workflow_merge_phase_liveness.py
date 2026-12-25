@@ -32,6 +32,7 @@ import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from _scope_reconcile_persist import persist_files_backend_only
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from _write_authority_floor import metadata_with_write_authority_records
 from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
@@ -557,6 +558,24 @@ class TestClearHelper:
         f.scheduler.get_task.assert_not_awaited()
         # Metadata is left untouched.
         assert f.wf.task['metadata'] == {'retry_ledger': {'x': 1}}
+
+    @pytest.mark.asyncio
+    async def test_stamp_then_clear_on_a_task_carrying_defect_records(self):
+        """The replace-mode clear carries the write-authority records exactly as read."""
+        f = _make(metadata=metadata_with_write_authority_records())
+        backend = FakeMetadataBackend()
+        wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+        before = copy.deepcopy(backend.blob)
+
+        await f.wf._stamp_merge_phase_entered()
+
+        assert backend.blob['merge_phase_liveness']['entered_at']
+
+        await f.wf._clear_merge_phase_entered()
+
+        assert 'merge_phase_liveness' not in backend.blob
+        assert backend.update_task_calls[-1]['metadata_mode'] == 'replace'
+        assert backend.blob == before
 
 
 # ---------------------------------------------------------------------------
