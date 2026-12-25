@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
+from _poll_responsive import poll_responsive
 from _workflow_helpers import (
     GIT_REPO_SEED,
     FakeBriefing,
@@ -137,14 +138,6 @@ class _Scene:
         return self.queue.get_by_task(TASK_ID, status='pending', level=0)
 
 
-async def _until(predicate, *, timeout: float = BOUND) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError('condition not reached in time')
-        await asyncio.sleep(0.01)
-
-
 async def test_a_5xx_block_files_its_l0_and_defers_the_steward_until_close(tmp_path: Path) -> None:
     scene = _Scene(tmp_path)
     workflow = await scene.workflow(api_health=scene.policy)
@@ -152,7 +145,7 @@ async def test_a_5xx_block_files_its_l0_and_defers_the_steward_until_close(tmp_p
 
     mark = asyncio.create_task(workflow._mark_blocked(REASON, api_error_status=529))
     try:
-        await _until(lambda: bool(scene.pending_l0s()))
+        await poll_responsive(scene.pending_l0s, label='the 5xx block files its L0')
         for _ in range(20):
             await asyncio.sleep(0)
         assert scene.steward_cls.instances == [], 'the steward must wait for the gate'

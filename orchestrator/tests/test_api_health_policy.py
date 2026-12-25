@@ -11,6 +11,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _orch_helpers import wait_responsive
 from escalation.models import Escalation
 from shared.api_health import ApiHealthGate, ApiHealthReporter, Closed, Open, Probing
 from shared.invocation_outcome import OK, ServerError
@@ -229,7 +230,7 @@ class TestWaitUntilStewardAllowed:
         assert not waiter.done(), 'Probing is still degraded'
 
         await _ok(policy)
-        await asyncio.wait_for(waiter, timeout=5)
+        await wait_responsive(waiter, label='two probes close the gate and release the steward')
 
     async def test_stays_pending_while_the_gate_stays_degraded(self) -> None:
         policy, _gate, _config, _wall = _policy()
@@ -250,12 +251,16 @@ class TestWaitUntilStewardAllowed:
         policy, _gate, _config, wall = _policy(max_open_before_l2_hours=2.0)
         await _storm(policy)
         wall.advance(hours=3)
-        await asyncio.wait_for(policy.wait_until_steward_allowed(529), timeout=5)
+        await wait_responsive(
+            policy.wait_until_steward_allowed(529), label='the escape releases the steward at once',
+        )
 
     async def test_returns_immediately_for_a_non_5xx_block(self) -> None:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
-        await asyncio.wait_for(policy.wait_until_steward_allowed(None), timeout=5)
+        await wait_responsive(
+            policy.wait_until_steward_allowed(None), label='a non-5xx block releases the steward at once',
+        )
 
     async def test_a_disable_with_no_traffic_is_seen_within_the_recheck_bound(self) -> None:
         policy, _gate, config, _wall = _policy()
@@ -266,7 +271,7 @@ class TestWaitUntilStewardAllowed:
         await _yield()
         assert not waiter.done()
         config.set(enabled=False)
-        await asyncio.wait_for(waiter, timeout=5)
+        await wait_responsive(waiter, label='a disable is seen within the recheck bound')
 
 
 class TestWatcherRotationDeferral:

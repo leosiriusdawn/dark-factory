@@ -40,13 +40,14 @@ from _api_outage_sim import (
     stub_verify_passing,
 )
 from _park_test_helpers import make_task
+from _poll_responsive import poll_responsive
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from escalation.actionable_l1 import actionable_l1s
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open, Probing
-from test_workflow_api_steward_deferral import BOUND, REASON, _Scene, _until
+from test_workflow_api_steward_deferral import BOUND, REASON, _Scene
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
@@ -228,7 +229,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
     workflow = await scene.workflow(api_health=policy)
     mark = asyncio.create_task(workflow._mark_blocked(REASON, api_error_status=529))
     try:
-        await _until(lambda: bool(scene.pending_l0s()))
+        await poll_responsive(scene.pending_l0s, label='the 5xx block files its L0')
         for _ in range(20):
             await asyncio.sleep(0)
         assert scene.steward_cls.instances == [], 'the steward must wait for the gate'
