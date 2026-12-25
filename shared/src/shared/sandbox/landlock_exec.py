@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import os
 import shutil
 import sys
@@ -208,18 +209,20 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     return ns, inner
 
 
-def _command_not_found_message(command: str) -> str:
+def _exec_enoent_message(command: str) -> str:
     """Explain an ``os.execvp`` FileNotFoundError by what execvp searched."""
-    if os.path.dirname(command):
-        return f'landlock_exec: inner command not found: {command} (no such file)'
     searched = os.pathsep.join(os.get_exec_path())
-    found = shutil.which(command, path=searched)
-    if found is not None:
+    is_path = bool(os.path.dirname(command))
+    found = command if is_path else shutil.which(command, path=searched)
+    if found is not None and os.path.exists(found):
         return (
             f'landlock_exec: inner command {command} resolved to {found}, but exec '
-            'failed with ENOENT: its interpreter (shebang) or dynamic loader is missing'
+            f'failed with ENOENT ({os.strerror(errno.ENOENT)}): its interpreter '
+            '(shebang) or dynamic loader is missing'
         )
     prefix = f'landlock_exec: inner command not found: {command}'
+    if is_path:
+        return f'{prefix} (no such file)'
     if 'PATH' not in os.environ:
         return f'{prefix} (PATH is unset; searched the default {searched})'
     return f'{prefix} (searched PATH={searched})'
@@ -279,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         os.execvp(inner[0], inner)
     except FileNotFoundError:
-        print(_command_not_found_message(inner[0]), file=sys.stderr)
+        print(_exec_enoent_message(inner[0]), file=sys.stderr)
         return 127
 
 
