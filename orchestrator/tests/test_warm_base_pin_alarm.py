@@ -138,3 +138,46 @@ async def test_a_queue_that_cannot_file_never_raises(tmp_path: Path) -> None:
     alarm = WarmBasePinAlarm(queue)
     assert [await alarm.observe(_FAILED, f'c{i}') for i in range(N + 1)] == [None] * (N + 1)
     assert _alarms(queue) == []
+
+
+@pytest.mark.defect('explore:20261225T001923:1')
+async def test_a_successful_pin_resolves_the_pending_l1(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    alarm = WarmBasePinAlarm(queue)
+    for i in range(N):
+        await alarm.observe(_FAILED, f'c{i}')
+    [record] = _alarms(queue)
+    assert await alarm.observe(_PINNED, 'c-ok') is None
+    assert _alarms(queue) == []
+    assert queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='resolved', level=1)[0].id == record.id
+
+
+async def test_a_record_left_by_another_process_is_resolved_by_the_first_success(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    predecessor = WarmBasePinAlarm(queue)
+    for i in range(N):
+        await predecessor.observe(_FAILED, f'c{i}')
+    assert len(_alarms(queue)) == 1
+    successor = WarmBasePinAlarm(queue)
+    await successor.observe(_PINNED, 'c-ok')
+    assert _alarms(queue) == []
+
+
+async def test_a_success_with_nothing_pending_files_nothing(tmp_path: Path) -> None:
+    queue = _queue(tmp_path)
+    alarm = WarmBasePinAlarm(queue)
+    assert await alarm.observe(_PINNED, 'c1') is None
+    assert queue.get_pending() == []
+    assert await WarmBasePinAlarm(None).observe(_PINNED, 'c1') is None
+
+
+async def test_a_queue_that_cannot_be_read_never_raises_at_a_success(tmp_path: Path) -> None:
+    class _Unreadable(EscalationQueue):
+        def get_by_task(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+            raise RuntimeError('queue unavailable')
+
+        def get_pending(self, *_args: Any, **_kwargs: Any) -> NoReturn:
+            raise RuntimeError('queue unavailable')
+
+    alarm = WarmBasePinAlarm(_Unreadable(tmp_path / 'esc'))
+    assert await alarm.observe(_PINNED, 'c1') is None

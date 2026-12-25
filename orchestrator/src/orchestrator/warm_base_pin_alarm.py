@@ -11,6 +11,7 @@ check's local leg.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Final
 
@@ -25,6 +26,8 @@ from escalation.filing import (
 from escalation.models import Sentinel
 
 from orchestrator import warm_base_promote
+from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
+from orchestrator.sentinel_l1 import resolve_sentinel_l1
 from orchestrator.streaks import StreakCounter
 from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF, PromoteDecision, PromoteReason
 
@@ -40,13 +43,14 @@ _POLICY = FilingPolicy.refresh_open(level=1)
 _SUGGESTED_ACTION: Final = (
     f"Look for a stale '{MERGE_VERIFY_BUILT_AT_REF}.lock' in the project's git dir: "
     f'`git rev-parse --git-path {MERGE_VERIFY_BUILT_AT_REF}.lock`, run in the project root, '
-    'prints its path. A crashed git leaves it behind. Remove it once no git process holds it, '
-    'then resolve this escalation.'
+    'prints its path. A crashed git leaves it behind. Remove it once no git process holds it; '
+    'this escalation resolves itself at the next successful pin.'
 )
+_RESOLUTION: Final = 'Warm-base pin succeeded again; its failure streak is over.'
 
 
 class WarmBasePinAlarm:
-    """Counts consecutive failed pins; once they persist, files or refreshes one L1, and never raises."""
+    """Counts consecutive failed pins; once they persist, files or refreshes one L1; resolves it at the next pin; never raises."""
 
     CONSECUTIVE_FAILURES_TO_ESCALATE = 2
 
@@ -60,11 +64,21 @@ class WarmBasePinAlarm:
             return None
         if decision.reason is not PromoteReason.PIN_FAILED:
             self._failures.clear(None)
+            await self._resolve_open()
             return None
         count = self._failures.bump(None)
         if count < self.CONSECUTIVE_FAILURES_TO_ESCALATE:
             return None
         return await self._escalate(count, built_commit)
+
+    async def _resolve_open(self) -> None:
+        """Resolve the L1 and its watcher wrappers, including a record a predecessor process left open."""
+        if self._filer is None:
+            return
+        try:
+            await asyncio.to_thread(_resolve_sentinel_records, self._filer.queue)
+        except Exception:
+            logger.warning('warm-base pin succeeded: resolving its L1 escalation failed', exc_info=True)
 
     async def _escalate(self, consecutive: int, built_commit: str | None) -> FilingOutcome | None:
         if self._filer is None:
@@ -79,6 +93,14 @@ class WarmBasePinAlarm:
             return None
         logger.warning('warm-base pin failed %d consecutive times: escalation %r', consecutive, outcome)
         return outcome
+
+
+def _resolve_sentinel_records(queue: EscalationQueue) -> None:
+    resolve_sentinel_l1(queue, WARM_BASE_PIN_FAILED_SENTINEL, _RESOLUTION, agent_role=_AGENT_ROLE)
+    discharge_sentinel_wrappers(
+        queue, queue.get_pending(),
+        alarm_role=_AGENT_ROLE, sentinel=WARM_BASE_PIN_FAILED_SENTINEL, resolution=_RESOLUTION,
+    )
 
 
 def _draft(consecutive: int, built_commit: str | None) -> EscalationDraft:
@@ -110,6 +132,6 @@ def _detail(consecutive: int, built_commit: str | None) -> str:
         'nothing stale is promoted',
         f"git's reason: each failed pin logs git's rc and stderr as a WARNING on the "
         f'{warm_base_promote.logger.name} logger',
-        'this record is refreshed in place on each later failure; a resolved record '
-        'is refiled while pins keep failing',
+        'this record is refreshed in place on each later failure and resolves itself at '
+        'the next successful pin; a resolved record is refiled while pins keep failing',
     ))
