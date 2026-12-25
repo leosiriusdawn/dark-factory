@@ -8426,14 +8426,22 @@ class TaskWorkflow:
         log_context: str,
         require_fresh: bool = False,
     ) -> dict:
-        """Read-modify-write helper: merge in-memory metadata with the backend's.
+        """The in-memory metadata overlaid with the backend's current blob.
 
         Fetches the backend's current task metadata and overlays it onto
         ``in_memory_metadata`` so that keys added after ``self.task`` was loaded
-        (e.g. ``memory_hints`` re-attached by Stage-2 reconciliation) survive the
-        next write.  Backend keys win on collision, which is the correct policy: a
+        (e.g. ``memory_hints`` re-attached by Stage-2 reconciliation) are not
+        lost.  Backend keys win on collision, which is the correct policy: a
         backend-side addition represents an external write that must not be
         discarded.
+
+        The result is the in-memory mirror (``self.task['metadata']``), and the
+        payload of a ``metadata_mode='replace'`` write, which must carry the
+        write-authority keys exactly as read.  It is never a merge payload: a
+        merge-mode writer sends only the keys it owns, because update_task
+        refuses some write-authority keys whenever they are carried, even
+        unchanged.  The contract is "Write-authority keys" in
+        ``fused-memory/src/fused_memory/server/agent_tool_descriptions.py``.
 
         If ``get_task`` fails, logs a warning containing ``log_context`` and falls
         back to ``in_memory_metadata`` alone.  Mirrors the boundary-normalisation
@@ -8457,11 +8465,12 @@ class TaskWorkflow:
                 rather than merely failing to update them.  Such a caller is
                 expected to catch and skip its write — no write is strictly safer
                 than an unverified whole-blob one.  Defaults to False, which
-                keeps the additive/merge-mode callers' best-effort behaviour
-                (their fallback is bounded to the keys actually supplied).
+                keeps the merge-mode callers' best-effort behaviour: their
+                payload is only the keys they own, so the fallback costs only
+                the mirror's freshness.
 
         Returns:
-            A new dict ready for counter-field assignment and persist.
+            A new dict: the refreshed in-memory mirror, or a replace payload.
 
         Raises:
             Exception: Only when ``require_fresh`` is True — the underlying
@@ -8733,17 +8742,16 @@ class TaskWorkflow:
             self.config.max_consecutive_infra_resumes,
         )
 
-        # Read-modify-write: see _merge_fresh_metadata for the merge policy.
-        new_metadata = await self._merge_fresh_metadata(
+        # The fresh read refreshes the mirror; the write carries only the
+        # ledger this site owns (see _merge_fresh_metadata).
+        fresh = await self._merge_fresh_metadata(
             metadata, log_context='infra-resume thrash counter',
         )
-        # In-memory ledger intentionally wins over any backend retry_ledger;
-        # the backend overlay above is only for non-counter keys (e.g. memory_hints).
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**fresh, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(

@@ -75,7 +75,6 @@ def _make(
     *,
     task_id: str = '99',
     metadata: dict | None = None,
-    backend_metadata: dict | None = None,
     iteration_log: list[IterationEntry] | None = None,
     resolved_l0s: list[Escalation] | None = None,
     update_task_raises: bool = False,
@@ -105,9 +104,6 @@ def _make(
     else:
         update_task = AsyncMock(return_value=True)
 
-    # backend_metadata: what get_task returns (defaults to metadata if not set).
-    _backend_md = backend_metadata if backend_metadata is not None else (metadata or {})
-
     scheduler = MagicMock()
     scheduler.update_task = update_task
     scheduler.set_task_status = AsyncMock()
@@ -115,7 +111,7 @@ def _make(
     if get_task_raises:
         scheduler.get_task = AsyncMock(side_effect=RuntimeError('mcp down'))
     else:
-        scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': _backend_md})
+        scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='SHA-A')
@@ -453,41 +449,31 @@ async def test_persists_memory_hints_from_fresh_backend_metadata():
     """memory_hints added by Stage-2 reconciliation after load survive the write.
 
     The in-memory copy (self.task['metadata']) does NOT have memory_hints;
-    the backend's current metadata (scheduler.get_task) DOES.  After
-    _check_infra_resume_thrash the persisted dict must contain BOTH the
-    incremented counter AND memory_hints from the fresh backend read.
+    the backend's current metadata DOES.  After _check_infra_resume_thrash the
+    backend holds BOTH the incremented counter AND its memory_hints, and the
+    in-memory mirror has picked the hints up from the fresh read.
     """
-    in_memory_md = {
-        'retry_ledger': {
-            'consecutive_infra_resume_failures': 1,
-            'last_infra_resume_iteration_count': 5,
-        },
-    }
-    backend_md = {
-        'retry_ledger': {
-            'consecutive_infra_resume_failures': 1,
-            'last_infra_resume_iteration_count': 5,
-        },
-        'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-    }
+    hints = {'entities': ['E1'], 'queries': ['q1']}
     f = _make(
-        metadata=in_memory_md,
-        backend_metadata=backend_md,
+        metadata={
+            'retry_ledger': {
+                'consecutive_infra_resume_failures': 1,
+                'last_infra_resume_iteration_count': 5,
+            },
+        },
         iteration_log=work_entries(5),  # unchanged → infra_issue increments
         resolved_l0s=[_esc(category='infra_issue')],
     )
+    backend = FakeMetadataBackend({'memory_hints': hints})
+    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
 
     outcome = await f.wf._check_infra_resume_thrash()
 
     # Below threshold (2 < 3) → fall through.
     assert outcome is None
-    md = _persisted_metadata(f.update_task)
-    assert md['retry_ledger']['consecutive_infra_resume_failures'] == 2, (
-        f'Counter must have incremented to 2; got {md}'
-    )
-    assert md.get('memory_hints') == {'entities': ['E1'], 'queries': ['q1']}, (
-        f'memory_hints from backend read must survive the write; got {md}'
-    )
+    assert backend.blob['retry_ledger']['consecutive_infra_resume_failures'] == 2
+    assert backend.blob['memory_hints'] == hints
+    assert f.wf.task['metadata']['memory_hints'] == hints
 
 
 @pytest.mark.asyncio
@@ -520,13 +506,12 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
     # update_task must still be called once — persistence happens on the fallback path.
     f.update_task.assert_awaited_once()
     md = _persisted_metadata(f.update_task)
+    assert list(md) == ['retry_ledger']
     assert md['retry_ledger']['consecutive_infra_resume_failures'] == 1, (
         f'Counter must advance on fallback path; got {md}'
     )
-    # In-memory memory_hints survive because we fell back to the in-memory copy.
-    assert md.get('memory_hints') == {'entities': ['E1']}, (
-        f'In-memory memory_hints must survive on fallback path; got {md}'
-    )
+    # The mirror keeps the in-memory memory_hints: the read fell back to them.
+    assert f.wf.task['metadata']['memory_hints'] == {'entities': ['E1']}
     # A WARNING with the specific refresh-failure message must be logged.
     warning_texts = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any(
