@@ -21,6 +21,7 @@ from _api_outage_phase3_harness import StormLedger, run_full_storm
 from escalation.categories import EscalationCategory
 
 from orchestrator.agents.roles import reviewers_for
+from orchestrator.api_health_policy import is_api_attributed
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -38,6 +39,7 @@ async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
     _assert_row_11_record(ledger)
     _assert_row_11_throttle(ledger)
     _assert_row_11_steward(ledger)
+    _assert_row_11_watcher(ledger)
     _assert_row_12_park_stop_never_trips(ledger)
     _assert_no_per_task_l1_storm(ledger)
     _assert_recovery(ledger)
@@ -162,6 +164,44 @@ def _assert_row_11_steward(ledger: StormLedger) -> None:
         f'row 11: the 5xx block ends REQUEUED 529, got {(report.outcome, report.api_error_status)}'
     )
     assert ledger.final_status[steward_member] == 'done', 'row 11: the 5xx member did not finish done'
+
+
+def _assert_row_11_watcher(ledger: StormLedger) -> None:
+    seeded_id = ledger.seeded_l1_id
+    assert seeded_id is not None, 'premise: the scenario seeds an API-attributed L1'
+    for when, seeded in (('start', ledger.seeded_l1_at_start), ('end', ledger.seeded_l1_at_end)):
+        assert seeded is not None and seeded.id == seeded_id, f'premise: no seeded L1 at the {when}'
+        assert (seeded.status, seeded.level) == ('pending', 1), (
+            f'premise: the seeded L1 is a pending L1 at the {when}, got {(seeded.status, seeded.level)}'
+        )
+        assert is_api_attributed(seeded), f'premise: the seeded L1 is API-attributed at the {when}'
+    passes = {p.label: p for p in ledger.watcher_passes}
+    assert sorted(passes) == ['degraded', 'restored'], f'row 11: watcher passes {sorted(passes)}'
+
+    degraded = passes['degraded']
+    assert degraded.gate_degraded_at_start, 'row 11: the degraded watcher pass found the gate Closed'
+    assert ledger.cast.steward in degraded.deferring_at_start, (
+        'row 11: the degraded watcher pass ran with no steward deferring'
+    )
+    [api_degraded] = ledger.api_degraded
+    assert degraded.actionable_l1_ids == frozenset({seeded_id, api_degraded.id}), (
+        f'row 11: the outage\'s own L1s are the only actionable ones, got {sorted(degraded.actionable_l1_ids)}'
+    )
+    assert degraded.watcher_calls == (), (
+        f'row 11: the degraded rotation launched {len(degraded.watcher_calls)} watcher invocations'
+    )
+    assert degraded.sleeps == (ledger.config.watcher_empty_queue_poll_secs,), (
+        f'row 11: the deferred rotation sleeps one poll, slept {degraded.sleeps}'
+    )
+
+    restored = passes['restored']
+    assert not restored.gate_degraded_at_start, 'row 11: the restored watcher pass found the gate degraded'
+    assert [(c.provider_up, c.success) for c in restored.watcher_calls] == [(True, True)], (
+        f'row 11: the restored rotation makes one healthy watcher invocation, got {restored.watcher_calls}'
+    )
+    assert not restored.gate_degraded_at_end, 'row 11: the gate reopened after the restored rotation'
+    watcher_errors = [row for row in ledger.api_errors if row.role == 'escalation-watcher-auto']
+    assert not watcher_errors, f'row 11: the watcher reported 5xx: {watcher_errors}'
 
 
 def _assert_row_12_park_stop_never_trips(ledger: StormLedger) -> None:
