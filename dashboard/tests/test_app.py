@@ -1072,9 +1072,9 @@ def test_costs_returns_full_costs_block(client):
 
 
 def test_costs_route_threads_shared_now_to_all_aggregates(client):
-    """api_costs must capture one `now` and pass the SAME now to all seven
+    """api_costs must capture one `now` and pass the SAME now to all eight
     route aggregates (task 2534 step-13 added aggregate_model_role_rollup as
-    the seventh). Asserted via call-site kwargs (mirrors
+    the seventh, task 3328 read_api_error_series as the eighth). Asserted via call-site kwargs (mirrors
     test_merge_queue_uses_24h_recent_window) because the test fixture
     carries no per-project DBs, so a shared reference timestamp is not
     observable in the JSON payload. Closes the per-DB clock-skew race at
@@ -1090,6 +1090,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
     )
     mocks = {name: AsyncMock(return_value={}) for name in mock_names}
     mocks['aggregate_account_events'] = AsyncMock(return_value=[])
+    mocks['read_api_error_series'] = AsyncMock(return_value=None)
 
     with (
         patch('dashboard.api.costs.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
@@ -1102,6 +1103,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
             'dashboard.api.costs.aggregate_model_role_rollup',
             new=mocks['aggregate_model_role_rollup'],
         ),
+        patch('dashboard.api.costs.read_api_error_series', new=mocks['read_api_error_series']),
     ):
         resp = client.get('/api/v2/dashboard/costs?window=7d')
 
@@ -1117,7 +1119,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
         nows.append(now)
 
     assert all(n == nows[0] for n in nows), (
-        f"expected all seven aggregates to share one reference now, got {nows!r}"
+        f"expected all eight aggregates to share one reference now, got {nows!r}"
     )
 
 
@@ -1183,6 +1185,75 @@ def curator_ledger_row(client):
         ledger.with_name(ledger.name + suffix).unlink(missing_ok=True)
     if made_dir:
         ledger.parent.rmdir()
+
+
+_STORM_SIZE = 8
+
+
+@pytest.fixture()
+def api_error_storm(client):
+    """A 5xx storm the real ApiHealthGate wrote into the running app's runs DB (task 3328).
+
+    The runs DB sits under the session-scoped project root every ``client``
+    shares, so the db file (and its directory, if this fixture made it) is
+    deleted afterwards.
+    """
+    import asyncio
+    from datetime import UTC, timedelta
+
+    from shared.api_health import ApiHealthGate, Open
+    from shared.cost_store import CostStore
+    from shared.invocation_outcome import ServerError
+
+    runs_db = client.app.state.config.runs_db
+    assert not runs_db.exists(), f'{runs_db} already exists; refusing to delete it afterwards'
+    made_dirs = [d for d in (runs_db.parent, *runs_db.parent.parents) if not d.exists()]
+    started = datetime.now(UTC) - timedelta(minutes=5)
+    elapsed_secs = [0]
+
+    async def _write() -> None:
+        runs_db.parent.mkdir(parents=True, exist_ok=True)
+        async with CostStore(runs_db) as store:
+            gate = ApiHealthGate(
+                monotonic_clock=lambda: float(elapsed_secs[0]),
+                wall_clock=lambda: started + timedelta(seconds=elapsed_secs[0]),
+            )
+            gate.attach_cost_store(store, project_id='dark_factory', run_id='run-3328')
+            for i in range(_STORM_SIZE):
+                elapsed_secs[0] = i
+                await gate.report(
+                    ServerError(status=529), task_id=f't{i % 3}', account='max-a', role='implementer',
+                )
+            assert isinstance(gate.state(), Open), 'premise: the storm trips the gate'
+
+    asyncio.run(_write())
+    yield
+    for suffix in ('', '-wal', '-shm'):
+        runs_db.with_name(runs_db.name + suffix).unlink(missing_ok=True)
+    for directory in made_dirs:
+        if directory.exists() and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def test_costs_serves_the_provider_health_series(client, api_error_storm):
+    """COSTS.provider_health carries the api_error rows, over a fixed 24 h that ignores the window chip."""
+    resp = client.get('/api/v2/dashboard/costs?window=7d')
+
+    assert resp.status_code == 200
+    series = resp.json()['COSTS']['provider_health']
+    assert (series['bucket_secs'], series['hours']) == (600, 24)
+    assert len(series['failures']) == 144
+    assert sum(series['failures']) == series['failures_total'] == _STORM_SIZE
+    assert any(series['degraded'])
+    assert all(event['event'] != 'api_error' for event in resp.json()['COSTS']['events'])
+
+
+def test_costs_provider_health_is_null_when_unread(client):
+    with patch('dashboard.api.costs.read_api_error_series', new=AsyncMock(return_value=None)):
+        resp = client.get('/api/v2/dashboard/costs?window=7d')
+
+    assert resp.status_code == 200
+    assert resp.json()['COSTS']['provider_health'] is None
 
 
 def test_costs_by_role_includes_curator_ledger(client, curator_ledger_row):
