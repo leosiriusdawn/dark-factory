@@ -633,7 +633,10 @@ class TestOutageObserver:
 
         assert isinstance(returned, Open)
         assert returned == gate.state()
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.api_health_policy' and r.levelno == logging.WARNING
+        ]
         assert warnings and all('observer' in r.getMessage() for r in warnings)
         assert all(r.exc_info is not None for r in warnings)
 
