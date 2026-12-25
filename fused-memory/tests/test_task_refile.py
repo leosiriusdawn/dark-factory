@@ -557,3 +557,92 @@ async def test_concurrent_refiles_of_one_source_create_one_destination(
     assert [reply['outcome'] for reply in replies] == ['complete', 'complete'], replies
     assert replies[0]['dest_task_id'] == replies[1]['dest_task_id']
     assert await _marker_rows(world) == [replies[0]['dest_task_id']]
+
+
+# --- adopting an existing destination ----------------------------------------------
+
+
+async def _dest_ids(world: World) -> set[str]:
+    return {str(task['id']) for task in (await world.dest.backend.get_tasks(world.dest.root))['tasks']}
+
+
+@pytest.mark.asyncio
+async def test_the_preview_of_an_adoption_plans_the_repoint_onto_the_existing_task(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack)
+    existing = await world.dest.seed('pending', 'E')
+    before_a, before_b = await store_snapshot(world.stack), await _dest_snapshot(world)
+
+    reply = await _preview(world, dest_task_id=int(existing))
+
+    assert reply['outcome'] == 'preview', reply
+    assert reply['destination']['task_id'] == int(existing)
+    assert sorted((row['task_id'], row['add']) for row in reply['repoint']) == sorted([
+        (int(world.local_dependent), world.dest.ref(existing)),
+        (int(world.dest_dependent), existing),
+    ])
+    await assert_nothing_written(world.stack, before_a, world.source)
+    assert await _dest_snapshot(world) == before_b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['pending', 'done'])
+async def test_a_refile_adopts_an_existing_destination(
+    build_stack: StackBuilder, status: str,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    existing = await world.dest.seed(status, 'E')
+    dest_ids = await _dest_ids(world)
+
+    reply = await _refile(world, dest_task_id=int(existing))
+
+    assert reply['outcome'] == 'complete', reply
+    assert str(reply['dest_task_id']) == existing
+    assert await _dest_ids(world) == dest_ids
+    adopted = await world.stack.read(existing, world.dest.root)
+    assert adopted['status'] == status
+    assert adopted['metadata'][CROSS_REPO_REFILE_OF_KEY] == world.a.ref(world.source)
+    assert world.dest.ref(existing) in _external_deps(await world.stack.read(world.local_dependent))
+    assert existing in _ids(
+        (await world.stack.read(world.dest_dependent, world.dest.root)).get('dependencies'),
+    )
+    source = await world.stack.read(world.source)
+    assert source['status'] == 'cancelled'
+    assert source['metadata'][REFILED_AS_KEY] == world.dest.ref(existing)
+
+
+async def _adoption_refused(world: World, dest_task_id: int, code: str) -> None:
+    before_a, before_b = await store_snapshot(world.stack), await _dest_snapshot(world)
+
+    for reply in (
+        await _preview(world, dest_task_id=dest_task_id),
+        await _refile(world, dest_task_id=dest_task_id),
+    ):
+        assert reply['outcome'] == 'refused', reply
+        assert code in _codes(reply), reply
+    await assert_nothing_written(world.stack, before_a, world.source)
+    assert await _dest_snapshot(world) == before_b
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_missing_destination_is_refused(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    await _adoption_refused(world, 9999, 'dest_task_not_found')
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_cancelled_destination_is_refused(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    cancelled = await world.dest.seed('cancelled', 'E')
+    await _adoption_refused(world, int(cancelled), 'dest_task_cancelled')
+
+
+@pytest.mark.asyncio
+async def test_adopting_beside_another_destination_of_the_source_is_refused(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    await world.dest.seed('pending', 'N', {CROSS_REPO_REFILE_OF_KEY: world.a.ref(world.source)})
+    existing = await world.dest.seed('pending', 'E')
+    await _adoption_refused(world, int(existing), 'dest_marker_conflict')
