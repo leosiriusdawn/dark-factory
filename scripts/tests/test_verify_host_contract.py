@@ -34,7 +34,7 @@ DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 TABLE_IDS = [
     'network', 'os_and_user', 'time_zone_and_locale', 'toolchain', 'systemd', 'kernel',
-    'memory', 'disk', 'checkouts', 'wrapper', 'per_host_yaml', 'no_credentials',
+    'memory', 'disk', 'checkouts', 'bwrap', 'wrapper', 'per_host_yaml', 'no_credentials',
 ]
 
 PORTABLE_ARTIFACTS = [
@@ -188,6 +188,8 @@ class TestRender:
         assert _sourced(env_file, 'PROJECT_MAIN_BRANCHES') == ['trunk', contract.DEFAULT_MAIN_BRANCH]
         assert _sourced(env_file, 'REQUIRED_OS_ID') == [contract.REQUIRED_OS[0]]
         assert _sourced(env_file, 'REQUIRED_OS_VERSION_ID') == [contract.REQUIRED_OS[1]]
+        assert _sourced(env_file, 'BWRAP_PROBE') == list(contract.verify_host_observe.BWRAP_PROBE)
+        assert _sourced(env_file, 'SETUP_BWRAP_PATH') == [f'{tmp_path}/host/df/orchestrator/scripts/setup-bwrap.sh']
 
     def test_the_wrapper_is_written(self, tmp_path: Path) -> None:
         assert (_rendered(tmp_path, _roster(tmp_path)) / 'wrapper.sh').is_file()
@@ -405,6 +407,11 @@ class TestPins:
         assert max_gib_key in VerifyCgroupMemoryConfig.model_fields
         assert git_key in OrchestratorConfig.model_fields
         assert main_branch_key in GitConfig.model_fields
+
+    def test_the_setup_bwrap_script_is_a_tracked_executable(self) -> None:
+        script = REPO_ROOT / _contract().SETUP_BWRAP
+        assert script.is_file()
+        assert os.access(script, os.X_OK)
 
 
 @pytest.mark.parametrize('artifact', PORTABLE_ARTIFACTS, ids=lambda path: path.name)
@@ -665,6 +672,35 @@ class TestCheckouts:
         assert scene.changed('checkouts', _set('df_orchestrator_executable', False)) == 'fail'
 
 
+BWRAP_UID_MAP_DENIED = 'bwrap: setting up uid map: Permission denied'
+
+
+class TestBwrap:
+    def test_the_probe_exiting_0_is_ok(self, scene: Scene) -> None:
+        verdict = scene.verdict('bwrap')
+        assert verdict.verdict == 'ok'
+        assert ' '.join(scene.observer.BWRAP_PROBE) in verdict.needed
+
+    def test_the_restriction_on_and_no_profile_fails_naming_the_remedy(self, scene: Scene) -> None:
+        facts = scene.baseline()
+        facts.update(
+            bwrap_probe_rc=1, bwrap_probe_stderr=BWRAP_UID_MAP_DENIED, apparmor_restrict_unprivileged_userns='1',
+        )
+        verdict = scene.verdict('bwrap', scene.observation(facts))
+        assert verdict.verdict == 'fail'
+        assert BWRAP_UID_MAP_DENIED in verdict.observed
+        assert 'apparmor_restrict_unprivileged_userns=1' in verdict.observed
+        assert 'bubblewrap' in verdict.observed
+        assert '/srv/box/df/orchestrator/scripts/setup-bwrap.sh' in verdict.observed
+
+    def test_a_probe_that_could_not_run_fails_naming_bubblewrap(self, scene: Scene) -> None:
+        facts = scene.baseline()
+        facts.update(bwrap_probe_rc=None, bwrap_probe_stderr=None)
+        verdict = scene.verdict('bwrap', scene.observation(facts))
+        assert verdict.verdict == 'fail'
+        assert 'bubblewrap' in verdict.observed
+
+
 class TestWrapper:
     def test_an_installed_wrapper_differing_from_the_render_fails(self, scene: Scene) -> None:
         def change(facts: dict[str, Any]) -> None:
@@ -709,6 +745,7 @@ EVERY_HOST_ROW_FAILING = {
     'memory': _set('mem_available_kib', 19 * GIB_IN_KIB),
     'disk': _set('disk_free_gib', 49),
     'checkouts': _set('df_orchestrator_executable', False),
+    'bwrap': _set('bwrap_probe_rc', 1),
     'wrapper': _set('wrapper_probe_stdout', 'usage: orchestrator'),
     'per_host_yaml': _set('configs', {}),
     'no_credentials': _set('credentials_present', True),
