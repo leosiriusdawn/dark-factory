@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from fused_memory_unit_environment import unit_environment_line
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PREDICATE = Path(__file__).parent.parent / "reclaim-orphaned-worktrees-predicate.sh"
 RECLAIM_SCRIPT = PREDICATE.parent / "reclaim_orphaned_worktrees.py"

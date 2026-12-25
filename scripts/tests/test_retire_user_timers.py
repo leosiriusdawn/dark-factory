@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).resolve().parents[1] / "retire-user-timers.sh"
 
