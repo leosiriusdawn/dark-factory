@@ -12,6 +12,7 @@ is the destination.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import (
     Project,
+    ScriptedBackend,
     Stack,
     StackBuilder,
     StackFactory,
@@ -440,3 +442,118 @@ async def test_a_refile_is_not_complete_until_the_sources_escalations_are_closed
         world.dest.root, CROSS_REPO_REFILE_OF_KEY, world.a.ref(world.source),
     )
     assert [row['task_id'] for row in marked['results']] == [int(new_id)]
+
+
+# --- forward recovery and concurrency -----------------------------------------------
+
+
+class _LosesOneStatusWrite(ScriptedBackend):
+    """A real store that loses the next status write of each armed (project root, status)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.armed: set[tuple[str, str]] = set()
+
+    def _disarm(self, project_root: str, status: str) -> bool:
+        armed = (project_root, status) in self.armed
+        self.armed.discard((project_root, status))
+        return armed
+
+    async def set_task_status(
+        self, task_id: str, status: str, project_root: str, tag: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if self._disarm(project_root, status):
+            return await self._not_persisted(task_id, status, project_root, tag)
+        return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
+
+    async def set_status_and_stamp_audit(
+        self, task_id: str, status: str, project_root: str, tag: str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if self._disarm(project_root, status):
+            return await self._not_persisted(task_id, status, project_root, tag)
+        return await super().set_status_and_stamp_audit(
+            task_id, status, project_root, tag, **kwargs,
+        )
+
+
+async def _flaky_world(build_stack: StackBuilder) -> tuple[World, _LosesOneStatusWrite]:
+    world = await _world(build_stack, reason_enforce=True, backend_factory=_LosesOneStatusWrite)
+    assert isinstance(world.stack.backend, _LosesOneStatusWrite)
+    return world, world.stack.backend
+
+
+async def _marker_rows(world: World) -> list[int]:
+    found = await world.stack.interceptor.find_tasks_by_metadata(
+        world.dest.root, CROSS_REPO_REFILE_OF_KEY, world.a.ref(world.source),
+    )
+    return [row['task_id'] for row in found['results']]
+
+
+@pytest.mark.asyncio
+async def test_a_refile_whose_cancel_failed_is_reported_in_progress_and_resumes(
+    build_stack: StackBuilder,
+) -> None:
+    world, backend = await _flaky_world(build_stack)
+    backend.armed.add((world.a.root, 'cancelled'))
+
+    failed = await _refile(world)
+
+    assert failed['outcome'] == 'failed', failed
+    assert failed['step'] == 'cancel_source'
+    new_id = failed['dest_task_id']
+    assert new_id is not None
+    assert 'commit_destination' in failed['landed']
+    assert (await world.stack.read(world.source))['status'] == 'pending'
+    assert await _marker_rows(world) == [new_id]
+
+    preview = await _preview(world)
+
+    assert preview['refile_in_progress'] == {'task_id': new_id, 'status': 'pending'}, preview
+
+    resumed = await _refile(world)
+
+    assert resumed['outcome'] == 'complete', resumed
+    assert resumed['dest_task_id'] == new_id
+    assert (await world.stack.read(world.source))['status'] == 'cancelled'
+    assert await _marker_rows(world) == [new_id]
+
+
+@pytest.mark.asyncio
+async def test_a_refile_whose_destination_commit_failed_writes_no_source_row_and_resumes(
+    build_stack: StackBuilder,
+) -> None:
+    world, backend = await _flaky_world(build_stack)
+    before_a = await store_snapshot(world.stack)
+    dest_dependent = await world.stack.read(world.dest_dependent, world.dest.root)
+    backend.armed.add((world.dest.root, 'pending'))
+
+    failed = await _refile(world)
+
+    assert failed['outcome'] == 'failed', failed
+    assert failed['step'] == 'commit_destination'
+    assert await store_snapshot(world.stack) == before_a
+    source = await world.stack.read(world.source)
+    assert REFILED_AS_KEY not in (source.get('metadata') or {})
+    assert await world.stack.read(world.dest_dependent, world.dest.root) == dest_dependent
+
+    resumed = await _refile(world)
+
+    assert resumed['outcome'] == 'complete', resumed
+    assert resumed['dest_task_id'] == failed['dest_task_id']
+    assert (await world.stack.read(resumed['dest_task_id'], world.dest.root))['status'] == 'pending'
+    assert await _marker_rows(world) == [resumed['dest_task_id']]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refiles_of_one_source_create_one_destination(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+
+    replies = await asyncio.gather(_refile(world), _refile(world))
+
+    assert [reply['outcome'] for reply in replies] == ['complete', 'complete'], replies
+    assert replies[0]['dest_task_id'] == replies[1]['dest_task_id']
+    assert await _marker_rows(world) == [replies[0]['dest_task_id']]
