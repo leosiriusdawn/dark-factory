@@ -75,6 +75,7 @@ __all__ = [
     'evaluate_delivered_checks_at',
     'gate_mark_done_on_delivered_checks',
     'run_delivered_check',
+    'run_delivered_check_bounded',
     'verify_delivered_checks_on_main',
 ]
 
@@ -284,7 +285,7 @@ async def _run_script_check(
     return DeliveredCheckResult.DELIVERED if rc == 0 else DeliveredCheckResult.FAILED
 
 
-async def _run_bounded(
+async def run_delivered_check_bounded(
     check: dict[str, Any],
     *,
     project_root: str | Path,
@@ -402,7 +403,7 @@ async def verify_delivered_checks_on_main(
     async def _run_one(
         check: dict[str, Any],
     ) -> tuple[dict[str, Any], DeliveredCheckResult]:
-        result = await _run_bounded(
+        result = await run_delivered_check_bounded(
             check, project_root=project_root, ref=main_sha,
             timeout_secs=check_timeout_secs, runner=runner,
         )
@@ -502,7 +503,7 @@ async def evaluate_delivered_checks_at(
     if declared.unreadable:
         return ChecksAtCommit.FAILED
     results = await asyncio.gather(*(
-        _run_bounded(
+        run_delivered_check_bounded(
             check, project_root=project_root, ref=commit,
             timeout_secs=check_timeout_secs, runner=runner,
         )
