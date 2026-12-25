@@ -19,16 +19,22 @@ from pathlib import Path
 import pytest
 from _api_outage_phase3_harness import StormLedger, run_full_storm
 from escalation.categories import EscalationCategory
+from shared.agent_failure import AgentFailureKind, classify_agent_failure
+from shared.watchdog_bounds import KillRegime
 
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.api_health_policy import is_api_attributed
-from orchestrator.workflow import WorkflowOutcome
+from orchestrator.scheduler import is_transient_api_requeue
+from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('code_default_config')
+@pytest.mark.timing(
+    reason='the C5 two-regime pre-turn-1 bounds, time-compressed, are the behaviour under test',
+)
 async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -40,6 +46,7 @@ async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
     _assert_row_11_throttle(ledger)
     _assert_row_11_steward(ledger)
     _assert_row_11_watcher(ledger)
+    _assert_row_13(ledger)
     _assert_row_12_park_stop_never_trips(ledger)
     _assert_no_per_task_l1_storm(ledger)
     _assert_recovery(ledger)
@@ -202,6 +209,86 @@ def _assert_row_11_watcher(ledger: StormLedger) -> None:
     assert not restored.gate_degraded_at_end, 'row 11: the gate reopened after the restored rotation'
     watcher_errors = [row for row in ledger.api_errors if row.role == 'escalation-watcher-auto']
     assert not watcher_errors, f'row 11: the watcher reported 5xx: {watcher_errors}'
+
+
+def _assert_row_13(ledger: StormLedger) -> None:
+    timeouts = ledger.config.timeouts
+    assert timeouts.server_error_startup_grace_secs < timeouts.implementer, (
+        'premise: the 5xx startup extension sits under the implementer ceiling'
+    )
+    assert ledger.watchdog_runs, 'row 13: no dispatch reached the real watchdog'
+    for invocation in ledger.watchdog_runs:
+        run = invocation.run
+        received = (run.startup_grace_secs, run.server_error_startup_grace_secs, run.timeout_seconds)
+        assert received == (
+            timeouts.startup_grace_secs, timeouts.server_error_startup_grace_secs, timeouts.implementer,
+        ), f'premise: task {run.task_id}\'s watchdog received {received}, not config.timeouts'
+    _assert_row_13a(ledger)
+    _assert_row_13b(ledger)
+
+
+def _assert_row_13a(ledger: StormLedger) -> None:
+    member = ledger.cast.watchdog_a
+    down = [d for d in ledger.dispatches_of(member) if not d.provider_up_at_start]
+    assert down, 'row 13(a): the started-then-silent member never ran while the provider was down'
+    for dispatch in down:
+        assert len(dispatch.watchdog_runs) == 1, (
+            f'row 13(a): a down dispatch made {len(dispatch.watchdog_runs)} watchdog runs, not one'
+        )
+        [invocation] = dispatch.watchdog_runs
+        run, result = invocation.run, invocation.result
+        bound = run.server_error_startup_grace_secs / run.factor
+        assert (run.kill.regime, run.kill.bound_secs) == (KillRegime.SERVER_ERROR_STARTUP_GRACE, bound), (
+            f'row 13(a): a started session is killed at the 5xx extension ({bound}s), got {run.kill}'
+        )
+        assert run.duration_ms / 1000 >= bound > run.startup_grace_secs / run.factor, (
+            f'row 13(a): the run lasted {run.duration_ms} ms, short of the {bound}s extension'
+        )
+        assert (run.timed_out, run.transcript_turns, result.api_error_status) == (True, 0, 529), (
+            f'row 13(a): the kill flushes the 529 with no turn, got '
+            f'{(run.timed_out, run.transcript_turns, result.api_error_status)}'
+        )
+        failure = classify_agent_failure(result)
+        assert failure.kind is AgentFailureKind.API_ERROR, f'row 13(a): classified {failure.kind}'
+        assert 'agent API error: HTTP 529' in failure.summary, f'row 13(a): summary {failure.summary!r}'
+        report = dispatch.report
+        assert (report.outcome, report.api_error_status) == (WorkflowOutcome.REQUEUED, 529), (
+            f'row 13(a): the kill requeues 529, got {(report.outcome, report.api_error_status)}'
+        )
+        assert is_transient_api_requeue(report.block_reason, api_error_status=529), (
+            'row 13(a): the requeue is not transient'
+        )
+    assert 'blocked' not in ledger.status_writes[member], 'row 13(a): the 5xx-killed member was blocked'
+    assert ledger.escalations_by_task[member] == (), 'row 13(a): the 5xx-killed member escalated'
+
+
+def _assert_row_13b(ledger: StormLedger) -> None:
+    member = ledger.cast.watchdog_b
+    first, *later = ledger.dispatches_of(member)
+    assert len(first.watchdog_runs) == 2, (
+        f'row 13(b): the wedged dispatch made {len(first.watchdog_runs)} watchdog runs, not two'
+    )
+    for invocation in first.watchdog_runs:
+        run, result = invocation.run, invocation.result
+        bound = run.startup_grace_secs / run.factor
+        assert (run.kill.regime, run.kill.bound_secs) == (KillRegime.STARTUP_GRACE, bound), (
+            f'row 13(b): a pre-startup wedge is killed at the grace ({bound}s), got {run.kill}'
+        )
+        assert result.api_error_status is None, f'row 13(b): the wedge carried {result.api_error_status}'
+        failure = classify_agent_failure(result)
+        assert failure.kind is AgentFailureKind.TIMED_OUT, f'row 13(b): classified {failure.kind}'
+    l0s = [esc for esc in ledger.escalations_by_task[member] if esc.level == 0]
+    assert len(l0s) == 1, f'row 13(b): the wedge filed {len(l0s)} L0s, not one'
+    [l0] = l0s
+    assert l0.category == 'infra_issue' and ZERO_OUTPUT_HANG_REASON in l0.summary, (
+        f'row 13(b): the wedge files a zero-output-hang infra_issue L0, got {(l0.category, l0.summary)}'
+    )
+    assert l0.status == 'resolved', f'row 13(b): the wedge L0 ends {l0.status}'
+    calls = ledger.steward_calls[member]
+    assert len(calls) == 1, f'row 13(b): the wedge steward started {len(calls)} times, not once'
+    assert calls[0].gate_degraded, 'row 13(b): a non-5xx steward must start even while the gate is degraded'
+    assert all(not d.watchdog_runs for d in later), 'row 13(b): a later dispatch wedged again'
+    assert ledger.final_status[member] == 'done', 'row 13(b): the wedged member did not finish done'
 
 
 def _assert_row_12_park_stop_never_trips(ledger: StormLedger) -> None:
