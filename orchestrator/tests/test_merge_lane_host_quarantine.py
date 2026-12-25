@@ -558,7 +558,7 @@ _UNTRACKED = {
     'unavailable_since': None, 'unavailable_secs': None, 'streak': None, 'reason': None,
     'kind': None, 'sticky': None, 'identity': None, 'task_held_by': None,
 }
-_ACTIVE = {'membership': 'active', 'draining_since': None}
+_ACTIVE = {'membership': 'active', 'draining_since': None, 'task_slots': None}
 
 
 def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
@@ -586,7 +586,8 @@ def test_host_states_is_the_snapshot_hosts_block(tmp_path: Path) -> None:
         {'name': 'gone', 'is_local': False, 'slot_state': None, 'quarantined': True,
          'quarantine_class': 'ru', 'unavailable_since': started, 'unavailable_secs': 30.0,
          'streak': 1, 'reason': 'renamed away', 'kind': 'transport', 'sticky': False,
-         'identity': None, 'task_held_by': None, 'membership': None, 'draining_since': None},
+         'identity': None, 'task_held_by': None, 'membership': None, 'draining_since': None,
+         'task_slots': None},
     ]
 
 

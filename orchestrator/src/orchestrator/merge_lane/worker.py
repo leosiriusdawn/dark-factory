@@ -392,6 +392,7 @@ from orchestrator.verify import (
     run_scoped_verification,
 )
 from orchestrator.verify_cancel import elide_middle
+from orchestrator.verify_host_roster import HostPlan
 from orchestrator.verify_runner import (
     HostAllocator,
     HostLease,
@@ -5208,6 +5209,7 @@ class SpeculativeMergeWorker:
         runner_quarantine: set[str] | None = None,
         host_holder_reader: Callable[[], Mapping[str, str]] | None = None,
         on_host_readmitted: Callable[[str], None] | None = None,
+        host_task_slots_reader: Callable[[], Mapping[str, int]] | None = None,
         task_priority: TaskPriorityLookup | None = None,
         screen: ScreenPort | None = None,
         shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
@@ -5570,6 +5572,7 @@ class SpeculativeMergeWorker:
             quarantine=runner_quarantine,
             host_holder_reader=host_holder_reader,
             on_host_readmitted=on_host_readmitted,
+            host_task_slots_reader=host_task_slots_reader,
         )
         # How often _reprobe_loop runs HostQuarantine.sweep (copy of the
         # config knob set by _ensure_host_allocator; the default keeps
@@ -6657,13 +6660,11 @@ class SpeculativeMergeWorker:
         is valid from ``git_ops.project_root`` regardless of which worktree
         built the merge commit.
 
-        Caching assumption: ``config.enabled_verify_runners`` (and therefore
-        the resolved remote set) is assumed stable for the worker's lifetime.
-        If a later MergeRequest carries a different runner list the cached
-        allocator silently keeps the set it was first built from, which may be
-        the harness's config rather than a MergeRequest's — this is acceptable
-        because worker lifetime maps to a single scheduler dispatch session,
-        within which runner configuration does not change.
+        Caching assumption: the remote set is built once from the first
+        config and afterwards changes only through
+        :meth:`apply_verify_host_plan`, the config reload's host plan (task
+        11735).  A later MergeRequest carrying a different runner list does not
+        rebuild it.
 
         None-safe: when ``git_ops`` has no ``project_root`` the allocator is
         built transiently (no cache) with an empty remote list so that a later
@@ -6840,6 +6841,26 @@ class SpeculativeMergeWorker:
     def bench_unavailable_runner(self, name: str, exc: RunnerUnavailable) -> None:
         """Bench remote *name* for *exc*: the ``on_unavailable`` sink pools, drift and trains hold."""
         self._host_quarantine.bench(name, exc)
+
+    def apply_verify_host_plan(self, plan: HostPlan, config: OrchestratorConfig) -> None:
+        """Apply a config reload's host *plan* to this lane: :meth:`HostQuarantine.apply_host_plan`.
+
+        Before the allocator is built it applies nothing: the build reads the
+        reloaded *config*.  An admitted host's runner is built from *config*.
+        """
+        if self._host_allocator is None:
+            logger.info('verify host plan not applied: no host allocator is built yet')
+            return
+        self._host_quarantine.apply_host_plan(
+            plan,
+            build_runner=self._host_quarantine.runner_builder(
+                config, Path(self._git_ops.project_root),
+            ),
+        )
+
+    def draining_verify_hosts(self) -> frozenset[str]:
+        """The verify hosts retired while a lease held them, still waiting for its release."""
+        return self._host_quarantine.draining_hosts()
 
     async def clear_host_quarantine(self, name: str) -> dict[str, Any]:
         """The operator clear (escalation tool ``clear_verify_host_quarantine``): :meth:`HostQuarantine.clear`."""

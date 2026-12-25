@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
-from orchestrator.deployed_sha import DeployedSha
+from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch
@@ -60,8 +60,13 @@ from orchestrator.merge_lane.verify_host_low_disk import sentinel as low_disk_se
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
 from orchestrator.verify_host_roster import HostChange, HostPlan
-from orchestrator.verify_hosts import build_remote_runners
-from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, SshHealthProbe
+from orchestrator.verify_hosts import build_remote_runners, remote_runner_for
+from orchestrator.verify_runner import (
+    HostAllocator,
+    RemoteRunner,
+    RunnerUnavailable,
+    SshHealthProbe,
+)
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -136,6 +141,7 @@ class HostQuarantine:
         quarantine: set[str] | None = None,
         host_holder_reader: Callable[[], Mapping[str, str]] | None = None,
         on_host_readmitted: Callable[[str], None] | None = None,
+        host_task_slots_reader: Callable[[], Mapping[str, int]] | None = None,
     ) -> None:
         self._clock = clock
         self._allocator = allocator
@@ -179,6 +185,9 @@ class HostQuarantine:
         # a readmission (readmit_host), so the task pool re-offers the host.
         self._host_holder_reader = host_holder_reader
         self._on_host_readmitted = on_host_readmitted
+        # Task 11735: the harness's reader of each member's task-verify turns,
+        # shown as task_slots on the snapshot's host rows.
+        self._host_task_slots_reader = host_task_slots_reader
         # Per-host RunnerUnavailable streak tracker (task 1795).  Keyed by
         # runner name; entries created on first failure, popped on recovery.
         # Used by _record_runner_unavailable / _record_runner_recovered to fire
@@ -251,12 +260,30 @@ class HostQuarantine:
         enabled = [r.name for r in config.enabled_verify_runners]
         if not enabled:
             return []
+        return build_remote_runners(config, cwd, deployed_sha=self._gate_sha(enabled))
+
+    def runner_builder(
+        self, config: OrchestratorConfig, cwd: Path,
+    ) -> Callable[[VerifyRunnerConfig], RemoteRunner]:
+        """A builder of one runner entry's RemoteRunner (task 11735), gated as :meth:`remote_runners_from` is."""
+        code_checkout = resolve_code_checkout()
+
+        def build(entry: VerifyRunnerConfig) -> RemoteRunner:
+            return remote_runner_for(
+                config, entry, cwd, deployed_sha=self._gate_sha([entry.name]),
+                code_checkout=code_checkout,
+            )
+
+        return build
+
+    def _gate_sha(self, names: list[str]) -> DeployedSha:
+        """The deployed sha every remote this lane builds gates on; raises, naming *names*, without one."""
         if self._deployed_sha is None:
             raise RuntimeError(
-                f'merge worker has enabled verify_runners {enabled} but no deployed '
+                f'merge worker has enabled verify_runners {names} but no deployed '
                 'sha to gate them on (task 6565); start it with Harness(deployed_sha=...)'
             )
-        return build_remote_runners(config, cwd, deployed_sha=self._deployed_sha)
+        return self._deployed_sha
 
     def adopt_config(self, config: OrchestratorConfig) -> None:
         """Adopt *config*'s alarm thresholds and the battery gate.
@@ -711,7 +738,8 @@ class HostQuarantine:
 
             {name, is_local, slot_state, quarantined, quarantine_class,
              unavailable_since, unavailable_secs, streak, reason,
-             kind, sticky, identity, task_held_by, membership, draining_since}
+             kind, sticky, identity, task_held_by, membership, draining_since,
+             task_slots}
 
         *now* is the snapshot's own clock (``time.time()``), passed in so
         ``unavailable_secs`` is measured against the same instant as every
@@ -758,7 +786,8 @@ class HostQuarantine:
           cannot surface a negative duration.
         - ``membership`` is the allocator's ``'active'`` or ``'draining'``
           (task 11735), None for an orphan; ``draining_since`` is when a
-          draining host was retired, else None.
+          draining host was retired, else None; ``task_slots`` is the
+          harness's reading of the host's task-verify turns, else None.
         - **Orphan RU entries.** A bench recorded before the allocator is
           built is kept for a host the build leaves out (a bench after the
           build of an unmanaged name is ignored, and a dropped host's entry
@@ -793,6 +822,9 @@ class HostQuarantine:
         if allocator is None:
             return []
         holders = self._host_holder_reader() if self._host_holder_reader is not None else {}
+        task_slots = (
+            self._host_task_slots_reader() if self._host_task_slots_reader is not None else {}
+        )
 
         def _entry(name: str, *, is_local: bool, slot_state: str | None,
                    quarantined: bool, membership: str | None) -> dict:
@@ -806,6 +838,7 @@ class HostQuarantine:
                 'task_held_by': holders.get(name),
                 'membership': membership,
                 'draining_since': self._draining_since.get(name),
+                'task_slots': task_slots.get(name),
             }
 
         out: list[dict] = [
