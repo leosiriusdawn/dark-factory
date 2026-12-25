@@ -509,7 +509,8 @@ def report(host: supervision.Host) -> int:
     on the same host: 'unwatched' for a unit with no installed socket, 'unknown'
     on every row when no socket was enumerated. RESTARTS is NRestarts/Result.
     HEARTBEAT-AGE is the wedge signal's reading,
-    scripts/_supervision.py::heartbeat_age_label: '<n>s', 'absent' or 'unknown'.
+    scripts/_supervision.py::heartbeat_age_label: '<n>s', 'absent' or 'unknown';
+    '-' on a unit that is not running, whose heartbeat the signal never reads.
     CODE-SHA, MERGE-IDLE and WOULD-DEFER read each unit's heartbeat through
     scripts/drain_check.py. FLEET-LEASE and VERIFY-HOST-BENCHES are lines above
     the table.
@@ -546,12 +547,16 @@ def report(host: supervision.Host) -> int:
         f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
     for row in rows:
+        heartbeat_age = (
+            "-" if row.verdict is supervision.RawStaleness.NOT_RUNNING
+            else supervision.heartbeat_age_label(host, row.unit)
+        )
         merge_verdict = _classify_unit_heartbeat(row.unit, now)
         would_defer = "yes" if merge_verdict == "busy" else "no"
         restarts = restart_status(host.systemd.show(row.unit, *RESTART_STATUS_PROPS)).render()
         print(
             f"{row.unit:<50} {_format_epoch(row.start_epoch):<24} {_unit_code_sha(row.unit):<14} "
-            f"{supervision.heartbeat_age_label(host, row.unit):<14} "
+            f"{heartbeat_age:<14} "
             f"{commit_str:<24} {restarts:<20} {coverage.get(row.unit, unenumerated):<16} "
             f"{row.verdict.value:<12} {deploy_age:<12} {merge_verdict:<12} {would_defer}"
         )

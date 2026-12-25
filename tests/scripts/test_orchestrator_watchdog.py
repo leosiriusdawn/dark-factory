@@ -1898,6 +1898,27 @@ def test_report_heartbeat_age_column_sits_between_code_sha_and_newest_watched_co
     }
 
 
+def test_report_heartbeat_age_is_a_dash_for_a_unit_that_is_not_running(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """A stopped unit's leftover heartbeat is hours old, but the wedge signal never reads it."""
+    wdog = _load_watchdog()
+    running, stopped = (synthetic_unit(n) for n in ("heartbeat-running", "heartbeat-stopped"))
+    host = _report_host(running)
+    host.install_socket(stopped, 8194)
+    host.systemd.running.remove(stopped)
+    host.heartbeats[running] = _REPORT_NOW - 12
+    host.heartbeats[stopped] = _REPORT_NOW - 7200
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    assert report.rows[stopped][-4] == "not-running"
+    assert {unit: tokens[5] for unit, tokens in report.rows.items()} == {
+        running: "12s", stopped: "-"
+    }
+    assert (stopped,) not in host.called("heartbeat_epoch")
+
+
 def test_report_heartbeat_age_is_unknown_with_one_warning_when_its_read_raises(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:

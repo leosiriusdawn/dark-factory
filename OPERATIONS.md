@@ -7564,9 +7564,11 @@ newest-watched-commit / verdict columns, per unit:
   (`scripts/_supervision.py::heartbeat_age_label`). `<n>s` is counted from
   the later of the heartbeat's `ts_epoch` and the unit's instance start.
   `absent` means no readable heartbeat file, which is never stale. `unknown`
-  means a read failed, and the failure is journaled. On a healthy fleet it
-  reads under 30 s, since heartbeats land every 15 s. A value climbing past
-  900 s is a wedge streak building; see "Wedged orchestrator" above.
+  means a read failed, and the failure is journaled. `-` is a unit that is
+  not running, whose heartbeat the wedge signal never reads. On a healthy
+  fleet it reads under 30 s, since heartbeats land every 15 s. On a running
+  unit, a value climbing past 900 s is a wedge streak building; see "Wedged
+  orchestrator" above.
 - **RESTARTS** — the unit's systemd `NRestarts/Result` as one token, `?`
   where a field could not be read, placed just left of LIVENESS. NRestarts
   counts only `Restart=` restarts and resets on any manual start; see "Crash
