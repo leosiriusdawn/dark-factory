@@ -23,29 +23,43 @@ import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
 from df_child_trace import (
+    COMMAND_TOKEN,
+    CPU_ENV,
+    CPU_TOKEN,
     LOCK_ENV,
+    LOCK_TOKEN,
     NO_CANDIDATE,
+    PRELOAD_TOKEN,
     STRACE_OPTIONS,
+    TRACE_TOKEN,
+    Compiled,
     FinishedTrace,
     GivenAccess,
     GivenConnection,
     GivenSocket,
     GivenTrace,
+    NotCompiled,
     NotTracing,
     ParsedTrace,
     ShimNotBuilt,
     Sink,
     StartedChild,
+    StraceTemplate,
     TracePaths,
     Tracer,
     UntracedChild,
     Unwrapped,
     build_shim,
+    compile_c,
     finish,
     install,
     parse_trace,
+    probe_tracer,
     read_given,
+    read_tracer_cpu,
     resolve,
+    strace_command,
+    strace_template,
     wrapped_spawn,
 )
 from df_child_trace import main as child_trace_main
@@ -1109,6 +1123,178 @@ class TestFinish:
         finished = _finished(child, polling)
 
         assert finished == FinishedTrace(ChildTrace.MISSING, None)
+
+
+#: The tracer's option set as A7 fixed it, which no use of the command builder may change.
+A7_STRACE_OPTIONS = (
+    '-DD', '-f', '--seccomp-bpf', '-q', '-y', '-x', '-s', '4096',
+    '-e', 'trace=%file,%process,chdir,fchdir,connect,bind,getdents64',
+)
+
+
+def _with_trace_set(options: tuple[str, ...], also: str) -> list[bytes]:
+    return [os.fsencode(option + also if option.startswith('trace=') else option) for option in options]
+
+
+def _substituted(
+    template: StraceTemplate, *, trace: Path, preload: bytes, lock: Path, cpu: Path, command: list[bytes],
+) -> tuple[list[bytes], dict[bytes, bytes]]:
+    """What the C client does with a template: each whole-token sentinel replaced, nothing added."""
+    argv: list[bytes] = []
+    for token in template.argv:
+        if token == COMMAND_TOKEN:
+            argv.extend(command)
+        else:
+            argv.append({TRACE_TOKEN: os.fsencode(trace), PRELOAD_TOKEN: preload}.get(token, os.fsencode(token)))
+    values = {LOCK_TOKEN: os.fsencode(lock), CPU_TOKEN: os.fsencode(cpu)}
+    return argv, {os.fsencode(name): values.get(value, os.fsencode(value)) for name, value in template.env}
+
+
+class TestStraceCommand:
+    def test_also_trace_widens_the_trace_set_of_this_use_only(self, tmp_path: Path) -> None:
+        trace = _trace_paths(tmp_path)
+
+        argv, added = strace_command(_tracer(tmp_path), trace, [b'/bin/true'], preload=None,
+                                     also_trace=('fchmod', 'ftruncate'))
+
+        assert argv == [
+            bytes(STRACE), *_with_trace_set(A7_STRACE_OPTIONS, ',fchmod,ftruncate'), b'-o', bytes(trace.trace),
+            b'-E', b'LD_PRELOAD', b'-E', LOCK_ENV.encode(), b'--', b'/bin/true',
+        ]
+        assert added == {b'LD_PRELOAD': bytes(tmp_path / 'shim.so'), LOCK_ENV.encode(): bytes(trace.lock)}
+        assert STRACE_OPTIONS == A7_STRACE_OPTIONS
+
+    def test_a_cpu_report_is_named_to_strace_and_unset_for_the_traced_program(self, tmp_path: Path) -> None:
+        trace = _trace_paths(tmp_path)
+
+        argv, added = strace_command(_tracer(tmp_path), trace, [b'prog', b'x'], preload=b'/old.so', argv0=b'p',
+                                     cpu_report=tmp_path / 'cpu')
+
+        assert argv == [
+            bytes(STRACE), *_with_trace_set(A7_STRACE_OPTIONS, ''), b'-o', bytes(trace.trace),
+            b'-E', b'LD_PRELOAD=/old.so', b'-E', LOCK_ENV.encode(), b'-E', CPU_ENV.encode(),
+            b'--argv0', b'p', b'--', b'prog', b'x',
+        ]
+        assert added[CPU_ENV.encode()] == bytes(tmp_path / 'cpu')
+
+    @pytest.mark.parametrize('preload', [None, b'/old.so'], ids=['no-preload', 'preload'])
+    def test_the_template_substituted_is_exactly_the_command(self, tmp_path: Path, preload: bytes | None) -> None:
+        trace = _trace_paths(tmp_path)
+        command = [b'sh', b'-c', b'exit 0']
+        restore = b'LD_PRELOAD' if preload is None else b'LD_PRELOAD=' + preload
+
+        template = strace_template(_tracer(tmp_path), also_trace=('fchmod',), cpu_report=True)
+        substituted = _substituted(template, trace=trace.trace, preload=restore, lock=trace.lock,
+                                   cpu=tmp_path / 'cpu', command=command)
+
+        assert substituted == strace_command(_tracer(tmp_path), trace, command, preload=preload,
+                                             also_trace=('fchmod',), cpu_report=tmp_path / 'cpu')
+
+    def test_a_template_without_a_cpu_report_has_no_cpu_token(self, tmp_path: Path) -> None:
+        template = strace_template(_tracer(tmp_path), also_trace=(), cpu_report=False)
+
+        assert CPU_TOKEN not in template.argv and CPU_TOKEN not in dict(template.env).values()
+        assert CPU_ENV not in template.argv
+
+
+class TestTracerCpu:
+    @pytest.mark.parametrize(('text', 'expected'), [
+        (b'4242 0.003390 0.018080\n', 0.02147),
+        (b'4241 0.000100 0.000200\n4242 0.003390 0.018080\n', 0.02177),
+    ], ids=['one-tracer', 'two-forks'])
+    def test_the_shims_lines_give_user_plus_system_seconds(self, tmp_path: Path, text: bytes, expected: float) -> None:
+        report = tmp_path / 'cpu'
+        report.write_bytes(text)
+
+        assert read_tracer_cpu(report) == pytest.approx(expected)
+
+    @pytest.mark.parametrize('text', [None, b'', b'4242 0.0033', b'4242 0.003390 0.018080\n4243 0.00', b'4242 x y\n'],
+                             ids=['absent', 'empty', 'partial', 'partial-second', 'malformed'])
+    def test_no_whole_report_is_none(self, tmp_path: Path, text: bytes | None) -> None:
+        report = tmp_path / 'cpu'
+        if text is not None:
+            report.write_bytes(text)
+
+        assert read_tracer_cpu(report) is None
+
+
+class TestProbeTracer:
+    @pytest.fixture
+    def shim(self, tmp_path: Path) -> Path:
+        return _file(tmp_path / 'shim.so', mode=0o644, text='')
+
+    def test_a_missing_strace_or_shim_is_refused_with_its_reason(self, tmp_path: Path, shim: Path) -> None:
+        locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
+
+        assert probe_tracer(shim, strace=tmp_path / 'no-strace') == NotTracing(
+            f'{tmp_path / "no-strace"} is not an executable file')
+        assert probe_tracer(tmp_path / 'no-shim.so', strace=locking) == NotTracing(
+            f'the shim {tmp_path / "no-shim.so"} is not a file')
+
+    def test_the_probe_needs_no_hook_point_and_resolve_still_does(
+        self, tmp_path: Path, shim: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
+        monkeypatch.setattr('df_child_trace._FORK_EXEC', '_no_such_hook_point')
+
+        assert probe_tracer(shim, strace=locking) == Tracer(strace=locking, shim=shim)
+        assert resolve(shim, strace=locking) == NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+
+
+#: A stand-in compiler: it logs each call and writes the output it is given.
+_FAKE_CC = (
+    '#!/bin/sh\n'
+    'printf "%s\\n" "$*" >> "$(dirname "$0")/cc.log"\n'
+    'while [ "$1" != "-o" ]; do shift; done\n'
+    'echo built > "$2"\n'
+)
+
+
+class TestCompile:
+    @pytest.fixture
+    def fake_cc(self, tmp_path: Path) -> Path:
+        _file(tmp_path / 'bin' / 'cc', text=_FAKE_CC)
+        return tmp_path / 'bin'
+
+    def test_no_compiler_on_the_path_is_not_compiled_naming_the_search(self, tmp_path: Path) -> None:
+        empty = tmp_path / 'empty-bin'
+        empty.mkdir()
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compiled = compile_c(source, tmp_path / 'out', flags=('-O2',), defines={}, suffix='', path=str(empty))
+
+        assert isinstance(compiled, NotCompiled)
+        assert compiled.reason.startswith('no C compiler') and str(empty) in compiled.reason
+
+    def test_the_output_is_named_by_source_flags_and_defines_and_reused(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+        out = tmp_path / 'out'
+
+        def compiled(flags: tuple[str, ...], value: str) -> Path:
+            result = compile_c(source, out, flags=flags, defines={'NAME': value}, suffix='.bin', path=str(fake_cc))
+            assert isinstance(result, Compiled), result
+            return result.path
+
+        first = compiled(('-O2',), 'a')
+        again = compiled(('-O2',), 'a')
+        other_define = compiled(('-O2',), 'b')
+        other_flags = compiled(('-O1',), 'a')
+        source.write_text('int main(void) { return 1; }\n', encoding='utf-8')
+        other_source = compiled(('-O2',), 'a')
+
+        paths = [first, again, other_define, other_flags, other_source]
+        assert first == again and len(set(paths)) == 4
+        assert all(path.parent == out.absolute() and path.name.startswith('prog-') and path.suffix == '.bin'
+                   for path in paths)
+        assert len((fake_cc / 'cc.log').read_text(encoding='utf-8').splitlines()) == 4
+        assert sorted(entry.name for entry in out.iterdir()) == sorted({path.name for path in paths})
+
+    def test_a_define_reaches_the_compiler_as_a_c_string_literal(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compile_c(source, tmp_path / 'out', flags=(), defines={'DF_PATH': '/a "b"\\c'}, suffix='', path=str(fake_cc))
+
+        assert '-DDF_PATH="/a \\"b\\"\\\\c"' in (fake_cc / 'cc.log').read_text(encoding='utf-8')
 
 
 class TestResolve:
