@@ -1822,6 +1822,7 @@ _MODULE_EDGES = {
     'merge_chains.jsx': _ModuleEdges(reads=('shell.jsx', 'merge_queue.js'), consumers=('tabs.jsx',)),
     'merge_verifies.jsx': _ModuleEdges(reads=('shell.jsx', 'merge_queue.js', 'window_chip.js'), consumers=('tabs.jsx',)),
     'host_load_card.js': _ModuleEdges(consumers=('tab_overview.jsx',)),
+    'provider_health.js': _ModuleEdges(consumers=('tab_overview.jsx',)),
     'poll_scope.js': _ModuleEdges(consumers=('data.js', 'app.jsx')),
     'scheduler_wire.js': _ModuleEdges(consumers=('data.js',)),
     'chart_marks.js': _ModuleEdges(consumers=('charts.jsx', 'tab_escalation_analytics.jsx')),

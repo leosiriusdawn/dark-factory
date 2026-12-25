@@ -8,6 +8,9 @@ these tests pin the harness side: the supervisor reads it through the policy
 ``Harness.__init__`` builds from ``config.api_health``, defers as a pure
 pre-boot bypass, launches again when the gate closes or a non-API L1 arrives,
 and fails OPEN on a queue read error, like ``_watcher_has_actionable_l1``.
+
+The trip itself files the outage's ``api_degraded`` L1 (task 3328), which is
+API-attributed, so it alone keeps the rotation deferred.
 """
 
 from __future__ import annotations
@@ -18,7 +21,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from escalation.models import Escalation
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open
 from shared.cli_result import AgentResult
@@ -254,6 +258,43 @@ class TestWatcherRotationDeferredByApiOutage:
             config.window_secs, config.min_failures, config.min_distinct_tasks,
             config.failure_rate_threshold,
         )
+
+
+class TestTheOutagesOwnRecord:
+    """The harness wires the api_degraded lifecycle to its policy's reports (task 3328)."""
+
+    @pytest.mark.asyncio
+    async def test_a_trip_files_one_api_degraded_l1_that_defers_the_rotation(self, tmp_path: Path) -> None:
+        h, queue = _make_harness(tmp_path)
+
+        await _trip(h)
+
+        [l1] = queue.get_pending()
+        assert (l1.task_id, l1.category, l1.level) == (
+            Sentinel.API_DEGRADED, EscalationCategory.API_DEGRADED, 1,
+        )
+        rotation_spy, sleep_durations = await _run_one_iteration(h)
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
+
+        await _close(h)
+
+        assert queue.get_by_task(Sentinel.API_DEGRADED, status='pending') == []
+
+    @pytest.mark.asyncio
+    async def test_a_harness_with_no_queue_reports_a_storm_without_warnings(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """No queue means no lifecycle call at all, not a failed one that warns on every report."""
+        h, _queue = _make_harness(tmp_path)
+        h._escalation_queue = None
+
+        with caplog.at_level(logging.WARNING):
+            await _trip(h)
+
+        assert h.api_health.gate.is_degraded
+        lifecycle_loggers = {'orchestrator.api_degraded', 'orchestrator.api_health_policy'}
+        assert [r.getMessage() for r in caplog.records if r.name in lifecycle_loggers] == []
 
 
 class TestWatcherRotationReportsToTheGate:

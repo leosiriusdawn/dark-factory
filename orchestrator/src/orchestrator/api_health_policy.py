@@ -18,7 +18,10 @@ consumer do about it?":
   so the deferrals never hold the last slot of the general run-slot pool the
   harness attaches (:meth:`ApiHealthPolicy.attach_general_run_slots`);
 * the harness defers a watcher rotation whose every actionable L1 is
-  API-attributed (:meth:`ApiHealthPolicy.defers_watcher_rotation`).
+  API-attributed (:meth:`ApiHealthPolicy.defers_watcher_rotation`);
+* the injected ``on_report`` observer is handed a :class:`ProviderOutage`, or
+  None, after every report; the harness files the ``api_degraded`` escalation
+  lifecycle from it (``orchestrator/src/orchestrator/api_degraded.py``).
 
 The ``enabled`` switch, the 5xx attribution and the escape clock each live
 here once.  Config is read at call time through a provider, and the four trip
@@ -39,11 +42,13 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
 from escalation.models import Escalation
-from shared.api_health import ApiHealthGate, GateState, Open, Probing
+from shared.api_health import ApiHealthGate, GateState, GateStats, Open, Probing
 from shared.cli_result import is_server_error_status
 from shared.invocation_outcome import InvocationOutcome
 
@@ -57,6 +62,8 @@ if TYPE_CHECKING:
 __all__ = [
     'STEWARD_DEFERRAL_RECHECK_SECS',
     'ApiHealthPolicy',
+    'OutageObserver',
+    'ProviderOutage',
     'RecheckWait',
     'is_api_attributed',
     'wait_for_report',
@@ -82,16 +89,50 @@ async def wait_for_report(reported: asyncio.Event, timeout: float) -> None:
         await asyncio.wait_for(reported.wait(), timeout=timeout)
 
 
+@dataclass(frozen=True)
+class ProviderOutage:
+    """The degraded provider as of the report that just landed.
+
+    Built only right after a report, so its evidence is never stale: the
+    warning in ``shared/src/shared/api_health.py``'s module docstring about
+    acting on time spent open does not apply to a decision taken on it.
+    """
+
+    since: datetime
+    """The ORIGINAL trip instant, carried across probes."""
+
+    stats: GateStats
+    """The gate's evidence at its last transition."""
+
+    escape_at: datetime
+    """``since`` plus ``api_health.max_open_before_l2_hours``: when steward suppression ends."""
+
+    escape_reached: bool
+    """True once the escape clock has run out (decision 12)."""
+
+
+OutageObserver = Callable[[ProviderOutage | None], None]
+"""What the policy hands each report's outcome to: the outage, or None when there is none."""
+
+
+def _ignore_outage(_outage: ProviderOutage | None) -> None:
+    """The default observer: nothing consumes the outage."""
+
+
 def is_api_attributed(esc: Escalation) -> bool:
     """True when *esc* is an L1 the provider outage caused.
 
-    Reads the record's structured cause
-    (``orchestrator/src/orchestrator/digest.py::escalation_cause``), never its
-    prose (INV-1).  Today that is a ``retry_cap_exhausted`` record whose
-    tripping requeue was a provider 5xx.  Task 3328 extends this function when
-    it adds the ``api_degraded`` category.
+    Reads structured fields, never prose (INV-1).  Two records are attributed:
+
+    * a ``retry_cap_exhausted`` record whose tripping requeue was a provider
+      5xx (its cause, ``orchestrator/src/orchestrator/digest.py::escalation_cause``);
+    * the outage's own narrative record, category ``api_degraded``
+      (``orchestrator/src/orchestrator/api_degraded.py``).
     """
-    return escalation_cause(esc) == RequeueCause.PROVIDER_SERVER_ERROR
+    return (
+        esc.category == EscalationCategory.API_DEGRADED
+        or escalation_cause(esc) == RequeueCause.PROVIDER_SERVER_ERROR
+    )
 
 
 class ApiHealthPolicy:
@@ -108,6 +149,7 @@ class ApiHealthPolicy:
         *,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         recheck_wait: RecheckWait = wait_for_report,
+        on_report: OutageObserver = _ignore_outage,
     ) -> None:
         self._gate = gate
         self._config = config
@@ -118,6 +160,7 @@ class ApiHealthPolicy:
         # when evidence arrives rather than on a timer alone.
         self._reported = asyncio.Event()
         self._recheck_wait = recheck_wait
+        self._on_report = on_report
         # Tasks whose block is waiting in wait_until_steward_allowed right now.
         self._deferring: set[str] = set()
         # The general run-slot pool's size, once the harness has built it.
@@ -159,9 +202,14 @@ class ApiHealthPolicy:
         breaker gathers no evidence.  Otherwise the config's thresholds are
         pushed onto the live gate first, then the outcome is reported and every
         deferred steward is woken to re-check.
+
+        Either way the ``on_report`` observer is then handed the current
+        :class:`ProviderOutage`, None when disabled or Closed.  An observer that
+        raises is logged and never fails the invocation that reported.
         """
         config = self._config()
         if not config.enabled:
+            self._notify_observer()
             return None
         try:
             self._gate.retune(
@@ -177,7 +225,27 @@ class ApiHealthPolicy:
         state = await self._gate.report(outcome, task_id=task_id, account=account, role=role)
         reported, self._reported = self._reported, asyncio.Event()
         reported.set()
+        self._notify_observer()
         return state
+
+    def _notify_observer(self) -> None:
+        try:
+            self._on_report(self._current_outage())
+        except Exception:
+            logger.warning('api_health outage observer failed; the report stands', exc_info=True)
+
+    def _current_outage(self) -> ProviderOutage | None:
+        """The outage on the escape clock :meth:`suppresses_steward` reads, or None."""
+        degraded = self._degraded_state()
+        if degraded is None:
+            return None
+        state, escape_at = degraded
+        return ProviderOutage(
+            since=state.since,
+            stats=state.stats,
+            escape_at=escape_at,
+            escape_reached=self._seconds_until(escape_at) <= 0,
+        )
 
     def throttles_dispatch(self) -> bool:
         """True while dispatch is held to one in-flight probe (decision 10)."""
@@ -262,9 +330,20 @@ class ApiHealthPolicy:
 
     def _seconds_to_escape(self) -> float | None:
         """Seconds until the escape, or None when nothing is suppressed at all."""
+        degraded = self._degraded_state()
+        return None if degraded is None else self._seconds_until(degraded[1])
+
+    def _degraded_state(self) -> tuple[Open | Probing, datetime] | None:
+        """The enabled breaker's degraded gate state and its escape instant, or None.
+
+        The escape is the ORIGINAL trip plus the call-time
+        ``api_health.max_open_before_l2_hours``: the one escape clock.
+        """
         config = self._config()
         state = self._gate.state()
         if not config.enabled or not isinstance(state, Open | Probing):
             return None
-        escape_at = state.since + timedelta(hours=config.max_open_before_l2_hours)
-        return (escape_at - self._wall_clock()).total_seconds()
+        return state, state.since + timedelta(hours=config.max_open_before_l2_hours)
+
+    def _seconds_until(self, instant: datetime) -> float:
+        return (instant - self._wall_clock()).total_seconds()

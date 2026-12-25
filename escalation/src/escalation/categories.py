@@ -23,6 +23,7 @@ from enum import StrEnum, unique
 class EscalationCategory(StrEnum):
     ADJUDICATOR_CONFIG_DEFECT = 'adjudicator_config_defect'
     ALREADY_LANDED = 'already_landed'
+    API_DEGRADED = 'api_degraded'
     BACKGROUND_SERVICE_FAILING = 'background_service_failing'
     BRANCH_RESET = 'branch_reset'
     BYPASS_DONE = 'bypass_done'

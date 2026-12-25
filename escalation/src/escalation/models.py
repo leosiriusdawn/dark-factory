@@ -1000,6 +1000,7 @@ class Sentinel(StrEnum):
     # Exact dunder sentinels (one record family each).
     ANCHOR_COVERAGE_LOW = '__anchor_coverage_low__'
     ANCHORLESS_RATE = '__anchorless_rate__'
+    API_DEGRADED = '__api_degraded__'
     BACKFILL_OVERSTAY_RATE = '__backfill_overstay_rate__'
     CONTINUITY_PROBE = '__continuity_probe__'
     DESCOPE_GATE_GIT_ERROR_STORM = '__descope_gate_git_error_storm__'
