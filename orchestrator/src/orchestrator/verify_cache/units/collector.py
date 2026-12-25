@@ -434,12 +434,16 @@ def _pause(seconds: float) -> None:
     threading.Event().wait(seconds)
 
 
-def session_alive(sid: int) -> bool:
-    """Whether any process on this host is in session *sid* (field 6 of /proc/<pid>/stat): its
-    leader, whose pid is *sid*, when that still lives, else any process found by a scan of /proc."""
-    if _session_of(Path('/proc', str(sid))) == sid:
+#: Where this host's processes are listed, one directory per pid.
+PROC: Final = Path('/proc')
+
+
+def session_alive(sid: int, *, proc: Path = PROC) -> bool:
+    """Whether any process listed in *proc* is in session *sid* (field 6 of <pid>/stat): its
+    leader, whose pid is *sid*, when that still lives, else any process a scan of *proc* finds."""
+    if _session_of(proc / str(sid)) == sid:
         return True
-    return any(_session_of(Path(entry.path)) == sid for entry in os.scandir('/proc') if entry.name.isdigit())
+    return any(_session_of(Path(entry.path)) == sid for entry in os.scandir(proc) if entry.name.isdigit())
 
 
 def _session_of(process: Path) -> int | None:

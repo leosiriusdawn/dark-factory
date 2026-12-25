@@ -6,7 +6,6 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
-import os
 import threading
 import time
 from contextlib import ExitStack
@@ -487,11 +486,30 @@ class TestStop:
         assert (scene.session_dir / journal.COLLECTOR_STOP).exists()
 
 
+def _process(proc: Path, pid: int, sid: int) -> None:
+    """A /proc entry for *pid* in session *sid*, its name holding the ') ' its parser must skip."""
+    (proc / str(pid)).mkdir(parents=True)
+    (proc / str(pid) / 'stat').write_text(f'{pid} (odd) name) S 1 {pid} {sid} 0 -1 4194560\n')
+
+
 class TestSessionAlive:
-    def test_this_processs_own_session_is_alive(self) -> None:
-        assert collector.session_alive(os.getsid(0))
+    def test_a_session_whose_leader_lives_is_alive(self, tmp_path: Path) -> None:
+        _process(tmp_path, 4000, 4000)
 
-    def test_a_session_id_no_process_can_have_is_not(self) -> None:
-        pid_max = int(Path('/proc/sys/kernel/pid_max').read_text())
+        assert collector.session_alive(4000, proc=tmp_path)
 
-        assert not collector.session_alive(pid_max + 1)
+    def test_a_session_whose_leader_is_gone_is_alive_while_another_member_lives(self, tmp_path: Path) -> None:
+        _process(tmp_path, 4100, 4000)
+
+        assert collector.session_alive(4000, proc=tmp_path)
+
+    def test_a_leader_pid_reused_in_another_session_is_not_the_session(self, tmp_path: Path) -> None:
+        _process(tmp_path, 4000, 77)
+        _process(tmp_path, 4200, 77)
+
+        assert not collector.session_alive(4000, proc=tmp_path)
+
+    def test_a_session_with_no_process_left_is_not_alive(self, tmp_path: Path) -> None:
+        (tmp_path / 'self').mkdir()
+
+        assert not collector.session_alive(4000, proc=tmp_path)
