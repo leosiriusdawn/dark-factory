@@ -9,36 +9,21 @@ from __future__ import annotations
 import asyncio
 import types
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from _merge_tool_calls import call_merge_request
+from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.worker import InFlightMergeRegistry
+from orchestrator.task_priority import TaskPriority
 from shared.task_read import TaskFound
 
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-try:
-    from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
-    from orchestrator.event_store import EventStore, EventType
-    from orchestrator.merge_lane.worker import InFlightMergeRegistry
-    from orchestrator.task_priority import TaskPriority
-    _ORCHESTRATOR_AVAILABLE = True
-except ImportError:
-    _ORCHESTRATOR_AVAILABLE = False
-    OrchestratorConfig: Any = None  # type: ignore[assignment,misc]
-    EventStore: Any = None  # type: ignore[assignment,misc]
-    EventType: Any = None  # type: ignore[assignment,misc]
-    InFlightMergeRegistry: Any = None  # type: ignore[assignment,misc]
-    TaskPriority: Any = None  # type: ignore[assignment,misc]
-
-
 pytestmark = [
     pytest.mark.asyncio,
-    pytest.mark.skipif(
-        not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed'
-    ),
     pytest.mark.medium,
 ]
 
@@ -67,12 +52,9 @@ async def test_a_submitted_request_is_queued_at_its_tasks_tier(tmp_path: Path) -
         merge_inflight_registry=InFlightMergeRegistry(),
     )
 
-    await asyncio.wait_for(
-        call_merge_request(
-            server, task_id='10118', branch='10118',
-            worktree=str(tmp_path / 'wt'), wait_secs=0,
-        ),
-        timeout=5.0,
+    await call_merge_request(
+        server, task_id='10118', branch='10118',
+        worktree=str(tmp_path / 'wt'), wait_secs=0,
     )
 
     [queued] = store.fetch_events_by_type_all_runs(EventType.merge_queued, task_id='10118')
