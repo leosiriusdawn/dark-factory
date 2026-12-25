@@ -8376,7 +8376,7 @@ class TaskWorkflow:
             logger.warning(
                 'Task %s: failed to refresh metadata before %s write; '
                 'falling back to in-memory metadata '
-                '(memory_hints may be clobbered): %s',
+                '(the in-memory mirror may miss newer backend keys): %s',
                 self.task_id, log_context, exc,
             )
             return None

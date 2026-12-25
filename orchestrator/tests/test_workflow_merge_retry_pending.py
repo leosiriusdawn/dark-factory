@@ -287,8 +287,7 @@ class TestStampClearHelpers:
 
         ``metadata_mode='replace'`` changes the blast radius of a stale payload.
         ``_merge_fresh_metadata`` deliberately swallows a ``get_task`` failure and
-        returns the in-memory metadata ALONE (its own docstring warns
-        'memory_hints may be clobbered').  Under the old 'merge' mode that only
+        returns the in-memory metadata ALONE.  Under the old 'merge' mode that only
         risked the keys actually supplied; under 'replace' the same fallback
         DELETES every backend-only key — so the fix for a stamp that will not
         clear could destroy ``memory_hints`` re-attached by Stage-2 reconciliation.
