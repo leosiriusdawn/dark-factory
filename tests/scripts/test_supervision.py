@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+from functools import partial
 
 import pytest
 from _supervision import (
@@ -23,6 +24,7 @@ from _supervision import (
     PortAndActiveState,
     PortAndHttp,
     Probe,
+    RawStaleness,
     Redeploy,
     RemovalProbe,
     RemovalWaiver,
@@ -30,6 +32,7 @@ from _supervision import (
     ReviveCap,
     StalenessOutcome,
     StalenessPolicy,
+    StalenessView,
     StartProperty,
     StaticUnits,
     StormEscape,
@@ -40,11 +43,13 @@ from _supervision import (
     UnitCoverage,
     UnitDecision,
     UnitOutcome,
+    UnitStaleness,
     UnitState,
     liveness_coverage,
     liveness_pass,
     report,
     staleness_pass,
+    staleness_view,
 )
 from _systemd import Phase, Registration, ReviveOutcome
 from _watchdog_crash_loop import AlarmKind, CrashLoopAlarm
@@ -1909,3 +1914,129 @@ class TestReport:
 
         assert lines == []
         assert rc == 0
+
+
+OTHER_SERVICE = "orchestrator-other.service"
+
+
+def view_host() -> FakeHost:
+    """A stale A, a fresh B, an installed C that is not running, and a running unit with no socket."""
+    host = fleet_stale_host(FLEET_A, FLEET_B, FLEET_C)
+    host.start_unit(FLEET_B, ago_secs=1000)
+    host.systemd.running.remove(FLEET_C)
+    host.start_unit(OTHER_SERVICE, ago_secs=3600)
+    return host
+
+
+def view_of(spec: TierSpec, host: FakeHost) -> StalenessView:
+    view = staleness_view(spec, host)
+    assert view is not None
+    assert host.mutating_calls == 0
+    return view
+
+
+class TestStalenessView:
+    def test_rows_are_the_running_units_then_the_installed_ones_not_running(self) -> None:
+        host = view_host()
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        start = partial(exec_main_start, host)
+        assert view.units == (
+            UnitStaleness(FLEET_A, start(FLEET_A), RawStaleness.STALE, True),
+            UnitStaleness(FLEET_B, start(FLEET_B), RawStaleness.FRESH, True),
+            UnitStaleness(OTHER_SERVICE, start(OTHER_SERVICE), RawStaleness.STALE, False),
+            UnitStaleness(FLEET_C, start(FLEET_C), RawStaleness.NOT_RUNNING, True),
+        )
+
+    def test_it_carries_the_newest_commit_and_the_deploy_clock(self) -> None:
+        host = view_host()
+        host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 7200
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert view.newest_commit == host.commit_epoch
+        assert view.last_deploy == host.now() - 7200
+        assert host.called("newest_commit_epoch") == [(FLEET_WATCHED,)]
+        assert host.called("read_clock") == [(FLEET_DEPLOY_CLOCK,)]
+
+    def test_any_stale_counts_only_stale_rows(self) -> None:
+        host = view_host()
+        assert view_of(fleet_staleness_spec(), host).any_stale is True
+
+        host.systemd.running.remove(FLEET_A)
+        host.systemd.running.remove(OTHER_SERVICE)
+        del host.systemd.props[FLEET_B]["ExecMainStartTimestamp"]
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert {row.verdict for row in view.units} == {
+            RawStaleness.NOT_RUNNING, RawStaleness.UNKNOWN
+        }
+        assert view.any_stale is False
+
+    def test_no_newest_commit_reads_every_running_row_unknown(self) -> None:
+        host = view_host()
+        host.commit_epoch = None
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert [row.verdict for row in view.units] == [
+            RawStaleness.UNKNOWN, RawStaleness.UNKNOWN, RawStaleness.UNKNOWN,
+            RawStaleness.NOT_RUNNING,
+        ]
+        assert view.any_stale is False
+
+    def test_a_raising_show_reads_its_row_unknown_with_one_warning(self) -> None:
+        host = view_host()
+        host.systemd.failing_units[FLEET_A] = RuntimeError("show broke")
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert view.units[0] == UnitStaleness(FLEET_A, None, RawStaleness.UNKNOWN, True)
+        assert view.units[1].verdict is RawStaleness.FRESH
+        (warning,) = host.lines
+        assert warning.startswith("WARNING:") and FLEET_A in warning and "show broke" in warning
+
+    def test_a_raising_clock_read_leaves_last_deploy_unknown_with_one_warning(self) -> None:
+        host = view_host()
+        host.raising["read_clock"] = OSError("clock broke")
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert view.last_deploy is None
+        assert len(view.units) == 4
+        (warning,) = host.lines
+        assert warning.startswith("WARNING:") and "clock broke" in warning
+
+    @pytest.mark.parametrize("enumeration", ["installed_sockets", "running_units"])
+    def test_a_raising_enumeration_lists_no_rows_with_one_warning(self, enumeration: str) -> None:
+        host = view_host()
+        host.raising[enumeration] = OSError("systemctl broke")
+
+        view = view_of(fleet_staleness_spec(), host)
+
+        assert view.units == ()
+        (warning,) = host.lines
+        assert warning.startswith("WARNING:") and "systemctl broke" in warning
+
+    def test_each_enumeration_runs_once(self) -> None:
+        host = view_host()
+
+        view_of(fleet_staleness_spec(), host)
+
+        assert host.called("installed_sockets") == [(FLEET_GLOB,)]
+        assert host.called("running_units") == [("orchestrator-*.service",)]
+
+    def test_a_spec_without_a_staleness_policy_has_no_view(self) -> None:
+        assert staleness_view(fleet_liveness_spec(), view_host()) is None
+
+    def test_a_static_unit_is_one_supervised_row_whether_or_not_it_runs(self) -> None:
+        host = stale_host()
+        host.systemd.running.clear()
+
+        view = view_of(supervised_spec(), host)
+
+        assert view.units == (
+            UnitStaleness(FM_UNIT, active_enter(host), RawStaleness.STALE, True),
+        )
+        assert host.called("running_units") == []
