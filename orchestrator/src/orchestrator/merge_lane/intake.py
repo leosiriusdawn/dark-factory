@@ -41,6 +41,8 @@ from orchestrator.merge_lane.types import (
     SubmitterLane,
     TerminalOutcomeRecord,
     _InFlightEntry,
+    abandoned_reason,
+    raised_reason,
 )
 from orchestrator.merge_pool_facts import queued_request_fields
 from orchestrator.task_priority import (
@@ -449,9 +451,9 @@ def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeR
         'route': req.route,
     }
     if fut.cancelled():
-        return TerminalOutcomeRecord(state='abandoned', **identity)
-    if fut.exception() is not None:
-        return TerminalOutcomeRecord(state='error', **identity)
+        return TerminalOutcomeRecord(state='abandoned', reason=abandoned_reason(fut), **identity)
+    if (exc := fut.exception()) is not None:
+        return TerminalOutcomeRecord(state='error', reason=raised_reason(exc), **identity)
     outcome: MergeOutcome = fut.result()
     return TerminalOutcomeRecord.of_outcome(outcome=outcome, **identity)
 

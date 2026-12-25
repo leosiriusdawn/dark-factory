@@ -149,6 +149,26 @@ def _cancel_args(future: asyncio.Future | None) -> tuple[Any, ...]:
     return ()
 
 
+NO_STATED_CANCEL_CAUSE = 'cancelled with no stated cause'
+
+
+def abandoned_reason(future: asyncio.Future) -> str:
+    """The reason a cancelled *future*'s terminal record states: its cancel message's cause."""
+    for message in _cancel_args(future):
+        match message:
+            case OperatorMergeCancel() | LastWaiterDetached():
+                return message.describe()
+            case _:
+                return f'cancelled: {message}'
+    return NO_STATED_CANCEL_CAUSE
+
+
+def raised_reason(error: BaseException) -> str:
+    """The reason the terminal record of a future that raised *error* states."""
+    text = str(error)
+    return f'{type(error).__name__}: {text}' if text else type(error).__name__
+
+
 @dataclass
 class _InFlightEntry:
     """Registry slot for a single in-flight merge branch.
@@ -546,7 +566,8 @@ class InFlightMergeRegistry:
         Returns the remaining waiter count (0 when the last waiter detaches).
 
         When the count reaches zero the entry is considered abandoned:
-        ``primary_future`` is cancelled (if not already done), which fires
+        ``primary_future`` is cancelled (if not already done) with a
+        :class:`LastWaiterDetached` message naming *request_id*, which fires
         the existing acquire-time release done-callback (slot freed) and
         makes the existing ``_request_abandoned`` checkpoint return True at
         the next worker poll — dropping the queued work with ZERO worker code
@@ -581,7 +602,7 @@ class InFlightMergeRegistry:
         if not entry.waiters:
             pf = entry.primary_future
             if pf is not None and not pf.done():
-                pf.cancel()
+                pf.cancel(LastWaiterDetached(request_id))
         return len(entry.waiters)
 
     def re_snapshot(self, branch: str, new_tip: str) -> bool:
@@ -826,6 +847,19 @@ class OperatorMergeCancel:
     @classmethod
     def carried_by(cls, error: asyncio.CancelledError) -> OperatorMergeCancel | None:
         return next((arg for arg in error.args if isinstance(arg, cls)), None)
+
+    def describe(self) -> str:
+        return f"cancelled by an operator's merge_cancel of {self.request_id}"
+
+
+@dataclass(frozen=True)
+class LastWaiterDetached:
+    """The message :meth:`InFlightMergeRegistry.detach` cancels a primary future with when its last waiter detaches."""
+
+    request_id: str
+
+    def describe(self) -> str:
+        return f'abandoned: its last waiter, {self.request_id}, detached'
 
 
 @dataclass
