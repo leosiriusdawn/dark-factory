@@ -59,8 +59,7 @@ a recording needs no declared input list.
 
 It fails only where something the process depends on was not observed. Known cases, which nothing here
 prevents and only the loop or the spot check can find: time and date, randomness (random devices included),
-scheduling, the modification times and sizes a `stat` returns, and a file another test wrote that is itself
-never traced. A8.4 closes the others that were found in review.
+scheduling, and the modification times and sizes a `stat` returns. A8.4 closes the others that were found in review.
 
 **Why this is not stage 2's design.** A pytest test shares a process with others, so its inputs must be
 inferred from the functions it executed. These units do not. Stage 2 (task 13342) stays as it is.
@@ -84,17 +83,17 @@ three variables:
 - `DF_VERIFY_UNITS_SESSION`: the session directory, private to this command.
 - `DF_VERIFY_UNITS_ON`: the classes whose state is `on`, for a project that must stand another mechanism down.
 
-All three unset means no cache: the project builds and runs everything. They are not handed over when no class
-is allowed, when `DF_VERIFY_CACHE=off`, while the plan's kill switch is live, or to a host whose latest canary
-failed (A8.6). They are never part of what is compared, and `run` removes all three from what it starts, so a
-test that itself runs tests is observed once, from outside.
+All three unset means no cache: the project builds and runs everything. They are not handed over when no class is
+allowed, when `DF_VERIFY_CACHE=off`, or while the plan's kill switch is live. They are never part of what is
+compared, and `run` removes all three from what it starts, so a test that itself runs tests is observed once,
+from outside.
 
 `session.json` in that directory (`df.verify-session/1`) says what only the dispatcher knows: the role, whether
 this is a retry, whether this `target/` may become the warm base (R9), each class's state, the pinned units and
 programs, the units in open flake debt, the spot check's share and seed, whether the canary is due on this host,
 the time by which the command will be stopped, and the file of recordings. The executable keeps the rest of its
-state there too: the traces, and a journal in which it marks its first use, and every unit entered, started or
-replayed, each before it takes effect.
+state there too: the traces, and a journal in which it marks its first use, each unit entered and each replay
+before they take effect, and how each unit that ran ended, a stop by the runner included.
 
 The *report* (`df.verify-report/1`) holds the host, how the session ended, the programs built and left out with
 their tests, and per unit what was decided, the reason, how it ended, its CPU and the tracer's; the new
@@ -112,8 +111,8 @@ person, a fixture or a leaf's own check uses the calls without a dispatcher. Wit
 |---|---|---|
 | `begin --programs <file> --policy <file>` | before a pass builds its test programs | the programs this pass would build. Answers the names to build: in `log`, always all of them |
 | `open --programs <file> --policy <file>` | after that build and its listing, before the pass runs | the programs that were built, whatever `begin` had answered. Makes build recordings, decides the pass's units, and answers the final list of programs left out |
-| `run --class <c> --unit <id> --attempt <n> [--output <path>] --policy <file> -- <argv>` | as the prefix of every test process | replays, or runs `argv` observed. Its exit status is the test's |
-| `close` | once, at the end of the command, on every exit path the project controls | the canary, and the session report |
+| `run --class <c> --unit <id> --attempt <n> [--output <path>]... [--limit <seconds>] --policy <file> -- <argv>` | as the prefix of every test process | replays, or runs `argv` observed. Its exit status is the test's |
+| `close` | once, at the end of the command, on every exit path the project controls | the session report |
 
 `begin` and `open` belong to compiled programs and are called once per pass. A unit of another class is decided
 at its own `run`. A command without a Rust pass calls only `run` and `close`. A build tool may build a program
@@ -165,8 +164,8 @@ that `begin` left out because it builds several together; `open` counts it as bu
   if the launch is equal. A recording whose launch was equal and whose command was not is of no use to `begin`,
   and the report names the variable that differed.
 - **Outputs.** `--output` names a file outside the unit's temporary directory that it writes for its caller, such
-  as a count of its tests. Its content is stored with the recording and written again at a replay. Its path is a
-  placeholder in the stored command.
+  as a count of its tests, or a mark its caller's retry reads. It may be given more than once. Its content is
+  stored with the recording and written again at a replay. Its path is a placeholder in the stored command.
 - **Policy.** The project's `--policy` file, tracked in its repository, has rows of these kinds: a variable to
   fix or remove, a path to ignore, and a unit never to trace or a program never to give a build recording. A row
   of the last two kinds can hide an input or keep something out for good, so it carries an owner, a live task or
@@ -181,11 +180,12 @@ and traces the unit and its descendants with the options `df_child_trace.py` use
 line for both. The tracer is in production for the observed pass, inside pytest only and for reads only:
 `_read_open` drops opens carrying `O_WRONLY` or `O_TRUNC`, takes `O_RDWR` and `O_CREAT` opens for reads, and the
 parser drops the rename and removal calls strace prints. It also resolves `..` in a path by its text, which is
-wrong behind a symbolic link, and never asks strace for changes made through an open descriptor (`fchmod`,
-`ftruncate`, `futimens`). Leaf B adds a start outside pytest, the parsing of writes, those calls, and the path as
-the program gave it; a path it cannot resolve for certain makes the unit unrecordable.
-`df_access_classes.py::classify` stays the one table of what kind of path an access touched. The table below says
-what is stored for each kind, and is where A8 differs from A7: A7 ignores host libraries, A8 hashes them.
+wrong behind a symbolic link, and it misses changes made through an open descriptor: strace is not asked for
+`fchmod` and `ftruncate`, and a `utimensat` that names no path is not parsed. Leaf B adds a start outside pytest,
+the parsing of writes, those three, and the path as the program gave it; a path it cannot resolve for certain
+makes the unit unrecordable. `df_access_classes.py::classify` stays the one table of what kind of path an access
+touched. The table below says what is stored for each kind, and is where A8 differs from A7: A7 ignores host
+libraries, A8 hashes them.
 
 | Observed | Stored as |
 |---|---|
@@ -203,26 +203,29 @@ what is stored for each kind, and is where A8 differs from A7: A7 ignores host l
 | a connection outside its own process tree, another process's `/proc`, git's refs or object store | *live*: the unit is not recorded |
 
 **What the unit saw, and not what came later.** The collector reads these answers after the unit has ended, so it
-must know that nothing changed in between. An observed file outside the unit's temporary directory counts only
-if its change time is older than the unit's start. An absent path counts only if it is still absent and, in a
-directory a verify can write, that directory has not changed since the unit's start either. Otherwise the unit
-is not recorded.
+must know that nothing changed in between. An observed file outside the unit's temporary directory counts only if
+its change time is older than the unit's start. Otherwise the unit is not recorded.
 
-**Tests that write for each other.** `close` compares what the units of the session wrote outside their
-temporary directories with what others observed. A unit that observed such a path, before or after it was
-written, is not recorded. If a unit that *replayed*, or belongs to a program left out, holds an observation of such
-a path, its recordings are evicted and the session is void (R1): the write is new, and a real run might have seen
-it. That happens once per new write, since such a reader is not recorded again.
+**Tests that write for each other.** This concerns paths in a directory a verify can write: `target/`, anything
+untracked in the checkout, `/tmp`. An answer about one counts for a recording only if the path has not changed
+since the first unit started after the last build, which leaves out what an earlier test wrote. At `close` such
+answers are asked again, for the units about to be recorded, for those that replayed and for those of programs
+left out. A changed answer means: the first are not recorded; for the others, the recordings are evicted and the
+session is void (R1), because a real run might have seen the change. This needs no knowledge of who wrote, so it
+also covers writers that are not traced. It happens once per new writer, since such a reader is not recorded
+again. Two commands of one verify that run at once race in a real run too, and are not compared.
 
 **Before a build.** Observations are asked again at the decision: at `open`, at `run`, or at `begin` for a
 program that may be left out. A program with a unit that read the *content* of a file a verify can write, its own
 program excepted, is always built. Absence in such a directory (every program probes `target/` for its libraries)
 is asked at `begin`, and again at `open` for the programs left out; if it no longer holds, the session is void.
 
-**Which process does this.** For Rust, `run` only looks up what `open` decided. An infra or GUI unit is long enough
-that its `run` may start Python once to decide. The first call of a session starts the collector and `close` ends
-it; it also ends by itself when the command's process tree is gone. `begin` and `close` return only after it has read
-every unit that ended before them, so that the next pass's build does not change files it has yet to read.
+**Which process does this.** For Rust, `open` decides, and `run` only looks the decision up and compares the
+command it was really given with the recorded one. If they differ, the unit runs, whatever `open` had decided. An
+infra or GUI unit is long enough that its `run` may start Python once to decide. The first call of a session
+starts the collector and `close` ends it; it also ends by itself when the command's process tree is gone. `begin`
+and `close` return only after it has read every unit that ended before them, so that the next pass's build does
+not change files it has yet to read.
 
 Units not recorded are counted by reason in the report. No task is filed for them in this version: by text
 search 72 of 315 reify infra scripts touch git's store and 74 of 439 files of infra tests name a fixed `/tmp`
@@ -252,12 +255,13 @@ built at is a fact of the build, so a host that builds elsewhere does not match.
   recording. Nobody retries on an exit status, because a fault and a failing test look alike there; within one
   dispatch no test's first attempt runs twice. A verify is *no verdict*, and the dispatcher runs the whole of it
   once more without the cache and with a full time limit, in two cases. It passes, and a session is void, or was
-  used with a class `on` and has no complete report. Or it fails, no unit that started has failed, and the
-  journal has a unit that was entered and neither started nor replayed, which is what a crash or a hang of `run`
-  leaves. Any other failure stands. A session the project never used needs no report; one whose directory cannot
-  be read back counts as used. The event always says which of *off*, *unused*, *reported*, *unreported* or *void*
-  each session was, with the reason. Three verifies in a row on one host that could not use the cache, a tracer
-  that cannot start included, raise one level-1 escalation.
+  used with a class `on` and has no complete report. Or it fails, no unit in the journal has ended in failure,
+  and one was entered and has no end, which is what a `run` that was killed leaves. Any other failure stands. So
+  a fault of the cache can now and then cost a red verify, when it leaves no mark or falls together with a test
+  that failed and passed on retry. It cannot cost a wrong green one. A session the project never used needs no
+  report; one whose directory cannot be read back counts as used. The event always says which of *off*, *unused*,
+  *reported*, *unreported* or *void* each session was, with the reason. Three verifies in a row on one host that
+  could not use the cache, a tracer that cannot start included, raise one level-1 escalation.
 - **R2 A replay cites** the recording and the event that ran it, for units of programs left out too. The
   dispatcher backs every citation against its registry before the verdict is used, as I9 does today; a recording
   evicted meanwhile backs nothing.
@@ -345,10 +349,12 @@ refiled by the agent that finds out.
 **The later runs** are up to three, and stop when two agree. `run` does them itself, at once, before it returns
 the failure: a unit whose recording held has failed at its first attempt, and its command, environment and files
 are all still there, on a remote host as on a local one. They run observed, and are neither recorded nor counted
-as attempts. A run that could not start the test counts for neither side. `run` begins one only while the later
-runs of the session have taken less than ten minutes together and the command's own limit is further away than
-that, so no lane budget changes (INV-16); a runner's own limit per test may cut them off too. They never change a
-verdict: `run` returns the first failure, and the project's own rules, its retries included, decide from there.
+as attempts. The first attempt's outputs are set aside before them and put back after them, so the caller finds
+what the failure left. A run that could not start the test counts for neither side. `run` begins them only if
+three runs as long as the first fit into what is left of ten minutes for the session, of the command's own limit,
+and of `--limit`, the time the project's runner gives this unit; so no lane budget changes (INV-16), and a
+failure does not become a timeout. Otherwise the divergence is unclassified. They never change a verdict: `run`
+returns the first failure, and the project's own rules, its retries included, decide from there.
 
 **On every divergence, with no human involved:**
 1. Every recording of the unit is evicted at once, in `log` and in `on`; for a wrong build, every build recording
@@ -376,14 +382,15 @@ each pin's age.
 `units status` prints, per class, each condition and whether it is met, and "nothing recorded yet" where no
 verify has written.
 
-**The canary** is a small program of dark-factory's own, run in a fresh session of its own by a `close` whose
-session says it is due: once a day on each host. It has one input the tracer cannot see and one it can. Two
+**The canary** is a small program of dark-factory's own, run in a fresh session of its own by the first call of a
+session that says it is due: once a day on each host. It has one input the tracer cannot see and one it can. Two
 things must happen: after the hidden input changes, the recording still holds and three runs fail, which must be
 classified as a missed input; after the visible input changes, the recording must not hold. The first shows that
 checking and classifying work on that host, the second that observing does. It is never pinned, filed or counted,
-and proves nothing about the project's tests. A host that fails it gets no session, in `log` or in `on`, except
-one a day for the canary alone, until it passes: what it recorded would serve other hosts. Two days in a row
-raise one level-1 escalation.
+and proves nothing about the project's tests. If it fails, that session goes on as if there were no cache:
+nothing replays, is left out or is recorded. Until the host passes again the canary is due in each of its
+sessions, recordings it made since it last passed are evicted, because they serve other hosts, and nothing from
+its sessions still running is admitted or backed. Two days in a row raise one level-1 escalation.
 
 This is weaker evidence than it looks. A missed input shows only when a test that would have replayed fails,
 and few fail: on verify-trial 16 Rust tests in seven days, all in task verifies. The spot check, which never
@@ -412,9 +419,10 @@ a merge verify in the last 24 hours, an event with a non-zero count of units tha
 check on <class>`: the class is on and an event since then shows replayed units; for `rust`, also a program left
 out.
 
-**After a restart** the loop goes on where it was: the period's start, the counts, the canary's results, pins, the
-filing cap and the streaks are registry rows, written in the same step as the event (INV-15). A verify that a
-restart cuts off reports nothing. Its divergence, if it had one, shows again when the unit next runs.
+**After a restart** the loop goes on where it was: the period's start, the counts, the canary's results, pins,
+the filing cap, the streaks and the sessions handed out are registry rows, written in the same step as the event
+(INV-15). A verify that a restart cuts off reports nothing. If it was in the middle of a spot check that had
+found something, that must not be lost: the next session also draws what a session without a report had drawn.
 
 ## A8.7 Resolved design decisions
 
@@ -430,7 +438,7 @@ restart cuts off reports nothing. Its divergence, if it had one, shows again whe
    the units' rule is added to it by name: `auto` is allowed only while the spot check's share is above zero.
 6. The step skip-set (`DF_VERIFY_SKIP_STEPS`), its step ids and its inputs table are withdrawn. The attestation
    clause of the same section stays.
-7. The later runs happen inside `run`, and the canary inside `close`. Doing them after the report would need a
+7. The later runs and the canary happen inside the verify command. Doing them after the report would need a
    checkout nobody holds any more, a second remote command, and a way to start a test again from its name alone.
 8. The runner gets all it needs with each dispatch and keeps nothing. A cache there would break I8 to save a few
    megabytes per verify.
@@ -453,12 +461,13 @@ and the flake ledger can be read.
 | 7 | a host tool a script executes changes; or only the executable bit of a file it tests with `-x`; or the target of a link it follows | that script runs |
 | 8 | a unit connects outside its own tree, or writes outside its temporary directory | never recorded; counted by reason |
 | 9 | unit A writes a file in `target/` that unit B reads, A before B and B before A | neither is recorded |
-| 9a | the same, but A begins to write it only after B was recorded, and B replays | no verdict; run once more without the cache; B's recordings are evicted; the next verify is not void |
+| 9a | the same, but A begins to write it only after B was recorded, and B replays; A traced, and A not traced | no verdict; run once more without the cache; B's recordings are evicted; the next verify is not void |
 | 10 | a unit fails, then passes on retry, by the project's own retry and by a retry verify | not recorded; the project's verdict stands |
 | 11 | a holding unit depends on an unobserved input, which changes; it fails and fails again twice | missed input: evicted, pinned, filed; the period restarts |
 | 12 | a holding unit fails once and then passes twice | unstable result: evicted, pinned, filed with the project; the period goes on |
 | 13 | the executable is missing; `begin` or `open` crashes or hangs; `run` meets a fault of its own before the test starts | everything not yet replayed builds and runs; no first attempt runs twice; the reason is on the event |
-| 13a | `run` is killed before the test starts | the command fails; no verdict; run once more without the cache |
+| 13a | `run` is killed while its unit is entered, and nothing else fails | the command fails; no verdict; run once more without the cache |
+| 13b | the launch is equal and `open` decided to replay, but the prefix's environment has a variable the recording's had not | the unit runs, and the report names the variable |
 | 14 | units replayed, the verify passes, and `close` crashes or its report is lost | no verdict; run once more without the cache |
 | 15 | the runner cites a recording evicted meanwhile, by another verify's divergence | no verdict; run once more without the cache |
 | 16 | the test filter changes and nothing else does; then the filter changes back after the program changed | programs are built; no test is dropped |
@@ -471,13 +480,15 @@ and the flake ledger can be read.
 | 22 | the session says this `target/` may become the warm base | every program is built, whatever holds |
 | 23 | a script imports a Python module that is then edited to the same size and time, with bytecode caches present, started plain and with `-I` | the script runs |
 | 24 | a unit writes a temporary file, then renames it to a path in the checkout | never recorded |
-| 25 | a holding unit fails and its later runs are cut off by a time limit | unclassified: evicted, pinned, filed; the period does not restart, and the class does not turn on |
+| 25 | a holding unit fails and there is no time for the later runs | unclassified: evicted, pinned, filed; the period does not restart, and the class does not turn on |
 | 26 | a source begins to include a file; that file alone changes in the next verify | the program is built |
 | 27 | a second candidate for a module appears beside the first | the program is built, and the compile error is the verify's failure |
-| 28 | a unit with an `--output` replays | the output file has the recorded content |
+| 28 | a unit with an `--output` replays; one fails, and its later runs write other content | the file has the recorded content; the file has the first failure's content |
 | 29 | a class recorded offline: a verify, the offline command on the landed head in a checkout of its own, a second verify | nothing traced in the verify; units would replay in the second |
 | 30 | a verify with replays passes | no tree-tier or module-tier entry is recorded |
 | 31 | a verify's test and lint commands run at once, each with units; the report of one is lost | one verify is counted; no verdict |
+| 32 | the canary fails on one host while another session of it runs | neither session's recordings are admitted, those since its last pass are evicted, and a pass that rests on replays there is no verdict |
+| 33 | the dispatcher restarts during a spot check; the next draw would be empty | the next session draws the same programs again |
 
 ## A8.9 Seams
 
@@ -497,9 +508,9 @@ get only the calls into it. Files are the main ones.
 | # | Task | Files | Signal | After |
 |---|---|---|---|---|
 | A | Registry tables: unit and build recordings with CPU and wall time, observation sets by content, pins, class state, the loop's counters; expiry, eviction, and the caller that deletes old rows. The typed documents of A8.4: session, programs, build answer, policy, report | `verify_cache/units/store.py`, `units/documents.py`, `verify_cache/registry.py`, `verify_cache/status.py`, `cli.py` | unlocks B; `orchestrator verify-cache units status` prints class states and counts, with `--json` too, and says "nothing recorded yet" for an empty store | — |
-| B | `run`: observed execution of one process tree outside pytest; writes; the observation table and its change-time rule; policy; outputs; the per-session collector; the `session` call on a private store; the three calls strace is not asked for today | `df_verify_units.py`, `df_child_trace.py`, `df_child_trace_writes.py`, `units/observations.py`, `units/collector.py` | unlocks P, C2; a script run through it by hand prints its observations and its writes, and the reason it was not recorded | A |
+| B | `run`: observed execution of one process tree outside pytest; writes; the observation table and its change-time rule; policy; outputs; the per-session collector; the `session` call on a private store; changes made through an open descriptor | `df_verify_units.py`, `df_child_trace.py`, `df_child_trace_writes.py`, `units/observations.py`, `units/collector.py` | unlocks P, C2; a script run through it by hand prints its observations and its writes, and the reason it was not recorded | A |
 | P | The harness of A8.5: one class traced and untraced, and two builds compared by content identity; the fixture project, begun here | `scripts/verify_units_trace_cost.py`, `units/content_identity.py`, `orchestrator/tests/_verify_units_fixture/` | leaf: run on a small cargo workspace, it prints outcomes, CPU and wall time both ways, and the programs whose contents differ. Reify's π runs it on reify | B |
-| C2 | `open`, the decision, the replay itself when the session says `on`, outputs written again; `close`, the comparison of writes, and the session report; build recordings made after a build; the fixture project's side of the calls | `units/decide.py`, `units/session.py`, `df_verify_units.py`, `orchestrator/tests/_verify_units_fixture/` | unlocks C1; a second run of the fixture reports the units that would replay, and with `--on rust` they do | P |
+| C2 | `open`, the decision, the replay itself when the session says `on`, outputs written again; `close`, the answers it asks again, and the session report; build recordings made after a build; the fixture project's side of the calls | `units/decide.py`, `units/session.py`, `df_verify_units.py`, `orchestrator/tests/_verify_units_fixture/` | unlocks C1; a second run of the fixture reports the units that would replay, and with `--on rust` they do | P |
 | C1 | `begin`: holding build recordings, launch, selections, programs that could be left out, R9 and the retry rule | `units/begin.py`, `df_verify_units.py` | unlocks D1; on an unchanged fixture with `--on rust` it names no program to build, after an edit the ones it reaches; without `--on` always all, and what it would have left out | C2 |
 | D1 | All configuration keys, every class `off` by default: `units_rust`, `units_infra`, `units_gui`, `units_spot_check_share`, `units_offline_recording`, read at each dispatch. Local dispatch: the session directory and variables, joining the reports of a verify's commands, admission of recordings, backing citations, the second run of R1, R7, the flake ledger's names matched to units, unit and program counts on `merge_verify` and `workflow_verify` | `units/dispatch.py`, `config.py`, `verify.py`, `verify_evidence.py`, `verify_cache/recorder.py` | unlocks D2, E1; a local verify event with a non-zero count of units that would have replayed, and the reason for each that would not. Every event says how the sessions ended, *off* included, and which dark-factory commit the dispatcher runs | C1 |
 | D2 | Remote dispatch: the file channel both ways, the runner's own path of the executable, building client and shim at `ensure_gate` | `units/remote_channel.py`, `verify_runner.py`, `verify_spec_shared.py` | unlocks I; the same event from a remote runner, and nothing of the session left on it | D1 |
@@ -537,8 +548,8 @@ must run. Leaving out binaries that tests start. Dark-factory's own suite.
 ## A8.13 What the decompose review changed (2026-12-25)
 
 Four reviewers read the pair before any task was filed: two critics (Fable 5.2, GPT-6.3 Astra), who did not see
-each other's reports, and two fact-checkers against the code of both projects. Two fresh critics of the same models
-then read the revision. None found a ruling that cannot stand. The changes:
+each other's reports, and two fact-checkers against the code of both projects. Two fresh critics of the same
+models then read the revision, and one of them its fixes. None found a ruling that cannot stand. The changes:
 
 - the session directory and its descriptor, typed documents, unit names and `--attempt`: the calls had no way to
   know the role, a retry, or where the report goes;
@@ -546,9 +557,9 @@ then read the revision. None found a ruling that cannot stand. The changes:
   is left out;
 - observations carry modes, link targets and errors, and count only if unchanged since the unit started;
 - a session belongs to one command, and a pass without a complete report is no verdict;
-- a new write to a path a replayed test had read voids the session;
-- the later runs moved into `run`, which made a command to start a test by name unnecessary; the canary moved into
-  `close`, got its second half, and a host that fails it gets no session;
+- answers about places a verify can write are asked again at the end, and a change there voids the session;
+- the later runs moved into `run`, which made a command to start a test by name unnecessary; the canary runs
+  first, got its second half, and what a failing host recorded is withdrawn;
 - a divergence evicts at once, in both states; a wrong build has its own subject, the program;
 - the period restarts only for a missed input, of a test or of a compile. The earlier text also restarted it for an
   unclassified failure, against ruling 4;
