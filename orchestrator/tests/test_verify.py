@@ -13145,3 +13145,16 @@ class TestFleetTypeCheckSurvivesTheRealFallbackPath:
             'path runs from the worktree root, so a surviving cd would '
             'misresolve the root-relative file path just scoped in'
         )
+
+
+@pytest.mark.asyncio
+class TestDeriveTaskFilesFromAVanishedWorktree:
+    async def test_a_removed_worktree_derives_no_task_files(self, tmp_path: Path) -> None:
+        """A deleted worktree derives no task files rather than raising."""
+        gone = tmp_path / 'gone'
+        gone.mkdir()
+        gone.rmdir()
+
+        assert await verify._derive_task_files_from_git(
+            gone, OrchestratorConfig(project_root=tmp_path),
+        ) is None

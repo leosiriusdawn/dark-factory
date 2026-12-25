@@ -2,8 +2,9 @@
 
 The contract pinned here is what BOTH consumers need:
 
-  - orchestrator ``git_ops._run`` (the donor: LC_ALL=C child env, optional
-    stdin feeding, task-2608 cancellation kill+reap), which keeps its own
+  - the orchestrator's git runner (the donor: LC_ALL=C child env, optional
+    stdin feeding, task-2608 cancellation kill+reap), whose
+    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` keeps the
     ``WorktreeMissing`` pre-flight and re-classification on top; and
   - the fused-memory live-workflow probes (task 3778), which additionally
     need a per-call TIMEOUT that degrades fail-open rather than raising, and
@@ -156,7 +157,7 @@ async def test_input_text_round_trips_through_stdin() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (f) FileNotFoundError propagates (git_ops re-classifies it into WorktreeMissing)
+# (f) FileNotFoundError propagates (git_run.py::WorktreeMissing is its re-classification)
 # ---------------------------------------------------------------------------
 
 

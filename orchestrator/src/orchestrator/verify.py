@@ -117,6 +117,7 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.isolated_rerun_reach import (
     is_root_pytest_run,
@@ -4634,20 +4635,19 @@ async def _derive_task_files_from_git(
     - ``git diff`` fails for any reason
     - no files changed
     """
-    from orchestrator.git_ops import _run
     try:
-        rc, main_sha, _ = await _run(
+        rc, main_sha, _ = await run_in_worktree_triple(
             ['git', 'rev-parse', '--verify', config.git.main_branch],
             cwd=worktree,
         )
         if rc != 0:
             return None
-        rc, head_sha, _ = await _run(
+        rc, head_sha, _ = await run_in_worktree_triple(
             ['git', 'rev-parse', 'HEAD'], cwd=worktree,
         )
         if rc != 0 or head_sha == main_sha:
             return None
-        rc, output, _ = await _run(
+        rc, output, _ = await run_in_worktree_triple(
             ['git', 'diff', '--name-only',
              f'{config.git.main_branch}...HEAD'],
             cwd=worktree,
@@ -4924,8 +4924,7 @@ async def _verify_pipeline_guard_requires_full_gate(
         script = worktree / PIPELINE_GUARD_SCRIPT
         if not script.exists() or not changed_files:
             return False
-        from orchestrator.git_ops import _run  # lazy, mirrors verify_failure_is_preexisting_on_main
-        rc, _out, _err = await _run(
+        rc, _out, _err = await run_in_worktree_triple(
             [str(script), 'requires-full-gate', *changed_files],
             cwd=worktree,
         )
@@ -14696,7 +14695,6 @@ async def confirm_main_tip_failure_is_real(
     discovery order) is used and a WARNING is logged — this is a low-
     likelihood, non-fatal ambiguity, not a fail-safe-to-alarm path.
     """
-    from orchestrator.git_ops import _run
 
     _sha_prefix = main_sha[:12] if main_sha else '?'
 
@@ -14723,7 +14721,7 @@ async def confirm_main_tip_failure_is_real(
         _MAX_ADD_RETRIES = 3
         rc, _, err = 1, '', 'not attempted'
         for _attempt in range(_MAX_ADD_RETRIES):
-            rc, _, err = await _run(
+            rc, _, err = await run_in_worktree_triple(
                 ['git', 'worktree', 'add', '--detach', str(tmp_path), main_sha],
                 cwd=config.project_root,  # type: ignore[union-attr]
             )
@@ -14800,7 +14798,7 @@ async def confirm_main_tip_failure_is_real(
         # INTENTIONALLY NO 'git worktree prune' (DD5 guarantee).
         if worktree_added and tmp_path is not None:
             try:
-                await _run(
+                await run_in_worktree_triple(
                     ['git', 'worktree', 'remove', '--force', str(tmp_path)],
                     cwd=config.project_root,  # type: ignore[union-attr]
                 )

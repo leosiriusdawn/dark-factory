@@ -1564,7 +1564,7 @@ class TestResolveAlreadyLandedBranch:
         await _reseed(git_repo, 'task/906', parked)
 
         spy = _RunSpy(fail_when=_is_rev_list_count)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
 
         assert await _resolve(
             plan_files, parked, parked, git_ops,
@@ -1597,7 +1597,7 @@ class TestResolveAlreadyLandedBranch:
 
         async def boom(*a, **k):
             raise RuntimeError('probe exploded')
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', boom)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', boom)
 
         assert await _resolve(
             plan_files, parked, parked, git_ops,
@@ -1623,7 +1623,7 @@ class TestResolveAlreadyLandedBranch:
         awaiting task in a state the caller believes it left."""
         async def cancel(*a, **k):
             raise asyncio.CancelledError
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', cancel)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', cancel)
 
         with pytest.raises(asyncio.CancelledError):
             await _resolve(
@@ -1996,7 +1996,7 @@ class TestSubmitToMergeQueueAlreadyLanded:
         """
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['a.py'])
@@ -2283,7 +2283,7 @@ class TestAlreadyLandedLadderWithRealMarkBlocked:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['a.py'])
@@ -2484,7 +2484,7 @@ class TestLandedButPinnedZombieLoop:
 
         async def fake_run(cmd, **kwargs):
             return 0, f'{parked}\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             # The REAL gate's verdict for this shape: the empty range touches

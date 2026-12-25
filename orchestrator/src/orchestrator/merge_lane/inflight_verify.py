@@ -29,7 +29,8 @@ from typing import Any, Protocol
 from shared.merge_evidence import VerdictFacts
 
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
+from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -106,7 +107,7 @@ async def resolve_dispatch_time_merge_base(
     if not branch_tip:
         return None
     try:
-        rc, out, err = await _run(
+        rc, out, err = await run_in_worktree_triple(
             ['git', 'merge-base', main_sha, branch_tip], cwd=repo_root,
         )
         if rc != 0:

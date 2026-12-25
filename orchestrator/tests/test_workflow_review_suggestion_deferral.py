@@ -31,7 +31,8 @@ from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import DeliveredChecksBlock
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from orchestrator.review_suggestions.deferral import DeferredSuggestion, ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.not_filed import (
@@ -225,7 +226,7 @@ class TestDeferReviewSuggestions:
     async def test_when_git_cannot_place_the_commit_the_suggestion_is_queued(self, scene):
         class _Unanswering:
             async def commits_named(self, tokens: Sequence[str]) -> dict[str, str]:
-                raise GitQueryFailed('git could not answer')
+                raise GitQueryError('git could not answer')
 
         scene.wf.git_ops = _Unanswering()
         suggestion = _located(f'commit {scene.c1[:7]}')

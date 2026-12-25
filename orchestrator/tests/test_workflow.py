@@ -288,7 +288,7 @@ async def _drive_merge_submission(
 
     async def fake_run(cmd, **kwargs):
         return 0, 'fake_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
     events = _RecordingEventStore()
     wf.event_store = events  # type: ignore[assignment]
@@ -518,7 +518,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -560,7 +560,7 @@ class TestSubmitToMergeQueuePlanTightening:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -624,7 +624,7 @@ class TestSubmitToMergeQueueCrossRepo:
         """
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['__unreached__'])
@@ -705,7 +705,7 @@ def _wire_plan_files_gate(wf, monkeypatch, results, *, narrowed=False):
 
     async def fake_run(cmd, **kwargs):
         return 0, 'fake_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
     events = _RecordingEventStore()
     wf.event_store = events
@@ -1172,7 +1172,7 @@ class TestRunMergeDeferredGuard:
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_sha\n', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1196,7 +1196,7 @@ class TestRunMergeDeferredGuard:
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_sha\n', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1341,7 +1341,7 @@ def _merge_phase_ready_workflow(
     async def fake_run(cmd, **kwargs):
         return 0, 'branch_head_sha\n', ''
 
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
         AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -1588,7 +1588,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -1650,7 +1650,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         re_snapshot_calls: list[tuple] = []
         real_re_snapshot = registry.re_snapshot
         registry.re_snapshot = lambda branch, tip: (  # type: ignore[method-assign]
@@ -1719,7 +1719,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events  # type: ignore[assignment]
@@ -1794,7 +1794,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         events = _RecordingEventStore()
         wf.event_store = events
@@ -1855,7 +1855,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, NEW + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # SUBSET and SUPERSET differ by exactly one observable call: the
         # RESNAPSHOT arm re_snapshots and then falls through into the SAME
         # attach the containment arm takes.  Without this spy the test passes
@@ -1920,7 +1920,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # Force attach() to return False (entry released during classify await)
         registry.attach = lambda branch, waiter: False  # type: ignore[method-assign]
 
@@ -1995,7 +1995,7 @@ class TestAttachedWaiterOutcomeMapping:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         return wf, P, registry
 
     async def test_conflict_outcome_routes_to_resolve_and_resubmit(
@@ -2314,7 +2314,7 @@ class TestSubmitToMergeQueueEnqueuePathEdgeCases:
                 return 1, '', 'fatal: not a git repository'
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run_fail)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run_fail)
         # Run without cancel so the test can drive completion normally.
         submit_task = asyncio.create_task(wf._submit_to_merge_queue('B', merge_phase=True))
         for _ in range(10):
@@ -2425,7 +2425,7 @@ class TestBoundaryTableWorkflow:
                 return 0, TIP + '\n', ''
             return 0, '', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         # ── (1)+(2) First call: soft-cancel → detach ───────────────────────
         # W9-θ: cancel-win now raises WorkflowCancelled('soft') instead of
         # returning SOFT_CANCELLED — propagates to run()'s single catch site.

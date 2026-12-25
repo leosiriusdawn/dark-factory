@@ -250,7 +250,7 @@ def _time_the_wait(workflow: TaskWorkflow) -> dict[str, float]:
 
 
 def _fake_git_run(*, head: str = 'BRANCH-HEAD-SHA'):
-    """Async stand-in for ``orchestrator.workflow._run`` (the merge-entry
+    """Async stand-in for ``orchestrator.workflow.run_in_worktree_triple`` (the merge-entry
     ``git rev-parse HEAD``)."""
 
     async def _stub(cmd, cwd=None, **kwargs):
@@ -290,7 +290,7 @@ def _stub_merge_internals(
 
     Returns the ``_submit_to_merge_queue`` mock.
     """
-    monkeypatch.setattr('orchestrator.workflow._run', _fake_git_run())
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_git_run())
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
         AsyncMock(return_value=_PASSING_VERIFY_RESULT),

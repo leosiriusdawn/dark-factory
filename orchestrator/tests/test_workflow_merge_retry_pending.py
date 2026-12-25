@@ -18,7 +18,7 @@ obligation (Reify 5166). This module unit-tests the durable fix:
 Follows the mock-fixture style of ``test_workflow_merge_thrash.py``: a local
 ``_make`` builds a minimal :class:`TaskWorkflow` with mocks, and the
 module-level ``_run`` (git rev-parse) is controlled by monkeypatching
-``orchestrator.workflow._run``.
+``orchestrator.workflow.run_in_worktree_triple``.
 """
 
 from __future__ import annotations
@@ -144,7 +144,7 @@ def _persisted_mode(update_task: AsyncMock) -> str | None:
 
 
 def _fake_run(*, head: str = 'HEAD-SHA', rc: int = 0):
-    """Return an async stand-in for orchestrator.workflow._run (git rev-parse)."""
+    """Return an async stand-in for orchestrator.workflow.run_in_worktree_triple (git rev-parse)."""
 
     async def _run(cmd, cwd=None, **kwargs):
         if rc == 0:
@@ -166,7 +166,7 @@ class TestStampClearHelpers:
     @pytest.mark.asyncio
     async def test_stamp_persists_branch_head_base_sha_resolved_at(self, monkeypatch):
         f = _make(metadata={'retry_ledger': {'x': 1}}, main_sha='BASE-SHA')
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         await f.wf._stamp_merge_retry_pending()
 
@@ -189,7 +189,7 @@ class TestStampClearHelpers:
         backend = FakeMetadataBackend()
         wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
         before = copy.deepcopy(backend.blob)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         await f.wf._stamp_merge_retry_pending()
 
@@ -206,7 +206,7 @@ class TestStampClearHelpers:
         self, monkeypatch,
     ):
         f = _make(update_task_raises=True)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         # scheduler.update_task raises — the helper must swallow it.
         await f.wf._stamp_merge_retry_pending()
@@ -556,7 +556,7 @@ class TestMergeAndFinalise:
         server-side (which the done-metadata reconcile then writes back, since
         its `{**in_memory, **backend}` union lets the backend key win).
         """
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f = _make(metadata={'merge_retry_pending': dict(_STAMP), 'retry_ledger': {'x': 1}})
         _wire_finalise_spies(f, merge_result=None)
         # First persist (resume-guard clear) fails; second (merge-success) lands.
@@ -605,7 +605,7 @@ class TestResumeGuard:
     async def test_no_stamp_returns_none_no_delegation_no_clear(self, monkeypatch):
         f = _make(metadata={})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         assert await f.wf._resume_merge_retry_if_pending('task/77') is None
         spies.merge_and_finalise.assert_not_awaited()
@@ -615,7 +615,7 @@ class TestResumeGuard:
     async def test_non_dict_stamp_returns_none(self, monkeypatch):
         f = _make(metadata={'merge_retry_pending': 'not-a-dict'})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         assert await f.wf._resume_merge_retry_if_pending('task/77') is None
         spies.merge_and_finalise.assert_not_awaited()
@@ -624,7 +624,7 @@ class TestResumeGuard:
     async def test_head_match_clears_then_delegates_and_returns_outcome(self, monkeypatch):
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
 
@@ -639,7 +639,7 @@ class TestResumeGuard:
     async def test_head_mismatch_clears_stale_stamp_and_returns_none(self, monkeypatch):
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'OLD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
 
@@ -652,7 +652,7 @@ class TestResumeGuard:
     async def test_rev_parse_failure_returns_none_no_delegation(self, monkeypatch):
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(rc=1))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(rc=1))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
 
@@ -678,7 +678,7 @@ class TestResumeGuard:
         """
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=ConflictProbe(
                 clean=False,
@@ -708,7 +708,7 @@ class TestResumeGuard:
         """
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f.git_ops.merge_tree_conflicts = AsyncMock(side_effect=RuntimeError('bad ref'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
@@ -736,7 +736,7 @@ class TestResumeGuard:
         f = _make(metadata={'merge_retry_pending': dict(_STAMP), 'retry_ledger': {'x': 1}})
         merge_and_finalise = AsyncMock(return_value=WorkflowOutcome.DONE)
         f.wf._merge_and_finalise = merge_and_finalise  # type: ignore[method-assign]
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f.git_ops.merge_tree_conflicts = AsyncMock(
             return_value=ConflictProbe(clean=False, conflicted_paths=['x.py']),
         )
@@ -763,7 +763,7 @@ class TestResumeGuard:
         f = _make(metadata={'merge_retry_pending': dict(_STAMP), 'retry_ledger': {'x': 1}})
         merge_and_finalise = AsyncMock(return_value=WorkflowOutcome.DONE)
         f.wf._merge_and_finalise = merge_and_finalise  # type: ignore[method-assign]
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f.git_ops.merge_tree_conflicts = AsyncMock(side_effect=RuntimeError('bad ref'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
@@ -778,7 +778,7 @@ class TestResumeGuard:
         """Same fail-safe when the probe's BASE (current main tip) can't be read."""
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
         f.git_ops.get_main_sha = AsyncMock(side_effect=RuntimeError('main read failed'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
@@ -820,7 +820,7 @@ class TestResumeGuard:
 
         f.wf._merge_and_finalise = AsyncMock(side_effect=_capture)  # type: ignore[method-assign]
         f.wf._clear_merge_retry_pending = AsyncMock()  # type: ignore[method-assign]
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
 
@@ -844,7 +844,7 @@ class TestResumeGuard:
         f = _make(metadata={'merge_retry_pending': {**_STAMP, 'branch_head': 'HEAD-SHA'}})
         f.wf.artifacts = MagicMock(read_plan=MagicMock(return_value={}))
         spies = _wire_resume_guard_spies(f)
-        monkeypatch.setattr('orchestrator.workflow._run', _fake_run(head='HEAD-SHA'))
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_run(head='HEAD-SHA'))
 
         outcome = await f.wf._resume_merge_retry_if_pending('task/77')
 

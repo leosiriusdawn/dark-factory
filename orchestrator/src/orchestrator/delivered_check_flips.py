@@ -22,8 +22,8 @@ from typing import Any
 
 from shared.declared_checks import declared_checks
 
-from orchestrator import git_ops
 from orchestrator.delivered_checks import DeliveredCheckResult, Runner, run_delivered_check_bounded
+from orchestrator.git_run import run_in_worktree_triple
 
 __all__ = ['MAX_CONCURRENT_EVALUATIONS', 'CheckFlip', 'CheckOwner', 'detect_check_flips']
 
@@ -70,7 +70,7 @@ async def detect_check_flips(
     head_sha: str,
     project_root: str | Path,
     check_timeout_secs: float,
-    runner: Runner = git_ops._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> tuple[CheckFlip, ...]:
     """Every (owner, check) the landing *base_sha*..*head_sha* flipped, sorted by
     (owner_id, check_name). Never raises."""

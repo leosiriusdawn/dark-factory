@@ -50,7 +50,7 @@ import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 
 from orchestrator import git_ops as git_ops_module
-from orchestrator import rebase_recovery
+from orchestrator import git_run, rebase_recovery
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
@@ -1884,7 +1884,7 @@ class TestVanishedWorktreeKeepsTheTypedException:
         vanished = tmp_path / 'deleted-out-of-band'
         ops = _make_git_ops(tmp_path)
 
-        with pytest.raises(git_ops_module.WorktreeMissing) as caught:
+        with pytest.raises(git_run.WorktreeMissing) as caught:
             await ops.abort_merge(vanished)
 
         assert caught.value.path == vanished

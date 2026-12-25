@@ -104,7 +104,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import _run
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.verify_evidence import counts_as_branch_verdict
 
 if TYPE_CHECKING:
@@ -296,7 +296,7 @@ async def _is_commit_ancestor_of(
     add/mutation. I3 (fail-open): degrades to None on any uncertainty.
     """
     try:
-        rc, _stdout, _stderr = await _run(
+        rc, _stdout, _stderr = await run_in_worktree_triple(
             ['git', 'merge-base', '--is-ancestor', commit, ancestor_ref],
             cwd=repo_root,
         )
@@ -368,7 +368,7 @@ async def _implicated_landings(
         return (), ()
 
     try:
-        rc, stdout, _stderr = await _run(
+        rc, stdout, _stderr = await run_in_worktree_triple(
             [
                 'git', 'log', '--name-only', '--format=%H',
                 f'{merge_base_sha}..{main_sha}', '--', *candidate_files,

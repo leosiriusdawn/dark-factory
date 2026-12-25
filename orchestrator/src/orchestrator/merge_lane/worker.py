@@ -60,9 +60,8 @@ from orchestrator.git_ops import (
     MergeResult,
     MergeVerifyLeaseContended,
     MergeVerifyLeaseHeld,
-    WorktreeMissing,
-    _run,
 )
+from orchestrator.git_run import WorktreeMissing, run_in_worktree_triple
 from orchestrator.guard_state import PersistentSet, guard_path
 from orchestrator.host_disk import volume_free_bytes
 from orchestrator.log_coalesce import ExponentialLogCoalescer
@@ -861,7 +860,7 @@ async def _classify_branch_presence(
     # deleted while the work sat as a bare commit (the intended scenario), so
     # it skips the name check and trusts the SHA directly.
     if worktree is not None and worktree.exists():
-        rc_sym, sym_ref, _ = await _run(
+        rc_sym, sym_ref, _ = await run_in_worktree_triple(
             ['git', 'symbolic-ref', 'HEAD'], cwd=worktree,
         )
         sym_ref = sym_ref.strip()
@@ -969,7 +968,7 @@ async def _maybe_auto_chain_generation(
         return None
 
     # Rev-parse the branch's current HEAD in its worktree.
-    rc, head_out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
+    rc, head_out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
     if rc != 0:
         # Fail-open: treat as genuine drop so the caller blocks as today.
         return None
@@ -1840,7 +1839,7 @@ async def classify_and_merge(
     # been rebased to an orphaned lineage after snapshotting.  This basis is
     # shared across ALL callers/speculative values — see the docstring's
     # snapshot_tip paragraph for why that is an intentional convergence.
-    rc, branch_head_raw, err = await _run(
+    rc, branch_head_raw, err = await run_in_worktree_triple(
         ['git', 'rev-parse', 'HEAD'], cwd=req.worktree,
     )
     if rc != 0:
@@ -2363,7 +2362,7 @@ def _log_build_interrupted(
 
 async def _lane_head(lane: Path) -> str | None:
     """The commit *lane* has checked out, or ``None`` when it cannot be read."""
-    rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=lane)
+    rc, out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=lane)
     return out.strip() if rc == 0 else None
 
 

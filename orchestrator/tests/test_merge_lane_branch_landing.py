@@ -8,7 +8,7 @@ from _review_parent_landing_scene import PARENT_BRANCH, ReviewParentScene
 from _review_parent_landing_scene import scene as scene
 from _workflow_helpers import _make_git_ops
 
-from orchestrator.git_ops import GitQueryFailed
+from orchestrator.git_run import GitQueryError
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
 
 pytestmark = pytest.mark.medium
@@ -86,5 +86,5 @@ class TestBranchLandingMembership:
         plain = tmp_path / 'plain'
         plain.mkdir()
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await branch_landing_membership(_make_git_ops(plain), scene.parent_amend, PARENT_BRANCH)

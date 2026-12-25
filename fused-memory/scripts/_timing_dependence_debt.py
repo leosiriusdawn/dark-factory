@@ -86,7 +86,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_warm_lane_scripts_shipped.py': 15,
     'orchestrator/tests/test_merge_queue_concurrent_verify.py': 10,
     'orchestrator/tests/test_verify_admission_integration_gate.py': 13,
-    'orchestrator/tests/test_git_ops.py': 13,
+    'orchestrator/tests/test_git_ops.py': 11,
     'orchestrator/tests/test_merge_lane_package.py': 12,
     'orchestrator/tests/test_milestone_integration_gate.py': 12,
     'orchestrator/tests/test_verify_cancel.py': 12,

@@ -433,7 +433,7 @@ class TestWorktreeAddWithRetry:
         child never ran — so retrying it would burn 1.5s of backoff on a
         condition that cannot heal. ``WorktreeMissing`` is already handled
         as its own typed signal upstream."""
-        from orchestrator.git_ops import WorktreeMissing
+        from orchestrator.git_run import WorktreeMissing
 
         git_ops = GitOps(GitConfig(), tmp_path)
         calls: list[list[str]] = []

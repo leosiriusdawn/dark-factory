@@ -27,6 +27,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _gated_spawn import GatedSpawn
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -39,6 +40,7 @@ from shared.delivered_check_polarity import (
     build_path_argv,
     interpret_grep_rc,
 )
+from shared.git_async import MAX_CONCURRENT_SPAWNS
 
 from orchestrator.config import RELOADABLE_FIELDS, DeliveredChecksConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
@@ -521,6 +523,39 @@ class TestRunnerScriptKind:
                 with contextlib.suppress(OSError):
                     os.kill(leaked_pid, signal.SIGKILL)
 
+
+    @pytest.mark.asyncio
+    async def test_concurrent_script_checks_do_not_queue_on_the_shared_spawn_bound(self, tmp_path):
+        """The DEFAULT runner spawns every concurrent script check at once.
+
+        More checks than ``MAX_CONCURRENT_SPAWNS`` are gathered while no child
+        has finished, so all of them can have spawned only if none queued
+        behind the shared bound sized for short git probes.
+        """
+        script = tmp_path / 'check.sh'
+        script.write_text('#!/bin/sh\nexit 0\n')
+        script.chmod(0o755)
+        check = {'name': 'cap', 'kind': 'script', 'script': 'check.sh', 'timeout_secs': 30}
+        check_count = MAX_CONCURRENT_SPAWNS + 1
+        spawn = GatedSpawn()
+
+        with patch.object(asyncio, 'create_subprocess_exec', spawn):
+            checks = [
+                asyncio.ensure_future(run_delivered_check(check, project_root=tmp_path))
+                for _ in range(check_count)
+            ]
+            try:
+                await spawn.wait_for_spawns(check_count)
+
+                assert spawn.spawned == [str(script)] * check_count, (
+                    'script checks queued on the shared spawn bound: the default '
+                    'runner must pass bounded=False'
+                )
+            finally:
+                spawn.released.set()
+                results = await asyncio.gather(*checks, return_exceptions=True)
+
+        assert results == [DeliveredCheckResult.DELIVERED] * check_count
 
 # ---------------------------------------------------------------------------
 # TestRunnerPathKind (task 4743 — step-7 RED / step-8 GREEN)

@@ -41,7 +41,7 @@ def _merge_phase_with_attempts(
     async def fake_run(_cmd: list[str], **_kwargs: object) -> tuple[int, str, str]:
         return 0, 'branch_head_sha\n', ''
 
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
     wf.plan = {'files': ['a.py']}
     wf.event_store = None
     monkeypatch.setattr(wf, '_maybe_defer_as_train_member', AsyncMock(return_value=None))

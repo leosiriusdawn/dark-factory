@@ -54,15 +54,7 @@ from shared.delivered_check_polarity import (
     interpret_path_listing,
 )
 
-from orchestrator import git_ops
-
-#: Module alias for :mod:`orchestrator.git_ops`.
-#: ``gate_mark_done_on_delivered_checks`` takes a parameter named ``git_ops``
-#: (the attribute name every adopting seam already uses for its own handle),
-#: which shadows the module inside that function's body. The alias keeps the
-#: module reachable for the default-runner binding without renaming it in the
-#: two pre-existing functions below.
-git_ops_module = git_ops
+from orchestrator.git_run import run_in_worktree_triple
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +72,7 @@ __all__ = [
     'verify_delivered_checks_on_main',
 ]
 
-# (returncode, stdout, stderr) — matches orchestrator.git_ops._run's shape.
+# (returncode, stdout, stderr) — matches orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple's shape.
 Runner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
@@ -137,7 +129,7 @@ async def run_delivered_check(
     *,
     project_root: str | Path,
     ref: str = GATE_REF,
-    runner: Runner = git_ops._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> DeliveredCheckResult:
     """Evaluate a single delivered-check descriptor. Never raises.
 
@@ -149,7 +141,7 @@ async def run_delivered_check(
     both read the committed tree (the ``script`` kind always runs against
     the working checkout — see the module docstring). *runner* is the injected subprocess seam
     (``(argv, **kwargs) -> (returncode, stdout, stderr)``), defaulting to
-    :func:`orchestrator.git_ops._run`. A check's ``premise`` is ignored for
+    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``. A check's ``premise`` is ignored for
     the verdict, even when malformed (``docs/task-authoring.md`` §3.3).
     """
     if not isinstance(check, Mapping):
@@ -269,7 +261,7 @@ async def _run_script_check(
     :attr:`DeliveredCheckResult.ERRORED`.
 
     On timeout, ``asyncio.wait_for`` cancels the ``runner`` coroutine, and
-    ``orchestrator.git_ops._run`` then kills the script's whole process group
+    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple`` then kills the script's whole process group
     (any helpers it forked included) and reaps the script (tasks 2608/4155).
     A script that already exited still has the helpers it left behind killed,
     through a pidfd held from spawn (task 6251), unless it was reaped within
@@ -317,7 +309,7 @@ async def verify_delivered_checks_on_main(
     project_root: str | Path,
     main_sha: str,
     check_timeout_secs: float,
-    runner: Runner = git_ops._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> DeliveredChecksVerdict:
     """Run a whole ``metadata.delivered_checks`` list against ``main_sha`` and
     collapse the per-check results into one :class:`DeliveredChecksVerdict`.
@@ -490,7 +482,7 @@ async def evaluate_delivered_checks_at(
     commit: str,
     project_root: str | Path,
     check_timeout_secs: float,
-    runner: Runner = git_ops._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> ChecksAtCommit:
     """The declared checks of *metadata* read against *commit*'s tree. Never raises.
 
@@ -568,7 +560,7 @@ async def gate_mark_done_on_delivered_checks(
     main_sha: str | None = None,
     enabled: bool = True,
     log: logging.Logger = logger,
-    runner: Runner = git_ops_module._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> DeliveredChecksBlock | None:
     """The ONE shared mark-done decision for every attribution-shaped stamp
     seam (task 3057). Never raises.

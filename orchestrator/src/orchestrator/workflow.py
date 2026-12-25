@@ -263,14 +263,13 @@ from orchestrator.flake_ledger import debt_test_of, resolving_commit
 from orchestrator.git_ops import (
     BranchResetError,
     GitOps,
-    GitQueryFailed,
     TrainMembership,
     WarmLaneRequeue,
     WorktreeConflictError,
     WorktreeInfo,
-    _run,
     is_wip_safety_commit,
 )
+from orchestrator.git_run import GitQueryError, run_in_worktree_triple
 from orchestrator.grant_edits import (
     ScopeGrants,
     append_grant_steps,
@@ -1701,7 +1700,7 @@ async def _cited_commit_mismatch(
         )
     try:
         resolved = (await git_ops.commits_named([cited])).get(cited)
-    except GitQueryFailed as exc:
+    except GitQueryError as exc:
         return mismatch(
             _CitationRefusal.GIT_ERROR,
             f'git could not resolve the cited commit {cited[:12]}',
@@ -2989,7 +2988,7 @@ class TaskWorkflow:
             return WorkflowOutcome.DONE
         head = main_sha = ''
         try:
-            _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+            _, head, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
             head = head.strip()
             main_sha = await self.git_ops.get_main_sha()
             resolved = await self._recover_landed_branch(
@@ -3672,7 +3671,7 @@ class TaskWorkflow:
         # untrack it here so agents don't accidentally commit it.
         # Defense-in-depth — create_worktree() should have scrubbed, but
         # this catches the eval-mode path and race conditions.
-        rc, tracked, _ = await _run(
+        rc, tracked, _ = await run_in_worktree_triple(
             ['git', 'ls-files', '--', '.task/'],
             cwd=self.worktree,
         )
@@ -3682,7 +3681,7 @@ class TaskWorkflow:
                 '— removing from index. Files: %s',
                 self.task_id, tracked.strip()[:200],
             )
-            await _run(
+            await run_in_worktree_triple(
                 ['git', 'rm', '-r', '--cached', '--', '.task/'],
                 cwd=self.worktree,
             )
@@ -4431,7 +4430,7 @@ class TaskWorkflow:
                 # for the SHA-primary has-work signal — this path holds
                 # a reliable post-execution HEAD, so an empty branch
                 # correctly resolves has_work=False and resume proceeds.
-                _, wt_head_raw, _ = await _run(
+                _, wt_head_raw, _ = await run_in_worktree_triple(
                     ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
                 )
                 wt_head = wt_head_raw.strip()
@@ -4795,7 +4794,7 @@ class TaskWorkflow:
         if not isinstance(stamp, dict):
             return None
         try:
-            rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+            rc, out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
         except Exception as exc:  # fail-safe: fall through to full pipeline
             logger.warning(
                 'Task %s: could not read worktree HEAD resolving '
@@ -5185,7 +5184,7 @@ class TaskWorkflow:
         # route through _recover_before_merge() and the shared
         # _finalise_recovery_done chokepoint — the single source the three
         # already-merged guards now share.
-        _, branch_head, _ = await _run(
+        _, branch_head, _ = await run_in_worktree_triple(
             ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
         )
         main_sha = await self.git_ops.get_main_sha()
@@ -5282,7 +5281,7 @@ class TaskWorkflow:
                     return thrash_outcome
 
             # Steward resolved — settle a branch it left with nothing to land
-            _, bh, _ = await _run(
+            _, bh, _ = await run_in_worktree_triple(
                 ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
             )
             main_sha = await self.git_ops.get_main_sha()
@@ -5392,7 +5391,7 @@ class TaskWorkflow:
         branch = f'{self.git_ops.config.branch_prefix}{self.task_id}'
         marked = self._early_start_marked()
         try:
-            return await read_settle_entry(StackBaseLedger(self.git_ops.project_root, _run), branch, marked=marked)
+            return await read_settle_entry(StackBaseLedger(self.git_ops.project_root, run_in_worktree_triple), branch, marked=marked)
         except Exception as exc:
             entry = classify_settle_entry(
                 StackBaseRead(StackRecordState.UNREADABLE, detail=f'it could not be read: {exc!r}'), None, marked=marked,
@@ -5457,7 +5456,7 @@ class TaskWorkflow:
         if self._settle is None:
             self._settle = QueuedWorkSettle(
                 self.task_id, entry, read_entry=self._read_settle_entry,
-                worktree=self.worktree, git_ops=self.git_ops, run=_run,
+                worktree=self.worktree, git_ops=self.git_ops, run=run_in_worktree_triple,
                 scheduler=scheduler, events=self.event_store,
                 escalations=self.escalation_queue, config=self.config,
                 verify=self._post_rebase_reverify_passed, merger=self._settle_merger,
@@ -9371,7 +9370,7 @@ class TaskWorkflow:
         persistence failure must never crash the block/resume path.
         """
         try:
-            rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+            rc, out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
         except Exception as exc:  # best-effort, log and skip
             logger.warning(
                 'Task %s: could not read worktree HEAD for merge_retry_pending '
@@ -11103,8 +11102,8 @@ class TaskWorkflow:
                     review_fingerprint = self._reviewer_config_fingerprint()
                     if self._early_start_marked():
                         review_own_delta = await own_delta_review_key(
-                            _run, self.worktree,
-                            ledger=StackBaseLedger(self.git_ops.project_root, _run),
+                            run_in_worktree_triple, self.worktree,
+                            ledger=StackBaseLedger(self.git_ops.project_root, run_in_worktree_triple),
                             branch=f'{self.git_ops.config.branch_prefix}{self.task_id}',
                         )
                     for review_key in (review_tree_hash, review_own_delta):
@@ -14797,7 +14796,7 @@ class TaskWorkflow:
 
     async def _branch_patches_all_on_main(self) -> bool:
         """True only when ``git cherry`` proves every branch patch is on main."""
-        rc, out, _ = await _run(
+        rc, out, _ = await run_in_worktree_triple(
             ['git', 'cherry', self.git_ops.config.main_branch, 'HEAD'],
             cwd=self.worktree,
         )
@@ -14972,7 +14971,7 @@ class TaskWorkflow:
                     category='cross_repo_deliverable',
                     suggested_action='verify_external_landing',
                 )
-            rc, branch_head, _ = await _run(
+            rc, branch_head, _ = await run_in_worktree_triple(
                 ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
             )
             # The PREFIXED branch: the gate reads the commits a rebase
@@ -15120,7 +15119,7 @@ class TaskWorkflow:
                         return exit_outcome
                     if narrowed:
                         # Re-check the narrowed plan against the gate.
-                        rc2, branch_head2, _ = await _run(
+                        rc2, branch_head2, _ = await run_in_worktree_triple(
                             ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
                         )
                         if rc2 == 0 and branch_head2.strip():
@@ -15881,7 +15880,7 @@ class TaskWorkflow:
         """
         if self.merge_inflight_registry is None or self.worktree is None:
             return None
-        rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
+        rc, out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
         tip = out.strip()
         return tip if rc == 0 and tip else None
 
@@ -20536,7 +20535,7 @@ class TaskWorkflow:
             return
         branch_name = self.task_id
         try:
-            rc, branch_head_raw, _ = await _run(
+            rc, branch_head_raw, _ = await run_in_worktree_triple(
                 ['git', 'rev-parse', 'HEAD'], cwd=self.worktree,
             )
         except Exception:

@@ -389,8 +389,10 @@ class TestScopedConfirmSitesWiring:
     def test_the_main_tip_confirm(self, tmp_path):
         config = _make_config(tmp_path)
         rv = AsyncMock(return_value=_result(True))
+        fake_run = _make_confirm_fake_run([], _TREE_LAYOUT)
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_confirm_fake_run([], _TREE_LAYOUT)),
+            patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify, 'run_verification', rv),
         ):
             asyncio.run(verify.confirm_main_tip_failure_is_real(

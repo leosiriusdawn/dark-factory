@@ -98,7 +98,6 @@ from shared.task_submit import (
     parse_submit_task_result,
 )
 
-from orchestrator import git_ops
 from orchestrator.age_anchors import AgeAnchor, AgeAnchors
 from orchestrator.already_landed_tick_view import (
     AlreadyLandedGate,
@@ -146,6 +145,7 @@ from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockSto
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import (
@@ -3624,7 +3624,7 @@ class Scheduler:
         delivered-check result against an unresolved ref.
         """
         try:
-            rc, out, err = await git_ops._run(
+            rc, out, err = await run_in_worktree_triple(
                 ['git', '-C', self._project_root, 'rev-parse', 'main']
             )
         except Exception as e:

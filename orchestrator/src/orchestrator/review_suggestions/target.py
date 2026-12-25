@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
 
-from orchestrator.git_ops import GitQueryFailed
+from orchestrator.git_run import GitQueryError
 from orchestrator.review_issue_contract import LocationKind, location_kind_of
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 
@@ -60,14 +60,14 @@ class CommitQueries(Protocol):
 async def _contains(git: CommitQueries, token: str, commit: str, ref: str) -> bool:
     answer = await git.is_ancestor_checked(commit, ref)
     if answer is None:
-        raise GitQueryFailed(f'git could not say whether {ref!r} contains commit {token!r}')
+        raise GitQueryError(f'git could not say whether {ref!r} contains commit {token!r}')
     return answer
 
 
 async def resolve_commit_standings(
     git: CommitQueries, tokens: Sequence[str], *, branch_tip: str, main_branch: str,
 ) -> dict[str, CommitStanding]:
-    """Where git places each of *tokens* that names a commit; raises GitQueryFailed when it cannot say."""
+    """Where git places each of *tokens* that names a commit; raises GitQueryError when it cannot say."""
     if not tokens:
         return {}
     standings: dict[str, CommitStanding] = {}

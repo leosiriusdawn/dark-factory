@@ -464,7 +464,7 @@ class ReviewsRootMissing(FileNotFoundError):
 
     Built from a single message, so ``errno`` stays None and
     ``workflow_types.py::classify_failure`` blocks the task, as it does
-    ``git_ops.py::WorktreeMissing``.
+    ``git_run.py::WorktreeMissing``.
     """
 
     def __init__(self, reviewer_name: str, root: Path):

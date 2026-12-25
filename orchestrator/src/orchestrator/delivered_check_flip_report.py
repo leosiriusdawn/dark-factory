@@ -24,7 +24,6 @@ from shared.task_fields import dependency_ids
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE
 
-from orchestrator import git_ops
 from orchestrator.delivered_check_flips import CheckFlip, CheckOwner, detect_check_flips
 from orchestrator.delivered_check_owner import (
     derive_check_owner,
@@ -33,6 +32,7 @@ from orchestrator.delivered_check_owner import (
     verify_check_owner,
 )
 from orchestrator.delivered_checks import Runner
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.triage_text import clip_summary
 
@@ -127,7 +127,7 @@ async def report_check_flips(
     escalations: FlipEscalations | None,
     project_root: str | Path,
     check_timeout_secs: float,
-    runner: Runner = git_ops._run,
+    runner: Runner = run_in_worktree_triple,
 ) -> tuple[CheckFlip, ...]:
     """Detect the flips of landing *base_sha*..*head_sha* and file one record per new
     (owner, check). Returns the flips. Never raises."""
