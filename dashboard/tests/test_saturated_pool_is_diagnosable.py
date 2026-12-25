@@ -7,13 +7,14 @@ like a dead endpoint. The fake saturates at the transport layer, so the real
 fan-out seam (``first_success``, the shielded exchange, ``safe_gather_result``)
 is exercised rather than stubbed.
 
-The two route scenarios run through ``httpx.ASGITransport`` on
-``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``: TestClient's
-portal loop runs on the host clock, where a stall can expire an enclosing
-deadline before the pool's own failure is observed. The escalation-probe
-scenarios run on the virtual clock too. In the curator scenario and every probe
-scenario, a host stall before the pool wait pins that the pool budget expires
-before the exchange ceiling and the enclosing deadline armed ahead of it.
+Route, probe and sampler scenarios run on
+``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``. Each one
+that decides the pool budget expires before a deadline armed ahead of the
+request (the exchange ceiling or an enclosing deadline) pins that with a
+``_starved_transport`` stall: on the host clock such a stall can expire that
+deadline first. The route scenarios reach the app through
+``httpx.ASGITransport`` because TestClient's portal loop runs on the host
+clock.
 
 Each per-request budget is a private module constant with no config seam (the
 same constants ``test_app_http_limits.py`` and ``test_metrics_curator.py``
@@ -199,28 +200,31 @@ async def test_memory_route_names_pool_timeout(fresh_mcp_sessions, tmp_path, cap
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
-    saturated_client, tmp_path, caplog, monkeypatch,
+    fresh_mcp_sessions, tmp_path, caplog, monkeypatch,
 ):
     monkeypatch.setattr(_SAMPLER_BUDGET, _FAST_BUDGET_SECONDS)
-    monkeypatch.setattr('dashboard.data.metrics.find_running_orchestrators', lambda: [])
+    # The orchestrator sampler's to_thread is refused on this loop and contained by its own try.
 
     async def _gate_unread(*_args, **_kwargs):
-        # The curator sampler's gate read carries mcp_tool_call's 10s default
-        # budget, which would stall this test; it is not what is asserted here.
+        # The curator sampler's gate read is not what is asserted here, and
+        # every saturated request costs a host stall.
         return {}
 
     monkeypatch.setattr('dashboard.data.metrics.get_curator_state', _gate_unread)
     config = DashboardConfig(project_root=tmp_path, fused_memory_urls=[_SATURATED_URL])
 
+    # aiosqlite runs on a thread, which races a virtual-clock jump: safe only while
+    # collect_metrics_snapshot awaits its DB calls with no timer armed (task 15349).
     conn = await aiosqlite.connect(':memory:')
     try:
         await conn.executescript(METRICS_SCHEMA)
         with caplog.at_level(logging.WARNING):
-            await collect_metrics_snapshot(
-                conn, config, saturated_client, recon_db=None, merge_dbs=[],
-            )
+            async with _starved_saturated_client() as client:
+                await collect_metrics_snapshot(
+                    conn, config, client, recon_db=None, merge_dbs=[],
+                )
     finally:
         await conn.close()
 
