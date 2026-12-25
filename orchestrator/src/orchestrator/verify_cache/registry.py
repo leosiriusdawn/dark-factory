@@ -366,44 +366,55 @@ class Registry:
         return await asyncio.to_thread(self._summary)
 
     async def _call(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
-        return await asyncio.to_thread(self._in_connection, operation)
-
-    def _in_connection(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
-        try:
-            conn = _open(self._db_path, self._busy_timeout_ms)
-            try:
-                with conn:
-                    return operation(conn)
-            finally:
-                conn.close()
-        except _UNREADABLE as exc:
-            raise RegistryError(self._db_path, str(exc)) from exc
+        return await asyncio.to_thread(in_transaction, self._db_path, self._busy_timeout_ms, _SCHEMA, operation)
 
     def _summary(self) -> RegistrySummary:
         if not self._db_path.exists():
             return RegistrySummary(self._db_path, False, dict.fromkeys(UnitTier, 0), 0)
-        try:
-            conn = sqlite3.connect(f'{self._db_path.absolute().as_uri()}?mode=ro', uri=True)
-            try:
-                conn.execute(f'PRAGMA busy_timeout={self._busy_timeout_ms}')
-                return _summarize(conn, self._db_path)
-            finally:
-                conn.close()
-        except _UNREADABLE as exc:
-            raise RegistryError(self._db_path, str(exc)) from exc
+        return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _summarize(conn, self._db_path))
 
 
-def _open(db_path: Path, busy_timeout_ms: int) -> sqlite3.Connection:
-    """A connection with the durability pragmas and the schema; closed if either fails."""
+def open_registry(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.Connection:
+    """A connection to the registry file with the durability pragmas and *schema*; closed if either fails.
+    Every store of the file opens it here, each with its own tables' schema."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
         apply_full_durability_pragmas_sync(conn, busy_timeout_ms=busy_timeout_ms)
-        conn.executescript(_SCHEMA)
+        conn.executescript(schema)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def in_transaction(
+    db_path: Path, busy_timeout_ms: int, schema: str, operation: Callable[[sqlite3.Connection], _T],
+) -> _T:
+    """*operation* in one transaction on a fresh connection; a RegistryError naming the file on any failure."""
+    try:
+        conn = open_registry(db_path, busy_timeout_ms, schema)
+        try:
+            with conn:
+                return operation(conn)
+        finally:
+            conn.close()
+    except _UNREADABLE as exc:
+        raise RegistryError(db_path, str(exc)) from exc
+
+
+def read_only(db_path: Path, busy_timeout_ms: int, operation: Callable[[sqlite3.Connection], _T]) -> _T:
+    """*operation* on a read-only connection to the existing file at *db_path*, which it never
+    creates or changes; a RegistryError naming the file on any failure."""
+    try:
+        conn = sqlite3.connect(f'{db_path.absolute().as_uri()}?mode=ro', uri=True)
+        try:
+            conn.execute(f'PRAGMA busy_timeout={busy_timeout_ms}')
+            return operation(conn)
+        finally:
+            conn.close()
+    except _UNREADABLE as exc:
+        raise RegistryError(db_path, str(exc)) from exc
 
 
 def _view(conn: sqlite3.Connection, wanted: list[tuple[str, str]]) -> RegistryView:

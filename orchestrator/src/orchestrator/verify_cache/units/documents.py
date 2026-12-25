@@ -499,6 +499,7 @@ class RecordedBuild:
     under *selection* that came out of the inputs read after the build."""
 
     program: str
+    unit_class: TestUnitClass
     selection: str
     identity: str
     tests: tuple[str, ...]
@@ -515,7 +516,8 @@ class RecordedBuild:
 
     def to_wire(self) -> dict[str, Any]:
         return {
-            'program': self.program, 'selection': self.selection, 'identity': self.identity,
+            'program': self.program, 'class': self.unit_class.value, 'selection': self.selection,
+            'identity': self.identity,
             'tests': list(self.tests), 'inputs': [observation.to_wire() for observation in self.inputs],
             'input_env': dict(self.input_env), 'facts': dict(self.facts), 'built_at': self.built_at.isoformat(),
         }
@@ -523,10 +525,11 @@ class RecordedBuild:
     @classmethod
     def from_wire(cls, raw: object, where: str = 'build') -> RecordedBuild:
         fields = _Fields(raw, where, (
-            'program', 'selection', 'identity', 'tests', 'inputs', 'input_env', 'facts', 'built_at',
+            'program', 'class', 'selection', 'identity', 'tests', 'inputs', 'input_env', 'facts', 'built_at',
         ))
         return cls(
             program=fields.text('program'),
+            unit_class=fields.choice('class', TestUnitClass),
             selection=fields.text('selection'),
             identity=fields.text('identity'),
             tests=fields.texts('tests'),

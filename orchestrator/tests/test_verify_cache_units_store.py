@@ -8,8 +8,8 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
-
 from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
+
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.units import documents as docs
@@ -39,12 +39,15 @@ async def _record(store: units.TestUnitStore, *runs: docs.RecordedRun, event: in
     return await store.record_runs(runs, host='runner-1', evidence_event_id=event, run_id='run-1')
 
 
-def _pin(subject: str = rust_unit('beam::cantilever'), **changes: object) -> units.Pin:
-    pin = units.Pin(
-        subject_kind=units.PinSubject.TEST_UNIT, subject=subject, unit_class=RUST,
-        divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451), pinned_at=NOW,
-    )
-    return dataclasses.replace(pin, **changes)
+_PIN = units.Pin(
+    subject_kind=units.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
+    divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451), pinned_at=NOW,
+)
+
+
+def _pin(**changes: object) -> units.Pin:
+    """The pin of one missed input, with *changes* applied in one construction."""
+    return dataclasses.replace(_PIN, **changes)
 
 
 def _class_record(**changes: object) -> units.ClassRecord:
