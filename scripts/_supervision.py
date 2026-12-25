@@ -29,7 +29,7 @@ from _watchdog_crash_loop import (
     restart_status,
 )
 from _watchdog_state import min_interval_remaining_secs
-from shared.fleet_coordination import FleetFile, LeaseReading, LeaseState, Tier, describe
+from shared.fleet_coordination import FleetFile, Lease, LeaseReading, LeaseState, Tier, describe
 
 SKIP_LOG_INTERVAL_SECS = 1800
 LEASE_OVERRUN_PAGE_INTERVAL_SECS = 3600
@@ -660,14 +660,13 @@ class _UnitCheck:
 
     def _leased(self) -> UnitDecision | None:
         reading = self.lease.reading()
-        if reading is None or not reading.held or reading.lease is None:
-            return None
-        if self.unit not in reading.lease.current_units:
+        lease = _restarting_lease(reading, self.unit)
+        if reading is None or lease is None:
             return None
         return self.decision(
             UnitOutcome.LEASED,
-            f"an in-flight restart holds the {reading.lease.tier.value} lease "
-            f"({reading.state.value}: {describe(reading.lease, now=self.now)}) and is "
+            f"an in-flight restart holds the {lease.tier.value} lease "
+            f"({reading.state.value}: {describe(lease, now=self.now)}) and is "
             "restarting this unit; not probed",
         )
 
@@ -702,6 +701,13 @@ class _UnitCheck:
             self.state = replace(_cleared(self.state), last_revive=self.now)
             self.revive_attempted = True
         return self.decision(UnitOutcome.REVIVED, f"{observed}; {outcome.describe()}")
+
+
+def _restarting_lease(reading: LeaseReading | None, unit: str) -> Lease | None:
+    """The held lease whose in-flight restart names *unit* among its current units; else None."""
+    if reading is None or not reading.held or reading.lease is None:
+        return None
+    return reading.lease if unit in reading.lease.current_units else None
 
 
 class _LeaseOnce:
@@ -803,6 +809,68 @@ def _say_unarmed(spec: TierSpec, host: Host, results: Sequence[_UnitResult]) -> 
                 f"{spec.name}: {unit} crash-loop page spacing is unarmed: {unwritten}, so "
                 "the next tick can page again at once"
             )
+
+
+class LivenessCoverage(StrEnum):
+    PROBED = "probed"
+    DISABLED = "disabled"
+    START_LIMIT_HIT = "start-limit-hit"
+    IN_GRACE = "in-grace"
+    LEASED = "leased"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class UnitCoverage:
+    unit: str
+    coverage: LivenessCoverage
+
+
+def liveness_coverage(spec: TierSpec, host: Host) -> tuple[UnitCoverage, ...]:
+    """Whether this tick's liveness pass would probe each unit, answered without probing, sampling or writing.
+
+    The gates are the pass's, in its order: start-limit-hit (when the policy
+    has a crash-loop step), enabled, startup grace, the held lease's current
+    units. A unit whose reads raise is unknown, with one WARNING.
+    """
+    policy = spec.liveness
+    if policy is None:
+        return ()
+    lease = _LeaseOnce(spec, host)
+    targets = _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ()
+    return tuple(_unit_coverage(spec, policy, host, target.unit, lease) for target in targets)
+
+
+def _unit_coverage(
+    spec: TierSpec, policy: LivenessPolicy, host: Host, unit: str, lease: _LeaseOnce
+) -> UnitCoverage:
+    try:
+        coverage = _coverage_gate(spec, policy, host, unit, lease)
+    except Exception as exc:
+        host.warning(
+            f"{spec.name}: could not read {unit}'s liveness coverage "
+            f"({_exception_text(exc)}); showing {LivenessCoverage.UNKNOWN}"
+        )
+        coverage = LivenessCoverage.UNKNOWN
+    return UnitCoverage(unit, coverage)
+
+
+def _coverage_gate(
+    spec: TierSpec, policy: LivenessPolicy, host: Host, unit: str, lease: _LeaseOnce
+) -> LivenessCoverage:
+    if policy.crash_loop is not None and _start_limit_hit(host, unit):
+        return LivenessCoverage.START_LIMIT_HIT
+    if not host.systemd.is_enabled(unit):
+        return LivenessCoverage.DISABLED
+    if _elapsed_in_startup_grace(host.systemd.show(unit, _START_MONOTONIC), spec, host) is not None:
+        return LivenessCoverage.IN_GRACE
+    if _restarting_lease(lease.reading(), unit) is not None:
+        return LivenessCoverage.LEASED
+    return LivenessCoverage.PROBED
+
+
+def _start_limit_hit(host: Host, unit: str) -> bool:
+    return restart_status(host.systemd.show(unit, *RESTART_STATUS_PROPS)).start_limit_hit
 
 
 def _keep(units: dict[str, UnitState], unit: str, state: UnitState) -> None:
