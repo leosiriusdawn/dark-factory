@@ -1083,14 +1083,14 @@ def _format_verify_host_benches(units: list[str]) -> list[str]:
     return lines or ["VERIFY-HOST-BENCHES: none"]
 
 
-def report() -> int:
-    """Print a per-unit staleness table for the running fleet; return 1 iff any unit is stale.
+def report(host: supervision.Host) -> int:
+    """Print a per-unit staleness table for the fleet; return 1 iff any unit is stale.
 
     Read-only doctor mode (I7): performs zero mutating systemctl calls, only
     the same reads staleness_pass uses (list-units / show / git log) via
     _enumerate_running_units, _newest_watched_commit_epoch, and
-    _unit_start_epoch. The row set is the dynamically-enumerated running
-    fleet.
+    _unit_start_epoch. The rows are the running fleet, then each installed
+    ``orchestrator-*.socket`` unit that is not running, in socket order.
 
     A unit's verdict is 'unknown' (not 'stale') when either epoch is
     undeterminable; an 'unknown' verdict does not force a non-zero exit —
@@ -1135,6 +1135,11 @@ def report() -> int:
     Restart= restarts and resets on any manual start; OPERATIONS.md §8,
     "Crash loop", says what the detector does with it.
 
+    LIVENESS is what this tick's FLEET_TIER liveness pass would do with the
+    unit, from scripts/_supervision.py::liveness_coverage on *host*: the same
+    installed-socket enumeration and gates the pass walks. ``unwatched`` marks
+    a unit with no installed socket. It sits between RESTARTS and VERDICT.
+
     FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
     orchestrator-fleet then fused-memory, not a column: each is one fact about
     a whole tier. shared/src/shared/fleet_coordination.py::report_line renders
@@ -1152,7 +1157,12 @@ def report() -> int:
     and issues zero mutating systemctl calls (I8).
     """
     commit_epoch = _newest_watched_commit_epoch()
-    units = _enumerate_running_units()
+    running = _enumerate_running_units()
+    coverage = {
+        covered.unit: covered.coverage.value
+        for covered in supervision.liveness_coverage(FLEET_TIER, host)
+    }
+    units = [*running, *(unit for unit in coverage if unit not in running)]
     now = time.time()
     deploy_age_str = _render_age_hours(_read_last_fleet_deploy_epoch())
 
@@ -1165,12 +1175,12 @@ def report() -> int:
     )
     for tier in Tier:
         print(report_line(tier, now=now, log=log))
-    for line in _format_verify_host_benches(units):
+    for line in _format_verify_host_benches(running):
         print(line)
     print(
         f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'NEWEST WATCHED COMMIT':<24} "
-        f"{'RESTARTS':<20} {'VERDICT':<10} {'DEPLOY-AGE':<12} {'MERGE-IDLE':<12} "
-        "WOULD-DEFER"
+        f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<10} {'DEPLOY-AGE':<12} "
+        f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
 
     any_stale = False
@@ -1188,10 +1198,11 @@ def report() -> int:
         would_defer = "yes" if merge_verdict == "busy" else "no"
         code_sha = _unit_code_sha(unit)
         restarts = _unit_restart_status(unit).render()
+        liveness = coverage.get(unit, "unwatched")
         print(
             f"{unit:<50} {start_str:<24} {code_sha:<14} {commit_str:<24} "
-            f"{restarts:<20} {verdict:<10} {deploy_age_str:<12} {merge_verdict:<12} "
-            f"{would_defer}"
+            f"{restarts:<20} {liveness:<16} {verdict:<10} {deploy_age_str:<12} "
+            f"{merge_verdict:<12} {would_defer}"
         )
 
     return 1 if any_stale else 0
@@ -1269,7 +1280,7 @@ def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None)
         return 0
     host = host if host is not None else WatchdogHost(repo_dir=REPO_DIR, log=log)
     if "--report" in argv:
-        rc = report()
+        rc = report(host)
         supervision.report([FM_TIER], host, sys.stdout)
         print(f"{FUSED_MEMORY_UNIT} recon-busy: {_fused_memory_recon_busy_verdict()}")
         print_unit_parity(REPO_DIR, log)

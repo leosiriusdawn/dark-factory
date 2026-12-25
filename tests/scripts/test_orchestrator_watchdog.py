@@ -3218,9 +3218,9 @@ def test_report_extended_columns_stay_read_only(
 # ---------------------------------------------------------------------------
 # RESTARTS column (task 8270)
 #
-# NRestarts/Result per running unit, one whitespace-free token immediately
-# left of VERDICT, so the whitespace-positional readers above keep their
-# indices (tokens[-4:] is still VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER).
+# NRestarts/Result per unit, one whitespace-free token left of LIVENESS and
+# VERDICT, so the whitespace-positional readers above keep their indices
+# (tokens[-4:] is still VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER).
 # ---------------------------------------------------------------------------
 
 
@@ -3278,7 +3278,7 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
     for unit, restarts in expected.items():
         tokens = rows[unit]
         assert tokens[-4] == "fresh", tokens
-        assert tokens[-5] == restarts, tokens
+        assert tokens[-6] == restarts, tokens
     systemctl_verbs = {c[2] for c in recorded_calls if c[:1] == ["systemctl"]}
     assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
 
