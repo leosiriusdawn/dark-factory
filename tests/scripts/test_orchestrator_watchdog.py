@@ -31,8 +31,7 @@ import pytest
 import shared.fleet_coordination as fleet_coordination
 from _systemd import Phase, ReviveOutcome, RunResult, Systemd
 from _watchdog_state import read_clock_epoch
-from fake_uv import argv_flag, recorded_argvs, write_fake_uv
-from fake_watchdog_host import FakeHost, offline_urlopen
+from fake_watchdog_host import FakeHost, held_lease, offline_urlopen
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
@@ -41,6 +40,7 @@ from shared.fleet_coordination import (
     SUPERVISION_STATE,
     WATCH_CLOSURE,
     FleetFile,
+    LeaseState,
     Tier,
     resolve,
 )
@@ -52,7 +52,7 @@ from shared.testing_script_virtual_clock import install_virtual_clock
 # directory on sys.path, which pytest's --import-mode=importlib deliberately
 # does not.  This module's private `_unit_sections` copy was the third
 # hand-copy of the section parse; task 3913 retired it.
-from systemd_doubles import recording_journal, recording_revive, revive_outcome
+from systemd_doubles import recording_journal, revive_outcome
 from systemd_unit_invariants import parse_sections
 
 from df_pytest_isolation import (
@@ -92,21 +92,14 @@ def _load_watchdog() -> types.ModuleType:
 def _isolate_crash_loop_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """Point the crash-loop detector and the per-unit revive clocks at tmp_path.
+    """Point the crash-loop page queue and the uv that files it at tmp_path.
 
-    REPO_DIR is the live checkout, so without this every main() test would
-    write the live restart-rate state and stamp live revive clocks, and a test
-    that left main() on its real status reader could page through real uv.
-    test_boundary7_liveness_during_window_does_not_stamp_clock patches
-    time.time to 2e9: a revive clock it stamped in the live tree would be
-    future-dated and suppress real revives for years. The satellite reads
-    these per call, and the watchdog reads its clock dir at module exec, which
-    _load_watchdog re-runs per test, so both follow this setenv.
+    REPO_DIR is the live checkout, so a test that reached the real
+    WatchdogHost.file_page would otherwise queue a page in the live escalation
+    queue through real uv.
     """
     root = tmp_path / "crash-loop"
-    monkeypatch.setenv("ORCH_RESTART_RATE_STATE", str(root / "watchdog-restart-rate.json"))
     monkeypatch.setenv("ORCH_CRASH_LOOP_QUEUE_DIR", str(root / "escalations"))
-    monkeypatch.setenv("ORCH_LIVENESS_RESTART_CLOCK_DIR", str(root / "liveness-restart"))
     monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(root / "no-such-uv"))
 
 
@@ -118,9 +111,6 @@ def _stale_fm_host(now: float = 2_000_000_000.0) -> FakeHost:
     return host
 
 
-def _healthy_restart_status(_unit: str) -> crash_loop.UnitRestartStatus:
-    """main()'s NRestarts/Result reader for tests about something else: no systemd, healthy."""
-    return crash_loop.UnitRestartStatus(n_restarts=0, result="success")
 
 
 def _neutralize_fleet_clock_gates(
@@ -170,9 +160,6 @@ def _neutralize_fleet_clock_gates(
     monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
 
 
-# ---------------------------------------------------------------------------
-# probe_port tests
-# ---------------------------------------------------------------------------
 
 # Verbatim `ss -ltn "sport = :<port>"` output from systemd 255 / iproute2-6.1.0.
 # Note: NO leading Netid column in this version — fields are:
@@ -180,190 +167,37 @@ def _neutralize_fleet_clock_gates(
 # (5 fields per data row, index 0-4)
 _SS_HEADER = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
 
-_SS_LISTEN_8102 = (
-    _SS_HEADER
-    + "LISTEN 0      2048       127.0.0.1:8102      0.0.0.0:*\n"
-)
 
-_SS_LISTEN_8100 = (
-    _SS_HEADER
-    + "LISTEN 0      2048       127.0.0.1:8100      0.0.0.0:*\n"
-)
 
 # Decoy rows that must NOT trigger a false positive for port 8102
-_SS_DECOYS = (
-    _SS_HEADER
-    + "LISTEN 0      2048       127.0.0.1:81020     0.0.0.0:*\n"
-    + "LISTEN 0      2048       127.0.0.1:48102     0.0.0.0:*\n"
-)
 
 
-def test_probe_port_true_when_listening(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port returns True when ss reports a LISTEN row for the exact port."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout=_SS_LISTEN_8102, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog.probe_port(8102) is True
 
 
-def test_probe_port_false_when_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port returns False when ss output has no LISTEN row for the port."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout=_SS_HEADER, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog.probe_port(8102) is False
 
 
-def test_probe_port_not_fooled_by_substring(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port must not match :81020 or :48102 when probing for :8102."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout=_SS_DECOYS, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog.probe_port(8102) is False
 
 
-def test_probe_port_returns_true_on_ss_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port must return True (not False) when ss exits non-zero.
-
-    A tooling failure (missing binary, permission error, syntax difference across
-    iproute2 versions) must not be misinterpreted as 'port down', which would
-    trigger a spurious stop→start cycle on a healthy orchestrator every 60s.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "ss":
-            # Simulate ss exiting non-zero (e.g. binary missing / permission denied)
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Operation not permitted")
-        # systemd-cat call from log() — succeed silently
-        log_messages.append(str(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog.probe_port(8102)
-
-    assert result is True, (
-        "probe_port must return True (not False) when ss exits non-zero "
-        "so a tooling failure does not trigger a spurious restart"
-    )
-    assert len(log_messages) >= 1, "probe_port must log a diagnostic when ss fails"
 
 
-def test_probe_port_returns_true_on_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port must return True when ss binary is not found (FileNotFoundError).
-
-    If ss is absent (e.g. minimal container image), a FileNotFoundError must not
-    propagate — the safe default is True so the unit is not spuriously restarted.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "ss":
-            raise FileNotFoundError(2, "No such file or directory", "ss")
-        # systemd-cat call from log()
-        log_messages.append(str(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog.probe_port(8102)
-
-    assert result is True, (
-        "probe_port must return True when ss binary is missing "
-        "so a missing tool does not trigger a spurious restart"
-    )
-    assert len(log_messages) >= 1, "probe_port must log a diagnostic when ss is not found"
 
 
-def test_probe_port_returns_true_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_port must return True when the ss call exceeds its timeout.
-
-    A slow probe (subprocess.TimeoutExpired) must be treated as a tooling failure
-    and must not be misinterpreted as 'port down'.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "ss":
-            raise subprocess.TimeoutExpired(cmd, 5)
-        # systemd-cat call from log()
-        log_messages.append(str(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog.probe_port(8102)
-
-    assert result is True, (
-        "probe_port must return True when ss times out "
-        "so a slow probe does not trigger a spurious restart"
-    )
-    assert len(log_messages) >= 1, "probe_port must log a diagnostic when ss times out"
 
 
-# ---------------------------------------------------------------------------
-# restart closing lines (task 5700): what main() and the fm liveness pass journal
-# after a revive
-# ---------------------------------------------------------------------------
 
 
 def _both_phases_timed_out(unit: str) -> ReviveOutcome:
     return revive_outcome(unit, timed_out=(Phase.RESET_FAILED, Phase.RESTART))
 
 
-def _restart_closing_lines(logged: list[str], unit: str) -> list[str]:
-    return [m for m in logged if m.startswith(f"{unit} restart issued")]
 
 
-def _assert_restart_closed_unconfirmed(logged: list[str], unit: str) -> None:
-    """A timed-out restart closes with its outcome's qualified line, never a bare 'issued'."""
-    closing = _restart_closing_lines(logged, unit)
-    assert closing == [_both_phases_timed_out(unit).describe()], logged
-    assert "reset-failed, restart timed out" in closing[0]
-    assert "unconfirmed" in closing[0]
 
 
-def _drive_main_restart_of_df(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> list[str]:
-    _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "absent-lease.json"))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    return logged
 
 
-def test_main_closes_a_clean_restart_as_issued(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    logged = _drive_main_restart_of_df(wdog, monkeypatch, tmp_path)
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert _restart_closing_lines(logged, _DF_UNIT) == [f"{_DF_UNIT} restart issued"]
 
 
-def test_main_closes_a_timed_out_restart_as_unconfirmed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    logged = _drive_main_restart_of_df(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", _both_phases_timed_out)
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    _assert_restart_closed_unconfirmed(logged, _DF_UNIT)
 
 
 # ---------------------------------------------------------------------------
@@ -374,23 +208,6 @@ def test_main_closes_a_timed_out_restart_as_unconfirmed(
 # ---------------------------------------------------------------------------
 
 
-def _systemctl_run(
-    *, reset_failed: int | None = 0, restart: int | None = 0
-) -> Callable[..., subprocess.CompletedProcess[str]]:
-    """A subprocess.run answering the two revive phases; None raises TimeoutExpired.
-
-    Every ``show`` reports a loaded unit, so the revive's socket probe keeps the
-    socket in its ``reset-failed``.
-    """
-
-    def fake_run(cmd, **kwargs):
-        rc = {"reset-failed": reset_failed, "restart": restart}.get(cmd[2], 0)
-        if rc is None:
-            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
-        stdout = "LoadState=loaded\n" if cmd[2] == "show" else ""
-        return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
-
-    return fake_run
 
 
 def test_a_timed_out_start_probe_is_journalled_not_swallowed(
@@ -415,57 +232,10 @@ def test_a_timed_out_start_probe_is_journalled_not_swallowed(
     assert "timeout" in lines[0]
 
 
-def test_restart_unit_returns_the_revive_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    fake_run = _systemctl_run(restart=None)
-
-    def recording_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return fake_run(cmd, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", recording_run)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    outcome = wdog.restart_unit(_DF_UNIT)
-
-    assert isinstance(outcome, ReviveOutcome)
-    assert outcome.timed_out == (Phase.RESTART,)
-    df_socket = _DF_UNIT.replace(".service", ".socket")
-    assert calls == [
-        ["systemctl", "--user", "show", df_socket, "--timestamp=unix", "-p", "LoadState"],
-        ["systemctl", "--user", "reset-failed", _DF_UNIT, df_socket],
-        ["systemctl", "--user", "restart", "--no-block", _DF_UNIT],
-    ]
 
 
-_REAL_REVIVE_CASES = pytest.mark.parametrize(
-    ("phases", "expected_phases"),
-    [
-        ({"restart": None}, ((Phase.RESTART,), ())),
-        ({"reset_failed": 1}, ((), (Phase.RESET_FAILED,))),
-    ],
-    ids=["restart-timed-out", "reset-failed-non-zero"],
-)
 
 
-@_REAL_REVIVE_CASES
-def test_main_closes_a_real_revive_with_its_outcome(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    phases: dict[str, int | None],
-    expected_phases: tuple[tuple[Phase, ...], tuple[Phase, ...]],
-) -> None:
-    wdog = _load_watchdog()
-    real_restart_unit = wdog.restart_unit
-    logged = _drive_main_restart_of_df(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", real_restart_unit)
-    monkeypatch.setattr(subprocess, "run", _systemctl_run(**phases))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    expected = ReviveOutcome(_DF_UNIT, *expected_phases)
-    assert _restart_closing_lines(logged, _DF_UNIT) == [expected.describe()]
 
 
 def _registered_argv(
@@ -722,524 +492,392 @@ def test_extract_escalation_port_error_paths() -> None:
         _extract_escalation_port(None, config_path)
 
 
-def test_watched_ports_match_configured_escalation_ports() -> None:
-    """WATCHED ports must equal the escalation.port values in each orchestrator's config.
-
-    This is a behavioral drift guard: it passes when the ports are aligned and
-    fails if WATCHED or either config file drifts to a different port number.
-    The reify config is skipped gracefully if it is not reachable (e.g. CI).
-    """
-    yaml = pytest.importorskip("yaml")
-    wdog = _load_watchdog()
-
-    # Build a unit→port map from WATCHED for convenient lookup
-    unit_to_port = {unit: port for port, unit in wdog.WATCHED}
-
-    # --- dark-factory orchestrator ---
-    df_config_path = REPO_ROOT / "dark-factory-orchestrator.yaml"
-    df_cfg = yaml.safe_load(df_config_path.read_text())
-    df_port = _extract_escalation_port(df_cfg, df_config_path)
-    assert unit_to_port["orchestrator-dark-factory.service"] == df_port, (
-        f"WATCHED port for orchestrator-dark-factory.service "
-        f"({unit_to_port['orchestrator-dark-factory.service']}) != "
-        f"dark-factory-orchestrator.yaml escalation.port ({df_port})"
-    )
-
-    # --- my-solar-challenge orchestrator (check if present) ---
-    my_solar_config_path = pathlib.Path("/home/leo/src/my-solar-challenge/orchestrator.yaml")
-    if my_solar_config_path.exists():
-        my_solar_cfg = yaml.safe_load(my_solar_config_path.read_text())
-        my_solar_port = _extract_escalation_port(my_solar_cfg, my_solar_config_path)
-        assert unit_to_port["orchestrator-my-solar-challenge.service"] == my_solar_port, (
-            f"WATCHED port for orchestrator-my-solar-challenge.service "
-            f"({unit_to_port['orchestrator-my-solar-challenge.service']}) != "
-            f"my-solar-challenge/orchestrator.yaml escalation.port ({my_solar_port})"
-        )
-
-    # --- know-live orchestrator (check if present) ---
-    know_live_config_path = pathlib.Path("/home/leo/src/know-live/orchestrator.yaml")
-    if know_live_config_path.exists():
-        know_live_cfg = yaml.safe_load(know_live_config_path.read_text())
-        know_live_port = _extract_escalation_port(know_live_cfg, know_live_config_path)
-        assert unit_to_port["orchestrator-know-live.service"] == know_live_port, (
-            f"WATCHED port for orchestrator-know-live.service "
-            f"({unit_to_port['orchestrator-know-live.service']}) != "
-            f"know-live/orchestrator.yaml escalation.port ({know_live_port})"
-        )
-
-    # --- autopilot-video orchestrator (check if present) ---
-    autopilot_video_config_path = pathlib.Path(
-        "/home/leo/src/autopilot-video/orchestrator-config.yaml"
-    )
-    if autopilot_video_config_path.exists():
-        autopilot_video_cfg = yaml.safe_load(autopilot_video_config_path.read_text())
-        autopilot_video_port = _extract_escalation_port(
-            autopilot_video_cfg, autopilot_video_config_path
-        )
-        assert unit_to_port["orchestrator-autopilot-video.service"] == autopilot_video_port, (
-            f"WATCHED port for orchestrator-autopilot-video.service "
-            f"({unit_to_port['orchestrator-autopilot-video.service']}) != "
-            f"autopilot-video/orchestrator-config.yaml escalation.port ({autopilot_video_port})"
-        )
-
-    # --- solar-challenge-platform orchestrator (check if present) ---
-    solar_challenge_platform_config_path = pathlib.Path(
-        "/home/leo/src/solar-challenge-platform/orchestrator.yaml"
-    )
-    if solar_challenge_platform_config_path.exists():
-        solar_challenge_platform_cfg = yaml.safe_load(
-            solar_challenge_platform_config_path.read_text()
-        )
-        solar_challenge_platform_port = _extract_escalation_port(
-            solar_challenge_platform_cfg, solar_challenge_platform_config_path
-        )
-        assert (
-            unit_to_port["orchestrator-solar-challenge-platform.service"]
-            == solar_challenge_platform_port
-        ), (
-            f"WATCHED port for orchestrator-solar-challenge-platform.service "
-            f"({unit_to_port['orchestrator-solar-challenge-platform.service']}) != "
-            f"solar-challenge-platform/orchestrator.yaml escalation.port "
-            f"({solar_challenge_platform_port})"
-        )
-
-    # --- pump-web-ui orchestrator (check if present) ---
-    pump_web_ui_config_path = pathlib.Path("/home/leo/src/pump-web-ui/orchestrator.yaml")
-    if pump_web_ui_config_path.exists():
-        pump_web_ui_cfg = yaml.safe_load(pump_web_ui_config_path.read_text())
-        pump_web_ui_port = _extract_escalation_port(pump_web_ui_cfg, pump_web_ui_config_path)
-        assert unit_to_port["orchestrator-pump-web-ui.service"] == pump_web_ui_port, (
-            f"WATCHED port for orchestrator-pump-web-ui.service "
-            f"({unit_to_port['orchestrator-pump-web-ui.service']}) != "
-            f"pump-web-ui/orchestrator.yaml escalation.port ({pump_web_ui_port})"
-        )
-
-    # --- reify orchestrator (skip if absent in this environment) ---
-    reify_config_path = pathlib.Path("/home/leo/src/reify/orchestrator.yaml")
-    if not reify_config_path.exists():
-        pytest.skip("reify orchestrator.yaml not reachable in this environment")
-    reify_cfg = yaml.safe_load(reify_config_path.read_text())
-    reify_port = _extract_escalation_port(reify_cfg, reify_config_path)
-    assert unit_to_port["orchestrator-reify.service"] == reify_port, (
-        f"WATCHED port for orchestrator-reify.service "
-        f"({unit_to_port['orchestrator-reify.service']}) != "
-        f"reify/orchestrator.yaml escalation.port ({reify_port})"
-    )
-
-
 # ---------------------------------------------------------------------------
-# main() tests
+# The orchestrator fleet's liveness row: FLEET_TIER, run by
+# scripts/_supervision.py over every installed orchestrator-*.socket unit.
+# Driven on FakeHost, so no test reaches systemd, ss or a state file.
 # ---------------------------------------------------------------------------
 
+_FLEET = Tier.ORCHESTRATOR_FLEET.value
+_DF_PORT, _DF_UNIT = 8102, "orchestrator-dark-factory.service"
+_REIFY_PORT, _REIFY_UNIT = 8100, "orchestrator-reify.service"
+_KNOW_LIVE_PORT, _KNOW_LIVE_UNIT = 8105, "orchestrator-know-live.service"
+_FLEET_PAIRS = ((_DF_UNIT, _DF_PORT), (_REIFY_UNIT, _REIFY_PORT), (_KNOW_LIVE_UNIT, _KNOW_LIVE_PORT))
 
-def test_main_targets_expected_pairs() -> None:
-    """WATCHED must list the orchestrator (port, unit) pairs in order."""
+
+def _fleet_host(*units_and_ports: tuple[str, int], ago_secs: float = 3600) -> FakeHost:
+    """A FakeHost with each (unit, port) installed as an enabled orchestrator socket."""
+    host = FakeHost()
+    for unit, port in units_and_ports or _FLEET_PAIRS:
+        host.install_socket(unit, port, ago_secs=ago_secs)
+    return host
+
+
+def _fleet_tick(
+    wdog: types.ModuleType, host: FakeHost, *, advance: float = 60
+) -> dict[str, supervision.UnitDecision]:
+    decisions = supervision.liveness_pass(wdog.FLEET_TIER, host)
+    host.advance(advance)
+    return {decision.unit: decision for decision in decisions}
+
+
+def _restarts(host: FakeHost, unit: str, n_restarts: int, result: str = "success") -> None:
+    host.systemd.props[unit].update({"NRestarts": str(n_restarts), "Result": result})
+
+
+def test_the_fleet_tier_is_one_supervision_row() -> None:
     wdog = _load_watchdog()
-    assert hasattr(wdog, "WATCHED"), "Module must expose a WATCHED constant"
-    assert wdog.WATCHED == [
-        (8102, "orchestrator-dark-factory.service"),
-        (8100, "orchestrator-reify.service"),
-        (8106, "orchestrator-my-solar-challenge.service"),
-        (8105, "orchestrator-know-live.service"),
-        (8101, "orchestrator-autopilot-video.service"),
-        (8107, "orchestrator-solar-challenge-platform.service"),
-        (8108, "orchestrator-pump-web-ui.service"),
-    ]
 
-
-def test_main_restarts_only_failed_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() restarts only the unit whose probe returned False."""
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    def fake_elapsed(unit: str) -> None:
-        return None  # no grace window — proceed to probe
-
-    def fake_probe(port: int) -> bool:
-        # 8102 (df) fails, 8100 (reify) is fine
-        return port != 8102
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    # reify's port is up, so main() also consults ActiveState for it (module
-    # docstring) — stub it 'active' so this test never touches real systemd.
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == ["orchestrator-dark-factory.service"], (
-        f"Expected only df unit restarted, got: {restarted}"
-    )
-
-
-def test_main_logs_each_action(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() must call log() when restarting a unit."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_elapsed(unit: str) -> None:
-        return None
-
-    def fake_probe(port: int) -> bool:
-        return port != 8102  # df probe fails
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive([]))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert len(log_messages) >= 1, "Expected at least one log() call for the restarted unit"
-    # At least one message must mention the unit being restarted
-    assert any("orchestrator-dark-factory.service" in m for m in log_messages), (
-        f"No log message mentions orchestrator-dark-factory.service: {log_messages}"
-    )
-
-
-def test_main_isolates_per_unit_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() must not propagate an exception from one unit to the next.
-
-    If probe_port raises for the first unit (8102), the second unit (8100)
-    must still be processed.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    def fake_elapsed(unit: str) -> None:
-        return None
-
-    def fake_probe(port: int) -> bool:
-        if port == 8102:
-            raise RuntimeError("ss exploded")
-        return False  # reify probe also fails → should trigger restart
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    # Must not raise
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert "orchestrator-reify.service" in restarted, (
-        "reify unit must still be processed even if df probe raised"
-    )
-
-
-def test_main_skips_probe_in_grace_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() must not call probe_port for a unit within STARTUP_GRACE_SECS.
-
-    If an orchestrator started only 30s ago (less than the 120s grace window),
-    probe_port must not be called: the port may not yet be bound and a false
-    negative would cause a stop→start before the process finishes initializing.
-    """
-    wdog = _load_watchdog()
-    probed: list[int] = []
-
-    def fake_elapsed(unit: str) -> float:
-        return 30.0  # started 30s ago, inside grace window
-
-    def fake_probe(port: int) -> bool:
-        probed.append(port)
-        return True
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert probed == [], (
-        f"probe_port must not be called inside the grace window; was called for ports: {probed}"
-    )
-
-
-def test_main_probes_after_grace_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() must call probe_port when a unit started beyond STARTUP_GRACE_SECS."""
-    wdog = _load_watchdog()
-    probed: list[int] = []
-    restarted: list[str] = []
-
-    def fake_elapsed(unit: str) -> float:
-        return 300.0  # started 300s ago, well past grace window
-
-    def fake_probe(port: int) -> bool:
-        probed.append(port)
-        return True  # listening — no restart needed
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    # Every port reads up, so main() also consults ActiveState per unit
-    # (module docstring) — stub it 'active' so "no restart expected" holds
-    # regardless of real systemd state.
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert len(probed) == len(wdog.WATCHED), (
-        f"All watched ports must be probed when outside grace window; probed: {probed}"
-    )
-    assert restarted == [], "No restart expected when ports are listening"
-
-
-def test_main_grace_window_skipped_when_elapsed_is_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When _unit_start_elapsed_secs returns None, main() must still probe.
-
-    None indicates the elapsed time could not be determined (e.g. unit never
-    started, systemctl unavailable).  The safe default is to probe normally.
-    """
-    wdog = _load_watchdog()
-    probed: list[int] = []
-
-    def fake_elapsed(unit: str) -> None:
-        return None  # unknown — treat as no grace window
-
-    def fake_probe(port: int) -> bool:
-        probed.append(port)
-        return True
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    # Every port reads up, so main() also consults ActiveState per unit
-    # (module docstring); stub both it and restart_unit so a real systemctl
-    # call is never reachable from this test.
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", lambda _u: pytest.fail("must not restart"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert len(probed) == len(wdog.WATCHED), (
-        f"When elapsed is None, all watched ports must be probed; probed: {probed}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# main() must skip disabled units entirely (no probe, no restart)
-# ---------------------------------------------------------------------------
-
-
-def test_main_skips_disabled_unit_entirely(monkeypatch: pytest.MonkeyPatch) -> None:
-    """main() must NOT probe or restart a unit that is_unit_enabled reports False.
-
-    Disabling is explicit operator intent (e.g. a staged-but-not-yet-active
-    deployment). The watchdog must respect it — no probe, no restart, no logs.
-    """
-    wdog = _load_watchdog()
-    probed: list[int] = []
-    restarted: list[str] = []
-
-    def fake_enabled(unit: str) -> bool:
-        # Only orchestrator-reify is enabled; df is disabled and must be skipped.
-        return unit == "orchestrator-reify.service"
-
-    def fake_elapsed(unit: str) -> None:
-        return None
-
-    def fake_probe(port: int) -> bool:
-        probed.append(port)
-        return False  # would normally trigger a restart
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", fake_enabled)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    # df is disabled → skipped (port 8102 never probed)
-    assert 8102 not in probed, (
-        f"Disabled unit's port (8102) must not be probed; probed: {probed}"
-    )
-    assert "orchestrator-dark-factory.service" not in restarted, (
-        "Disabled unit must not be restarted"
-    )
-    # reify is enabled → probed, and the failed probe triggers a restart
-    assert probed == [8100]
-    assert restarted == ["orchestrator-reify.service"]
-
-
-# ---------------------------------------------------------------------------
-# main() dead-but-socket-held detection (task fm-socket-activation)
-#
-# Under systemd socket activation an escalation port is held by its own
-# `.socket` unit, so it can keep reading LISTEN across a dead service —
-# probe_port() alone is no longer a complete liveness signal. main() must
-# also consult _unit_active_state() whenever the port IS up, and revive on
-# 'inactive'/'failed' (UNIT_DEAD_ACTIVE_STATES) exactly as it would a down
-# port, while leaving every transitional ActiveState alone.
-# ---------------------------------------------------------------------------
-
-
-def _wire_main_all_ports_up(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, *, active_state
-) -> list[str]:
-    """Wire main() so every unit's port reads up; *active_state* answers ActiveState."""
-    restarted: list[str] = []
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "_unit_active_state", active_state)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    return restarted
-
-
-@pytest.mark.parametrize("dead_state", ["inactive", "failed"])
-def test_main_revives_dead_enabled_unit_whose_port_still_listens(
-    monkeypatch: pytest.MonkeyPatch, dead_state: str
-) -> None:
-    """A dead-but-socket-held unit (port up, ActiveState inactive/failed) is revived.
-
-    This is the case socket activation newly introduces: probe_port() alone
-    would see LISTEN and conclude the unit is fine.
-    """
-    wdog = _load_watchdog()
-    restarted = _wire_main_all_ports_up(wdog, monkeypatch, active_state=lambda _u: dead_state)
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [u for _p, u in wdog.WATCHED], (
-        f"every enabled unit reporting ActiveState={dead_state!r} while its port "
-        f"still listens must be revived; got {restarted}"
-    )
+    assert supervision.TierSpec(
+        name="orchestrator-fleet",
+        units=supervision.InstalledSockets("orchestrator-*.socket"),
+        startup_grace_secs=wdog.STARTUP_GRACE_SECS,
+        state_file=SUPERVISION_STATE["orchestrator-fleet"],
+        lease_tier=Tier.ORCHESTRATOR_FLEET,
+        liveness=supervision.LivenessPolicy(
+            probe=supervision.PortAndActiveState(),
+            streak=supervision.Streak(1, 300),
+            revive=supervision.Revive(no_block=True, reset_socket=True),
+            revive_cap=supervision.ReviveCap(wdog.ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
+            storm_escape=None,
+            crash_loop=supervision.CrashLoopPolicy(
+                crash_loop.RESTART_RATE_ALARM_COUNT,
+                crash_loop.RESTART_RATE_ALARM_WINDOW_SECS,
+                crash_loop.CRASH_LOOP_SENTINEL_PREFIX,
+            ),
+        ),
+        staleness=None,
+    ) == wdog.FLEET_TIER
 
 
 @pytest.mark.parametrize(
-    "transitional_state", ["active", "activating", "deactivating", "reloading"]
+    ("raw", "expected"), [(None, 900), ("60", 60), ("15m", 900), ("0", 0)]
 )
-def test_main_does_not_revive_a_unit_in_a_transitional_active_state(
-    monkeypatch: pytest.MonkeyPatch, transitional_state: str
+def test_liveness_revive_min_interval_knob(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
 ) -> None:
-    """A unit mid-restart (activating/deactivating/reloading) or simply active,
-    with its port still listening, must NOT be revived.
+    if raw is None:
+        monkeypatch.delenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raising=False)
+    else:
+        monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raw)
+    liveness = _load_watchdog().FLEET_TIER.liveness
 
-    'deactivating' is the case this guards specifically: an orchestrator stop
-    can take up to 90s, and a unit mid-stop is not dead, it is working. This
-    test fails if UNIT_DEAD_ACTIVE_STATES is ever widened to include any of
-    these — verified by hand: with 'deactivating' added to that set, this
-    parametrization for 'deactivating' fails (restarted == [unit] instead of
-    []).
+    assert liveness is not None and liveness.revive_cap is not None
+    assert liveness.revive_cap.min_interval_secs == expected
+
+
+def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No clock, lease or other tier's state sits where the fleet row writes its streaks, caps and samples (I5, I6).
+
+    Compared at their defaults: the session redirects these files to tmp
+    paths, which would make the comparison vacuous.
     """
+    for var in (
+        "ORCH_WATCHDOG_STATE",
+        "ORCH_FLEET_DEPLOY_CLOCK",
+        "ORCH_FLEET_LEASE",
+        "FM_DEPLOY_CLOCK",
+        "FM_WATCHDOG_STATE",
+    ):
+        monkeypatch.delenv(var, raising=False)
     wdog = _load_watchdog()
-    restarted = _wire_main_all_ports_up(
-        wdog, monkeypatch, active_state=lambda _u: transitional_state
-    )
 
-    wdog.main(read_status=_healthy_restart_status)
+    state = resolve(wdog.FLEET_TIER.state_file)
 
-    assert restarted == [], (
-        f"ActiveState={transitional_state!r} while the port listens must not "
-        f"trigger a revive; got {restarted}"
-    )
+    assert state.name == "watchdog-orchestrator-fleet.json"
+    assert state not in {
+        resolve(FLEET_DEPLOY_CLOCK),
+        resolve(FM_DEPLOY_CLOCK),
+        resolve(REDEPLOY_LEASE),
+        resolve(SUPERVISION_STATE["fused-memory"]),
+    }
 
 
-def test_main_does_not_query_active_state_when_the_port_is_down(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("timed_out", [False, True], ids=["clean", "both-phases-timed-out"])
+def test_the_fleet_row_revives_only_the_dead_unit_at_once(timed_out: bool) -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host()
+    host.listening[_DF_PORT] = False
+    if timed_out:
+        host.systemd.revive_result = _both_phases_timed_out
+    expected = (_both_phases_timed_out if timed_out else revive_outcome)(_DF_UNIT).describe()
+
+    decisions = _fleet_tick(wdog, host)
+
+    assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert {decisions[u].kind for u in (_REIFY_UNIT, _KNOW_LIVE_UNIT)} == {
+        supervision.UnitOutcome.HEALTHY
+    }
+    assert host.systemd.revives == [(_DF_UNIT, True, True)]
+    assert expected in decisions[_DF_UNIT].detail
+    (line,) = host.lines
+    assert _FLEET in line and _DF_UNIT in line and expected in line
+    assert f"port {_DF_PORT} not listening" in line
+
+
+def test_one_units_failure_does_not_stop_the_next_units_revive() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host()
+    host.systemd.failing_units[_DF_UNIT] = RuntimeError("systemctl show broke")
+    host.listening[_REIFY_PORT] = False
+
+    decisions = _fleet_tick(wdog, host)
+
+    assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.ERROR
+    assert "systemctl show broke" in decisions[_DF_UNIT].detail
+    assert decisions[_REIFY_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert host.systemd.revives == [(_REIFY_UNIT, True, True)]
+
+
+@pytest.mark.parametrize(
+    ("ago_secs", "kind"),
+    [(30, supervision.UnitOutcome.IN_GRACE), (300, supervision.UnitOutcome.REVIVED)],
+)
+def test_a_unit_inside_its_startup_grace_is_not_probed(
+    ago_secs: float, kind: supervision.UnitOutcome
 ) -> None:
-    """The port-down path must not change: _unit_active_state is never consulted."""
     wdog = _load_watchdog()
-    queried: list[str] = []
-    restarted: list[str] = []
+    host = _fleet_host((_DF_UNIT, _DF_PORT), ago_secs=ago_secs)
+    host.listening[_DF_PORT] = False
 
-    def spy_active_state(unit: str) -> str | None:
-        queried.append(unit)
-        return "active"  # would be "not dead" if consulted — the test is that it never is
+    decisions = _fleet_tick(wdog, host)
 
-    # Scoped to the single df pair so only ITS port-down path is exercised —
-    # the other 6 WATCHED units' ports would read up and correctly trigger
-    # their OWN ActiveState query, which is not what this test pins.
-    monkeypatch.setattr(wdog, "WATCHED", [(_DF_PORT, _DF_UNIT)])
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != _DF_PORT)
-    monkeypatch.setattr(wdog, "_unit_active_state", spy_active_state)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
+    assert decisions[_DF_UNIT].kind is kind
+    probed = host.called("port_listening") != []
+    assert probed is (kind is supervision.UnitOutcome.REVIVED)
 
-    wdog.main(read_status=_healthy_restart_status)
 
-    assert restarted == [_DF_UNIT], f"the down-port unit must still be revived; got {restarted}"
-    assert queried == [], (
-        f"_unit_active_state must not be consulted for a unit whose port is "
-        f"already down; queried: {queried}"
+def test_the_held_sweep_shields_only_the_units_it_names_row_18() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host()
+    for port in (_DF_PORT, _REIFY_PORT, _KNOW_LIVE_PORT):
+        host.listening[port] = False
+    host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+        _DF_UNIT, _REIFY_UNIT, tier=Tier.ORCHESTRATOR_FLEET, pid=4321, started_ts=host.now()
     )
 
+    decisions = _fleet_tick(wdog, host)
 
-def test_main_log_line_names_the_active_state_signal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The log line for an ActiveState-triggered revive must name ActiveState,
-    distinguishing it from a port-down revive (the brief: 'the log line
-    should say which signal fired').
-    """
+    assert [decisions[u].kind for u in (_DF_UNIT, _REIFY_UNIT)] == [
+        supervision.UnitOutcome.LEASED
+    ] * 2
+    assert host.systemd.revives == [(_KNOW_LIVE_UNIT, True, True)]
+    for unit in (_DF_UNIT, _REIFY_UNIT):
+        (line,) = [line for line in host.lines if line.startswith(f"{_FLEET}: {unit} ")]
+        assert "orchestrator-fleet lease" in line and "pid 4321" in line
+
+
+@pytest.mark.parametrize("shape", ["held-naming-no-unit", "not-held"])
+def test_a_sweep_that_names_no_dead_unit_does_not_shield_it(shape: str) -> None:
+    """I5: a held lease naming no unit yet, or one that is not held, suppresses no revive."""
     wdog = _load_watchdog()
-    logged: list[str] = []
-    _wire_main_all_ports_up(wdog, monkeypatch, active_state=lambda _u: "failed")
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    host.listening[_DF_PORT] = False
+    if shape == "held-naming-no-unit":
+        reading = held_lease(tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now())
+    else:
+        reading = held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET, state=LeaseState.HOLDER_GONE)
+        reading = reading._replace(held=False)
+    host.leases[Tier.ORCHESTRATOR_FLEET] = reading
 
-    wdog.main(read_status=_healthy_restart_status)
-
-    restart_lines = [m for m in logged if "restarting" in m]
-    assert restart_lines, f"expected at least one 'restarting' log line: {logged}"
-    assert all("ActiveState" in m for m in restart_lines), (
-        f"an ActiveState-triggered revive must name the signal: {restart_lines}"
-    )
+    assert _fleet_tick(wdog, host)[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
 
 
-def test_main_port_down_log_line_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """REGRESSION: the port-down revive's log wording is byte-identical to
-    before this feature — _unit_active_state must not be consulted or
-    threaded into that message.
-    """
+def test_a_second_dead_tick_inside_the_cap_is_capped_and_one_after_it_revives() -> None:
     wdog = _load_watchdog()
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "WATCHED", [(_DF_PORT, _DF_UNIT)])
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != _DF_PORT)
-    monkeypatch.setattr(
-        wdog, "_unit_active_state", lambda _u: pytest.fail("must not be queried")
-    )
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive([]))
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    host.listening[_DF_PORT] = False
 
-    wdog.main(read_status=_healthy_restart_status)
+    first = _fleet_tick(wdog, host, advance=600)
+    second = _fleet_tick(wdog, host, advance=301)
+    third = _fleet_tick(wdog, host)
 
-    assert (
-        f"{_DF_UNIT} escalation port {_DF_PORT} not listening; restarting" in logged
-    ), logged
+    assert first[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert second[_DF_UNIT].kind is supervision.UnitOutcome.CAPPED
+    assert "900s" in second[_DF_UNIT].detail and "300s remain" in second[_DF_UNIT].detail
+    assert third[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert len(host.systemd.revives) == 2
+
+
+def test_the_revive_cap_is_per_unit() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT), (_REIFY_UNIT, _REIFY_PORT))
+    host.listening[_DF_PORT] = False
+    _fleet_tick(wdog, host)
+
+    host.listening[_REIFY_PORT] = False
+    decisions = _fleet_tick(wdog, host)
+
+    assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.CAPPED
+    assert decisions[_REIFY_UNIT].kind is supervision.UnitOutcome.REVIVED
+
+
+def test_one_cap_is_shared_by_both_dead_signals() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    host.listening[_DF_PORT] = False
+    _fleet_tick(wdog, host)
+
+    host.listening[_DF_PORT] = True
+    host.systemd.props[_DF_UNIT]["ActiveState"] = "failed"
+    decision = _fleet_tick(wdog, host)[_DF_UNIT]
+
+    assert decision.kind is supervision.UnitOutcome.CAPPED
+    assert "'failed'" in decision.detail
+    assert len(host.systemd.revives) == 1
+
+
+def test_the_cap_is_armed_even_when_the_revive_raises() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    host.listening[_DF_PORT] = False
+    host.systemd.revive_result = OSError("systemctl could not fork")
+
+    first = _fleet_tick(wdog, host)
+    second = _fleet_tick(wdog, host)
+
+    assert first[_DF_UNIT].kind is supervision.UnitOutcome.ERROR
+    assert second[_DF_UNIT].kind is supervision.UnitOutcome.CAPPED
+    assert len(host.systemd.revives) == 1
+
+
+def test_a_zero_revive_cap_revives_on_every_dead_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", "0")
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    host.listening[_DF_PORT] = False
+
+    kinds = [_fleet_tick(wdog, host)[_DF_UNIT].kind for _ in range(3)]
+
+    assert kinds == [supervision.UnitOutcome.REVIVED] * 3
+
+
+def test_liveness_inside_the_fleet_deploy_window_revives_and_reads_no_clock() -> None:
+    """I5 and boundary scenario 7: a deploy clock stamped an hour ago neither gates a revive nor is stamped by it."""
+    wdog = _load_watchdog()
+    host = _fleet_host()
+    host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 3600
+    host.listening[_DF_PORT] = False
+
+    decisions = _fleet_tick(wdog, host)
+
+    assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert host.called("read_clock") == []
+    assert host.called("register_transient") == []
+
+
+def test_every_installed_unit_is_sampled_inside_its_grace_and_when_disabled() -> None:
+    """Task 8270: the crash-loop sample runs before the enabled and grace gates."""
+    wdog = _load_watchdog()
+    host = _fleet_host(ago_secs=30)
+    host.systemd.enabled.discard(_REIFY_UNIT)
+
+    decisions = _fleet_tick(wdog, host)
+
+    sampled = [args[0] for args in host.called("show") if args[1:] == ("NRestarts", "Result")]
+    assert sampled == [_DF_UNIT, _REIFY_UNIT, _KNOW_LIVE_UNIT]
+    assert decisions[_REIFY_UNIT].kind is supervision.UnitOutcome.SKIPPED_DISABLED
+    assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.IN_GRACE
+
+
+def test_a_restart_burst_pages_once_per_window() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    _restarts(host, _DF_UNIT, 0)
+    _fleet_tick(wdog, host, advance=600)
+    _restarts(host, _DF_UNIT, crash_loop.RESTART_RATE_ALARM_COUNT)
+    _fleet_tick(wdog, host)
+    _fleet_tick(wdog, host)
+
+    (page,) = host.pages
+    assert page.sentinel == f"orchestrator-crash-loop-{_DF_UNIT}"
+    assert page.severity == "critical"
+    assert page.agent_role == "orchestrator-watchdog"
+
+
+@pytest.mark.parametrize("signal", ["port-down", "active-state-failed"])
+def test_a_start_limit_hit_unit_is_left_down_and_paged_once(signal: str) -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    _restarts(host, _DF_UNIT, 4, "start-limit-hit")
+    if signal == "port-down":
+        host.listening[_DF_PORT] = False
+    else:
+        host.systemd.props[_DF_UNIT]["ActiveState"] = "failed"
+
+    kinds = [_fleet_tick(wdog, host)[_DF_UNIT].kind for _ in range(3)]
+
+    assert kinds == [supervision.UnitOutcome.CRASH_LOOP_PAGED] * 3
+    assert [page.sentinel for page in host.pages] == [f"orchestrator-crash-loop-{_DF_UNIT}"]
+    assert host.called("revive") == []
+
+
+def test_a_unit_that_failed_with_any_other_result_is_still_revived() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_host((_DF_UNIT, _DF_PORT))
+    _restarts(host, _DF_UNIT, 1, "exit-code")
+    host.systemd.props[_DF_UNIT]["ActiveState"] = "failed"
+
+    assert _fleet_tick(wdog, host)[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert host.pages == []
+
+
+def test_a_socket_no_hand_kept_list_ever_named_is_probed_and_revived() -> None:
+    """fk-c9390bf37295: installing a project's socket is all its liveness needs."""
+    wdog = _load_watchdog()
+    unit = "orchestrator-stream-touch.service"
+    host = _fleet_host((unit, 8110))
+    host.listening[8110] = False
+
+    assert _fleet_tick(wdog, host)[unit].kind is supervision.UnitOutcome.REVIVED
+    assert host.called("port_listening") == [(8110,)]
+    assert host.systemd.revives == [(unit, True, True)]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
-# main() crash-loop detector (task 8270)
-#
-# main() samples every WATCHED unit's NRestarts/Result before any liveness
-# gate, so the startup grace window that blinded the watchdog to the
-# 2026-10-26 loop cannot hide a crash loop, and a disabled unit is still
-# sampled. The detector itself is tested in
-# tests/scripts/test_watchdog_crash_loop.py; these pin its wiring into main().
+# _unit_restart_status: the --report RESTARTS column's NRestarts/Result read
 # ---------------------------------------------------------------------------
 
 # The property a restart-status show requests; fakes dispatch on it.
 _RESTARTS_PROP = "NRestarts"
 
 
-def _restart_rate_state() -> dict:
-    return json.loads(pathlib.Path(os.environ["ORCH_RESTART_RATE_STATE"]).read_text())
 
 
 def _fake_show(stdout: str = "", returncode: int = 0, raises: BaseException | None = None):
@@ -1277,452 +915,54 @@ def test_unit_restart_status_parses_by_key_in_either_order(
     ]
 
 
-def _recording_restart_status_reader():
-    """A healthy main() reader that records each unit it is asked about; return (reads, reader)."""
-    reads: list[str] = []
-
-    def reader(unit: str) -> crash_loop.UnitRestartStatus:
-        reads.append(unit)
-        return _healthy_restart_status(unit)
-
-    return reads, reader
-
-
-def test_main_samples_every_unit_inside_the_grace_window(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wdog = _load_watchdog()
-    reads, reader = _recording_restart_status_reader()
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)
-    monkeypatch.setattr(wdog, "probe_port", lambda _p: pytest.fail("inside grace"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=reader)
-
-    units = [u for _p, u in wdog.WATCHED]
-    assert reads == units
-    state = _restart_rate_state()
-    assert {u: len(state[u]["samples"]) for u in units} == dict.fromkeys(units, 1)
-
-
-def test_main_samples_a_disabled_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    wdog = _load_watchdog()
-    reads, reader = _recording_restart_status_reader()
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
-    monkeypatch.setattr(wdog, "probe_port", lambda _p: pytest.fail("disabled"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=reader)
-
-    assert reads == [u for _p, u in wdog.WATCHED]
-
-
-def test_main_pages_a_restart_burst_once_per_window(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    uv, record = write_fake_uv(tmp_path)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-    state_path = pathlib.Path(os.environ["ORCH_RESTART_RATE_STATE"])
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(
-        json.dumps({_DF_UNIT: {"samples": [[int(time.time()) - 600, 0]]}})
-    )
-    _wire_main_all_ports_up(wdog, monkeypatch, active_state=lambda _u: "active")
-    burst = wdog.UnitRestartStatus(n_restarts=5, result="success")
-    healthy = wdog.UnitRestartStatus(n_restarts=0, result="success")
-    def read_status(unit: str) -> crash_loop.UnitRestartStatus:
-        return burst if unit == _DF_UNIT else healthy
-
-    wdog.main(read_status=read_status)
-
-    calls = recorded_argvs(record)
-    assert len(calls) == 1
-    assert argv_flag(calls[0], "--task") == f"orchestrator-crash-loop-{_DF_UNIT}"
-    assert argv_flag(calls[0], "--severity") == "critical"
-
-    wdog.main(read_status=read_status)
-
-    assert len(recorded_argvs(record)) == 1
-
-
-# ---------------------------------------------------------------------------
-# start-limit-hit is honoured (task 8270)
-#
-# A unit systemd gave up on (Result=start-limit-hit) is left down for a human
-# with its crash-loop page open: main() runs neither reset-failed nor restart
-# on it, whichever dead signal fired. Every other Result still revives.
-# ---------------------------------------------------------------------------
-
-_MUTATING_SYSTEMCTL_VERBS = frozenset({"reset-failed", "restart", "start", "stop"})
-
-
-def _wire_start_limit(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    *,
-    result: str,
-    port_up: bool,
-    active_state: str = "active",
-    now: float | None = None,
-) -> tuple[list[list[str]], list[str], str]:
-    """Drive main() for the df unit alone through a recording subprocess.run.
-
-    Returns (every argv run, every log line, the uv path the page runs).
-    restart_unit is left REAL, so a revive shows up as systemctl argv. *now*
-    defaults to the start of a SKIP_LOG_INTERVAL_SECS emit slot.
-    """
-    tick = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 if now is None else now
-    monkeypatch.setattr(wdog.time, "time", lambda: tick)
-    uv = str(tmp_path / "fake-uv")
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", uv)
-    calls: list[list[str]] = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(list(argv))
-        stdout = ""
-        if _RESTARTS_PROP in argv:
-            stdout = f"Result={result}\nNRestarts=10\n"
-        elif "ActiveState" in argv:
-            stdout = f"ActiveState={active_state}\n"
-        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
-
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "WATCHED", [(_DF_PORT, _DF_UNIT)])
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "probe_port", lambda _p: port_up)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    return calls, logged, uv
-
-
-def _systemctl_mutations(calls: list[list[str]]) -> list[list[str]]:
-    return [
-        argv
-        for argv in calls
-        if argv[:1] == ["systemctl"] and _MUTATING_SYSTEMCTL_VERBS & set(argv)
-    ]
-
-
-def _pages(calls: list[list[str]], uv: str) -> list[list[str]]:
-    return [argv for argv in calls if argv[:1] == [uv]]
-
-
-def test_main_leaves_a_start_limit_hit_unit_down_and_pages_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    calls, logged, uv = _wire_start_limit(
-        wdog, monkeypatch, tmp_path, result="start-limit-hit", port_up=False
-    )
-
-    wdog.main()
-
-    assert _systemctl_mutations(calls) == []
-    pages = _pages(calls, uv)
-    assert len(pages) == 1
-    assert argv_flag(pages[0], "--task") == f"orchestrator-crash-loop-{_DF_UNIT}"
-    assert any(_DF_UNIT in m and "leaving it down" in m for m in logged), logged
-
-    wdog.main()
-
-    assert _systemctl_mutations(calls) == []
-    assert len(_pages(calls, uv)) == 1
-
-
-def test_the_start_limit_hit_hold_line_is_journalled_only_in_the_skip_log_slot(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A unit can sit in start-limit-hit for days; one line per 60s tick would flood the journal."""
-    wdog = _load_watchdog()
-    calls, logged, _uv = _wire_start_limit(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        result="start-limit-hit",
-        port_up=False,
-        now=wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 + wdog.SKIP_LOG_INTERVAL_SECS / 2,
-    )
-
-    wdog.main()
-
-    assert _systemctl_mutations(calls) == []
-    assert not any("leaving it down" in m for m in logged), logged
-
-
-def test_main_does_not_revive_a_start_limit_hit_unit_whose_socket_still_listens(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    _wire_start_limit(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        result="start-limit-hit",
-        port_up=True,
-        active_state="failed",
-    )
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda _u: pytest.fail("start-limit-hit must hold the revive")
-    )
-
-    wdog.main()
-
-
-def test_main_still_revives_a_unit_that_failed_with_any_other_result(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    _wire_start_limit(wdog, monkeypatch, tmp_path, result="exit-code", port_up=False)
-    restarted: list[str] = []
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-
-    wdog.main()
-
-    assert restarted == [_DF_UNIT]
-
-
-# ---------------------------------------------------------------------------
-# per-unit liveness revive min-interval (task 8270)
-#
-# A liveness revive is capped to one per ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS
-# per unit, on a per-unit clock that is its own family: no deploy clock gates
-# it and it stamps none. Both dead signals share the one cap. The autouse
-# _isolate_crash_loop_state fixture puts the clock dir under tmp_path.
-# ---------------------------------------------------------------------------
-
-_CAP_T = 1_900_000_000.0
-_REIFY_PORT, _REIFY_UNIT = 8100, "orchestrator-reify.service"
-
-
-def _wire_revive_cap(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    *,
-    down_ports: set[int],
-    active_state: str = "active",
-    watched: list[tuple[int, str]] | None = None,
-) -> tuple[list[str], list[str], dict[str, float]]:
-    """Drive main() on a settable clock; return (restarted, logged, clock).
-
-    *down_ports* and clock["now"] may be changed between ticks.
-    """
-    restarted: list[str] = []
-    logged: list[str] = []
-    clock = {"now": _CAP_T}
-    monkeypatch.setattr(wdog, "WATCHED", watched or [(_DF_PORT, _DF_UNIT)])
-    monkeypatch.setattr(wdog.time, "time", lambda: clock["now"])
-    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "no-lease.json"))
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down_ports)
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: active_state)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    return restarted, logged, clock
-
-
-def _revive_clock_file(unit: str) -> pathlib.Path:
-    return pathlib.Path(os.environ["ORCH_LIVENESS_RESTART_CLOCK_DIR"]) / f"{unit}.json"
-
-
-def test_liveness_revive_is_capped_to_one_per_interval_per_unit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    fleet_clock = tmp_path / "fleet-clock.json"
-    fleet_body = json.dumps({"ts": _CAP_T - 3600, "iso": "sentinel"})
-    fleet_clock.write_text(fleet_body)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(fleet_clock))
-    restarted, logged, clock = _wire_revive_cap(
-        wdog, monkeypatch, tmp_path, down_ports={_DF_PORT}
-    )
-
-    wdog.main(read_status=_healthy_restart_status)
-    clock["now"] = _CAP_T + 600
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT]
-    capped = [m for m in logged if _DF_UNIT in m and "capped" in m]
-    assert capped, logged
-    assert "900s" in capped[-1]
-    assert "300s remain" in capped[-1]
-
-    clock["now"] = _CAP_T + 901
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT, _DF_UNIT]
-    assert fleet_clock.read_text() == fleet_body
-
-
-def test_liveness_revive_cap_is_per_unit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    down: set[int] = {_DF_PORT}
-    restarted, _logged, clock = _wire_revive_cap(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        down_ports=down,
-        watched=[(_DF_PORT, _DF_UNIT), (_REIFY_PORT, _REIFY_UNIT)],
-    )
-
-    wdog.main(read_status=_healthy_restart_status)
-    down.add(_REIFY_PORT)
-    clock["now"] = _CAP_T + 60
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT, _REIFY_UNIT]
-
-
-def test_liveness_revive_cap_is_shared_by_both_dead_signals(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    down: set[int] = set()
-    restarted, _logged, clock = _wire_revive_cap(
-        wdog, monkeypatch, tmp_path, down_ports=down, active_state="failed"
-    )
-
-    wdog.main(read_status=_healthy_restart_status)
-    assert restarted == [_DF_UNIT]
-    assert _revive_clock_file(_DF_UNIT).exists()
-
-    clock["now"] = _CAP_T + 60
-    wdog.main(read_status=_healthy_restart_status)
-    down.add(_DF_PORT)
-    clock["now"] = _CAP_T + 120
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT]
-
-
-def test_liveness_revive_cap_is_armed_even_when_the_restart_raises(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    _restarted, logged, clock = _wire_revive_cap(
-        wdog, monkeypatch, tmp_path, down_ports={_DF_PORT}
-    )
-    attempts: list[str] = []
-
-    def raising_restart(unit: str) -> None:
-        attempts.append(unit)
-        raise OSError("systemctl exploded")
-
-    monkeypatch.setattr(wdog, "restart_unit", raising_restart)
-
-    wdog.main(read_status=_healthy_restart_status)
-    clock["now"] = _CAP_T + 60
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert attempts == [_DF_UNIT]
-    assert any("watchdog error" in m and "systemctl exploded" in m for m in logged), logged
-
-
-def test_an_unarmable_revive_cap_is_logged_loudly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    blocker = tmp_path / "a-file"
-    blocker.write_text("")
-    monkeypatch.setenv("ORCH_LIVENESS_RESTART_CLOCK_DIR", str(blocker / "liveness-restart"))
-    wdog = _load_watchdog()
-    restarted, logged, _clock = _wire_revive_cap(
-        wdog, monkeypatch, tmp_path, down_ports={_DF_PORT}
-    )
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT]
-    assert any(_DF_UNIT in m and "could NOT be armed" in m for m in logged), logged
-
-
-def test_liveness_revive_clock_is_a_per_unit_stamp_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    _wire_revive_cap(wdog, monkeypatch, tmp_path, down_ports={_DF_PORT})
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    body = json.loads(_revive_clock_file(_DF_UNIT).read_text())
-    assert body["ts"] == int(_CAP_T)
-    assert isinstance(body["iso"], str)
-    assert body[CLOCK_PROVENANCE_SOURCE_KEY] == "orchestrator-watchdog.py"
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"), [(None, 900), ("60", 60), ("15m", 900), ("0", 0)]
-)
-def test_liveness_revive_min_interval_knob(
-    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
-) -> None:
-    if raw is None:
-        monkeypatch.delenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raising=False)
-    else:
-        monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raw)
-    interval = _load_watchdog().ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS
-    assert interval == expected
-
-
-def test_a_zero_revive_min_interval_disables_the_cap_without_reading_a_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", "0")
-    wdog = _load_watchdog()
-    restarted, _logged, clock = _wire_revive_cap(
-        wdog, monkeypatch, tmp_path, down_ports={_DF_PORT}
-    )
-    monkeypatch.setattr(
-        wdog, "read_clock_epoch", lambda *_a: pytest.fail("a disabled cap reads no clock")
-    )
-
-    wdog.main(read_status=_healthy_restart_status)
-    clock["now"] = _CAP_T + 1
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT, _DF_UNIT]
-
-
-def test_liveness_revive_clock_dir_is_its_own_family(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No other watchdog state file sits where a unit's revive clock is written (I5).
-
-    Compared at their defaults: the session redirects the deploy clocks to tmp
-    paths, which would make the comparison vacuous.
-    """
-    for var in (
-        "ORCH_LIVENESS_RESTART_CLOCK_DIR",
-        "ORCH_RESTART_RATE_STATE",
-        "ORCH_FLEET_DEPLOY_CLOCK",
-        "ORCH_FLEET_LEASE",
-        "FM_DEPLOY_CLOCK",
-        "FM_WATCHDOG_STATE",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    wdog = _load_watchdog()
-
-    clock_dir = wdog.ORCH_LIVENESS_RESTART_CLOCK_DIR
-    assert clock_dir == os.path.join(wdog.REPO_DIR, "data", "orchestrator", "liveness-restart")
-    revive_clocks = {
-        wdog._orch_liveness_restart_clock_path(unit) for _port, unit in wdog.WATCHED
-    }
-    assert len(revive_clocks) == len(wdog.WATCHED)
-    assert revive_clocks.isdisjoint(
-        {
-            wdog.FLEET_DEPLOY_CLOCK_PATH,
-            str(resolve(REDEPLOY_LEASE)),
-            wdog.FM_DEPLOY_CLOCK_PATH,
-            str(resolve(SUPERVISION_STATE["fused-memory"])),
-            crash_loop.restart_rate_state_path(wdog.REPO_DIR),
-        }
-    )
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -2031,13 +1271,13 @@ def test_an_empty_fleet_path_override_falls_through_to_the_default(
 def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
     """restart-orchestrator.sh's target-unit default must not diverge.
 
-    Three mirrors of one unit name that cannot import each other: the
-    watchdog's WATCHED table (Python, and the deployed watchdog's own idea of
-    which unit is the dark-factory orchestrator — already port-pinned against
-    the real escalation configs by test_watched_ports_match_escalation_configs
-    above), restart-orchestrator.sh's SERVICE default (bash, stdlib-free) and
-    restart-all-orchestrators.sh's SELF_UNIT default (bash — the same unit, for
-    the same fleet, never previously pinned against the table).
+    Two mirrors of one unit name that cannot import each other:
+    restart-orchestrator.sh's SERVICE default (bash, stdlib-free) and
+    restart-all-orchestrators.sh's SELF_UNIT default (bash, the same unit for
+    the same fleet). That unit is the dark-factory orchestrator: it has a
+    committed socket template, the in-tree proxy of the installed socket set
+    the watchdog's fleet liveness row walks, whose ListenStream port is
+    dark-factory-orchestrator.yaml's escalation.port.
 
     WHY THIS EXISTS, and why it is not optional: task 3950 made the restart
     script's target env-overridable (`ORCH_RESTART_UNIT`) so its two
@@ -2061,17 +1301,6 @@ def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
     a synthetic `orchestrator-fake*` unit (df_pytest_isolation.synthetic_unit),
     never by changing this default.
     """
-    wdog = _load_watchdog()
-
-    # The canonical in-repo source: what the deployed watchdog actually
-    # restarts for the dark-factory escalation port.
-    port_to_unit = {port: unit for port, unit in wdog.WATCHED}
-    assert 8102 in port_to_unit, (
-        "No WATCHED entry for the dark-factory escalation port 8102 -- did the "
-        "table's port change? This pin derives the expected unit name from it."
-    )
-    expected = port_to_unit[8102]
-
     drift_note = (
         "\nrestart-orchestrator.sh is invoked by operators and by "
         "task_kind='deterministic' before_done scripts to restart THE "
@@ -2093,11 +1322,7 @@ def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
         "literal shape change? Update this regex to match. (A pin that silently "
         "stops finding its target is worse than no pin.)"
     )
-    assert match.group(1) == expected, (
-        f"restart-orchestrator.sh SERVICE default {match.group(1)!r} has drifted "
-        f"from the watchdog WATCHED table's unit for port 8102 ({expected!r})."
-        + drift_note
-    )
+    expected = match.group(1)
 
     # --- bash mirror 2: restart-all-orchestrators.sh SELF_UNIT default ---
     fleet_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
@@ -2108,9 +1333,25 @@ def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
     )
     assert self_match.group(1) == expected, (
         f"restart-all-orchestrators.sh SELF_UNIT default {self_match.group(1)!r} "
-        f"has drifted from the watchdog WATCHED table's unit for port 8102 "
-        f"({expected!r}); it names the same unit for the same fleet -- the unit "
-        "the fleet script restarts LAST, as its own." + drift_note
+        f"has drifted from restart-orchestrator.sh's SERVICE default ({expected!r}); "
+        "it names the same unit for the same fleet -- the unit the fleet script "
+        "restarts LAST, as its own." + drift_note
+    )
+
+    # --- that unit is the dark-factory orchestrator the fleet row watches ---
+    template = REPO_ROOT / "scripts" / f"{expected.removesuffix('.service')}.socket.template"
+    assert template.is_file(), (
+        f"{expected} has no committed socket template ({template.name}), so the "
+        "watchdog's fleet liveness row would never walk it." + drift_note
+    )
+    yaml = pytest.importorskip("yaml")
+    config_path = REPO_ROOT / "dark-factory-orchestrator.yaml"
+    port = _extract_escalation_port(yaml.safe_load(config_path.read_text()), config_path)
+    listens = [line for line in parse_sections(template.read_text())["Socket"] if line.strip()]
+    assert listens == [f"ListenStream=127.0.0.1:{port}"], (
+        f"{template.name} does not listen on dark-factory-orchestrator.yaml's "
+        f"escalation.port ({port}), so {expected} is not the dark-factory "
+        "orchestrator." + drift_note
     )
 
 
@@ -2397,7 +1638,7 @@ def test_staleness_head_start_gates_read_separate_clocks(
 
 def test_staleness_pass_core(monkeypatch: pytest.MonkeyPatch) -> None:
     """staleness_pass delegates a fleet-wide restart exactly once when a unit
-    is stale w.r.t. the newest watched commit (not a per-unit restart_unit call).
+    is stale w.r.t. the newest watched commit (not a per-unit restart).
 
     Also exercises I6 convergence: once a restart refreshes a unit's start
     epoch to newer-than-commit, a second pass delegates zero further times.
@@ -2428,11 +1669,6 @@ def test_staleness_pass_core(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: start_epochs[u])
-    monkeypatch.setattr(
-        wdog,
-        "restart_unit",
-        lambda u: pytest.fail(f"staleness_pass must delegate, not call restart_unit for {u}"),
-    )
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
     monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
@@ -2510,7 +1746,6 @@ def test_staleness_pass_noop_when_commit_epoch_none(monkeypatch: pytest.MonkeyPa
     _neutralize_fleet_clock_gates(wdog, monkeypatch)
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: None)
     monkeypatch.setattr(wdog, "_enumerate_running_units", fake_enumerate)
-    monkeypatch.setattr(wdog, "restart_unit", lambda _u: pytest.fail("must not restart"))
 
     wdog.staleness_pass()
 
@@ -2642,7 +1877,7 @@ def test_staleness_pass_commit_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: restarted.append("fleet"))
     monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
@@ -2673,11 +1908,6 @@ def test_staleness_pass_delegates_exactly_once_for_multiple_stale_units(
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # both stale
-    monkeypatch.setattr(
-        wdog,
-        "restart_unit",
-        lambda u: pytest.fail(f"staleness_pass must never call restart_unit directly for {u}"),
-    )
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
     monkeypatch.setattr(wdog, "log", recording_journal([]))
 
@@ -2820,12 +2050,12 @@ def test_staleness_pass_skips_when_within_fleet_deploy_min_interval(
 ) -> None:
     """staleness_pass returns immediately when the shared fleet-deploy clock
     reports we are still inside the min-interval window: no enumeration, no
-    delegation, no restart_unit call — even with a would-be-stale unit
+    delegation, no restart — even with a would-be-stale unit
     present — and it logs a line naming the skip (the PRD journal signal) at
     a SKIP_LOG_INTERVAL_SECS bucket boundary.
 
-    _newest_watched_commit_epoch, _enumerate_running_units, and restart_unit
-    are all monkeypatched to fail the test outright if consulted, so this
+    _newest_watched_commit_epoch and _enumerate_running_units
+    are both monkeypatched to fail the test outright if consulted, so this
     also pins that the fleet-deploy gate is checked BEFORE the existing
     commit-grace gate (top priority) rather than merely somewhere in the
     pass. time.time() is pinned to an exact SKIP_LOG_INTERVAL_SECS multiple
@@ -2849,11 +2079,6 @@ def test_staleness_pass_skips_when_within_fleet_deploy_min_interval(
         "_enumerate_running_units",
         lambda: pytest.fail("must not enumerate units when the fleet-deploy gate is closed"),
     )
-    monkeypatch.setattr(
-        wdog,
-        "restart_unit",
-        lambda u: pytest.fail("must not restart_unit when the fleet-deploy gate is closed"),
-    )
     monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.staleness_pass()
@@ -2869,7 +2094,7 @@ def test_staleness_pass_suppresses_skip_log_outside_log_bucket(
     """The skip line is rate-limited to at most once per SKIP_LOG_INTERVAL_SECS.
 
     staleness_pass still returns immediately (no enumeration/delegation/
-    restart_unit — same top-priority gate as the test above) but does NOT
+    restart — same top-priority gate as the test above) but does NOT
     log when time.time() falls outside the bucket's logging slot. Without
     this throttle, a single 8h fleet-deploy min-interval window would write
     ~480 near-identical skip lines to the journal (one per ~60s tick),
@@ -3317,34 +2542,6 @@ def test_staleness_pass_head_start_fails_open_on_unreadable_fleet_clock(
     )
 
 
-def test_main_liveness_unaffected_by_fleet_deploy_gate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """I5: the fleet-deploy clock gate must never affect main()'s liveness restarts.
-
-    main() still restarts a port-down unit via restart_unit even when
-    _within_fleet_deploy_min_interval() would report True (inside the 8h
-    fleet-deploy window) — liveness is not deploy-clock-gated and
-    non-stamping; brokenness is not a scheduled deploy.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != 8102)  # df probe fails
-    # The other 6 units' ports read up, so main() also consults ActiveState
-    # for them (module docstring) — stub 'active' so this test never touches
-    # real systemd.
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == ["orchestrator-dark-factory.service"], (
-        f"main() must still restart a port-down unit even when the fleet-deploy "
-        f"clock gate is engaged; got {restarted}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -3352,11 +2549,11 @@ def test_main_liveness_unaffected_by_fleet_deploy_gate(monkeypatch: pytest.Monke
 #
 # α's staleness_pass tests above stub every helper function directly
 # (_enumerate_running_units, is_unit_enabled, _unit_start_elapsed_secs,
-# _newest_watched_commit_epoch, _unit_start_epoch, restart_unit). These tests
+# _newest_watched_commit_epoch, _unit_start_epoch). These tests
 # drive staleness_pass() through the REAL helpers against a single injected
 # fake subprocess.run — extending the report()-tests' argv-shape-dispatch
 # pattern (below) with is-enabled, the monotonic elapsed-secs show call,
-# restart_unit's stop/reset-failed/start sequence, and systemd-cat (log()) —
+# a revive's reset-failed/restart sequence, and systemd-cat (log()) —
 # with wdog.time.time and wdog.time.clock_gettime controlled. This is the
 # strictly-higher integration level the δ gate calls for: it validates that
 # the real helpers' parsing composes correctly with staleness_pass's decision
@@ -3384,9 +2581,9 @@ def _fleet_fake_run(
     Dispatches on argv shape (extends the report()-tests' dispatcher below
     with the mutating/log calls staleness_pass can also issue): list-units /
     is-enabled / the two distinct ``systemctl show`` calls (monotonic
-    elapsed-secs, realtime start epoch) / git log / restart_unit's
-    stop-reset-failed-start sequence (used only by main(), retained here for
-    any test that also exercises liveness) / the systemd-run fleet-restart
+    elapsed-secs, realtime start epoch) / git log / a revive's
+    reset-failed/restart sequence (retained here for any test that also
+    exercises liveness) / the systemd-run fleet-restart
     delegation (task 2396) / systemd-cat (log()). Unhandled argv shapes fail
     the test outright rather than returning a default result, so a change to
     the real helpers' argv is caught here instead of silently driving
@@ -3679,14 +2876,11 @@ def test_report_mixed_fleet_returns_1_and_lists_all_units(
 
     Drives report() through its REAL helpers (_enumerate_running_units,
     _newest_watched_commit_epoch, _unit_start_epoch) against a single faked
-    subprocess.run, dispatching on argv shape the same way the probe_port
-    tests do. This way recorded_calls captures the actual systemctl/git argv
+    subprocess.run, dispatching on argv shape. This way recorded_calls captures the actual systemctl/git argv
     report() drives, so the "zero mutating calls" assertion below is
     meaningful — a prior version of this test monkeypatched all three
     helpers directly, so subprocess.run was never invoked inside report()
     and that assertion passed vacuously (recorded_calls was always empty).
-    restart_unit is also monkeypatched to fail the test outright if called,
-    as a direct belt-and-suspenders check.
     """
     wdog = _load_watchdog()
 
@@ -3714,9 +2908,6 @@ def test_report_mixed_fleet_returns_1_and_lists_all_units(
         pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
-    )
 
     exit_code = wdog.report()
 
@@ -4115,9 +3306,6 @@ def test_report_extended_columns_stay_read_only(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
-    )
 
     clock_file = tmp_path / "clock.json"
     clock_payload = '{"ts": 1783000000.0, "iso": "2026-07-16T00:00:00+00:00"}'
@@ -4222,7 +3410,7 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
 # ---------------------------------------------------------------------------
 
 
-TIMER_PASSES = ("main", "staleness_pass", "unit_parity_pass", "triage_watchdog_pass")
+TIMER_PASSES = ("staleness_pass", "unit_parity_pass", "triage_watchdog_pass")
 
 
 def _offline_recon_busy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4266,7 +3454,7 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
 def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
     monkeypatch: pytest.MonkeyPatch, argv: list[str]
 ) -> None:
-    """main(), fm liveness, the fleet staleness pass, fm staleness, then parity and triage; never report()."""
+    """Fleet liveness, fm liveness, the fleet staleness pass, fm staleness, then parity and triage; never report()."""
     wdog = _load_watchdog()
     host = _stale_fm_host()
     host.commit_epoch = None
@@ -4276,9 +3464,9 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
 
     assert wdog._cli(argv, host=host) == 0
 
-    milestones = {*TIMER_PASSES, "http_status", "read_clock"}
+    milestones = {*TIMER_PASSES, "installed_sockets", "http_status", "read_clock"}
     assert [name for name, _args in host.calls if name in milestones] == [
-        "main",
+        "installed_sockets",
         "http_status",
         "staleness_pass",
         "read_clock",
@@ -4300,7 +3488,11 @@ def test_cli_runs_the_fleet_staleness_and_the_observers_past_an_fm_state_read_th
 
     assert [name for name, _args in host.calls if name in TIMER_PASSES] == list(TIMER_PASSES)
     assert host.mutating_calls == 0
-    assert len([line for line in host.lines if "int too large" in line]) == 2
+    state_errors = [line for line in host.lines if "int too large" in line]
+    assert len(state_errors) == 3, state_errors
+    assert [line.split(":")[0] for line in state_errors] == [
+        "orchestrator-fleet", "fused-memory", "fused-memory"
+    ]
 
 
 def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
@@ -5119,8 +4311,8 @@ def test_boundary_fake_systemctl_rejects_a_real_unit_name(
 
     The check is at the FACTORY rather than over test sources on purpose: this
     file holds ~40 real unit-name literals that are CONTRACT PINS against real
-    production configuration (the WATCHED port table, unit-file parity, the
-    in-process restart_unit call-shape assertions), and a source-text guard
+    production configuration (the fleet row's socket ports, unit-file parity,
+    the revive call-shape assertions), and a source-text guard
     would false-positive on every one of them.
     """
     with pytest.raises(pytest.fail.Exception) as excinfo:
@@ -5494,51 +4686,6 @@ def test_boundary6_absent_and_stale_heartbeat_proceed_after_grace(tmp_path: path
     )
 
 
-def test_boundary7_liveness_during_window_does_not_stamp_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Scenario 7 (I5) -- liveness during the 8h window, non-stamping: with
-    a REAL on-disk fleet-deploy clock dated ~1h ago (inside the window,
-    sentinel {ts, iso}), main() still immediately revives a port-down unit
-    (liveness is not deploy-clock-gated) AND the clock file is left
-    byte-identical afterward -- a single wedged-unit revive must never
-    advance the fleet-wide deploy clock. Extends
-    test_main_liveness_unaffected_by_fleet_deploy_gate above (which
-    monkeypatches _within_fleet_deploy_min_interval directly) with a real
-    on-disk clock file and the file-level non-stamping assertion.
-    """
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    clock_ts = now - 3600  # ~1h ago -- inside the 8h default window
-    clock_file = tmp_path / "clock.json"
-    sentinel_payload = json.dumps({"ts": clock_ts, "iso": "2026-07-15T23:00:00+00:00"})
-    clock_file.write_text(sentinel_payload)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    # Sanity: the fleet-deploy min-interval gate IS engaged for this pair.
-    assert wdog._within_fleet_deploy_min_interval() is True
-
-    restarted: list[str] = []
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != 8102)  # df probe fails (down)
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == ["orchestrator-dark-factory.service"], (
-        f"main() must immediately revive a port-down unit even inside the "
-        f"fleet-deploy min-interval window; got {restarted}"
-    )
-    assert clock_file.read_text() == sentinel_payload, (
-        "main()'s per-unit liveness revive must never stamp the shared "
-        "fleet-deploy clock -- that clock records a verified FLEET-WIDE "
-        "deploy, not a single wedged-unit revive"
-    )
 
 
 def test_boundary8_coordinator_fire_while_busy_link_seam(
@@ -5634,9 +4781,6 @@ def test_boundary9_report_mixed_fleet_seven_columns(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
-    )
 
     clock_file = tmp_path / "clock.json"
     clock_payload = json.dumps({"ts": now - 3 * 3600, "iso": "2026-07-15T21:00:00+00:00"})
@@ -7489,158 +6633,19 @@ def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
     assert len(delegated) == 1, delegated
 
 
-# ---------------------------------------------------------------------------
-# Liveness is suppressed only for the units a held sweep is restarting (F4)
-#
-# A unit mid-restart is indistinguishable from a wedged one to a port probe,
-# precisely BECAUSE the sweep is restarting it. The suppression is scoped to
-# the held lease's current_units and NOTHING else: I5 (liveness is not
-# deploy-clock-gated) must survive for every other unit. The lease read is
-# LAZY: it happens only after a probe has already come back down.
-# ---------------------------------------------------------------------------
-
-#: The (port, unit) pair main() probes first -- the one the measured incident hit.
-_DF_PORT, _DF_UNIT = 8102, "orchestrator-dark-factory.service"
 
 
-def _wire_liveness_probe(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    down_port: int | None = None,
-    down_ports: frozenset[int] = frozenset(),
-) -> list[str]:
-    """Drive main() with *down_port* (or every port in *down_ports*) failing its
-    probe; record restart_unit calls.
-
-    Every other unit reads as up, so main() also consults _unit_active_state()
-    for it, stubbed 'active' so the assertions depend only on the port signal.
-    """
-    restarted: list[str] = []
-    down = down_ports | ({down_port} if down_port is not None else set())
-
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down)
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    return restarted
 
 
-def test_main_skips_every_unit_in_the_held_leases_current_units(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Row 18: dead A and dead B, both named by the held sweep, are left to it;
-    dead C, which it does not name, is still revived."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    (port_a, unit_a), (port_b, unit_b), (port_c, unit_c) = wdog.WATCHED[:3]
-    restarted = _wire_liveness_probe(
-        wdog, monkeypatch, down_ports=frozenset({port_a, port_b, port_c}),
-    )
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(unit_a, unit_b)),
-    }))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [unit_c], (
-        f"only the unit the held sweep does not name may be revived; got {restarted}"
-    )
-    for unit in (unit_a, unit_b):
-        assert [m for m in logged if unit in m and "lease" in m], (
-            f"the suppression of {unit} must be journalled: {logged}"
-        )
 
 
-@pytest.mark.parametrize(
-    "entry_units", [None, ()], ids=["no-entry-yet", "entry-names-no-unit"],
-)
-def test_main_revives_while_the_held_sweep_names_no_unit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, entry_units
-) -> None:
-    """I5: a held lock whose entry is not written yet, or names no unit yet,
-    suppresses liveness for NO unit -- never fleet-wide."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    if entry_units is not None:
-        write_lease_body(env, _keyed_body({
-            Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=entry_units),
-        }))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT], restarted
 
 
-@pytest.mark.parametrize("body", ["keyed-holder-gone", "legacy-expired"])
-def test_main_restarts_the_unit_when_the_lease_is_not_live(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, body: str
-) -> None:
-    """An entry naming the unit, with its sweep lock free, does not shield it."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    if body == "keyed-holder-gone":
-        write_lease_body(env, _keyed_body({
-            Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(_DF_UNIT,)),
-        }))
-    else:
-        monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
-        write_lease_body(env, {
-            "pid": os.getpid(), "started_ts": time.time() - 601, "current_unit": _DF_UNIT,
-        })
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT], (
-        f"a {body} lease must not suppress a liveness restart; got {restarted}"
-    )
 
 
-def test_main_liveness_is_byte_identical_when_no_lease_file_exists(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """REGRESSION: with no lease, every unit behaves exactly as before 4755."""
-    wdog = _load_watchdog()
-    _lease_env(monkeypatch, tmp_path)
-    restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [_DF_UNIT], f"no lease means no suppression; got {restarted}"
 
 
-def test_main_does_not_read_the_lease_when_every_probe_is_up(
-    monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """LAZY: the healthy path must cost zero extra I/O per 60s tick."""
-    wdog = _load_watchdog()
-    restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=None)
-    reads: list[None] = []
 
-    def _counting_classify(*args, **kwargs):
-        reads.append(None)
-        return fleet_coordination.classify(*args, **kwargs)
-
-    monkeypatch.setattr(wdog, "classify", _counting_classify)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == [], "sanity: no probe failed, so nothing may restart"
-    assert reads == [], (
-        f"the lease must be read only AFTER a probe has come back down; "
-        f"got {len(reads)} read(s) on an all-healthy tick"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -7682,9 +6687,6 @@ def _wire_report_fleet(
     recorded_calls: list[list[str]] = []
     monkeypatch.setattr(
         subprocess, "run", _fresh_fleet_run([synthetic_unit("reported")], recorded_calls)
-    )
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
     )
     return recorded_calls
 
@@ -7839,9 +6841,6 @@ def _heartbeat_report_scene(
     monkeypatch.setattr(subprocess, "run", _fresh_fleet_run(list(heartbeats), recorded_calls))
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
-    )
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir()
