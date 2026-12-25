@@ -3995,8 +3995,9 @@ def test_service_bounds_the_whole_tick() -> None:
     the script's own worst realistic sequential path, each child already
     individually bounded: the fleet liveness pass over the 11 installed
     orchestrator sockets with every unit paging and reviving (~165s each),
-    the socket enumeration, the fm liveness pass, both staleness passes and
-    the observers — roughly 2320s. Otherwise the whole-tick kill could land
+    the socket enumeration, the fm liveness pass, both staleness passes (the
+    fleet's reading every running unit twice on a waived tick) and the
+    observers — roughly 2580s. Otherwise the whole-tick kill could land
     mid-way through a legitimate multi-unit revive tick rather than only on
     a genuine wedge.
 
@@ -4035,9 +4036,9 @@ def test_service_bounds_the_whole_tick() -> None:
         "'infinity' would leave the tick unbounded and a unit suffix is not "
         "parsed here — keep it a bare integer"
     )
-    assert int(values[0]) > 2320, (
+    assert int(values[0]) > 2580, (
         f"TimeoutStartSec={values[0]} does not clear the script's own "
-        "~2320s worst-case sequential path (11 installed orchestrator sockets, "
+        "~2580s worst-case sequential path (11 installed orchestrator sockets, "
         "each paging and reviving, + their enumeration + fm liveness + the "
         "staleness passes + the observers), so the whole-tick kill could land "
         "on a legitimate multi-unit revive tick instead of only a genuine wedge"
