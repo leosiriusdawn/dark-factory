@@ -19,6 +19,7 @@ is no longer a diff input at all.
 
 from __future__ import annotations
 
+import copy
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -26,7 +27,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _landed_merge import LandedMerge, land_branch, numbered_lines
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import FakeScheduler, same_module_siblings
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    FakeScheduler,
+    same_module_siblings,
+    wire_metadata_backend,
+)
+from _write_authority_floor import metadata_with_write_authority_records
 from shared.declared_scope import derive_declared_scope
 from shared.locking import directory_locks
 
@@ -344,6 +351,45 @@ async def test_a_refused_files_write_returns_none_and_leaves_memory_unchanged(
     assert len(warnings) == 1
     assert 'Task 101:' in warnings[0]
     assert 'LockCharterViolation' in warnings[0]
+
+
+def _wire_backend_carrying_defect_records(wf: TaskWorkflow) -> FakeMetadataBackend:
+    wf.task['metadata'] = {**metadata_with_write_authority_records(), 'files': ['src/old.py']}
+    scheduler = wf.scheduler
+    assert isinstance(scheduler, MagicMock)
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(scheduler, backend, seed=wf.task['metadata'], grants=True)
+    return backend
+
+
+@pytest.mark.asyncio
+async def test_done_reconcile_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """The done reconcile's files write must not carry the records the store refuses."""
+    wf, _, _, get_merge_commit_diff_files = _make_workflow(project_root=tmp_path)
+    backend = _wire_backend_carrying_defect_records(wf)
+    before = copy.deepcopy(backend.blob)
+    wf._base_commit = 'a' * 40
+    wf._merge_sha = 'b' * 40
+    get_merge_commit_diff_files.return_value = (['src/landed.py'], None)
+
+    await wf._reconcile_metadata_files_for_done()
+
+    assert backend.blob == {**before, 'files': ['src/landed.py']}
+
+
+@pytest.mark.asyncio
+async def test_scope_grant_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """A scope grant's files write must not carry the records the store refuses."""
+    wf, _, _, _ = _make_workflow(project_root=tmp_path)
+    backend = _wire_backend_carrying_defect_records(wf)
+    before = copy.deepcopy(backend.blob)
+
+    persisted = await wf._persist_metadata_files(
+        ['src/new.py'], log_context='implement scope request',
+    )
+
+    assert persisted == ['src/new.py']
+    assert backend.blob == {**before, 'files': ['src/new.py']}
 
 
 @pytest.mark.asyncio
