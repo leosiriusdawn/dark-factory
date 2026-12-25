@@ -6,6 +6,10 @@ one probe, a 5xx-blocked task defers its steward, and a watcher rotation over
 only the outage's own L1s is deferred; two consecutive OKs close the gate and
 restore all three.
 
+The outage files ONE ``api_degraded`` L1 under ``Sentinel.API_DEGRADED`` in
+place of a per-task storm, and the gate's close resolves it (task 3328,
+boundary row 11, escalation half).
+
 Built on the ``_api_outage_sim`` substrate with ONE change: the agent boundary
 moves down from ``invoke_with_cap_retry`` to the dispatched-attempt
 ``invoke_agent``, so the REAL executor classifies each attempt and reports it.
@@ -46,7 +50,8 @@ from _poll_responsive import poll_responsive
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from escalation.actionable_l1 import actionable_l1s
-from escalation.models import Escalation
+from escalation.categories import EscalationCategory
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open, Probing
 from shared.invocation_outcome import OK, ServerError
@@ -151,6 +156,17 @@ def _api_l1(queue: EscalationQueue) -> str:
     return esc.id
 
 
+def _api_degraded(queue: EscalationQueue, *, status: str | None = None) -> list[Escalation]:
+    """The harness lifecycle's records under the api_degraded sentinel, *status* filtering when given."""
+    return queue.get_by_task(Sentinel.API_DEGRADED, status=status)
+
+
+def _the_one_open_api_degraded_l1(queue: EscalationQueue) -> str:
+    [record] = _api_degraded(queue, status='pending')
+    assert (record.category, record.level) == (EscalationCategory.API_DEGRADED, 1)
+    return record.id
+
+
 def _throttled_scheduler(schedulers: Schedulers, harness: Harness) -> Scheduler:
     """A started Scheduler carrying only the harness bundle's two throttle callbacks, over six disjoint tasks."""
     bundle = harness.scheduler.callbacks
@@ -213,13 +229,20 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
 
     # (2) STORM: incident 529s through _run_slot -> TaskWorkflow._invoke -> the
     # real executor trip the harness's gate.
+    # Once tripped, every further storm report leaves the one api_degraded L1.
+    api_degraded_id: str | None = None
     for round_no in range(_STORM_ROUNDS):
         clock.advance_to(round_no * _ROUND_GAP_SECS)
         for task_id in _STORM_IDS:
             report = await dispatch(harness, cast_assignment(task_id, description='storm member'))
             assert report.outcome == WorkflowOutcome.REQUEUED, (task_id, report.outcome)
+            if gate.is_degraded:
+                open_id = _the_one_open_api_degraded_l1(queue)
+                assert api_degraded_id in (None, open_id), 'one record for the whole outage'
+                api_degraded_id = open_id
     assert isinstance(gate.state(), Open), f'the storm must trip the gate; state={gate.state()!r}'
     assert policy.throttles_dispatch() is True
+    assert api_degraded_id == _the_one_open_api_degraded_l1(queue)
 
     # (3) THROTTLE: the harness bundle's throttle admits one probe at a time.
     throttled = _throttled_scheduler(schedulers, harness)
@@ -241,10 +264,12 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
             await asyncio.sleep(0)
         assert scene.steward_cls.instances == [], 'the steward must wait for the gate'
 
-        # (5) WATCHER: only the outage's own L1 is actionable, so the rotation waits.
+        # (5) WATCHER: only the outage's own L1s are actionable, so the rotation waits.
         api_l1 = _api_l1(queue)
         actionable = [esc.id for esc in actionable_l1s(queue.get_pending(), now=clock.wall())]
-        assert actionable == [api_l1], 'premise: the storm filed no other actionable L1'
+        assert sorted(actionable) == sorted([api_l1, api_degraded_id]), (
+            'premise: the storm filed no actionable L1 but its own api_degraded record'
+        )
         assert harness._watcher_rotation_deferred_by_api_outage(harness._watcher_actionable_l1s()) is True
 
         # (6) STEWARD INVOCATIONS REPORT: a steward the harness's factory
@@ -268,12 +293,17 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
             assert report.outcome == WorkflowOutcome.DONE, (task_id, report.outcome)
         assert isinstance(gate.state(), Closed), f'two consecutive OKs close it; state={gate.state()!r}'
         assert policy.throttles_dispatch() is False
+        assert _api_degraded(queue, status='pending') == [], 'the gate close resolves the record'
 
         outcome = await wait_responsive(mark, label='the deferred steward starts once the gate closes')
     finally:
         if not mark.done():
             mark.cancel()
     assert len(scene.steward_cls.instances) == 1, 'the deferred steward started once the gate closed'
+    [resolved] = _api_degraded(queue)
+    assert (resolved.id, resolved.status, resolved.resolution_class) == (
+        api_degraded_id, 'resolved', 'benign',
+    )
     assert outcome == WorkflowOutcome.REQUEUED
 
     handed_out = [await _acquire_id(throttled) for _ in range(3)]
