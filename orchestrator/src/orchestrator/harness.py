@@ -17102,28 +17102,19 @@ class Harness:
         return True
 
     def _watcher_rotation_deferred_by_api_outage(
-        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+        self, actionable: Sequence[Escalation] | None,
     ) -> bool:
-        """Pre-boot check: would this rotation only re-handle the provider outage?
+        """The api-outage deferral's decision over one actionable-L1 read (None fails open).
 
-        True while the provider is degraded and every actionable L1 is
-        API-attributed: a rotation then only burns invocations against the
-        degraded provider (PRD plans/server-side-api-error-handling-prd.md C4).
-        The rule is
-        ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.defers_watcher_rotation``,
-        over the same actionable set :meth:`_watcher_has_actionable_l1` reads.
-
-        FAIL-OPEN, the same contract as that precheck: False (do not defer)
-        when the queue is unset or the check raises, so a bug here can never
-        silently stop L1 handling.
+        Sibling of :meth:`_watcher_launches_for`, over the same read.  The rule
+        is
+        ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.defers_watcher_rotation``;
+        a raising policy is logged and does not defer.
         """
-        queue = getattr(self, '_escalation_queue', None)
-        if queue is None:
+        if actionable is None:
             return False
         try:
-            return self._api_health.defers_watcher_rotation(
-                actionable_l1s(queue.get_pending(), now=wall_clock())
-            )
+            return self._api_health.defers_watcher_rotation(actionable)
         except Exception:
             logger.warning(
                 'Escalation-watcher-auto: api-outage deferral check failed — '
@@ -17431,7 +17422,7 @@ class Harness:
             # counter or guard, and unlike a drained queue offers no
             # watcher-outage recovery evidence: a deferral proves nothing about
             # the watcher.
-            if self._watcher_rotation_deferred_by_api_outage(wall_clock=wall_clock):
+            if self._watcher_rotation_deferred_by_api_outage(launch_actionable):
                 poll = self.config.watcher_empty_queue_poll_secs
                 logger.info(
                     'Escalation-watcher-auto: rotation deferred: provider degraded and '
