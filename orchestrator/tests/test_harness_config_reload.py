@@ -152,6 +152,8 @@ class TestHarnessReloadConfigSuccess:
             # built directly, so the census sentinel normalizes to [].
             'unknown_config_keys': [],
             'ignored_config_keys': [],
+            # The verify-host reconcile (task 11735): no host moved.
+            'verify_hosts': [],
         }
         assert report == expected_report
 
@@ -386,14 +388,15 @@ class TestHarnessReloadConfigHybridRollback:
             report = await harness.reload_config()
 
         mock_apply_reload.assert_called_once_with(harness.config, fresh)
-        # reload_config injects config_path plus the two census views (task 2989)
-        # on top of whatever apply_reload returned — including on this
-        # rollback/fail-closed path.
+        # reload_config injects config_path, the two census views (task 2989)
+        # and the verify-host rows (task 11735) on top of whatever
+        # apply_reload returned — including on this rollback/fail-closed path.
         assert report == {
             **rollback_report,
             'config_path': str(config_path),
             'unknown_config_keys': [],
             'ignored_config_keys': [],
+            'verify_hosts': [],
         }
 
         assert harness.config.model_dump_json() == before, (

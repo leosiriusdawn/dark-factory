@@ -171,12 +171,16 @@ def _no_remote_runner(entry: VerifyRunnerConfig):
 
 def _reload_harness(tmp_path):
     """Minimal Harness for driving reload_config() (uses self.config, event_store,
-    and the host pool whose admission gates a reload re-offers)."""
+    the verify-host reconcile's inputs, and the host pool whose admission gates
+    a reload re-offers)."""
     h = Harness.__new__(Harness)
     _init_harness_state_for_test(h)
     h.config = OrchestratorConfig(project_root=tmp_path)
     h.event_store = None
     h._run_id = 'run-test'
+    h._deployed_sha = None
+    h._merge_worker = None
+    h._declared_remote_hosts = 0
     h._host_pool = HostPool(
         (), runner_for=_no_remote_runner, quarantine=set(),
         on_unavailable=lambda _host, _exc: None,

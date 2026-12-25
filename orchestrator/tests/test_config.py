@@ -1776,14 +1776,13 @@ class TestEnvProbeConfig:
         """Pinned here too, beside the field's own tests, not only in the
         RELOADABLE_FIELDS suite (see test_restart_only_members_absent).
 
-        The probe list is consulted only alongside the verify_runners pool,
-        which is itself restart-only, so a hot-reloaded probe list could not
-        take effect without the runners it accompanies — an operator would get
-        a `reloaded: true` disposition for a knob that did nothing.
+        The probe list stayed restart-only when verify_runners became
+        reloadable (task 11735): a host a reload admits is compared under the
+        probe set the process started with.
         """
         assert 'verify_env_probes' not in RELOADABLE_FIELDS, (
-            "verify_env_probes is consulted only alongside the restart-only "
-            "verify_runners pool, so it must NOT be hot-reloadable"
+            "verify_env_probes is restart-only by choice; a reload-admitted host "
+            "is compared under the probe set the process started with"
         )
 
 
