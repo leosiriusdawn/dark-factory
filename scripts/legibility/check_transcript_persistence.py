@@ -20,7 +20,12 @@ Natural home: ``scripts/legibility/`` alongside ``check_trickle_liveness.sh``
 / ``inventory.py`` / ``nightly.py``, whose conventions this module mirrors —
 a direct-run bind of ``scripts/`` and then of this checkout through
 ``_checkout``, dependency-injection seams, and a
-``main() -> exit-code`` CLI a systemd/watcher probe can surface.
+``main() -> exit-code`` CLI a probe can surface.
+
+``--predicate`` is the gate of the legibility-transcript-check-<project>
+recurrence chains, which run this detector nightly: a finding passes once its
+own escalate_info landed; an unposted finding, a failed preventer guard or a
+crash fails the link (:func:`predicate_exit_code`).
 
 Registry enumeration composes existing public ``session_records`` helpers
 (``sessions_dir`` + ``read_record``, skipping missing/corrupt like the
@@ -30,6 +35,7 @@ contract file — see the plan's design decisions.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -615,7 +621,7 @@ def post_findings(
 
 
 # ---------------------------------------------------------------------------
-# run_check — the timer-invocable check + its CheckResult + main() CLI
+# run_check — the nightly check + its CheckResult + main() CLI
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -767,6 +773,27 @@ def run_check(
     )
 
 
+def predicate_exit_code(result: CheckResult) -> int:
+    """The ``--predicate`` gate: 0 when the detector reached a verdict and every finding reached its alarm.
+
+    A finding whose escalate_info landed passes; an unposted finding or a
+    failed preventer guard returns 1. The finding itself does not fail the
+    gate: it names a session that already ran, and the detector re-finds it
+    for the whole lookback, so failing on it could never be remedied.
+    """
+    posted = not result.missing or result.escalated
+    return 0 if posted and result.force_persistence_ok is not False else 1
+
+
+def predicate_verdict(result: CheckResult) -> dict[str, int | bool]:
+    """The counts ``--predicate`` prints as its last stdout line: no session ids or paths."""
+    return {
+        'missing': len(result.missing),
+        'escalated': result.escalated,
+        'skipped_unbound_orphans': result.skipped_unbound_orphans,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint — what a systemd ``ExecStart`` / operator / watcher runs.
 
@@ -776,6 +803,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     returns :attr:`CheckResult.exit_code`. Uses the alarm's default poster —
     a down escalation server is swallowed best-effort, the non-zero exit
     remains the authoritative loud signal.
+
+    ``--predicate`` makes it the gate of the legibility-transcript-check-<project>
+    recurrence chains: it also prints :func:`predicate_verdict` as the last
+    stdout line and returns :func:`predicate_exit_code` instead, so a link
+    passes once each finding's own escalate_info landed, and fails on an
+    unposted finding, a failed preventer guard or a crash. The chain's
+    rationale is OPERATIONS.md §"Nightly legibility transcript check (04:00)".
     """
     parser = argparse.ArgumentParser(
         prog='check_transcript_persistence.py',
@@ -801,6 +835,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         '--check-preventer', action='store_true',
         help='Also assert spawn-claude.sh exports CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1.',
     )
+    parser.add_argument(
+        '--predicate', action='store_true',
+        help=(
+            'Gate mode: print the verdict counts as the last stdout line; exit 0 when '
+            'every finding was posted, 1 on an unposted finding or a failed preventer.'
+        ),
+    )
     args = parser.parse_args(argv)
 
     if not args.config and not args.project_id:
@@ -815,6 +856,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         check_preventer=args.check_preventer,
     )
     print(result.reason, file=sys.stderr if result.exit_code else sys.stdout)
+    if args.predicate:
+        print(json.dumps(predicate_verdict(result)), flush=True)
+        return predicate_exit_code(result)
     return result.exit_code
 
 
