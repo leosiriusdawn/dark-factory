@@ -43,6 +43,13 @@ from _supervision import (
     staleness_pass,
 )
 from _systemd import Phase, Registration, ReviveOutcome
+from _watchdog_crash_loop import (
+    CRASH_LOOP_AGENT_ROLE,
+    CRASH_LOOP_CATEGORY,
+    CRASH_LOOP_SEVERITY,
+    AlarmKind,
+    CrashLoopAlarm,
+)
 from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
 from shared.fleet_coordination import (
     FM_DEPLOY_CLOCK,
@@ -528,6 +535,179 @@ class TestPortAndActiveStateProbe:
         assert host.mutating_calls == 0
 
 
+CRASH_LOOP = CrashLoopPolicy(5, 1800, "orchestrator-crash-loop-")
+CRASH_SENTINEL_A = f"orchestrator-crash-loop-{FLEET_A}"
+
+
+def crash_loop_spec(**overrides: object) -> TierSpec:
+    return fleet_liveness_spec(crash_loop=CRASH_LOOP, **overrides)
+
+
+def restarts(host: FakeHost, unit: str, n_restarts: int, result: str = "success") -> None:
+    host.systemd.props[unit].update({"NRestarts": str(n_restarts), "Result": result})
+
+
+def crash_pass(spec: TierSpec, host: FakeHost, *, advance: float = 600) -> UnitDecision:
+    (decision,) = liveness_pass(spec, host)
+    host.advance(advance)
+    return decision
+
+
+class TestCrashLoopGateRows20:
+    def test_a_restart_burst_inside_the_window_pages_once(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0)
+        first = crash_pass(spec, host)
+        restarts(host, FLEET_A, 5)
+        second = crash_pass(spec, host)
+        third = crash_pass(spec, host)
+
+        alarm = CrashLoopAlarm(FLEET_A, AlarmKind.RESTART_RATE, 5, 1800)
+        assert host.pages == [
+            Page(
+                sentinel=CRASH_SENTINEL_A,
+                severity=CRASH_LOOP_SEVERITY,
+                category=CRASH_LOOP_CATEGORY,
+                agent_role=CRASH_LOOP_AGENT_ROLE,
+                summary=alarm.summary(),
+                detail=alarm.detail(),
+            )
+        ]
+        assert [first.kind, second.kind, third.kind] == [UnitOutcome.HEALTHY] * 3
+        assert len(host.called("port_listening")) == 3
+        assert any("filed" in line and CRASH_SENTINEL_A in line for line in host.lines)
+
+    def test_a_burst_inside_the_startup_grace_still_pages_once_row_20b(self) -> None:
+        spec = crash_loop_spec()
+        host = FakeHost()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A], ago_secs=30)
+        restarts(host, FLEET_A, 0)
+        crash_pass(spec, host)
+        host.start_unit(FLEET_A, ago_secs=30)
+        restarts(host, FLEET_A, 5)
+
+        decision = crash_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.IN_GRACE
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+
+    def test_start_limit_hit_pages_once_and_is_never_revived(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        first = crash_pass(spec, host, advance=TICK_SECS)
+        second = crash_pass(spec, host, advance=TICK_SECS)
+
+        assert first.kind is second.kind is UnitOutcome.CRASH_LOOP_PAGED
+        assert first.gate is Gate.CRASH_LOOP
+        assert "start-limit-hit" in first.detail and CRASH_SENTINEL_A in first.detail
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+        assert host.pages[0].summary == CrashLoopAlarm(
+            FLEET_A, AlarmKind.START_LIMIT_HIT, 0, 1800
+        ).summary()
+        assert host.called("revive") == []
+
+    def test_start_limit_hit_hold_line_is_journaled_once_per_skip_log_interval(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        crash_pass(spec, host, advance=TICK_SECS)
+        paging_lines = list(host.lines)
+        host.lines.clear()
+        for _ in range(SKIP_LOG_INTERVAL_SECS // TICK_SECS - 1):
+            crash_pass(spec, host, advance=TICK_SECS)
+        inside_interval = list(host.lines)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert len(paging_lines) == 2
+        assert any(UnitOutcome.CRASH_LOOP_PAGED.value in line for line in paging_lines)
+        assert inside_interval == []
+        (line,) = host.lines
+        assert UnitOutcome.CRASH_LOOP_PAGED.value in line and FLEET_A in line
+        assert host.called("revive") == []
+
+    def test_a_result_other_than_start_limit_hit_revives_a_down_port(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "exit-code")
+
+        assert crash_pass(spec, host).kind is UnitOutcome.REVIVED
+        assert host.pages == []
+
+    def test_a_disabled_unit_is_still_sampled_and_paged(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A, disabled=(FLEET_A,))
+        restarts(host, FLEET_A, 0)
+        crash_pass(spec, host)
+        restarts(host, FLEET_A, 5)
+
+        decision = crash_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.SKIPPED_DISABLED
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+
+    def test_a_failed_start_limit_hit_page_retries_after_the_window_not_before(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+        host.page_fails = True
+        first_attempt = host.now()
+
+        crash_pass(spec, host, advance=TICK_SECS)
+        assert any("NOT filed" in line for line in host.lines)
+        while host.now() - first_attempt <= CRASH_LOOP.window_secs:
+            crash_pass(spec, host, advance=TICK_SECS)
+        pages_inside_window = len(host.pages)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert pages_inside_window == 1
+        assert len(host.pages) == 2
+
+    def test_a_raising_page_still_persists_the_attempt(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+        host.raising["file_page"] = OSError("escalation submit exploded")
+        attempted_at = int(host.now())
+
+        first = crash_pass(spec, host, advance=TICK_SECS)
+        lines_after_first = list(host.lines)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert first.kind is UnitOutcome.ERROR and first.gate is Gate.CRASH_LOOP
+        (line,) = lines_after_first
+        assert "escalation submit exploded" in line
+        assert len(host.called("file_page")) == 1
+        history = host.states[FLEET].units[FLEET_A].restart_history
+        assert history.last_escalation_epoch == attempted_at
+
+    @pytest.mark.parametrize("unknown_to_show", [False, True])
+    def test_an_unreadable_restart_status_samples_nothing_and_pages_nothing(
+        self, unknown_to_show: bool
+    ) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        if unknown_to_show:
+            del host.systemd.props[FLEET_A]
+
+        for _ in range(3):
+            crash_pass(spec, host)
+
+        assert host.pages == []
+        assert FLEET_A not in host.states.get(FLEET, TierState()).units
+
+    def test_the_samples_persist_in_the_tier_state_between_passes(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 3)
+        sampled_at = int(host.now())
+        crash_pass(spec, host)
+        restarts(host, FLEET_A, 4)
+        crash_pass(spec, host)
+
+        history = host.states[FLEET].units[FLEET_A].restart_history
+        assert history.samples == ((sampled_at, 3), (sampled_at + 600, 4))
+        assert history.sampling_since == sampled_at
+        assert host.pages == []
+
+
 class TestIsolationAndRefusal:
     def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
@@ -553,7 +733,6 @@ class TestIsolationAndRefusal:
                     storm_escape=StormEscape(3, 3600, True, "ceiling", "orchestrator-watchdog"),
                 ),
             ),
-            ("CrashLoopPolicy", liveness_spec(streak=INSTANT, crash_loop=CrashLoopPolicy(5, 1800, "crash-loop-"))),
             ("HttpOk", liveness_spec(streak=INSTANT, probe=HttpOk("http://127.0.0.1:8080/health", 5))),
         ],
     )
