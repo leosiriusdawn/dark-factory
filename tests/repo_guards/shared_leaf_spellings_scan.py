@@ -218,7 +218,7 @@ TemplateMatcher = Callable[[str, ast.expr, _Module], str | None]
 NodeMatcher = Callable[[ast.AST], str | None]
 
 
-def _directory_store(*relpaths: str) -> TemplateMatcher:
+def _path_components(*relpaths: str) -> TemplateMatcher:
     """A whitespace-free template holding any of *relpaths* as whole path components."""
     pattern = re.compile(r'(?:^|/)(?:' + '|'.join(map(re.escape, relpaths)) + r')(?:/|$)')
 
@@ -344,11 +344,11 @@ _PROJECT_LAYOUT_HOME = _SHARED + 'project_layout.py'
 _CAPABILITY_MANIFEST_HOME = _SHARED + 'capability_manifest.py'
 
 
-def _directory_store_rule(*relpaths: str, home: str = _PROJECT_LAYOUT_HOME) -> _Rule:
+def _path_components_rule(*relpaths: str, home: str = _PROJECT_LAYOUT_HOME) -> _Rule:
     """In a shell line: any of *relpaths* after the line start, '/', a quote, '=', ':' or a blank."""
     alternation = '|'.join(map(re.escape, relpaths))
     line = re.compile(r'(?:^|[/\'"=:\s])(?:' + alternation + r')(?![\w.-])')
-    return _Rule(home, _OnTemplate(_directory_store(*relpaths)), line)
+    return _Rule(home, _OnTemplate(_path_components(*relpaths)), line)
 
 
 def _suffix_rule(suffix: str) -> _Rule:
@@ -374,8 +374,8 @@ _ERROR_TYPE_LINE = re.compile(
 _HANDSHAKE_LINE = re.compile(''.join(rf'(?=.*\b{key}\b)' for key in sorted(_HANDSHAKE_KEYS)))
 
 _RULES: Mapping[Family, _Rule] = MappingProxyType({
-    Family.ESCALATION_QUEUE_PATH: _directory_store_rule(ESCALATION_QUEUE_RELPATH),
-    Family.RECONCILIATION_ESCALATION_QUEUE_PATH: _directory_store_rule(RECONCILIATION_ESCALATION_QUEUE_RELPATH),
+    Family.ESCALATION_QUEUE_PATH: _path_components_rule(ESCALATION_QUEUE_RELPATH),
+    Family.RECONCILIATION_ESCALATION_QUEUE_PATH: _path_components_rule(RECONCILIATION_ESCALATION_QUEUE_RELPATH),
     Family.RUNS_DB_PATH: _file_store_rule(runs_db),
     Family.TASKS_DB_PATH: _file_store_rule(tasks_db),
     Family.SCHEDULER_STATE_JSON_PATH: _file_store_rule(scheduler_state_json),
@@ -394,7 +394,7 @@ _RULES: Mapping[Family, _Rule] = MappingProxyType({
     Family.OVERRIDE_STORE_DDL: _Rule(_SHARED + 'scheduler_overrides.py', _OnTemplate(_override_store_ddl), _DDL),
     Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX: _suffix_rule(SIDECAR_SUFFIX),
     Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX: _suffix_rule(MD_TWIN_SUFFIX),
-    Family.FLEET_STATE_PATH: _directory_store_rule(*_FLEET_STATE_RELPATHS, home=_SHARED + 'fleet_coordination.py'),
+    Family.FLEET_STATE_PATH: _path_components_rule(*_FLEET_STATE_RELPATHS, home=_SHARED + 'fleet_coordination.py'),
 })
 
 #: Each family's home: the one module allowed to spell its fact.
