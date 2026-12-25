@@ -119,7 +119,8 @@ def api_degraded_l2_text(outage: ProviderOutage) -> tuple[str, str]:
         f'The provider-health gate (api_health) has stayed degraded since '
         f'{outage.since.isoformat()}, past {outage.escape_at.isoformat()} '
         '(api_health.max_open_before_l2_hours after the trip).',
-        f'Latest evidence: {_stats_phrase(outage)} in the last {outage.stats.window_secs:.0f}s.',
+        f'Evidence at the gate\'s most recent 5xx: {_stats_phrase(outage)} over the '
+        f'{outage.stats.window_secs:.0f}s window ending then.',
         '',
         'Steward suppression has ended: the stewards of 5xx blocks now start. Dispatch stays '
         'throttled to one probe while the gate is degraded.',
