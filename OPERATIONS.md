@@ -8391,7 +8391,8 @@ fire at 04:00, but no chain holds that slot. Each link's `at` is its
 predecessor's terminal time plus 86400 s
 (`fused-memory/src/fused_memory/middleware/recurrence_mint.py::_build_successor`),
 so every night starts later, by that run's dispatch latency plus its
-duration. Within weeks the chains reach the 04:30 and 05:00 slots. A chain's
+duration, and a link held on a failure moves its chain by however long it was
+held. Over weeks a chain can reach the 04:30 and 05:00 slots. A chain's
 current `at` is in the `chains` section of `/api/v2/dashboard/invariants`;
 read it before placing a job near them. See
 [Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400),
