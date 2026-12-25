@@ -101,9 +101,8 @@ elif verb == "is-active":
 elif verb == "restart":
     with open(state["marker"], "a") as marker:
         marker.write(f"restarting {rest[-1]}\n")
-    deadline = time.monotonic() + state["restart_block_secs"]
-    while not os.path.exists(state["release"]) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    while True:
+        time.sleep(1)
 else:
     sys.exit(1)
 '''
@@ -128,7 +127,6 @@ sys.exit(1)
 '''
 
 _SWEEP_MUST_NOT_HANG_SECS = 90
-_RESTART_BLOCK_SECS = 30
 
 
 def _install(bin_dir: pathlib.Path, name: str, source: str) -> None:
@@ -192,8 +190,6 @@ class TestRow23SweepAndTick:
         state_path.write_text(json.dumps({
             "ledger": str(ledger),
             "marker": str(marker),
-            "release": str(tmp_path / "never-released"),
-            "restart_block_secs": _RESTART_BLOCK_SECS,
             "started_epoch": int(time.time()) - 86400,
             "units": {
                 swept: {"port": 18101, "main_pid": 4101},
