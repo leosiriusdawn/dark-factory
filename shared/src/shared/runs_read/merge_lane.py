@@ -156,7 +156,11 @@ def _require_offset(event: EventRow) -> None:
         )
 
 
-def _merge_attempt(event: EventRow) -> MergeAttemptRow:
+def _require_merge_attempt_shape(event: EventRow) -> str:
+    """The outcome string of a ``merge_attempt`` row its producer could have written.
+
+    Raises :class:`~shared.runs_read.events.MalformedEventRow` for any other row.
+    """
     _require_offset(event)
     outcome = event.data.get('outcome')
     if not isinstance(outcome, str):
@@ -164,6 +168,11 @@ def _merge_attempt(event: EventRow) -> MergeAttemptRow:
             f"events row {event.id}: merge_attempt data has no outcome string "
             f"(outcome={outcome!r}), but the producer always records one"
         )
+    return outcome
+
+
+def _merge_attempt(event: EventRow) -> MergeAttemptRow:
+    outcome = _require_merge_attempt_shape(event)
     train_id = event.data.get('train_id')
     return MergeAttemptRow(
         id=event.id,
@@ -262,7 +271,7 @@ def _chain_telemetry(events: list[EventRow]) -> ChainTelemetry:
     }
     for event in events:
         if event.event_type is EventType.merge_attempt:
-            _merge_attempt(event)
+            _require_merge_attempt_shape(event)
         payloads[event.event_type].append(event.data)
     return summarize_chain_telemetry(
         payloads[EventType.merge_verify], payloads[EventType.merge_finalized],
@@ -279,8 +288,8 @@ def chain_telemetry_in_window(
     by summarize_chain_telemetry.
 
     All four types are read over the one window, so every numerator and its
-    denominator cover the same span. A ``merge_attempt`` row is decoded first,
-    so one the producer could not have written is named.
+    denominator cover the same span. Each ``merge_attempt`` row's shape is
+    checked first, so one the producer could not have written is named.
     """
     return _over_events(_CHAIN_TELEMETRY_TYPES, _chain_telemetry, since=since, until=until)
 
