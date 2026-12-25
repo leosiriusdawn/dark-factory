@@ -8,7 +8,6 @@ pre-engine dashboard watchdog body it also reads.
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 import time
@@ -27,7 +26,7 @@ from _watchdog_crash_loop import (
 )
 from _watchdog_state import atomic_write_json, read_clock_epoch, read_json_state
 from _watched_module_removals import removals_since
-from drain_check import heartbeat_path
+from drain_check import _read_heartbeat, heartbeat_path
 from shared.fleet_coordination import (
     HEARTBEAT_DIR,
     FleetFile,
@@ -312,14 +311,12 @@ class WatchdogHost:
     def heartbeat_epoch(self, unit: str) -> float | None:
         """The ts_epoch of *unit*'s fleet heartbeat; None, journaling nothing, when the file is missing or unusable.
 
-        The engine's bucketed WARNING is the one report of a missing heartbeat.
+        The file is read by scripts/drain_check.py::_read_heartbeat, the drain
+        gate's own reader, so the two never disagree about one file. The engine's
+        bucketed WARNING is the one report of a missing heartbeat.
         """
-        path = heartbeat_path(resolve(HEARTBEAT_DIR, self._environ), unit)
-        try:
-            body = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if not isinstance(body, dict):
+        body = _read_heartbeat(heartbeat_path(resolve(HEARTBEAT_DIR, self._environ), unit))
+        if body is None:
             return None
         try:
             return _number(body.get("ts_epoch"), "ts_epoch")

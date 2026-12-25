@@ -369,7 +369,8 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     restart-all-orchestrators.sh's drain gate exactly rather than risking a
     reimplementation drifting from it. report() (doctor mode) is the only
     caller of classify; the timer path imports drain_check only for
-    heartbeat_path, through scripts/_watchdog_host.py::WatchdogHost.heartbeat_epoch.
+    heartbeat_path and _read_heartbeat, through
+    scripts/_watchdog_host.py::WatchdogHost.heartbeat_epoch.
 
     Fail-soft: any exception (drain_check missing/unimportable, an
     unresolvable fleet dir, or anything else) is swallowed and degrades this
