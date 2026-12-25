@@ -69,8 +69,9 @@ def register_refile_tools(
         - refusals: [{code, detail}], e.g. same_project, unknown_destination_project,
           source_not_found, source_status_not_refileable (only pending, blocked and
           deferred move), source_task_kind_not_normal, reason_invalid,
-          external_dependents_unchecked, and for dest_task_id dest_task_not_found,
-          dest_task_cancelled, dest_marker_conflict;
+          external_dependents_unchecked, dependent_project_unknown, and for dest_task_id
+          dest_task_not_found, dest_task_cancelled, dest_marker_conflict,
+          dest_refile_of_another_source;
         - source: its project, id, "<pid>:<id>" ref and status;
         - destination: its project, task_id (null until created, the task an earlier
           refile created, or dest_task_id), adopting, and draft (null when adopting), the
@@ -82,7 +83,8 @@ def register_refile_tools(
         - dependencies: the source's live dependencies spelled from the destination;
         - repoint: every live dependent's edge, {project_id, task_id, relation, add,
           remove}; '<new>' stands for the destination's id;
-        - kept_children: spawned-only children, kept on the cancelled source;
+        - kept_children: children spawned from the source, kept on it once cancelled
+          (one that also depends on it is re-pointed first);
         - open_escalations: the source's pending escalations, each with `close`, the
           resolve_issue arguments to send to escalation_server.url (the source
           project's server; warnings names a missing one).
@@ -128,7 +130,8 @@ def register_refile_tools(
         - 'complete', with success true: the move landed and none is pending.
         Every reply but 'refused' carries dest_project_id, dest_task_id and dest_ref; a
         landed one also repointed, repend_required (blocked dependents to re-pend),
-        open_escalations and warnings (e.g. possible_scope_mismatch).
+        open_escalations and warnings (e.g. possible_scope_mismatch, or destination_held: the
+        destination is deferred under a hold this refile did not place, and stays deferred).
         """
         request = await _request(
             source_project_root, source_task_id, dest_project_root, reason, dest_task_id,

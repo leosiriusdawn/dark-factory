@@ -44,6 +44,8 @@ from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME, escalation_url_
 from shared.external_dep import ExternalDep
 from shared.mcp_envelope import write_failure_reason
 from shared.project_layout import escalation_queue_dir
+from shared.task_deferral import PlanningDeferral, parse_record
+from shared.task_metadata_wire import MetadataMode
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 from shared.task_statuses import TERMINAL, TaskStatus
 
@@ -65,6 +67,9 @@ REFILEABLE_STATUSES: Final = frozenset({TaskStatus.PENDING, TaskStatus.BLOCKED, 
 
 _COPIED_FIELDS: Final = ('title', 'description', 'details', 'priority')
 _EXTERNAL_DEPS_KEY: Final = 'external_deps'
+_DEFERRAL_KEY: Final = 'deferral'
+_KEPT_RELATIONS: Final = frozenset({ChildRelation.SPAWNED_FROM, ChildRelation.BOTH})
+"""A child spawned from the source stays on it once cancelled; a BOTH child is re-pointed first."""
 
 
 class RefileRefusalCode(StrEnum):
@@ -81,14 +86,18 @@ class RefileRefusalCode(StrEnum):
     DEST_TASK_NOT_FOUND = 'dest_task_not_found'
     DEST_TASK_CANCELLED = 'dest_task_cancelled'
     DEST_MARKER_CONFLICT = 'dest_marker_conflict'
+    DEST_REFILE_OF_ANOTHER_SOURCE = 'dest_refile_of_another_source'
+    DEPENDENT_PROJECT_UNKNOWN = 'dependent_project_unknown'
 
 
 class RefileWarningCode(StrEnum):
     ESCALATION_ENDPOINT_UNKNOWN = 'escalation_endpoint_unknown'
     POSSIBLE_SCOPE_MISMATCH = 'possible_scope_mismatch'
+    DESTINATION_HELD = 'destination_held'
 
 
 class RefileOutcome(StrEnum):
+    PREVIEW = 'preview'
     COMPLETE = 'complete'
     AWAITING_ESCALATION_CLOSURE = 'awaiting_escalation_closure'
     FAILED = 'failed'
@@ -176,7 +185,7 @@ class RefileStore(Protocol):
 
     async def update_task(
         self, task_id: str, project_root: str, *, agent_id: str | None = None,
-        metadata_mode: Any = None, **kwargs: Any,
+        metadata_mode: MetadataMode | None = None, **kwargs: Any,
     ) -> dict: ...
 
     async def index_committed_tasks(self, tasks: list[dict], project_root: str) -> None: ...
@@ -281,9 +290,9 @@ class RefilePlan:
     def dropped_metadata_keys(self) -> list[str]:
         return sorted(self.source_task.get('metadata') or {})
 
-    def to_reply(self, outcome: str) -> dict[str, Any]:
+    def to_reply(self, outcome: RefileOutcome) -> dict[str, Any]:
         return {
-            'outcome': RefileOutcome.REFUSED.value if self.refusals else str(outcome),
+            'outcome': (RefileOutcome.REFUSED if self.refusals else outcome).value,
             'refusals': [refusal.to_json() for refusal in self.refusals],
             'source': {
                 'project_id': self.source.project_id,
@@ -345,7 +354,7 @@ class TaskRefile:
 
     async def preview(self, request: RefileRequest) -> dict[str, Any]:
         """What a refile with these arguments would do, and every reason it would refuse; writes nothing."""
-        return (await self.plan(request)).to_reply('preview')
+        return (await self.plan(request)).to_reply(RefileOutcome.PREVIEW)
 
     async def plan(self, request: RefileRequest) -> RefilePlan:
         source_root, source_task_id = request.source_root, request.source_task_id
@@ -374,6 +383,11 @@ class TaskRefile:
         adopting = request.dest_task_id is not None
         refusals.extend(_task_refusals(task, source, destination))
         children = await self._children(source, refusals)
+        repoint = tuple(
+            _repoint(row, source, destination) for row in children
+            if row.relation != ChildRelation.SPAWNED_FROM
+        )
+        refusals.extend(self._unknown_dependent_projects(repoint))
         open_escalations, escalation_url = await asyncio.gather(
             asyncio.to_thread(_pending_escalations, source),
             asyncio.to_thread(escalation_url_for_root, Path(source.project_root)),
@@ -386,11 +400,8 @@ class TaskRefile:
             dependencies=() if adopting else await self._translated_dependencies(
                 task, source, destination,
             ),
-            repoint=tuple(
-                _repoint(row, source, destination) for row in children
-                if row.relation != ChildRelation.SPAWNED_FROM
-            ),
-            kept_children=tuple(row for row in children if row.relation == ChildRelation.SPAWNED_FROM),
+            repoint=repoint,
+            kept_children=tuple(row for row in children if row.relation in _KEPT_RELATIONS),
             reason=parsed_reason,
             open_escalations=open_escalations,
             escalation_url=escalation_url,
@@ -417,6 +428,17 @@ class TaskRefile:
                     f'server knows; known: {sorted(self._known_projects)}',
                 ))
         return refusals
+
+    def _unknown_dependent_projects(self, repoint: tuple[Repoint, ...]) -> list[Notice]:
+        """The cancel gate reads dependents in every registered project, not only the known ones."""
+        return [
+            Notice(
+                RefileRefusalCode.DEPENDENT_PROJECT_UNKNOWN,
+                f'dependent {row.project_id}:{row.task_id} is in a project this server cannot '
+                f'write; known: {sorted(self._known_projects)}',
+            )
+            for row in repoint if row.project_id not in self._known_projects
+        ]
 
     def _is_known(self, endpoint: Endpoint) -> bool:
         """Known by root as well as id: two checkouts can share a directory name."""
@@ -449,6 +471,13 @@ class TaskRefile:
         if task.get('status') == TaskStatus.CANCELLED:
             refusals.append(Notice(
                 RefileRefusalCode.DEST_TASK_CANCELLED, f'{adopted.ref()} is cancelled; adopt a live task',
+            ))
+        refile_of = (task.get('metadata') or {}).get(CROSS_REPO_REFILE_OF_KEY)
+        if refile_of not in (None, source.ref()):
+            refusals.append(Notice(
+                RefileRefusalCode.DEST_REFILE_OF_ANOTHER_SOURCE,
+                f'{adopted.ref()} is already the refile of {refile_of}; its '
+                f'{CROSS_REPO_REFILE_OF_KEY} back pointer names one source only',
             ))
         others = [destination.at(task_id).ref() for task_id, _ in live if task_id != adopt]
         if others:
@@ -676,8 +705,19 @@ class _RefileRun:
         return await self._read_destination()
 
     async def _ensure_committed(self, task: dict) -> dict:
-        """A destination still under its planning hold gets its dependencies, then is released."""
+        """A destination still under its planning hold gets its dependencies, then is released.
+
+        Any other hold is not this refile's to release: an operator deferred the destination,
+        or it is a task an earlier refile adopted. It stays deferred, and a warning says so.
+        """
         if task.get('status') != TaskStatus.DEFERRED:
+            return task
+        if not isinstance(parse_record((task.get('metadata') or {}).get(_DEFERRAL_KEY)), PlanningDeferral):
+            self._warnings.append(Notice(
+                RefileWarningCode.DESTINATION_HELD,
+                f'{self._destination.ref()} is deferred under a hold this refile did not place, so '
+                'it was neither given dependencies nor released',
+            ))
             return task
         destination_id = str(self._destination.task_id)
         root = self._destination.project_root
@@ -733,7 +773,12 @@ class _RefileRun:
             if row.relation == ChildRelation.SPAWNED_FROM:
                 continue
             move = _repoint(row, self._source, self._destination)
-            root = self._known_projects[row.project_id]
+            root = self._known_projects.get(row.project_id)
+            if root is None:
+                raise _StepFailed(RefileStep.REPOINT_DEPENDENTS, {
+                    'error': f'{row.project_id!r} is not a project this server can write',
+                    'dependent': move.to_json(),
+                })
             await self._write(
                 RefileStep.REPOINT_DEPENDENTS, self._store.add_dependency(str(row.id), move.add, root),
             )
@@ -757,15 +802,26 @@ class _RefileRun:
         self._landed.append(RefileStep.STAMP_SOURCE)
 
     async def _cancel_source(self, source_task: Mapping[str, Any]) -> None:
-        """Cancelled with kind 'refiled'; every child still live is kept on the source."""
+        """Cancelled with kind 'refiled', keeping its spawned-only children.
+
+        A dependent that gained its edge onto the source after the re-point fails the
+        re-point step instead of being kept, so a re-run moves it too.
+        """
         if source_task.get('status') == TaskStatus.CANCELLED:
             return
         assert self._plan.reason is not None
+        live = await self._live_children()
+        unmoved = [row for row in live if row.relation != ChildRelation.SPAWNED_FROM]
+        if unmoved:
+            raise _StepFailed(RefileStep.REPOINT_DEPENDENTS, {
+                'error': 'dependents gained an edge onto the source after the re-point; re-run',
+                'dependents': [_repoint(row, self._source, self._destination).to_json() for row in unmoved],
+            })
         keep = {
             'action': 'keep',
             'reason': f'spawned from {self._source.ref()}, which was refiled as {self._destination.ref()}',
         }
-        children = {row.key: keep for row in await self._live_children()}
+        children = {row.key: keep for row in live}
         await self._write(RefileStep.CANCEL_SOURCE, self._store.set_task_status(
             str(self._source.task_id), TaskStatus.CANCELLED.value, self._source.project_root,
             agent_id=self._agent_id, children=children or None,

@@ -108,6 +108,8 @@ class Stack:
     ticket_store: TicketStore
     others: list[Project] = field(default_factory=list)
     reconciler: TargetedReconciler | None = None
+    known_projects: dict[str, str] | None = None
+    """The map the server's refile tools hold, by reference: a test may drop a project from it."""
 
     @property
     def root(self) -> str:
@@ -339,6 +341,7 @@ class StackFactory:
             ticket_store=ticket_store,
             others=others,
             reconciler=reconciler,
+            known_projects=known_projects,
         )
 
     async def close(self) -> None:
@@ -357,6 +360,8 @@ class ScriptedBackend(SqliteTaskBackend):
         self.after_update: dict[str, Callable[[], Awaitable[Any]]] = {}
         self.update_calls: Counter[str] = Counter()
         self.lose_status_for: set[str] = set()
+        self.lose_next_status: set[tuple[str, str]] = set()
+        """Each (project_root, status) loses its next status write, then is disarmed."""
         self.fail_read_for: set[str] = set()
         self.fail_update_for: set[str] = set()
 
@@ -377,11 +382,18 @@ class ScriptedBackend(SqliteTaskBackend):
             'actual_status': stored.get('status'),
         }
 
+    def _loses_status(self, task_id: str, status: str, project_root: str) -> bool:
+        armed = (project_root, status)
+        if armed in self.lose_next_status:
+            self.lose_next_status.discard(armed)
+            return True
+        return task_id in self.lose_status_for
+
     async def set_task_status(
         self, task_id: str, status: str, project_root: str, tag: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        if task_id in self.lose_status_for:
+        if self._loses_status(task_id, status, project_root):
             return await self._not_persisted(task_id, status, project_root, tag)
         return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
 
@@ -389,7 +401,7 @@ class ScriptedBackend(SqliteTaskBackend):
         self, task_id: str, status: str, project_root: str, tag: str | None = None,
         **kwargs: Any,
     ) -> Any:
-        if task_id in self.lose_status_for:
+        if self._loses_status(task_id, status, project_root):
             return await self._not_persisted(task_id, status, project_root, tag)
         return await super().set_status_and_stamp_audit(
             task_id, status, project_root, tag, **kwargs,

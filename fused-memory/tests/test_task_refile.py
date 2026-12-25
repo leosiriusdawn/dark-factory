@@ -16,6 +16,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from _fm_cancel_children_stack import (
     StackFactory,
     StoreSnapshot,
     assert_nothing_written,
+    scripted,
     store_snapshot,
 )
 from escalation.categories import EscalationCategory
@@ -37,6 +39,7 @@ from escalation.queue import EscalationQueue
 from shared.cancel_dispositions import REASON_MAX_CHARS
 from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME
 from shared.project_layout import escalation_queue_dir
+from shared.task_deferral import UntilConditionDeferral, record_to_json
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 from shared.task_transitions import ActorClass
 
@@ -88,8 +91,10 @@ async def _seed_source(project: Project, **fields: Any) -> str:
     return str(created['id'])
 
 
-async def _world(build_stack: StackBuilder, **build: Any) -> World:
-    stack = await build_stack(other_projects=1, register_roots=True, curator=False, **build)
+async def _world(build_stack: StackBuilder, *, other_projects: int = 1, **build: Any) -> World:
+    stack = await build_stack(
+        other_projects=other_projects, register_roots=True, curator=False, **build,
+    )
     dest = stack.others[0]
     live_dep = await stack.seed('pending', 'L')
     done_dep = await stack.seed('done', 'D')
@@ -447,41 +452,9 @@ async def test_a_refile_is_not_complete_until_the_sources_escalations_are_closed
 # --- forward recovery and concurrency -----------------------------------------------
 
 
-class _LosesOneStatusWrite(ScriptedBackend):
-    """A real store that loses the next status write of each armed (project root, status)."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.armed: set[tuple[str, str]] = set()
-
-    def _disarm(self, project_root: str, status: str) -> bool:
-        armed = (project_root, status) in self.armed
-        self.armed.discard((project_root, status))
-        return armed
-
-    async def set_task_status(
-        self, task_id: str, status: str, project_root: str, tag: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if self._disarm(project_root, status):
-            return await self._not_persisted(task_id, status, project_root, tag)
-        return await super().set_task_status(task_id, status, project_root, tag, **kwargs)
-
-    async def set_status_and_stamp_audit(
-        self, task_id: str, status: str, project_root: str, tag: str | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if self._disarm(project_root, status):
-            return await self._not_persisted(task_id, status, project_root, tag)
-        return await super().set_status_and_stamp_audit(
-            task_id, status, project_root, tag, **kwargs,
-        )
-
-
-async def _flaky_world(build_stack: StackBuilder) -> tuple[World, _LosesOneStatusWrite]:
-    world = await _world(build_stack, reason_enforce=True, backend_factory=_LosesOneStatusWrite)
-    assert isinstance(world.stack.backend, _LosesOneStatusWrite)
-    return world, world.stack.backend
+async def _scripted_world(build_stack: StackBuilder) -> tuple[World, ScriptedBackend]:
+    world = await _world(build_stack, reason_enforce=True, backend_factory=ScriptedBackend)
+    return world, scripted(world.stack)
 
 
 async def _marker_rows(world: World) -> list[int]:
@@ -495,8 +468,8 @@ async def _marker_rows(world: World) -> list[int]:
 async def test_a_refile_whose_cancel_failed_is_reported_in_progress_and_resumes(
     build_stack: StackBuilder,
 ) -> None:
-    world, backend = await _flaky_world(build_stack)
-    backend.armed.add((world.a.root, 'cancelled'))
+    world, backend = await _scripted_world(build_stack)
+    backend.lose_next_status.add((world.a.root, 'cancelled'))
 
     failed = await _refile(world)
 
@@ -524,10 +497,10 @@ async def test_a_refile_whose_cancel_failed_is_reported_in_progress_and_resumes(
 async def test_a_refile_whose_destination_commit_failed_writes_no_source_row_and_resumes(
     build_stack: StackBuilder,
 ) -> None:
-    world, backend = await _flaky_world(build_stack)
+    world, backend = await _scripted_world(build_stack)
     before_a = await store_snapshot(world.stack)
     dest_dependent = await world.stack.read(world.dest_dependent, world.dest.root)
-    backend.armed.add((world.dest.root, 'pending'))
+    backend.lose_next_status.add((world.dest.root, 'pending'))
 
     failed = await _refile(world)
 
@@ -646,3 +619,158 @@ async def test_adopting_beside_another_destination_of_the_source_is_refused(
     await world.dest.seed('pending', 'N', {CROSS_REPO_REFILE_OF_KEY: world.a.ref(world.source)})
     existing = await world.dest.seed('pending', 'E')
     await _adoption_refused(world, int(existing), 'dest_marker_conflict')
+
+
+@pytest.mark.asyncio
+async def test_adopting_a_task_already_refiled_from_another_source_is_refused(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    existing = await world.dest.seed(
+        'pending', 'E', {CROSS_REPO_REFILE_OF_KEY: world.a.ref(world.live_dep)},
+    )
+    await _adoption_refused(world, int(existing), 'dest_refile_of_another_source')
+
+
+# --- the dependents and children around the source ---------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_dependent_in_a_project_the_server_cannot_write_is_refused(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True, other_projects=2)
+    third = world.stack.others[1]
+    await third.seed('pending', 'C4', {'external_deps': [world.a.ref(world.source)]})
+    assert world.stack.known_projects is not None
+    del world.stack.known_projects[third.project_id]
+    before_a, before_b = await store_snapshot(world.stack), await _dest_snapshot(world)
+
+    for reply in (await _preview(world), await _refile(world)):
+        assert reply['outcome'] == 'refused', reply
+        assert 'dependent_project_unknown' in _codes(reply), reply
+    await assert_nothing_written(world.stack, before_a, world.source)
+    assert await _dest_snapshot(world) == before_b
+
+
+@pytest.mark.asyncio
+async def test_a_dependent_that_gains_its_edge_after_the_repoint_is_moved_by_a_rerun(
+    build_stack: StackBuilder,
+) -> None:
+    world, backend = await _scripted_world(build_stack)
+    late = await world.stack.seed('pending', 'C5')
+    backend.after_update[world.source] = lambda: backend.add_dependency(
+        late, world.source, world.a.root,
+    )
+
+    failed = await _refile(world)
+
+    assert failed['outcome'] == 'failed', failed
+    assert failed['step'] == 'repoint_dependents'
+    assert 'cancel_source' not in failed['landed']
+    assert (await world.stack.read(world.source))['status'] == 'pending'
+    assert world.source in _ids((await world.stack.read(late)).get('dependencies'))
+
+    resumed = await _refile(world)
+
+    assert resumed['outcome'] == 'complete', resumed
+    assert resumed['dest_task_id'] == failed['dest_task_id']
+    moved = await world.stack.read(late)
+    assert world.source not in _ids(moved.get('dependencies'))
+    assert world.dest.ref(resumed['dest_task_id']) in _external_deps(moved)
+    assert 'cancel_dispositions' not in (moved.get('metadata') or {})
+
+
+@pytest.mark.asyncio
+async def test_a_child_spawned_from_and_depending_on_the_source_is_repointed_then_kept(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    both = await world.stack.seed(
+        'pending', 'C6', {'spawned_from': int(world.source)}, dependencies=[world.source],
+    )
+
+    preview = await _preview(world)
+
+    assert ('both', int(both)) in {(row['relation'], row['task_id']) for row in preview['repoint']}
+    assert int(both) in {row['task_id'] for row in preview['kept_children']}
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    child = await world.stack.read(both)
+    assert world.source not in _ids(child.get('dependencies'))
+    assert world.dest.ref(reply['dest_task_id']) in _external_deps(child)
+    assert [entry['action'] for entry in child['metadata']['cancel_dispositions']] == ['keep']
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_dependent_is_listed_for_repending(build_stack: StackBuilder) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    await world.stack.backend.set_task_status(
+        world.local_dependent, 'blocked', world.a.root, actor=ActorClass.HUMAN,
+    )
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    assert [
+        (row['project_id'], row['task_id']) for row in reply['repend_required']
+    ] == [(world.a.project_id, int(world.local_dependent))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['blocked', 'deferred'])
+async def test_a_blocked_or_deferred_source_is_refiled(
+    build_stack: StackBuilder, status: str,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    await world.stack.backend.set_task_status(
+        world.source, status, world.a.root, actor=ActorClass.HUMAN,
+    )
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    assert (await world.stack.read(world.source))['status'] == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_a_destination_the_path_guard_stamps_is_warned_about(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    await world.stack.backend.update_task(
+        world.source, world.a.root, description='Fix the deadlock in orchestrator/harness.py.',
+    )
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    created = await world.stack.read(reply['dest_task_id'], world.dest.root)
+    assert 'possible_scope_mismatch' in created['metadata']
+    assert 'possible_scope_mismatch' in _codes({'refusals': reply['warnings']})
+
+
+@pytest.mark.asyncio
+async def test_a_destination_deferred_under_another_hold_is_left_deferred(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    hold = record_to_json(UntilConditionDeferral(
+        condition='the operator says go', deferred_at=now, stamped_at=now,
+    ))
+    held = await world.dest.seed(
+        'deferred', 'N', {CROSS_REPO_REFILE_OF_KEY: world.a.ref(world.source), 'deferral': hold},
+    )
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    assert str(reply['dest_task_id']) == held
+    assert 'destination_held' in _codes({'refusals': reply['warnings']})
+    destination = await world.stack.read(held, world.dest.root)
+    assert destination['status'] == 'deferred'
+    assert world.a.ref(world.live_dep) not in _external_deps(destination)
+    assert (await world.stack.read(world.source))['status'] == 'cancelled'
