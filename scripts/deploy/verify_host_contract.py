@@ -57,6 +57,7 @@ DISPATCHER_SSH_OPTS = (
     '-o', f'ServerAliveCountMax={SSH_SERVER_ALIVE_COUNT_MAX}',
 )
 DEFAULT_WRAPPER_PATH = '/usr/local/bin/orchestrator'
+SETUP_BWRAP = 'orchestrator/scripts/setup-bwrap.sh'
 WRAPPER_PATH_ENV = 'VERIFY_HOST_WRAPPER_PATH'
 DEFAULT_SSH_BIN = 'ssh'
 SSH_BIN_ENV = 'VERIFY_HOST_SSH'
@@ -224,6 +225,11 @@ def render_wrapper(spec: HostSpec) -> str:
     return template
 
 
+def setup_bwrap_path(spec: HostSpec) -> str:
+    """The host df checkout's copy of setup-bwrap.sh, which installs the AppArmor profile bwrap needs."""
+    return posixpath.join(spec.df_checkout_path, SETUP_BWRAP)
+
+
 def _reference_scalars(reference: EnvironmentFacts) -> dict[str, str]:
     return {
         'REF_TIME_ZONE': reference.time_zone or '',
@@ -242,6 +248,7 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin:
         'DF_CHECKOUT_PATH': spec.df_checkout_path,
         'GATE_CHECKOUTS_PATH': spec.gate_checkouts_path,
         'WRAPPER_PATH': spec.wrapper_path,
+        'SETUP_BWRAP_PATH': setup_bwrap_path(spec),
         'TOOL_PATH_PRELUDE': REMOTE_TOOL_PATH_PRELUDE,
         'REQUIRED_OS_ID': REQUIRED_OS[0],
         'REQUIRED_OS_VERSION_ID': REQUIRED_OS[1],
@@ -254,6 +261,7 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin:
         'CONFIG_PATHS': tuple(project.config_path for project in spec.projects),
         'PROJECT_ROOTS': tuple(project.project_root for project in spec.projects),
         'PROJECT_MAIN_BRANCHES': tuple(project.main_branch for project in spec.projects),
+        'BWRAP_PROBE': verify_host_observe.BWRAP_PROBE,
     }
     lines = [f'{name}={shlex.quote(value)}' for name, value in scalars.items()]
     lines += [f'{name}=({" ".join(shlex.quote(item) for item in items)})' for name, items in arrays.items()]
@@ -327,6 +335,7 @@ REQUIRED_TOOLS: Mapping[str, Callable[[HostFacts], str | None]] = {
 _SCOPE_CAP_SETTING = '.'.join(MEMORY_MAX_GIB_KEYS)
 _WRAPPER_PROBE = f'with ORCH_GATE_BIN={verify_host_observe.WRAPPER_PROBE_GATE_BIN} it'
 _CREDENTIAL_IN_HOME = f'~/{verify_host_observe.CREDENTIAL_FILE}'
+_BWRAP_PROBE_TEXT = ' '.join(verify_host_observe.BWRAP_PROBE)
 
 
 def _judged(problems: Sequence[str], ok_observed: str, warnings: Sequence[str] = ()) -> Finding:
@@ -534,6 +543,25 @@ def _checkouts(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> 
     return _judged(problems, f'{len(roots)} checkouts accept pushes to their branch')
 
 
+def _bwrap_needed(reference: EnvironmentFacts, spec: HostSpec) -> str:
+    return f'{_BWRAP_PROBE_TEXT} exits 0 for the verify user'
+
+
+def _bwrap(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Finding:
+    if host.bwrap_probe_rc == 0:
+        return Finding('ok', f'{_BWRAP_PROBE_TEXT} exits 0 for {host.user}')
+    ran = (
+        f'{_BWRAP_PROBE_TEXT} did not run' if host.bwrap_probe_rc is None
+        else f'{_BWRAP_PROBE_TEXT} exited {host.bwrap_probe_rc}: {host.bwrap_probe_stderr!r}'
+    )
+    return Finding('fail', '; '.join([
+        ran,
+        f'apparmor_restrict_unprivileged_userns={host.apparmor_restrict_unprivileged_userns}',
+        f'remedy: provision_verify_host.sh {spec.name} '
+        f'(its bwrap step installs bubblewrap, then runs sudo {setup_bwrap_path(spec)})',
+    ]))
+
+
 def _wrapper_needed(reference: EnvironmentFacts, spec: HostSpec) -> str:
     return (
         f'{spec.wrapper_path} equals a fresh render; '
@@ -592,6 +620,7 @@ REQUIREMENTS = (
     Requirement('memory', 'Memory', _memory_needed, _on_host_facts(_memory)),
     Requirement('disk', 'Disk', _disk_needed, _on_host_facts(_disk)),
     Requirement('checkouts', 'Checkouts', _checkouts_needed, _on_host_facts(_checkouts)),
+    Requirement('bwrap', 'bwrap', _bwrap_needed, _on_host_facts(_bwrap)),
     Requirement('wrapper', 'Wrapper', _wrapper_needed, _on_host_facts(_wrapper)),
     Requirement('per_host_yaml', 'Per-host YAML', _per_host_yaml_needed, _on_host_facts(_per_host_yaml)),
     Requirement('no_credentials', 'No credentials', _no_credentials_needed, _on_host_facts(_no_credentials)),
