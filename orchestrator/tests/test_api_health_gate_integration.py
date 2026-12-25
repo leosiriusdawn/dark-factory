@@ -39,6 +39,8 @@ from _api_outage_sim import (
     stub_review_passing,
     stub_verify_passing,
 )
+from _api_steward_scene import BOUND, REASON, StewardScene
+from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _poll_responsive import poll_responsive
 from _scheduler_owner import Schedulers
@@ -47,7 +49,7 @@ from escalation.actionable_l1 import actionable_l1s
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.api_health import Closed, Open, Probing
-from test_workflow_api_steward_deferral import BOUND, REASON, _Scene
+from shared.invocation_outcome import OK, ServerError
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import TaskArtifacts
@@ -150,10 +152,14 @@ def _api_l1(queue: EscalationQueue) -> str:
 
 
 def _throttled_scheduler(schedulers: Schedulers, harness: Harness) -> Scheduler:
-    """A started Scheduler carrying only the harness bundle's throttle, over six disjoint tasks."""
-    throttle = harness.scheduler.callbacks.api_dispatch_throttle
+    """A started Scheduler carrying only the harness bundle's two throttle callbacks, over six disjoint tasks."""
+    bundle = harness.scheduler.callbacks
     scheduler = schedulers.own(Scheduler(
-        OrchestratorConfig(), callbacks=SchedulerCallbacks(api_dispatch_throttle=throttle),
+        OrchestratorConfig(),
+        callbacks=SchedulerCallbacks(
+            api_dispatch_throttle=bundle.api_dispatch_throttle,
+            api_deferring_tasks=bundle.api_deferring_tasks,
+        ),
     ))
     scheduler.finish_startup()
     scheduler.get_tasks = AsyncMock(
@@ -225,7 +231,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
     assert await _acquire_id(throttled) is None
 
     # (4) STEWARD: a 5xx block's steward waits while the harness gate is degraded.
-    scene = _Scene(tmp_path / 'steward-scene')
+    scene = StewardScene(tmp_path / 'steward-scene')
     workflow = await scene.workflow(api_health=policy)
     mark = asyncio.create_task(workflow._mark_blocked(REASON, api_error_status=529))
     try:
@@ -274,3 +280,58 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
     assert len(set(handed_out) | {second_probe}) == 4
 
     assert harness._watcher_rotation_deferred_by_api_outage(harness._watcher_actionable_l1s()) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.defect('review:3327:b37395cf787b')
+async def test_a_probe_that_defers_its_steward_frees_the_probe_slot(
+    tmp_path: Path, schedulers: Schedulers,
+) -> None:
+    """A probe waiting in a steward deferral produces no evidence, so it stops being the probe."""
+    config = package_default_config(tmp_path)
+    harness = build_outage_harness(
+        config, OutageTaskStore(_STORM_IDS), SimClock(), EscalationQueue(tmp_path / 'escalations'),
+        seed=_SEED,
+    )
+    schedulers.own(harness.scheduler)
+    policy = harness._api_health
+    thresholds = config.api_health
+    for i in range(max(thresholds.min_failures, thresholds.min_distinct_tasks)):
+        await policy.report(
+            ServerError(status=529), task_id=f'storm-{i % thresholds.min_distinct_tasks}',
+            account='max-a', role='implementer',
+        )
+    assert isinstance(policy.gate.state(), Open), f'premise: the storm trips; state={policy.gate.state()!r}'
+
+    throttled = _throttled_scheduler(schedulers, harness)
+    probe = await _acquire_id(throttled)
+    assert probe is not None
+    assert await _acquire_id(throttled) is None, 'one probe in flight'
+
+    scene = StewardScene(tmp_path / 'probe-steward-scene', task_id=probe)
+    workflow = await scene.workflow(api_health=policy)
+    mark = asyncio.create_task(workflow._mark_blocked(REASON, api_error_status=529))
+    try:
+        await poll_responsive(
+            lambda: bool(scene.pending_l0s()) and probe in policy.deferring_task_ids(),
+            label='the probe files its L0 and defers its steward',
+        )
+        assert scene.steward_cls.instances == [], 'the steward must wait for the gate'
+        assert policy.throttles_dispatch() is True
+
+        replacement = await _acquire_id(throttled)
+        assert replacement is not None, 'a deferring probe must not hold the probe slot'
+        assert replacement != probe
+        assert await _acquire_id(throttled) is None, 'one evidence-producing probe at a time'
+
+        for _ in range(2):
+            await policy.report(OK(), task_id=replacement, account='max-a', role='implementer')
+        assert isinstance(policy.gate.state(), Closed), f'two OKs close it; state={policy.gate.state()!r}'
+        outcome = await wait_responsive(mark, label='the deferred steward starts once the gate closes')
+    finally:
+        if not mark.done():
+            mark.cancel()
+    assert len(scene.steward_cls.instances) == 1
+    assert outcome == WorkflowOutcome.REQUEUED
+    assert probe not in policy.deferring_task_ids()
