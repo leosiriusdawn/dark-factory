@@ -963,6 +963,14 @@ def _load_dashboard_watchdog() -> types.ModuleType:
     return module
 
 
+def _engine_page_severity() -> str:
+    """The severity every supervision-engine page, the dashboard's restart-ceiling alarm among them, is filed under."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.syspath_prepend(str(_DASHBOARD_WATCHDOG_PATH.parent))
+        supervision = importlib.import_module('_supervision')
+    return supervision.PAGE_SEVERITY
+
+
 def _assert_executor_never_claims_or_closes(alarm: Escalation) -> None:
     """The executor can neither claim ``alarm`` under any row nor close it once claimed."""
     # Task 8423's claimable_l2s launches a rotation when ANY row accepts a
@@ -1076,7 +1084,7 @@ class TestExecutorIdentity:
             id='esc-dashboard-watchdog-restart-ceiling-1',
             task_id=watchdog.ESCALATION_TASK_SENTINEL,
             agent_role=watchdog.ESCALATION_AGENT_ROLE,
-            severity=watchdog.ESCALATION_SEVERITY,
+            severity=_engine_page_severity(),
             category='infra_issue', summary='restart ceiling hit', level=2,
         )
         _assert_executor_never_claims_or_closes(alarm)
