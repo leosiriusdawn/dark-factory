@@ -15,7 +15,7 @@ from pathlib import Path
 import _checkout as _checkout
 import pytest
 import resource_report
-from resource_report_fixtures import memory_hold, project_root, samples_db
+from resource_report_fixtures import costs_argv, holds_argv, memory_hold, project_root, samples_db
 from shared.project_layout import runs_db
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -33,16 +33,6 @@ def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
     rc = resource_report.main(list(argv), now=NOW)
     captured = capsys.readouterr()
     return rc, captured.out, captured.err
-
-
-def holds_argv(store: Path, *roots: Path, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
-    root_args = tuple(arg for root in roots for arg in ('--project-root', str(root)))
-    return ('holds', *root_args, '--samples-db', str(store), *extra)
-
-
-def costs_argv(*roots: Path, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
-    root_args = tuple(arg for root in roots for arg in ('--project-root', str(root)))
-    return ('costs', *root_args, *extra)
 
 
 def not_a_database(path: Path) -> None:

@@ -19,8 +19,10 @@ import pytest
 import resource_report
 from orchestrator.event_store import EventStore
 from orchestrator.verify_command_resources import Capture, CommandResources
+from resource_report_costs import SourceRead, SourceState
 from resource_report_fixtures import (
     AgentAttempt,
+    costs_argv,
     project_root,
     verify_record,
     write_agent_attempts,
@@ -42,8 +44,7 @@ AGENTS = 'agent attempts'
 
 
 def run_costs(capsys: pytest.CaptureFixture[str], *roots: Path, extra: tuple[str, ...] = ()) -> str:
-    root_args = [arg for root in roots for arg in ('--project-root', str(root))]
-    rc = resource_report.main(['costs', *root_args, *extra], now=NOW)
+    rc = resource_report.main(list(costs_argv(*roots, extra=extra)), now=NOW)
     out = capsys.readouterr().out
     assert rc == 0
     return out
@@ -182,6 +183,30 @@ class TestQuiet:
         assert f'the latest was {format_utc(completed)}' in text
         assert NO_PRODUCER not in text
 
+    def test_a_window_of_only_unplaced_attempts_is_quiet_and_counts_them(self, tmp_path, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+        completed = NOW - timedelta(days=10)
+        write_agent_attempts(root, [
+            AgentAttempt('implementer', 'opus', completed, measured(5, GiB)),
+            *(AgentAttempt('implementer', 'opus', NOW - timedelta(hours=h), None) for h in (1, 2)),
+        ])
+
+        out = run_costs(capsys, root)
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        assert (agents['state'], agents['unplaced'], agents['rows']) == ('quiet', 2, [])
+        assert agents['latest'] == format_utc(completed)
+        text = source_text(out, root, AGENTS)
+        assert f'the latest was {format_utc(completed)}; 2 unplaced attempts' in text
+        assert NO_PRODUCER not in text
+
+
+def emit_undecodable_verify_event(root: Path) -> None:
+    """A verify event whose C4 record lacks every field but its capture."""
+    EventStore(runs_db(root), 'run-1').emit(
+        EventType.verify_command_resources, data={'runner': 'local', 'record': {'capture': 'exit'}}
+    )
+
 
 def since_now() -> tuple[str, str]:
     """``--since`` the wall clock now, which bounds the verify events written after it."""
@@ -296,9 +321,7 @@ class TestVerifyCosts:
         since = since_now()
         root = project_root(tmp_path, 'dark-factory')
         write_verify_runs(root, [verify_record()])
-        EventStore(runs_db(root), 'run-1').emit(
-            EventType.verify_command_resources, data={'runner': 'local', 'record': {'capture': 'exit'}}
-        )
+        emit_undecodable_verify_event(root)
 
         out = run_costs(capsys, root, extra=since)
         verify = project(costs_json(capsys, root, extra=since), root)['verify']
@@ -306,6 +329,21 @@ class TestVerifyCosts:
         assert verify['skipped'] == 1
         assert [row['runs'] for row in verify['rows']] == [1]
         assert '1 skipped' in source_text(out, root, VERIFY).splitlines()[0]
+
+    def test_a_window_where_no_event_decodes_has_rows_state_and_no_table(self, tmp_path, capsys):
+        since = since_now()
+        root = project_root(tmp_path, 'dark-factory')
+        emit_undecodable_verify_event(root)
+
+        out = run_costs(capsys, root, extra=since)
+        verify = project(costs_json(capsys, root, extra=since), root)['verify']
+
+        assert (verify['state'], verify['rows'], verify['skipped']) == ('rows', [], 1)
+        assert verify['cpu_seconds_total'] is None
+        stamp = format_utc(datetime.fromisoformat(since[1]))
+        assert source_text(out, root, VERIFY) == (
+            f'  {VERIFY}: 0 since {stamp}, CPU n/a; 1 skipped, did not decode'
+        )
 
     def test_the_text_gives_the_runs_and_cpu_and_a_row_per_group(self, two_roots, capsys):
         a, b, since = two_roots
@@ -447,3 +485,48 @@ class TestAgentCosts:
             'implementer', 'opus', '4', 'exit=3,lingering=1',
             '20.0', '4.0', '8.0', '8.0', '2.00', 'GiB', '4.00', 'GiB', '4.00', 'GiB',
         ]
+
+
+class TestUnreadableSource:
+    def test_a_source_sqlite_cannot_read_leaves_the_other_source_standing(self, tmp_path, capsys):
+        since = since_now()
+        root = project_root(tmp_path, 'dark-factory')
+        write_verify_runs(root, [verify_record()])
+        write_agent_attempts(root, [AgentAttempt('implementer', 'opus', within(1), measured(5, GiB))])
+        conn = sqlite3.connect(runs_db(root))
+        try:
+            conn.execute('ALTER TABLE invocations RENAME COLUMN model TO model_alias')
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = run_costs(capsys, root, extra=since)
+        report = costs_json(capsys, root, extra=since)
+
+        assert report['roots'][0]['status'] == 'read'
+        entry = project(report, root)
+        assert (entry['agents']['state'], entry['agents']['rows']) == ('unreadable', [])
+        assert 'model' in entry['agents']['detail']
+        assert entry['verify']['state'] == 'rows'
+        assert [row['runs'] for row in entry['verify']['rows']] == [1]
+        assert source_text(out, root, AGENTS) == f'  {AGENTS}: unreadable ({entry["agents"]["detail"]})'
+
+
+class TestSourceReadInvariant:
+    @pytest.mark.parametrize('state', [SourceState.NO_PRODUCER, SourceState.UNREADABLE])
+    def test_a_state_that_explains_itself_refuses_no_detail(self, state):
+        with pytest.raises(ValueError, match=f'a {state} source must say why'):
+            SourceRead(state, None, None)
+
+    @pytest.mark.parametrize('state', [SourceState.ROWS, SourceState.QUIET])
+    def test_a_state_that_explains_nothing_refuses_detail(self, state):
+        with pytest.raises(ValueError, match=f'a {state} source carries no detail'):
+            SourceRead(state, 'why', NOW)
+
+    @pytest.mark.parametrize(
+        ('state', 'detail'),
+        [(SourceState.QUIET, None), (SourceState.NO_PRODUCER, 'why'), (SourceState.UNREADABLE, 'why')],
+    )
+    def test_only_rows_holds_window_rows(self, state, detail):
+        with pytest.raises(ValueError, match=f'a {state} source holds no window rows'):
+            SourceRead(state, detail, None, skipped=1)

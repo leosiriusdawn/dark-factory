@@ -5,23 +5,29 @@ root's runs.db is opened read-only. The project is that root, never a field of
 the rows it holds. The report is rendered as text and JSON by
 scripts/resource_report_costs_render.py.
 
-Each source is read in one of three states. ``no_producer``: its producer has
+Each source is read in one of four states. ``no_producer``: its producer has
 never written to this runs.db, so it has no figures rather than zero ones.
 ``quiet``: it has written, but nothing since the report's start. ``rows``: what
-it wrote since then. The event type comes from ``shared.run_events`` and the
-attempt reading columns from ``shared.cgroup_placement``; neither is spelled here.
+it wrote since then. ``unreadable``: that source's read failed, which leaves
+the other source's read standing. The event type comes from
+``shared.run_events`` and the attempt reading columns from
+``shared.cgroup_placement.RESOURCE_COLUMNS``; the one column named here,
+cgroup_capture, is checked against it at import.
+
+The store is opened, its window bounds spelled and its events read through
+the C5 read model (shared/src/shared/runs_read/), so a change to the
+producers' timestamp spelling or the events row decoder has one home there.
 
 Every agent attempt counts, returned or discarded: each ran in its own cgroup
 and was spent (the summing readers' rule in shared/src/shared/invocation_attempts.py).
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -34,6 +40,9 @@ from resource_report_holds import RootStatus
 from shared.cgroup_placement import RESOURCE_COLUMNS, AttemptResources, CgroupCapture
 from shared.project_layout import runs_db
 from shared.run_events import EventType
+from shared.runs_read.events import decode_event_row, events_of_types
+from shared.runs_read.query import RunsQuery, SchemaTooOld, producer_timestamp, run_query
+from shared.tasks_db_readonly import TABLE_NAMES_SQL, connect_readonly
 
 __all__ = [
     'AgentKey',
@@ -50,7 +59,7 @@ __all__ = [
     'read_costs_report',
 ]
 
-_VERIFY_EVENT = EventType.verify_command_resources.value
+_VERIFY_EVENT = EventType.verify_command_resources
 _RESOURCE_NAMES: tuple[str, ...] = tuple(name for name, _ in RESOURCE_COLUMNS)
 
 
@@ -61,10 +70,6 @@ def _resource_column(name: str) -> str:
 
 
 _CAPTURE = _resource_column('cgroup_capture')
-
-
-def _read_only(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f'{path.absolute().as_uri()}?mode=ro', uri=True)
 
 
 class VerifyKey(NamedTuple):
@@ -156,15 +161,21 @@ class SourceState(StrEnum):
     ROWS = 'rows'
     QUIET = 'quiet'
     NO_PRODUCER = 'no_producer'
+    UNREADABLE = 'unreadable'
+
+
+_EXPLAINED_STATES = frozenset({SourceState.NO_PRODUCER, SourceState.UNREADABLE})
 
 
 @dataclass(frozen=True)
 class SourceRead(Generic[CostKey]):
     """One source of one runs.db over the report's window.
 
-    ``detail`` says why there is no producer. ``latest`` is the newest row the
-    producer ever wrote. ``skipped`` counts the rows in the window that did not
-    decode, and ``unplaced`` the agent attempts in it no placement read.
+    ``detail`` says why there is no producer, or why the read failed, and is
+    None in every other state. ``latest`` is the newest row the producer ever
+    wrote. ``skipped`` counts the rows in the window that did not decode, and
+    ``unplaced`` the agent attempts in it no placement read. Only ``rows``
+    holds window rows, skipped ones included.
     """
 
     state: SourceState
@@ -173,6 +184,18 @@ class SourceRead(Generic[CostKey]):
     skipped: int = 0
     unplaced: int = 0
     rows: tuple[CostRow[CostKey], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.state in _EXPLAINED_STATES:
+            if not self.detail:
+                raise ValueError(f'a {self.state} source must say why in detail, got {self.detail!r}')
+        elif self.detail is not None:
+            raise ValueError(f'a {self.state} source carries no detail, got {self.detail!r}')
+        if self.state is not SourceState.ROWS and (self.rows or self.skipped):
+            raise ValueError(
+                f'a {self.state} source holds no window rows, '
+                f'got {len(self.rows)} rows and {self.skipped} skipped'
+            )
 
     @property
     def runs(self) -> int:
@@ -223,16 +246,43 @@ def _produced(
 
 
 def _tables(conn: sqlite3.Connection) -> frozenset[str]:
-    return frozenset(name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
+    return frozenset(name for (name,) in conn.execute(TABLE_NAMES_SQL))
 
 
-def _verify_reading(row: tuple[object]) -> Reading[VerifyKey]:
+def _error_detail(exc: Exception) -> str:
+    return f'{type(exc).__name__}: {exc}'
+
+
+def _rows(rows: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
+    """The fetched rows as they are, so each is decoded, and counted when it fails, on its own."""
+    return list(rows)
+
+
+def _latest(rows: Sequence[sqlite3.Row]) -> object:
+    return rows[0]['latest'] if rows else None
+
+
+_LATEST_VERIFY = RunsQuery(
+    'SELECT MAX(timestamp) AS latest FROM events WHERE event_type = ?', (_VERIFY_EVENT.value,),
+    decode=_latest,
+)
+
+
+def _verify_window(since: datetime) -> RunsQuery[list[sqlite3.Row]]:
+    """events_of_types' statement for verify events since *since*, its rows left undecoded.
+
+    The shared decode would refuse the whole window for one malformed row;
+    this report counts that row as skipped and reads the rest.
+    """
+    statement = events_of_types([_VERIFY_EVENT], since=since)
+    return RunsQuery(statement.sql, statement.params, decode=_rows)
+
+
+def _verify_reading(row: sqlite3.Row) -> Reading[VerifyKey]:
     """The reading one verify event's C4 record carries; ValueError or TypeError when it does not decode."""
-    (data,) = row
-    payload = json.loads(data) if isinstance(data, str) else None
-    record = payload.get('record') if isinstance(payload, dict) else None
-    if not isinstance(record, dict):
-        raise ValueError(f'not a verify event payload carrying a record: {data!r}')
+    record = decode_event_row(row).data.get('record')
+    if not isinstance(record, Mapping):
+        raise ValueError(f'events row {row["id"]}: not a verify event payload carrying a record')
     resources = CommandResources.from_dict(record)
     return Reading(
         VerifyKey(resources.role, resources.leg, resources.host),
@@ -240,24 +290,30 @@ def _verify_reading(row: tuple[object]) -> Reading[VerifyKey]:
     )
 
 
-def _read_verify(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[VerifyKey]:
+def _read_verify(conn: sqlite3.Connection, tables: frozenset[str], since: datetime) -> SourceRead[VerifyKey]:
     if 'events' not in tables:
         return SourceRead(SourceState.NO_PRODUCER, 'runs.db has no events table', None)
-    (latest,) = conn.execute(
-        'SELECT MAX(timestamp) FROM events WHERE event_type = ?', (_VERIFY_EVENT,)
-    ).fetchone()
+    latest = run_query(conn, _LATEST_VERIFY)
     if latest is None:
         return SourceRead(
             SourceState.NO_PRODUCER, 'no verify run has been recorded in this runs.db', None
         )
-    window = conn.execute(
-        'SELECT data FROM events WHERE event_type = ? AND timestamp >= ?', (_VERIFY_EVENT, bound)
-    )
-    readings, skipped = _decoded(window, _verify_reading)
+    readings, skipped = _decoded(run_query(conn, _verify_window(since)), _verify_reading)
     return _produced(latest, readings, skipped=skipped)
 
 
+_READING_COLUMNS = {'invocations': frozenset(_RESOURCE_NAMES)}
+_LATEST_PLACED = RunsQuery(
+    f'SELECT MAX(completed_at) AS latest FROM invocations WHERE {_CAPTURE} IS NOT NULL', (),
+    decode=_latest, requires_columns=_READING_COLUMNS,
+)
 _ATTEMPTS_SQL = f'SELECT role, model, {", ".join(_RESOURCE_NAMES)} FROM invocations WHERE completed_at >= ?'
+
+
+def _attempts_window(since: datetime) -> RunsQuery[list[sqlite3.Row]]:
+    return RunsQuery(
+        _ATTEMPTS_SQL, (producer_timestamp(since),), decode=_rows, requires_columns=_READING_COLUMNS
+    )
 
 
 def _agent_reading(row: sqlite3.Row) -> Reading[AgentKey]:
@@ -270,20 +326,16 @@ def _agent_reading(row: sqlite3.Row) -> Reading[AgentKey]:
     )
 
 
-def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[AgentKey]:
+def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], since: datetime) -> SourceRead[AgentKey]:
     if 'invocations' not in tables:
         return SourceRead(SourceState.NO_PRODUCER, 'runs.db has no invocations table', None)
-    columns = {name for (name,) in conn.execute("SELECT name FROM pragma_table_info('invocations')")}
-    if not columns.issuperset(_RESOURCE_NAMES):
+    try:
+        latest = run_query(conn, _LATEST_PLACED)
+        window = run_query(conn, _attempts_window(since))
+    except SchemaTooOld:
         return SourceRead(
             SourceState.NO_PRODUCER, 'the invocations table predates the cgroup reading columns', None
         )
-    (latest,) = conn.execute(
-        f'SELECT MAX(completed_at) FROM invocations WHERE {_CAPTURE} IS NOT NULL'
-    ).fetchone()
-    cursor = conn.cursor()
-    cursor.row_factory = sqlite3.Row
-    window = cursor.execute(_ATTEMPTS_SQL, (bound,)).fetchall()
     placed = [row for row in window if row[_CAPTURE] is not None]
     unplaced = len(window) - len(placed)
     if latest is None:
@@ -294,21 +346,31 @@ def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -
     return _produced(latest, readings, skipped=skipped, unplaced=unplaced)
 
 
+def _guarded(
+    read: Callable[[sqlite3.Connection, frozenset[str], datetime], SourceRead[CostKey]],
+    conn: sqlite3.Connection, tables: frozenset[str], since: datetime,
+) -> SourceRead[CostKey]:
+    """*read* of one source, or that source unreadable when sqlite fails it."""
+    try:
+        return read(conn, tables, since)
+    except sqlite3.Error as exc:
+        return SourceRead(SourceState.UNREADABLE, _error_detail(exc), None)
+
+
 def _read_root(root: Path, since: datetime) -> RootCosts:
     path = runs_db(root)
     if not path.is_file():
         return RootCosts(root, path, RootStatus.MISSING, None)
-    bound = since.astimezone(UTC).isoformat()
     try:
-        conn = _read_only(path)
+        conn = connect_readonly(path)
         try:
             tables = _tables(conn)
-            verify = _read_verify(conn, tables, bound)
-            agents = _read_agents(conn, tables, bound)
+            verify = _guarded(_read_verify, conn, tables, since)
+            agents = _guarded(_read_agents, conn, tables, since)
         finally:
             conn.close()
     except sqlite3.Error as exc:
-        return RootCosts(root, path, RootStatus.UNREADABLE, f'{type(exc).__name__}: {exc}')
+        return RootCosts(root, path, RootStatus.UNREADABLE, _error_detail(exc))
     return RootCosts(root, path, RootStatus.READ, None, verify, agents)
 
 

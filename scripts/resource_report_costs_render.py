@@ -26,6 +26,8 @@ from resource_report_holds_render import format_utc
 
 __all__ = ['render_text', 'report_json']
 
+_NO_PRODUCER_TEXT = 'no producer has written here'
+
 
 def _root_line(root: RootCosts) -> str:
     if root.status is RootStatus.MISSING:
@@ -113,7 +115,9 @@ def _table(key_fields: Sequence[str], rows: Sequence[CostRow[CostKey]]) -> list[
 def _source_lines(label: str, source: SourceRead[CostKey], since: datetime) -> list[str]:
     notes = f'{_skipped_note(source)}{_unplaced_note(source)}'
     if source.state is SourceState.NO_PRODUCER:
-        return [f'  {label}: no producer has written here ({source.detail}){notes}']
+        return [f'  {label}: {_NO_PRODUCER_TEXT} ({source.detail}){notes}']
+    if source.state is SourceState.UNREADABLE:
+        return [f'  {label}: unreadable ({source.detail})']
     if source.state is SourceState.QUIET:
         latest = _time_text(source.latest)
         return [f'  {label}: nothing written since {format_utc(since)}; the latest was {latest}{notes}']

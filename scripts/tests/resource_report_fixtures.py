@@ -13,6 +13,8 @@ A verify run is written by the dispatcher's own producer,
 ``EventStore`` stamps each row with the wall clock, so a window test takes
 ``datetime.now(UTC)`` between two writes and passes it as ``--since``; it never
 asserts on the wall-clock time itself.
+
+``holds_argv`` and ``costs_argv`` build each subcommand's command line.
 """
 from __future__ import annotations
 
@@ -67,6 +69,20 @@ def memory_hold(
         'task_id': task_id,
         'data': {'metric': arm, 'in_flight': 30, 'floor': 3, 'sample': asdict(sample)},
     }
+
+
+def _root_args(roots: Iterable[Path]) -> tuple[str, ...]:
+    return tuple(arg for root in roots for arg in ('--project-root', str(root)))
+
+
+def holds_argv(store: Path, *roots: Path, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """``holds`` over *roots* against the samples *store*, then *extra*."""
+    return ('holds', *_root_args(roots), '--samples-db', str(store), *extra)
+
+
+def costs_argv(*roots: Path, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """``costs`` over *roots*, then *extra*."""
+    return ('costs', *_root_args(roots), *extra)
 
 
 def project_root(tmp_path: Path, name: str) -> Path:
