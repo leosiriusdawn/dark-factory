@@ -42,14 +42,17 @@ from typing import Any, TypeGuard
 from urllib.parse import quote
 
 from orchestrator import (
-    session_reaper,
-    session_records,
     session_registry,
     spawn_effort,
     spawn_t3_provider,
     t3_mcp_client,
 )
 from orchestrator.session_ownership_probes import ProcessTree
+
+# session_registry's import puts this checkout's shared/src on sys.path for the bare shell.
+# isort: split
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 MESSAGE_CHAR_LIMIT = 120_000
 PAGE_LIMIT = 100

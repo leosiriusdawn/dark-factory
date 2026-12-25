@@ -21,12 +21,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
+from _iteration_log_fixtures import disk_lines
 from _review_merge_repo import commit_on_main
 from _verify_artifact_fixtures import registry_config
 
 from orchestrator.agents.briefing import VerifyAttemptContext
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import InterIterationRebase, StaleBaseReverify, TaskArtifacts
 from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -38,6 +39,11 @@ from orchestrator.workflow import (
     TaskWorkflow,
     WorkflowOutcome,
 )
+
+
+def _rebase_labels(artifacts: TaskArtifacts) -> list[str]:
+    entries, _ = artifacts.read_iteration_entries()
+    return [e.event_label for e in entries if isinstance(e, InterIterationRebase)]
 
 pytestmark = pytest.mark.medium
 
@@ -163,15 +169,13 @@ class TestInterIterationRebaseEventLabel:
         )
 
         assert result is not None, 'Rebase should have happened (main advanced).'
-        entries, _ = artifacts.read_iteration_log()
-        rebase_entries = [e for e in entries if e.get('event') == 'verify_phase_rebase']
-        assert len(rebase_entries) == 1, (
-            f'Expected 1 verify_phase_rebase log entry, got {len(rebase_entries)}: {entries}'
-        )
-        # Default label preserved when not specified.
-        assert not any(e.get('event') == 'rebase' for e in entries), (
-            'No legacy "rebase"-labelled entry should be present.'
-        )
+        # Exactly one rebase entry, labelled verify_phase_rebase (no
+        # "rebase"-labelled one), written as a tagged non-work line.
+        assert _rebase_labels(artifacts) == ['verify_phase_rebase']
+        [line] = disk_lines(artifacts, 'inter_iteration_rebase')
+        assert line['event_label'] == 'verify_phase_rebase'
+        assert line['is_work'] is False
+        assert line['source'] == 'orchestrator'
 
     async def test_default_event_label_is_rebase(
         self, config, git_ops, task_assignment, tmp_path,
@@ -190,11 +194,10 @@ class TestInterIterationRebaseEventLabel:
         result = await workflow._inter_iteration_rebase()  # default
 
         assert result is not None
-        entries, _ = artifacts.read_iteration_log()
-        labels = [e.get('event') for e in entries]
-        assert 'rebase' in labels and 'verify_phase_rebase' not in labels, (
-            f'Default call must use "rebase"; entries: {entries}'
-        )
+        assert _rebase_labels(artifacts) == ['rebase'], 'Default call must use "rebase"'
+        [line] = disk_lines(artifacts, 'inter_iteration_rebase')
+        assert line['event_label'] == 'rebase'
+        assert line['is_work'] is False
 
     async def test_rebase_on_clean_tree_does_not_create_empty_commit(
         self, config, git_ops, task_assignment, tmp_path,
@@ -313,12 +316,8 @@ class TestVerifyPhaseRebaseInLoop:
 
         outcome = await workflow._verify_debugfix_loop()
         assert outcome == WorkflowOutcome.DONE
-        entries, _ = artifacts.read_iteration_log()
-        assert not any(
-            e.get('event') == 'verify_phase_rebase' for e in entries
-        ), (
-            f'No rebase log entry should be written when main is unchanged; '
-            f'entries: {entries}'
+        assert _rebase_labels(artifacts) == [], (
+            'No rebase log entry should be written when main is unchanged'
         )
 
     async def test_rebase_failure_does_not_block_verify_continues(
@@ -454,7 +453,8 @@ class _MainAdvancingVerify:
 class _LoopRun:
     outcome: WorkflowOutcome
     original_base: str
-    stale_base_entries: list[dict]
+    stale_base_entries: list[StaleBaseReverify]
+    stale_base_lines: list[dict]
     debugger_contexts: list[VerifyAttemptContext]
 
 
@@ -477,11 +477,12 @@ class TestStaleBaseReverify:
         for dispatch in invoke.await_args_list:
             _role, build_prompt, *_ = dispatch.args
             await build_prompt()
-        entries, _ = artifacts.read_iteration_log()
+        entries, _ = artifacts.read_iteration_entries()
         return _LoopRun(
             outcome=outcome,
             original_base=wt_info.base_commit,
-            stale_base_entries=[e for e in entries if e.get('event') == 'stale_base_reverify'],
+            stale_base_entries=[e for e in entries if isinstance(e, StaleBaseReverify)],
+            stale_base_lines=disk_lines(artifacts, 'stale_base_reverify'),
             debugger_contexts=[
                 call.kwargs['attempt_context'] for call in debugger_prompt.await_args_list
             ],
@@ -504,9 +505,14 @@ class TestStaleBaseReverify:
         assert run.debugger_contexts == []
         assert len(run.stale_base_entries) == 1
         entry = run.stale_base_entries[0]
-        assert entry['old_base'] == run.original_base
-        assert entry['main'] == verify.landed[0]
-        assert entry['harness_files'] == ['pyproject.toml']
+        assert entry.old_base == run.original_base
+        assert entry.main == verify.landed[0]
+        assert entry.harness_files == ('pyproject.toml',)
+        assert entry.verify_attempt == 0, 'the first verify run is attempt 0'
+        [line] = run.stale_base_lines
+        assert line['verify_attempt'] == 0
+        assert 'iteration' not in line
+        assert line['is_work'] is False
 
     async def test_non_harness_change_on_main_reaches_the_debugger_as_staleness(
         self, config, git_ops, task_assignment, monkeypatch,
@@ -585,8 +591,8 @@ class TestStaleBaseReverify:
 
         assert run.outcome == WorkflowOutcome.DONE
         assert run.debugger_contexts == []
-        assert [entry['harness_files'] for entry in run.stale_base_entries] == [
-            ['lib/pyproject.toml'],
+        assert [entry.harness_files for entry in run.stale_base_entries] == [
+            ('lib/pyproject.toml',),
         ]
 
     async def test_failed_staleness_measurement_still_dispatches_an_unbriefed_debugger(

@@ -43,7 +43,12 @@ from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import (
+    ConflictEvidence,
+    MergeBlockCategory,
+    StaleCandidate,
+    conflict_event_payload,
+)
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -60,7 +65,9 @@ from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
     from orchestrator.merge_lane.lane_assignment import LaneAssignment
+    from orchestrator.merge_test_schedule.record import ScheduledDispatch
     from orchestrator.verify_runner import HostLease
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -148,7 +155,7 @@ class _InFlightEntry:
 
     γ1 extended fields (all have defaults — existing callers unaffected):
     - ``branch`` / ``snapshot_tip`` / ``generation`` / ``verifying``:
-      substrate for the PRD §7.2 multi-waiter coalescing model.
+      substrate for the PRD §7.2 multi-waiter model of deduplicated submissions.
     - ``waiters``: ordered list of :class:`WaiterRecord` objects; the
       dispatcher is seeded as waiter #1 by :meth:`InFlightMergeRegistry.acquire`.
     - ``primary_future``: the future owned by the dispatcher (waiter #1).
@@ -162,6 +169,8 @@ class _InFlightEntry:
     """Stable identity of the dispatched MergeRequest (e.g. 'mr-a1b2c3d4').
     Set at acquire time from the MergeRequest.request_id; None for legacy
     callers that don't pass a request_id (back-compat)."""
+    source: str = 'mcp'
+    """The dispatcher's origin as acquire() recorded it, kept after the dispatcher detaches."""
     # ── γ1 multi-waiter substrate ─────────────────────────────────────────
     branch: str | None = None
     """Branch name (e.g. '591'), set at acquire time."""
@@ -180,8 +189,8 @@ class _InFlightEntry:
     primary_future: asyncio.Future | None = field(default=None, repr=False)
     """The dispatcher's future (waiter #1).  Resolved by the worker;
     its done-callbacks fan the terminal outcome out to all attached waiters."""
-    coalesced_request_ids: list[str] = field(default_factory=list)
-    """request_ids coalesced onto this entry at the merge_request door.  They
+    deduplicated_request_ids: list[str] = field(default_factory=list)
+    """request_ids deduplicated onto this entry at the merge_request door.  They
     are not waiters: no future mirror, no detach."""
     released_waiter_ids: tuple[str, ...] = ()
     """request_ids of the waiters :meth:`release_waiters` cancelled and dropped."""
@@ -207,13 +216,13 @@ class _InFlightEntry:
         """Every other request whose outcome is this entry's primary's outcome.
 
         The current waiters (so a detached one has already dropped out), the
-        released waiters, then the door-coalesced ids, de-duplicated in order,
+        released waiters, then the door-deduplicated ids, de-duplicated in order,
         without the entry's own request_id.
         """
         candidates = [
             *(w.request_id for w in self.waiters),
             *self.released_waiter_ids,
-            *self.coalesced_request_ids,
+            *self.deduplicated_request_ids,
         ]
         return tuple(
             rid for rid in dict.fromkeys(candidates) if rid and rid != self.request_id
@@ -222,7 +231,7 @@ class _InFlightEntry:
 
 _INFLIGHT_MERGE_ETA_ESTIMATE_SECS: int = 600
 """Coarse estimate (seconds) for how long a full post-merge verify takes.
-Used ONLY to compute a best-effort ETA for coalesced callers.  NOT a
+Used ONLY to compute a best-effort ETA for deduplicated callers.  NOT a
 guaranteed bound — cold npm+cargo builds vary widely.  Tests must NOT
 assert a specific numeric value for ETA."""
 
@@ -256,6 +265,11 @@ class TerminalOutcomeRecord:
     """Mirrors :attr:`MergeOutcome.vouched_by` into the row."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
+    stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
+    row of a red ruled stale names both tips."""
+    conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
 
     @classmethod
     def of_outcome(
@@ -283,12 +297,19 @@ class TerminalOutcomeRecord:
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
+            stale_candidate=outcome.stale_candidate,
+            conflict_evidence=outcome.conflict_evidence,
         )
 
     def merge_finalized_data(
         self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
     ) -> dict[str, Any]:
-        """The ``merge_finalized`` payload: the one serializer of this record."""
+        """The ``merge_finalized`` payload: the one serializer of this record.
+
+        A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
+        (:meth:`StaleCandidate.to_event_payload`); every other row is unchanged.
+        """
+        stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
             'request_id': self.request_id,
             'branch': self.branch,
@@ -303,6 +324,8 @@ class TerminalOutcomeRecord:
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
+            **stale,
+            **conflict_event_payload(self.conflict_evidence),
         }
 
 
@@ -365,7 +388,7 @@ class InFlightMergeRegistry:
         """Atomic check-and-set: claim *branch* for *task_id*.
 
         Returns True if the slot was free and has been claimed; False if
-        *branch* was already in-flight (caller should coalesce).
+        *branch* was already in-flight (caller should dedupe onto it).
 
         On success, registers a ``done_callback`` on *future* so that
         ``_release_if_current(branch, entry)`` fires automatically on every
@@ -397,6 +420,7 @@ class InFlightMergeRegistry:
             task_id=task_id,
             enqueued_monotonic=time.monotonic(),
             request_id=request_id,
+            source=source,
             branch=branch,
             snapshot_tip=snapshot_tip,
             generation=1,
@@ -444,15 +468,15 @@ class InFlightMergeRegistry:
             return None
         return entry
 
-    def record_coalesced(self, branch: str, request_id: str) -> bool:
-        """Note *request_id* as coalesced onto the live entry for *branch*.
+    def record_deduplicated(self, branch: str, request_id: str) -> bool:
+        """Note *request_id* as deduplicated onto the live entry for *branch*.
 
         Returns False, and records nothing, when *branch* is free.
         """
         entry = self._slots.get(branch)
         if entry is None:
             return False
-        entry.coalesced_request_ids.append(request_id)
+        entry.deduplicated_request_ids.append(request_id)
         return True
 
     def eta_seconds(self, branch: str) -> int | None:
@@ -586,7 +610,7 @@ class InFlightMergeRegistry:
         :meth:`acquire` is the normal release path; this method is the
         explicit fallback used by the slot-leak guards in
         :func:`register_and_enqueue_merge_request` and
-        :func:`coalesce_or_enqueue_merge_request`.
+        :func:`dedupe_merge_request`.
 
         *detach_waiters* (keyword-only, default False):
         When True, every still-pending waiter future (including the primary,
@@ -599,7 +623,7 @@ class InFlightMergeRegistry:
         terminal resolution path**: the acquire-time done-callback
         (``_release`` alias) fires BEFORE the attach() ``_mirror``
         callbacks; cancelling waiters here would make ``_mirror`` see them
-        as already-done and skip delivery — regressing coalesced waiters
+        as already-done and skip delivery — regressing deduplicated waiters
         from receiving the real outcome to being cancelled instead.
         """
         entry = self._slots.pop(branch, None)
@@ -618,13 +642,13 @@ class InFlightMergeRegistry:
         **Why identity matters.**  ``Future.cancel()`` / ``Future.set_result()``
         schedule done-callbacks via ``loop.call_soon``, so they run on a LATER
         event-loop turn — not synchronously.  The stale-reap path in
-        :func:`coalesce_or_enqueue_merge_request` calls
+        :func:`dedupe_merge_request` calls
         ``release(branch, detach_waiters=True)``, which cancels the stale
         primary future and immediately re-acquires the slot for the same branch
         with a fresh request.  A branch-keyed ``_release(branch)`` would then
         pop the FRESH entry on the next loop turn, leaving the branch with no
         registry slot for the rest of the freshly-dispatched merge — so a
-        concurrent :func:`merge_request` would not coalesce and would
+        concurrent :func:`merge_request` would not dedupe and would
         double-dispatch, the exact failure the registry exists to prevent.
 
         The identity guard makes the late callback a no-op once the slot has
@@ -696,12 +720,12 @@ class IntakeHold(Protocol):
 
 @dataclass
 class MergeDispatchResult:
-    """Structured return value from :func:`coalesce_or_enqueue_merge_request`.
+    """Structured return value from :func:`dedupe_merge_request`.
 
     Attributes:
         dispatched: True when the request was enqueued (new work item added).
         in_flight: True when a merge for *branch* was already in-flight and
-            the caller was coalesced rather than enqueued.
+            the caller was deduplicated rather than enqueued.
         branch: The bare branch name (e.g. ``"591"``).
         inflight_task_id: task_id of the existing in-flight merger, or None
             when dispatched=True.
@@ -720,7 +744,7 @@ class MergeDispatchResult:
     source: str | None = None
     inflight_request_id: str | None = None
     """request_id of the already-in-flight MergeRequest for *branch* (D8).
-    Set on coalesce from the _InFlightEntry's stored request_id; None when
+    Set on dedupe from the _InFlightEntry's stored request_id; None when
     dispatched=True or the entry predates request_id tracking."""
 
     rejected: bool = False
@@ -728,7 +752,7 @@ class MergeDispatchResult:
     submitted for *branch* while its EARLIER SHA is already in verify
     (PRD §5 D3).  The live in-flight entry is left undisturbed.  Mutually
     exclusive with ``dispatched``/``in_flight`` — a rejected result is neither
-    enqueued nor coalesced."""
+    enqueued nor deduplicated."""
     reject_code: str | None = None
     """Machine-readable reject code (e.g. ``'duplicate_in_verify'``) when
     ``rejected=True``; None otherwise.  Surfaced as ``code`` in the
@@ -743,7 +767,7 @@ class MergeDispatchResult:
     merge_hold: MergeHold | None = None
     """What the intake hold took for a dispatched request's task (task 10214);
     None when no hold was given, it took nothing, or the request was
-    coalesced or rejected."""
+    deduplicated or rejected."""
 
 
 class MergeCancelRefusal(StrEnum):
@@ -1333,6 +1357,11 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    stale_candidate: StaleCandidate | None = None
+    """The tip a red verify merged and the tip its branch has moved to since,
+    set only on a ``blocked`` red whose branch has moved past the verified tip
+    (task 3962). The workflow re-verifies at the new tip instead of
+    escalating."""
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""
@@ -1746,8 +1775,10 @@ class InflightStatus(StrEnum):
     PREDISPATCH members, or DROPPED / REQUEUED once a verify has vacated the
     entry (see :attr:`InflightEntry.vacated`), or VERIFIED_PENDING_LANDING,
     which the verify stamps on its own entry when its lease is released at
-    the verdict (task 8526); ``InflightVerifyResult.status`` carries only the
-    first three (DROPPED / REQUEUED / RUNNER_UNAVAILABLE).
+    the verdict (task 8526); ``InflightVerifyResult.status`` carries only
+    DROPPED / REQUEUED / RUNNER_UNAVAILABLE / MAIN_RED_RELEASE. MAIN_RED_RELEASE
+    (task 12439) is a red every failing check of which fails on main: the owner
+    is re-queued unblamed, and finalize disposes of it as REQUEUED.
     Members are ``str`` instances (mirrors ``event_store.EventType`` /
     ``verify_runner.DriftVerdict``), so every existing ``==`` / ``in``
     comparison against the raw sentinel strings keeps working unchanged.
@@ -1755,6 +1786,7 @@ class InflightStatus(StrEnum):
 
     DROPPED = 'DROPPED'
     REQUEUED = 'REQUEUED'
+    MAIN_RED_RELEASE = 'MAIN_RED_RELEASE'
     RUNNER_UNAVAILABLE = 'RUNNER_UNAVAILABLE'
     ABANDONED_PREDISPATCH = 'ABANDONED_PREDISPATCH'
     REQUEUED_PREDISPATCH = 'REQUEUED_PREDISPATCH'
@@ -1981,6 +2013,11 @@ class LandingCandidate:
     adopted the entry (task 10995); ``None`` when there is no chain.
     ``typecheck_coverage`` is the passed type gate this landing may rest on,
     which decides its post-landing type-check (task 10998).
+    ``schedule_dispatch`` is the rotating merge test schedule's plan of the
+    verdict this landing rests on, which records the landing as one move of
+    main (task 12427); ``None`` in mode off and when no verdict carried one.
+    ``known_red`` is the verdict's known-red facts, which the landing clears the
+    book by (task 12439); ``None`` outside merge_known_red.mode on.
     """
 
     item: RealMergeItem
@@ -1993,6 +2030,8 @@ class LandingCandidate:
     own_verify_passed: bool = False
     chain_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
+    schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
         if self.item.base_sha != self.cursor.expected_main:
@@ -2313,12 +2352,13 @@ class InflightEntry:
 
     @property
     def in_verify_frontier(self) -> bool:
-        """True while finalize has a verify or a gate re-verify to wait on.
+        """True while finalize still has a verdict to act on for the entry.
 
-        An entry adopted on a vouch has no verify task, yet stays in the
-        frontier while its gate runs (task 6155).  A passthrough has neither.
+        Its own verify's, a gate re-verify's, or the vouch of a containing verify
+        that adopted it, even once the adoption cancelled its own verify and
+        left verify_task None (tasks 6155, 13903).  A passthrough has none.
         """
-        return self.pending_task is not None
+        return self.pending_task is not None or self.lands_on_vouch
 
     @property
     def vacated(self) -> bool:
@@ -2575,29 +2615,54 @@ BenchKind = RunnerUnavailableKind | Literal['power']
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
 # but could not run the dispatcher's gate, and come back when ensure-gate passes;
 # 'power' hosts come back once their battery recharges (task 9050).
-QuarantineClass = Literal['ru', 'skew', 'power']
+# 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
+QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
 
-# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, or never.
-EscalationTiming = Literal['immediate', 'ladder', 'never']
+# When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, never,
+# or 'timed': only once the bench has lasted its after_secs (> 0).  A benched host
+# takes no dispatch, so a streak says nothing about it (task 7038, the 'disk' class).
+EscalationTiming = Literal['immediate', 'ladder', 'never', 'timed']
 
 
 def quarantine_class(kind: BenchKind) -> QuarantineClass:
     """The quarantine class of a bench *kind* (design D6)."""
     if kind == 'power':
         return 'power'
+    if kind == 'host_disk_pressure':
+        return 'disk'
     return 'ru' if kind == 'transport' else 'skew'
+
+
+def replaces_bench(kind: BenchKind, current: BenchKind) -> bool:
+    """Whether a bench of *kind* replaces an open episode's *current* kind: design D6's no-downgrade rule.
+
+    A 'transport' bench replaces only an 'ru'-class entry (it refreshes the
+    reason).  A 'host_disk_pressure' bench replaces anything but a 'skew'-class
+    entry: a skew host cannot run the gate the disk probe needs.  Every other
+    kind replaces, which is how a power refusal turns a skew entry whose probe
+    passed into 'power'.
+    """
+    if kind == 'transport':
+        return quarantine_class(current) == 'ru'
+    if kind == 'host_disk_pressure':
+        return quarantine_class(current) != 'skew'
+    return True
 
 
 def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
     """When a bench of *kind* files its L1 (design D6).
 
     A power bench never does: the host is healthy and recovers on its own.
-    A wire-shape skew is filed at once.  So is a sticky bench: it can no
-    longer clear itself, so the ladder's wait would buy nothing.
+    A sticky bench, skew or disk, is filed at once: it can no longer clear
+    itself, so any wait would buy nothing.  So is a wire-shape skew.  Any
+    other disk bench is 'timed': filed once the host has stayed below its
+    floor for the low-disk knob, since a benched host's streak no longer moves.
     """
     if kind == 'power':
         return 'never'
-    return 'immediate' if sticky or kind == 'wire_shape' else 'ladder'
+    if sticky or kind == 'wire_shape':
+        return 'immediate'
+    return 'timed' if kind == 'host_disk_pressure' else 'ladder'
 
 
 class RecoveryEvidence(StrEnum):
@@ -2611,6 +2676,7 @@ class RecoveryEvidence(StrEnum):
     ENSURE_GATE = 'ensure_gate'
     OPERATOR_CLEAR = 'operator_clear'
     BATTERY_RECOVERED = 'battery_recovered'
+    HOST_DISK_PROBE = 'host_disk_probe'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2628,6 +2694,8 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
     RecoveryEvidence.BATTERY_RECOVERED:
         'the host was reached and its battery read at the readmit level, '
         'or charging at the floor or above, or could not be read (fail-open)',
+    RecoveryEvidence.HOST_DISK_PROBE:
+        'the host reported at least its disk floor free (`orchestrator host-disk` through the gate)',
 })
 
 
@@ -2645,14 +2713,18 @@ class _HostUnavailability:
     reason              : why the host is out: str(exc) from the RunnerUnavailable
                           that set ``kind``, or a 'power' bench's latest battery
                           reading (or, once its read cannot reach it, since
-                          when it is unreachable).
+                          when it is unreachable; a 'disk' bench's reprobe
+                          says the same, and then its latest reading).
     kind                : what benched the host; a 'skew'- or 'power'-class kind
                           is never downgraded to 'transport' within the episode.
     identity            : both gate identities, when a handshake mismatched.
     sticky              : no automatic readmit until an operator clear or a
-                          restart (the second skew bench of one host and sha).
-    unreached_since     : when a 'power' bench's battery read first failed to
-                          reach the host, until a read reaches it again.
+                          restart (the second skew bench of one host and sha,
+                          or a disk bench after a floor-0 disk readmission on
+                          that sha).
+    unreached_since     : when a 'power' bench's battery read, or a 'disk'
+                          bench's reprobe, first failed to reach the host,
+                          until a read reaches it again.
     """
 
     streak: int
@@ -2667,18 +2739,22 @@ class _HostUnavailability:
         """THE definition of "this bench episode warrants an open alarm" (task 5290).
 
         The immediate :func:`escalation_policy`, the *after_n* streak ladder,
-        or *after_secs* of downtime when that gate is enabled (> 0); never for
-        a 'never' policy, so this is the one home of "a power bench files no
-        L1".  The bench site and every still-down reprobe sweep ask it, so a
-        resolve issued while it still holds is re-opened by the next sweep.
+        or *after_secs* of downtime when that gate is enabled (> 0); a 'timed'
+        policy uses that time arm alone; never for a 'never' policy, so this is
+        the one home of "a power bench files no L1".  The bench site and every
+        still-down reprobe sweep ask it, so a resolve issued while it still
+        holds is re-opened by the next sweep.
         """
         policy = escalation_policy(self.kind, sticky=self.sticky)
         if policy == 'never':
             return False
+        lasted = after_secs > 0 and now - self.first_unavailable_at >= after_secs
+        if policy == 'timed':
+            return lasted
         return (
             policy == 'immediate'
             or critical_filing_gate(streak=self.streak, threshold=after_n)
-            or (after_secs > 0 and now - self.first_unavailable_at >= after_secs)
+            or lasted
         )
 
     def to_wire(self, now: float) -> dict[str, Any]:
@@ -2719,6 +2795,9 @@ class InflightVerifyResult:
                   special cases (see __post_init__ for the enforced subset):
                   InflightStatus.DROPPED             — sole-waiter abandoned; merge_wt cleaned
                   InflightStatus.REQUEUED             — operator halt; req re-queued on _queue
+                  InflightStatus.MAIN_RED_RELEASE     — every failing check fails on main
+                                        (merge_lane/known_red_arm.py::Release); req re-queued
+                                        unblamed on _queue, disposed of as REQUEUED (task 12439)
                   InflightStatus.RUNNER_UNAVAILABLE — remote runner raised RunnerUnavailable;
                                         merge_wt NOT cleaned at the raise site — it is carried
                                         to _finalize_inflight, which disposes of it via
@@ -2736,22 +2815,30 @@ class InflightVerifyResult:
     typecheck_coverage: the passed verify's type gate, on the commit it
                   verified (the tip on a chain), when its runner reported the
                   tree; ``None`` otherwise (task 10998).
+    schedule_dispatch: the rotating merge test schedule's plan of the delivered
+                  verdict, which its landing records as one move (task 12427);
+                  ``None`` in mode off or when no verdict was delivered.
+    known_red   : a passed verdict's known-red facts (merge_lane/known_red_pass.py::KnownRedVerdict),
+                  re-read before its advance and cleared by at its landing (task 12439);
+                  ``None`` outside merge_known_red.mode on.
     """
 
     outcome: MergeOutcome | None
     merge_wt: Path | None
     warm_results: dict[str, str] = dataclasses.field(default_factory=dict)
-    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE
+    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE | MAIN_RED_RELEASE
     reason: str | None = None  # str(RunnerUnavailable exc) when status=RUNNER_UNAVAILABLE
     spec_warm: bool = False   # True when merge_wt is a warm _spec- lane (not an ephemeral wt)
     kind: RunnerUnavailableKind = 'transport'
     identity: GateIdentityPair | None = None
     tip_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
+    schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
-        """Enforce status is restricted to the 3 verify-result sentinels (task
-        1990 review parity with SpeculativeItem / InflightEntry).
+        """Enforce status is restricted to the 4 verify-result sentinels (task
+        1990 review parity with SpeculativeItem / InflightEntry; MAIN_RED_RELEASE, task 12439).
 
         InflightVerifyResult is a verify-outcome message; ABANDONED_PREDISPATCH
         and REQUEUED_PREDISPATCH are InflightEntry-only predispatch sentinels
@@ -2763,11 +2850,12 @@ class InflightVerifyResult:
             InflightStatus.DROPPED,
             InflightStatus.REQUEUED,
             InflightStatus.RUNNER_UNAVAILABLE,
+            InflightStatus.MAIN_RED_RELEASE,
         ):
             raise ValueError(
                 'InflightVerifyResult.status must be one of None, '
-                'InflightStatus.DROPPED, InflightStatus.REQUEUED, or '
-                'InflightStatus.RUNNER_UNAVAILABLE (ABANDONED_PREDISPATCH / '
+                'InflightStatus.DROPPED, InflightStatus.REQUEUED, '
+                'InflightStatus.RUNNER_UNAVAILABLE, or InflightStatus.MAIN_RED_RELEASE (ABANDONED_PREDISPATCH / '
                 f'REQUEUED_PREDISPATCH are InflightEntry-only); got {self.status!r}',
             )
 

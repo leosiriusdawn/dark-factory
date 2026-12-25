@@ -20,7 +20,8 @@ the task end, or learn that it would not, within a known time (task 6660). A
 single ``cancel()`` followed by an unbounded ``await`` hangs forever on a task
 that survives one cancel. :func:`cancel_all_within` bounds the wait for many
 tasks at once, returning the ones still running for the caller to dispose of
-(task 7247).
+(task 7247), and :func:`cancel_all_within_rounds` also reports which of them
+needed the second cancel, so a caller can log the wedge (task 5817).
 
 :func:`gather_unwound` is ``asyncio.gather`` for children that own
 subprocesses: an exception, an outer cancel included, propagates only once
@@ -37,12 +38,20 @@ Consumers import via the fully-qualified path
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import TypeVar
 
 __all__ = [
-    'abandon_task', 'await_all_through_cancels', 'cancel_all_within', 'cancel_bounded', 'gather_unwound', 'track_task',
+    'CancelRounds',
+    'abandon_task',
+    'await_all_through_cancels',
+    'cancel_all_within',
+    'cancel_all_within_rounds',
+    'cancel_bounded',
+    'gather_unwound',
+    'track_task',
 ]
 
 logger = logging.getLogger(__name__)
@@ -127,10 +136,40 @@ async def cancel_bounded(
     Never raises the task's own exception; it is consumed, as
     :func:`track_task` consumes it.
     """
-    if not await _cancel_twice({task}, first_window_secs=grace_secs, second_window_secs=grace_secs):
+    rounds = await _cancel_twice({task}, first_window_secs=grace_secs, second_window_secs=grace_secs)
+    if not rounds.still_running:
         return True
     track_task(task, *registries)
     return False
+
+
+@dataclasses.dataclass(frozen=True)
+class CancelRounds:
+    """What each round of :func:`_cancel_twice` left running."""
+
+    recancelled: frozenset[asyncio.Task]
+    """The tasks the first cancel left running, which were cancelled again."""
+    still_running: frozenset[asyncio.Task]
+    """The tasks the second cancel left running too; always a subset of :attr:`recancelled`."""
+
+    def __post_init__(self) -> None:
+        if not self.still_running <= self.recancelled:
+            raise ValueError(
+                f'CancelRounds: still_running {_task_names(self.still_running)} is not a subset of '
+                f'recancelled {_task_names(self.recancelled)}: a task the second cancel left '
+                'running was necessarily cancelled twice',
+            )
+
+    def __or__(self, other: CancelRounds) -> CancelRounds:
+        """One report for tasks drained side by side: each round's tasks, from both."""
+        return CancelRounds(
+            recancelled=self.recancelled | other.recancelled,
+            still_running=self.still_running | other.still_running,
+        )
+
+
+def _task_names(tasks: Collection[asyncio.Task]) -> list[str]:
+    return sorted(task.get_name() for task in tasks)
 
 
 async def cancel_all_within(
@@ -140,15 +179,30 @@ async def cancel_all_within(
 ) -> set[asyncio.Task]:
     """Cancel every task and wait at most *timeout_secs* in all; return those still running.
 
+    The cancel policy and the budget split are
+    :func:`cancel_all_within_rounds`'s. The returned tasks are neither
+    cancelled again nor awaited: the caller decides what becomes of them, for
+    example :func:`track_task`. The exceptions of the tasks that ended are
+    consumed.
+    """
+    return set((await cancel_all_within_rounds(tasks, timeout_secs=timeout_secs)).still_running)
+
+
+async def cancel_all_within_rounds(
+    tasks: Collection[asyncio.Task],
+    *,
+    timeout_secs: float,
+) -> CancelRounds:
+    """:func:`cancel_all_within`, also reporting which tasks needed the second cancel, so a caller can log a wedge.
+
     The cancel policy is :func:`_cancel_twice`'s. The first window is two
     thirds of *timeout_secs* and the second the remaining third: the second
     cancel is the fallback for a task that absorbed the first, so it should not
     cut short a task still honestly unwinding from the first, for instance
     still killing its subprocess. Unlike ``wait_for(gather(...))``, a task that
-    survives both cancels cannot extend the wait. The returned tasks are
-    neither cancelled again nor awaited: the caller decides what becomes of
-    them, for example :func:`track_task`. The exceptions of the tasks that
-    ended are consumed.
+    survives both cancels cannot extend the wait. The tasks still running are
+    neither cancelled again nor awaited. The exceptions of the tasks that
+    ended are consumed, and none is raised.
     """
     first_window_secs = timeout_secs * 2 / 3
     return await _cancel_twice(
@@ -158,7 +212,7 @@ async def cancel_all_within(
 
 async def _cancel_twice(
     tasks: Collection[asyncio.Task], *, first_window_secs: float, second_window_secs: float,
-) -> set[asyncio.Task]:
+) -> CancelRounds:
     """Cancel *tasks* and wait *first_window_secs*; cancel those still running and wait *second_window_secs*.
 
     A task can survive one ``cancel()``: an inner ``except CancelledError``
@@ -166,19 +220,25 @@ async def _cancel_twice(
     spawning a child and connecting its pipes. The second cancel ends it,
     except for a task awaiting :func:`gather_unwound`, which deliberately does
     not end until its children have unwound and so may come back as still
-    running. The tasks that outlive both windows are returned; the exceptions
-    of those that ended are consumed.
+    running. What each round left running is returned; the exceptions of the
+    tasks that ended are consumed. A task already done on entry is never
+    reported.
     """
-    pending = set(tasks)
-    for window_secs in (first_window_secs, second_window_secs):
-        if not pending:
-            break
-        for task in pending:
-            task.cancel()
-        done, pending = await asyncio.wait(pending, timeout=window_secs)
-        for task in done:
-            if not task.cancelled():
-                task.exception()
+    after_first = await _cancel_and_wait(set(tasks), first_window_secs)
+    still_running = await _cancel_and_wait(after_first, second_window_secs)
+    return CancelRounds(recancelled=frozenset(after_first), still_running=frozenset(still_running))
+
+
+async def _cancel_and_wait(tasks: set[asyncio.Task], window_secs: float) -> set[asyncio.Task]:
+    """Cancel *tasks*, wait at most *window_secs*, consume the ended ones' exceptions; return those still running."""
+    if not tasks:
+        return set()
+    for task in tasks:
+        task.cancel()
+    done, pending = await asyncio.wait(tasks, timeout=window_secs)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
     return pending
 
 

@@ -47,6 +47,7 @@ from orchestrator.evals.results import ResultStore
 from orchestrator.evals.shadow_architect_runner import ArchitectShadowRunner
 from orchestrator.evals.shadow_budget_pricing import budget_spend_pricer
 from orchestrator.evals.shadow_cell import ShapeNotWired
+from orchestrator.evals.shadow_chatgpt_login import process_chatgpt_login
 from orchestrator.evals.shadow_isolation import shadow_isolation_available
 from orchestrator.evals.shadow_runner import (
     ConsequenceShadowRunner,
@@ -273,6 +274,7 @@ def build_shadow_coordinator(
         read_task=scheduler.read_task,
         read_production_plan=production_plan_reader(git_ops),
         budget_spend=budget_spend_pricer(config, os.environ),
+        chatgpt_login=process_chatgpt_login,
         steward=None if steward is None else steward.deps,
     )
     try:

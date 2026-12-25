@@ -2543,9 +2543,9 @@ class TestTaskStatusConfig:
     """Task 2175 (rho1b): ``task_status.enforce_transitions`` — RED-TIER, restart-only.
 
     Log-mode (default, ``enforce_transitions=False``): an illegal
-    ``(from, to, actor)`` status transition at the interceptor's
-    ``_apply_status_transition`` chokepoint emits an ``illegal_transition
-    would-reject`` warning and the write proceeds. Enforce-mode (``True``):
+    ``(from, to, actor)`` status transition at ``SqliteTaskBackend``'s status
+    writers (task 9248) emits an ``illegal_transition would-reject`` warning
+    and the write proceeds. Enforce-mode (``True``):
     the same write is rejected with a typed ``illegal_transition`` error.
     Flipped only after the Gamma soak proves the transition table clean; not
     hot-reloadable. See ``plans/task-status-authority-prd.md`` C3/D5/D6.

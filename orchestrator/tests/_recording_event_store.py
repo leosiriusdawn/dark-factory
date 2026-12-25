@@ -20,9 +20,13 @@ from orchestrator.event_store import EventStore, EventType
 class _RecordingEventStore(EventStore):
     """An EventStore capturing emit() calls in-memory; opens no sqlite file.
 
+    ``events`` holds one (event_type, {task_id, data}) pair per emit.
     ``emit`` returns a row id, and the two cross-run reads the merge lane's
     batch state rebuilds from (``fetch_newest``, ``fetch_events_after``)
     answer from the captured events, as the real store answers from its rows.
+    ``fetch_events_by_type_all_runs`` serves what was emitted too, as rows
+    with ids 1..n in emit order, so a ReviewCheckpoint can read its backlog
+    from this double.
     """
 
     def __init__(self, run_id: str = 'run-test') -> None:
@@ -56,6 +60,17 @@ class _RecordingEventStore(EventStore):
         ))
         self._stamps.append(datetime.now(UTC).isoformat())
         return len(self.events)
+
+    def fetch_events_by_type_all_runs(
+        self, event_type, *, task_id=None, after_id=0, fire_safe=True,
+    ) -> list[dict]:
+        kind = str(event_type)
+        return [
+            self._row(i) for i, (emitted, fields) in enumerate(self.events)
+            if emitted == kind
+            and (task_id is None or fields['task_id'] == task_id)
+            and i + 1 > after_id
+        ]
 
     def _row(self, index: int) -> dict:
         event_type, fields = self.events[index]

@@ -46,7 +46,17 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.role_tool_surfaces import (
+    ARCHITECT_UNGRANTED_VISIBLE,
+    DEBUGGER_UNGRANTED_VISIBLE,
+    DEEP_REVIEWER_UNGRANTED_VISIBLE,
+    IMPLEMENTER_UNGRANTED_VISIBLE,
+    MERGER_UNGRANTED_VISIBLE,
+    SIMPLE_TASK_UNGRANTED_VISIBLE,
+    STEWARD_UNGRANTED_VISIBLE,
+)
 from orchestrator.agents.sandbox_git_guidance import SANDBOX_PICK_MARKER_GUIDANCE
+from orchestrator.agents.tool_surface import RoleDenies, role_denies
 from orchestrator.defect_record_writes import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.grant_edits import CLOSE_UNCHANGED_TOOL
 from orchestrator.review_issue_contract import IssueSeverity, LocationKind
@@ -66,23 +76,11 @@ _FAMILY_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
     'verdict_tools': ('mcp__verdict-tools__',),
 }
 
-# Claude Code built-ins no dispatched role calls, denied for every role by AgentRole construction.
-# Skill and Workflow stay together: orchestrator/tests/_dispatch_argv.py::assert_uncalled_builtins_denied
-UNCALLED_BUILTIN_TOOLS: tuple[str, ...] = (
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-)
-
-
-def _with_uncalled_builtins_denied(tools: list[str]) -> list[str]:
-    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
-
-
 @dataclass
 class AgentRole:
     name: str
     system_prompt: str
     allowed_tools: list[str] = field(default_factory=list)
-    # Construction appends UNCALLED_BUILTIN_TOOLS.
     disallowed_tools: list[str] = field(default_factory=list)
     default_model: str = 'opus'
     default_budget: float = 5.0
@@ -109,6 +107,20 @@ class AgentRole:
     # whenever the paired CONTRACT changes materially, invalidating any stale
     # pinned artifact for the old contract). None when prompt_spec is None.
     prompt_harness_version: str | None = None
+    # The fused-memory/escalation tools this role's sessions see without a
+    # grant; the per-role data and its rationale live in
+    # orchestrator/src/orchestrator/agents/role_tool_surfaces.py.
+    ungranted_visible_tools: frozenset[str] = frozenset()
+
+    @property
+    def visible_tools(self) -> frozenset[str]:
+        """The grants plus the ungranted visible tools.
+
+        This is the set tool_surface treats as shown when it derives the role's
+        catalogue and situational-built-in deny. A session under
+        bypassPermissions also sees every other built-in it is not denied.
+        """
+        return frozenset(self.allowed_tools) | self.ungranted_visible_tools
 
     @property
     def mcp_grants_outside_families(self) -> tuple[str, ...]:
@@ -124,13 +136,32 @@ class AgentRole:
         )
 
     @property
+    def denies_every_tool(self) -> bool:
+        """Whether this role denies every tool: its disallowed_tools holds '*'."""
+        return '*' in self.disallowed_tools
+
+    @property
+    def declared_disallowed_tools(self) -> list[str]:
+        """The denies this role's constructor declared, without the derived surface deny."""
+        tools = self.disallowed_tools
+        return list(tools.declared) if isinstance(tools, RoleDenies) else list(tools)
+
+    @property
     def strict_mcp_scope(self) -> bool:
         """Whether this role's whole MCP surface is its declared families.
 
-        True when it declares a family, none is 'orchestrator', and it has no
-        mcp__ grant outside its declared families.
+        True when it denies every tool: such a role has no MCP surface to
+        keep, and the '*' + schema registry filter (``--tools ''``) does not
+        close MCP (shared/src/shared/claude_argv.py, the 'Pure-classifier tool
+        scoping' block). Otherwise the role's whole MCP surface is its
+        declared families, which may be none: True when no declared family is
+        'orchestrator' and it has no mcp__ grant outside its declared
+        families. A role with no family and no mcp__ grant is therefore
+        strictly scoped to zero servers.
         """
-        if not self.mcp_families or 'orchestrator' in self.mcp_families:
+        if self.denies_every_tool:
+            return True
+        if 'orchestrator' in self.mcp_families:
             return False
         return not self.mcp_grants_outside_families
 
@@ -139,8 +170,10 @@ class AgentRole:
         """Whether this role may edit files: it is not denied Edit.
 
         The read-only roles (architect, the reviewers, judge) are, and their
-        prompts tell them so.
+        prompts tell them so. A role that denies every tool edits nothing.
         """
+        if self.denies_every_tool:
+            return False
         return 'Edit' not in self.disallowed_tools
 
     @property
@@ -160,14 +193,20 @@ class AgentRole:
         sessions would be instructed (via system_prompt/allowed_tools) to
         call tools that are never actually wired in by _invoke(). The
         reverse is fine — a role may declare a family with no matching tool.
+        The check covers visible_tools, so an ungranted visible tool needs its
+        family wired too.
 
         Also guards the mcp_families Literal against drifting out of sync
         with _FAMILY_TOOL_PREFIXES: a family with no prefix-mapping entry
         would make the loop below silently skip validation for it,
         reopening this same drift class for the new family.
 
-        It then appends UNCALLED_BUILTIN_TOOLS to disallowed_tools
-        (idempotent, so dataclasses.replace never duplicates them).
+        Then, unless the role denies every tool, appends the tool-surface deny
+        (orchestrator/src/orchestrator/agents/tool_surface.py::role_denies) to
+        disallowed_tools. The result is a RoleDenies that remembers the
+        declared part, and the derivation starts from that part, so
+        dataclasses.replace re-derives the deny from the new visible set
+        instead of keeping the old one.
         """
         unknown_families = self.mcp_families - _FAMILY_TOOL_PREFIXES.keys()
         if unknown_families:
@@ -184,10 +223,10 @@ class AgentRole:
         for family, prefixes in _FAMILY_TOOL_PREFIXES.items():
             if family in self.mcp_families:
                 continue
-            offending = [t for t in self.allowed_tools if t.startswith(prefixes)]
+            offending = sorted(t for t in self.visible_tools if t.startswith(prefixes))
             if offending:
                 raise ValueError(
-                    f'AgentRole {self.name!r} allows tool(s) {offending!r} which '
+                    f'AgentRole {self.name!r} grants or sees tool(s) {offending!r} which '
                     f"require the {family!r} MCP family to be wired, but "
                     f"{family!r} is not in mcp_families={self.mcp_families!r}. "
                     'A role whose allowed_tools reference an MCP tool family '
@@ -196,11 +235,19 @@ class AgentRole:
                     'SIMPLE_TASK-fallthrough regression class, reify '
                     'esc-4943-54).'
                 )
-        self.disallowed_tools = _with_uncalled_builtins_denied(self.disallowed_tools)
+        if not self.denies_every_tool:
+            self.disallowed_tools = role_denies(
+                self.name,
+                system_prompt=self.system_prompt,
+                allowed_tools=self.allowed_tools,
+                ungranted_visible_tools=self.ungranted_visible_tools,
+                declared_denies=self.disallowed_tools,
+            )
 
 
 # --- Tools offered to analysis roles (advisory under bypassPermissions; not read-only) ---
-_ANALYSIS_TOOLS = ['Read', 'Glob', 'Grep', 'Bash(git:*)']
+# No Glob: the reviewers never call it (PRD tool-surface-slimming D2); JUDGE adds it back.
+_ANALYSIS_TOOLS = ['Read', 'Grep', 'Bash(git:*)']
 
 # --- Escalation tools available to roles that can escalate ---
 ESCALATE_INFO_TOOL = 'mcp__escalation__escalate_info'
@@ -1220,6 +1267,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
 ARCHITECT = AgentRole(
     name='architect',
+    ungranted_visible_tools=ARCHITECT_UNGRANTED_VISIBLE,
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
@@ -1281,6 +1329,7 @@ The workflow for each step is:
 
 IMPLEMENTER = AgentRole(
     name='implementer',
+    ungranted_visible_tools=IMPLEMENTER_UNGRANTED_VISIBLE,
     system_prompt=_implementer_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_GRANT_CLOSURE_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1329,6 +1378,7 @@ git add -- .
 
 DEBUGGER = AgentRole(
     name='debugger',
+    ungranted_visible_tools=DEBUGGER_UNGRANTED_VISIBLE,
     system_prompt=_debugger_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=['Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, _DEFECT_DECLARATION_TOOL_GRANT, *_PLAN_STATUS_TOOLS, *_PLAN_DEVIATION_TOOLS, *_SCOPE_REQUEST_TOOLS],
     disallowed_tools=[*_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
@@ -1693,7 +1743,9 @@ Submit your verdict by calling submit_completion_verdict(complete,
 reasoning, uncovered_plan_steps, substantive_work). Do not print the
 verdict as prose or JSON — the tool call is how your verdict is recorded.
 """,
-    allowed_tools=[*_ANALYSIS_TOOLS, *_VERDICT_TOOLS],
+    # Glob kept: this prompt says 'Use Read/Glob/Grep only' and carries the
+    # path-not-found and file-lookup guidance.
+    allowed_tools=[*_ANALYSIS_TOOLS, 'Glob', *_VERDICT_TOOLS],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE, *_NO_DEFECT_OUTCOME_WRITE],
     default_model='sonnet',
     default_budget=0.50,
@@ -1707,6 +1759,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
 
 MERGER = AgentRole(
     name='merger',
+    ungranted_visible_tools=MERGER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are a merge conflict resolver. You resolve git merge conflicts precisely and conservatively.
 """ + BASH_CAPABLE_ROLE_PREAMBLE + """
@@ -2292,6 +2345,7 @@ convert it into a task candidate and then close it:
 
 STEWARD = AgentRole(
     name='steward',
+    ungranted_visible_tools=STEWARD_UNGRANTED_VISIBLE,
     system_prompt=_steward_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Edit', 'Write', 'Bash', 'Glob', 'Grep',
@@ -2346,10 +2400,14 @@ _DEEP_REVIEW_TOOLS = [
     # any curator failures as a follow-up ticket_failure escalation.
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__update_task',
+    # Amend-before-file: the reviewer looks a finding's suggestion_hash up
+    # before every submit_task (review_checkpoint.py::ReviewCheckpoint._build_prompt).
+    'mcp__fused-memory__find_tasks_by_metadata',
 ]
 
 DEEP_REVIEWER = AgentRole(
     name='deep_reviewer',
+    ungranted_visible_tools=DEEP_REVIEWER_UNGRANTED_VISIBLE,
     system_prompt="""\
 You are an integration reviewer. Your job is to find issues that per-task reviews miss: \
 broken wiring between modules, stubbed pipelines, missing integration points, and \
@@ -2531,6 +2589,7 @@ single explore-then-plan-then-implement session.
 
 SIMPLE_TASK = AgentRole(
     name='simple_task',
+    ungranted_visible_tools=SIMPLE_TASK_UNGRANTED_VISIBLE,
     system_prompt=_simple_task_system_prompt(DEFECT_TEST_RULE),
     allowed_tools=[
         'Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash',

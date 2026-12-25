@@ -35,17 +35,15 @@ tasks:
       expect: present
   - name: deferral-submodel-registered
     binding: capability→producer — α registers the stored record under metadata key
-      `deferral` with register_metadata_submodel(…, cardinality='dict'), following
-      shared/src/shared/deploy_state.py and shared/src/shared/capability_manifest.py.
-      The registry API is shared/src/shared/task_metadata.py::register_metadata_submodel.
-      The pattern accepts both the one-line call and the wrapped call whose key sits
-      on the next line.
+      `deferral` as a dict slice. The registry is now the static SLICES table in
+      shared/src/shared/task_metadata.py, which lists `SliceSpec('deferral',
+      DeferralRecord, 'dict')`.
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: register_metadata_submodel\([[:space:]]*(['"]deferral['"]|$)
+      pattern: ^[[:space:]]*SliceSpec\([[:space:]]*['"]deferral['"][[:space:]]*,[[:space:]]*DeferralRecord
       paths:
-      - shared/src/shared/task_deferral.py
+      - shared/src/shared/task_metadata.py
       expect: present
   - name: process-identity-type
     binding: capability→producer — α introduces the frozen `ProcessIdentity` (pid,
@@ -150,12 +148,13 @@ tasks:
   capabilities:
   - name: deferral-gate-plan-entrypoint
     binding: capability→producer, α upstream (wired edge) — β introduces the pure
-      `plan()` decision function in fused-memory/src/fused_memory/middleware/deferral_gate.py.
-      Module path and function name are fixed by PRD decision 3 and §13.
+      decision functions in fused-memory/src/fused_memory/middleware/deferral_gate.py,
+      landed as plan_same_status() and plan_status_change() (PRD decision 3 and §13
+      named one `plan()`; β's own amend b62434b274 split it before landing).
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: ^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+plan[[:space:]]*\(
+      pattern: ^(async[[:space:]]+)?def[[:space:]]+plan_(same_status|status_change)[[:space:]]*\(
       paths:
       - fused-memory/src/fused_memory/middleware/deferral_gate.py
       expect: present

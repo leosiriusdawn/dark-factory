@@ -13,7 +13,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _dispatch_argv import UNCALLED_BUILTINS
+from _dispatch_argv import (
+    UNCALLED_BUILTINS,
+    assert_uncalled_builtins_denied,
+    flag_values,
+    invoke_agent_argv,
+)
 from _orch_helpers import make_gate_yielding as _make_gate_yielding  # centralized (task 1458)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from shared.cli_invoke import (
@@ -36,7 +41,7 @@ from orchestrator.agents.invoke import (
     codex_exec_argv,
     invoke_agent,
 )
-from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
+from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE
 
 pytestmark = pytest.mark.medium
 
@@ -432,7 +437,116 @@ class TestInvokeAgentForwardsToolListsToCodex:
 
         mock_invoke_codex.assert_awaited_once()
         assert mock_invoke_codex.call_args.kwargs.get('allowed_tools') == ['Read', 'Grep']
-        assert mock_invoke_codex.call_args.kwargs.get('disallowed_tools') == ['Edit', 'Write']
+        # The caller's denies, then invoke_agent's deny of the uncalled
+        # built-ins (task 14135), which reaches every backend; their order
+        # is the shared constant's, which this test does not pin.
+        forwarded = mock_invoke_codex.call_args.kwargs['disallowed_tools']
+        assert forwarded[:2] == ['Edit', 'Write']
+        assert set(forwarded[2:]) == UNCALLED_BUILTINS
+        assert len(forwarded) == 2 + len(UNCALLED_BUILTINS)
+
+    async def test_a_wildcard_deny_still_gains_the_uncalled_builtins(self, tmp_path):
+        """The '*' passthrough is claude-only: codex reads '*' as read-only
+        confinement, not as a deny of each built-in."""
+        dummy_result = AgentResult(success=True, output='')
+        with patch('orchestrator.agents.invoke._invoke_codex',
+                   new_callable=AsyncMock, return_value=dummy_result) as mock_invoke_codex:
+            await invoke_agent(
+                prompt='p', system_prompt='s', cwd=tmp_path,
+                backend='codex', model='gpt-6-astra', disallowed_tools=['*'],
+            )
+
+        forwarded = mock_invoke_codex.call_args.kwargs['disallowed_tools']
+        assert forwarded[0] == '*'
+        assert set(forwarded[1:]) == UNCALLED_BUILTINS
+
+
+def _codex_caller_lists() -> list:
+    from orchestrator import dry_run_unblock, harness
+
+    return [
+        pytest.param(None, None, id='unrestricted'),
+        pytest.param(IMPLEMENTER.allowed_tools, IMPLEMENTER.disallowed_tools, id='implementer'),
+        pytest.param(
+            REVIEWER_COMPREHENSIVE.allowed_tools, REVIEWER_COMPREHENSIVE.disallowed_tools,
+            id='reviewer',
+        ),
+        pytest.param(
+            harness._WATCHER_ALLOWED_TOOLS, harness._WATCHER_DISALLOWED_TOOLS, id='watcher',
+        ),
+        pytest.param(
+            dry_run_unblock._ALLOWED_TOOLS, dry_run_unblock._DISALLOWED_TOOLS,
+            id='investigator',
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+class TestInvokeAgentDeniesUncalledBuiltins:
+    """invoke_agent is the one choke point that denies the six built-ins no
+    spawn calls (task 14135), whoever the caller is."""
+
+    async def test_a_spawn_with_no_deny_list_denies_all_six(self, tmp_path) -> None:
+        argv = await invoke_agent_argv({'disallowed_tools': None}, cwd=tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'disallowed_tools=None')
+
+    async def test_the_caller_denies_come_first_then_each_missing_name_once(self, tmp_path) -> None:
+        argv = await invoke_agent_argv({'disallowed_tools': ['Edit', 'Skill']}, cwd=tmp_path)
+
+        denied = flag_values(argv, '--disallowed-tools')
+        assert denied[:2] == ['Edit', 'Skill']
+        for name in UNCALLED_BUILTINS:
+            assert denied.count(name) == 1, (name, denied)
+        assert len(denied) == 1 + len(UNCALLED_BUILTINS)
+
+    async def test_a_lone_workflow_deny_still_denies_skill(self, tmp_path) -> None:
+        """Contract 5 at the choke point: Skill and Workflow are denied together."""
+        argv = await invoke_agent_argv({'disallowed_tools': ['Workflow']}, cwd=tmp_path)
+
+        assert_uncalled_builtins_denied(argv, "disallowed_tools=['Workflow']")
+
+    async def test_a_list_already_holding_all_six_is_unchanged(self, tmp_path) -> None:
+        caller = ['Write', *sorted(UNCALLED_BUILTINS), 'Edit']
+        argv = await invoke_agent_argv({'disallowed_tools': list(caller)}, cwd=tmp_path)
+
+        assert flag_values(argv, '--disallowed-tools') == caller
+
+    async def test_a_wildcard_judge_keeps_its_no_tool_shape(self, tmp_path) -> None:
+        """On claude '*' already denies every built-in, so the judge argv gains nothing."""
+        argv = await invoke_agent_argv(
+            {'disallowed_tools': ['*'], 'output_schema': {'type': 'object', 'properties': {}}},
+            cwd=tmp_path,
+        )
+
+        assert argv[argv.index('--tools') + 1] == ''
+        assert '--disallowed-tools' not in argv
+
+    @pytest.mark.parametrize(('allowed', 'disallowed'), _codex_caller_lists())
+    async def test_codex_keeps_the_callers_confinement_and_warns_of_no_builtin(
+        self, allowed, disallowed, tmp_path, caplog,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        run = AsyncMock(return_value=SubprocessResult(
+            stdout='', stderr='', returncode=0, duration_ms=1,
+        ))
+        await invoke_agent(
+            prompt='p', system_prompt='s', cwd=tmp_path, backend='codex',
+            model='gpt-6-astra', allowed_tools=allowed, disallowed_tools=disallowed,
+            runner=run,
+        )
+        argv = run.call_args.args[0]
+        spawn_warnings = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.invoke' and r.levelno == logging.WARNING
+        ]
+
+        assert argv[argv.index('--json') + 1:argv.index('-')] == _codex_confinement(
+            allowed, disallowed,
+        )
+        for message in spawn_warnings:
+            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
+            assert not named, f'codex warning names {named!r}: {message}'
 
 
 _CODEX_READ_ONLY = ['-s', 'read-only']
@@ -443,6 +557,37 @@ def _codex_confinement(allowed_tools, disallowed_tools) -> list[str]:
     """The confinement flags `codex_exec_argv` puts between `--json` and the stdin marker."""
     argv = codex_exec_argv('gpt-6-astra', allowed_tools=allowed_tools, disallowed_tools=disallowed_tools)
     return argv[argv.index('--json') + 1:argv.index('-')]
+
+
+@pytest.mark.asyncio
+class TestCodexSpawnOfTheDerivedRoleDenies:
+    """PRD tool-surface-slimming §5 row 9: the derived MCP denies (task 14137)
+    leave codex's confinement as it was and are reported as dropped specs."""
+
+    @pytest.mark.parametrize(('role', 'expected'), [
+        (IMPLEMENTER, _CODEX_BYPASS), (REVIEWER_COMPREHENSIVE, _CODEX_READ_ONLY),
+    ], ids=['implementer', 'reviewer_comprehensive'])
+    async def test_confinement_holds_and_the_warning_names_an_mcp_deny(
+        self, role, expected, tmp_path, caplog,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
+        run = AsyncMock(return_value=SubprocessResult(
+            stdout='', stderr='', returncode=0, duration_ms=1,
+        ))
+        await invoke_agent(
+            prompt='p', system_prompt='s', cwd=tmp_path, backend='codex',
+            model='gpt-6-astra', allowed_tools=role.allowed_tools,
+            disallowed_tools=role.disallowed_tools, runner=run,
+        )
+        argv = run.call_args.args[0]
+        dropped = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'orchestrator.agents.invoke' and r.levelno == logging.WARNING
+            and 'codex backend: dropped tool spec(s)' in r.getMessage()
+        ]
+
+        assert argv[argv.index('--json') + 1:argv.index('-')] == expected
+        assert any('mcp__fused-memory__delete_memory' in m for m in dropped), dropped
 
 
 class TestCodexConfinement:
@@ -513,22 +658,6 @@ class TestCodexDroppedToolSpecWarning:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
         codex_exec_argv('gpt-6-astra', disallowed_tools=sorted(UNCALLED_BUILTINS))
         assert self._invoke_warnings(caplog) == []
-
-    @pytest.mark.parametrize(
-        'role', list(ROLES.values()), ids=list(ROLES),
-    )
-    def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
-        caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
-        codex_exec_argv(
-            'gpt-6-astra',
-            allowed_tools=role.allowed_tools,
-            disallowed_tools=role.disallowed_tools,
-        )
-
-        for warning in self._invoke_warnings(caplog):
-            message = warning.getMessage()
-            named = sorted(t for t in UNCALLED_BUILTINS if re.search(rf'\b{t}\b', message))
-            assert not named, f'{role.name}: codex warning names {named!r}: {message}'
 
 
 _CODEX_MCP_CONFIG = {'mcpServers': {

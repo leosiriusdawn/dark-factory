@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 
+import _checkout as _checkout
 import exception_register
 from shared.governed_exceptions import GovernedList
 

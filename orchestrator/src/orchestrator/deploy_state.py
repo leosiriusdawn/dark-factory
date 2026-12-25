@@ -2,12 +2,10 @@
 
 The schema (``DeployPhase``, ``DeployState``, ``VerifyBaseline``) lives
 shared-visible in ``shared.deploy_state`` — see that module's docstring for
-why (the fused-memory process must import the SAME class to populate its
-own ``shared.task_metadata`` sub-model registry, and it cannot import
-``orchestrator``). This module re-exports that schema — importing it
-triggers the shared registration in the orchestrator process — and adds
-the orchestrator-only state machine: the ``_LEGAL`` transition table and
-DS-2's ``enforce_transition``.
+why (both processes parse it, and the fused-memory process cannot import
+``orchestrator``). This module re-exports that schema and adds the
+orchestrator-only state machine: the ``_LEGAL`` transition table and DS-2's
+``enforce_transition``.
 """
 
 from __future__ import annotations

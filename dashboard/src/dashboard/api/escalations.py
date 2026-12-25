@@ -20,7 +20,9 @@ record of the queue the ESCALATIONS subsection id names, from the same walk.
 derivation — the archive-wide aggregation and the pins_recovery fan-out — is
 memoised per corpus GENERATION, its queues and its walk's instant, so it is
 paid once per walk and cannot be served over a different walk than the one
-/escalations reads. The memo's TTL is the corpus TTL by reference: it holds a
+/escalations reads. The memo is the app's ``analytics`` cache
+(``dashboard.data.ttl_cache.caches``), and its policy,
+``ttl_cache.py::ANALYTICS_POLICY``, is one corpus TTL long: it holds a
 derivation of one cache entry, and is not a second freshness authority.
 """
 
@@ -39,7 +41,7 @@ from fastapi.responses import JSONResponse
 
 from dashboard.api.clock import app_clock
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus, redux_api
+from dashboard.data import redux_api
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_analytics import build_escalation_analytics
 from dashboard.data.escalation_corpus import (
@@ -58,9 +60,9 @@ from dashboard.data.escalations import (
     card_task_refs,
     fetch_pins_recovery,
 )
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.data.task_snapshot import acquire_snapshot
+from dashboard.data.ttl_cache import TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
@@ -161,14 +163,9 @@ def _miss_answer(kind: MissKind) -> tuple[int, str]:
 
 _AnalyticsKey = tuple[tuple[QueueRef, ...], datetime | None]
 
-_analytics_memo: TTLCache[dict, _AnalyticsKey] = TTLCache(
-    ttl_seconds=lambda: escalation_corpus.CORPUS_TTL_SECONDS
-)
-
-
 def _analytics_memo_clear() -> None:
     """Clear the analytics memo (test/admin hook)."""
-    _analytics_memo.clear()
+    caches().analytics.clear()
 
 
 async def _derive_analytics(
@@ -206,7 +203,8 @@ async def api_escalation_analytics(request: Request) -> JSONResponse:
     async def _refresh() -> dict:
         return await _derive_analytics(http_client, config, corpus)
 
-    payload = await _analytics_memo.get_or_refresh((queues, corpus.as_of), _refresh)
+    memo: TTLCache[dict, _AnalyticsKey] = caches().analytics
+    payload = await memo.get_or_refresh((queues, corpus.as_of), _refresh)
     return JSONResponse(
         redux_api.shape_escalation_analytics(payload, served_at=clock())
     )

@@ -9,6 +9,12 @@ builds a per-tier policy table (its values stay with the policy that owns them)
 and refuses it unless its keys are exactly this vocabulary, so a tier added
 here fails loudly at every table that has not been taught it.
 
+``PINNED`` is the effective-only tier: a pin in force, ranked above every
+stored tier, and never a stored priority (``pinned_storage_refusal`` is the one
+text every store refuses it with). ``GATE_RANK`` is the order the later gates
+rank by, ``PINNED`` first. Neither is part of the stored vocabulary that
+``tier_table`` enforces, so no per-tier policy table carries a ``pinned`` key.
+
 The module is intentionally NOT re-exported from ``shared/__init__.py``;
 consumers import it by its fully-qualified path, as with ``shared.task_statuses``.
 """
@@ -22,9 +28,12 @@ from typing import Final, TypeVar
 
 __all__ = [
     'DEFAULT_TIER',
+    'GATE_RANK',
+    'PINNED',
     'PRIORITY_RANK',
     'PRIORITY_TIERS',
     'PriorityTier',
+    'pinned_storage_refusal',
     'tier_table',
 ]
 
@@ -48,6 +57,25 @@ PRIORITY_RANK: Final[Mapping[str, int]] = MappingProxyType(
 )
 
 DEFAULT_TIER: Final[str] = PriorityTier.MEDIUM.value
+
+PINNED: Final[str] = 'pinned'
+
+GATE_RANK: Final[tuple[str, ...]] = (PINNED, *PRIORITY_TIERS)
+
+
+def pinned_storage_refusal(field: str, value: object) -> str | None:
+    """The refusal text for storing ``PINNED`` in *field*, or ``None``.
+
+    Judges only ``PINNED``: every other *value*, valid or not, answers
+    ``None``, so a caller keeps its own validation for the rest.
+    """
+    if value != PINNED:
+        return None
+    return (
+        f'{field}={PINNED!r} is refused: {PINNED!r} is an effective-only tier '
+        f'(a pin in force), never a stored priority. To pin a task, call '
+        f'set_task_priority_override(pinned=True).'
+    )
 
 
 def tier_table(name: str, table: Mapping[str, V]) -> Mapping[str, V]:

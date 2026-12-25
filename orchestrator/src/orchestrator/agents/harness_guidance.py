@@ -196,7 +196,8 @@ on the host. `Read` the END of the log: "Command terminated by signal 9", the
 elapsed wall clock, and the max RSS (the largest single process; xdist workers
 are not summed). Before and after that run, read the `oom_kill` line of
 `/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.events`. A rise is
-strong evidence of OOM, not proof: other agents share that cgroup.
+strong evidence of OOM, not proof: other processes, and other agents when agent
+cgroups are off, can share that cgroup.
 
 Then, in order:
 - Elapsed close to your budget: it was your timeout. Re-size it, or

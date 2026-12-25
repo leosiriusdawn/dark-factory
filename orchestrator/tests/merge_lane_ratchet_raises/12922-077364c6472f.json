@@ -1,0 +1,30 @@
+{
+  "task_id": "12922",
+  "reason": "Net-additive defect fix (task 12922). contained_entries.py: run_rests_on_main replaces stack_is_current and refuses adoption when a built-on member below the contained run left the lane unlanded (a delivered, retired red head), sharing one built-on member walk with _built_on_commits (+1). remerge_base.py::_verify_alive: an entry adopted on a vouch reads alive unless gate-parked, so the base policy's 'newest entry that can still land' counts it (+2). worker.py: the FAIL arm resolves the red before it releases its worktree (a statement reorder, no rise).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/contained_entries.py",
+      "baseline": 29,
+      "current": 30
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/remerge_base.py",
+      "baseline": 62,
+      "current": 64
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/remerge_base.py::_verify_alive",
+      "baseline": 5,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6512,
+      "current": 6515
+    }
+  ]
+}

@@ -8,7 +8,7 @@ No binding failed. Upstream producers outside this batch are named by task and w
 
 ## α1 — pin vocabulary, journal, sync and single-emitter cutover
 - `shared/src/shared/pin_vocab.py` and `shared/src/shared/runs_read/pin_history.py` are built here.
-- The writers that gain journal rows are on `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore` (`grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.pin_main_health_fix`, `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.clear_terminal`) and in `grep:fused-memory/src/fused_memory/server/tools.py`, whose pin tools are closures inside `create_mcp_server`.
+- The writers that gain journal rows are on `grep:shared/src/shared/scheduler_overrides.py::OverrideStore` (`grep:shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix`, `grep:shared/src/shared/scheduler_overrides.py::OverrideStore.clear_terminal`) and in `grep:fused-memory/src/fused_memory/server/tools.py`, whose pin tools are closures inside `create_mcp_server`.
 - The sync runs from `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_next`; the diff branches it retires are in `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._emit_override_diff_events`.
 - The new event types extend `grep:shared/src/shared/run_events.py::EventType`; the dedup index follows `grep:orchestrator/src/orchestrator/event_store.py::MergeFinalizedKey` and is written through `grep:orchestrator/src/orchestrator/event_store.py::EventStore.emit`.
 - The overrides DB path is `grep:shared/src/shared/project_layout.py::scheduler_overrides_db`.

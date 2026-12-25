@@ -19,10 +19,11 @@ the corrected full blob.
 Idempotent — safe to re-run; a task with no reserved keys in its metadata
 is a no-op.
 
-Talks to the running fused-memory MCP server over JSON-RPC, mirroring
-scripts/migrate_metadata_modules_to_files.py. Discovers project roots from
-``DASHBOARD_KNOWN_PROJECT_ROOTS`` (comma-separated), falling back to the
-dark-factory root.
+Talks to the running fused-memory MCP server through
+``shared.mcp_session.McpToolSession``, handshaking as
+``strip-leaked-control-keys``. Project roots are ``--project-root``, else
+``DASHBOARD_KNOWN_PROJECT_ROOTS`` (comma-separated), else the main checkout
+(``shared.project_layout.known_project_roots`` / ``default_project_root``).
 
 Usage:
     python fused-memory/scripts/strip_leaked_control_keys.py [--dry-run] \\
@@ -33,12 +34,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
-import uuid
 
-import httpx
 from shared.mcp_envelope import write_failure_reason
+from shared.mcp_session import McpToolSession
+from shared.project_layout import default_project_root, known_project_roots
 
 from fused_memory.backends.sqlite_task_backend import (
     _RESERVED_METADATA_CONTROL_KEYS,
@@ -46,7 +46,8 @@ from fused_memory.backends.sqlite_task_backend import (
 )
 
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
-DEFAULT_ROOTS = ['/home/leo/src/dark-factory']
+#: clientInfo.name sent at handshake; fused-memory files this script's writes under it.
+CLIENT_NAME = 'strip-leaked-control-keys'
 DEFAULT_TASK_IDS = '2682'
 
 
@@ -62,89 +63,8 @@ def correct_task_metadata(meta: dict) -> tuple[dict, list[str]]:
     return cleaned, sorted(dropped)
 
 
-class FusedMemoryClient:
-    """Minimal HTTP/JSON-RPC client for the fused-memory MCP server."""
-
-    def __init__(self, server_url: str):
-        self._url = server_url.rstrip('/')
-        self._client: httpx.AsyncClient | None = None
-        self._session_id: str | None = None
-
-    async def __aenter__(self) -> FusedMemoryClient:
-        self._client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
-        self._session_id = uuid.uuid4().hex
-        await self._initialize()
-        return self
-
-    async def __aexit__(self, *exc) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-
-    async def _post(self, payload: dict) -> dict:
-        assert self._client is not None
-        headers = {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json, text/event-stream',
-            'mcp-session-id': self._session_id or '',
-        }
-        from shared.mcp_post import mcp_endpoint_url  # local: E402-safe
-        resp = await self._client.post(mcp_endpoint_url(self._url), json=payload, headers=headers)
-        resp.raise_for_status()
-        # 202 Accepted (notifications) returns no body.
-        if resp.status_code == 202 or not resp.content:
-            return {}
-        ctype = resp.headers.get('content-type', '')
-        if 'text/event-stream' in ctype:
-            for line in resp.text.splitlines():
-                if line.startswith('data:'):
-                    return json.loads(line[5:].strip())
-            raise RuntimeError(f'no SSE data line in response: {resp.text[:200]}')
-        return resp.json()
-
-    async def _initialize(self) -> None:
-        await self._post({
-            'jsonrpc': '2.0',
-            'id': 1,
-            'method': 'initialize',
-            'params': {
-                'protocolVersion': '2024-11-05',
-                'clientInfo': {'name': 'strip-leaked-control-keys', 'version': '1.0'},
-                'capabilities': {},
-            },
-        })
-        await self._post({
-            'jsonrpc': '2.0',
-            'method': 'notifications/initialized',
-            'params': {},
-        })
-
-    async def call_tool(self, name: str, arguments: dict) -> dict:
-        result = await self._post({
-            'jsonrpc': '2.0',
-            'id': uuid.uuid4().hex,
-            'method': 'tools/call',
-            'params': {'name': name, 'arguments': arguments},
-        })
-        if 'error' in result:
-            raise RuntimeError(f'{name} failed: {result["error"]}')
-        # MCP tools/call returns content list; structuredContent is the parsed dict
-        content = result.get('result', {})
-        if content.get('isError'):
-            raise RuntimeError(f'{name} failed: {content.get("content")}')
-        if 'structuredContent' in content:
-            return content['structuredContent']
-        # Fall back to first text content
-        for entry in content.get('content', []) or []:
-            if entry.get('type') == 'text':
-                try:
-                    return json.loads(entry['text'])
-                except json.JSONDecodeError:
-                    return {'_raw': entry['text']}
-        return content
-
-
 async def _write_cleaned_metadata(
-    client: FusedMemoryClient, project_root: str, task_id: str, cleaned: dict,
+    client: McpToolSession, project_root: str, task_id: str, cleaned: dict,
 ) -> str | None:
     """Replace the task's metadata with *cleaned*; return why it did not land, else None."""
     try:
@@ -163,7 +83,7 @@ async def _write_cleaned_metadata(
 
 
 async def clean_one_project(
-    client: FusedMemoryClient, project_root: str, task_ids: list[str], *, dry_run: bool,
+    client: McpToolSession, project_root: str, task_ids: list[str], *, dry_run: bool,
 ) -> tuple[int, int, int]:
     """Visit each requested task id in one project. Returns (visited, cleaned, errors)."""
     visited = 0
@@ -249,13 +169,11 @@ async def clean_one_project(
 
 
 async def main_async(args: argparse.Namespace) -> int:
-    roots_env = os.environ.get('DASHBOARD_KNOWN_PROJECT_ROOTS', '').strip()
-    if args.project_roots:
-        roots = list(args.project_roots)
-    elif roots_env:
-        roots = [p.strip() for p in roots_env.split(',') if p.strip()]
-    else:
-        roots = DEFAULT_ROOTS
+    roots = list(
+        args.project_roots
+        or [str(root) for root in known_project_roots()]
+        or [str(default_project_root())]
+    )
 
     task_ids = [t.strip() for t in args.task_ids.split(',') if t.strip()]
 
@@ -266,7 +184,7 @@ async def main_async(args: argparse.Namespace) -> int:
     print()
 
     totals = {'visited': 0, 'cleaned': 0, 'errors': 0}
-    async with FusedMemoryClient(args.server_url) as client:
+    async with McpToolSession(args.server_url, client_name=CLIENT_NAME) as client:
         for root in roots:
             print(f'Project: {root}')
             visited, cleaned_count, error_count = await clean_one_project(
@@ -298,7 +216,7 @@ def main() -> None:
     parser.add_argument(
         '--project-root', dest='project_roots', action='append',
         help='Project root to clean. May be repeated. Falls back to '
-        '$DASHBOARD_KNOWN_PROJECT_ROOTS or the dark-factory root.',
+        '$DASHBOARD_KNOWN_PROJECT_ROOTS or the main checkout.',
     )
     parser.add_argument(
         '--task-ids', dest='task_ids', default=DEFAULT_TASK_IDS,

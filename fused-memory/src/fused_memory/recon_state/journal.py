@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import aiosqlite
+from pydantic import ValidationError
 from shared.async_sqlite_base import (
     AtomicConnection,
     CheckpointResult,
@@ -27,13 +28,18 @@ from shared.phantom_verdict import UNPARSEABLE_VERDICT_CODE, is_phantom_verdict_
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.models.reconciliation import (
+    RUN_ERROR_KEY,
     JudgeInvocation,
     JudgeVerdict,
     ReconciliationRun,
+    RunError,
     RunStatus,
+    StageAgentOutcome,
+    StageId,
     StageReport,
     Watermark,
 )
+from fused_memory.utils.sqlite_classification import SQLITE_CLASSIFICATION_KEYS
 from fused_memory.utils.sqlite_connector import Connector
 
 logger = logging.getLogger(__name__)
@@ -400,6 +406,19 @@ class ReconciliationJournal:
                 ),
             )
 
+    async def set_events_processed(self, run_id: str, n: int) -> None:
+        """Record a started run's drained count; the only writer of runs.events_processed besides start_run."""
+        async with self._require_access().write() as db:
+            cursor = await db.execute(
+                'UPDATE runs SET events_processed = ? WHERE id = ?', (n, run_id),
+            )
+            updated = cursor.rowcount
+        if updated != 1:
+            raise ValueError(
+                f'set_events_processed: no run row {run_id!r}; a run row is written '
+                'before any event is drained under it'
+            )
+
     async def complete_run(self, run_id: str, status: str) -> None:
         async with self._require_access().write() as db:
             await db.execute(
@@ -409,19 +428,19 @@ class ReconciliationJournal:
 
     async def complete_run_if_status(
         self,
-        run_id: str,
+        run: ReconciliationRun,
         *,
         expected_status: str,
         status: str,
-        stage_reports: dict[str, StageReport | dict],
     ) -> bool:
-        """Terminalise a run in ONE statement, only if it still holds
+        """Terminalise *run* in ONE statement, only if its row still holds
         ``expected_status`` — for a caller acting on a row image it read earlier.
 
         ``False`` means the row's status moved on since that read (or the row is
         gone), and nothing was written.
 
-        ``stage_reports`` is written wholesale WITHOUT carrying citation repairs
+        The run's stage reports, error and legacy keys are written wholesale
+        (:func:`_serialize_stage_reports`) WITHOUT carrying citation repairs
         forward, so an ``expected_status`` in ``REPAIRABLE_RUN_STATUSES`` — a row
         a repair may already have written — raises ``ValueError`` before
         anything is written.
@@ -437,10 +456,10 @@ class ReconciliationJournal:
                 'UPDATE runs SET stage_reports = ?, status = ?, completed_at = ? '
                 'WHERE id = ? AND status = ?',
                 (
-                    _serialize_stage_reports(stage_reports),
+                    _serialize_stage_reports(run),
                     status,
                     datetime.now(UTC).isoformat(),
-                    run_id,
+                    run.id,
                     expected_status,
                 ),
             )
@@ -456,23 +475,24 @@ class ReconciliationJournal:
         )
         return row is not None and row['status'] == RunStatus.completed.value
 
-    async def update_run_stage_reports(
-        self, run_id: str, stage_reports: dict[str, StageReport | dict]
-    ) -> None:
-        """The run OWNER's wholesale write of ``stage_reports``.
+    async def update_run_stage_reports(self, run: ReconciliationRun) -> None:
+        """The run OWNER's wholesale write of *run*'s ``stage_reports`` column:
+        its stage reports, its error and its legacy keys
+        (:func:`_serialize_stage_reports`).
 
         Never refused for a stale copy, but it can never erase a citation repair
         a compare-and-set writer persisted
         (``fused-memory/src/fused_memory/reconciliation/citation_repair.py::repair_memory_citation``):
         each attempt re-reads the column, carries persisted repairs forward onto
-        a fresh copy of ``stage_reports`` and compare-and-sets on what it read.
+        a fresh encoding of *run* and compare-and-sets on what it read.
         That closes the window after a repair's own write, which
         citation_repair's read-after-write could only detect.
 
-        An unknown ``run_id`` writes nothing. Raises ``RuntimeError``, having
+        An unknown ``run.id`` writes nothing. Raises ``RuntimeError``, having
         written nothing, after ``_OWNER_WRITE_MAX_ATTEMPTS`` refusals.
         """
-        incoming_text = _serialize_stage_reports(stage_reports)
+        run_id = run.id
+        incoming_text = _serialize_stage_reports(run)
         for attempt in range(1, _OWNER_WRITE_MAX_ATTEMPTS + 1):
             row = await self._require_access().read_one(
                 'SELECT stage_reports FROM runs WHERE id = ?', (run_id,)
@@ -497,17 +517,17 @@ class ReconciliationJournal:
 
     async def compare_and_set_run_stage_reports(
         self,
-        run_id: str,
-        stage_reports: dict[str, StageReport | dict],
+        run: ReconciliationRun,
         *,
         expected_text: str | None,
     ) -> bool:
-        """Rewrite ``stage_reports`` only if the column still holds
+        """Rewrite *run*'s ``stage_reports`` column only if it still holds
         ``expected_text``. Returns whether the write applied.
 
         This is the serialised half of a read-modify-write of the WHOLE
-        ``stage_reports`` blob: the caller loads the blob, mutates it in Python
-        and writes it back, so a competing wholesale rewrite landing in between
+        ``stage_reports`` blob: the caller loads the run, mutates it in Python
+        and writes it back — its error and legacy keys with it, because the
+        encoder takes the whole run — so a competing wholesale rewrite landing in between
         would be silently clobbered. Pairing this with
         ``get_run_with_stage_reports_text`` (which supplies ``expected_text``
         from the same row read that supplied the caller's copy) makes that
@@ -525,7 +545,7 @@ class ReconciliationJournal:
         it cannot erase what a writer of this method persisted.
         """
         return await self._compare_and_set_stage_reports_text(
-            run_id, _serialize_stage_reports(stage_reports), expected_text=expected_text
+            run.id, _serialize_stage_reports(run), expected_text=expected_text
         )
 
     async def _compare_and_set_stage_reports_text(
@@ -632,9 +652,9 @@ class ReconciliationJournal:
           silently suppress a real data-loss finding.
 
         The membership test is keyed on ``stage``, never "is there any report at
-        all": ``reconciliation/harness.py`` writes the out-of-band ``_error`` key
-        (and, before task 5514, ``_resume``) straight into ``run.stage_reports``
-        before persisting, and a run holding only those did not run the stage.
+        all": the stored blob also holds the out-of-band ``_error`` key
+        (:func:`_serialize_stage_reports` writes ``run.error`` there) and, before
+        task 5514, ``_resume``, and a run holding only those did not run the stage.
 
         ``settled`` is the signal a caller weighing ``stage_ran`` as evidence
         should consume: ``stage_ran=False`` means "the stage never ran" ONLY
@@ -1269,8 +1289,23 @@ def _fmt_dt(val: datetime | None) -> str | None:
     return val.isoformat()
 
 
-def _serialize_stage_reports(stage_reports: dict[str, StageReport | dict]) -> str:
-    """The single definition of the ``runs.stage_reports`` column text.
+# The RunError fields whose keys are written flat into the stored record, and
+# the two maps whose own keys are written flat beside them.
+_RUN_ERROR_MAP_FIELDS = ('sqlite', 'diagnostics')
+_RUN_ERROR_CORE_KEYS = frozenset(RunError.model_fields) - frozenset(_RUN_ERROR_MAP_FIELDS)
+_STAGE_IDS_BY_VALUE = {stage.value: stage for stage in StageId}
+
+
+def _serialize_stage_reports(run: ReconciliationRun) -> str:
+    """The single encoder of the ``runs.stage_reports`` column text, the inverse
+    of :func:`_row_to_run`'s decode.
+
+    Each stage report is stored under its StageId value, ``run.error`` (when
+    set) flat under ``RUN_ERROR_KEY`` (:func:`_encode_run_error`), and every
+    ``run.legacy_meta`` key verbatim. That is key-for-key the shape SQL readers
+    of the raw column (``get_run_stage_execution``, the dashboard) read. A
+    ``legacy_meta`` key either would overwrite raises ``ValueError``
+    (``ReconciliationRun.check_legacy_meta_keys``) before anything is written.
 
     Shared by ``update_run_stage_reports``,
     ``compare_and_set_run_stage_reports`` and ``complete_run_if_status`` so the
@@ -1283,10 +1318,78 @@ def _serialize_stage_reports(stage_reports: dict[str, StageReport | dict]) -> st
     the next reader's token matches it by construction. Divergent writers would
     cost readability, not correctness.
     """
-    serialized = {}
-    for k, v in stage_reports.items():
-        serialized[k] = v.model_dump(mode='json') if isinstance(v, StageReport) else v
+    run.check_legacy_meta_keys()
+    serialized: dict[str, Any] = {
+        str(stage): report.model_dump(mode='json')
+        for stage, report in run.stage_reports.items()
+    }
+    if run.error is not None:
+        serialized[RUN_ERROR_KEY] = _encode_run_error(run.error)
+    serialized.update(run.legacy_meta)
     return json.dumps(serialized)
+
+
+def _encode_run_error(error: RunError) -> dict[str, Any]:
+    """*error* as its flat stored record: every core field, except ``traceback``
+    when empty and ``deferred`` when False, then the sqlite and diagnostic keys."""
+    record = error.model_dump(mode='json', exclude=set(_RUN_ERROR_MAP_FIELDS))
+    if not error.traceback:
+        del record['traceback']
+    if not error.deferred:
+        del record['deferred']
+    record.update(error.sqlite)
+    record.update(error.diagnostics)
+    return record
+
+
+def _decode_run_error(run_id: str, record: object) -> RunError:
+    """The RunError a stored ``_error`` *record* holds: its core keys to fields,
+    the ``SQLITE_CLASSIFICATION_KEYS`` to ``.sqlite``, every other key to
+    ``.diagnostics``. A record that does not validate raises ``ValueError``
+    naming *run_id*."""
+    if not isinstance(record, dict):
+        raise ValueError(
+            f'run {run_id}: stored {RUN_ERROR_KEY} is a {type(record).__name__}, not a record'
+        )
+    fields = {key: record[key] for key in _RUN_ERROR_CORE_KEYS if key in record}
+    sqlite = {key: record[key] for key in SQLITE_CLASSIFICATION_KEYS if key in record}
+    diagnostics = {
+        key: value for key, value in record.items()
+        if key not in _RUN_ERROR_CORE_KEYS and key not in SQLITE_CLASSIFICATION_KEYS
+    }
+    try:
+        return RunError.model_validate({**fields, 'sqlite': sqlite, 'diagnostics': diagnostics})
+    except ValidationError as exc:
+        raise ValueError(
+            f'run {run_id}: stored {RUN_ERROR_KEY} does not validate as a RunError: {exc}'
+        ) from exc
+
+
+def _decode_stage_report(
+    run_id: str,
+    stage: StageId,
+    stored: object,
+    *,
+    started_at: datetime,
+    completed_at: datetime | None,
+) -> StageReport:
+    """The StageReport stored under *stage*. A dict without ``stage`` — the
+    pre-9729 remediation short-circuit's ``{'items_flagged': [...]}`` — becomes a
+    ``not_launched`` report spanning the run, keeping its own report fields."""
+    if not isinstance(stored, dict):
+        raise ValueError(
+            f'run {run_id}: stored stage_reports[{stage.value!r}] is a '
+            f'{type(stored).__name__}, not a stage report'
+        )
+    if 'stage' in stored:
+        return StageReport(**stored)
+    return StageReport(**{
+        **stored,
+        'stage': stage,
+        'started_at': started_at,
+        'completed_at': completed_at or started_at,
+        'agent_outcome': StageAgentOutcome.not_launched,
+    })
 
 
 def _carry_forward_citation_repairs(
@@ -1348,23 +1451,46 @@ def _row_to_run(row: aiosqlite.Row) -> ReconciliationRun:
     differs only in its WHERE clause, so the row→model mapping (including
     ``stage_reports`` parsing) lives in exactly one place and can't drift
     between call sites.
+
+    It is the only decoder of the stored ``stage_reports`` column, legacy rows
+    included: StageId keys become StageReports (:func:`_decode_stage_report`),
+    ``RUN_ERROR_KEY`` becomes ``run.error`` (:func:`_decode_run_error`), and every other
+    key (``_resume`` and the like) lands in ``run.legacy_meta`` verbatim, for
+    :func:`_serialize_stage_reports` to write back unchanged. A malformed stored
+    entry raises ``ValueError`` naming the run.
     """
-    reports_raw = json.loads(row['stage_reports'] or '{}')
-    stage_reports: dict[str, StageReport | dict] = {}
-    for k, v in reports_raw.items():
-        if isinstance(v, dict) and 'stage' in v:
-            stage_reports[k] = StageReport(**v)
+    run_id = row['id']
+    started_at = datetime.fromisoformat(row['started_at'])
+    completed_at = _parse_dt(row['completed_at'])
+    stored = json.loads(row['stage_reports'] or '{}')
+    if not isinstance(stored, dict):
+        raise ValueError(
+            f'run {run_id}: stored stage_reports is a {type(stored).__name__}, not an object'
+        )
+    stage_reports: dict[StageId, StageReport] = {}
+    error: RunError | None = None
+    legacy_meta: dict[str, object] = {}
+    for key, value in stored.items():
+        if key == RUN_ERROR_KEY:
+            error = _decode_run_error(run_id, value)
+        elif key in _STAGE_IDS_BY_VALUE:
+            stage = _STAGE_IDS_BY_VALUE[key]
+            stage_reports[stage] = _decode_stage_report(
+                run_id, stage, value, started_at=started_at, completed_at=completed_at,
+            )
         else:
-            stage_reports[k] = v
+            legacy_meta[key] = value
     return ReconciliationRun(
-        id=row['id'],
+        id=run_id,
         project_id=row['project_id'],
         run_type=row['run_type'],
         trigger_reason=row['trigger_reason'],
-        started_at=datetime.fromisoformat(row['started_at']),
-        completed_at=_parse_dt(row['completed_at']),
+        started_at=started_at,
+        completed_at=completed_at,
         events_processed=row['events_processed'],
         stage_reports=stage_reports,
+        error=error,
+        legacy_meta=legacy_meta,
         status=row['status'],
         triggered_by=row['triggered_by'],
         instance_id=row['instance_id'],

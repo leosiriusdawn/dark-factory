@@ -24,7 +24,8 @@ the `/review-all` sampler-vocabulary finding (`fk-e86a10b9e217`, task
 6773); INV-15 was added 2026-11-21 from the merge lane's restart-lost
 un-chained mark (`plans/merge-pool-batches-prd.md` L7, task 11060);
 INV-16 was added 2026-12-15 from the `/review-all` timing-budget finding
-(`fk-4b76c9695674`, task 9140). They
+(`fk-4b76c9695674`, task 9140); INV-17 was added 2026-12-22 from the
+`/review-all` metadata-registry finding (`fk-f528087f44c7`, task 9242). They
 gate `/prd`
 decompose (G7, `skills/prd/references/gates.md`) and `/review` phase 2's
 cross-module audit — both consumers Read this doc at run time;
@@ -679,6 +680,61 @@ configuration values and requires them to hold by derivation. INV-9
 `one-fact-one-home` governs world-facts in records; this governs a derived
 configuration value with one derivation.
 
+## INV-17 `metadata-slices-one-table`
+
+**Rule**: `parse_metadata`'s set of typed metadata slices is one table,
+`shared.task_metadata.SLICES`, built from models the module imports
+downward. No module registers a slice as an import side effect, and the
+set a process validates against is identical in a fresh interpreter
+whatever first-party module was imported first.
+
+**Checkable design question(s)**: Does this feature add a typed metadata
+slice, or a model a slice depends on? Is it a row of `SLICES` with its
+model in a module that does not import `shared.task_metadata`, or a
+registration somewhere a process may or may not import?
+
+**Evidence**: at `6551b75aba` one blob received four verdicts by entry
+module; at `e634cfe658` six distinct registries (9 to 14 slices) over nine
+entry modules, and fused-memory's write-enforce gate accepted a malformed
+`delivered_checks` entry unless a module importing
+`shared.capability_manifest` happened to be imported (`fk-f528087f44c7`,
+run `review-all-dark_factory-20261008`). At `1771a902bc` the registry
+still took 15 slices from `shared.task_metadata` itself and 6 more from
+`register_metadata_submodel` calls made at import by four other modules
+(`capability_manifest`, `defects`, `deploy_state`, `followup_items`), until
+task 9240 replaced it with one static table of all 21.
+
+**House pattern** (as of 2026-12-22):
+`shared/src/shared/task_metadata.py::SLICES` is the one table, built by
+`shared/src/shared/task_metadata.py::slice_table` from
+`shared/src/shared/task_metadata.py::SliceSpec` rows whose models are
+imported downward from modules that do not import `shared.task_metadata`
+(such as `shared/src/shared/delivered_check.py`).
+`shared/src/shared/task_metadata.py::registered_slices` is its read view,
+and a test injects a table through
+`shared/src/shared/task_metadata.py::parse_metadata`'s `slices=` rather
+than registering into the live one. The guard
+`shared/tests/test_metadata_slices_one_table.py` has two halves. A
+`python -I` child per entry module binds this checkout through
+`scripts/_checkout.py`, imports the entry module first and must read the
+in-process table's keys, models and cardinalities. An AST scan of every
+`*/src` tree fails on a module that writes to or rebinds a module-level
+binding of `shared.task_metadata`, and on a function of
+`shared.task_metadata` that writes to one of its own module-level names (a
+registrar). The seeded module
+`shared/tests/fixtures/metadata_slice_side_effect_registration.py` proves
+the scan fires (INV-10), a seeded entry module that rebinds the table
+proves the child reads it after the entry's import side effects, and
+there is no exemption list (INV-12).
+
+**Family boundary**: INV-5 `no-lockstep-duplication` governs duplicated
+logic; INV-9 `one-fact-one-home` governs world-facts in records; this
+invariant governs one code table whose completeness must not depend on
+import order (heuristic 7). INV-14 `sampler-vocabulary-one-table` governs
+a vocabulary spelled in many modules; this governs a table whose rows were
+registered from many modules, so the set a process saw depended on what it
+had imported.
+
 ## Census seam
 
 Incident records MAY carry an optional `invariant_violated: <slug>` field.
@@ -704,4 +760,5 @@ invariant; INV-13 fixtures added 2026-09-25 with the
 with the `sampler-vocabulary-one-table` invariant; INV-15 fixtures added
 2026-11-21 with the `scheduling-state-survives-restart` invariant; INV-16
 fixtures added 2026-12-15 with the `lane-budgets-exceed-verify-timeouts`
-invariant).
+invariant; INV-17 fixtures added 2026-12-22 with the
+`metadata-slices-one-table` invariant).

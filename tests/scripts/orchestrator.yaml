@@ -348,8 +348,19 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #                                    / 10 deselected; loadavg 51.04 -> 139.61
 #
 #   PARALLEL runs (verbatim since task 5470). They were left out of sizing
-#   while they ran FASTER than the serial form; the archive run below does not,
+#   while they ran FASTER than the serial form; the archive runs below do not,
 #   and the ceiling floor's W is the leg's worst green run of EITHER form:
+#     843.41s green                  ARCHIVE: task
+#                                    shadow_12432_e86b42df670648b8bdd39021ded0d251
+#                                    attempt 1, task role, the verbatim
+#                                    test_command (verify applied -n 8);
+#                                    loadavg 184.97 -> 223.85; read on
+#                                    2026-12-24 by
+#                                    `scripts/timeout_headroom_selfcheck.py
+#                                    --dry-run` (task 15224); summary, in the
+#                                    main checkout:
+#                                    data/verify-logs/shadow_12432_e86b42df670648b8bdd39021ded0d251/attempt-1.tests_scripts.summary-20261223T214033_723639Z.json
+#                                    <-- WORST ON RECORD; W, sized against
 #     735.04s green                  ARCHIVE: task 9123 attempt 2, task role,
 #                                    the verbatim test_command; read on
 #                                    2026-11-26 by
@@ -357,7 +368,6 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 #                                    --dry-run` (task 11824); summary, in the
 #                                    main checkout:
 #                                    data/verify-logs/9123/attempt-2.tests_scripts.summary-20261124T210358_428905Z.json
-#                                    <-- WORST ON RECORD; W, sized against
 #     70.12s wall / 68.16s pytest    task 5470 architect run, base 54a84fba86,
 #                                    PYTEST_XDIST_AUTO_NUM_WORKERS=16; rc=0,
 #                                    2535 passed / 2 skipped; loadavg
@@ -480,4 +490,5 @@ type_check_command: "uv run --project shared pyright tests/scripts/"
 # the larger of the two. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
 # Task 14174 raised this key with the sweep ceiling, 2340 -> 2520; the gate above owns W and the floor.
-verify_command_timeout_secs: 3300
+# Task 15224 raised this key 3300 -> 3400 when a new archive row above became W; the gate above owns W and the floor.
+verify_command_timeout_secs: 3400

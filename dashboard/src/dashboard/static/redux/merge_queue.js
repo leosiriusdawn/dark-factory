@@ -1,10 +1,17 @@
 // merge_queue.js — the CLIENT twin of dashboard/src/dashboard/data/merge_queue.py,
-// and the ONE reader of the /merge-queue Datums — in_queue, speculative,
-// recent_total, depth (the attempts tile's spark), landing_rate and attempts —
-// and of each queued row's enqueue instant. MergeTab's tiles,
-// pips and captions, the Overview live feed and the rail badge all read them
+// and the ONE reader of the /merge-queue Datums — in_queue, recent_total,
+// depth (the attempts tile's spark), landing_rate, attempts, chains, verifies
+// and verifying_now — and of each queued row's enqueue instant. MergeTab's tiles,
+// pips and captions, its "Verifying now" panel (merge_chains.jsx), its "Recent
+// verifies" panel (merge_verifies.jsx), the Overview live feed and the rail
+// badge all read them
 // here, so no two of them can disagree. Named for its server twin (the
 // datum.js precedent).
+//
+// verifying_now is NOT a runs.db read: it is the live get_merge_queue probe's
+// projection (dashboard/src/dashboard/data/merge_chains.py::project_verifying_now),
+// stamped at the probe instant, unknown with the probe's reason when the probe
+// failed or the orchestrator predates task 5371.
 //
 // A PLAIN-JS CLASSIC SCRIPT, NOT A .jsx MODULE, so its decisions are
 // EXECUTABLE: dashboard/tests/js/merge_queue.test.mjs runs what no harness here
@@ -19,15 +26,15 @@
 //
 // THE CLIENT NEVER ALTERS A SERVED COUNT. Each project's `in_queue` is the
 // server's Datum — the live probe, or its own sampled history's last value,
-// stale and saying why — and its `speculative`, `recent_total`, `depth`,
-// `landing_rate` and `attempts` are its runs.db window reads, unknown when that read failed. The
+// stale and saying why — and its `recent_total`, `depth`, `landing_rate`,
+// `attempts`, `chains` and `verifies` are its runs.db window reads, unknown when that read failed. The
 // only envelopes built here are datum.js's own: a receipt stamp, an unknown
 // placeholder, and a combined total. A lower-bound total over the readable
 // projects that names the unread ones is a combination, not an alteration.
 //
 // A RUNS.DB TOTAL'S SCOPE IS THE PROJECTS WITH A RUNS.DB FILE. A project served
 // `runs_db_present: false` has no runs.db to read, now or ever, so it is
-// outside every speculative, attempts and latency total and spark rather than
+// outside every attempts and latency total and spark rather than
 // a hole that blanks them for good. A runs.db that exists but did not read IS
 // a hole: its own datum says why.
 //
@@ -42,9 +49,10 @@
 // A HOLE IN SCOPE MAKES A TOTAL A LOWER BOUND. The in-queue, attempts and
 // worst-p95 totals combine monotonically (a sum, a max), so the readable
 // projects' total is a true '≥' of the whole: it is served lower_bound and
-// totalHint names the unreadable projects. The hit rate is the exception: a
-// ratio over a subset bounds the whole neither way, so a hole there is still a
-// hole in the rate.
+// totalHint names the unreadable projects. The chains Datum joins no total: its
+// rates are per project, and one pooled over several projects would hide how
+// they differ. Nor does the verifies Datum: its lists and window totals are
+// drawn per project, in each project's own Recent verifies panel.
 //
 // SPARKS KEEP THE BLANK-ON-HOLE RULE. A spark over only the readable projects
 // draws a dip that never happened, and a shape has no '≥' to carry.
@@ -54,9 +62,9 @@
 const {
   servedDatum: servedQueueDatum,
   unknownDatum: unknownQueueDatum,
-  combinedDatum: combineQueueDatums,
   lowerBoundCombinedDatum: lowerBoundQueueDatums,
   missingParts: missingQueueParts,
+  datumView: viewOfQueueDatum,
   EM_DASH: QUEUE_EM_DASH,
 } = window.DF_DATUM;
 
@@ -65,6 +73,12 @@ const {
 const MERGE_QUEUE_ENDPOINT = '/api/v2/dashboard/merge-queue';
 
 const QUEUE_NOT_YET_FETCHED = 'not yet fetched';
+
+// What the Deep chains card shows for a measured window that exercised no deep
+// chain, or no single verify: a reading of its own, never '0%' or a dash.
+const NO_DEEP_CHAINS = 'no deep chains';
+const NO_DEEP_CHAINS_CAPTION = 'no deep chains in this window';
+const NO_SINGLE_VERIFIES = 'no single verifies';
 
 function queueReceipts(data) {
   return data.__receipt || {};
@@ -147,32 +161,16 @@ function queuedSince(entry, row) {
   return new Date(probedAt - age * 1000).toISOString();
 }
 
-// *project*'s speculative-merge counts and rate over the window.
-function projectSpeculative(data, project) {
-  return projectServed(data, project, 'speculative');
-}
-
 // How many merges *project*'s window holds; its `recent` rows are capped.
 function recentTotal(data, project) {
   return projectServed(data, project, 'recent_total');
 }
 
-// The speculative counts summed over `projects` (null: every payload project).
-// Strict: a hole anywhere is a hole in the rate. A window with no attempts has
-// no rate, so the total is a hole rather than 0%.
-function speculativeOver(data, projects) {
-  const total = runsDbOver(data, projects, projectSpeculative, sumSpeculativeCounts, combineQueueDatums);
-  if (total.state !== 'unknown' && total.value.total === 0) {
-    return unknownQueueDatum(withTotalReason('no speculative attempts in this window', total));
-  }
-  return total;
-}
-
-// Each in-scope project's `reader` Datum, folded by `combine` under the
-// `combineParts` hole policy; a hole before the endpoint's first receipt.
-function runsDbOver(data, projects, reader, combine, combineParts) {
+// Each in-scope project's `reader` Datum, folded by `combine` into a total
+// that is a lower bound over a hole; a hole before the endpoint's first receipt.
+function runsDbOver(data, projects, reader, combine) {
   if (!queueReceipts(data)[MERGE_QUEUE_ENDPOINT]) return unknownQueueDatum(QUEUE_NOT_YET_FETCHED);
-  return combineParts(
+  return lowerBoundQueueDatums(
     runsDbScope(data, projects).map(project => [project, reader(data, project)]),
     combine,
     'no project in scope has a runs.db',
@@ -190,17 +188,6 @@ function totalHint(total, covered) {
   const missing = missingQueueParts(total);
   const parts = [covered, missing.length > 0 ? missing.join(', ') + ' unreadable' : null].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : undefined;
-}
-
-function sumSpeculativeCounts(parts) {
-  return parts.reduce(
-    (sum, part) => ({
-      hit_count: sum.hit_count + part.hit_count,
-      discard_count: sum.discard_count + part.discard_count,
-      total: sum.total + part.total,
-    }),
-    { hit_count: 0, discard_count: 0, total: 0 },
-  );
 }
 
 // *project*'s merge_attempt counts per bucket over the window, leading empty
@@ -230,7 +217,6 @@ function attemptCount(attempts) {
 function attemptsOver(data, projects) {
   return runsDbOver(
     data, projects, projectAttempts, parts => parts.reduce((sum, part) => sum + attemptCount(part), 0),
-    lowerBoundQueueDatums,
   );
 }
 
@@ -254,7 +240,7 @@ function attemptsHistory(data, projects) {
 // The worst p95 over the in-scope projects whose window holds a timed attempt,
 // and how many did. No timed project has no worst centile: a hole, not 0.
 function worstP95Over(data, projects) {
-  const worst = runsDbOver(data, projects, projectAttempts, worstTimedP95, lowerBoundQueueDatums);
+  const worst = runsDbOver(data, projects, projectAttempts, worstTimedP95);
   if (worst.state !== 'unknown' && worst.value.timed_projects === 0) {
     return unknownQueueDatum(withTotalReason('no timed merges in this window', worst));
   }
@@ -266,9 +252,76 @@ function worstTimedP95(parts) {
   return { p95_ms: timed.length > 0 ? Math.max(...timed) : null, timed_projects: timed.length };
 }
 
-function hitRateText(counts) {
-  if (!(counts.total > 0)) return QUEUE_EM_DASH;
-  return Math.round((counts.hit_count / counts.total) * 100) + '%';
+// *project*'s deep merge-ahead chains over the window: the per-length
+// histogram and the deep figures shared/src/shared/chain_telemetry.py
+// summarised. Per project only: it joins no cross-project total.
+function projectChains(data, project) {
+  return projectServed(data, project, 'chains');
+}
+
+// The Deep chains readers format the served summary. The deep threshold, and
+// every deep count and rate, are the shared summary's: no reader here applies
+// a threshold of its own, so a chain length is never re-classified client-side.
+function hasDeepVerifies(chains) {
+  return chains.deep_verifies > 0;
+}
+
+function deepFailRateText(chains) {
+  if (!hasDeepVerifies(chains) || !Number.isFinite(chains.deep_fail_rate)) return NO_DEEP_CHAINS;
+  return Math.round(chains.deep_fail_rate * 100) + '%';
+}
+
+function itemsPerDeepVerifyText(chains) {
+  const perVerify = chains.items_landed_per_deep_verify;
+  if (!hasDeepVerifies(chains) || !Number.isFinite(perVerify)) return NO_DEEP_CHAINS;
+  return perVerify.toFixed(2);
+}
+
+// The counts behind items landed per deep verify ('153/138'), or undefined for
+// a window with no deep verify, whose reading names no ratio.
+function itemsPerDeepVerifyHint(chains) {
+  if (!hasDeepVerifies(chains)) return undefined;
+  return `${chains.items_landed_via_chain}/${chains.deep_verifies}`;
+}
+
+// The single-verify pass rate: the bucket the server labelled chain length 1.
+// It is the reference a deep chain's landings are read against. A window that
+// holds no single verify has no such bucket: null, never an empty one.
+function singleVerifyBucket(chains) {
+  const single = chains.histogram.find(row => row.chain_items === 1);
+  return single && single.total > 0 ? single : null;
+}
+
+function singleVerifyPassText(chains) {
+  const single = singleVerifyBucket(chains);
+  if (!single) return NO_SINGLE_VERIFIES;
+  return (single.passed / single.total).toFixed(2);
+}
+
+// The counts behind the single-verify pass rate ('237/304'), or undefined for
+// a window with no single verify, whose reading names no rate.
+function singleVerifyPassHint(chains) {
+  const single = singleVerifyBucket(chains);
+  if (!single) return undefined;
+  return `${single.passed}/${single.total}`;
+}
+
+// One bar row per served bucket, in the server's ascending order.
+function chainLengthRows(chains) {
+  return chains.histogram.map(row => ({
+    label: `${row.chain_items} ${row.chain_items === 1 ? 'item' : 'items'} · ${row.passed} of ${row.total} passed`,
+    passed: row.passed,
+    failed: row.total - row.passed,
+    total: row.total,
+  }));
+}
+
+// The card's caption states the counting rule behind items landed per deep
+// verify: landed_via_chain is stamped on a chain's head and on each of its
+// links, and the denominator is every deep verify, the failed ones included.
+function deepChainsCaption(chains) {
+  if (!hasDeepVerifies(chains)) return NO_DEEP_CHAINS_CAPTION;
+  return 'items landed count heads and links · over every deep verify, failed ones included';
 }
 
 // The latency centiles are computed over attempts with a recorded duration
@@ -314,6 +367,229 @@ function landingRateReading(series) {
   return `now ${rateText(values[values.length - 1])}/day · mean ${meanText}`;
 }
 
+// ── verifying_now: the live "Verifying now" reading ────────────────────────
+
+// *project*'s live reading: the verifies in flight and the chains they build.
+function projectVerifyingNow(data, project) {
+  return projectServed(data, project, 'verifying_now');
+}
+
+// The panel head's reading of a known value: how many verifies are in flight,
+// and how many reserved chains have no verify. A held chain alone is not idle.
+function verifyingNowReading(value) {
+  const verifying = value.verifies.length;
+  const held = value.held_without_verify.length;
+  if (verifying === 0 && held === 0) return 'nothing verifying';
+  const counted = `${verifying} verifying`;
+  return held === 0 ? counted : `${counted} · ${held} held without a verify`;
+}
+
+// The words for each link flag the server serves (merge_chains.py::LinkFlag),
+// held once. A live link needs none.
+const LINK_FLAG_TEXT = Object.freeze({
+  live: '',
+  no_live_request: '⚠ no live request (cancelled while chained)',
+  landing: 'landing',
+});
+
+// The flag's limit (PRD plans/merge-chain-visibility-prd.md D18), as its title.
+const LINK_FLAG_LIMIT =
+  'read from one get_merge_queue reply and keyed by task id: a duplicate live ' +
+  'request for this task would hide this flag';
+
+// One chain link as shown: its task, its flag's words and the limit behind
+// them. A flag this table does not know renders verbatim, never blank.
+function linkView(link) {
+  const known = Object.prototype.hasOwnProperty.call(LINK_FLAG_TEXT, link.flag);
+  const text = known ? LINK_FLAG_TEXT[link.flag] : String(link.flag);
+  return { taskId: link.task_id, text, title: text && known ? LINK_FLAG_LIMIT : null };
+}
+
+// A span of seconds in MergeTab's age style ('42s', '5m', '1.9h'). The style's
+// one home: tabs.jsx::fmtAgeSecs delegates here for Currently queued's ages.
+function durationText(secs) {
+  if (secs < 60) return `${Math.round(secs)}s`;
+  const minutes = secs / 60;
+  if (minutes < 60) return `${minutes.toFixed(0)}m`;
+  return `${(minutes / 60).toFixed(1)}h`;
+}
+
+// How long a verify had run when the reading was taken: against the reading's
+// own as_of, not the browser clock, so it is a fact of the same measurement.
+function verifyAgeText(startedAt, asOf) {
+  const started = Date.parse(startedAt);
+  const measured = Date.parse(asOf);
+  if (!Number.isFinite(started) || !Number.isFinite(measured) || started > measured) return QUEUE_EM_DASH;
+  return durationText((measured - started) / 1000);
+}
+
+// 'building' until the chain's tip exists, then the tip and the hold left.
+function chainText(chain) {
+  if (!chain) return '';
+  if (chain.tip === null || chain.tip === undefined) return 'building';
+  const tip = `tip ${chain.tip.slice(0, 7)}`;
+  if (!Number.isFinite(chain.seconds_left)) return tip;
+  return `${tip} · hold ${durationText(chain.seconds_left)} left`;
+}
+
+function linkViews(chain) {
+  return chain ? chain.links.map(linkView) : [];
+}
+
+// A hole has no value to draw: a panel renders the head's reason, never a stale
+// row. datum.js::datumView decides what a hole is, so no reader here re-derives
+// it; the Verifying now and Recent verifies row builders all ask this.
+function knownQueueValue(datum) {
+  return viewOfQueueDatum(datum).isHole ? null : datum.value;
+}
+
+// One display row per verify in flight, in served order.
+function verifyRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.verifies.map(row => ({
+    taskId: row.task_id,
+    kind: row.kind,
+    hostText: row.host === null || row.host === undefined ? 'host —, dispatching' : row.host,
+    ageText: verifyAgeText(row.started_at, datum.as_of),
+    deadlineAt: row.deadline_at,
+    baseText: row.base_main_sha ? row.base_main_sha.slice(0, 7) : QUEUE_EM_DASH,
+    chainText: chainText(row.chain),
+    links: linkViews(row.chain),
+  }));
+}
+
+// One display row per reserved chain no verify row carries.
+function heldRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.held_without_verify.map(chain => ({
+    ownerTaskId: chain.owner_task_id,
+    chainText: chainText(chain),
+    links: linkViews(chain),
+  }));
+}
+
+// "Currently queued"'s mark for a task a verify names (D21: verifies_in_flight
+// is the one owner of "is X verifying"), keyed by task id under α.
+function inFlightText(value, taskId) {
+  const id = String(taskId);
+  return value.verifies.some(row => String(row.task_id) === id) ? 'in flight ↑' : '';
+}
+
+// ── verifies: the Recent verifies list ──────────────────────────────────────
+
+// *project*'s newest merge verifies, cancelled verifies and voided verdicts
+// over the window, each list with its window total
+// (dashboard/src/dashboard/data/merge_verifies.py::verifies_wire).
+function projectVerifies(data, project) {
+  return projectServed(data, project, 'verifies');
+}
+
+// The panel head's reading: each list's window total.
+function verifiesReading(value) {
+  return `${value.total} verifies · ${value.cancelled.total} cancelled · ${value.voided.total} voided`;
+}
+
+function shownOverTotal(list) {
+  return { shown: list.rows.length, total: list.total };
+}
+
+// Each list's rows shown over its window total, for its caption; null for a hole.
+function verifyTableTotals(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return null;
+  return {
+    verifies: shownOverTotal(value),
+    cancelled: shownOverTotal(value.cancelled),
+    voided: shownOverTotal(value.voided),
+  };
+}
+
+// The words for a deep row whose members the server could not name
+// (merge_verifies.py::MembersReading), held once. A recorded reading names the
+// members themselves; a reading this table does not know renders verbatim.
+const MEMBERS_READING_TEXT = Object.freeze({
+  before_9908: 'members unknown (before 9908)',
+  not_recorded: 'members not recorded',
+});
+
+function orDash(value) {
+  return value === null || value === undefined ? QUEUE_EM_DASH : String(value);
+}
+
+function msText(ms) {
+  return Number.isFinite(ms) ? durationText(ms / 1000) : QUEUE_EM_DASH;
+}
+
+// A single verify names no chain; a deep one its members in served order, the
+// head first, never sorted.
+function membersText(row) {
+  if (!row.deep) return '';
+  if (row.members_reading === 'recorded') return (row.members || []).join(' · ');
+  const known = Object.prototype.hasOwnProperty.call(MEMBERS_READING_TEXT, row.members_reading);
+  return known ? MEMBERS_READING_TEXT[row.members_reading] : String(row.members_reading);
+}
+
+const VERIFY_OUTCOME = Object.freeze({
+  true: { text: 'passed', tone: 'ok' },
+  false: { text: 'failed', tone: 'bad' },
+});
+
+function verifyOutcome(passed) {
+  return typeof passed === 'boolean' ? VERIFY_OUTCOME[passed] : { text: QUEUE_EM_DASH, tone: 'info' };
+}
+
+// One display row per served merge verify, newest first as served.
+function recentVerifyRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.rows.map(row => {
+    const outcome = verifyOutcome(row.passed);
+    return {
+      taskId: row.task_id,
+      at: row.timestamp,
+      runnerText: orDash(row.runner),
+      outcomeText: outcome.text,
+      outcomeTone: outcome.tone,
+      durationText: msText(row.duration_ms),
+      reasonText: orDash(row.runner_reason),
+      baseText: orDash(row.base_relation),
+      itemsText: orDash(row.chain_items),
+      membersText: membersText(row),
+      chainIdText: orDash(row.chain_id),
+    };
+  });
+}
+
+// One display row per served cancel; the fraction is of the host's median verify.
+function cancelledVerifyRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.cancelled.rows.map(row => ({
+    taskId: row.task_id,
+    at: row.timestamp,
+    causeText: orDash(row.cause),
+    elapsedText: msText(row.elapsed_ms),
+    fractionText: Number.isFinite(row.fraction) ? `${Math.round(row.fraction * 100)}% of median` : QUEUE_EM_DASH,
+    hostText: orDash(row.host),
+  }));
+}
+
+// One display row per served voided verdict.
+function voidedVerdictRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.voided.rows.map(row => ({
+    taskId: row.task_id,
+    at: row.timestamp,
+    itemCommitText: row.item_commit ? row.item_commit.slice(0, 7) : QUEUE_EM_DASH,
+    killerSiteText: orDash(row.killer_site),
+    verifyElapsedText: msText(row.verify_elapsed_ms),
+    chainIdText: orDash(row.chain_id),
+  }));
+}
+
 // Module-unique export const, never a bare `API` — the CANONICAL note in
 // datum.js's header, enforced at runtime by classic_script_scope.test.mjs.
 const MERGE_QUEUE_API = {
@@ -321,9 +597,6 @@ const MERGE_QUEUE_API = {
   inQueueOver,
   inQueueHistory,
   queuedSince,
-  projectSpeculative,
-  speculativeOver,
-  hitRateText,
   recentTotal,
   latencyCaption,
   projectDepth,
@@ -336,6 +609,27 @@ const MERGE_QUEUE_API = {
   attemptsHistory,
   worstP95Over,
   totalHint,
+  projectChains,
+  deepFailRateText,
+  itemsPerDeepVerifyText,
+  itemsPerDeepVerifyHint,
+  singleVerifyPassText,
+  singleVerifyPassHint,
+  chainLengthRows,
+  deepChainsCaption,
+  projectVerifyingNow,
+  verifyingNowReading,
+  verifyRows,
+  heldRows,
+  linkView,
+  inFlightText,
+  durationText,
+  projectVerifies,
+  verifiesReading,
+  verifyTableTotals,
+  recentVerifyRows,
+  cancelledVerifyRows,
+  voidedVerdictRows,
 };
 
 if (typeof module !== 'undefined' && module.exports) {

@@ -808,6 +808,10 @@ CREATE TABLE IF NOT EXISTS task_results (
     duration_ms         INTEGER DEFAULT 0,
     agent_invocations   INTEGER DEFAULT 0,
     execute_iterations  INTEGER DEFAULT 0,
+    -- Since task 5353: includes the failed attempt that ended the verify loop;
+    -- not backfilled.  The cutover is per run, not per date: a row is
+    -- post-cutover when its run's runs.code_sha contains task 5353's landing
+    -- commit.
     verify_attempts     INTEGER DEFAULT 0,
     -- Since task 8560: task-lifetime blocking review rounds
     -- (TaskArtifacts.get_review_cycles_total; reset only by a retired lineage
@@ -816,6 +820,10 @@ CREATE TABLE IF NOT EXISTS task_results (
     -- date (2026-12-02 at the earliest): a row is post-cutover when its run's
     -- runs.code_sha contains task 8560's landing commit.
     review_cycles       INTEGER DEFAULT 0,
+    -- Since task 5353: every steward the dispatch ran, including ones retired
+    -- mid-run; not backfilled.  The cutover is per run, not per date: a row is
+    -- post-cutover when its run's runs.code_sha contains task 5353's landing
+    -- commit.
     steward_cost_usd    REAL DEFAULT 0.0,
     steward_invocations INTEGER DEFAULT 0,
     completed_at        TEXT,

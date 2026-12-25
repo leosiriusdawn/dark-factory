@@ -15,47 +15,31 @@ Mines the EXISTING event store (no schema migration) for:
     runner-split fallback (runner is a broken depth proxy — flips sign
     across windows).
 
-Read-only: the runs.db is opened via a ``mode=ro`` SQLite URI, so the script is
-structurally incapable of writing to a live, continuously-written event store.
+Read-only: the runs.db is read through shared.runs_read
+(shared/src/shared/runs_read/query.py::read_runs_db), which opens it read-only
+and never creates a missing store, so the script is structurally incapable of
+writing to a live, continuously-written event store.
 
 Ported from the Phase-0 calibration-mining scratchpad prototype.
 """
 from __future__ import annotations
 
 import argparse
-import json
-import sqlite3
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import _checkout as _checkout
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow, events_of_types
+from shared.runs_read.query import Absent, Read, read_runs_db
 
-def load_events(
-    conn: sqlite3.Connection, event_type: str, since_days: int,
-) -> list[dict[str, Any]]:
-    """Load events of *event_type* from the last *since_days* days.
 
-    Returns a list of ``{'timestamp', 'task_id', 'data'}`` dicts, ordered by
-    insertion (``id``).  Malformed JSON in the ``data`` column degrades to an
-    empty dict rather than raising — the event store's ``emit`` is
-    fire-and-forget, so a truncated/corrupt row is possible and must not
-    abort the whole read.
-    """
-    rows = conn.execute(
-        "SELECT timestamp, task_id, data FROM events "
-        "WHERE event_type=? AND timestamp > datetime('now', ?) ORDER BY id",
-        (event_type, f'-{since_days} days'),
-    ).fetchall()
-    out = []
-    for ts, task_id, data in rows:
-        try:
-            parsed = json.loads(data) if data else {}
-        except json.JSONDecodeError:
-            parsed = {}
-        out.append({'timestamp': ts, 'task_id': task_id, 'data': parsed})
-    return out
+def _event_dict(row: EventRow) -> dict[str, Any]:
+    """*row* in the ``{'timestamp', 'task_id', 'data'}`` shape the compute functions take."""
+    return {'timestamp': row.timestamp.isoformat(), 'task_id': row.task_id, 'data': dict(row.data)}
 
 
 def compute_calibration(
@@ -65,8 +49,8 @@ def compute_calibration(
     """Compute the robust (event-store-only) calibration estimators.
 
     ``merge_verify_events`` / ``merge_attempt_events`` are lists of
-    ``{'task_id', 'data': {...}}`` dicts (the shape returned by
-    :func:`load_events`).  Pure function — no DB, no clock.
+    ``{'task_id', 'data': {...}}`` dicts (the shape :func:`main` maps each
+    read row to).  Pure function — no DB, no clock.
 
     Returns a dict with keys:
       per_attempt_pass_rate  — pass rate over ALL merge_verify events
@@ -138,7 +122,7 @@ def is_legacy_deep_label(data: dict[str, Any]) -> bool:
     """True for a row whose only depth signal is a legacy ``depth >= 2`` label.
 
     The rules are stated once in
-    orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry;
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
     this stdlib-only copy is locked to them by
     scripts/tests/test_chain_telemetry_agreement.py.
     """
@@ -158,7 +142,7 @@ def compute_per_chain_items(
 
     A row without a usable ``chain_items`` contributes to no bucket.  The
     rules are stated once in
-    orchestrator/src/orchestrator/chain_telemetry.py::summarize_chain_telemetry;
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
     this stdlib-only copy is locked to them by
     scripts/tests/test_chain_telemetry_agreement.py.
 
@@ -289,10 +273,10 @@ def format_report(
 def main(argv: Sequence[str]) -> int:
     """CLI entry point: load, calibrate, and print the report for a runs.db.
 
-    Returns 0 always (this is a read-only analysis; a missing/unreadable DB
-    surfaces as an uncaught exception from sqlite3, not a handled exit code
-    — matching the tool's `scripts/` siblings, which do not swallow I/O
-    errors on their positional path argument).
+    The window is ``now - --since days <= timestamp`` (the read model's
+    window rule). Returns 0 after printing the report; a missing or
+    unreadable DB prints ``<path>: <reason>`` to stderr and returns 1. A row
+    no producer could have written raises MalformedEventRow, naming the row.
     """
     parser = argparse.ArgumentParser(
         description='Calibrate merge-verify p_good/p_flake from an orchestrator runs.db.'
@@ -304,12 +288,16 @@ def main(argv: Sequence[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    conn = sqlite3.connect(f'{Path(args.db_path).resolve().as_uri()}?mode=ro', uri=True)
-    try:
-        merge_verify_events = load_events(conn, 'merge_verify', args.since)
-        merge_attempt_events = load_events(conn, 'merge_attempt', args.since)
-    finally:
-        conn.close()
+    since = datetime.now(UTC) - timedelta(days=args.since)
+    result = read_runs_db(
+        args.db_path, events_of_types([EventType.merge_verify, EventType.merge_attempt], since=since),
+    )
+    if not isinstance(result, Read):
+        reason = 'no such file' if isinstance(result, Absent) else result.reason
+        print(f'{args.db_path}: {reason}', file=sys.stderr)
+        return 1
+    merge_verify_events = [_event_dict(row) for row in result.value if row.event_type is EventType.merge_verify]
+    merge_attempt_events = [_event_dict(row) for row in result.value if row.event_type is EventType.merge_attempt]
 
     calibration = compute_calibration(merge_verify_events, merge_attempt_events)
     per_chain_items = compute_per_chain_items(merge_verify_events)

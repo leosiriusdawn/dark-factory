@@ -1,11 +1,13 @@
-"""A task's live scheduling priority, the lookup that answers it, and the one gate order.
+"""A task's live scheduling priority, the lookup that answers it, and the ranks of the gate order.
 
 The scheduler owns the facts (``orchestrator/src/orchestrator/scheduler.py::Scheduler.task_priority``);
 consumers that must not import the scheduler — the merge lane today, verify
 admission (task 8261) and the merge-pool pick next — are handed a
 :class:`TaskPriorityLookup` and read it through :func:`read_task_priority`,
 which never raises. :func:`order_key` is the only place a later gate's sort
-key is built. A leaf: it imports nothing from the orchestrator, so the config
+key is built. The gate order itself, ``GATE_RANK`` with ``PINNED`` ahead of
+every stored tier, is declared in ``shared/src/shared/task_priorities.py``;
+this module derives the ranks from it. A leaf: it imports nothing from the orchestrator, so the config
 and every gate can import it.
 """
 from __future__ import annotations
@@ -15,10 +17,8 @@ import math
 from datetime import UTC, datetime
 from typing import Protocol
 
-from shared.task_priorities import DEFAULT_TIER, PRIORITY_TIERS
+from shared.task_priorities import DEFAULT_TIER, GATE_RANK, PINNED
 
-PINNED = 'pinned'
-GATE_RANK: tuple[str, ...] = (PINNED, *PRIORITY_TIERS)
 _RANK_OF: dict[str, int] = {tier: rank for rank, tier in enumerate(GATE_RANK)}
 _HIGH_RANK = _RANK_OF['high']
 _UNKNOWN_TIER_RANK = _RANK_OF[DEFAULT_TIER]

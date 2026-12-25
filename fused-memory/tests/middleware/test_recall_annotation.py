@@ -21,7 +21,6 @@ from fused_memory.middleware.recall_annotation import (
     Binding,
     BoundTask,
     FactsUnavailable,
-    Reading,
     ResultLink,
     TaskBindings,
     bind_tasks,
@@ -34,6 +33,7 @@ from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.clip_disclosure import fit_at_word
 from fused_memory.utils.referent_resolution import DeclaredLink, Relation
+from fused_memory.utils.relation_reading import Reading
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

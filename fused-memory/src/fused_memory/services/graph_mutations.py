@@ -22,7 +22,7 @@ from fused_memory.backends.graphiti_client import (
     read_entity_nodes_checked,
 )
 from fused_memory.backends.identity_lock import IdentityLockOrder, IdentityLockReentry
-from fused_memory.middleware.entity_mint_storm_escalator import (
+from fused_memory.escalators.entity_mint_storm_escalator import (
     emit_entity_mint_storm_escalation,
 )
 from fused_memory.models.known_projects_remedy import KNOWN_PROJECTS_REMEDY
@@ -96,7 +96,7 @@ class GraphMutations:
         # (services/memory_mutations.py::MemoryMutations._mem0_update_storm_counters):
         # one agent's mints in another project cannot inflate the count filed
         # into this project's queue.
-        # No escalator OBJECT beside it: `middleware/entity_mint_storm_escalator`
+        # No escalator OBJECT beside it: `escalators/entity_mint_storm_escalator`
         # is a module FUNCTION taking project_root explicitly, so there is no
         # queue cache to own.
         self._entity_mint_storm_counters = AgentProjectStormCounters()
@@ -116,7 +116,7 @@ class GraphMutations:
         """The ``agent_id`` labels holding an entity-mint storm window in any project.
 
         The window counts mints by every operation in
-        ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``.
+        ``escalators/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``.
 
         The same bound as
         ``services/memory_mutations.py::MemoryMutations.mem0_update_storm_tracked_agents``,
@@ -671,7 +671,7 @@ class GraphMutations:
         project cannot inflate the count filed into this project's queue, so
         the number is reproducible from this project's own journal rows for
         the operations in
-        ``middleware/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``
+        ``escalators/entity_mint_storm_escalator.py::ENTITY_MINT_OPERATIONS``
         (each caller journals one of them). Recon stage ids
         (``recon-stage-<stage>``) are project-independent, which is why the
         project is part of the key. The threshold and window are read LIVE off

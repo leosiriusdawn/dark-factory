@@ -7,17 +7,11 @@ from __future__ import annotations
 
 import copy
 import enum
-import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-# Bound as codebook.py binds it: no module-level assignment precedes the
-# imports below, so they need no E402 suppression.
-if (_SHARED_SRC := str(Path(__file__).resolve().parents[2] / "shared" / "src")) not in sys.path:
-    sys.path.insert(0, _SHARED_SRC)
-
+import _checkout as _checkout
 from legibility import check_census_report, codebook, verdict
 from shared.finding_key import finding_key
 

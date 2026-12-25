@@ -11,8 +11,8 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -35,11 +35,20 @@ from orchestrator.agents.live_task_status import (
     parse_task_facts,
     render_live_task_status,
 )
+from orchestrator.agents.related_notes import (
+    RELATED_NOTES_KEY,
+    BulletLine,
+    ReplyPreviews,
+    reply_previews,
+    reported_unavailable,
+    weave_related_notes,
+)
 from orchestrator.mcp_lifecycle import (
     mcp_call,
     tool_error_text,
     tool_text_blocks,
 )
+from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +179,29 @@ def _filter_grouped_children(entry: dict, target: str) -> tuple[dict, int]:
     return {**entry, 'grouped': {**grouped, **shortened}}, dropped
 
 
+def _filter_related_notes(entry: dict, target: str) -> tuple[dict, int]:
+    """Drop cross-project previews from a kept result by the grouped-children rule, never editing *entry*.
+
+    A preview carries its source's projected origin tags as ``metadata``, so
+    :func:`_filter_child_list` judges it exactly as a nested child, a
+    relocated ``src_project`` included. Fails open like the grouped descent: a
+    value that is not a list is left as received and logged at WARNING.
+    """
+    previews = entry.get(RELATED_NOTES_KEY)
+    if previews is None:
+        return entry, 0
+    if not isinstance(previews, list):
+        logger.warning(
+            f'filter_foreign_project_results: entry {entry.get("id")!r} has '
+            f'{RELATED_NOTES_KEY!r} of type {type(previews).__name__}, not a list; left unfiltered'
+        )
+        return entry, 0
+    kept = _filter_child_list(previews, entry.get('id'), target)
+    if len(kept) == len(previews):
+        return entry, 0
+    return {**entry, RELATED_NOTES_KEY: kept}, len(previews) - len(kept)
+
+
 @dataclass(frozen=True)
 class FilteredResults:
     """What survived the cross-project filter, and how much did not.
@@ -186,7 +218,7 @@ class FilteredResults:
 
 
 def filter_foreign_project_results(results: Sequence[Any], project_id: str) -> FilteredResults:
-    """Drop results, and children nested in kept results, tagged to another project.
+    """Drop results, and children and related-note previews nested in kept results, tagged to another project.
 
     Untagged results are KEPT: Graphiti-sourced results carry no project tag,
     so dropping untagged ones would empty the block for most queries;
@@ -212,7 +244,8 @@ def filter_foreign_project_results(results: Sequence[Any], project_id: str) -> F
         # Only a KEPT entry is descended into: a dropped parent takes its
         # subtree with it, so counting its children would double-count.
         entry, nested = _filter_grouped_children(entry, target)
-        nested_dropped += nested
+        entry, previews = _filter_related_notes(entry, target)
+        nested_dropped += nested + previews
         kept.append(entry)
     return FilteredResults(tuple(kept), dropped, nested_dropped)
 
@@ -354,11 +387,11 @@ def _contesting_bullet(
     return _memory_bullet(child, parent_store, indent='  ', label=label)
 
 
-def _result_bullets(entry: dict, hits_by_id: Mapping[str, dict]) -> list[tuple[str, str | None]]:
+def _result_lines(entry: dict, hits_by_id: Mapping[str, dict]) -> list[BulletLine]:
     """One result's bullet, then its contesting children, then its other children.
 
-    Each bullet comes with the id of the record it shows, None for a record
-    with no usable id.
+    Each line carries the id of the record it shows, None for a record with no
+    usable id; the result is at depth 0 and its children at depth 1.
     """
     store = _entry_store(entry, UNKNOWN_STORE)
     bullet = _memory_bullet(entry, store)
@@ -366,18 +399,18 @@ def _result_bullets(entry: dict, hits_by_id: Mapping[str, dict]) -> list[tuple[s
         return []
     children = _grouped_children(entry)
     contesting = [
-        (child_bullet, _entry_id(child))
+        BulletLine(child_bullet, _entry_id(child), depth=1)
         for child in children
         if _is_contesting(child)
         and (child_bullet := _contesting_bullet(child, hits_by_id, store)) is not None
     ]
     others = [
-        (child_bullet, _entry_id(child))
+        BulletLine(child_bullet, _entry_id(child), depth=1)
         for child in children
         if not _is_contesting(child)
         and (child_bullet := _memory_bullet(child, store, indent='  ')) is not None
     ]
-    return [(bullet, _entry_id(entry)), *contesting, *others]
+    return [BulletLine(bullet, _entry_id(entry), depth=0), *contesting, *others]
 
 
 @dataclass(frozen=True)
@@ -386,7 +419,8 @@ class RenderedResults:
 
     ``shown_ids`` counts what was actually rendered: a top-level hit with no
     text renders nothing and is absent, and a grouped child rendered nested
-    under its parent is present.
+    under its parent is present. A related-note preview is not a record shown
+    directly, so its source is absent.
     """
 
     text: str
@@ -411,8 +445,16 @@ def render_results(results: Sequence[Any]) -> RenderedResults:
     that hit's store when the reply carries one, which is then not rendered
     again at its own rank, else from the grouped entry's capped ``content``.
     A superseded entry is tagged ``superseded by <id>`` in place,
-    never dropped or reordered.
+    never dropped or reordered. A result's related-note previews follow its
+    children (:func:`orchestrator.agents.related_notes.weave_related_notes`).
     """
+    lines = _lay_out(results)
+    [text] = weave_related_notes([lines], reply_previews(results).previews).texts
+    return RenderedResults(text, _shown_ids(lines))
+
+
+def _lay_out(results: Sequence[Any]) -> tuple[BulletLine, ...]:
+    """Search results as bullet lines by the rules of :func:`render_results`, related notes not yet placed."""
     entries = [entry for entry in results if isinstance(entry, dict)]
     hits_by_id: dict[str, dict] = {}
     for entry in entries:
@@ -425,15 +467,16 @@ def render_results(results: Sequence[Any]) -> RenderedResults:
         for child in _grouped_children(entry)
         if _is_contesting(child) and (child_id := _entry_id(child)) is not None
     }
-    shown: list[tuple[str, str | None]] = []
-    for entry in entries:
-        if _entry_id(entry) in rendered_under_parent:
-            continue
-        shown.extend(_result_bullets(entry, hits_by_id))
-    return RenderedResults(
-        text='\n'.join(bullet for bullet, _id in shown),
-        shown_ids=tuple(dict.fromkeys(id_ for _bullet, id_ in shown if id_ is not None)),
+    return tuple(
+        line
+        for entry in entries
+        if _entry_id(entry) not in rendered_under_parent
+        for line in _result_lines(entry, hits_by_id)
     )
+
+
+def _shown_ids(lines: Sequence[BulletLine]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(line.record_id for line in lines if line.record_id is not None))
 
 
 ENTITY_BLOCK_MAX_EDGES = 10
@@ -555,6 +598,8 @@ class SearchReply:
     results: tuple[Any, ...]
     failed_stores: tuple[str, ...] = ()
     task_facts: LiveTaskFacts | FactsUnavailable | None = None
+    related_notes_unavailable: str | None = None
+    """The error type when the reply says its related-note previews failed."""
 
 
 @dataclass(frozen=True)
@@ -604,6 +649,7 @@ def parse_search_reply(text: str) -> SearchReply | UnparsedReply | MemoryFailure
         return MemoryFailure.MALFORMED
     return SearchReply(
         tuple(payload['results']), reported_failed_stores(payload), reported_task_facts(payload),
+        reported_unavailable(payload),
     )
 
 
@@ -633,6 +679,14 @@ MEMORY_HINT_FAILURE_NOTICE = (
 MEMORY_HINT_DEGRADED_STORES_NOTICE = (
     '_Partial recall for the **{section}** hint "{query}": the {stores} store(s) failed._'
 )
+MEMORY_RELATED_NOTES_UNAVAILABLE_NOTICE = (
+    '_Related notes for **{section}** are missing: their read failed ({error_type}), '
+    'so a separately recorded warning may not be shown._'
+)
+MEMORY_HINT_RELATED_NOTES_UNAVAILABLE_NOTICE = (
+    '_Related notes for the **{section}** hint "{query}" are missing: their read failed '
+    '({error_type}), so a separately recorded warning may not be shown._'
+)
 """A hint's own notices name the hint, not the section.
 
 One failed hint does not empty ``## Task Hints`` when another hint
@@ -659,6 +713,7 @@ class MemoryQueryOutcome:
     failed_stores: tuple[str, ...] = ()
     task_facts: LiveTaskFacts | FactsUnavailable | None = None
     shown_ids: tuple[str, ...] = ()
+    related_notes_unavailable: str | None = None
 
 
 HINT_LABEL = '**Hint:** {query}'
@@ -692,7 +747,8 @@ def _section_notices(section: str, outcome: MemoryQueryOutcome) -> list[str]:
     unanswered.
     """
     return _health_notices(
-        outcome, MEMORY_SECTION_FAILURE_NOTICE, MEMORY_DEGRADED_STORES_NOTICE, section=section,
+        outcome, MEMORY_SECTION_FAILURE_NOTICE, MEMORY_DEGRADED_STORES_NOTICE,
+        MEMORY_RELATED_NOTES_UNAVAILABLE_NOTICE, section=section,
     )
 
 
@@ -700,19 +756,26 @@ def _hint_notices(query: str, outcome: MemoryQueryOutcome) -> list[str]:
     """The lines owed about one hint's health, each naming the hint *query*."""
     return _health_notices(
         outcome, MEMORY_HINT_FAILURE_NOTICE, MEMORY_HINT_DEGRADED_STORES_NOTICE,
+        MEMORY_HINT_RELATED_NOTES_UNAVAILABLE_NOTICE,
         section=TASK_HINT.section_title, query=query,
     )
 
 
 def _health_notices(
-    outcome: MemoryQueryOutcome, failure_notice: str, degraded_notice: str, **subject: str,
+    outcome: MemoryQueryOutcome,
+    failure_notice: str,
+    degraded_notice: str,
+    related_notice: str,
+    **subject: str,
 ) -> list[str]:
-    """A failed query's notice, then a degraded reply's, each formatted with *subject*."""
+    """A failed query's notice, a degraded reply's, then a failed related-note read's, each formatted with *subject*."""
     notices = []
     if outcome.failure:
         notices.append(failure_notice.format(**subject, reason=outcome.failure.value))
     if outcome.failed_stores:
         notices.append(degraded_notice.format(**subject, stores=', '.join(outcome.failed_stores)))
+    if outcome.related_notes_unavailable is not None:
+        notices.append(related_notice.format(**subject, error_type=outcome.related_notes_unavailable))
     return notices
 
 
@@ -859,40 +922,156 @@ def _warn_if_malformed(facts: LiveTaskFacts | FactsUnavailable | None, subject: 
         logger.warning(f'{subject} answered with a malformed {TASK_FACTS_KEY} field: {facts.reason}')
 
 
-def _search_outcome(
+@dataclass(frozen=True)
+class _ParsedSearch:
+    """One search reply parsed and filtered, its bullets laid out and its previews read but not yet placed.
+
+    ``lines`` is None when there is nothing to lay out (a failure, an honest
+    empty answer, or text rendered verbatim), and ``outcome`` is then final.
+    """
+
+    outcome: MemoryQueryOutcome
+    lines: tuple[BulletLine, ...] | None = None
+    previews: ReplyPreviews = ReplyPreviews()
+
+
+def _parse_search(
     text: str | MemoryFailure,
     subject: str,
     project_id: str,
     *,
     already_shown: frozenset[str] = frozenset(),
-) -> MemoryQueryOutcome:
-    """Parse, filter and render one search reply's text, or carry its failure.
+) -> _ParsedSearch:
+    """Parse, filter and lay out one search reply's text, or carry its failure.
 
     No text is an honest empty answer: the tool replied and recalled nothing.
-    A top-level result whose id is in *already_shown* is not rendered again.
+    A top-level result whose id is in *already_shown* is not laid out again,
+    but its previews are still read, so a warning it alone carried is not lost.
     """
     if isinstance(text, MemoryFailure):
-        return MemoryQueryOutcome(failure=text)
+        return _ParsedSearch(MemoryQueryOutcome(failure=text))
     if not text:
-        return MemoryQueryOutcome()
+        return _ParsedSearch(MemoryQueryOutcome())
     reply = parse_search_reply(text)
     if isinstance(reply, MemoryFailure):
         logger.warning(f'{subject} answered without a results list: {text!r}')
-        return MemoryQueryOutcome(failure=reply)
+        return _ParsedSearch(MemoryQueryOutcome(failure=reply))
     if isinstance(reply, UnparsedReply):
         logger.warning(f'{subject} answered with text that is not JSON; rendering it unfiltered')
-        return MemoryQueryOutcome(rendered=reply.text)
+        return _ParsedSearch(MemoryQueryOutcome(rendered=reply.text))
     filtered = filter_foreign_project_results(reply.results, project_id)
     _warn_if_malformed(reply.task_facts, subject)
-    fresh = [entry for entry in filtered.kept if _result_id(entry) not in already_shown]
-    rendered = render_results(fresh)
-    return MemoryQueryOutcome(
-        rendered=rendered.text,
+    previews = reply_previews(filtered.kept)
+    if previews.malformed or previews.over_limit:
+        logger.warning(
+            f'{subject} carried {previews.malformed} malformed related note(s) and '
+            f'{previews.over_limit} past the display limits; none of them is rendered'
+        )
+    lines = _lay_out([entry for entry in filtered.kept if _result_id(entry) not in already_shown])
+    outcome = MemoryQueryOutcome(
         dropped=filtered.dropped,
         nested_dropped=filtered.nested_dropped,
         failed_stores=reply.failed_stores,
         task_facts=reply.task_facts,
-        shown_ids=rendered.shown_ids,
+        shown_ids=_shown_ids(lines),
+        related_notes_unavailable=reply.related_notes_unavailable,
+    )
+    return _ParsedSearch(outcome, lines, previews)
+
+
+def _place_related_notes(parsed: Sequence[_ParsedSearch]) -> tuple[MemoryQueryOutcome, ...]:
+    """Each reply's final outcome, rendered with the related notes the whole of *parsed* carried.
+
+    A warning that could not be placed anywhere is logged at WARNING, so a lost
+    warning is never silent.
+    """
+    woven = weave_related_notes(
+        [lines for search in parsed if (lines := search.lines) is not None],
+        [preview for search in parsed for preview in search.previews.previews],
+    )
+    if woven.unplaced:
+        logger.warning(
+            f'MemoryRecall: {woven.unplaced} related note(s) had no place in the briefing '
+            '(their earlier record rendered no bullet, or its places were taken); none of them is rendered'
+        )
+    texts = iter(woven.texts)
+    return tuple(
+        search.outcome if search.lines is None else replace(search.outcome, rendered=next(texts))
+        for search in parsed
+    )
+
+
+@dataclass(frozen=True)
+class SectionReply:
+    """What one templated query fetched: its search reply text, and the graph channel's outcome when asked."""
+
+    title: str
+    query: str
+    search: str | MemoryFailure
+    entity: MemoryQueryOutcome | None = None
+
+
+@dataclass(frozen=True)
+class HintReply:
+    """What one of the task's hint queries fetched."""
+
+    query: str
+    search: str | MemoryFailure
+
+
+def compose_recall(
+    sections: Sequence[SectionReply],
+    hints: Sequence[HintReply],
+    project_id: str,
+    *,
+    loop_failure: MemoryFailure | None = None,
+) -> RecallTally:
+    """Render one dispatch's fetched replies into its tally; the one renderer of the block's sections.
+
+    Pure, so the live recall and an out-of-process audit
+    (``orchestrator/src/orchestrator/agents/recorded_recall.py``) render the
+    same replies identically. A hint result already shown above, by the
+    templated table or an earlier hint, is not rendered again; a record can
+    still reappear nested under a new parent, where it shows that parent's
+    grouping. Every reply is laid out before any related note is placed, so a
+    warning shows once in the whole block and never beside a source shown
+    directly, even by a later hint. *loop_failure* is set when fetching broke.
+    """
+    parsed = [
+        _parse_search(section.search, _search_subject(section.query), project_id)
+        for section in sections
+    ]
+    seen = {record_id for search in parsed for record_id in search.outcome.shown_ids}
+    for hint in hints:
+        hint_search = _parse_search(
+            hint.search, _search_subject(hint.query), project_id, already_shown=frozenset(seen),
+        )
+        seen.update(hint_search.outcome.shown_ids)
+        parsed.append(hint_search)
+    searches = _place_related_notes(parsed)
+    section_outcomes, hint_outcomes = searches[:len(sections)], searches[len(sections):]
+
+    rendered: list[str] = []
+    notices: list[str] = []
+    replies: list[MemoryQueryOutcome] = []
+    for section, outcome in zip(sections, section_outcomes, strict=True):
+        replies.append(outcome)
+        notices.extend(_section_notices(section.title, outcome))
+        blocks = [outcome.rendered]
+        if section.entity is not None:
+            replies.append(section.entity)
+            notices.extend(_section_notices(section.title + ENTITY_CHANNEL_SUFFIX, section.entity))
+            blocks.append(section.entity.rendered)
+        if body := '\n\n'.join(block for block in blocks if block):
+            rendered.append(f'## {section.title}\n\n{body}')
+    pairs = [(hint.query, outcome) for hint, outcome in zip(hints, hint_outcomes, strict=True)]
+    for query, outcome in pairs:
+        replies.append(outcome)
+        notices.extend(_hint_notices(query, outcome))
+    if hint_section := render_hint_section(pairs):
+        rendered.append(hint_section)
+    return RecallTally(
+        tuple(rendered), tuple(notices), searches, loop_failure, task_facts=_carried_task_facts(replies),
     )
 
 
@@ -944,8 +1123,8 @@ class MemoryRecall:
     def __init__(self, memory_url: str, project_id: str):
         self._memory_url = memory_url
         self._project_id = project_id
-        self._outage_streak = 0
-        """Consecutive dispatches whose recall produced nothing at all.
+        self._outages = StreakCounter()
+        """Consecutive dispatches whose recall produced nothing at all, keyed None.
 
         Counted across every workflow this process serves, because the
         question is about the shared SERVICE; any dispatch that recalled
@@ -964,85 +1143,40 @@ class MemoryRecall:
         return render_context_block(tally, self._project_id, scope.task_id)
 
     async def _recall(self, scope: BriefingScope, caller_agent_id: str) -> RecallTally:
-        """Fire the query table for *scope*, then its hint queries, and tally what each produced."""
-        sections: list[str] = []
-        notices: list[str] = []
-        searches: list[MemoryQueryOutcome] = []
-        replies: list[MemoryQueryOutcome] = []
+        """Fetch the query table for *scope*, then its hint queries, and compose what they returned."""
+        sections: list[SectionReply] = []
+        hints: list[HintReply] = []
+        loop_failure: MemoryFailure | None = None
         try:
             for spec, query in queries_for(scope):
-                outcome = await self._search(spec, query, caller_agent_id, scope.task_id)
-                searches.append(outcome)
-                replies.append(outcome)
-                notices.extend(_section_notices(spec.section_title, outcome))
-                blocks = [outcome.rendered]
-                if spec.wants_entity_block and scope.task_id:
-                    entity = await self._task_entity(scope.task_id)
-                    replies.append(entity)
-                    notices.extend(_section_notices(
-                        spec.section_title + ENTITY_CHANNEL_SUFFIX, entity,
-                    ))
-                    blocks.append(entity.rendered)
-                body = '\n\n'.join(block for block in blocks if block)
-                if body:
-                    sections.append(f'## {spec.section_title}\n\n{body}')
-            hints = await self._search_hints(
-                scope, caller_agent_id, (i for search in searches for i in search.shown_ids),
-            )
-            for query, outcome in hints:
-                searches.append(outcome)
-                replies.append(outcome)
-                notices.extend(_hint_notices(query, outcome))
-            if hint_section := render_hint_section(hints):
-                sections.append(hint_section)
+                search = await self._ask(spec, query, caller_agent_id, scope.task_id)
+                entity = (
+                    await self._task_entity(scope.task_id)
+                    if spec.wants_entity_block and scope.task_id else None
+                )
+                sections.append(SectionReply(spec.section_title, query, search, entity))
+            hints = await self._fetch_hints(scope, caller_agent_id)
         except Exception as e:
             # The loop itself broke rather than one query, so no section can
             # name it; it still counts toward the outage verdict.
             logger.warning(f'Failed to fetch memory context: {e}')
-            return RecallTally(
-                tuple(sections), tuple(notices), tuple(searches), MemoryFailure.TRANSPORT,
-                task_facts=_carried_task_facts(replies),
-            )
-        return RecallTally(
-            tuple(sections), tuple(notices), tuple(searches), task_facts=_carried_task_facts(replies),
-        )
+            loop_failure = MemoryFailure.TRANSPORT
+        try:
+            return compose_recall(sections, hints, self._project_id, loop_failure=loop_failure)
+        except Exception:
+            # A renderer fault degrades like a broken fetch loop rather than
+            # failing every dispatch prompt: memory is best effort, and one
+            # bad reply must not stop the fleet. The traceback is the signal.
+            logger.exception('Failed to render memory context; the briefing carries none')
+            return RecallTally(loop_failure=MemoryFailure.TRANSPORT)
 
-    async def _search_hints(
-        self, scope: BriefingScope, caller_agent_id: str, shown: Iterable[str],
-    ) -> list[tuple[str, MemoryQueryOutcome]]:
-        """Fire the task's own hint queries together, then render them in order, each skipping what is already *shown*.
-
-        The fetches run concurrently, so hint latency is the slowest hint
-        rather than their sum. Dedup affects only rendering, so it runs after
-        every reply is in: *shown* starts as what the templated table rendered
-        and grows with each hint's own rendered records, so no record renders
-        twice at top level in one block. A record can still reappear nested
-        under a new parent, where it shows that parent's grouping.
-        """
+    async def _fetch_hints(self, scope: BriefingScope, caller_agent_id: str) -> list[HintReply]:
+        """Fire the task's own hint queries together, so hint latency is the slowest hint rather than their sum."""
         texts = await asyncio.gather(*(
             self._ask(TASK_HINT, query, caller_agent_id, scope.task_id)
             for query in scope.hint_queries
         ))
-        seen = set(shown)
-        pairs: list[tuple[str, MemoryQueryOutcome]] = []
-        for query, text in zip(scope.hint_queries, texts, strict=True):
-            outcome = _search_outcome(
-                text, _search_subject(query), self._project_id, already_shown=frozenset(seen),
-            )
-            seen.update(outcome.shown_ids)
-            pairs.append((query, outcome))
-        return pairs
-
-    async def _search(
-        self,
-        spec: BriefingQuerySpec,
-        query: str,
-        caller_agent_id: str,
-        caller_task_id: str | None,
-    ) -> MemoryQueryOutcome:
-        """Ask one query, scoped by its spec and declaring who asks (D8), and render its reply."""
-        text = await self._ask(spec, query, caller_agent_id, caller_task_id)
-        return _search_outcome(text, _search_subject(query), self._project_id)
+        return [HintReply(query, text) for query, text in zip(scope.hint_queries, texts, strict=True)]
 
     async def _ask(
         self,
@@ -1119,12 +1253,12 @@ class MemoryRecall:
     def _note_outage(self, outage: bool) -> None:
         """Track the outage streak; log ERROR whenever it reaches a multiple of the threshold."""
         if not outage:
-            self._outage_streak = 0
+            self._outages.clear(None)
             return
-        self._outage_streak += 1
-        if self._outage_streak % MEMORY_OUTAGE_STREAK_THRESHOLD == 0:
+        count = self._outages.bump(None)
+        if count % MEMORY_OUTAGE_STREAK_THRESHOLD == 0:
             logger.error(
-                f'MemoryRecall: {self._outage_streak} consecutive dispatches recalled '
+                f'MemoryRecall: {count} consecutive dispatches recalled '
                 f'no memory at all for {self._project_id!r} — the memory service looks '
                 'unavailable, and every briefing since the streak began was assembled '
                 'without it'

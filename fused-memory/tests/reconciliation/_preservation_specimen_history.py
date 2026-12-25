@@ -58,7 +58,7 @@ def stage1_pass(
     candidates: Iterable[str] = (),
     unresolved: Iterable[str] = (),
     stats: dict[str, Any] | None = None,
-    stage_reports: dict[str, StageReport | dict] | None = None,
+    stage_reports: dict[StageId, StageReport] | None = None,
     run_type: RunType = RunType.full,
 ) -> ReconciliationRun:
     """A completed past run whose Stage-1 report records one observation.
@@ -69,7 +69,7 @@ def stage1_pass(
     at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
     if stage_reports is None:
         stage_reports = {
-            STAGE1_KEY: observation_report(
+            StageId.memory_consolidator: observation_report(
                 at=at, candidates=candidates, unresolved=unresolved, stats=stats,
             ),
         }

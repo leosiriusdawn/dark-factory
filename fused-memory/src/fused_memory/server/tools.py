@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
+import inspect
 import json
 import logging
 import os
@@ -17,16 +17,30 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
-import aiosqlite
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, StrictBool
-from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
+from shared.agent_identity import AgentIdentity, parse_agent_identity
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.delivered_check_siblings import NO_SIBLINGS
+from shared.locking import directory_locks
+from shared.mcp_envelope import error_envelope, wire_error_type
+from shared.pin_vocab import PinActor
+from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.scheduler_overrides import (
+    OverrideStore,
+    OverrideValidationError,
+    ParkEvictionRequestStore,
+    PinOrderCollision,
+    normalize_reorder_ids,
+    validate_clear_field,
+    validate_set_override_args,
+)
 from shared.task_metadata import TASK_METADATA_CAPABILITIES
-from shared.task_priorities import PRIORITY_TIERS
+from shared.task_metadata_wire import resolve_wire_write_modes
 from shared.task_statuses import ACTIVE
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_submit import is_ticket_id, looks_like_task_id
@@ -52,6 +66,7 @@ from fused_memory.backends.metadata_lookup import (
     InvalidMetadataLookupError,
     validate_metadata_query,
 )
+from fused_memory.backends.task_backend_errors import MetadataNotAnObjectError
 from fused_memory.backends.task_order import (
     InvalidTaskOrder,
     TaskOrder,
@@ -79,6 +94,15 @@ from fused_memory.mcp_tools.scheduler_state import (
     served_scheduler_state,
 )
 from fused_memory.memory_metadata import (
+    # The landed single home for the child-record wire names (task 3195/3197,
+    # PRD leaf delta). Grouping is strictly `metadata.parent_id` + the child
+    # `kind`, so write triage MUST spell them from here rather than as
+    # literals — a drift between the write side and the read side would
+    # produce children that exist but never group, which reads as content
+    # loss without being one.
+    AMENDMENT_KIND,
+    PARENT_ID_KEY,
+    SIGHTING_KIND,
     SUPERSEDED_BY_METADATA_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
@@ -94,6 +118,7 @@ from fused_memory.middleware.delivered_check_polarity_gate import (
     gate_submission,
     gate_update,
     lint_checks,
+    read_sibling_claims,
     with_polarity_warnings,
 )
 from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
@@ -114,7 +139,6 @@ from fused_memory.middleware.gitignored_deliverable_guard import (
     make_gitignore_probe,
 )
 from fused_memory.middleware.lock_charter_guard import (
-    directory_locks,
     extract_files,
     lock_charter_error,
 )
@@ -148,6 +172,7 @@ from fused_memory.middleware.task_interceptor import (
     TaskInterceptor,
     TicketStoreNotConfiguredError,
     interceptor_write_succeeded,
+    update_metadata_payload,
 )
 from fused_memory.middleware.task_text_write_guard import TASK_TEXT_FP_KEY, text_fp_of
 from fused_memory.middleware.trigger_chain_guard import trigger_chain_open_error
@@ -221,19 +246,11 @@ from fused_memory.server.finding_citation_gate import (
     validate_motivating_finding_ids,
 )
 from fused_memory.server.grouped_read import (
-    # The landed single home for the child-record wire names (task 3195/3197,
-    # PRD leaf delta). Grouping is strictly `metadata.parent_id` + the child
-    # `kind`, so write triage MUST spell them from here rather than as
-    # literals — a drift between the write side and the read side would
-    # produce children that exist but never group, which reads as content
-    # loss without being one.
-    AMENDMENT_KIND,
     CONTESTED_METADATA_KEY,
     GROUPING_SKIPPED_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
     group_memory_document,
     group_search_reply,
+    matched_child_ids,
 )
 from fused_memory.server.guard_excerpt import excerpt_fields
 from fused_memory.server.link_ack import LINK_ACK_KEY, link_ack
@@ -271,6 +288,11 @@ from fused_memory.server.near_duplicate_guard import (
 )
 from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.rejected_write_recording import record_rejected_write
+from fused_memory.server.related_notes import (
+    RELATED_NOTES_UNAVAILABLE_KEY,
+    ReadSurface,
+    RelatedNotes,
+)
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -295,6 +317,7 @@ from fused_memory.server.topic_ordinal import (
 )
 from fused_memory.server.triage_candidate import CallerControl
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
+from fused_memory.server.triage_writer import LiveRequest, TriageWriter
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     FAIL_OPEN_ESCALATION_ID_KEY,
@@ -418,258 +441,87 @@ class _CascadePreflightOutcome(NamedTuple):
 
 
 # ---------------------------------------------------------------------------
-# Scheduler-override constants
+# Scheduler-override and park-eviction stores
 #
-# _OVERRIDE_SCHEMA is an intentional duplicate of orchestrator.overrides._SCHEMA.
-# fused-memory has no orchestrator dependency in pyproject.toml; adding one
-# would invert the dependency graph.  (The priority tiers, TERMINAL_STATUSES
-# and ACTIVE_TASK_STATUSES are imported from their canonical homes in shared
-# rather than duplicated here — see _VALID_TASK_STATUSES below.)
+# shared.scheduler_overrides owns both SQLite files: their schemas, the
+# connection setup, the transactions and the argument validation.  The tools
+# below call it through asyncio.to_thread and issue no SQL of their own; these
+# helpers are the synchronous bodies of those hops.  Each write is journaled by
+# the store in its own transaction (scheduler_overrides.db::pin_transitions),
+# attributed to fused-memory.  Constructing a store
+# creates its file, so each write helper runs the store's own argument check
+# first: input the tool rejects leaves no database behind.  The one exception is
+# reorder_pin_queue's set-equality check, which needs the current pin set and
+# so runs inside the store's write transaction.
 # ---------------------------------------------------------------------------
 
-_OVERRIDE_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS overrides (
-    project_root  TEXT NOT NULL,
-    task_id       TEXT NOT NULL,
-    boost_tier    TEXT,
-    pinned        INTEGER NOT NULL DEFAULT 0,
-    pin_order     INTEGER,
-    reserve_now   INTEGER NOT NULL DEFAULT 0,
-    ttl_until     TEXT,
-    created_at    TEXT NOT NULL,
-    updated_at    TEXT NOT NULL,
-    source        TEXT NOT NULL DEFAULT 'operator',
-    PRIMARY KEY (project_root, task_id)
-);
 
-CREATE INDEX IF NOT EXISTS idx_overrides_pinned
-    ON overrides(project_root, pinned, pin_order);
-"""  # Source of truth: orchestrator/src/orchestrator/overrides.py::_SCHEMA
-
-# Mirrors orchestrator/src/orchestrator/overrides.py::_migrate_add_source_column.
-# Every write through these tools is an operator write, so it stamps this value
-# and takes ownership of the row from the starvation watchdog.
-_OPERATOR_SOURCE = 'operator'
+def _override_store(project_root: str) -> OverrideStore:
+    return OverrideStore(scheduler_overrides_db(project_root))
 
 
-async def _migrate_overrides_source_column(db: aiosqlite.Connection) -> None:
-    """Add ``source`` to a pre-ownership overrides table, idempotently.
-
-    The orchestrator migrates the same file, so losing the race to its ALTER
-    ('duplicate column name') is success, not failure.
-    """
-    cursor = await db.execute('PRAGMA table_info(overrides)')
-    columns = {row[1] for row in await cursor.fetchall()}
-    if 'source' in columns:
-        return
-    try:
-        await db.execute(
-            'ALTER TABLE overrides ADD COLUMN source TEXT NOT NULL '
-            f"DEFAULT '{_OPERATOR_SOURCE}'"
-        )
-    except aiosqlite.OperationalError as exc:
-        if 'duplicate column name' not in str(exc):
-            raise
-
-# Valid field names for clear_task_priority_override.
-# Mirrors orchestrator.overrides.OverrideStore.clear_override validation at
-# orchestrator/src/orchestrator/overrides.py:258.
-_VALID_CLEAR_FIELDS: frozenset[str] = frozenset({'boost_tier', 'pinned', 'reserve_now', 'ttl'})
-
-
-def _overrides_db_path(project_root: str) -> Path:
-    """Return the canonical path to ``scheduler_overrides.db`` for *project_root*.
-
-    Single source of truth for ``<root>/data/orchestrator/scheduler_overrides.db``
-    so that :func:`_open_overrides_db`, :func:`_connect_overrides_db`,
-    :func:`_checkpoint_overrides_db`, and the existence guard
-    :func:`_checkpoint_overrides_db_if_exists` can never drift from each other.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'scheduler_overrides.db'
-
-
-async def _open_overrides_db(
+def _set_override_sync(
     project_root: str,
+    task_id: str,
     *,
-    autocommit: bool = False,
-) -> aiosqlite.Connection:
-    """Open (and initialise) the scheduler_overrides.db for project_root.
-
-    Creates parent directories on first call, runs idempotent DDL, and
-    applies the full Phase-3 durability pragma triad (journal_mode=WAL,
-    busy_timeout, synchronous=FULL, wal_autocheckpoint=100,
-    journal_size_limit=64MiB) via ``apply_full_durability_pragmas``.
-    See ``docs/task-recovery-2026-05-13/`` for the production incident that
-    mandated this convention across all fused-memory SQLite stores.
-
-    When ``autocommit=True`` the connection is opened with
-    ``isolation_level=None`` and ``timeout=30`` so callers can use explicit
-    ``BEGIN IMMEDIATE`` / ``COMMIT`` / ``ROLLBACK`` to serialize
-    read-then-write sequences against concurrent writers.  Mirrors the
-    source-of-truth concurrency contract at
-    orchestrator/src/orchestrator/overrides.py:177-195 which documents
-    why ``set_override`` MUST use this pattern.
-    """
-    db_path = _overrides_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    if autocommit:
-        db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
-    else:
-        db = await connect_daemon(str(db_path))
-    # busy_timeout=30000ms when autocommit so BEGIN IMMEDIATE will wait up
-    # to 30s for the write lock (matches source-of-truth timeout=30 above).
-    busy_ms = 30000 if autocommit else 5000
-    await apply_full_durability_pragmas(db, busy_timeout_ms=busy_ms)
-    await db.executescript(_OVERRIDE_SCHEMA)
-    await _migrate_overrides_source_column(db)
-    return db
+    boost_tier: str | None,
+    pinned: bool | None,
+    pin_order: int | None,
+    reserve_now: bool | None,
+    ttl_until: datetime | None,
+) -> None:
+    validate_set_override_args(
+        boost_tier=boost_tier, pinned=pinned, pin_order=pin_order, ttl_until=ttl_until,
+    )
+    _override_store(project_root).set_override(
+        project_root,
+        task_id,
+        boost_tier=boost_tier,
+        pinned=pinned,
+        pin_order=pin_order,
+        reserve_now=reserve_now,
+        ttl_until=ttl_until,
+        actor=PinActor.FUSED_MEMORY,
+    )
 
 
-async def _connect_overrides_db(
-    project_root: str,
-    *,
-    autocommit: bool = False,
-) -> aiosqlite.Connection:
-    """Open scheduler_overrides.db with the full durability pragma triad — no DDL.
-
-    Thinner sibling to :func:`_open_overrides_db`.  Applies the same five
-    Phase-3 pragmas (via ``apply_full_durability_pragmas``) but skips the
-    ``_OVERRIDE_SCHEMA`` DDL step.  Use when the schema is guaranteed to
-    exist already (e.g. :func:`_checkpoint_overrides_db`, which only needs a
-    live connection with correct pragmas — re-running DDL on every checkpoint
-    tick is wasted IO and can produce spurious write-lock contention).
-
-    When ``autocommit=True`` the connection is opened with
-    ``isolation_level=None`` and ``timeout=30``, matching the semantics of
-    :func:`_open_overrides_db`.
-    """
-    db_path = _overrides_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    if autocommit:
-        db = await connect_daemon(str(db_path), timeout=30, isolation_level=None)
-    else:
-        db = await connect_daemon(str(db_path))
-    busy_ms = 30000 if autocommit else 5000
-    await apply_full_durability_pragmas(db, busy_timeout_ms=busy_ms)
-    return db
+def _clear_override_sync(project_root: str, task_id: str, field: str | None) -> None:
+    validate_clear_field(field)
+    _override_store(project_root).clear_override(
+        project_root, task_id, field, actor=PinActor.FUSED_MEMORY,
+    )
 
 
-async def _checkpoint_overrides_db(project_root: str) -> CheckpointResult:
-    """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` on the scheduler_overrides.db.
-
-    Opens a fresh connection via :func:`_connect_overrides_db` (no DDL —
-    schema must already exist), executes a TRUNCATE checkpoint, parses the
-    result row into a ``CheckpointResult`` named-tuple, and closes the
-    connection.
-
-    Using :func:`_connect_overrides_db` rather than :func:`_open_overrides_db`
-    avoids re-running ``_OVERRIDE_SCHEMA`` DDL on every checkpoint tick, which
-    would be wasted IO and could produce spurious write-lock contention in a
-    periodic-checkpoint loop.
-
-    Callers drive this helper to bound WAL growth on the override DB.  It is
-    invoked from the periodic checkpoint loop via the existence-guarded wrapper
-    :func:`_checkpoint_overrides_db_if_exists`, which is registered per known
-    project in ``server.background_loops.collect_checkpoint_targets`` and driven by
-    ``periodic_checkpoint_loop`` on the standard ``CHECKPOINT_INTERVAL`` cadence.
-
-    Returns:
-        ``CheckpointResult(busy, log, checkpointed)`` — same shape as
-        ``AsyncSqliteBase.checkpoint()`` so future wiring slots in with no
-        adapter.  ``busy == 0`` means all WAL frames were checkpointed.
-
-    Raises:
-        RuntimeError: if ``PRAGMA wal_checkpoint`` returns no rows (should not
-            happen in normal operation; mirrors ``AsyncSqliteBase.checkpoint``
-            at ``shared/src/shared/async_sqlite_base.py:199-200``).
-    """
-    db = await _connect_overrides_db(project_root)
-    try:
-        async with db.execute('PRAGMA wal_checkpoint(TRUNCATE)') as cur:
-            row = await cur.fetchone()
-        if row is None:
-            raise RuntimeError('PRAGMA wal_checkpoint returned no rows')
-        return CheckpointResult(int(row[0]), int(row[1]), int(row[2]))
-    finally:
-        await db.close()
+def _reorder_pin_queue_sync(project_root: str, ordered_task_ids: list[str] | str) -> None:
+    normalize_reorder_ids(ordered_task_ids)
+    _override_store(project_root).reorder_pin_queue(
+        project_root, ordered_task_ids, actor=PinActor.FUSED_MEMORY,
+    )
 
 
-async def _checkpoint_overrides_db_if_exists(project_root: str) -> CheckpointResult:
-    """Checkpoint the override DB only if it already exists on disk.
-
-    Returns ``CheckpointResult(0, 0, 0)`` immediately when
-    ``scheduler_overrides.db`` is absent — preventing the periodic checkpoint
-    loop from creating empty DB files (+ WAL + SHM side-cars) for projects that
-    have never set an override.  When the file exists, delegates to
-    :func:`_checkpoint_overrides_db`.
-
-    The existence check is re-evaluated on every call (every
-    ``CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
-    on the next tick.  The TOCTOU window between ``exists()`` and
-    ``_connect_overrides_db`` is benign: a racing create yields a harmless
-    empty-DB checkpoint.
-
-    Returns:
-        ``CheckpointResult(busy, log, checkpointed)`` — ``(0, 0, 0)`` if absent;
-        otherwise the result of :func:`_checkpoint_overrides_db`.
-    """
-    if not await asyncio.to_thread(_overrides_db_path(project_root).exists):
-        return CheckpointResult(0, 0, 0)
-    return await _checkpoint_overrides_db(project_root)
+def _pin_queue_sync(project_root: str) -> list[dict[str, Any]]:
+    return [
+        {
+            'task_id': task_id,
+            'boost_tier': row.boost_tier,
+            'pinned': row.pinned,
+            'pin_order': row.pin_order,
+            'reserve_now': row.reserve_now,
+            'ttl_until': row.ttl_until.isoformat() if row.ttl_until is not None else None,
+            'source': row.source.value,
+        }
+        for task_id, row in _override_store(project_root).get_pin_queue(project_root)
+    ]
 
 
-# ---------------------------------------------------------------------------
-# Park-eviction request constants
-#
-# Intentional duplicate of orchestrator.park_eviction_requests._SCHEMA and
-# orchestrator.config.park_eviction_requests_db_path.  fused-memory has no
-# orchestrator dependency in pyproject.toml; adding one would invert the
-# dependency graph (park_eviction_requests.py documents this at the module level).
-# Hand-mirroring with a source-of-truth comment is the accepted convention —
-# the same pattern used for _OVERRIDE_SCHEMA above.
-# ---------------------------------------------------------------------------
-
-_PARK_EVICTION_SCHEMA = """\
-CREATE TABLE IF NOT EXISTS park_eviction_requests (
-    task_id       TEXT NOT NULL,
-    project_root  TEXT NOT NULL,
-    requested_at  TEXT NOT NULL
-);
-"""  # Source of truth: orchestrator/src/orchestrator/park_eviction_requests.py:46-52
+def _enqueue_park_eviction_sync(task_id: str, canonical_root: str) -> None:
+    ParkEvictionRequestStore(park_eviction_requests_db(canonical_root)).enqueue(
+        task_id, canonical_root,
+    )
 
 
-def _park_eviction_db_path(project_root: str) -> Path:
-    """Return the canonical path to ``park_eviction_requests.db`` for *project_root*.
-
-    Mirrors ``orchestrator.config.park_eviction_requests_db_path`` — a SEPARATE
-    file from ``scheduler_overrides.db`` (see PRD §D3 separate-file pattern).
-
-    Source of truth: orchestrator/src/orchestrator/config.py:1971-1977.
-    """
-    return Path(project_root) / 'data' / 'orchestrator' / 'park_eviction_requests.db'
-
-
-async def _open_park_eviction_db(project_root: str) -> aiosqlite.Connection:
-    """Open (and initialise) the park_eviction_requests.db for *project_root*.
-
-    Creates parent directories on first call, applies the full Phase-3 durability
-    pragma triad (journal_mode=WAL, busy_timeout=5000ms, synchronous=FULL,
-    wal_autocheckpoint=100, journal_size_limit=64MiB), and runs idempotent DDL.
-
-    WAL growth is bounded by ``wal_autocheckpoint=100`` combined with the
-    scheduler draining (DELETE) every tick — no periodic-checkpoint wiring
-    is needed for this low-volume table.
-
-    Non-autocommit variant: a single INSERT has no read-modify-write race, so
-    the BEGIN IMMEDIATE pattern used by ``_open_overrides_db`` for pin-order
-    serialization is unnecessary here.
-    """
-    db_path = _park_eviction_db_path(project_root)
-    await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
-    db = await connect_daemon(str(db_path))
-    await apply_full_durability_pragmas(db, busy_timeout_ms=5000)
-    await db.executescript(_PARK_EVICTION_SCHEMA)
-    return db
+def _override_validation_error(exc: OverrideValidationError) -> dict[str, Any]:
+    return {'error': str(exc), 'error_type': 'ValidationError'}
 
 
 _CATEGORY_MEANINGS: Mapping[MemoryCategory, str] = MappingProxyType({
@@ -793,7 +645,7 @@ def _canonicalize_project_id_arg(project_id: str) -> tuple[str, dict[str, str] |
     try:
         return canonicalize_project_id(project_id), None
     except PathShapedProjectIdError as e:
-        return project_id, {'error': str(e), 'error_type': type(e).__name__}
+        return project_id, error_envelope(e)
 
 
 #: The refusal a read tool gives a prefix that names several ids; the uuid
@@ -1154,8 +1006,11 @@ def _validate_update_memory_arms(
     return None
 
 
-def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str, str, dict | None]:
+def _extract_causation(metadata: dict | None, identity: AgentIdentity) -> tuple[str, str, dict | None]:
     """Extract or generate causation_id, determine source, clean metadata.
+
+    The source is 'full_recon' for a recon-stage caller in either spelling
+    (shared/agent_identity.py::AgentIdentity.is_recon_stage).
 
     Returns (causation_id, source, cleaned_metadata).
     """
@@ -1169,7 +1024,7 @@ def _extract_causation(metadata: dict | None, agent_id: str | None) -> tuple[str
         causation_id = str(uuid_mod.uuid4())
 
     source = 'mcp_tool'
-    if agent_id and agent_id.startswith('recon-stage-'):
+    if identity.is_recon_stage:
         source = 'full_recon'
 
     return causation_id, source, cleaned
@@ -1179,7 +1034,7 @@ def _resolve_identity(
     agent_id: str | None,
     session_id: str | None,
     ctx: Context[Any, Any, Any] | None,
-) -> tuple[str | None, str | None]:
+) -> tuple[AgentIdentity, str | None]:
     """Derive agent_id/session_id from MCP Context when not explicitly set.
 
     - agent_id ← ctx.session.client_params.clientInfo.name
@@ -1187,9 +1042,13 @@ def _resolve_identity(
 
     Explicit caller values always take precedence. Gracefully returns
     originals on stdio transport, stateless HTTP, or missing context.
+
+    The agent_id comes back parsed (shared/agent_identity.py::AgentIdentity),
+    so every gate classifies the caller with one grammar; a handler forwards
+    and records ``identity.raw``, the string exactly as received.
     """
     if ctx is None:
-        return agent_id, session_id
+        return parse_agent_identity(agent_id), session_id
 
     if agent_id is None:
         client_params = getattr(ctx.session, 'client_params', None)
@@ -1207,7 +1066,7 @@ def _resolve_identity(
             if isinstance(val, str):
                 session_id = val
 
-    return agent_id, session_id
+    return parse_agent_identity(agent_id), session_id
 
 
 # ---------------------------------------------------------------------------
@@ -1645,11 +1504,18 @@ def create_mcp_server(
     read_deadline: ReadDeadline | None = None,
     add_memory_replay: AddMemoryReplay | None = None,
     triage_observer: TriageObserver | None = None,
+    related_notes: RelatedNotes | None = None,
+    triage_writer: TriageWriter | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools.
 
     ``triage_observer`` (write-triage shadow, task 14596) is handed each fresh,
     triaged add_memory write; ``None`` leaves the write path exactly as it was.
+    ``triage_writer`` (``server/triage_writer.py``, task 14602) may file an
+    authorized live veto standalone; ``None`` leaves every filing as it was.
+    ``related_notes`` (``server/related_notes.py``, task 14597) decorates the
+    search, get_memory_by_id and get_memories_by_metadata replies; ``None``
+    leaves every reply exactly as it was.
     """
 
     mcp = SchemaCachingFastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
@@ -1662,6 +1528,20 @@ def create_mcp_server(
     )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
+
+    async def _decorate_related(
+        entries: list[dict[str, Any]], *, surface: ReadSurface, project_id: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """*entries* with their related notes, and the reply fields a contained fault adds (else ``{}``)."""
+        if related_notes is None:
+            return entries, {}
+        decorated = await related_notes.decorate(
+            entries, surface=surface, project_id=project_id,
+            text_cap=resolve_judge_field_chars(memory_service),
+        )
+        if decorated.unavailable is None:
+            return decorated.entries, {}
+        return decorated.entries, {RELATED_NOTES_UNAVAILABLE_KEY: decorated.unavailable}
     _taskmaster_configured = task_interceptor is not None
     _task_facts_reader: TaskFactsReader | None = task_interceptor
 
@@ -2876,7 +2756,7 @@ def create_mcp_server(
                     'replacement_memory_id': replacement_memory_id,
                     'citing_tasks': citing_tasks,
                     'check_error': str(exc),
-                    'check_error_type': type(exc).__name__,
+                    'check_error_type': wire_error_type(exc),
                     'hint': _CITATION_REPLACEMENT_CHECK_FAILED_HINT,
                 }, None
             if replacement_cache is not None:
@@ -2937,7 +2817,7 @@ def create_mcp_server(
                 'replacement_memory_id': replacement_memory_id,
                 'unrepointed': [],
                 'repoint_error': str(exc),
-                'repoint_error_type': type(exc).__name__,
+                'repoint_error_type': wire_error_type(exc),
                 'hint': _CITATION_SCAN_FAILED_HINT,
             }, None
 
@@ -2972,7 +2852,7 @@ def create_mcp_server(
             'error_type': 'CitationScanFailed',
             'memory_id': memory_id,
             'scan_error': str(scan_error),
-            'scan_error_type': type(scan_error).__name__,
+            'scan_error_type': wire_error_type(scan_error),
             'hint': _CITATION_SCAN_FAILED_HINT,
         }
 
@@ -3029,7 +2909,7 @@ def create_mcp_server(
                 'error_type': 'CascadeCitationScanIncomplete',
                 'memory_id': memory_id,
                 'scan_error': str(exc),
-                'scan_error_type': type(exc).__name__,
+                'scan_error_type': wire_error_type(exc),
                 'hint': _CASCADE_SCAN_INCOMPLETE_HINT,
             }, []
 
@@ -3588,7 +3468,8 @@ def create_mcp_server(
                 metadata['task_id'] fallback here — a declaration overrides
                 only the derived content scan.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -3678,11 +3559,7 @@ def create_mcp_server(
                     ),
                     'error_type': 'ValidationError',
                 }
-        if (
-            isinstance(agent_id, str)
-            and agent_id.startswith('recon-stage-')
-            and is_mixed_temporal_framing(content)
-        ):
+        if identity.is_recon_stage and is_mixed_temporal_framing(content):
             return {
                 'error': 'mixed_temporal_framing_write_blocked',
                 'error_type': 'ReconMixedFramingWriteRejected',
@@ -3692,12 +3569,12 @@ def create_mcp_server(
         # task 3142 / PRD leaf pi: verify completion claims naming a concrete
         # commit / ticket against the live authorities and TAG the episode when
         # one cannot be confirmed. Deliberately NOT under a
-        # recon-stage- guard like the mixed-framing gate above: this one only
+        # recon-stage guard (AgentIdentity.is_recon_stage) like the mixed-framing gate above: this one only
         # labels, so it costs a non-recon writer nothing, and a false completion
         # claim damages the corpus identically whoever writes it. Reported only
         # after the service call below; see _report_unverified_claims.
         unverified_flag = await _completion_claim_gate(content, agent_id, project_id)
-        causation_id, op_source, _ = _extract_causation(metadata, agent_id)
+        causation_id, op_source, _ = _extract_causation(metadata, identity)
         extra: dict[str, Any] = {}
         if unverified_flag is not None:
             # Ride the same channel temporal_context does — a service parameter,
@@ -4060,7 +3937,8 @@ def create_mcp_server(
                       remedy. Absence is never rejected. Recorded on every
                       write — see the note above.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -4084,7 +3962,7 @@ def create_mcp_server(
                 content=content,
                 project_id=project_id,
                 category=category,
-                agent_id=agent_id,
+                identity=identity,
                 session_id=session_id,
                 metadata=metadata,
                 dual_write=dual_write,
@@ -4098,13 +3976,14 @@ def create_mcp_server(
         content: str,
         project_id: str,
         category: str | None,
-        agent_id: str | None,
+        identity: AgentIdentity,
         session_id: str | None,
         metadata: dict | None,
         dual_write: bool,
         entities: Any,
     ) -> WriteAttempt:
         """add_memory's write past identity and project validation; run under its replay key."""
+        agent_id = identity.raw
         if err := await _backlog_gate(project_id):
             return WriteAttempt.refused(err)
         if category is not None and category not in _VALID_CATEGORIES:
@@ -4167,8 +4046,7 @@ def create_mcp_server(
         metadata = strip_uuid_prefix_override(metadata)
         if (
             category == 'temporal_facts'
-            and isinstance(agent_id, str)
-            and agent_id.startswith('recon-stage-')
+            and identity.is_recon_stage
             and is_mixed_temporal_framing(content)
         ):
             return WriteAttempt.refused(await record_rejected_write(
@@ -4422,7 +4300,7 @@ def create_mcp_server(
         claim_kwargs: dict[str, Any] = (
             {'unverified_claim': True} if unverified_flag is not None else {}
         )
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
         if isinstance(cleaned_meta, dict):
             # allow_near_duplicate is a write-time-only control flag for the
             # guard above; it must never be persisted into stored metadata.
@@ -4504,6 +4382,12 @@ def create_mcp_server(
         # of what this fresh write was decided on; the observer's id becomes
         # the write's journal id, shared by an attach and its fallback, so the
         # trial settles from the journal. Changes no ack.
+        caller_controls = _caller_controls(
+            allow_near_duplicate=allow_near_duplicate,
+            owns_attach_keys=caller_owns_attach_keys,
+            declares_supersession=caller_declares_supersession,
+            completion_record=caller_is_completion_record,
+        )
         write_op_id = None
         if triage_observer is not None and triage_decision is not None and judge_meter is not None:
             write_op_id = _offer_to_shadow(
@@ -4515,14 +4399,24 @@ def create_mcp_server(
                 category=category or '',
                 content=content,
                 decision=triage_decision,
-                caller_controls=_caller_controls(
-                    allow_near_duplicate=allow_near_duplicate,
-                    owns_attach_keys=caller_owns_attach_keys,
-                    declares_supersession=caller_declares_supersession,
-                    completion_record=caller_is_completion_record,
-                ),
+                caller_controls=caller_controls,
                 judge_meter=judge_meter,
             )
+        # The live writer (task 14602): asked before the metadata is built, and
+        # only an authorized veto comes back; every other write files as before.
+        override = None
+        if triage_writer is not None and triage_decision is not None:
+            override = await triage_writer.propose(LiveRequest(
+                project_id=project_id,
+                write_key=write_key,
+                write_op_id=write_op_id,
+                category=category or '',
+                content=content,
+                decision=triage_decision,
+                caller_controls=caller_controls,
+                dual_write=dual_write,
+                previews_readable=related_notes is not None,
+            ))
         write_meta = cleaned_meta
         if attached_to is not None:
             # Every key written here is an ATTACH_OWNED_KEY (the triage-contest
@@ -4566,70 +4460,72 @@ def create_mcp_server(
                 write_meta[CONTESTED_METADATA_KEY] = True
                 # Read by link-heal's H1 row 2: a contest triage made is healable.
                 write_meta[TRIAGE_CONTESTED_METADATA_KEY] = True
-        try:
-            result = await memory_service.add_memory(
+        # Bound once: the override, the baseline and C1's fallback differ only
+        # in their metadata. A direct call, not a functools.partial, so the
+        # write-site census (tests/test_memory_write_census.py) still sees it.
+        async def write(*, metadata: dict[str, Any] | None, **override: Any) -> Any:
+            return await memory_service.add_memory(
+                metadata=metadata,
                 content=content,
                 category=category,
                 project_id=project_id,
                 agent_id=agent_id,
                 session_id=session_id,
-                metadata=write_meta,
                 dual_write=dual_write,
                 causation_id=causation_id,
                 _source=source,
-                # Forwarded VERBATIM, unparsed: `entities_gate` above has
-                # already proved this list parses (a malformed one cannot reach
-                # here), and `MemoryService` is the single site that resolves
-                # and encodes it. Parsing twice would fork what `declared` means
-                # between this boundary and the producer.
-                declared_referents=entities,
-                write_op_id=write_op_id,
-                **claim_kwargs,
-            )
-        except Exception:
-            if attached_to is None:
-                # Not an attach — this is the ordinary write failing, exactly
-                # as it would without triage. Surface it through
-                # @mcp_tool_errors() unchanged; swallowing it here would
-                # invent a success the caller never got.
-                raise
-            # C1's sharpest case: the REDIRECT failed, so the WRITE must not.
-            # Without this fallback triage would convert a write that
-            # succeeded before this leaf into a hard failure — content loss
-            # caused by the mechanism built to prevent it. Retried standalone
-            # with the SAME full content and the caller's own metadata, i.e.
-            # the exact pre-triage outcome. The failed parent link is dropped:
-            # re-sending it would just fail the same way.
-            logger.exception(
-                'write_triage: attaching to canonical=%r failed; falling back to '
-                'a standalone store of the same content (contract C1: never '
-                'lose content, never block a write)',
-                attached_to,
-            )
-            _triage_fail_open_counter.record(project=project_id)
-            fail_open_stage = FailOpenStage.ATTACH_WRITE
-            attached_to = None
-            result = await memory_service.add_memory(
-                content=content,
-                category=category,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                metadata=cleaned_meta,
-                dual_write=dual_write,
-                causation_id=causation_id,
-                _source=source,
-                # KEPT, unlike the failed parent link this fallback deliberately
-                # drops — and for the same reason it keeps the full content: the
-                # retry is meant to reproduce the exact pre-triage outcome. A
-                # silently downgraded referent source is content loss in the
-                # telemetry dimension: the write would land stamped `derived`
+                # Forwarded VERBATIM, unparsed: `entities_gate` above has already
+                # proved this list parses (a malformed one cannot reach here), and
+                # `MemoryService` is the single site that resolves and encodes it.
+                # Parsing twice would fork what `declared` means between this
+                # boundary and the producer. C1's fallback KEEPS it, unlike the
+                # failed parent link it deliberately drops, for the same reason it
+                # keeps the full content: the retry reproduces the exact pre-triage
+                # outcome. A silently downgraded referent source is content loss in
+                # the telemetry dimension: the write would land stamped `derived`
                 # while the agent believes it declared, and nothing would say so.
                 declared_referents=entities,
                 write_op_id=write_op_id,
-                # Kept for the same reason: the pre-triage write carried the tag.
+                # Kept on every path for the same reason: the pre-triage write
+                # carried the tag.
                 **claim_kwargs,
+                # The override's related_note and intent gate, on its path only.
+                **override,
             )
+
+        result = None
+        if override is not None and triage_writer is not None:
+            result = await triage_writer.finalize_triage(override, functools.partial(write, metadata=cleaned_meta))
+        if result is not None:
+            # The authorized veto landed standalone: no attach to report.
+            attached_to = None
+        else:
+            try:
+                result = await write(metadata=write_meta)
+            except Exception:
+                if attached_to is None:
+                    # Not an attach — this is the ordinary write failing, exactly
+                    # as it would without triage. Surface it through
+                    # @mcp_tool_errors() unchanged; swallowing it here would
+                    # invent a success the caller never got.
+                    raise
+                # C1's sharpest case: the REDIRECT failed, so the WRITE must not.
+                # Without this fallback triage would convert a write that
+                # succeeded before this leaf into a hard failure — content loss
+                # caused by the mechanism built to prevent it. Retried standalone
+                # with the SAME full content and the caller's own metadata, i.e.
+                # the exact pre-triage outcome. The failed parent link is dropped:
+                # re-sending it would just fail the same way.
+                logger.exception(
+                    'write_triage: attaching to canonical=%r failed; falling back to '
+                    'a standalone store of the same content (contract C1: never '
+                    'lose content, never block a write)',
+                    attached_to,
+                )
+                _triage_fail_open_counter.record(project=project_id)
+                fail_open_stage = FailOpenStage.ATTACH_WRITE
+                attached_to = None
+                result = await write(metadata=cleaned_meta)
         if attached_to is not None and not attach_write_durable(result):
             # A RAISE IS ONLY HALF THE FAILURE SURFACE — and the smaller half,
             # the same asymmetry `triage_write` handles for retrieval.
@@ -4745,8 +4641,8 @@ def create_mcp_server(
         path — so this write is structurally exempt from Mem0's (any
         future) dedup behaviour. Always Mem0-only: never routes to
         Graphiti, regardless of category. Gated server-side on the
-        caller-supplied (or MCP-context-derived) agent_id starting with
-        'recon-stage-'; any other value is rejected with a
+        caller-supplied (or MCP-context-derived) agent_id naming a recon
+        stage; any other value is rejected with a
         DedupExemptNotPermitted error dict (returned, not raised).
 
         Note: like the other recon-stage gates in this file, this checks
@@ -4771,18 +4667,20 @@ def create_mcp_server(
                       preferences_and_norms, procedural_knowledge, observations_and_summaries.
                       Stamped into metadata as a tag only — this tool is always Mem0-only,
                       so category does not affect store routing.
-            agent_id: Which agent is writing. Must start with 'recon-stage-' or the
+            agent_id: Which agent is writing. Must name a recon stage
+                      ('recon-stage-*' or 'reconciliation-stage*') or the
                       write is rejected (optional, auto-derived from MCP context).
                       This is a naming-convention check, not authentication.
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Arbitrary key-value pairs (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         # Recon-stage authorization gate runs first — it is the whole point
         # of this tool — so an unauthorized caller is rejected before any
         # project/backlog/category validation work (or the diagnostics those
         # gates return) happens on its behalf.
-        if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+        if not identity.is_recon_stage:
             return {
                 'error': 'dedup_exempt_write_not_permitted',
                 'error_type': 'DedupExemptNotPermitted',
@@ -4824,7 +4722,7 @@ def create_mcp_server(
         # is stripped here too.
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
         result = await memory_service.add_system_record(
             content=content,
             project_id=project_id,
@@ -4876,7 +4774,8 @@ def create_mcp_server(
             agent_id: Must be 'recon-stage-memory_consolidator' (optional,
                       auto-derived from MCP context).
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if agent_id != PROPOSER_AGENT_ID:
             return {
                 'error': 'consolidation_proposal_not_permitted',
@@ -5099,7 +4998,8 @@ def create_mcp_server(
             'task_facts' is the live task store.  Nothing is added inside a
             result.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5166,9 +5066,23 @@ def create_mcp_server(
                     extra={'project_id': project_id},
                 )
                 grouped_results = [r.model_dump() for r in results]
-            response: dict[str, Any] = {'results': grouped_results}
+            response: dict[str, Any] = {}
             if skipped is not None:
                 response[GROUPING_SKIPPED_KEY] = skipped
+            # Pre-repair redirect count (write-triage shadow): the ids of the
+            # children this reply folded into their parents, never the query.
+            # note_redirects is synchronous and never raises.
+            if triage_observer is not None and (folded := matched_child_ids(grouped_results)):
+                triage_observer.note_redirects(project_id, folded)
+            # After ranking, promotion and grouping, so a related note never
+            # moves or groups a hit. The telemetry below summarises the ranked hits
+            # only: read_telemetry.summarize_search_results ignores related_notes,
+            # so a preview's source id never reaches result_summary.
+            grouped_results, related_fault = await _decorate_related(
+                grouped_results, surface=ReadSurface.SEARCH, project_id=project_id,
+            )
+            response.update(related_fault)
+            response['results'] = grouped_results
             task_facts = await task_facts_field(
                 results, project_id=project_id, reader=_task_facts_reader, known_projects=_kp,
                 declared_links_unavailable=getattr(results, 'declared_links_unavailable', None),
@@ -5273,7 +5187,8 @@ def create_mcp_server(
             'reason', e.g. 'project not registered'). A malformed ref, or more than 100
             refs, answers a ValidationError for the whole call, never an entry.
         """
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5587,7 +5502,7 @@ def create_mcp_server(
         Returns:
             {'memories': [...], 'project_id': ..., 'filters': ..., 'limit': ...,
             'truncated': bool, 'total': int} on success, or {'error': ..., 'error_type': ...}
-            on failure.
+            on failure. A record may carry related_notes, separate records that qualify it.
         """
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
@@ -5608,6 +5523,12 @@ def create_mcp_server(
         else:
             total = returned
         truncated = total > returned
+        # Decorated after the counts, so total and truncated describe the raw list.
+        related_fault: dict[str, Any] = {}
+        if isinstance(memories, list):
+            memories, related_fault = await _decorate_related(
+                memories, surface=ReadSurface.METADATA, project_id=project_id,
+            )
         return {
             'memories': memories,
             'project_id': project_id,
@@ -5615,6 +5536,7 @@ def create_mcp_server(
             'limit': limit,
             'truncated': truncated,
             'total': total,
+            **related_fault,
         }
 
     @mcp.tool()
@@ -5701,7 +5623,8 @@ def create_mcp_server(
             read. Any other non-uuid id is a ``ValidationError`` with a ``hint``.
 
             ``{'found': True, 'memory_id', 'project_id', 'content', 'metadata'}``
-            on a hit (``metadata`` is the full raw Qdrant payload); ``{'found':
+            on a hit (``metadata`` is the full raw Qdrant payload; optional
+            ``related_notes``); ``{'found':
             False, 'memory_id', 'project_id'}`` on a genuine miss — plus
             ``'tombstone': {'deleter', 'deleting_run_id', 'deleting_agent_id',
             'deleted_at', 'absorbed_by', victim
@@ -5830,6 +5753,11 @@ def create_mcp_server(
             grouped = None
         if grouped:
             hit['grouped'] = grouped
+        # After grouping, so a child keeps its grouped.parent block as it is.
+        [hit], related_fault = await _decorate_related(
+            [hit], surface=ReadSurface.EXACT, project_id=project_id,
+        )
+        hit.update(related_fault)
         return hit
 
     @mcp.tool()
@@ -5884,7 +5812,8 @@ def create_mcp_server(
         The reply also carries search's top-level 'task_facts' field (see search)
         for the tasks the nodes and their edges are about or mention.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -5963,7 +5892,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6024,7 +5954,7 @@ def create_mcp_server(
                 params={'entity_uuid': entity_uuid},
                 result_summary={'found': False},
             )
-            miss = {'error': str(e), 'error_type': type(e).__name__}
+            miss = error_envelope(e)
             if resolved_from_prefix is not None:
                 miss |= {'entity_uuid': entity_uuid, 'resolved_from_prefix': resolved_from_prefix}
             return miss
@@ -6068,7 +5998,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6088,7 +6019,7 @@ def create_mcp_server(
                 params=params,
                 result_summary={'found': False},
             )
-            return {'error': str(e), 'error_type': type(e).__name__}
+            return error_envelope(e)
         except Exception as e:
             await _log_read(
                 operation='get_edge_by_uuid',
@@ -6133,7 +6064,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6199,7 +6131,8 @@ def create_mcp_server(
             agent_id: Which agent is reading (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6219,7 +6152,7 @@ def create_mcp_server(
                 params=params,
                 result_summary={'found': False},
             )
-            return {'error': str(e), 'error_type': type(e).__name__}
+            return error_envelope(e)
         except Exception as e:
             await _log_read(
                 operation='get_episode_by_uuid',
@@ -6394,7 +6327,8 @@ def create_mcp_server(
         fails partway is not confirmed, so the children it had already
         destroyed get no tombstone.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -6488,7 +6422,7 @@ def create_mcp_server(
             await memory_service.refuse_if_curator_retained(
                 [resolved_id], project_id=project_id, cascade=cascade,
             )
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         # Same write-time override idiom as add_memory's allow_near_duplicate
         # (see below in this module): read off the RAW envelope, and only a
         # LITERAL True counts — a truthy 'yes' must not unlock an irreversible
@@ -6799,7 +6733,8 @@ def create_mcp_server(
                 (error_type RedactionAddsText otherwise). Logged.
         """
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
 
         # (1b) Arm PRESENCE only — the gate below asks "is this caller
         # authorized for THESE arms", which is not a question an argument set
@@ -6885,7 +6820,7 @@ def create_mcp_server(
         ):
             return err
 
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         reply = await memory_service.update_memory(
             memory_id=memory_id,
             project_id=project_id,
@@ -7140,7 +7075,8 @@ def create_mcp_server(
             ``disabled`` covers both the global switch and a topic retired
             for this project.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         # (1) AUTHORIZE before any other work, mirroring `update_memory`'s
         # ordering and for its stated reason: an unauthorized caller is
         # turned away before anything is done on its behalf and before it
@@ -7213,7 +7149,7 @@ def create_mcp_server(
         # is stripped here too.
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
-        causation_id, source, cleaned_meta = _extract_causation(metadata, agent_id)
+        causation_id, source, cleaned_meta = _extract_causation(metadata, identity)
 
         # (3) CITATION PRE-FLIGHT over the whole delete set — the same gate
         # `delete_memory` runs, in its non-mutating `scan_only` mode, reached
@@ -7640,11 +7576,7 @@ def create_mcp_server(
                 # refusal costs one id: the loop runs on, because the ids that
                 # CAN fold should, and re-running to fold them later would
                 # re-write the canonical — the +1-per-pass ratchet.
-                failed_deletes.append({
-                    'id': supersede_id,
-                    'error': str(exc),
-                    'error_type': type(exc).__name__,
-                })
+                failed_deletes.append({'id': supersede_id, **error_envelope(exc)})
                 continue
             deleted.append(supersede_id)
 
@@ -7677,11 +7609,7 @@ def create_mcp_server(
                     project_id=project_id, memory_id=supersede_id
                 )
             except Exception as exc:
-                survivor_check_failed.append({
-                    'id': supersede_id,
-                    'error': str(exc),
-                    'error_type': type(exc).__name__,
-                })
+                survivor_check_failed.append({'id': supersede_id, **error_envelope(exc)})
                 continue
             if still_there:
                 survivors.append(supersede_id)
@@ -7952,7 +7880,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -7960,7 +7889,7 @@ def create_mcp_server(
             return err
         if err := _known_project_gate(project_id):
             return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.delete_episode(
             episode_id=episode_id,
             project_id=project_id,
@@ -8008,7 +7937,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8026,7 +7956,7 @@ def create_mcp_server(
                 ),
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.redact_episode_content(
             episode_uuid=episode_uuid,
             new_content=new_content,
@@ -8084,7 +8014,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8124,7 +8055,7 @@ def create_mcp_server(
                 'error': 'update_edge requires fact, invalid_at, or clear_invalid_at',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.update_edge(
             edge_uuid=edge_uuid,
             fact=normalised_fact,
@@ -8181,7 +8112,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8201,7 +8133,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.refresh_entity_summary(
             entity_uuid=entity_uuid or None,
             entity_name=resolved_name or None,
@@ -8249,7 +8181,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8265,7 +8198,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.set_entity_summary(
             entity_uuid=entity_uuid or None,
             entity_name=entity_name or None,
@@ -8316,7 +8249,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8332,7 +8266,7 @@ def create_mcp_server(
                 'error': 'Either entity_uuid or entity_name must be provided',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.rename_entity(
             entity_uuid=entity_uuid or None,
             entity_name=entity_name or None,
@@ -8384,7 +8318,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8405,7 +8340,7 @@ def create_mcp_server(
                 'error': 'deprecated_uuid and surviving_uuid must be different',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.merge_entities(
             deprecated_uuid=deprecated_uuid,
             surviving_uuid=surviving_uuid,
@@ -8463,7 +8398,8 @@ def create_mcp_server(
             metadata: Optional key-value pairs (may contain _causation_id for recon)
             expected_old_endpoint_uuid: Full uuid the moved end must hold (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8490,7 +8426,7 @@ def create_mcp_server(
                 'error': "which_end must be 'source' or 'target'",
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.reassign_edge(
             edge_uuid=edge_uuid,
             new_endpoint_uuid=new_endpoint_uuid,
@@ -8539,7 +8475,8 @@ def create_mcp_server(
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
@@ -8550,7 +8487,7 @@ def create_mcp_server(
                 'error': 'entity_uuid must be a non-empty string',
                 'error_type': 'ValidationError',
             }
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.delete_entity(
             entity_uuid=entity_uuid,
             project_id=project_id,
@@ -8639,7 +8576,8 @@ def create_mcp_server(
             ``status == 'refused'`` is the mint-specific one.
         """
         # (1) Identity first — nothing downstream can gate an unresolved agent_id.
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
 
         # (2) The shared mint gate: authorization, the project gates, the
         # canonical name and the referent, in that order (`_entity_mint_gate`).
@@ -8647,7 +8585,7 @@ def create_mcp_server(
         if err:
             return err
 
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.ensure_entity_node(
             name=name,
             project_id=project_id,
@@ -8701,7 +8639,8 @@ def create_mcp_server(
             'new_entity_name', 'moved_edges', 'failed_edges'}, or a refusal
             {'status': 'refused', 'error', 'error_type', ...}.
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = await _entity_mint_gate(agent_id, project_id, new_name)
         if err:
             return err
@@ -8715,7 +8654,7 @@ def create_mcp_server(
         for edge_uuid in edge_uuids:
             if err := validate_full_uuid(edge_uuid, field_name='edge_uuids'):
                 return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.split_entity(
             entity_uuid=entity_uuid,
             new_name=new_name,
@@ -8769,13 +8708,14 @@ def create_mcp_server(
             entity_uuids: When provided (non-empty), target exactly these entity
                 UUIDs, bypassing staleness detection (optional)
         """
-        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        identity, session_id = _resolve_identity(agent_id, session_id, ctx)
+        agent_id = identity.raw
         project_id, err = _canonicalize_project_id_arg(project_id)
         if err:
             return err
         if err := validate_project_id(project_id):
             return err
-        causation_id, source, _ = _extract_causation(metadata, agent_id)
+        causation_id, source, _ = _extract_causation(metadata, identity)
         return await memory_service.rebuild_entity_summaries(
             project_id=project_id,
             force=force,
@@ -10230,7 +10170,8 @@ def create_mcp_server(
             tag: Tag context (optional)
             agent_id: Which agent is asking (optional, auto-derived from MCP context)
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -10412,7 +10353,8 @@ def create_mcp_server(
                 as ``cancel_reason``; no echo means none was written.
                 docs/task-authoring.md §9.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = _normalize_project_root(project_root)
@@ -10699,7 +10641,9 @@ def create_mcp_server(
                 not deprecated.
 
                 Cheaper non-bypassing alternative: supply accurate
-                ``metadata.files`` / ``files_to_modify``.  When those attest
+                ``metadata.files`` (the one declared-files key;
+                ``metadata.files_to_modify`` is refused as
+                ``files_to_modify_retired``).  When those attest
                 work in the filing project, the task-3106
                 attribution gate suppresses the prose advisory on its own, with
                 no bypass and no audit record.  Use only when sure the task
@@ -10717,7 +10661,8 @@ def create_mcp_server(
                 create with no status transition, so it is not forwarded to
                 the interceptor.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
@@ -10841,11 +10786,12 @@ def create_mcp_server(
         # operational-routing comment records for itself.
         #
         # WHY RECON-SCOPED. Enforcement fires only for
-        # agent_id.startswith('recon-stage-'), mirroring execution_class_error's
+        # a recon-stage caller (shared/agent_identity.py::AgentIdentity.is_recon_stage),
+        # mirroring execution_class_error's
         # exemption. That is also why the corpus read below costs nothing on
         # the general submit_task path: the guard's own cheap gates
         # (recon-scoped, is-a-gate, has-a-subject) all run before the lambda
-        # is ever awaited, so an exempt caller pays one string startswith.
+        # is ever awaited, so an exempt caller pays one agent_id parse.
         #
         # statuses=sorted(ACTIVE) pushes the non-terminal filter into the
         # backend's WHERE status IN (...) rather than fetching every task and
@@ -11297,7 +11243,7 @@ def create_mcp_server(
         no longer exists.
 
         Each result carries: ``task_id``, ``title``, ``description``,
-        ``files_to_modify``, ``priority``, ``updated_at``, ``score`` (cosine
+        ``files``, ``priority``, ``updated_at``, ``score`` (cosine
         similarity, higher = more similar), and ``status``.
 
         When the task corpus cannot be searched (an embedder or Qdrant
@@ -11324,7 +11270,8 @@ def create_mcp_server(
             query=query, similar_to=similar_to, limit_requested=limit, limit=limit_used,
             score_threshold=score_threshold, caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
         )
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         normalized = _normalize_project_root(project_root)
         project_id = None if isinstance(normalized, dict) else resolve_project_id(normalized)
         try:
@@ -11496,7 +11443,8 @@ def create_mcp_server(
             no file is a recorded landing with no path rows); both differ from
             "nothing landed on these files", so show them. Invalid input answers a ValidationError before any read.
         """
-        agent_id, session_id = _resolve_identity(None, None, ctx)
+        identity, session_id = _resolve_identity(None, None, ctx)
+        agent_id = identity.raw
         try:
             query = parse_landed_files_query(
                 paths=paths, since=since, exclude_task_ids=exclude_task_ids, limit=limit,
@@ -11562,7 +11510,8 @@ def create_mcp_server(
         (``defect_event_invalid``). Each refusal is
         ``{'success': False, 'error': <code>, 'task_id', ..., 'detail'}``.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('task_id', task_id):
             return err
         normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -11607,7 +11556,8 @@ def create_mcp_server(
         That deny removes the tool on the claude backend only: the codex
         backend drops MCP deny specs.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('task_id', task_id):
             return err
         normalized = await asyncio.to_thread(_normalize_project_root, project_root)
@@ -11763,7 +11713,9 @@ def create_mcp_server(
         and the payload names each offending check, its diagnosis code
         (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped`` /
         ``unevaluable_descriptor``, plus the ``vacuous_present_self_referential``
-        and ``vacuous_present_comment_only`` refinements) and the remedy. Repair
+        and ``vacuous_present_comment_only`` refinements, and
+        ``substrate_not_green`` for a ``role='substrate'`` check that does not
+        hold at the authoring tree) and the remedy. Repair
         the descriptor and re-commit; ``shared.delivered_check_polarity`` holds
         the rules, ``fused_memory.middleware.delivered_check_polarity_gate`` the
         write-path gate every task write shares, and ``docs/task-authoring.md``
@@ -11779,9 +11731,12 @@ def create_mcp_server(
         could not be evaluated at all (no git, root not a repo, unresolvable
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
-        ``absent_overbroad`` and ``filename_self_scoped`` warnings (each is
-        genuinely undecidable at authoring time, so it is advisory by
-        design). Each entry is ``{task_id, name, code, severity, message}``.
+        ``absent_overbroad``, ``absent_overbroad_sibling``,
+        ``present_anchor_moved_by_sibling`` and ``filename_self_scoped``
+        warnings (each is genuinely undecidable at authoring time, so it is
+        advisory by design). For the two sibling codes the lint consults the
+        ``expect=absent`` descriptors of the project's other non-terminal
+        tasks, batch members included; a task is never its own sibling. Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
 
@@ -11863,6 +11818,23 @@ def create_mcp_server(
         # lock-charter rejection. Rules and rationale:
         # fused_memory.middleware.delivered_check_polarity_gate.
         polarity_warnings: list[dict[str, Any]] = []
+        # The other open tasks' removal claims (task 7150), read once and only
+        # when a released batch carries checks; a failed read judges without.
+        siblings = NO_SIBLINGS
+        if target_status == 'pending' and any(
+            extract_delivered_checks(task.get('metadata') if isinstance(task, dict) else None)
+            for task in tasks_data
+        ):
+            siblings = await read_sibling_claims(
+                lambda limit, offset: task_interceptor.find_tasks_by_metadata(
+                    project_root,
+                    DELIVERED_CHECKS_METADATA_KEY,
+                    statuses=sorted(s.value for s in ACTIVE),
+                    limit=limit,
+                    offset=offset,
+                    include_value=True,
+                )
+            )
         for tid, task in zip(ids, tasks_data, strict=False):
             meta = task.get('metadata') if isinstance(task, dict) else None
             dirs = directory_locks(extract_files(meta))
@@ -11877,12 +11849,14 @@ def create_mcp_server(
                 files=extract_files(meta),
                 project_root=project_root,
                 task_id=tid,
+                siblings=siblings,
             )
             if verdict.rejection is not None:
                 return verdict.rejection
             polarity_warnings.extend(verdict.warnings)
 
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         result = await task_interceptor.set_task_status(
             task_id=','.join(ids),
             status=target_status,
@@ -11964,7 +11938,8 @@ def create_mcp_server(
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):
             return _normalized
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         report = await resync_sidecars(
             project_root=_normalized,
             task_interceptor=task_interceptor,
@@ -11984,6 +11959,7 @@ def create_mcp_server(
         append: bool | None = None,
         tag: str | None = None,
         metadata_mode: str | None = None,
+        text_mode: str = 'replace',
         title: str | None = None,
         description: str | None = None,
         details: str | None = None,
@@ -12001,19 +11977,27 @@ def create_mcp_server(
         ``priority``, ``dependencies``) and ``metadata``.  Status is not
         writable here: a non-None ``status`` is refused with
         ``error == 'status_via_update_task'`` and nothing is written; change
-        status with ``set_task_status``. Each non-None text, priority or
-        dependencies field overwrites its column; ``metadata`` merges per
-        ``metadata_mode``. Only ``details``/``prompt`` can APPEND, and only
-        when ``append=True``. ``title``,
-        ``description`` and ``priority`` are REPLACE-ONLY, so combining any
-        of them with ``append=True`` is REJECTED rather than silently
-        overwriting what is already there (task 4039) — to EXTEND one of
-        them, ``get_task`` first, concatenate locally, and send back the
-        COMPLETE new value with ``append`` omitted.
+        status with ``set_task_status``.
+
+        A write states two independent axes, checked at this boundary by
+        ``shared.task_metadata_wire::write_modes`` (a refusal is
+        ``error_type='WriteModeError'``, and it carries a ``repaired_call``
+        only where resending it is safe):
+
+        - ``metadata_mode`` ('merge', 'additive', 'replace') is REQUIRED with
+          ``metadata`` and refused without it.
+        - ``text_mode`` ('replace', the default, or 'append') applies to
+          ``details``/``prompt`` only. ``title``, ``description`` and
+          ``priority`` are REPLACE-ONLY: with ``text_mode='append'`` they are
+          refused (``text_append_to_replace_only``, task 4039) with no
+          ``repaired_call``. To EXTEND one, ``get_task`` first, concatenate
+          locally, and send back the COMPLETE new value.
+
+        ``append`` is retired: any value is refused with
+        ``error == 'append_retired'``, and nothing is written.
 
         ``prompt`` is a deprecated alias of ``details``: when ``details`` is
-        omitted, its text is written to the details column, replacing it or,
-        with ``append=True``, appended to it.
+        omitted, its text is written to the details column under ``text_mode``.
 
         The ``metadata.delivered_checks`` entries a write introduces or changes
         pass the delivered_check polarity gate first, except on a done or
@@ -12024,8 +12008,8 @@ def create_mcp_server(
         ``description``, ``details``, ``priority`` or ``dependencies`` is
         REFUSED with ``error_type='NoFieldsToUpdateError'`` and writes nothing
         (task 4867): it used to bump ``updated_at`` and report success, hiding
-        an argument that was misnamed and dropped. ``append``, ``metadata_mode``
-        and ``tag`` alone do not make a write.
+        an argument that was misnamed and dropped. ``text_mode='replace'`` and
+        ``tag`` alone do not make a write.
 
         Any string argument carrying raw MCP envelope markup — not just
         ``title``/``description``/``details``/``prompt`` — is REJECTED outright
@@ -12055,11 +12039,9 @@ def create_mcp_server(
             id: Task ID to update
             project_root: Absolute path to project root
             prompt: DEPRECATED — pass structured fields instead.
-            metadata: JSON metadata (object or JSON string). Default behavior
-                is a shallow last-write-wins merge: ``{**existing, **incoming}``.
-                Omitted keys from ``metadata`` are preserved; every supplied key
-                (scalar or list) overwrites wholesale. Use ``metadata_mode`` to
-                change this behavior.  ``allow_mcp_markup=True`` bypasses the
+            metadata: JSON metadata (object or JSON string), landing on the
+                stored blob per ``metadata_mode``, which it requires.
+                ``allow_mcp_markup=True`` bypasses the
                 MCP-markup boundary guard for deliberately quoted markup; it is
                 write-time-only and stripped before the merge, so it is never
                 persisted. It must be a JSON object: a dict, or a JSON string
@@ -12069,9 +12051,9 @@ def create_mcp_server(
                 ``error == 'metadata_not_an_object'``; an array (or a string
                 encoding one) fails argument validation before the tool runs,
                 and ``'null'`` reads as an omitted ``metadata``.
-            metadata_mode: Controls how ``metadata`` is merged with the existing
-                blob. One of:
-                - ``'merge'`` (default when omitted) — shallow last-write-wins.
+            metadata_mode: How ``metadata`` lands on the stored blob; required
+                with ``metadata``, refused without it. One of:
+                - ``'merge'`` — shallow last-write-wins.
                   Omitted keys preserved; supplied keys overwrite wholesale.
                 - ``'additive'`` — recursive list union+dedup, scalar/type-collision
                   OLD-wins. Use for list-append callers (dry_run_proposals, etc.).
@@ -12093,39 +12075,21 @@ def create_mcp_server(
                   after creation only ``declare_defect`` and
                   ``record_defect_outcome`` write them, and every other mode
                   refuses either key outright, echo included.
-            append: DEPRECATED shim. ``True`` → ``'additive'``. A bare
-                ``append=False`` (no ``metadata_mode``) on a metadata write is
-                now **rejected** by the backend — it used to silently whole-blob
-                REPLACE the metadata and wiped a live in-progress task (the
-                task-2180 metadata-wipe incident). To overwrite, pass
-                ``metadata_mode='replace'`` to CONFIRM; to merge, pass
-                ``metadata_mode='merge'`` (or ``append=True``). This value is
-                forwarded raw to the backend, which resolves and enforces the
-                rejection (single-sourced). **Also the only knob that governs
-                ``details``/``prompt`` append** — ``metadata_mode`` does NOT
-                affect the details path, so callers that need details-append
-                must still pass ``append=True``; a bare ``append=False`` with NO
-                metadata is still fine (a details-only replace is not rejected).
-                Aiming ``append=True`` at a column that CANNOT append —
-                ``title``/``description``/``priority`` — is **rejected** by the
-                backend (single-sourced, same as the task-2180 guard above) and
-                surfaces as ``error_type='AppendUnsupportedFieldError'`` naming
-                the offending field(s). It used to be accepted silently and
-                OVERWRITE the column, destroying authored prose in four
-                recorded live repros (task 4039).
+            append: RETIRED. Any value is refused (``append_retired``); resend
+                the ``repaired_call`` when one is offered, which states
+                ``metadata_mode`` and ``text_mode`` instead. None is offered
+                for an append aimed at ``title``/``description``/``priority``:
+                read-modify-write instead.
+            text_mode: ``'replace'`` (default) overwrites ``details``/``prompt``;
+                ``'append'`` appends to the stored column. Refused with no
+                ``details``/``prompt`` (``text_mode_without_text``), and with
+                ``title``/``description``/``priority``
+                (``text_append_to_replace_only``, no ``repaired_call``).
             tag: Tag context (optional)
-            title: REPLACE-ONLY. New title (overwrites). Passing it together
-                with ``append=True`` is REJECTED — see ``append`` above.
-            description: REPLACE-ONLY. New description (overwrites — it does
-                NOT append, and never has). Passing it together with
-                ``append=True`` is REJECTED (task 4039). To EXTEND a
-                description: ``get_task`` to read the current text,
-                concatenate locally, then resend the COMPLETE new description
-                with ``append`` omitted.
-            details: New details (overwrites, or appends when ``append=True``)
+            title: REPLACE-ONLY. New title (overwrites).
+            description: REPLACE-ONLY. New description (overwrites).
+            details: New details, replaced or appended per ``text_mode``.
             priority: REPLACE-ONLY. New priority (e.g. "high"/"medium"/"low").
-                Passing it together with ``append=True`` is REJECTED — see
-                ``append`` above.
             status: Not accepted.  Any non-None value is refused
                 (``status_via_update_task``); use ``set_task_status``.
             dependencies: Replacement list of dependency task ids (top-level only).
@@ -12140,7 +12104,7 @@ def create_mcp_server(
             expected_text_fp: The ``task_text_fp`` from the ``get_task`` read
                 taken immediately before composing this write (task 4650).
                 REQUIRED for a recon-stage write that replaces ``description``,
-                or ``details``/``prompt`` without ``append=True``; without it
+                or ``details``/``prompt`` without ``text_mode='append'``; without it
                 that write is rejected with ``ReconTaskTextBaseRequired``.
                 Optional for every other caller, and honoured whenever
                 supplied. A mismatch returns ``TaskTextBaseStale``: the text
@@ -12148,15 +12112,36 @@ def create_mcp_server(
                 returned text and resend with the fresh token. A recon-stage
                 text write's response carries ``text_verified``: True only when
                 a fresh read under the write lock shows the stored field equal
-                to the written text or, under ``append=True``, ending with it.
+                to the written text or, under ``text_mode='append'``, ending with it.
         """
-        agent_id, _ = _resolve_identity(agent_id, None, ctx)
+        # The complete wire argument map, as sent (an argument left at its
+        # default is omitted): a write-mode refusal's repaired_call is built from it.
+        # It is read off the signature, so a new parameter cannot be left out of
+        # the repair an agent resends verbatim. This must stay the first statement:
+        # it reads the arguments before the body rebinds any of them.
+        arguments = locals()
+        sent_call = {
+            name: arguments[name] for name, default in _UPDATE_TASK_WIRE_DEFAULTS.items()
+            if arguments[name] is not None and arguments[name] != default
+        }
+        identity, _ = _resolve_identity(agent_id, None, ctx)
+        agent_id = identity.raw
         if err := _reject_if_ticket_id('id', id):
             return err
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
+
+        modes = resolve_wire_write_modes(sent_call)
+        if isinstance(modes, dict):
+            return modes
+        resolved_metadata_mode, resolved_text_mode = modes
+        # One parse: every gate below, the interceptor and the backend read this dict.
+        try:
+            metadata = update_metadata_payload(id, metadata)
+        except MetadataNotAnObjectError as refusal:
+            return refusal.to_error_dict()
 
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard — see the
@@ -12200,22 +12185,19 @@ def create_mcp_server(
             metadata=metadata,
             memory_service=memory_service,
             project_root=project_root,
-            metadata_mode=metadata_mode,
-            append=append,
+            metadata_mode=resolved_metadata_mode,
         )
         if _enumeration.rejection is not None:
             return _enumeration.rejection
         description, metadata = _enumeration.description, _enumeration.metadata
 
-        if isinstance(metadata, dict):
-            metadata = json.dumps(metadata)
         result = await task_interceptor.update_task(
             task_id=id,
             project_root=project_root,
             prompt=prompt,
             metadata=metadata,
-            append=append,
-            metadata_mode=metadata_mode,
+            metadata_mode=resolved_metadata_mode,
+            text_mode=resolved_text_mode,
             tag=tag,
             title=title,
             description=description,
@@ -12230,6 +12212,13 @@ def create_mcp_server(
         if _enumeration.stats is not None and interceptor_write_succeeded(result):
             result['enumeration_liveness'] = _enumeration.stats
         return with_polarity_warnings(result, _polarity)
+
+    # update_task's wire parameters and their defaults, for its sent_call.
+    _UPDATE_TASK_WIRE_DEFAULTS: dict[str, object] = {
+        name: parameter.default
+        for name, parameter in inspect.signature(update_task).parameters.items()
+        if name != 'ctx'
+    }
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -12408,12 +12397,11 @@ def create_mcp_server(
     # ------------------------------------------------------------------
     # Scheduler-override tools
     #
-    # These four tools operate on
-    # ``<project_root>/data/orchestrator/scheduler_overrides.db`` directly
-    # via aiosqlite.  They duplicate the SQL semantics from
-    # orchestrator.overrides.OverrideStore (no import) — the same
-    # ossified-contract pattern as TERMINAL_STATUSES at
-    # fused_memory/middleware/task_interceptor.py:108-112.
+    # These four tools read and write
+    # ``<project_root>/data/orchestrator/scheduler_overrides.db`` through
+    # shared.scheduler_overrides.OverrideStore, called via asyncio.to_thread;
+    # the store owns the SQL, the transactions and the argument validation,
+    # and the tools render its results and errors as response dicts.
     #
     # Invariant: overrides live in scheduler_overrides.db, physically separate
     # from the tasks store.  set_task_status writes to the tasks store via
@@ -12456,142 +12444,28 @@ def create_mcp_server(
             return _normalized
         project_root = _normalized
 
-        if boost_tier is not None and boost_tier not in PRIORITY_TIERS:
-            return {
-                'error': f'boost_tier must be one of {list(PRIORITY_TIERS)}; got {boost_tier!r}',
-                'error_type': 'ValidationError',
-            }
-
-        # Guard: pin_order without pinned=True is an invariant violation.
-        # Mirrors orchestrator/src/orchestrator/overrides.py:151-155.
-        if pin_order is not None and pinned is not True:
-            return {
-                'error': (
-                    'pin_order may only be supplied together with pinned=True; '
-                    f'got pin_order={pin_order!r} with pinned={pinned!r}'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        ttl_until_iso: str | None = None
-        if ttl_secs is not None:
-            from datetime import timedelta
-
-            ttl_until_iso = (datetime.now(UTC) + timedelta(seconds=ttl_secs)).isoformat()
-
-        db = await _open_overrides_db(project_root, autocommit=True)
-        collision_response: dict[str, Any] | None = None
+        ttl_until = (
+            datetime.now(UTC) + timedelta(seconds=ttl_secs) if ttl_secs is not None else None
+        )
         try:
-            # Acquire a write lock up-front (IMMEDIATE) so the MAX(pin_order)
-            # read and the subsequent UPSERT are serialized against concurrent
-            # set_task_priority_override callers.  Without BEGIN IMMEDIATE
-            # two concurrent callers can both read MAX=N and both attempt
-            # to write N+1, producing a collision or silently duplicating
-            # pin_order values.  Mirrors source-of-truth at
-            # orchestrator/src/orchestrator/overrides.py:188-195.
-            await db.execute('BEGIN IMMEDIATE')
-            try:
-                # Auto-assign or preserve pin_order when pinning without an
-                # explicit order. Mirrors orchestrator/src/orchestrator/overrides.py:160-180.
-                if pinned is True and pin_order is None:
-                    already = await (
-                        await db.execute(
-                            'SELECT pin_order FROM overrides '
-                            'WHERE project_root=? AND task_id=? AND pinned=1',
-                            (project_root, task_id),
-                        )
-                    ).fetchone()
-                    if already is not None:
-                        pin_order = already[0]
-                    else:
-                        row = await (
-                            await db.execute(
-                                'SELECT COALESCE(MAX(pin_order), 0) + 1 '
-                                'FROM overrides WHERE project_root=? AND pinned=1',
-                                (project_root,),
-                            )
-                        ).fetchone()
-                        # Aggregate query always returns a row; assert for pyright.
-                        assert row is not None
-                        pin_order = row[0]
-
-                # Collision check for explicit or auto-assigned pin_order.
-                if pin_order is not None:
-                    existing = await (
-                        await db.execute(
-                            'SELECT task_id FROM overrides '
-                            'WHERE project_root=? AND pinned=1 AND pin_order=? AND task_id != ?',
-                            (project_root, pin_order, task_id),
-                        )
-                    ).fetchone()
-                    if existing:
-                        await db.execute('ROLLBACK')
-                        collision_response = {
-                            'error': 'pin_order_collision',
-                            'conflicting_task_id': existing[0],
-                            'pin_order': pin_order,
-                        }
-
-                if collision_response is None:
-                    pinned_int = int(pinned) if pinned is not None else None
-                    reserve_now_int = int(reserve_now) if reserve_now is not None else None
-
-                    # CASE WHEN ?=0 THEN NULL ELSE COALESCE(?, pin_order) END
-                    # — passing pinned=False (pinned_int=0) zeroes pinned AND
-                    # nulls pin_order in one atomic write, preserving the
-                    # structural invariant `pinned=0 → pin_order IS NULL`.
-                    # Mirrors orchestrator/src/orchestrator/overrides.py:252-253.
-                    await db.execute(
-                        """
-                        INSERT INTO overrides
-                            (project_root, task_id, boost_tier, pinned, pin_order,
-                             reserve_now, ttl_until, created_at, updated_at, source)
-                        VALUES (?, ?, ?, COALESCE(?, 0), ?, COALESCE(?, 0), ?, ?, ?, ?)
-                        ON CONFLICT(project_root, task_id) DO UPDATE SET
-                            boost_tier  = COALESCE(?, boost_tier),
-                            pinned      = COALESCE(?, pinned),
-                            pin_order   = CASE WHEN ?=0 THEN NULL
-                                               ELSE COALESCE(?, pin_order) END,
-                            reserve_now = COALESCE(?, reserve_now),
-                            ttl_until   = COALESCE(?, ttl_until),
-                            updated_at  = ?,
-                            source      = ?
-                        """,
-                        (
-                            # INSERT values
-                            project_root,
-                            task_id,
-                            boost_tier,
-                            pinned_int,
-                            pin_order,
-                            reserve_now_int,
-                            ttl_until_iso,
-                            now_iso,
-                            now_iso,
-                            _OPERATOR_SOURCE,
-                            # UPDATE SET values
-                            boost_tier,
-                            pinned_int,
-                            pinned_int,
-                            pin_order,
-                            reserve_now_int,
-                            ttl_until_iso,
-                            now_iso,
-                            _OPERATOR_SOURCE,
-                        ),
-                    )
-                    await db.execute('COMMIT')
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await db.execute('ROLLBACK')
-                raise
-        finally:
-            await db.close()
-
-        if collision_response is not None:
-            return collision_response
-
+            await asyncio.to_thread(
+                _set_override_sync,
+                project_root,
+                task_id,
+                boost_tier=boost_tier,
+                pinned=pinned,
+                pin_order=pin_order,
+                reserve_now=reserve_now,
+                ttl_until=ttl_until,
+            )
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
+        except PinOrderCollision as exc:
+            return {
+                'error': 'pin_order_collision',
+                'conflicting_task_id': exc.conflicting_task_id,
+                'pin_order': exc.pin_order,
+            }
         return {'success': True, 'task_id': task_id}
 
     @mcp.tool()
@@ -12617,51 +12491,10 @@ def create_mcp_server(
             return _normalized
         project_root = _normalized
 
-        if field is not None and field not in _VALID_CLEAR_FIELDS:
-            return {
-                'error': (
-                    f'field must be one of {sorted(_VALID_CLEAR_FIELDS)} or None; got {field!r}'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        db = await _open_overrides_db(project_root)
         try:
-            if field is None:
-                await db.execute(
-                    'DELETE FROM overrides WHERE project_root=? AND task_id=?',
-                    (project_root, task_id),
-                )
-            elif field == 'boost_tier':
-                await db.execute(
-                    'UPDATE overrides SET boost_tier=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            elif field == 'pinned':
-                # Clearing pinned also clears pin_order.
-                # Mirrors orchestrator/src/orchestrator/overrides.py:267-271.
-                await db.execute(
-                    'UPDATE overrides SET pinned=0, pin_order=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            elif field == 'reserve_now':
-                await db.execute(
-                    'UPDATE overrides SET reserve_now=0, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            else:  # 'ttl'
-                await db.execute(
-                    'UPDATE overrides SET ttl_until=NULL, updated_at=? '
-                    'WHERE project_root=? AND task_id=?',
-                    (now_iso, project_root, task_id),
-                )
-            await db.commit()
-        finally:
-            await db.close()
+            await asyncio.to_thread(_clear_override_sync, project_root, task_id, field)
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
 
         return {'success': True, 'task_id': task_id, 'field': field}
 
@@ -12679,85 +12512,16 @@ def create_mcp_server(
         Args:
             project_root: Absolute path to project root.
             ordered_task_ids: New ordering — first element gets pin_order=1.
-
-        Mirrors orchestrator/src/orchestrator/overrides.py:289-329.
         """
         _normalized = _normalize_project_root(project_root)
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
 
-        # Normalise CSV string input. Mirrors overrides.py:300-301.
-        if isinstance(ordered_task_ids, str):
-            ordered_task_ids = [t.strip() for t in ordered_task_ids.split(',') if t.strip()]
-
-        # Duplicate-id guard MUST run before the set-equality check below,
-        # otherwise an input like ['A','A','B','C'] when the current pin set is
-        # {'A','B','C'} would pass set-equality and the rewrite loop would
-        # silently produce pin_orders that don't match the user's request
-        # (UPDATE A→1 then A→2, B→3, C→4 — creating gaps/duplicates depending
-        # on order).  Mirrors orchestrator/src/orchestrator/overrides.py:352-355.
-        if len(ordered_task_ids) != len(set(ordered_task_ids)):
-            seen: set[str] = set()
-            dups: list[str] = []
-            for tid in ordered_task_ids:
-                if tid in seen and tid not in dups:
-                    dups.append(tid)
-                seen.add(tid)
-            return {
-                'error': (
-                    f'reorder_pin_queue: duplicate task ids in input: '
-                    f'{ordered_task_ids!r} (duplicates: {sorted(dups)!r})'
-                ),
-                'error_type': 'ValidationError',
-            }
-
-        now_iso = datetime.now(UTC).isoformat()
-        # Use autocommit=True so we can issue BEGIN IMMEDIATE, making the
-        # set-equality SELECT and the rewrite loop a single atomic
-        # read-then-write under a write lock.  Without BEGIN IMMEDIATE a
-        # concurrent set_task_priority_override(pinned=True) call could pin
-        # a new task between the SELECT and the UPDATE loop, invalidating
-        # the set-equality invariant that was checked before the writes.
-        # Mirrors set_task_priority_override's concurrency pattern above.
-        db = await _open_overrides_db(project_root, autocommit=True)
         try:
-            await db.execute('BEGIN IMMEDIATE')
-            try:
-                # Set-equality check before writing.
-                # Mirrors orchestrator/src/orchestrator/overrides.py:303-312.
-                cursor = await db.execute(
-                    'SELECT task_id FROM overrides WHERE project_root=? AND pinned=1',
-                    (project_root,),
-                )
-                current_rows = await cursor.fetchall()
-                current_set = {r[0] for r in current_rows}
-                supplied_set = set(ordered_task_ids)
-                if supplied_set != current_set:
-                    await db.execute('ROLLBACK')
-                    return {
-                        'error': (
-                            f'reorder_pin_queue: ids do not match current pin queue. '
-                            f'supplied={sorted(supplied_set)!r}, '
-                            f'expected={sorted(current_set)!r}'
-                        ),
-                        'error_type': 'ValidationError',
-                    }
-
-                # Single-transaction rewrite. Mirrors overrides.py:318-326.
-                for idx, tid in enumerate(ordered_task_ids, start=1):
-                    await db.execute(
-                        'UPDATE overrides SET pin_order=?, updated_at=? '
-                        'WHERE project_root=? AND task_id=?',
-                        (idx, now_iso, project_root, tid),
-                    )
-                await db.execute('COMMIT')
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await db.execute('ROLLBACK')
-                raise
-        finally:
-            await db.close()
+            await asyncio.to_thread(_reorder_pin_queue_sync, project_root, ordered_task_ids)
+        except OverrideValidationError as exc:
+            return _override_validation_error(exc)
 
         return {'success': True}
 
@@ -12785,32 +12549,7 @@ def create_mcp_server(
         if isinstance(_normalized, dict):
             return _normalized
         project_root = _normalized
-        db = await _open_overrides_db(project_root)
-        try:
-            cursor = await db.execute(
-                'SELECT task_id, boost_tier, pinned, pin_order, reserve_now, '
-                'ttl_until, source '
-                'FROM overrides '
-                'WHERE project_root=? AND pinned=1 '
-                'ORDER BY pin_order ASC',
-                (project_root,),
-            )
-            rows = await cursor.fetchall()
-            pin_queue = [
-                {
-                    'task_id': r[0],
-                    'boost_tier': r[1],
-                    'pinned': bool(r[2]),
-                    'pin_order': r[3],
-                    'reserve_now': bool(r[4]),
-                    'ttl_until': r[5],
-                    'source': r[6],
-                }
-                for r in rows
-            ]
-            return {'pin_queue': pin_queue}
-        finally:
-            await db.close()
+        return {'pin_queue': await asyncio.to_thread(_pin_queue_sync, project_root)}
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -12903,8 +12642,8 @@ def create_mcp_server(
         before storage — the same form the scheduler drain matches on via
         ``WHERE project_root = str(Path(config.project_root).resolve())``.
         A non-canonical stored value would cause the scheduler to silently never
-        drain the row (explicit interop contract documented in
-        orchestrator/src/orchestrator/park_eviction_requests.py _canonical_root).
+        drain the row (the store canonicalises on both enqueue and drain:
+        ``shared/src/shared/scheduler_overrides.py::ParkEvictionRequestStore``).
 
         Args:
             task_id: The task id that currently holds a stranded module lock.
@@ -12930,19 +12669,8 @@ def create_mcp_server(
         # is already the main checkout (worktree redirect applied); .resolve()
         # makes it the stable canonical string.
         canonical_root = str(Path(_normalized).resolve())
-        db = None
-        try:
-            db = await _open_park_eviction_db(canonical_root)
-            await db.execute(
-                'INSERT INTO park_eviction_requests (task_id, project_root, requested_at) '
-                'VALUES (?, ?, ?)',
-                (task_id, canonical_root, datetime.now(UTC).isoformat()),
-            )
-            await db.commit()
-            return {'requested': True, 'task_id': task_id}
-        finally:
-            if db is not None:
-                await db.close()
+        await asyncio.to_thread(_enqueue_park_eviction_sync, task_id, canonical_root)
+        return {'requested': True, 'task_id': task_id}
 
     @mcp.tool()
     @mcp_tool_errors()

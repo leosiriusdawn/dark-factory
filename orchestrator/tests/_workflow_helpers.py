@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
+from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -32,14 +33,16 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.defects import PlanCheck
 from shared.locking import normalize_lock
+from shared.task_metadata_wire import MetadataMode, write_modes
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.git_ops import GitOps, _run
@@ -59,8 +62,9 @@ from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
-    _reject_contradictory_metadata_mode,
 )
+from orchestrator.superseded_plan import SupersededPlan
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -79,7 +83,9 @@ class FakeMcp:
     def url(self) -> str:
         return self._url
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {'mcpServers': {}}
 
 
@@ -115,8 +121,10 @@ class FakeScheduler:
         # every update_task(task_id, metadata) call is recorded here so the
         # same-module scope-grant persist path (which writes metadata.files
         # directly, bypassing handle_blast_radius_expansion) can be asserted.
-        # Purely additive — the existing no-op `return True` is preserved.
+        # A set update_task_refusal is raised after the call is recorded,
+        # modelling Scheduler.update_task's MetadataWriteFailed.
         self.update_task_calls: list[tuple[str, str | dict]] = []
+        self.update_task_refusal: MetadataWriteFailed | None = None
         # Tasks a Table-B action teardown owns, modelling
         # scheduler.py::Scheduler.blocked_writes_suppressed: their 'blocked'
         # writes are absorbed, every other write lands.
@@ -231,10 +239,11 @@ class FakeScheduler:
         return latest, None
 
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
-    ) -> bool:
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> None:
         self.update_task_calls.append((task_id, metadata))
-        return True
+        if self.update_task_refusal is not None:
+            raise self.update_task_refusal
 
     async def amend_task_text(
         self,
@@ -323,24 +332,17 @@ class FakeMetadataBackend:
     Unlike ``FakeScheduler`` — whose ``update_task`` records call arguments and
     persists nothing — this fake keeps a real ``blob`` and models BOTH:
 
-    - fused-memory's #1827 ``metadata_mode`` contract, with the same precedence
-      ``scheduler.py::Scheduler.update_task`` resolves:
-      ``metadata_mode`` > ``append=True`` -> ``'additive'`` > ``'merge'``, with
-      the same ONE carve-out — ``metadata_mode='merge'`` alongside a truthy
-      ``append`` is **rejected** as a contradiction rather than silently
-      letting 'merge' win and shallow-clobber nested keys (task 3890); the other
-      combinations are honored, ``('replace', True)`` -> ``'replace'`` and
-      ``('additive', True)`` -> ``'additive'``.  That carve-out is not restated
-      here — ``update_task`` below calls production's own
-      ``scheduler.py::_reject_contradictory_metadata_mode``, so it cannot drift.
-      It models the same per-mode semantics
+    - fused-memory's #1827 ``metadata_mode`` contract.  The mode is resolved by
+      ``shared/src/shared/task_metadata_wire.py::write_modes``, the one resolver
+      the backend (``SqliteTaskBackend.update_task``) also calls, so an
+      unrecognised mode raises the same ``WriteModeError`` before anything is
+      recorded or mutated.  Like that backend, ``update_task`` takes the mode
+      as an unparsed ``str`` and parses it at this boundary.  It then applies the per-mode semantics
       ``sqlite_task_backend.py::_merge_metadata`` implements — ``'merge'``
       shallow last-write-wins (supplied keys overwrite wholesale, omitted keys
       preserved), ``'replace'`` whole-blob overwrite, ``'additive'`` recursive
       list union+dedup / dict-recursive / scalar OLD-wins (see
-      ``_merge_values_additive`` above).  An unrecognised mode raises rather
-      than silently degrading to ``'merge'`` — the backend validates against
-      ``_METADATA_MODES`` too.
+      ``_merge_values_additive`` above).
     - the scheduler-side ``metadata.files`` persist that
       ``scheduler.py::Scheduler.handle_blast_radius_expansion(persist_files=...)``
       performs via ``scheduler.py::Scheduler._persist_files_metadata``, whose
@@ -362,15 +364,17 @@ class FakeMetadataBackend:
     ``metadata.files`` is invisible to a call-argument assertion but obvious in
     ``self.blob``.
 
+    A set ``refusal`` models a write the store refused: the call is recorded,
+    the blob is left untouched, and the ``MetadataWriteFailed`` is raised, as
+    ``Scheduler.update_task`` raises it.
+
     ``update_task`` accepts *metadata* both positionally and as the ``metadata=``
     keyword on purpose: workflow stamps call it either way, and a signature
     mismatch would raise ``TypeError`` inside a caller's blanket
     ``except Exception``, silently leaving the blob untouched.
 
     Opt-in: wire it into a test's existing ``MagicMock()`` scheduler with
-    ``wire_metadata_backend`` below.  ``FakeScheduler`` is deliberately NOT
-    changed — it has ~20 importers and ``test_workflow_dry_run_hook.py`` pins
-    that passing ``metadata_mode`` to it raises ``TypeError``.
+    ``wire_metadata_backend`` below.
     """
 
     def __init__(self, initial: dict | None = None, *, lock_depth: int = 2):
@@ -381,53 +385,47 @@ class FakeMetadataBackend:
         # Matches the fixtures' config.lock_depth; only used to model
         # handle_blast_radius_expansion's no-op early return.
         self.lock_depth = lock_depth
+        self.refusal: MetadataWriteFailed | None = None
+
+    REFUSAL_REASON = 'store refused the write'
+
+    @classmethod
+    def refusing(cls, task_id: str) -> FakeMetadataBackend:
+        """A backend whose every write the store refuses with ``REFUSAL_REASON``."""
+        backend = cls()
+        backend.refusal = MetadataWriteFailed.refused(
+            task_id, {'error': cls.REFUSAL_REASON, 'error_type': 'LockCharterViolation'},
+        )
+        return backend
 
     async def update_task(
         self,
         task_id: str,
-        metadata: str | dict | None = None,
+        metadata: str | dict,
         *,
-        append: bool = False,
-        metadata_mode: str | None = None,
-    ) -> bool:
-        # Call PRODUCTION's contradictory-pair guard (task 3890) rather than
-        # restating its condition here: a hand-copied mirror drifts the moment
-        # the production rule is narrowed or widened, leaving this fake silently
-        # over-permissive again — the very
-        # test-infrastructure-lies-about-production failure this whole guard
-        # exists to close.  Delegating makes the fake mirror production BY
-        # CONSTRUCTION.  Called BEFORE recording the call or touching self.blob:
-        # a refused write must leave backend state untouched and must not read
-        # back as "a write happened", matching the production guard, which
-        # refuses before anything reaches the wire.
-        _reject_contradictory_metadata_mode(metadata_mode, append)
+        metadata_mode: str,
+    ) -> None:
+        mode, _ = write_modes(
+            metadata_present=True, metadata_mode=metadata_mode, text_present=False,
+        )
+        assert mode is not None  # write_modes resolves a mode whenever metadata is sent
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
-            'append': append,
             'metadata_mode': metadata_mode,
         })
-        payload = json.loads(metadata) if isinstance(metadata, str) else (metadata or {})
-        # Mirror Scheduler.update_task's precedence exactly — modulo the
-        # merge + truthy-append cell rejected by the shared guard above.
-        if metadata_mode is not None:
-            effective = metadata_mode
-        elif append:
-            effective = 'additive'
-        else:
-            effective = 'merge'
-
-        if effective == 'merge':
-            self.blob = {**self.blob, **payload}
-        elif effective == 'replace':
-            self.blob = dict(payload)
-        elif effective == 'additive':
-            merged = _merge_values_additive(self.blob, payload)
-            assert isinstance(merged, dict)
-            self.blob = merged
-        else:
-            raise ValueError(f'unsupported metadata_mode: {effective!r}')
-        return True
+        if self.refusal is not None:
+            raise self.refusal
+        payload = json.loads(metadata) if isinstance(metadata, str) else metadata
+        match mode:
+            case 'merge':
+                self.blob = {**self.blob, **payload}
+            case 'replace':
+                self.blob = dict(payload)
+            case 'additive':
+                merged = _merge_values_additive(self.blob, payload)
+                assert isinstance(merged, dict)
+                self.blob = merged
 
     async def handle_blast_radius_expansion(
         self,
@@ -458,6 +456,20 @@ class FakeMetadataBackend:
 
     async def get_task(self, task_id: str) -> dict:
         return {'id': task_id, 'metadata': dict(self.blob)}
+
+
+def assert_escalated_naming_the_lost_counter(
+    mark_blocked: AsyncMock, backend: FakeMetadataBackend, counter: str,
+) -> None:
+    """A refused counter write blocked the task to a human, naming *counter* and the refusal."""
+    assert backend.update_task_calls, 'the counter write must have been attempted'
+    assert backend.blob == {}
+    mark_blocked.assert_awaited_once()
+    awaited = mark_blocked.await_args
+    assert awaited is not None
+    assert awaited.kwargs.get('escalate_to_human') is True
+    assert counter in awaited.args[0]
+    assert FakeMetadataBackend.REFUSAL_REASON in awaited.args[0]
 
 
 def wire_metadata_backend(
@@ -572,6 +584,7 @@ class FakeBriefing:
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         return f'Plan task: {task.get("title", "")}'
 
@@ -626,7 +639,7 @@ class FakeBriefing:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list,
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
@@ -1208,6 +1221,7 @@ class AgentStub:
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
         canon_root: str = '',
+        codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:
         """Determine role from system_prompt content, perform side effects."""
         role = self._detect_role(system_prompt)
@@ -1424,7 +1438,7 @@ def _build_workflow(
     """Wire up a TaskWorkflow with all fakes injected."""
     scheduler = FakeScheduler()
     merge_queue: asyncio.Queue = asyncio.Queue()
-    worker = MergeLane(git_ops, merge_queue)
+    worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
     # Start merge worker — cleaned up when event loop tears down after test
     asyncio.create_task(worker.run(), name='test-merge-worker')
     workflow = TaskWorkflow(
@@ -1450,6 +1464,7 @@ def _build_workflow_with_escalation(
     steward_factory: type | None = None,
     queue: EscalationQueue | None = None,
     stack_target: StackTarget | None = None,
+    resume_session_id: dict | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler, EscalationQueue]:
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
@@ -1459,14 +1474,15 @@ def _build_workflow_with_escalation(
     request itself; omitting create_task avoids the 'Task was destroyed but it
     is pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
-    workflow exists; ``steward_factory`` and ``stack_target`` go to the public
-    constructor arguments of the same names.
+    workflow exists; ``steward_factory``, ``stack_target`` and
+    ``resume_session_id`` go to the public constructor arguments of the same
+    names.
     """
     scheduler = FakeScheduler()
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
     merge_queue: asyncio.Queue = asyncio.Queue()
     if spawn_merge_worker:
-        worker = MergeLane(git_ops, merge_queue)
+        worker = MergeLane(git_ops, merge_queue, verifier=FakeVerifier())
         asyncio.create_task(worker.run(), name='test-merge-worker')
     else:
         worker = None
@@ -1482,6 +1498,7 @@ def _build_workflow_with_escalation(
         merge_worker=worker,
         steward_factory=steward_factory,
         stack_target=stack_target,
+        resume_session_id=resume_session_id,
     )
     return workflow, scheduler, queue
 

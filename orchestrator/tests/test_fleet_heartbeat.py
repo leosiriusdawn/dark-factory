@@ -2,8 +2,8 @@
 heartbeat producer (task 2395, α of the fleet-redeploy PRD).
 
 Covers the pure module functions in isolation (no Harness required):
-  - ``DEFAULT_FLEET_DIR`` / ``resolve_fleet_dir`` — fleet-common directory resolution.
-  - ``build_heartbeat_payload`` — the nine-field on-disk payload shape.
+  - ``build_heartbeat_payload`` — the ten-field on-disk payload shape.
+  - ``renderer_verdict`` — whether a unit runs the required renderer.
   - ``verify_host_benches`` — the benched verify hosts the payload carries.
   - ``write_heartbeat`` — the atomic tmp-file + os.replace writer.
 
@@ -18,56 +18,14 @@ from pathlib import Path
 
 import pytest
 
+from orchestrator.agents.related_notes import RELATED_NOTES_KEY, RENDERER_VERSION
 from orchestrator.fleet_heartbeat import (
-    DEFAULT_FLEET_DIR,
+    RendererWitnessVerdict,
     build_heartbeat_payload,
-    resolve_fleet_dir,
+    renderer_verdict,
     verify_host_benches,
     write_heartbeat,
 )
-
-# ---------------------------------------------------------------------------
-# DEFAULT_FLEET_DIR / resolve_fleet_dir
-# ---------------------------------------------------------------------------
-
-
-class TestDefaultFleetDir:
-    """DEFAULT_FLEET_DIR matches the watchdog's hardcoded REPO_DIR + /data/fleet."""
-
-    def test_default_fleet_dir_matches_watchdog_repo_dir(self):
-        """Pins the constant to scripts/orchestrator-watchdog.py's REPO_DIR (task 2395 analysis)."""
-        assert Path('/home/leo/src/dark-factory/data/fleet') == DEFAULT_FLEET_DIR
-
-
-class TestResolveFleetDir:
-    """resolve_fleet_dir(env) — ORCH_FLEET_DIR override with a hardcoded default."""
-
-    def test_returns_default_when_env_unset(self):
-        """No ORCH_FLEET_DIR key in the mapping → DEFAULT_FLEET_DIR."""
-        assert resolve_fleet_dir({}) == DEFAULT_FLEET_DIR
-
-    def test_returns_default_when_env_empty(self):
-        """ORCH_FLEET_DIR present but empty string → falls back to DEFAULT_FLEET_DIR."""
-        assert resolve_fleet_dir({'ORCH_FLEET_DIR': ''}) == DEFAULT_FLEET_DIR
-
-    def test_returns_path_of_env_value_when_set(self):
-        """ORCH_FLEET_DIR set and non-empty → Path(ORCH_FLEET_DIR), via an explicit env mapping."""
-        assert resolve_fleet_dir({'ORCH_FLEET_DIR': '/tmp/custom-fleet-dir'}) == Path(
-            '/tmp/custom-fleet-dir'
-        )
-
-    def test_defaults_to_os_environ_and_honours_monkeypatch(self, monkeypatch):
-        """With no env arg, resolve_fleet_dir reads the real os.environ (monkeypatch-able)."""
-        monkeypatch.setenv('ORCH_FLEET_DIR', '/tmp/monkeypatched-fleet-dir')
-
-        assert resolve_fleet_dir() == Path('/tmp/monkeypatched-fleet-dir')
-
-    def test_defaults_to_os_environ_unset(self, monkeypatch):
-        """With no env arg and ORCH_FLEET_DIR unset in the real environment → DEFAULT_FLEET_DIR."""
-        monkeypatch.delenv('ORCH_FLEET_DIR', raising=False)
-
-        assert resolve_fleet_dir() == DEFAULT_FLEET_DIR
-
 
 # ---------------------------------------------------------------------------
 # build_heartbeat_payload
@@ -75,10 +33,10 @@ class TestResolveFleetDir:
 
 
 class TestBuildHeartbeatPayload:
-    """build_heartbeat_payload(...) — the nine-field on-disk payload shape."""
+    """build_heartbeat_payload(...) — the ten-field on-disk payload shape."""
 
-    def test_returns_exactly_nine_fields_with_type_fidelity(self):
-        """The five legacy fields plus drain/verifies_in_flight/deployed_sha/verify_host_benches, values/types preserved."""
+    def test_returns_exactly_ten_fields_with_type_fidelity(self):
+        """The five legacy fields plus drain/verifies_in_flight/deployed_sha/verify_host_benches/renderer_witness."""
         payload = build_heartbeat_payload(
             unit='orchestrator-reify.service',
             merge_idle=True,
@@ -94,6 +52,7 @@ class TestBuildHeartbeatPayload:
         assert list(payload) == [
             'unit', 'merge_idle', 'depth', 'queue_empty', 'ts_epoch',
             'drain', 'verifies_in_flight', 'deployed_sha', 'verify_host_benches',
+            'renderer_witness',
         ]
         assert payload['unit'] == 'orchestrator-reify.service'
         assert isinstance(payload['unit'], str)
@@ -109,6 +68,7 @@ class TestBuildHeartbeatPayload:
         assert payload['verifies_in_flight'] == []
         assert payload['deployed_sha'] is None
         assert payload['verify_host_benches'] == []
+        assert payload['renderer_witness'] == {'related_notes': RENDERER_VERSION}
 
     def test_deployed_sha_carries_the_running_code_and_its_flags(self):
         """Task 6565: the unit's code sha and both flags reach the heartbeat as given."""
@@ -161,6 +121,7 @@ class TestBuildHeartbeatPayload:
             'verifies_in_flight': [verify],
             'deployed_sha': None,
             'verify_host_benches': [],
+            'renderer_witness': {'related_notes': RENDERER_VERSION},
         }
         assert json.loads(json.dumps(payload)) == payload
 
@@ -492,3 +453,82 @@ class TestDelegatesToSharedAtomicWriter:
         monkeypatch.setattr(_safe_io, 'atomic_write_text', boom)
         with pytest.raises(OSError, match='disk full'):
             write_heartbeat(tmp_path, 'orchestrator-df.service', {'ts': 1})
+
+
+# ---------------------------------------------------------------------------
+# renderer_verdict
+# ---------------------------------------------------------------------------
+
+
+def _heartbeat(ts_epoch: float = 100.0) -> dict:
+    """The heartbeat this process writes, as a reader loads it from disk."""
+    return json.loads(json.dumps(build_heartbeat_payload(
+        unit='orchestrator-dark-factory.service',
+        merge_idle=True,
+        depth=0,
+        queue_empty=True,
+        ts_epoch=ts_epoch,
+        drain=None,
+        verifies_in_flight=[],
+        deployed_sha=None,
+        verify_host_benches=[],
+    )))
+
+
+def _verdict(
+    payload: dict, *, required: int = RENDERER_VERSION, after: float = 50.0, renderer: str = RELATED_NOTES_KEY,
+) -> RendererWitnessVerdict:
+    return renderer_verdict(payload, renderer=renderer, required_version=required, refreshed_after=after)
+
+
+class TestRelatedNoteRendererVerdict:
+    """Write-triage promotion needs every participating unit to run the related-note renderer (PRD §3).
+
+    Only ``CURRENT`` lets promotion proceed: a unit whose heartbeat predates the
+    witness ignores the ``related_notes`` field, and one that has not written a
+    heartbeat since the restart may still run old code.
+    """
+
+    def test_this_processs_heartbeat_is_current(self):
+        verdict = _verdict(_heartbeat())
+
+        assert verdict is RendererWitnessVerdict.CURRENT
+        assert not verdict.blocks_promotion
+
+    def test_a_newer_renderer_is_current(self):
+        assert _verdict(_heartbeat(), required=RENDERER_VERSION - 1) is RendererWitnessVerdict.CURRENT
+
+    def test_a_heartbeat_from_a_consumer_predating_the_witness_is_absent(self):
+        old = _heartbeat()
+        del old['renderer_witness']
+
+        assert _verdict(old) is RendererWitnessVerdict.ABSENT
+        assert _verdict({**old, 'renderer_witness': {}}) is RendererWitnessVerdict.ABSENT
+
+    def test_a_renderer_the_witness_does_not_name_is_absent(self):
+        """The verdict judges the renderer it is asked about, not only related notes."""
+        assert _verdict(_heartbeat(), renderer='some_later_renderer') is RendererWitnessVerdict.ABSENT
+
+    def test_an_older_renderer_is_outdated(self):
+        verdict = _verdict(_heartbeat(), required=RENDERER_VERSION + 1)
+
+        assert verdict is RendererWitnessVerdict.OUTDATED
+        assert verdict.blocks_promotion
+
+    def test_a_heartbeat_not_rewritten_since_the_restart_is_unrefreshed(self):
+        assert _verdict(_heartbeat(ts_epoch=40.0), after=50.0) is RendererWitnessVerdict.UNREFRESHED
+
+    @pytest.mark.parametrize('field, value', [
+        ('renderer_witness', 'related_notes_v1'),
+        ('renderer_witness', {'related_notes': True}),
+        ('renderer_witness', {'related_notes': '1'}),
+        ('ts_epoch', None),
+        ('ts_epoch', True),
+    ])
+    def test_a_malformed_witness_or_timestamp_is_malformed(self, field, value):
+        assert _verdict({**_heartbeat(), field: value}) is RendererWitnessVerdict.MALFORMED
+
+    def test_every_verdict_but_current_blocks_promotion(self):
+        assert [verdict for verdict in RendererWitnessVerdict if not verdict.blocks_promotion] == [
+            RendererWitnessVerdict.CURRENT,
+        ]

@@ -253,9 +253,9 @@ def _merge_attempt_outcomes(store: _RecordingEventStore) -> list[str]:
     return [d['data']['outcome'] for t, d in store.events if 'merge_attempt' in t]
 
 
-def _merge_coalesced_count(store: _RecordingEventStore) -> int:
-    """How many ``merge_coalesced`` events an injected event store recorded."""
-    return sum(1 for t, _ in store.events if 'merge_coalesced' in t)
+def _merge_deduplicated_count(store: _RecordingEventStore) -> int:
+    """How many ``merge_deduplicated`` events an injected event store recorded."""
+    return sum(1 for t, _ in store.events if 'merge_deduplicated' in t)
 
 
 @dataclass(frozen=True)
@@ -1617,8 +1617,8 @@ class TestSubmitToMergeQueueAttachesAsPeer:
 
         assert outcome == WorkflowOutcome.DONE
 
-        # (4) merge_coalesced event emitted
-        assert _merge_coalesced_count(events) == 1
+        # (4) merge_deduplicated event emitted
+        assert _merge_deduplicated_count(events) == 1
 
     async def test_superset_tip_resnapshots_before_attach(
         self, tmp_path, monkeypatch,
@@ -1688,7 +1688,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         """ATTACH_AND_CHAIN (verifying=True + SUPERSET) → independent re-enqueue, no peer-attach.
 
         RED today: the code logs a warning then peer-attaches (qsize stays 0, waiters==2,
-        merge_coalesced IS emitted).  GREEN after the fix leaves attached=False so control
+        merge_deduplicated IS emitted).  GREEN after the fix leaves attached=False so control
         falls through to register_and_enqueue_merge_request (qsize==1, waiters==1, no event).
         """
         import asyncio
@@ -1743,9 +1743,9 @@ class TestSubmitToMergeQueueAttachesAsPeer:
             f'waiters={_entry.waiters!r}'
         )
 
-        # (3) No merge_coalesced event for an independent re-enqueue
-        assert _merge_coalesced_count(events) == 0, (
-            f'no merge_coalesced event may be emitted for ATTACH_AND_CHAIN; '
+        # (3) No merge_deduplicated event for an independent re-enqueue
+        assert _merge_deduplicated_count(events) == 0, (
+            f'no merge_deduplicated event may be emitted for ATTACH_AND_CHAIN; '
             f'events={events.events}'
         )
 
@@ -1753,11 +1753,73 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         enqueued_req = real_queue.get_nowait()
         assert enqueued_req.branch.bare_id == 'B'
 
+        # (5) The independent enqueue beside the live primary is reported as one twin (task 10116)
+        twins = [d['data'] for t, d in events.events if t == 'merge_twin_enqueued']
+        assert len(twins) == 1, f'events={events.events}'
+        assert twins[0]['request_id'] == enqueued_req.request_id
+        assert twins[0]['holder_request_id'] == 'mr-mcp'
+        assert twins[0]['holder_snapshot_tip'] == OLD
+
         # Complete the workflow: resolve the independently enqueued request's own future.
         # (The primary P is unresolved — the workflow must be awaiting its OWN future.)
         enqueued_req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
         outcome = await submit_task
         assert outcome == WorkflowOutcome.DONE
+
+    async def test_tips_unavailable_enqueue_beside_a_recovered_holder_is_reported_once(
+        self, tmp_path, monkeypatch,
+    ):
+        """A recovered holder with no snapshot tip → independent enqueue, reported as one twin.
+
+        The 2026-11-14 shape (task 10116): a journal-recovered request holds the
+        branch's slot with no snapshot_tip, so the workflow cannot classify the
+        tips and enqueues beside it.  That second live request is reported once.
+        """
+        import asyncio
+
+        from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome
+
+        TIP = 'newtip000000000003'
+
+        real_queue: asyncio.Queue = asyncio.Queue()
+        registry = InFlightMergeRegistry()
+
+        P: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
+        registry.acquire('B', 'B', P, request_id='mr-recovered', source='recovery')
+
+        wf = self._make_attach_workflow(tmp_path, real_queue, registry)
+
+        async def fake_run(cmd, cwd=None, timeout=None):
+            if 'rev-parse' in cmd:
+                return 0, TIP + '\n', ''
+            return 0, '', ''
+
+        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+
+        events = _RecordingEventStore()
+        wf.event_store = events
+
+        submit_task = asyncio.create_task(
+            wf._submit_to_merge_queue('B', merge_phase=True)
+        )
+        enqueued_req = await real_queue.get()
+        assert enqueued_req.snapshot_tip == TIP
+        twins = [d['data'] for t, d in events.events if t == 'merge_twin_enqueued']
+        assert len(twins) == 1, f'events={events.events}'
+        [twin] = twins
+        assert twin['holder_request_id'] == 'mr-recovered'
+        assert twin['holder_source'] == 'recovery'
+        assert twin['holder_task_id'] == 'B'
+        assert twin['holder_snapshot_tip'] is None
+        assert twin['request_id'] == enqueued_req.request_id
+        assert twin['snapshot_tip'] == TIP
+        assert _merge_deduplicated_count(events) == 0
+        entry = registry.entry('B')
+        assert entry is not None and len(entry.waiters) == 1
+
+        enqueued_req.result.set_result(MergeOutcome(status='done', merge_sha='sha'))
+        assert await submit_task == WorkflowOutcome.DONE
+        P.cancel()
 
     async def test_divergent_tip_resolves_and_attaches(
         self, tmp_path, monkeypatch,
@@ -2715,7 +2777,7 @@ def _make_wip_conflict_workflow(*, task_id: str = '2282') -> TaskWorkflow:
 
     wf.worktree = Path('/tmp/fake-worktree-2282')
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
     wf.artifacts.read_plan = MagicMock(return_value={})
     wf.plan = {'task_id': task_id, 'steps': []}

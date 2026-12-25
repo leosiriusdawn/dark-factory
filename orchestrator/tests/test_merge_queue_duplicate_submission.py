@@ -546,8 +546,8 @@ class TestBufferOwnedRequestFreshAndRequeueRegression:
 class TestCoalescedTwinFutureAndObservability:
     """The coalesced twin's Future is defensively resolved to a benign
     ``already_merged`` MergeOutcome (so no hypothetical waiter hangs) and a
-    ``merge_coalesced`` observability event is emitted (task 2852
-    step-6/step-7).
+    ``merge_deduplicated`` observability event (``merge_coalesced`` before
+    task 9152) is emitted (task 2852 step-6/step-7).
 
     RED until step-7 GREEN extends ``the intake's re-entrant coalesce`` — the
     step-5 drop-only version resolves no future and emits no event.
@@ -572,7 +572,7 @@ class TestCoalescedTwinFutureAndObservability:
         assert twin.result.done(), 'no (hypothetical) waiter on the twin future may hang'
         assert twin.result.result().status == 'already_merged'
 
-    async def test_twin_drain_emits_exactly_one_merge_coalesced_event(
+    async def test_twin_drain_emits_exactly_one_merge_deduplicated_event(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
         from orchestrator.event_store import EventType
@@ -590,9 +590,9 @@ class TestCoalescedTwinFutureAndObservability:
 
         worker._intake.buffer_owned_request(twin)
 
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert len(coalesced) == 1, (
-            f'expected exactly one merge_coalesced event, got: {fake_es.emitted!r}'
+            f'expected exactly one merge_deduplicated event, got: {fake_es.emitted!r}'
         )
         assert coalesced[0]['data']['source'] == 'duplicate_submission'
         assert coalesced[0]['task_id'] == twin.task_id
@@ -733,7 +733,7 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
             f'benign twin: {blob!r}'
         )
 
-    async def test_live_original_redrain_still_emits_merge_coalesced(
+    async def test_live_original_redrain_still_emits_merge_deduplicated(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ) -> None:
         """Observability must not regress just because the future resolution is
@@ -751,9 +751,9 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
 
         self._drive_live_original(worker, req)
 
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert len(coalesced) == 1, (
-            f'expected exactly one merge_coalesced event, got: {fake_es.emitted!r}'
+            f'expected exactly one merge_deduplicated event, got: {fake_es.emitted!r}'
         )
         assert coalesced[0]['data']['source'] == 'live_original_redrain', (
             f'a wedge must not be countable as a benign duplicate_submission '
@@ -808,9 +808,9 @@ class TestCoalesceNeverResolvesALiveRequestsFuture:
             f'the live-original branch must escalate for a wrapping {shape} too: '
             f'{fake_eq.submitted!r}'
         )
-        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_coalesced]
+        coalesced = [e for e in fake_es.emitted if e['event_type'] == EventType.merge_deduplicated]
         assert [e['data']['source'] for e in coalesced] == ['live_original_redrain'], (
-            f'unexpected merge_coalesced events: {coalesced!r}'
+            f'unexpected merge_deduplicated events: {coalesced!r}'
         )
 
     async def test_coalesced_live_request_still_trips_merge_request_stuck(

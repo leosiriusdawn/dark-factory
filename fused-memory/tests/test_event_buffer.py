@@ -1886,79 +1886,6 @@ async def test_get_drained_events_reads_run_scoped_without_restoring(buf):
 
 
 @pytest.mark.asyncio
-async def test_mark_drained_run_id_attributes_pre_drained_events_to_a_run(buf):
-    """mark_drained_run_id attributes already-drained rows to the run about to
-    process them — run_full_cycle's attribution of caller-supplied events. A
-    real drain always stamps a run, so the rows start out as R0's."""
-    events = [_make_event() for _ in range(4)]
-    for e in events:
-        await buf.push(e)
-
-    # Drained under R0, as every drain path stamps its run.
-    drained = await buf.drain('test-project', run_id='R0')
-    assert len(drained) == 4
-    id1, id2, id3, id4 = (e.id for e in events)
-
-    # Attribute a subset to run 'RX'.
-    updated = await buf.mark_drained_run_id('test-project', [id1, id2], 'RX')
-    assert updated == 2
-
-    # restore_drained(run_id='RX') restores exactly that subset...
-    restored_rx = await buf.restore_drained('test-project', run_id='RX')
-    assert restored_rx == 2
-
-    # ...and id3/id4 (still R0's) stay 'drained'.
-    async def _status(event_id: str) -> str:
-        async with buf._require_access().connection.execute(
-            'SELECT status, drained_by_run_id FROM event_buffer WHERE id = ?',
-            (event_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        return row['status']
-
-    assert await _status(id3) == 'drained'
-    assert await _status(id4) == 'drained'
-
-    # A bogus id (no matching row) is silently ignored — no error, and the
-    # rowcount reflects only ids that actually matched a 'drained' row.
-    ignored = await buf.mark_drained_run_id('test-project', ['bogus-id-xyz'], 'RY')
-    assert ignored == 0
-
-    # Empty id list is a no-op.
-    assert await buf.mark_drained_run_id('test-project', [], 'RZ') == 0
-
-    # A currently-'buffered' (not 'drained') id is silently ignored: id1 was
-    # already restored to 'buffered' above by the restore_drained(run_id='RX')
-    # call, so attempting to (re-)attribute it now must not match.
-    assert await _status(id1) == 'buffered'
-    reattribute_buffered = await buf.mark_drained_run_id('test-project', [id1], 'RQ')
-    assert reattribute_buffered == 0, (
-        'mark_drained_run_id must not touch a row that is not currently drained'
-    )
-
-    # Attribute id3 to run 'RY' — a call naming id3 legitimately re-stamps it.
-    updated_id3 = await buf.mark_drained_run_id('test-project', [id3], 'RY')
-    assert updated_id3 == 1
-    assert await _status(id3) == 'drained'
-
-    # A DIFFERENT (non-matching, i.e. id3 not included) call for another run_id
-    # must not overwrite id3's existing 'RY' attribution.
-    await buf.mark_drained_run_id('test-project', [id4], 'RW')
-    async with buf._require_access().connection.execute(
-        'SELECT drained_by_run_id FROM event_buffer WHERE id = ?', (id3,)
-    ) as cursor:
-        row = await cursor.fetchone()
-    assert row['drained_by_run_id'] == 'RY', (
-        "id3's run attribution must survive a call that does not name id3"
-    )
-
-    # And restore_drained(run_id='RY') now restores exactly id3.
-    restored_ry = await buf.restore_drained('test-project', run_id='RY')
-    assert restored_ry == 1
-    assert await _status(id4) == 'drained'
-
-
-@pytest.mark.asyncio
 async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recovered_run(
     buf, buf_db_path,
 ):
@@ -2014,8 +1941,8 @@ async def test_restore_drained_include_unattributed_sweeps_null_rows_for_recover
 @pytest.mark.asyncio
 async def test_restore_drained_default_excludes_unattributed_rows(buf, buf_db_path):
     """Without include_unattributed (the default), a run-scoped restore must
-    NOT touch NULL-attributed rows — locks in the exact-match contract relied
-    on by test_mark_drained_run_id_attributes_pre_drained_events_to_a_run."""
+    NOT touch NULL-attributed rows — locks in the exact-match contract a live
+    run's own restore relies on to leave every other run's rows drained."""
     events_run = [_make_event()]
     events_null = [_make_event()]
     for e in events_run:

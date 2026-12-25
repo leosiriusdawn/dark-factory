@@ -17,7 +17,6 @@ corpus generation.
 from __future__ import annotations
 
 import logging
-import sqlite3
 from bisect import bisect_left
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
@@ -25,6 +24,8 @@ from pathlib import Path
 
 from escalation.classify import effective_benign, resolver_tier
 from escalation.models import RESOLUTION_CLASSES, Escalation
+from shared.runs_read.query import Absent, Read, Unreadable, read_runs_db
+from shared.runs_read.task_results import done_results_by_day
 
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_corpus import EscalationCorpus, views_over
@@ -57,47 +58,6 @@ def load_regime_markers(path: Path | None = None) -> tuple[list[dict], int]:
         if marker.kind is MarkerKind.REGIME
     ]
     return markers, curated.parse_failures
-
-
-# ---------------------------------------------------------------------------
-# runs.db done-per-day (esc_per_done_daily substrate)
-# ---------------------------------------------------------------------------
-
-
-def _done_by_day(runs_db: Path) -> dict[str, int] | None:
-    """Return ``{date: count}`` of ``outcome='done'`` task_results rows.
-
-    Bucketed by ``date(completed_at)``. Sync, read-only (``mode=ro`` URI),
-    fail-open — mirrors ``orchestrator.digest._query_events_ro``'s discipline
-    applied to ``runs.db`` instead of an events DB. None when runs.db cannot
-    be read — never ``{}``, which would claim no task completed: a missing DB
-    logs at DEBUG, any other failure at WARNING. A readable DB returns its
-    dict, possibly empty. Never raises.
-    """
-    runs_db = Path(runs_db)
-    try:
-        if not runs_db.exists():
-            logger.debug('_done_by_day: DB not found (fail-open): %s', runs_db)
-            return None
-        db_uri = runs_db.resolve().as_uri() + '?mode=ro'
-        conn = sqlite3.connect(db_uri, uri=True)
-        try:
-            rows = conn.execute(
-                "SELECT date(completed_at), COUNT(*) FROM task_results "
-                "WHERE outcome = 'done' AND completed_at IS NOT NULL AND completed_at != '' "
-                "GROUP BY date(completed_at)"
-            ).fetchall()
-            return {row[0]: row[1] for row in rows if row[0] is not None}
-        finally:
-            conn.close()
-    except Exception:
-        # TOCTOU guard: re-detect a since-vanished DB as missing (DEBUG)
-        # rather than an unexpected failure (WARNING).
-        if not runs_db.exists():
-            logger.debug('_done_by_day: DB not found (fail-open): %s', runs_db)
-            return None
-        logger.warning('_done_by_day: query failed for %s', runs_db, exc_info=True)
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +515,26 @@ def _lifespan_block(
 _CHURN_LOOKBACK = timedelta(hours=24)
 
 
+def _read_done_counts(runs_db: Path) -> Mapping[str, int] | None:
+    """*runs_db*'s done completions per day, or None when the store could not be read.
+
+    None, never ``{}``: an empty mapping would claim no task completed. Sync:
+    the route runs this module in ``asyncio.to_thread`` (INV-8).
+    """
+    match read_runs_db(runs_db, done_results_by_day()):
+        case Read(value=counts):
+            return counts
+        case Absent(path=path):
+            logger.debug('_workflow_block: runs.db absent, done counts unread: %s', path)
+            return None
+        case Unreadable(path=path, reason=reason, error_type=error_type):
+            logger.warning(
+                '_workflow_block: runs.db done counts unreadable at %s: %s (%s)',
+                path, reason, error_type,
+            )
+            return None
+
+
 def _workflow_block(records: list[Escalation], runs_db: Path) -> dict:
     """Workflow aggregates over *records*: tier/action mix, churn, throughput, flow cube.
 
@@ -568,10 +548,12 @@ def _workflow_block(records: list[Escalation], runs_db: Path) -> dict:
       ``task_id`` had ANY other escalation resolved/dismissed within the
       24h before this filing's own ``timestamp``.
     - ``esc_per_done_daily``: per ``date(timestamp)``,
-      ``{date, filings, done, ratio}`` — ``done`` from :func:`_done_by_day`
-      against *runs_db*; ``ratio`` is ``None`` when ``done == 0`` (no div0).
-      When *runs_db* could not be read, every filing date's row carries
-      ``done`` and ``ratio`` ``None``.
+      ``{date, filings, done, ratio}`` — ``done`` from *runs_db* through
+      shared/src/shared/runs_read/task_results.py::done_results_by_day;
+      ``ratio`` is ``None`` when ``done == 0`` (no div0). When *runs_db*
+      could not be read, every filing date's row carries ``done`` and
+      ``ratio`` ``None``: an absent store logs at DEBUG, an unreadable one
+      at WARNING naming the path, reason and error type.
     - ``done_counts_read``: whether *runs_db*'s completed-task counts were
       read. It is the authority on ``done``: a project with no filing has no
       row, so a per-row null alone could not say its counts are unknown.
@@ -667,7 +649,7 @@ def _workflow_block(records: list[Escalation], runs_db: Path) -> dict:
         if churned:
             churn_daily[date_key] = churn_daily.get(date_key, 0) + 1
 
-    done_by_date = _done_by_day(Path(runs_db))
+    done_by_date = _read_done_counts(Path(runs_db))
     if done_by_date is None:
         esc_per_done_daily = [
             {'date': d, 'filings': filings_by_date[d], 'done': None, 'ratio': None}

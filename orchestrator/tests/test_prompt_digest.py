@@ -128,6 +128,10 @@ def test_the_resettled_adjudicator_digests_its_briefing_builder():
     assert digest_for_role('resettled_adjudicator', 'S') != prompt_digest('S', ())
 
 
+def test_the_blocker_severity_checker_digests_its_briefing_builder():
+    assert digest_for_role('blocker_severity_checker', 'S') != prompt_digest('S', ())
+
+
 def test_every_briefing_builder_is_mapped_to_a_role():
     mapped = {builder for builders in ROLE_BRIEFINGS.values() for builder in builders}
     builders = {

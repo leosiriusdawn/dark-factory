@@ -21,7 +21,7 @@ tasks:
     binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._dispatch_first_admitted` the loop the new phase calls; no fifth copy'
     verdict: PASS
   - name: main-health-fix-predicate
-    binding: '`grep:orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix` `grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.pin_main_health_fix` who the fix is and how it is pinned'
+    binding: '`grep:orchestrator/src/orchestrator/main_health_fix_owner.py::is_main_health_fix` `grep:shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix` who the fix is and how it is pinned'
     verdict: PASS
   - name: main-health-fix-phase
     binding: built here; one phase ahead of select_start_first

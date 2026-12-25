@@ -10,29 +10,28 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import types
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
+from _merge_settle_cases import SETTLE_CASES, SettleFuture
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import (
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     enqueue_merge_request,
     register_and_enqueue_merge_request,
 )
 from orchestrator.merge_lane.queue_store import (
-    MERGE_WORKER_SHUTDOWN_REASON,
     JournaledMergeQueue,
     MergeQueueStore,
     recover_pending_merges,
-    resolved_with_shutdown,
     survives_restart,
 )
+from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
@@ -40,7 +39,6 @@ from orchestrator.merge_lane.types import (
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    OperatorMergeCancel,
     QueuedBranch,
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
@@ -51,9 +49,6 @@ GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
     push_after_advance=False,
 )
-
-SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
-
 
 @pytest.fixture
 def store(tmp_path: Path) -> MergeQueueStore:
@@ -459,7 +454,7 @@ async def test_a_request_replaced_by_a_newer_tip_leaves_the_journal(
         snapshot_tip=await git_ops.resolve_branch_sha(first.branch.full_name),
     )
 
-    result = await coalesce_or_enqueue_merge_request(
+    result = await dedupe_merge_request(
         queue, second, None, registry, classifier_git_ops=git_ops,
     )
     await asyncio.sleep(0)
@@ -516,27 +511,7 @@ async def test_the_shutdown_sentinel_is_not_journaled(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(('settle', 'survives'), [
-    pytest.param(lambda fut: None, False, id='still-pending'),
-    pytest.param(lambda fut: fut.cancel(), False, id='bare-cancel'),
-    pytest.param(
-        lambda fut: fut.cancel(OperatorMergeCancel('mr-x')), False,
-        id='operator-cancelled',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
-        True, id='shutdown-outcome',
-    ),
-    pytest.param(
-        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
-        False, id='other-blocked-outcome',
-    ),
-    pytest.param(lambda fut: fut.set_result(MergeOutcome('done')), False, id='done-outcome'),
-    pytest.param(
-        lambda fut: fut.set_exception(RuntimeError('merger error')), False,
-        id='exception-set',
-    ),
-])
+@pytest.mark.parametrize(('settle', 'survives'), SETTLE_CASES)
 async def test_only_a_shutdown_survives_a_restart(
     settle: SettleFuture, survives: bool,
 ) -> None:
@@ -544,5 +519,4 @@ async def test_only_a_shutdown_survives_a_restart(
     result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
     settle(result)
 
-    assert resolved_with_shutdown(result) is survives
     assert survives_restart(result) is survives

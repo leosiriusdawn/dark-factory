@@ -100,20 +100,27 @@ class FakeTaskStore:
 
 
 class FakeEscalationServer:
-    """``get_pending_escalations`` and ``escalate_info`` over one in-memory queue."""
+    """``get_pending_escalations`` and ``escalate_info`` over one in-memory queue.
+
+    ``get_pending_escalations`` answers the bare record list, as the real
+    list-annotated tool does, unless *pending_answer* scripts another answer.
+    """
 
     def __init__(self, pending_slots: Sequence[str] = ()) -> None:
         self.pending = [{'id': f'esc-{n}', 'task_id': slot} for n, slot in enumerate(pending_slots)]
+        self.pending_answer: Mapping[str, Any] | None = None
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def calls_to(self, tool: str) -> list[dict[str, Any]]:
         return [arguments for name, arguments in self.calls if name == tool]
 
-    def answer(self, tool: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def answer(self, tool: str, arguments: Mapping[str, Any]) -> object:
         self.calls.append((tool, copy.deepcopy(dict(arguments))))
         if tool == 'get_pending_escalations':
+            if self.pending_answer is not None:
+                return self.pending_answer
             slot = arguments.get('task_id')
-            return {'result': [copy.deepcopy(r) for r in self.pending if slot is None or r.get('task_id') == slot]}
+            return [copy.deepcopy(r) for r in self.pending if slot is None or r.get('task_id') == slot]
         if tool == 'escalate_info':
             record = {'id': f'esc-{len(self.pending)}', 'task_id': arguments['task_id']}
             self.pending.append(record)
@@ -322,6 +329,22 @@ class TestOkAndUnavailable:
 
         assert len(queue.calls_to('escalate_info')) == 1
         assert result.outcome is heal.Outcome.ESCALATED
+
+    @pytest.mark.parametrize(
+        'answer',
+        [{'error': 'refused'}, {'result': []}],
+        ids=['error-refusal', 'pre-6722-wrapper'],
+    )
+    def test_a_pending_lookup_answered_by_a_mapping_fails_and_files_nothing(
+        self, tmp_path, monkeypatch, queue, ports, answer,
+    ):
+        queue.pending_answer = answer
+
+        with pytest.raises(heal.RouteFailure) as excinfo:
+            heal.route(_unavailable_report(tmp_path, monkeypatch), ports, project_root=_project_root(tmp_path), now=NOW)
+
+        assert 'get_pending_escalations' in str(excinfo.value)
+        assert queue.calls_to('escalate_info') == []
 
 
 class TestMain:

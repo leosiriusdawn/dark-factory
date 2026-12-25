@@ -1062,18 +1062,16 @@ class TestHealthyStewardIsNotForceDismissed:
             f'resume the implementer; markers={markers}'
         )
         # NOT "stop() was never awaited": run()'s terminal-cleanup hook
-        # (_on_terminal_cleanups → _stop_steward, workflow.py:2995-2997)
-        # legitimately stops the steward once on the way out of every run().
-        # The property under test is that the GIVE-UP path did not stop it —
-        # i.e. no stop precedes the resume.
+        # (TaskWorkflow._on_terminal_cleanups's stop_steward entry, which
+        # calls TaskWorkflow._stop_and_clear_steward) legitimately stops and
+        # clears the steward once on the way out of every run(), so a cleared
+        # _steward after run() says nothing about the give-up path.  The
+        # property under test is that the GIVE-UP path did not stop it — i.e.
+        # no stop precedes the resume.
         assert markers.index('implementer-resumed') < markers.index('steward-stop'), (
             f'the workflow must not have stopped the steward before resuming '
             f'the implementer — that only happens on the give-up path, which '
             f'must not have fired here; markers={markers}'
-        )
-        assert workflow._steward is not None, (
-            'the give-up path\'s stop-then-clear must not have run: a cleared '
-            '_steward is the tell that the workflow gave up on this steward'
         )
 
 
@@ -1282,8 +1280,9 @@ class TestObservableProgressRefreshesTheWait:
 
         This is the all-accounts-capped window, which is a routine designed-for
         condition in this system, not an exotic one.  ``_invoke_with_session``
-        delegates to ``invoke_with_cap_retry``, which runs up to 16 subprocess
-        attempts with cooldowns between them behind ONE return — and
+        delegates to ``invoke_with_cap_retry``, which runs as many subprocess
+        attempts as the shared cap patience allows, with cooldowns between them,
+        behind ONE return — and
         ``metrics.invocations`` is bumped only after that return (steward.py:597).
         So a perfectly healthy steward patiently waiting out a cap shows a FROZEN
         ``invocations`` for the whole wait.

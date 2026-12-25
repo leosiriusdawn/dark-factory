@@ -152,7 +152,7 @@ def format_context_fetch_failures(failures: Sequence[ContextFetchFailure]) -> st
     return '\n'.join(lines)
 
 
-def format_findings(findings: list[dict]) -> str:
+def format_findings(findings: Sequence[dict]) -> str:
     """Render a list of finding dicts as a human-readable string.
 
     Each finding is formatted with its header fields (description, severity,

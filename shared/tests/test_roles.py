@@ -89,6 +89,11 @@ class TestConfigRole:
         assert role.value == 'resettled_adjudicator'
         assert role in DISPATCHABLE_ROLES
 
+    def test_blocker_severity_checker_is_its_own_dispatchable_config_role(self) -> None:
+        role = config_role('blocker_severity_checker')
+        assert role.value == 'blocker_severity_checker'
+        assert role in DISPATCHABLE_ROLES
+
     def test_leaf_owner_is_its_own_dispatchable_config_role(self) -> None:
         role = config_role('leaf_owner')
         assert role is RoleName.LEAF_OWNER

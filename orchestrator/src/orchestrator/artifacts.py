@@ -16,11 +16,12 @@ import stat
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from dataclasses import fields as dataclass_fields
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, TypeGuard
+from typing import Any, ClassVar, Literal, TypeGuard
 
 from shared import safe_io
 from shared.defects import issue_kind_of
@@ -42,20 +43,399 @@ PLAN_BASE_COMMIT_KEY = '_base_commit'
 PLAN_MUTEX_TIMEOUT_SECS = 60.0
 
 ORCHESTRATOR_ITERATION_SOURCES: frozenset[str] = frozenset({'orchestrator', 'amendment'})
-"""The only ``source`` values :meth:`TaskArtifacts.append_iteration_log` writes."""
+"""The only ``source`` values :meth:`TaskArtifacts.append_iteration_entry` writes.
+
+The parser's provenance gate: a line carrying any other ``source`` (or none)
+was appended by an agent (task 5726) and parses as ``AgentAuthored``.
+"""
 
 
-def iteration_entry_written_by_orchestrator(entry: object) -> bool:
-    """Whether an iterations.jsonl entry went through ``TaskArtifacts.append_iteration_log``.
+# --- iterations.jsonl entries (task 9178) ------------------------------------
+#
+# Every line the orchestrator writes is one of the kinds below, and each kind
+# decides ``is_work`` (does this line evidence prior implementation work?)
+# from its own fields. ``TaskArtifacts.append_iteration_entry`` is the only
+# writer and ``TaskArtifacts.read_iteration_entries`` the only reader; any
+# line the orchestrator did not write parses as ``AgentAuthored``.
 
-    Agents also append to iterations.jsonl by hand from their own shell
-    (task 5726); only entries passing this check are orchestrator-written.
-    Total over arbitrary JSON: any non-dict entry or non-str source is False.
+
+@dataclass(frozen=True, kw_only=True)
+class _EntryBase:
+    """What every orchestrator-written iterations.jsonl line carries.
+
+    ``is_work`` is derived in ``__post_init__`` from the kind's own fields and
+    is never a constructor argument. It is written to disk for readers
+    outside this module (agents, post-mortems) and derived again on read, so
+    a hand-edited ``is_work`` on disk never counts. ``kind`` and ``source``
+    are per-class constants, so an entry cannot disagree with its own class.
     """
-    if not isinstance(entry, dict):
+
+    kind: ClassVar[str]
+    source: ClassVar[str] = 'orchestrator'
+
+    summary: str
+    timestamp: str | None = None
+    is_work: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'is_work', self._derive_is_work())
+
+    def _derive_is_work(self) -> bool:
         return False
-    source = entry.get('source')
-    return isinstance(source, str) and source in ORCHESTRATOR_ITERATION_SOURCES
+
+
+@dataclass(frozen=True, kw_only=True)
+class CommitProvenance:
+    """What an agent round's writer measured about HEAD across the round (task 2759).
+
+    ``committed`` is True when HEAD advanced, ``commit`` then being the new
+    HEAD; otherwise ``commit`` is None and ``dirty`` says whether the round
+    left uncommitted changes. The writer passes these three fields to its
+    ``_AgentRound`` kind.
+    """
+
+    commit: str | None
+    committed: bool
+    dirty: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class _AgentRound(_EntryBase):
+    """An agent writer round, with the commit provenance its writer measured.
+
+    ``committed is False`` (task 2759) means HEAD did not advance: the round
+    ended before any durable commit, so it is not work. ``None`` is a legacy
+    line written before the flag existed.
+    """
+
+    commit: str | None = None
+    committed: bool | None = None
+    dirty: bool = False
+
+    def _derive_is_work(self) -> bool:
+        return self.committed is not False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImplementerIteration(_AgentRound):
+    """One implementer session in EXECUTE, or the contested-scope follow-up.
+
+    Work only when it committed and completed at least one plan step: the
+    zero-step implementer round is the false-DONE signature of tasks
+    2125/2315/2340 (task 2372, Layer A).
+    """
+
+    kind: ClassVar[str] = 'implementer'
+
+    iteration: int
+    steps_attempted: tuple[str, ...] = ()
+    steps_completed: tuple[str, ...] = ()
+
+    def _derive_is_work(self) -> bool:
+        return super()._derive_is_work() and bool(self.steps_completed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class DebuggerAttempt(_AgentRound):
+    """One debugger pass after a failed verify; a debug pass is work whatever the plan says."""
+
+    kind: ClassVar[str] = 'debugger'
+
+    verify_attempt: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class Amendment(_AgentRound):
+    """One amendment pass on review findings.
+
+    ``findings`` is the ``AmendmentFindings`` value string, so this module
+    does not import from ``orchestrator.agents``.
+    """
+
+    kind: ClassVar[str] = 'amendment'
+    source: ClassVar[str] = 'amendment'
+
+    iteration: int
+    amendment_round: int
+    findings: str
+    suggestions_count: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class JudgeEarlyExit(_EntryBase):
+    """The completion judge ended EXECUTE early.
+
+    Work only with ``substantive_work``: a judge may legitimately declare the
+    plan satisfied with zero steps marked done.
+    """
+
+    kind: ClassVar[str] = 'judge_early_exit'
+
+    iteration: int
+    complete: bool
+    substantive_work: bool
+    uncovered_plan_steps: tuple[str, ...] = ()
+
+    def _derive_is_work(self) -> bool:
+        return self.substantive_work
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExecuteSkipped(_EntryBase):
+    """EXECUTE ran no implementer because every plan step already carried a commit.
+
+    The writer names only step ids whose commits are members of
+    ``base_commit..HEAD`` at write time, so a non-empty ``steps_completed`` is
+    itself the evidence of work beyond base (task 3033, PRD §A1).
+    """
+
+    kind: ClassVar[str] = 'execute_skipped'
+
+    iteration: int
+    steps_completed: tuple[str, ...]
+
+    def _derive_is_work(self) -> bool:
+        return bool(self.steps_completed)
+
+
+@dataclass(frozen=True, kw_only=True)
+class InterIterationRebase(_EntryBase):
+    """The orchestrator rebased the branch onto main; bookkeeping, never work.
+
+    ``event_label`` tells an execute-phase rebase from a verify-phase one.
+    """
+
+    kind: ClassVar[str] = 'inter_iteration_rebase'
+
+    iteration: int
+    event_label: Literal['rebase', 'verify_phase_rebase']
+    old_base: str
+    new_base: str
+    files_changed_on_main: tuple[str, ...] = ()
+    distance_commits: int
+    cohort: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanStepRederive(_EntryBase):
+    """The orchestrator re-derived plan step status from branch state; never work."""
+
+    kind: ClassVar[str] = 'plan_step_rederive'
+
+    iteration: int
+    rederived_steps: tuple[str, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class StaleBaseReverify(_EntryBase):
+    """Verify re-runs on a rebased base because main changed harness files; never work."""
+
+    kind: ClassVar[str] = 'stale_base_reverify'
+
+    verify_attempt: int
+    old_base: str
+    main: str
+    distance_commits: int
+    harness_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
+class AgentAuthored:
+    """A line the orchestrator did not write: agents append to the log by hand (task 5726).
+
+    Never work, and never written by ``append_iteration_entry``. ``raw`` is
+    the decoded JSON value, kept for anyone who wants to show it. An
+    orchestrator line, tagged or legacy, that does not parse as its kind also
+    reads as ``AgentAuthored``, with a WARNING naming the kind and the reason.
+    """
+
+    kind: ClassVar[str] = 'agent_authored'
+
+    raw: object
+    is_work: bool = field(init=False, default=False)
+
+
+OrchestratorEntry = (
+    ImplementerIteration
+    | DebuggerAttempt
+    | JudgeEarlyExit
+    | ExecuteSkipped
+    | Amendment
+    | InterIterationRebase
+    | PlanStepRederive
+    | StaleBaseReverify
+)
+"""An iterations.jsonl line the orchestrator wrote."""
+
+IterationEntry = OrchestratorEntry | AgentAuthored
+"""One parsed iterations.jsonl line: orchestrator-written, or not (``AgentAuthored``)."""
+
+_ORCHESTRATOR_KINDS: Mapping[str, type[OrchestratorEntry]] = MappingProxyType({
+    cls.kind: cls
+    for cls in (
+        ImplementerIteration, DebuggerAttempt, JudgeEarlyExit, ExecuteSkipped,
+        Amendment, InterIterationRebase, PlanStepRederive, StaleBaseReverify,
+    )
+})
+
+# An untagged orchestrator line's ``event`` when its ``agent`` is 'orchestrator'.
+_LEGACY_ORCHESTRATOR_EVENTS: Mapping[str, type[OrchestratorEntry]] = MappingProxyType({
+    'plan_step_rederive': PlanStepRederive,
+    'stale_base_reverify': StaleBaseReverify,
+    'rebase': InterIterationRebase,
+    'verify_phase_rebase': InterIterationRebase,
+})
+
+# Values for keys an older writer may have left out. Each one gives the routed
+# kind the is_work the pre-9178 label classifier gave the line.
+_LEGACY_FIELD_DEFAULTS: Mapping[str, object] = MappingProxyType({
+    'summary': '',
+    'iteration': 0,
+    'amendment_round': 0,
+    'findings': '',
+    'suggestions_count': 0,
+    'complete': False,
+    'substantive_work': False,
+    'steps_completed': (),
+    'rederived_steps': (),
+})
+
+
+def _tuple_if_list(value: Any) -> Any:
+    return tuple(value) if isinstance(value, list) else value
+
+
+# The value shape each field annotation that can decide ``is_work`` accepts.
+# Python does not check a dataclass field's type, and ``bool('x')`` is True,
+# so without this a line carrying ``steps_completed: "step-1"`` would build a
+# kind that counts as work.
+_FIELD_SHAPES: Mapping[str, Callable[[object], bool]] = MappingProxyType({
+    'tuple[str, ...]': lambda v: isinstance(v, tuple) and all(isinstance(i, str) for i in v),
+    'bool': lambda v: isinstance(v, bool),
+    'bool | None': lambda v: v is None or isinstance(v, bool),
+})
+
+
+class _OrchestratorLineRejected(Exception):
+    """An orchestrator-source line that does not parse as its kind.
+
+    ``tag`` names the kind: for a tagged line, its ``kind`` value as written;
+    for an untagged line written before task 9178 (``legacy``), the kind its
+    labels routed it to. ``reason`` says why it was rejected.
+    ``read_iteration_entries`` reports it and reads the line as
+    ``AgentAuthored``.
+    """
+
+    def __init__(self, tag: object, reason: str, *, legacy: bool = False) -> None:
+        super().__init__(f'kind {tag!r}: {reason}')
+        self.tag = tag
+        self.reason = reason
+        self.legacy = legacy
+
+
+def _construct_kind(
+    cls: type[OrchestratorEntry], raw: Mapping[str, Any], **overrides: Any,
+) -> OrchestratorEntry:
+    """Construct *cls* from the keys of *raw* and *overrides* that name its init fields.
+
+    Every other key is dropped: the ``kind``/``source``/``is_work`` envelope
+    (``is_work`` is derived again, never read back), and any key a later
+    writer added. Lists become tuples. Raises ``TypeError`` when a required
+    field is missing, or when a sequence or bool field holds a value of
+    another shape (``_FIELD_SHAPES``).
+    """
+    init_fields = {f.name: f for f in dataclass_fields(cls) if f.init}
+    values = {
+        k: _tuple_if_list(v) for k, v in {**raw, **overrides}.items() if k in init_fields
+    }
+    for name, value in values.items():
+        accepts = _FIELD_SHAPES.get(str(init_fields[name].type))
+        if accepts is not None and not accepts(value):
+            raise TypeError(
+                f'{cls.__name__} field {name!r} must be {init_fields[name].type}, '
+                f'got {type(value).__name__} {value!r:.80}'
+            )
+    return cls(**values)
+
+
+_WARNED_REJECTED_LINES: set[tuple[str, str]] = set()
+"""``(log path, line digest)`` of each rejected line already WARNED about in this process.
+
+``read_iteration_entries`` runs on every EXECUTE iteration and on every
+dashboard runtime snapshot, and a rejected line stays in its log, so it is
+WARNED about on its first read and logged at DEBUG on every later one.
+"""
+
+
+def _parse_iteration_line(raw: object) -> tuple[IterationEntry, bool]:
+    """Parse one decoded line; the bool says it was an untagged legacy orchestrator line.
+
+    Raises ``_OrchestratorLineRejected`` for an orchestrator-source line,
+    tagged or legacy, that does not parse as its kind.
+    """
+    if not isinstance(raw, dict):
+        return AgentAuthored(raw=raw), False
+    source = raw.get('source')
+    if not isinstance(source, str) or source not in ORCHESTRATOR_ITERATION_SOURCES:
+        return AgentAuthored(raw=raw), False
+    if 'kind' in raw:
+        return _parse_tagged_line(raw), False
+    entry = _parse_legacy_line(raw)
+    return entry, not isinstance(entry, AgentAuthored)
+
+
+def _parse_tagged_line(raw: dict[str, Any]) -> OrchestratorEntry:
+    """Construct a tagged orchestrator line's kind, or raise ``_OrchestratorLineRejected``."""
+    tag = raw['kind']
+    cls = _ORCHESTRATOR_KINDS.get(tag) if isinstance(tag, str) else None
+    if cls is None:
+        raise _OrchestratorLineRejected(tag, 'unknown kind')
+    if raw['source'] != cls.source:
+        raise _OrchestratorLineRejected(
+            tag, f"source {raw['source']!r} does not match kind's source {cls.source!r}",
+        )
+    try:
+        return _construct_kind(cls, raw)
+    except TypeError as exc:
+        raise _OrchestratorLineRejected(tag, str(exc)) from exc
+
+
+def _parse_legacy_line(raw: dict[str, Any]) -> IterationEntry:
+    """Route an untagged orchestrator line, written before task 9178, to its kind.
+
+    The branches are the pre-9178 label classifier's (``agent``, ``event`` and,
+    for amendments, ``source``), so the routed kind's own ``is_work`` gives
+    that classifier's answer. A line no branch accepts was never written by an
+    orchestrator writer and parses as ``AgentAuthored``. So does a
+    ``committed: false`` line routed to a kind with no ``committed`` field:
+    the old classifier refused it, and the kind could not. A line a branch
+    routes but its kind cannot be built from raises
+    ``_OrchestratorLineRejected``, as a tagged line's failure does.
+    """
+    agent, event = raw.get('agent'), raw.get('event')
+    cls: type[OrchestratorEntry] | None = None
+    if agent == 'implementer':
+        cls = Amendment if raw['source'] == 'amendment' else ImplementerIteration
+    elif agent == 'debugger':
+        cls = DebuggerAttempt
+    elif agent == 'judge' and event == 'early_exit':
+        cls = JudgeEarlyExit
+    elif agent == 'architect' and event == 'execute_skipped':
+        cls = ExecuteSkipped
+    elif agent == 'orchestrator' and isinstance(event, str):
+        cls = _LEGACY_ORCHESTRATOR_EVENTS.get(event)
+    if cls is None or (raw.get('committed') is False and not issubclass(cls, _AgentRound)):
+        return AgentAuthored(raw=raw)
+    try:
+        # A legacy debugger or stale-base line wrote its verify attempt as
+        # 'iteration', and a legacy rebase line its label as 'event'; each
+        # override reaches only the kind that has the field.
+        return _construct_kind(
+            cls, {**_LEGACY_FIELD_DEFAULTS, **raw},
+            verify_attempt=raw.get('iteration', 0), event_label=event,
+        )
+    except TypeError as exc:
+        raise _OrchestratorLineRejected(cls.kind, str(exc), legacy=True) from exc
 
 
 class ArtifactWriteError(OSError):
@@ -703,6 +1083,8 @@ _RETIRED_LINEAGES_KEY = 'retired_lineages'
 #: Every task-lifetime allowance counter in review_state.json; a fresh allowance zeroes them all.
 _LIFETIME_COUNTER_KEYS = ('amendment_rounds_total', 'review_cycles_total', 'defect_plan_repairs_total')
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
+#: Where a replan ruling's superseded plan.json is archived (orchestrator/superseded_plan.py).
+SUPERSEDED_PLANS_DIR = 'superseded-plans'
 
 
 class ZeroOutputEvidencePhase(StrEnum):
@@ -740,6 +1122,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'reconcile_state.json': ArtifactRoot.TASK,
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
+    SUPERSEDED_PLANS_DIR: ArtifactRoot.TASK,
     _ZERO_OUTPUT_EVIDENCE_FAMILY: ArtifactRoot.TASK,
     MARKUP_OUTBOX: ArtifactRoot.TASK,
 })
@@ -1911,44 +2294,107 @@ class TaskArtifacts:
                     completed.append(item)
         return completed
 
-    def append_iteration_log(self, entry: dict) -> None:
-        """Append to iterations.jsonl — one JSON object per line.
+    def append_iteration_entry(self, entry: IterationEntry) -> None:
+        """Append one orchestrator entry to iterations.jsonl as one JSON line.
 
-        A missing ``source`` is stamped ``'orchestrator'``; any source outside
-        :data:`ORCHESTRATOR_ITERATION_SOURCES` is refused before writing.
+        The line carries ``kind``, ``source``, ``is_work``, a UTC ``timestamp``
+        and the kind's fields; any ``timestamp`` on *entry* is replaced.
+        ``AgentAuthored`` is refused (INV-2): it is what the parser makes of a
+        line the orchestrator did not write, and writing one would claim
+        orchestrator provenance for it.
         """
-        entry.setdefault('source', 'orchestrator')
-        if not iteration_entry_written_by_orchestrator(entry):
-            raise ValueError(
-                f'iteration-log source must be one of '
-                f'{sorted(ORCHESTRATOR_ITERATION_SOURCES)}, got {entry["source"]!r}'
+        if isinstance(entry, AgentAuthored):
+            raise TypeError(
+                f'append_iteration_entry refuses kind {entry.kind!r} (AgentAuthored): '
+                'it stands for a line the orchestrator did not write, so the '
+                'orchestrator cannot write one'
             )
-        entry['timestamp'] = datetime.now(UTC).isoformat()
-        log_path = self.artifact_path('iterations.jsonl')
-        with open(log_path, 'a') as f:
-            f.write(json.dumps(entry) + '\n')
+        entry_fields = asdict(entry)
+        del entry_fields['is_work'], entry_fields['timestamp']
+        line = {
+            'kind': entry.kind,
+            'source': entry.source,
+            'is_work': entry.is_work,
+            'timestamp': datetime.now(UTC).isoformat(),
+            **entry_fields,
+        }
+        with open(self.artifact_path('iterations.jsonl'), 'a') as f:
+            f.write(json.dumps(line) + '\n')
 
-    def read_iteration_log(self) -> tuple[list[dict], list[str]]:
-        """Read all iteration log entries, skipping corrupted lines.
+    def read_iteration_entries(self) -> tuple[list[IterationEntry], list[str]]:
+        """Every iterations.jsonl line as a typed entry, and the lines that are not JSON.
 
-        Returns (entries, corrupted) where corrupted contains raw lines that
-        failed JSON parsing.
+        Each line is parsed once. A tagged orchestrator line becomes its kind,
+        with ``is_work`` derived again rather than read back. An untagged
+        orchestrator line (written before task 9178) is routed to its kind by
+        its ``agent``/``event`` labels. Anything else, including every line an
+        agent appended by hand, is ``AgentAuthored``. Lines that are not JSON
+        come back in the second list, in file order, and are not entries.
+
+        An orchestrator line that does not parse as its kind also reads as
+        ``AgentAuthored``, and is WARNED about the first time this process
+        reads it (``_WARNED_REJECTED_LINES``); later reads log it at DEBUG.
+        Each read logs its counts of legacy and rejected lines at DEBUG, and
+        the rejected count at WARNING when the read warned about a line.
         """
+        decoded, corrupted = self._decode_iteration_lines()
+        log_path = str(self.artifact_path('iterations.jsonl'))
+        entries: list[IterationEntry] = []
+        legacy = 0
+        rejected_count = 0
+        warned = 0
+        for raw in decoded:
+            try:
+                entry, was_legacy = _parse_iteration_line(raw)
+            except _OrchestratorLineRejected as rejected:
+                # Fails closed for work evidence, but never silently: an
+                # orchestrator line that does not parse is a writer/reader skew.
+                line = json.dumps(raw)
+                seen = (log_path, hashlib.sha256(line.encode()).hexdigest())
+                first_read = seen not in _WARNED_REJECTED_LINES
+                _WARNED_REJECTED_LINES.add(seen)
+                warned += first_read
+                logger.log(
+                    logging.WARNING if first_read else logging.DEBUG,
+                    'iterations.jsonl: %s orchestrator line of kind %r does not '
+                    'parse as its kind (%s); reading it as AgentAuthored: %s',
+                    'untagged legacy' if rejected.legacy else 'tagged',
+                    rejected.tag, rejected.reason, line[:200],
+                )
+                entry, was_legacy = AgentAuthored(raw=raw), False
+                rejected_count += 1
+            entries.append(entry)
+            legacy += was_legacy
+        if legacy:
+            logger.debug(
+                'iterations.jsonl: classified %d untagged legacy orchestrator '
+                'line(s) by their agent/event labels', legacy,
+            )
+        if rejected_count:
+            logger.log(
+                logging.WARNING if warned else logging.DEBUG,
+                'iterations.jsonl: %d orchestrator line(s) did not parse as '
+                'their kind and read as AgentAuthored', rejected_count,
+            )
+        return entries, corrupted
+
+    def _decode_iteration_lines(self) -> tuple[list[Any], list[str]]:
+        """JSON-decode each non-blank iterations.jsonl line; non-JSON lines are returned apart."""
         log_path = self.artifact_path('iterations.jsonl')
         if not log_path.exists():
             return [], []
-        entries = []
-        corrupted = []
+        decoded: list[Any] = []
+        corrupted: list[str] = []
         for line in log_path.read_text().splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
+                decoded.append(json.loads(line))
             except json.JSONDecodeError:
                 logger.warning('Skipping corrupted iteration log line: %s', line[:120])
                 corrupted.append(line)
-        return entries, corrupted
+        return decoded, corrupted
 
     def clear_iteration_log(self) -> None:
         """Remove ``iterations.jsonl`` if present.
@@ -2608,7 +3054,7 @@ class TaskArtifacts:
         by ``TestNoRegrownAtomicWriters`` in
         ``tests/scripts/test_atomic_write_regrowth.py``.
 
-        ``append_iteration_log`` is deliberately NOT routed through here: it
+        ``append_iteration_entry`` is deliberately NOT routed through here: it
         is genuinely append-only, and tmp+rename would turn an O(1) append
         into an O(n) rewrite while destroying the partial-read tolerance that
         makes a truncated log still usable line-by-line.

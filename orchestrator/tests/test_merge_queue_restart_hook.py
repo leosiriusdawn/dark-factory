@@ -34,11 +34,14 @@ from _merge_lane_fakes import (
     main_health_probe_spawned,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, make_placeholder_future, wait_responsive
+from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
@@ -472,6 +475,85 @@ async def test_restart_recovery_integration(
         assert req.request_id not in remaining, (
             f'Journal entry not removed after successful recovery merge; store: {store.load()!r}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 6310 — a worker stop suspends its requests; each finalizes once, after
+# recovery lands it
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_worker_stop_suspends_queued_requests_and_recovery_finalizes_each_once(
+    git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+) -> None:
+    store = MergeQueueStore(tmp_path / 'data' / 'orchestrator' / 'merge_queue.json')
+    db_path = tmp_path / 'runs.db'
+
+    reqs = []
+    for name in ('suspend-one', 'suspend-two'):
+        wt = await _make_branch_with_file(git_ops, name, f'{name.replace("-", "_")}.py', 'x = 1\n')
+        reqs.append(_make_request(name, name, wt, config))
+    request_ids = {req.request_id for req in reqs}
+
+    # --- Run A: verify never finishes, so a stop suspends both requests ---
+    es_a = EventStore(db_path=db_path, run_id='run-a')
+    queue_a: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    worker_a = SpeculativeMergeWorker(
+        git_ops, queue_a, merge_store=store,
+        verifier=FakeVerifier(default=hangs_until(asyncio.Event())),
+    )
+    async with running_merge_worker(worker_a):
+        for req in reqs:
+            await enqueue_merge_request(queue_a, req, es_a)
+        await poll_responsive(
+            lambda: request_ids <= {r.request_id for r in store.load()},
+            label='worker A journals both requests',
+        )
+
+    assert all(resolved_with_shutdown(req.result) for req in reqs)
+    assert request_ids <= {r.request_id for r in store.load()}
+    suspended = es_a.fetch_events_by_type(EventType.merge_suspended)
+    assert sorted(row['data']['request_id'] for row in suspended) == sorted(request_ids)
+    assert es_a.fetch_events_by_type(EventType.merge_finalized) == []
+
+    # --- Run B: recovery re-enqueues both under their request_ids and lands them ---
+    es_b = EventStore(db_path=db_path, run_id='run-b')
+    queue_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    report = await recover_pending_merges(
+        store,
+        queue_b,
+        git_ops,
+        config,
+        event_store=es_b,
+        main_branch=config.git.main_branch,
+        branch_prefix=config.git.branch_prefix,
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+    )
+    assert report['recovered'] == 2, f'Expected 2 recovered; got {report}'
+    recovered: list[MergeRequest] = report['requests']
+    assert {req.request_id for req in recovered} == request_ids
+
+    worker_b = SpeculativeMergeWorker(
+        git_ops, queue_b, merge_store=store, verifier=FakeVerifier(),
+    )
+    async with running_merge_worker(worker_b):
+        for req in recovered:
+            outcome = await wait_responsive(
+                req.result,
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+                label=f'recovered {req.task_id} outcome on fresh worker B',
+            )
+            assert outcome.status == 'done', outcome
+
+    await poll_responsive(
+        lambda: len(es_b.fetch_events_by_type_all_runs(EventType.merge_finalized)) >= 2,
+        label='both recovered requests finalize',
+    )
+    finalized = es_b.fetch_events_by_type_all_runs(EventType.merge_finalized)
+    assert sorted(row['data']['request_id'] for row in finalized) == sorted(request_ids)
+    assert [row['data']['state'] for row in finalized] == ['done', 'done']
 
 
 # ---------------------------------------------------------------------------

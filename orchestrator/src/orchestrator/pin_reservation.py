@@ -1,11 +1,15 @@
-"""Pin reservations: the head lock-blocked pin's claim on its modules (task 6040).
+"""Pin reservations: the head lock-blocked pinned-tier candidates' claim on their modules (task 6040).
 
 An operator pin decides WHICH task runs next, but before this module a pinned
 task blocked by a module lock earned nothing while it waited: every module
 that freed up could be taken by whoever scored next, so the pin could starve
-indefinitely on a hot file.  The head lock-blocked pin(s) now hold a PIN
-RESERVATION — an ordinary entry on the lock table's park stacks, at a rank
-band that sits strictly above every priority tier and is ordered by
+indefinitely on a hot file.  The first lock-blocked pinned-tier candidates
+now hold a PIN RESERVATION, still capped by ``pin_reservation_max_active``.
+A pinned-tier candidate is a pinned task or an unfinished prerequisite of one
+(task 9939, plans/priority-at-later-gates-prd.md D7).  Inherited
+prerequisites compete for the reservation in pin order; they do not each get
+one.  A pin reservation is an ordinary entry on the lock table's park stacks,
+at a rank band that sits strictly above every priority tier and is ordered by
 pin_order.  Everything else falls out of the existing park machinery:
 
 - a pin reservation SHADOWS any fairness park, critical included, and the
@@ -33,8 +37,8 @@ dependency known to be unsatisfied (esc-6040-7 D1/D2).  Park GC expires it on
 the tick the owner leaves that state, with an owner-state reason.
 
 This module holds the vocabulary and policy only — rank, source, blocker
-naming, release reasons, the ``pin_blocked`` cadence — and imports nothing
-from the scheduler.
+naming, release reasons, the ``pin_blocked`` cadence, the head count
+(:class:`PinHeads`) — and imports nothing from the scheduler.
 """
 
 from __future__ import annotations
@@ -196,6 +200,31 @@ class PinReleaseReason(StrEnum):
     DETERMINISTIC = 'deterministic'
     DISPLACED = 'pin_displaced'
     DISABLED = 'pin_reservations_disabled'
+
+
+class PinHeads:
+    """The heads of one pin phase: the first lock-blocked reservable pinned-tier candidates, up to the cap.
+
+    *reservable* lists the non-deterministic pinned-tier candidates in rank
+    order.  A candidate keeping the reservation the bound left it (deferred by
+    the host-load hold, or refused by its own plan) also counts as a head.
+    """
+
+    def __init__(self, reservable: Iterable[str], *, cap: int) -> None:
+        self.reservable: tuple[str, ...] = tuple(reservable)
+        self._cap = cap
+        self._count = 0
+
+    def admit(self, task_id: str) -> bool:
+        """Whether lock-blocked *task_id* is a head, counting it when it is."""
+        if task_id not in self.reservable or self._count >= self._cap:
+            return False
+        self._count += 1
+        return True
+
+    def keep(self) -> None:
+        """Count a candidate that keeps the pin reservation it already holds."""
+        self._count += 1
 
 
 def pin_release_reason(

@@ -27,8 +27,8 @@ from fused_memory.curator_retain import (
     CuratorRetainedError,
     is_curator_retained,
 )
-from fused_memory.memory_metadata import DECLARED_LINK_KEYS, ParentHasChildrenError
-from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
+from fused_memory.escalators.mem0_update_storm_escalator import Mem0UpdateStormEscalator
+from fused_memory.memory_metadata import SERVER_OWNED_KEYS, ParentHasChildrenError
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.reconciliation import (
     EventSource,
@@ -117,10 +117,11 @@ def apply_metadata_delta(
 
     ``metadata_mode='replace'`` replaces the custom subset with exactly what
     *metadata_patch* supplies, PLUS any ``_FUSED_MEMORY_OWNED_METADATA_KEYS``
-    or ``memory_metadata.DECLARED_LINK_KEYS`` carried over from
+    or ``memory_metadata.SERVER_OWNED_KEYS`` carried over from
     *existing_custom* — never the whole Qdrant payload. A note's declared
-    links are written only by ``stamp_declaration``, so no re-tag may drop
-    them by omission.
+    links are written only by ``stamp_declaration`` and its related-note
+    reference only by ``stamp_related_note``, so no re-tag may drop them by
+    omission.
     The carry-through is what stops a routine re-tag from silently evicting
     the record from every category-scoped search (``category`` is a Qdrant
     payload filter, so losing it has no symptom at all); a *metadata_patch*
@@ -134,7 +135,7 @@ def apply_metadata_delta(
         # not be destroyable by omission.
         new_custom = {
             k: v for k, v in existing_custom.items()
-            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | DECLARED_LINK_KEYS
+            if k in _FUSED_MEMORY_OWNED_METADATA_KEYS | SERVER_OWNED_KEYS
         }
     else:
         new_custom = dict(existing_custom)
@@ -144,17 +145,21 @@ def apply_metadata_delta(
     return new_custom
 
 
-def _without_declared_links(
+def _without_server_owned_keys(
     metadata_patch: dict | None, metadata_delete_keys: list[str] | None,
 ) -> tuple[dict | None, list[str] | None, list[str]]:
-    """The patch and delete keys minus every declared-link key, and the sorted keys removed."""
+    """The patch and delete keys minus every server-owned key, and the sorted keys removed.
+
+    ``memory_metadata.SERVER_OWNED_KEYS`` holds the declared links
+    (``DECLARED_LINK_KEYS``) and the related-note reference (``RELATED_NOTE``).
+    """
     ignored = sorted(
-        DECLARED_LINK_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
+        SERVER_OWNED_KEYS & (set(metadata_patch or ()) | set(metadata_delete_keys or ()))
     )
     if not ignored:
         return metadata_patch, metadata_delete_keys, []
-    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in DECLARED_LINK_KEYS}
-    delete_keys = [k for k in metadata_delete_keys or () if k not in DECLARED_LINK_KEYS]
+    patch = {k: v for k, v in (metadata_patch or {}).items() if k not in SERVER_OWNED_KEYS}
+    delete_keys = [k for k in metadata_delete_keys or () if k not in SERVER_OWNED_KEYS]
     return patch or None, delete_keys or None, ignored
 
 
@@ -988,9 +993,11 @@ class MemoryMutations:
         unexercised knob on the event channel is one more thing to get wrong.
         A content amend always emits, flag or not.
 
-        DECLARED LINKS are never written here. ``task_links``,
-        ``task_link_relations`` and ``file_links`` have one writer,
-        ``memory_metadata.stamp_declaration`` at add time, so they are removed
+        SERVER-OWNED KEYS are never written here. The declared links
+        (``task_links``, ``task_link_relations``, ``file_links``) have one
+        writer, ``memory_metadata.stamp_declaration`` at add time, and the
+        related-note reference one, ``memory_metadata.stamp_related_note``;
+        so every ``memory_metadata.SERVER_OWNED_KEYS`` member is removed
         from *metadata_patch* and *metadata_delete_keys* before anything else
         reads them, and named under ``ignored_metadata_keys`` in the result. A
         call left with nothing to write returns ``status='unchanged'`` without
@@ -1009,7 +1016,7 @@ class MemoryMutations:
         from mem0's history DB. Rationale: the "a parent's text is frozen"
         addendum in ``plans/mem0-in-place-update-decision.md``.
         """
-        metadata_patch, metadata_delete_keys, ignored_keys = _without_declared_links(
+        metadata_patch, metadata_delete_keys, ignored_keys = _without_server_owned_keys(
             metadata_patch, metadata_delete_keys,
         )
         # Journal params: truncated copies for the audit row only. The full

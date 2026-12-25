@@ -100,6 +100,8 @@ Reply. {'results': [...]}, plus degraded, failed_stores and failed_store_diagnos
 
 Grouping. A child record (an amendment or sighting, whose metadata carries parent_id) folds into its parent's result, and a child-only match is replaced by the parent, so fewer than limit results is normal. A result with children carries a grouped block: amendment_count and sighting_count are exact, while the amendments list is truncated (marked truncated: True), so never read it as the whole set. A matched child's full text is in grouped['matched_children'], or in its amendments entry, marked matched: True. grouped['children_unavailable'] means the child read FAILED, not that there are none. A top-level parent_unresolved: True marks a child whose parent could not be found.
 
+related_notes lists separate records that qualify a result, each with its own id; related_notes_unavailable: that read FAILED.
+
 Attribution. Each top-level result carries agent_id (the writer), task_id (the writer's metadata task_id) and project_id beside created_at, null when unrecorded. project_id is the scope the record is stored under, not its origin; Graphiti results carry no agent_id or task_id.
 
 topic_anchored: True marks a topic's canonical record pinned into the window by rule because a returned result carries its metadata.topic. Its position is by order, so its relevance_score is meaningless. The window stays limit long.
@@ -133,23 +135,24 @@ Refusals. Each comes back before anything is written, with its fix:
 
 Human gates. metadata.execution_class 'operational' (a one-time act no agent can carry out) or 'decision' (it needs a human ruling) turns the task into a gate that escalates to a human; the reply then carries routing_notice. A normal task whose declared files are all gitignored can be delivered by no commit: it is flagged (gitignored_deliverable_warning), and an agent's filing is converted into such a gate. Docs, comment and code edits are agent work: file them normally.
 
-Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply's suggested_project, or follow the reply's hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.
+Path scope. A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation. The reply's remedies list gives each recovery with its when condition and exact action: apply the one entry whose when holds. routing_override_reason, the audited bypass, is a TOP-LEVEL argument, not a metadata key.
 """
 
 UPDATE_TASK_DESCRIPTION = """\
-Update an existing task's text, priority, dependencies or metadata. Prefer the structured fields: each one you pass overwrites its value. A call passing none of prompt, metadata, title, description, details, priority or dependencies is refused (NoFieldsToUpdateError) and writes nothing; append, metadata_mode and tag alone make no write. Status changes go through set_task_status: a status argument here is refused (status_via_update_task).
+Update an existing task's text, priority, dependencies or metadata. Prefer the structured fields: each one you pass overwrites its value. A call passing none of prompt, metadata, title, description, details, priority or dependencies is refused (NoFieldsToUpdateError) and writes nothing; tag alone makes no write. Status changes go through set_task_status: a status argument here is refused (status_via_update_task).
 
 Args:
 - id: the task id. project_root: absolute path of the project root.
-- title, description, priority: REPLACE-ONLY. With append=True they are refused (AppendUnsupportedFieldError). To extend one, get_task, concatenate locally, and resend the complete new value with append omitted.
-- details: overwrites, or appends when append=True. prompt: legacy; written to details when details is omitted.
+- title, description, priority: REPLACE-ONLY. With text_mode='append' they are refused (text_append_to_replace_only). To extend one, get_task, concatenate locally, and resend the complete new value.
+- details: replaced or appended per text_mode. prompt: legacy; written to details when details is omitted.
 - metadata: an object or a JSON string encoding one; anything else is refused (metadata_not_an_object) and nothing is written.
-- metadata_mode: 'merge' (the default: supplied keys overwrite, omitted keys are kept), 'additive' (lists are unioned, existing scalars win) or 'replace' (the whole blob is overwritten). To retire a key, read the task, drop the key and resend the remainder with 'replace'.
-- append: True appends details/prompt and means 'additive' for metadata. A bare append=False on a metadata write is refused: pass metadata_mode='replace' to confirm an overwrite, or 'merge'.
+- metadata_mode: REQUIRED with metadata, refused without it: 'merge' (supplied keys overwrite, omitted keys are kept), 'additive' (lists are unioned, existing scalars win) or 'replace' (the whole blob is overwritten). To retire a key, read the task, drop the key and resend the remainder with 'replace'.
+- text_mode: 'replace' (the default) or 'append'; it applies to details/prompt only, and 'append' with neither is refused.
+- append: retired, refused whatever its value (append_retired). Resend the repaired_call when offered; an append aimed at title, description or priority gets none (read-modify-write). Every write-mode refusal is WriteModeError.
 - dependencies: a REPLACEMENT list of task ids. Each must exist and not be the task itself, and the list must not close a cycle (DependencyCycle names the cycle; remove one of its edges first).
 - tag: tag context (optional). agent_id: attribution (optional; derived from the MCP context when omitted).
 - client_op_id: an idempotency key. Repeat a timed-out call with the same key and it applies once.
-- expected_text_fp: the task_text_fp from the get_task read you composed against. If the text changed since, TaskTextBaseStale is returned: re-read, recompose against the fresh text and resend with the fresh token, never the same text. A reconciliation-stage write that replaces description or details must send it (ReconTaskTextBaseRequired), and its reply carries text_verified.
+- expected_text_fp: the task_text_fp from the get_task read you composed against. If the text changed since, TaskTextBaseStale is returned: re-read, recompose against the fresh text and resend with the fresh token, never the same text. A reconciliation-stage write that replaces text, i.e. any write not using text_mode='append', must send it (ReconTaskTextBaseRequired), and its reply carries text_verified.
 
 Write-authority keys: done_provenance, deferral and cancel_reason (set_task_status writes them), declared_scope (submit_task), defects and defect_test_retirements (declare_defect, record_defect_outcome). Omit them under merge or additive: they are kept, and a sent done_provenance or defect key is refused even unchanged (deferral, cancel_reason and declared_scope accept an unchanged echo). Under replace carry all six back exactly as read. Refusals: done_provenance_via_update_task, deferral_write_authority, cancel_reason_write_authority, declared_scope_write_authority, defect_records_via_update_task.
 

@@ -36,7 +36,6 @@ from dashboard.data.prd_view import (
     Segment,
     TaskActivity,
     build_prd_view,
-    is_human_gate,
     is_ready,
     open_work_keys,
     segment_of,
@@ -143,19 +142,34 @@ def test_a_task_not_pending_in_the_status_map_is_never_ready():
 
 
 @pytest.mark.parametrize(
-    ('metadata', 'expected'),
+    ('metadata', 'ready'),
     [
-        ({'task_kind': 'deterministic', 'always_escalates': True}, True),
-        ({'task_kind': 'deterministic', 'always_escalates': 1}, False),
-        ({'task_kind': 'deterministic', 'always_escalates': 'yes'}, False),
-        ({'task_kind': 'deterministic'}, False),
-        ({'task_kind': 'llm', 'always_escalates': True}, False),
-        ({}, False),
+        ({'execution_class': 'operational'}, True),
+        ({'task_kind': 'normal', 'operational_mode': 'gate'}, True),
+        ({'task_kind': 'deterministic', 'always_escalates': True}, False),
+        (
+            {
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
+            },
+            False,
+        ),
     ],
-    ids=['gate', 'truthy_int', 'truthy_str', 'no_flag', 'not_deterministic', 'empty'],
+    ids=[
+        'reify-5376-operational-normal-task',
+        'dark-factory-2963-stray-gate-mode',
+        'human-gate',
+        'act-then-ask-human-gate',
+    ],
 )
-def test_is_human_gate(metadata, expected):
-    assert is_human_gate(metadata) is expected
+def test_a_human_gate_is_never_dispatch_ready(metadata, ready):
+    """Boundary row 23: is_ready reads shared.gate_declaration's is_human_gate.
+
+    Only a deterministic task whose always_escalates is True waits on a human;
+    the two legacy shapes dispatch to an agent.
+    """
+    assert is_ready(10, _row(10, **metadata), _status_map(10), now=NOW) is ready
 
 
 def test_segments_are_declared_in_display_order():

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from _submit_callers import record_submit_callers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
@@ -250,6 +251,50 @@ class TestFailedStep:
         assert 'first' not in refreshed.summary
         assert refreshed.filing_claimant_run_id == 'claimant-run-a'
 
+
+
+class TestThreeConsecutiveBoots:
+    @pytest.mark.asyncio
+    async def test_a_step_failing_on_three_boots_leaves_one_l1_refreshed_twice(
+        self, journal_path, event_store, queue,
+    ) -> None:
+        claimants = ('claimant-boot-1', 'claimant-boot-2', 'claimant-boot-3')
+        first_id: str | None = None
+        for boot, claimant in enumerate(claimants, start=1):
+            await run_startup_step(
+                StartupStep('2c', _raiser(RuntimeError(f'boot {boot}'))),
+                journal=StartupJournal.load(journal_path),
+                event_store=event_store,
+                escalation_queue=queue,
+                filing_claimant_run_id=claimant,
+            )
+            if first_id is None:
+                [first] = _pending_l1s(queue, '2c')
+                first_id = first.id
+
+        [l1] = _pending_l1s(queue, '2c')
+        assert l1.id == first_id
+        assert l1.dedupe_count == 2
+        assert l1.filing_claimant_run_id == 'claimant-boot-1'
+        assert 'boot 3' in l1.summary
+
+
+class TestStepFilingCallers:
+    """PRD boundary row 20: a step alarm is written only by the filing entry point."""
+
+    @pytest.mark.asyncio
+    async def test_a_first_filing_goes_through_the_door_and_a_refresh_resubmits_nothing(
+        self, journal, event_store, queue, monkeypatch,
+    ) -> None:
+        callers = record_submit_callers(monkeypatch)
+
+        await _run(StartupStep('2c', _raiser(RuntimeError('first'))), journal, event_store, queue)
+        assert callers == ['escalation.filing']
+
+        await _run(StartupStep('2c', _raiser(RuntimeError('second'))), journal, event_store, queue)
+        assert callers == ['escalation.filing']
+        [l1] = _pending_l1s(queue, '2c')
+        assert l1.dedupe_count == 1
 
 class TestPartialStep:
     @pytest.mark.asyncio
@@ -631,13 +676,16 @@ class TestCrashLoopPage:
         _seed_streak(path, '2e', consecutive, exception_type='SystemExit', message='boom')
         return StartupJournal.load(path)
 
-    def test_a_streak_at_the_threshold_files_one_born_at_l2_critical(
-        self, journal_path, queue,
+    @pytest.mark.asyncio
+    async def test_a_streak_at_the_threshold_files_one_born_at_l2_critical(
+        self, journal_path, queue, monkeypatch,
     ) -> None:
         journal = self._journal_over(journal_path, CRASH_LOOP_THRESHOLD)
+        callers = record_submit_callers(monkeypatch)
 
-        page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
+        await page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
 
+        assert callers == ['escalation.filing']
         [page] = _crash_loop_pages(queue)
         assert page.level == 2
         assert page.severity == 'critical'
@@ -649,23 +697,25 @@ class TestCrashLoopPage:
         assert _LONG_AGO.strftime('%Y-%m-%dT%H:%M:%S') in page.detail
         assert page.filing_claimant_run_id == CLAIMANT
 
-    def test_a_second_call_in_the_same_start_files_nothing_more(self, journal_path, queue) -> None:
+    @pytest.mark.asyncio
+    async def test_a_second_call_in_the_same_start_files_nothing_more(self, journal_path, queue) -> None:
         journal = self._journal_over(journal_path, CRASH_LOOP_THRESHOLD)
 
-        page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
-        page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
+        await page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
+        await page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
 
         [page] = _crash_loop_pages(queue)
         assert page.dedupe_count == 0
 
-    def test_the_next_start_refreshes_the_same_page(self, journal_path, queue) -> None:
-        page_crash_loop(
+    @pytest.mark.asyncio
+    async def test_the_next_start_refreshes_the_same_page(self, journal_path, queue) -> None:
+        await page_crash_loop(
             self._journal_over(journal_path, CRASH_LOOP_THRESHOLD), queue,
             filing_claimant_run_id=CLAIMANT,
         )
         [filed] = _crash_loop_pages(queue)
 
-        page_crash_loop(
+        await page_crash_loop(
             StartupJournal.load(journal_path), queue, filing_claimant_run_id=CLAIMANT,
         )
 
@@ -673,32 +723,36 @@ class TestCrashLoopPage:
         assert refreshed.id == filed.id
         assert refreshed.dedupe_count == 1
 
-    def test_a_streak_below_the_threshold_files_nothing(self, journal_path, queue) -> None:
-        page_crash_loop(
+    @pytest.mark.asyncio
+    async def test_a_streak_below_the_threshold_files_nothing(self, journal_path, queue) -> None:
+        await page_crash_loop(
             self._journal_over(journal_path, CRASH_LOOP_THRESHOLD - 1), queue,
             filing_claimant_run_id=CLAIMANT,
         )
 
         assert queue.get_pending() == []
 
-    def test_no_streak_files_nothing(self, journal, queue) -> None:
-        page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
+    @pytest.mark.asyncio
+    async def test_no_streak_files_nothing(self, journal, queue) -> None:
+        await page_crash_loop(journal, queue, filing_claimant_run_id=CLAIMANT)
 
         assert queue.get_pending() == []
 
-    def test_no_queue_files_nothing_and_does_not_raise(self, journal_path, queue) -> None:
-        page_crash_loop(
+    @pytest.mark.asyncio
+    async def test_no_queue_files_nothing_and_does_not_raise(self, journal_path, queue) -> None:
+        await page_crash_loop(
             self._journal_over(journal_path, CRASH_LOOP_THRESHOLD), None,
             filing_claimant_run_id=CLAIMANT,
         )
 
         assert queue.get_pending() == []
 
-    def test_a_filing_fault_warns_and_does_not_raise(self, tmp_path, journal_path, caplog) -> None:
+    @pytest.mark.asyncio
+    async def test_a_filing_fault_warns_and_does_not_raise(self, tmp_path, journal_path, caplog) -> None:
         journal = self._journal_over(journal_path, CRASH_LOOP_THRESHOLD)
 
         with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-            page_crash_loop(
+            await page_crash_loop(
                 journal, _SubmitFailsQueue(tmp_path / 'escalations'),
                 filing_claimant_run_id=CLAIMANT,
             )

@@ -13,9 +13,9 @@ from unittest.mock import AsyncMock
 import pytest
 from server.write_triage_harness import configure_triage_config
 
+from fused_memory.memory_metadata import CHILD_KINDS
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.server.grouped_read import CHILD_KINDS
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage import OUTCOME_STORED, ROUTED_KEY
 

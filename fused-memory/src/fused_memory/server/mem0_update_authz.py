@@ -38,6 +38,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
+
 # Fail-CLOSED module defaults, used whenever a config hop is missing, None, or
 # the wrong type. Deny, never permit — see the module docstring's inversion note.
 _DEFAULT_ENABLED: bool = False
@@ -104,7 +106,7 @@ def resolve_mem0_update_allowed_prefixes(
     Returns :data:`_DEFAULT_ALLOWED_PREFIXES` (empty → deny everyone) unless the
     leaf is a real ``list`` of real ``str``. The ``isinstance(value, list)``
     check is load-bearing rather than defensive boilerplate: a bare STRING would
-    still satisfy the ``startswith`` call below, so accepting one would silently
+    still satisfy the prefix match below, so accepting one would silently
     treat the whole string as a single prefix — a mis-typed config value that
     reads as working while gating on something the operator never wrote.
     """
@@ -176,13 +178,6 @@ def _not_authorized_error(
     )
 
 
-def _agent_matches(agent_id: Any, prefixes: tuple[str, ...]) -> bool:
-    """True iff *agent_id* is a non-empty ``str`` matching one of *prefixes*."""
-    if not isinstance(agent_id, str) or not agent_id:
-        return False
-    return any(agent_id.startswith(prefix) for prefix in prefixes)
-
-
 def resolve_mem0_update_authorization(
     memory_service: Any,
     *,
@@ -236,7 +231,7 @@ def resolve_mem0_update_authorization(
         if not requested:
             continue
         prefixes = resolve_mem0_update_allowed_prefixes(memory_service, arm)
-        if not _agent_matches(agent_id, prefixes):
+        if not parse_agent_identity(agent_id).matches_prefix(prefixes):
             return Mem0UpdateAuthzDecision(
                 allowed=False,
                 error_type='Mem0UpdateNotAuthorized',

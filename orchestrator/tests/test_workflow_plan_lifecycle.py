@@ -594,13 +594,14 @@ def partial_with_a_committed_step(artifacts: TaskArtifacts) -> None:
     assert artifacts.mark_step_committed('step-1', 'a' * 40)
 
 
+@pytest.mark.asyncio
 class TestAdoptingAnInitialPlan:
     """D3: only an orchestrator-injected plan is confirmed INJECTED; a recovered plan keeps its lifecycle."""
 
-    def test_an_injected_partial_plan_is_confirmed_injected_and_stamped(self, tmp_path: Path):
+    async def test_an_injected_partial_plan_is_confirmed_injected_and_stamped(self, tmp_path: Path):
         scene = scene_adopting(tmp_path, 'injected', lambda a: seed_plan(a, confirmed=False, session=None))
 
-        assert scene.wf._adopt_initial_plan() is True
+        assert await scene.wf._adopt_initial_plan() is True
 
         plan = read_model(scene.artifacts)
         assert plan.state is PlanState.STAMPED
@@ -609,12 +610,12 @@ class TestAdoptingAnInitialPlan:
         assert scene.wf.plan == scene.artifacts.read_plan()
 
     @pytest.mark.parametrize('session', [_PRIOR_SESSION, None], ids=['stamped', 'confirmed'])
-    def test_a_recovered_confirmed_plan_is_stamped_by_this_session_keeping_its_confirmer(
+    async def test_a_recovered_confirmed_plan_is_stamped_by_this_session_keeping_its_confirmer(
         self, tmp_path: Path, session: str | None,
     ):
         scene = scene_adopting(tmp_path, 'recovered', lambda a: seed_plan(a, confirmed=True, session=session))
 
-        assert scene.wf._adopt_initial_plan() is True
+        assert await scene.wf._adopt_initial_plan() is True
 
         plan = read_model(scene.artifacts)
         assert plan.state is PlanState.STAMPED
@@ -623,10 +624,10 @@ class TestAdoptingAnInitialPlan:
         assert plan.lifecycle.confirmation is PlanConfirmation.ARCHITECT
         assert '_confirmed_by' not in scene.artifacts.read_plan()
 
-    def test_a_recovered_partial_plan_with_a_done_step_is_not_adopted_or_confirmed(self, tmp_path: Path):
+    async def test_a_recovered_partial_plan_with_a_done_step_is_not_adopted_or_confirmed(self, tmp_path: Path):
         scene = scene_adopting(tmp_path, 'recovered', partial_with_a_committed_step)
 
-        assert scene.wf._adopt_initial_plan() is False
+        assert await scene.wf._adopt_initial_plan() is False
 
         on_disk = scene.artifacts.read_plan()
         assert read_model(scene.artifacts).state is PlanState.PARTIAL

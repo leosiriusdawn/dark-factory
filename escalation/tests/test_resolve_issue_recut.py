@@ -21,7 +21,7 @@ import pytest
 from _escalation_seed import seed_escalation
 from _resolve_issue_call import call_resolve_issue
 
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent, ResolveAction
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -46,8 +46,8 @@ def server(queue: EscalationQueue):
 
 
 @pytest.fixture
-def fired(queue: EscalationQueue) -> list[Escalation]:
-    calls: list[Escalation] = []
+def fired(queue: EscalationQueue) -> list[ResolutionEvent]:
+    calls: list[ResolutionEvent] = []
     queue.set_resolve_callback(calls.append)
     return calls
 
@@ -59,7 +59,7 @@ def _stored(queue: EscalationQueue, esc_id: str) -> Escalation:
 
 
 def _assert_restart_recut_applied(
-    result: dict[str, Any], queue: EscalationQueue, fired: list[Escalation], esc_id: str,
+    result: dict[str, Any], queue: EscalationQueue, fired: list[ResolutionEvent], esc_id: str,
 ) -> None:
     assert 'error' not in result, result
     assert result['recut'] is True
@@ -67,9 +67,12 @@ def _assert_restart_recut_applied(
     assert stored.status == 'resolved'
     assert stored.recut is True
     assert stored.resolution_action == 'restart'
-    assert [(e.id, e.recut, e.resolution_action) for e in fired] == [
-        (esc_id, True, 'restart'),
-    ], 'the harness reads recut off the resolve-callback argument'
+    assert [
+        (e.record.id, e.recut, e.effective_action, e.ruling_record_id, e.ruling_resolved_at)
+        for e in fired
+    ] == [
+        (esc_id, True, ResolveAction.RESTART, esc_id, stored.resolved_at),
+    ], 'the harness reads recut and its ruling off the resolve-callback event'
 
 
 @pytest.mark.asyncio
@@ -143,7 +146,9 @@ class TestQueueResolveRecut:
         assert esc is not None and esc.recut is True
         assert _stored(queue, rec.id).recut is True
         assert not (queue.queue_dir / f'{rec.id}.json').exists()
-        assert [(e.id, e.recut) for e in fired] == [(rec.id, True)]
+        assert [(e.record.id, e.recut, e.ruling_record_id) for e in fired] == [
+            (rec.id, True, rec.id),
+        ]
 
     def test_recut_with_a_non_restart_action_raises_before_anything_persists(
         self, queue, fired,

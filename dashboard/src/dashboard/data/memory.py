@@ -1,334 +1,33 @@
-"""Async functions for memory health metrics via fused-memory MCP HTTP endpoint.
+"""Memory-endpoint shaping over ``dashboard.data.mcp_client``.
 
-Each function talks to one or more fused-memory MCP Streamable HTTP servers,
-handling session initialization and SSE response parsing transparently.
-Network errors are caught at the get_* level and returned as offline dicts.
+The fused-memory health readers (status, write queue, WAL, curator state,
+referent-source counts) and the normalisers that turn their answers into
+Datums. Every call goes out through ``mcp_client.mcp_tool_call``. Network
+errors are caught at the get_* level and returned as offline dicts.
 """
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
-import anyio
 import httpx
-from shared.mcp_idempotency import maybe_inject_client_op_id
-from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body, mcp_endpoint_url
 from shared.write_queue_statuses import AWAITING_OPERATOR, CLAIMABLE, WriteQueueStatus
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import (
-    FANOUT_FAILURE_EXCEPTIONS,
-    call_with_deadline,
-    cancel_and_await,
-    describe_exc,
-    first_success,
-    log_fanout_failure,
-    note_fanout_success,
-    reset_failure_streaks,
-)
+from dashboard.data.mcp_client import mcp_tool_call
+from dashboard.data.mcp_fanout import first_success
 
 logger = logging.getLogger(__name__)
 
-# Twin of orchestrator.mcp_lifecycle's use of shared.mcp_idempotency (task
-# 2712; hoisted into the shared module by task 2766 so the two McpSession
-# twins share one frozenset + injection helper instead of drifting copies):
-# the tools in shared.mcp_idempotency.MUTATING_TASK_TOOLS get a
-# client-supplied idempotency key so a retried write dedupes server-side.
-# This dashboard never calls any of them, so the injection is inert here.
-#
-# The dashboard's own writes, the tools behind app.py::_mcp_write_proxy, carry
-# no key, because the server has no dedupe for them. They are kept from
-# double-applying by never being repeated after a failure that may have
-# reached the server (mcp_fanout.py::first_success's ambiguous_result).
-#
-# CAVEAT: this _raw_call has no retry loop, so the injection mints a FRESH key
-# per invocation. A future caller that retries a MUTATING_TASK_TOOLS call by
-# re-invoking _raw_call must thread one stable client_op_id across attempts.
 
-
-_exchanges: set[asyncio.Task[httpx.Response]] = set()
-
-
-async def _post(
-    client: httpx.AsyncClient, url: str, payload: dict, headers: dict, timeout: float,
-) -> httpx.Response:
-    """POST *payload* and read the response, in a task the caller cannot cancel.
-
-    The dashboard's only HTTP egress. A native cancel landing inside httpcore's
-    release path strands the connection (``dashboard/http_pool.py`` states how),
-    so a caller that gives up stops waiting while the exchange runs on to
-    completion under an anyio bound, which httpcore's shields do honour.
-    """
-    exchange = asyncio.create_task(
-        _bounded_post(client, url, payload, headers, timeout), name=f'MCP exchange {url}',
-    )
-    _exchanges.add(exchange)
-    exchange.add_done_callback(_settle)
-    return await asyncio.shield(exchange)
-
-
-def _settle(exchange: asyncio.Task[httpx.Response]) -> None:
-    """Forget *exchange*, consuming an error an abandoning caller never will.
-
-    Not logged: a caller still waiting reports the error itself, and one that
-    gave up has already reported its own deadline.
-    """
-    _exchanges.discard(exchange)
-    if not exchange.cancelled():
-        exchange.exception()
-
-
-async def _bounded_post(
-    client: httpx.AsyncClient, url: str, payload: dict, headers: dict, timeout: float,
-) -> httpx.Response:
-    # A whole-exchange ceiling: the sum of httpx's per-phase budgets. Those
-    # budgets are per socket operation, so a trickled or many-chunk response can
-    # outlive every one of them; this deliberately ends it.
-    phases = httpx.Timeout(timeout).as_dict().values()
-    with anyio.fail_after(sum(budget for budget in phases if budget is not None)):
-        return await client.post(url, json=payload, headers=headers, timeout=timeout)
-
-
-async def cancel_inflight_exchanges() -> None:
-    """Cancel and await every exchange still running on this loop.
-
-    For ``dashboard.app.lifespan`` teardown, so no exchange outlives the client
-    it runs on. Only this loop's tasks can be cancelled safely; one whose loop
-    has closed can never finish, so it is dropped.
-    """
-    loop = asyncio.get_running_loop()
-    running_here: dict[asyncio.Task[Any], str] = {}
-    for exchange in list(_exchanges):
-        if exchange.get_loop().is_closed():
-            _exchanges.discard(exchange)
-        elif exchange.get_loop() is loop:
-            running_here[exchange] = exchange.get_name()
-    await cancel_and_await(running_here, 'MCP exchange(s)')
-
-
-def _extract_tool_result(rpc_response: dict) -> dict:
-    """Pull the inner dict out of a JSON-RPC tools/call result."""
-    content = rpc_response.get('result', {}).get('content', [])
-    if not content:
-        return {}
-    first = content[0]
-    text = first.get('text', '') if isinstance(first, dict) else ''
-    if not text:
-        return {}
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        logger.warning('MCP inner-text parse error', exc_info=True)
-        return {}
-
-
-class McpSession:
-    """Lightweight MCP Streamable HTTP session with automatic initialization."""
-
-    def __init__(self, base_url: str):
-        self.base_url = base_url.rstrip('/')
-        self.mcp_endpoint = mcp_endpoint_url(self.base_url)
-        self._session_id: str | None = None
-        self._initialized = False
-        self._request_id = 0
-
-    def _next_id(self) -> int:
-        self._request_id += 1
-        return self._request_id
-
-    async def _ensure_initialized(
-        self, client: httpx.AsyncClient, timeout: float = 10,
-    ) -> None:
-        """Perform the initialize handshake once, under the caller's budget.
-
-        *timeout* is threaded into both handshake posts so a caller working
-        to a tight budget is not silently held to the 10s default while the
-        session warms up.
-        """
-        if self._initialized:
-            return
-        await self._raw_call(client, 'initialize', {
-            'protocolVersion': '2025-03-26',
-            'capabilities': {},
-            'clientInfo': {'name': 'dashboard', 'version': '0.1'},
-        }, timeout=timeout)
-        await self._raw_notify(client, 'notifications/initialized', timeout=timeout)
-        self._initialized = True
-
-    async def call_tool(
-        self,
-        client: httpx.AsyncClient,
-        tool_name: str,
-        arguments: dict,
-        timeout: float = 10,
-    ) -> dict:
-        """Initialize (if needed), call a tool, return the inner result dict.
-
-        *timeout* is a PER-HTTP-REQUEST budget applied to every post this
-        performs — up to three on a cold session (see :func:`mcp_tool_call`).
-        """
-        await self._ensure_initialized(client, timeout=timeout)
-        rpc = await self._raw_call(
-            client, 'tools/call',
-            {'name': tool_name, 'arguments': arguments},
-            timeout=timeout,
-        )
-        return _extract_tool_result(rpc)
-
-    async def _raw_call(
-        self,
-        client: httpx.AsyncClient,
-        method: str,
-        params: dict | None = None,
-        timeout: float = 10,
-    ) -> dict:
-        payload: dict = {'jsonrpc': '2.0', 'id': self._next_id(), 'method': method}
-        if params is not None:
-            payload['params'] = params
-
-        maybe_inject_client_op_id(method, params)
-
-        headers = dict(MCP_POST_HEADERS)
-        if self._session_id:
-            headers['Mcp-Session-Id'] = self._session_id
-
-        resp = await _post(client, self.mcp_endpoint, payload, headers, timeout)
-        resp.raise_for_status()
-
-        if sid := resp.headers.get('mcp-session-id'):
-            self._session_id = sid
-
-        return decode_mcp_response_body(resp)
-
-    async def _raw_notify(
-        self,
-        client: httpx.AsyncClient,
-        method: str,
-        timeout: float = 10,
-    ) -> None:
-        payload: dict = {'jsonrpc': '2.0', 'method': method}
-        headers = dict(MCP_POST_HEADERS)
-        if self._session_id:
-            headers['Mcp-Session-Id'] = self._session_id
-        resp = await _post(client, self.mcp_endpoint, payload, headers, timeout)
-        if resp.status_code not in (200, 202, 204):
-            logger.warning('MCP notify %s returned %s', method, resp.status_code)
-
-
-# Session cache — one per base URL, reused across poll cycles.
-_sessions: dict[str, McpSession] = {}
-
-
-def _get_session(base_url: str) -> McpSession:
-    base_url = base_url.rstrip('/')
-    if base_url not in _sessions:
-        _sessions[base_url] = McpSession(base_url)
-    return _sessions[base_url]
-
-
-def reset_sessions() -> None:
-    """Clear cached sessions and fan-out failure streaks (useful in tests).
-
-    The streak state behind mcp_fanout's transition-only WARNING policy is
-    cleared here too: it is the one hook every session-touching test module
-    already calls, and a leftover streak would silently demote the next test's
-    first WARNING to DEBUG. Note that the per-failure ``invalidate_session``
-    deliberately does NOT clear it — that would defeat the throttling.
-    """
-    _sessions.clear()
-    reset_failure_streaks()
-
-
-def invalidate_session(url: str) -> None:
-    """Remove a single cached MCP session, forcing re-initialisation on next call.
-
-    Symmetric with reset_sessions(). Uses the same URL-normalisation rule
-    (.rstrip('/')) as _get_session so callers need not strip manually.
-    """
-    _sessions.pop(url.rstrip('/'), None)
-
-
-# ── Public API (backward-compatible return types) ──────────────────
-
-
-async def mcp_tool_call(
-    client: httpx.AsyncClient,
-    base_url: str,
-    tool_name: str,
-    arguments: dict,
-    timeout: float = 10,
-) -> dict:
-    """Make a JSON-RPC tools/call request via a cached MCP session.
-
-    Raises on HTTP or connection errors (caller is expected to catch).
-
-    *timeout* is a **per-HTTP-request** budget, not a whole-operation one. It
-    is handed to ``client.post``, so it bounds connect/read/write **and pool
-    acquisition** — the last of which is why threading it matters: a caller
-    working to a 2.0s budget would otherwise still block up to httpx's 10s
-    default waiting for a free connection slot.
-
-    Because it is per-request, it does **not** bound this call as a whole: a
-    *cold* session performs three posts (``initialize``,
-    ``notifications/initialized``, then ``tools/call``), so the worst case is
-    roughly ``3 * timeout`` plus the server's own think time. Callers needing
-    a hard whole-operation bound must still wrap this in ``asyncio.wait_for``
-    at ``enclosing_deadline(timeout)``, never at *timeout* itself — the two
-    layers are complementary rather than redundant.
-
-    **A session that hangs is self-evicting** (task 4958). When that enclosing
-    ``wait_for`` fires — or the caller is cancelled for any other reason — the
-    cached ``McpSession`` is invalidated before the exception propagates, so
-    the next call re-initialises instead of reusing a wedged one. This is the
-    cache-aware layer: ``McpSession.call_tool`` is an instance method with no
-    knowledge of ``_sessions``, so it cannot evict itself, while every MCP
-    caller passes through here — which means callers in other modules are
-    covered too, notably ``task_runtime.py::_probe_one``, whose own ``wait_for``
-    cancels this call and which previously did not invalidate at all.
-
-    The guard catches ONLY the three hang-shaped exits and always re-raises:
-    ``asyncio.CancelledError``, the builtin ``TimeoutError``, and
-    ``httpx.TimeoutException`` — a per-request budget expiring. An equal outer
-    ``wait_for`` used to convert that expiry into a cancellation; one sized by
-    ``enclosing_deadline`` lets it arrive as itself, and evicting on it keeps
-    the task-4958 guarantee for ``task_runtime.py::_probe_one`` and the other
-    escalation-URL probes. It deliberately does
-    not catch ``httpx.HTTPStatusError`` / ``ValueError``: teardown policy for
-    those already belongs to the callers (``first_success``,
-    ``get_queue_stats``, ``get_wal_status`` each invalidate themselves), and a
-    blanket handler would force a cold three-post handshake on every 500 while
-    silently changing a policy those callers implement.
-    """
-    session = _get_session(base_url)
-    try:
-        return await session.call_tool(client, tool_name, arguments, timeout=timeout)
-    except (asyncio.CancelledError, TimeoutError, httpx.TimeoutException):
-        invalidate_session(base_url)
-        raise
-
-
-_ENCLOSING_DEADLINE_HEADROOM_SECONDS = 1.0
-
-
-def enclosing_deadline(per_request_timeout: float) -> float:
-    """The ``asyncio.wait_for`` bound to pair with :func:`mcp_tool_call`'s *timeout*.
-
-    Strictly greater, because an equal bound is armed first and fires at the
-    same deadline, pre-empting the transport's own exception —
-    ``httpx.PoolTimeout`` above all. With the exchange shielded by ``_post``,
-    that exception is then absorbed unseen by ``_settle`` and the caller sees
-    only a bare ``TimeoutError``. A saturated pool fails the FIRST post's
-    acquisition, so one budget plus headroom is enough for that failure to
-    reach the caller's OWN except clause (``mcp_fanout.py::first_success``, or
-    a probe's) so ``mcp_fanout.py::describe_exc`` can name it.
-    """
-    return per_request_timeout + _ENCLOSING_DEADLINE_HEADROOM_SECONDS
+def _offline(errors: list[str]) -> dict[str, Any]:
+    """This module's one offline answer: every path failed, each failure named."""
+    return {'offline': True, 'error': '; '.join(errors)}
 
 
 async def _first_success(
@@ -341,10 +40,9 @@ async def _first_success(
 ) -> dict:
     """Call an MCP tool on each configured URL; return the first success.
 
-    On all-fail returns ``{'offline': True, 'error': '; '.join(errors)}``.
-    This is correct for singleton-per-instance tools (e.g. ``get_status``,
-    ``get_curator_state``); aggregating helpers (``get_queue_stats``,
-    ``get_wal_status``) handle their own per-URL loops.
+    On all-fail returns :func:`_offline`'s ``{'offline': True, 'error': ...}``.
+    The queue and WAL reads, which also need the answering path, go through
+    :func:`_read_via_first_path` instead.
 
     *timeout* is the per-HTTP-request budget forwarded to each URL's
     ``mcp_tool_call``. ``first_success`` itself stays timeout-agnostic (it
@@ -355,7 +53,7 @@ async def _first_success(
         config.fused_memory_urls,
         lambda url: mcp_tool_call(client, url, tool_name, args, timeout=timeout),
         log_label=log_label,
-        offline_result=lambda errs: {'offline': True, 'error': '; '.join(errs)},
+        offline_result=_offline,
     )
 
 
@@ -377,73 +75,75 @@ async def get_memory_status(
     )
 
 
-# Intentionally NOT converted to first_success: sums/collects across ALL
-# configured URLs rather than short-circuiting on the first success.
+@dataclass(frozen=True)
+class _PathReading:
+    """One failover read: the path that answered, the paths that failed before it, its answer."""
+
+    url: str
+    failed_paths: tuple[str, ...]
+    payload: dict[str, Any]
+
+
+async def _read_via_first_path(
+    client: httpx.AsyncClient, config: DashboardConfig, tool_name: str, *, timeout: float,
+) -> _PathReading | dict[str, Any]:
+    """Read *tool_name* through ``first_success``; a :class:`_PathReading` or :func:`_offline`'s dict.
+
+    ``first_success`` tries the paths in order and returns the first answer,
+    so every path before the answering one failed: ``failed_paths`` is read
+    off that order. A reply that is not an object is a bad reply and fails
+    over like any other.
+    """
+    urls = config.fused_memory_urls
+
+    async def call(url: str) -> _PathReading:
+        payload = await mcp_tool_call(client, url, tool_name, {}, timeout=timeout)
+        if not isinstance(payload, dict):
+            raise ValueError(f'{tool_name} answered {type(payload).__name__}, not an object')
+        return _PathReading(url, tuple(urls[:urls.index(url)]), payload)
+
+    return await first_success(
+        urls,
+        call,
+        log_label=tool_name,
+        offline_result=_offline,
+    )
+
+
 async def get_queue_stats(
     client: httpx.AsyncClient, config: DashboardConfig, timeout: float = 10,
 ) -> dict:
-    """Fetch and aggregate write-queue stats from all configured servers.
+    """Fetch write-queue stats from the one store, failing over across its network paths.
 
-    Counts are summed; oldest_pending_age_seconds is the max across servers.
+    Returns ``{'counts', 'oldest_pending_age_seconds', 'failed_paths'}`` from
+    the first path that answers, ``failed_paths`` naming the paths that failed
+    before it, or ``{'offline': True, 'error': ...}`` when every path fails.
+    ``DASHBOARD_FUSED_MEMORY_URLS`` is failover-only, not sharding, so one
+    answer is the whole reading and nothing is summed.
 
     *timeout* is a per-HTTP-request budget (see :func:`mcp_tool_call`), NOT a
-    bound on this call: unlike a first-success failover this visits ALL N
-    configured URLs, so the aggregate cost scales with N. Callers needing a
-    hard bound must still wrap this in ``asyncio.wait_for`` at
-    ``enclosing_deadline(timeout)`` — ``metrics.py`` does.
-
-    Each URL's attempt additionally carries ``mcp_fanout.call_with_deadline``'s
-    default whole-operation deadline (resolved inside that helper at call time,
-    so this loop shares one policy with ``first_success`` instead of
-    re-implementing the fallback), so a server that accepts the request and
-    then goes silent no longer parks this loop before it reaches the remaining
-    URLs. The two bounds are complementary
-    rather than redundant: the caller's outer ``wait_for`` bounds the N-URL
-    aggregate, while this one stops any single URL from consuming all of it.
-    An expiry is an ordinary per-URL failure here — logged, invalidated, and
-    skipped, exactly like a ``ConnectError``.
+    bound on this call; each path's attempt also carries ``first_success``'s
+    whole-operation deadline. Callers needing a hard bound must still wrap
+    this in ``asyncio.wait_for`` at ``enclosing_deadline(timeout)`` —
+    ``metrics.py`` does.
     """
-    merged_counts: dict[str, int] = {}
-    oldest_age: float | None = None
-    any_success = False
-    errors: list[str] = []
-
-    for url in config.fused_memory_urls:
-        try:
-            result = await call_with_deadline(
-                url,
-                lambda u: mcp_tool_call(client, u, 'get_queue_stats', {},
-                                        timeout=timeout),
-            )
-        except FANOUT_FAILURE_EXCEPTIONS as e:
-            # Same transition-only WARNING policy as first_success (task 3871):
-            # this loop visits ALL N urls, so a partial outage used to
-            # under-report queue counts at DEBUG with no journal trace at all.
-            log_fanout_failure('get_queue_stats', url, e)
-            invalidate_session(url)
-            errors.append(f'{url}: {describe_exc(e)}')
-            continue
-
-        note_fanout_success('get_queue_stats', url)
-        any_success = True
-        for key, val in result.get('counts', {}).items():
-            merged_counts[key] = merged_counts.get(key, 0) + (val or 0)
-
-        age = result.get('oldest_pending_age_seconds')
-        if age is not None and (oldest_age is None or age > oldest_age):
-            oldest_age = age
-
-    if not any_success:
-        return {'offline': True, 'error': '; '.join(errors)}
-    return {'counts': merged_counts, 'oldest_pending_age_seconds': oldest_age}
+    reading = await _read_via_first_path(client, config, 'get_queue_stats', timeout=timeout)
+    if not isinstance(reading, _PathReading):
+        return reading
+    return {
+        'counts': reading.payload.get('counts') or {},
+        'oldest_pending_age_seconds': reading.payload.get('oldest_pending_age_seconds'),
+        'failed_paths': list(reading.failed_paths),
+    }
 
 
-WRITE_QUEUE_FRESHNESS_BOUND_SECONDS = 30
-"""How long a write-queue reading stays fresh.
+MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS = 30
+"""How long any reading taken by the /memory route's fan-out stays fresh.
 
-It must outlast the /memory route's own fan-out (each leg is bounded at 5 s),
-so the routine slow path does not serve its own probe stale — the same
-reasoning as ``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
+It bounds the get_status and get_queue_stats readings alike. It must outlast
+the route's own fan-out (each leg is bounded at 5 s), so the routine slow path
+does not serve its own probe stale — the same reasoning as
+``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
 """
 
 #: The rows the queue still owes plus the ones it abandoned; in_flight and
@@ -463,11 +163,15 @@ def write_queue_datum(
     never decides which rows wait on a human. An offline one is ``unknown``
     carrying the probe's own error verbatim: an unmeasured queue is a hole,
     never a row of zeros.
+
+    ``failed_paths`` names the network paths that failed before the one that
+    answered. The reading stays fresh: under failover any path's answer is a
+    whole measurement of the one store.
     """
     if stats.get('offline'):
         return unknown_datum(
             stats.get('error') or 'get_queue_stats reported offline without an error',
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
         )
     counts = stats.get('counts') or {}
     return Datum(
@@ -475,15 +179,94 @@ def write_queue_datum(
             **{status.value: counts.get(status, 0) for status in _SHOWN_QUEUE_STATUSES},
             'awaiting_operator': sum(counts.get(status, 0) for status in AWAITING_OPERATOR),
             'oldest_pending_age_seconds': stats.get('oldest_pending_age_seconds'),
+            'failed_paths': list(stats.get('failed_paths') or ()),
         },
         measured_at,
         DatumState.FRESH,
         None,
-        WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
 
 
-PLAN_ROUTE_FRESHNESS_BOUND_SECONDS = WRITE_QUEUE_FRESHNESS_BOUND_SECONDS
+@dataclass(frozen=True, slots=True)
+class StoreCount:
+    """Where one backend's total lives in a get_status answer.
+
+    ``store`` names the backend's connectivity block; ``project_field`` names
+    that backend's count in each ``projects[pid]`` entry.
+    """
+
+    store: str
+    project_field: str
+
+
+GRAPHITI_NODES = StoreCount('graphiti', 'graphiti_nodes')
+MEM0_MEMORIES = StoreCount('mem0', 'mem0_memories')
+STORE_COUNTS: tuple[StoreCount, ...] = (GRAPHITI_NODES, MEM0_MEMORIES)
+"""Every backend whose total /memory serves."""
+
+
+def _is_measured_count(n: object) -> TypeGuard[int]:
+    return type(n) is int and n >= 0
+
+
+def store_total_datum(
+    status: Mapping[str, Any], count: StoreCount, *, measured_at: datetime,
+) -> Datum[int]:
+    """One store's total as one Datum: the one normaliser of a get_status answer.
+
+    Two producer facts (``fused-memory/src/fused_memory/services/memory_service.py::get_status``)
+    decide the arms: a per-project count of -1 marks that project's count as
+    failed, and a backend whose listing failed (``connected`` False) still has
+    every project's count zero-filled. So a total is a hole unless its backend
+    reports ``connected`` True; a failed project makes it a ``lower_bound`` over
+    the measured ones, naming the failed; and with nothing measured it is a hole.
+    """
+    bound = MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
+    if status.get('offline'):
+        return unknown_datum(
+            status.get('error') or 'get_status reported offline without an error', bound,
+        )
+    served_block = status.get(count.store)
+    block: Mapping[str, Any] = served_block if isinstance(served_block, Mapping) else {}
+    connected = block.get('connected')
+    if connected is False:
+        return unknown_datum(
+            f'{count.store} not connected: {block.get("error") or "no error reported"}', bound,
+        )
+    if connected is not True:
+        return unknown_datum(f'get_status did not report {count.store} connectivity', bound)
+    projects = status.get('projects')
+    if not isinstance(projects, Mapping):
+        return unknown_datum('get_status served no per-project counts', bound)
+
+    measured: list[int] = []
+    failed: list[str] = []
+    for pid, entry in projects.items():
+        n = entry.get(count.project_field) if isinstance(entry, Mapping) else None
+        if _is_measured_count(n):
+            measured.append(n)
+        else:
+            failed.append(pid)
+    failed.sort()
+
+    if failed and not measured:
+        return unknown_datum(
+            f'{count.project_field} failed for every project: ' + ', '.join(failed), bound,
+        )
+    if failed:
+        return Datum(
+            sum(measured),
+            measured_at,
+            DatumState.LOWER_BOUND,
+            f'the total excludes the projects whose {count.project_field} failed: '
+            + ', '.join(failed),
+            bound,
+        )
+    return Datum(sum(measured), measured_at, DatumState.FRESH, None, bound)
+
+
+PLAN_ROUTE_FRESHNESS_BOUND_SECONDS = MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
 """How long a plan-route reading stays fresh: it rides the same /memory fan-out."""
 
 _PLAN_ROUTE_FIELDS = (
@@ -539,58 +322,26 @@ def plan_route_datum(
     )
 
 
-# Intentionally NOT converted to first_success: collects a per-URL entry from
-# ALL configured URLs rather than short-circuiting on the first success.
 async def get_wal_status(
     client: httpx.AsyncClient, config: DashboardConfig, timeout: float = 10,
 ) -> dict:
-    """Fetch per-store WAL checkpoint status from each fused-memory server.
+    """Fetch per-store WAL checkpoint status, failing over across the store's network paths.
 
-    Returns ``{'stores': {server_url: {store_name: row, ...}}}`` — one
-    column per server, one row per SQLite store. The frontend renders
-    these as a small badge in the memory panel (red on ``busy>0`` or
-    stale ``ts``, amber on missing rows, green otherwise).
-
-    Returns ``{'offline': True, 'error': ...}`` if all configured servers
-    are unreachable. Added 2026-05-14 in response to the 2026-05-13
-    task-DB-loss incident — see ``docs/task-recovery-2026-05-13/``.
+    Returns ``{'stores': {answering_url: {store_name: row, ...}}}`` from the
+    first path that answers, or ``{'offline': True, 'error': ...}`` when every
+    path fails. The frontend renders it as a small badge in the memory panel
+    (red on ``busy>0`` or stale ``ts``, amber on missing rows, green
+    otherwise).
 
     *timeout* is a per-HTTP-request budget (see :func:`mcp_tool_call`), NOT a
-    bound on this call: like ``get_queue_stats`` this visits ALL N configured
-    URLs, so the aggregate cost scales with N. Callers needing a hard bound
-    must still wrap this in ``asyncio.wait_for`` at ``enclosing_deadline(timeout)``.
-
-    Each URL's attempt additionally carries ``mcp_fanout.call_with_deadline``'s
-    default whole-operation deadline (resolved inside that helper at call time,
-    the same policy ``first_success`` gets), so one silent server no longer
-    costs every other server its WAL column. The
-    two bounds are complementary: the caller's outer ``wait_for`` bounds the
-    N-URL aggregate, this one stops any single URL from consuming all of it.
-    An expiry is an ordinary per-URL failure — logged, invalidated, recorded in
-    *errors*, and skipped.
+    bound on this call; each path's attempt also carries ``first_success``'s
+    whole-operation deadline. Callers needing a hard bound must still wrap
+    this in ``asyncio.wait_for`` at ``enclosing_deadline(timeout)``.
     """
-    per_server: dict[str, dict] = {}
-    errors: list[str] = []
-    for url in config.fused_memory_urls:
-        try:
-            result = await call_with_deadline(
-                url,
-                lambda u: mcp_tool_call(client, u, 'get_wal_status', {},
-                                        timeout=timeout),
-            )
-        except FANOUT_FAILURE_EXCEPTIONS as e:
-            # Transition-only WARNING, as above — a per-server WAL column can
-            # vanish from the UI badge and, at DEBUG, leave nothing behind.
-            log_fanout_failure('get_wal_status', url, e)
-            invalidate_session(url)
-            errors.append(f'{url}: {describe_exc(e)}')
-            continue
-        note_fanout_success('get_wal_status', url)
-        per_server[url] = result.get('stores') or {}
-
-    if not per_server:
-        return {'offline': True, 'error': '; '.join(errors)}
-    return {'stores': per_server}
+    reading = await _read_via_first_path(client, config, 'get_wal_status', timeout=timeout)
+    if not isinstance(reading, _PathReading):
+        return reading
+    return {'stores': {reading.url: reading.payload.get('stores') or {}}}
 
 
 async def get_curator_state(
@@ -657,8 +408,8 @@ def referent_source_datum(
 ) -> Datum[dict[str, Any]]:
     """The referent-source window as one Datum: the one normaliser of that answer.
 
-    An offline fan-out, a tool error, an older server without the tool (whose
-    'Unknown tool' text ``_extract_tool_result`` reads as ``{}``) or any answer
+    An offline fan-out (an older server without the tool answers 'Unknown
+    tool' as an ``isError`` reply, which arrives as one), a tool error, or any answer
     whose projects do not each carry an int ``writes`` count per served source
     plus ``unrecorded`` and ``recorded`` is ``unknown``: the client readers
     (``static/redux/memory_readings.js::referentSourceRows``) render every one

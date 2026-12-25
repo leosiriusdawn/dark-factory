@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 from _escalation_seed import seed_escalation
 
-from escalation.models import Escalation, cascade_resolved_by
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 
 pytestmark = pytest.mark.medium
@@ -87,7 +87,7 @@ class TestDeliveredOnTheLoop:
         ran = threading.Event()
         seen: dict[str, object] = {}
 
-        def on_resolved(record: Escalation) -> None:
+        def on_resolved(event: ResolutionEvent) -> None:
             seen['ident'] = threading.get_ident()
             ran.set()
             woke.set()
@@ -117,12 +117,12 @@ class TestDeliveredOnTheLoop:
         esc = _seed(queue)
         ran: list[str] = []
 
-        def on_resolved(record: Escalation) -> None:
-            ran.append(record.id)
+        def on_resolved(event: ResolutionEvent) -> None:
+            ran.append(event.record.id)
             # The callback runs before resolve() returns, so this same-id
             # mutator completes only if resolve() released the per-id lock
             # first: a callback fired inside the lock deadlocks on it.
-            queue.patch_resolution_metadata(record.id, resolution_turns=1)
+            queue.patch_resolution_metadata(event.record.id, resolution_turns=1)
 
         queue.set_resolve_callback(on_resolved, deliver_on=loop)
 
@@ -158,13 +158,13 @@ class TestCascadeOrder:
     """An L2 and its members arrive on the loop in firing order."""
 
     @staticmethod
-    async def _deliveries(queue: EscalationQueue, fire, expected: int) -> list[Escalation]:
+    async def _deliveries(queue: EscalationQueue, fire, expected: int) -> list[ResolutionEvent]:
         loop = asyncio.get_running_loop()
-        arrived: list[Escalation] = []
+        arrived: list[ResolutionEvent] = []
         done = asyncio.Event()
 
-        def on_resolved(record: Escalation) -> None:
-            arrived.append(record)
+        def on_resolved(event: ResolutionEvent) -> None:
+            arrived.append(event)
             if len(arrived) == expected:
                 done.set()
 
@@ -179,11 +179,16 @@ class TestCascadeOrder:
         l2, m1, m2 = _seed_cluster(queue)
 
         arrived = await self._deliveries(
-            queue, lambda: queue.resolve(l2.id, 'closed', resolution_class='actionable'), 3,
+            queue,
+            lambda: queue.resolve(
+                l2.id, 'closed', resolved_by='interactive', resolution_class='actionable',
+            ),
+            3,
         )
 
-        assert [r.id for r in arrived] == [l2.id, m1.id, m2.id]
-        assert [r.resolved_by for r in arrived[1:]] == [cascade_resolved_by(l2.id)] * 2
+        assert [e.record.id for e in arrived] == [l2.id, m1.id, m2.id]
+        assert [e.record.resolved_by for e in arrived[1:]] == ['interactive'] * 2
+        assert [e.ruling_record_id for e in arrived[1:]] == [l2.id] * 2
 
     @pytest.mark.asyncio
     async def test_park_cascade_arrives_l2_then_members(self, tmp_path: Path):
@@ -192,8 +197,10 @@ class TestCascadeOrder:
 
         arrived = await self._deliveries(queue, lambda: queue.park(l2.id, 'parked'), 3)
 
-        assert [r.id for r in arrived] == [l2.id, m1.id, m2.id]
-        assert [r.resolved_by for r in arrived[1:]] == [cascade_resolved_by(l2.id)] * 2
+        assert [e.record.id for e in arrived] == [l2.id, m1.id, m2.id]
+        assert [e.kind for e in arrived] == ['parked'] * 3
+        assert [e.record.resolved_by for e in arrived[1:]] == [None] * 2
+        assert [e.ruling_record_id for e in arrived[1:]] == [l2.id] * 2
 
 
 class TestNoLoop:
@@ -206,11 +213,11 @@ class TestNoLoop:
         esc = _seed(queue)
         seen: dict[str, object] = {}
 
-        def record_ident(record: Escalation) -> None:
+        def record_ident(event: ResolutionEvent) -> None:
             seen.setdefault('ident', threading.get_ident())
             # Inline, so before resolve() returns: completes only if the
             # per-id lock was released before the callback fired.
-            queue.patch_resolution_metadata(record.id, resolution_turns=1)
+            queue.patch_resolution_metadata(event.record.id, resolution_turns=1)
 
         queue.set_resolve_callback(record_ident)
 
@@ -226,6 +233,26 @@ class TestNoLoop:
         on_disk = queue.get(esc.id)
         assert on_disk is not None and on_disk.resolution_turns == 1
 
+    def test_with_no_resolve_callback_no_event_is_built(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Building an event deep-copies the record, so a queue nobody subscribes to skips it."""
+        def refuse(*_args, **_kwargs):
+            raise AssertionError('no resolve callback is registered, so no event is built')
+
+        monkeypatch.setattr('escalation.queue.resolution_event', refuse)
+        queue = EscalationQueue(tmp_path / 'queue')
+        resolved_l2, _, _ = _seed_cluster(queue)
+        parked_l2, _, _ = _seed_cluster(queue)
+
+        closed = queue.resolve(resolved_l2.id, 'done', resolution_class='benign')
+        parked = queue.park(parked_l2.id, 'parked')
+        filed = queue.submit_resolved(_record(queue), 'closed at filing')
+
+        assert closed is not None and closed.status == 'resolved'
+        assert parked is not None and parked.status == 'pending'
+        assert filed.status == 'resolved'
+
     def test_a_closed_loop_drops_the_delivery_loudly_and_counts_it(
         self, tmp_path: Path, caplog,
     ):
@@ -235,7 +262,7 @@ class TestNoLoop:
         first = _seed(queue)
         second = _seed(queue)
 
-        def on_resolved(record: Escalation) -> None:
+        def on_resolved(event: ResolutionEvent) -> None:
             raise AssertionError('a closed loop cannot run a callback')
 
         queue.set_resolve_callback(on_resolved, deliver_on=closed)
@@ -265,7 +292,7 @@ class TestRaisingCallback:
         esc = _seed(queue)
         ran = asyncio.Event()
 
-        def on_resolved(record: Escalation) -> None:
+        def on_resolved(event: ResolutionEvent) -> None:
             ran.set()
             raise RuntimeError('callback exploded')
 

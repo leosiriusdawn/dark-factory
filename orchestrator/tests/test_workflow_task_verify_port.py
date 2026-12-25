@@ -113,7 +113,7 @@ def _workflow(
     )
     wf.worktree = _WORKTREE
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     return wf
 
 

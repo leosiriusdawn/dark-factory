@@ -72,6 +72,14 @@ pass/fail gate.
   (`uv run --frozen --project shared python scripts/legibility/check_transcript_persistence.py
   --project-id %i`) whose unit was never installed. Neither currently delivers a usable
   gate signal: one never runs, the other always reports success.
+  **Amended, task 4681.** By r6 the reclaim was multi-root (task 9801): the wrapper reads
+  every `fused-memory.service` root and the script prints one report per root. It exits 1
+  only when a root's sweep raised and 2 on a usage error, so routine failures and refusals
+  still exit 0 and the predicate variant was still needed (`--predicate`). The
+  transcript-check unit had been installed, by task 4557's deploys 5855/5856 on
+  2026-09-24, and r6 retires it with the reclaim timer. Its command was
+  `uv run --no-sync`, not `--frozen`: `--frozen` still syncs the shared root `.venv`
+  (`tests/scripts/test_uv_run_venv_isolation.py`).
 - **Why this seed, and not the original one.** This PRD was written naming a predicate
   variant of the nightly reify closure-staleness sweep as the first seed. That sweep, its
   units, its wrapper, its `consume_redispatch_requests` drain and its installer were
@@ -314,3 +322,10 @@ path; the gauge computation is per-root, ms-scale, in the dashboard.
    **Resolved in r2 (task 4866): yes, verbatim** — same job, same locks.
 3. **Seed cadences for r6's two chains.** Suggested: 24h both, matching their documented timer
    slots. Decide during r6.
+   **Resolved in r6 (task 4681):** 24h (`interval_secs` 86400), first fire 04:00
+   Europe/London, the slot of the timers the chains replace. There are three chains, not two:
+   `orphaned-worktree-reclaim`, `legibility-transcript-check-dark-factory` and
+   `legibility-transcript-check-reify`. Reify's transcript check gets its own chain in
+   dark_factory's store, because its timer instance already ran from the dark-factory checkout,
+   and all three timer instances retire. The seed payloads live in OPERATIONS.md
+   §"Orphaned-worktree reclaim (04:00)" and §"Nightly legibility transcript check (04:00)".

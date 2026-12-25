@@ -4,11 +4,13 @@ scheduler/harness module-cache path.
 Contract 1: ``metadata.files`` is ALWAYS file-level; coarsening to depth-N
 module lock keys happens at READ time only. This module is the single place
 that composes the ``shared.locking`` primitives (``directory_locks``,
-``strip_directory_locks``, ``files_to_modules``) into the two operations
+``strip_directory_locks``, ``files_to_modules``) into the three operations
 every ``scheduler.py`` / ``harness.py`` call site needs:
 
 - ``derive_modules``: files -> depth-coarsened module lock keys (READ path).
 - ``sanitize_files_for_persist``: files -> file-level-only files (WRITE path).
+- ``contested_paths``: refusing lock keys -> the file paths they contest
+  (the conflict READ path).
 
 ``scheduler.py`` (``_get_modules``, the blast-radius cache write,
 ``_persist_files_metadata``) routes through this module instead of
@@ -35,8 +37,11 @@ file-level ``metadata.files`` — deliberately left as-is.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 
 from shared.locking import directory_locks, files_to_modules, strip_directory_locks
+
+from orchestrator.pin_reservation import Blocker
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,28 @@ def derive_modules(files: list, depth: int, *, task_id: str = '') -> list[str]:
             dirs,
         )
     return files_to_modules(strip_directory_locks(files), depth)
+
+
+def contested_paths(
+    files: Iterable[str], blockers: Iterable[Blocker], depth: int, *, task_id: str = ''
+) -> tuple[tuple[str, str], ...]:
+    """The file-level view of a refused lock request: each file a blocker's key covers, with its holder.
+
+    The single spelling of a contested ``{path: holder}`` map; the lowest blocker on a key is its holder.
+    """
+    holder_by_module: dict[str, str] = {}
+    for blocker in sorted(blockers):
+        holder_by_module.setdefault(blocker.module, blocker.owner)
+    pairs: list[tuple[str, str]] = []
+    for path in files:
+        holders = [
+            holder_by_module[key]
+            for key in derive_modules([path], depth, task_id=task_id)
+            if key in holder_by_module
+        ]
+        if holders:
+            pairs.append((path, holders[0]))
+    return tuple(pairs)
 
 
 def sanitize_files_for_persist(files: list) -> list[str]:

@@ -34,6 +34,7 @@ from fastmcp import Client
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.mcp import plan_markup_stamp, plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 GOLDEN_DIR = Path(__file__).parent / 'fixtures' / 'warm_lane_golden'
 
@@ -105,7 +106,9 @@ async def _produce_plan_bytes(worktree: Path) -> bytes:
     worktree.mkdir()
     artifacts = TaskArtifacts(worktree)
     artifacts.task_root.mkdir(parents=True)
-    server = plan_tools.create_server(artifacts, added_at_clock=lambda: GOLDEN_PLAN_CLOCK)
+    server = plan_tools.create_server(
+        artifacts, added_at_clock=lambda: GOLDEN_PLAN_CLOCK, channels=MarkupChannels.production(),
+    )
     async with Client(server) as client:
         for tool, arguments in GOLDEN_PLAN_CALLS:
             result = await client.call_tool(tool, arguments)

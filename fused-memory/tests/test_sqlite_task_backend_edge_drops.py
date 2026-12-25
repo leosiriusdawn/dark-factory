@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
+from shared.declared_files import FilesToModifyRetiredError
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -148,19 +149,37 @@ async def test_a_missing_task_rolls_the_whole_batch_back(store: Store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('key', ['files', 'files_to_modify'])
-async def test_a_payload_moving_the_candidate_key_inputs_is_refused(store: Store, key: str):
+async def test_a_payload_moving_the_candidate_key_inputs_is_refused(store: Store):
     a = await store.held('a')
     before = await store.metadata(a)
 
     with pytest.raises(ValueError, match=str(a)):
         await store.backend.drop_edges_with_metadata(store.root, [
             EdgeDrop(task_id=a, depends_on=store.holder,
-                     metadata={**_promoted(store.holder), key: ['src/moved.py']}),
+                     metadata={**_promoted(store.holder), 'files': ['src/moved.py']}),
         ])
 
     assert (await store.edges())[a] == sorted([store.holder, store.other])
     assert await store.metadata(a) == before
+
+
+@pytest.mark.asyncio
+async def test_a_payload_carrying_the_retired_files_key_is_refused_as_retired(store: Store):
+    a = await store.held('a')
+    b = await store.held('b')
+    before = {a: await store.metadata(a), b: await store.metadata(b)}
+
+    with pytest.raises(FilesToModifyRetiredError):
+        await store.backend.drop_edges_with_metadata(store.root, [
+            EdgeDrop(task_id=b, depends_on=store.holder, metadata=_promoted(store.holder)),
+            EdgeDrop(task_id=a, depends_on=store.holder,
+                     metadata={**_promoted(store.holder), 'files_to_modify': ['src/moved.py']}),
+        ])
+
+    edges = await store.edges()
+    for task_id in (a, b):
+        assert edges[task_id] == sorted([store.holder, store.other])
+        assert await store.metadata(task_id) == before[task_id]
 
 
 @pytest.mark.asyncio

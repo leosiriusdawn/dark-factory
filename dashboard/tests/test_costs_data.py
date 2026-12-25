@@ -2495,13 +2495,13 @@ class TestCuratorLedgerSource:
 
     @pytest.mark.asyncio
     async def test_sources_are_runs_dbs_then_curator_ledger(self, ledger_config, pool):
-        from dashboard.project_dbs import _cost_dbs, _cost_sources
+        from dashboard.project_dbs import cost_dbs, cost_sources
 
         await _write_curator_ledger_row(ledger_config.curator_events_db)
 
-        sources = await _cost_sources(ledger_config, pool)
+        sources = await cost_sources(ledger_config, pool)
 
-        runs_dbs = await _cost_dbs(ledger_config, pool)
+        runs_dbs = await cost_dbs(ledger_config, pool)
         curator_ledger = await pool.get(ledger_config.curator_events_db)
         assert curator_ledger is not None
         assert sources == [*runs_dbs, curator_ledger]
@@ -2510,12 +2510,12 @@ class TestCuratorLedgerSource:
     async def test_curator_row_keeps_project_and_is_labelled_by_role(
         self, ledger_config, pool,
     ):
-        from dashboard.project_dbs import _cost_sources
+        from dashboard.project_dbs import cost_sources
 
         await _write_curator_ledger_row(ledger_config.curator_events_db)
 
         by_role = await aggregate_cost_by_role(
-            await _cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+            await cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
         )
 
         assert by_role['dark_factory']['task_curator'] == {'opus': pytest.approx(0.02)}
@@ -2526,13 +2526,13 @@ class TestCuratorLedgerSource:
         self, ledger_config, pool, caplog,
     ):
         from dashboard.data.model_role import aggregate_model_role_rollup
-        from dashboard.project_dbs import _cost_sources
+        from dashboard.project_dbs import cost_sources
 
         await _write_curator_ledger_row(ledger_config.curator_events_db)
 
         with caplog.at_level(logging.WARNING, logger='dashboard.data.db'):
             rollup = await aggregate_model_role_rollup(
-                await _cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
+                await cost_sources(ledger_config, pool), days=7, now=_LEDGER_NOW,
             )
 
         by_key = {(row['model'], row['role']): row for row in rollup['rows']}
@@ -2548,12 +2548,12 @@ class TestCuratorLedgerSource:
     @pytest.mark.asyncio
     async def test_missing_curator_ledger_is_a_strict_no_op(self, ledger_config, pool):
         from dashboard.data.model_role import aggregate_model_role_rollup
-        from dashboard.project_dbs import _cost_dbs, _cost_sources
+        from dashboard.project_dbs import cost_dbs, cost_sources
 
         assert not ledger_config.curator_events_db.exists()
 
-        sources = await _cost_sources(ledger_config, pool)
-        runs_dbs = await _cost_dbs(ledger_config, pool)
+        sources = await cost_sources(ledger_config, pool)
+        runs_dbs = await cost_dbs(ledger_config, pool)
 
         assert sources == [*runs_dbs, None]
         for aggregate in (

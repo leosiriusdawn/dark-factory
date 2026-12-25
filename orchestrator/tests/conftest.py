@@ -50,8 +50,8 @@ from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_scratch_temp import arm_scratch_temp_root
@@ -114,6 +114,8 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
+    AgentCgroupsConfig,
+    BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
     GitConfig,
@@ -543,6 +545,24 @@ def _isolate_t3_home(monkeypatch):
     monkeypatch.setenv("T3CODE_HOME", _ABSENT_T3_HOME)
 
 
+# Fixed and uncreatable, like ``_ABSENT_T3_HOME`` above.
+_ABSENT_CODEX_HOME = "/nonexistent/df-codex-home"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_codex_home(monkeypatch):
+    """Pin CODEX_HOME ABSENT so no test reaches the operator's real ``~/.codex``.
+
+    A codex-backed sandboxed role derives its codex rows from CODEX_HOME, else
+    ``~/.codex``: ``orchestrator/src/orchestrator/agents/write_set.py::ensure_codex_home``
+    writes there and ``_codex_auth_grant`` reads the login.  With the home pinned
+    absent a read sees no login and a write fails loudly.  A test needing a codex
+    home sets its own with ``monkeypatch.setenv``, which wins (for example via
+    ``_codex_login_fixture.write_symlinked_chatgpt_login``).
+    """
+    monkeypatch.setenv("CODEX_HOME", _ABSENT_CODEX_HOME)
+
+
 #: The repr of every unittest.mock class, plus its sqlite -wal/-shm/-journal sidecars.
 _MOCK_REPR_ENTRY_GLOB = '<*Mock *'
 
@@ -694,9 +714,7 @@ def pytest_configure(config: pytest.Config) -> None:
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
     config.pluginmanager.import_plugin('_orch_suite_fixtures')
     config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(
@@ -774,7 +792,7 @@ def _hermetic_psi_reader(monkeypatch, request):
     assert reader identity, or to exercise genuine ``/proc/pressure/*``
     reads — mark themselves with ``@pytest.mark.real_psi_reader`` to skip
     the monkeypatch, restoring the real binding. Mirrors the
-    ``exercise_merge_verify`` opt-out pattern elsewhere in this file.
+    ``exercise_dry_run_unblock`` opt-out of ``_no_dry_run_unblock`` in this file.
     Registered via this file's ``pytest_configure`` hook above (not in
     ``orchestrator/pyproject.toml``'s ``markers = [...]`` list, which
     remains outside this task's locked scope), so the marker survives a
@@ -980,53 +998,6 @@ def _isolated_merge_provenance(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def _mock_merge_queue_verification(monkeypatch, request):
-    """Patch merge_queue's run_scoped_verification to return passed=True by default.
-
-    A lane on the production verifier (``ports.py::ProductionVerifier``) resolves
-    orchestrator.merge_lane.worker.run_scoped_verification on every call; tests that run
-    one need it patched or pytest/ruff/pyright cause BLOCKED outcomes.
-    Tests that need specific merge-verification behaviour override this with their
-    own monkeypatch.setattr call in the test body.
-
-    **Opt-out via ``exercise_merge_verify`` marker** (task 1829):
-    Tests whose purpose IS to assert that a compile-broken member is CAUGHT by the
-    post-merge verify gate must run the REAL ``run_scoped_verification`` (e.g. real
-    cargo), not the passed=True stub — otherwise the gate always returns 'done' and
-    the correctness-invariant assertion ``outcome.status != 'done'`` fails
-    immediately without cargo ever running.  Marking such a test with
-    ``@pytest.mark.exercise_merge_verify`` causes this fixture to return early
-    (skip the monkeypatch), restoring the real binding.
-
-    An Explore audit (task 1829) confirmed that only two tests are in this at-risk
-    category — tests whose correctness assertion requires the blocked outcome and
-    which use the marker as the SOLE restore mechanism (no in-body patch):
-      - test_train_integration.py::TestTrainIntegrationB2::test_lower_member_break_blocks_train
-      - test_atomic_train_merge.py::TestScenario5GroupMergeVerify::test_group_merge_workspace_verify_red
-    Do NOT add a redundant in-body ``patch('orchestrator.merge_lane.worker.run_scoped_verification',
-    ...)`` to these tests — the marker is sufficient and is the authoritative mechanism
-    (pinned by test_merge_verify_mock_autouse.py).
-    Every other test that drives the real merge path either overrides
-    run_scoped_verification itself, injects verify via a different seam
-    (run_scoped= param / workflow-layer patch), tests a failure that occurs BEFORE
-    verify (rebase conflict / incomplete-train), or expects the passed/happy path.
-
-    Mirrors ``_no_dry_run_unblock`` (conftest.py:102-118) exactly.
-    """
-    if request.node.get_closest_marker('exercise_merge_verify'):
-        return
-
-    from orchestrator.verify import VerifyResult
-    monkeypatch.setattr(
-        'orchestrator.merge_lane.worker.run_scoped_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, test_output='', lint_output='',
-            type_output='', summary='mocked merge verify',
-        )),
-    )
-
-
-@pytest.fixture(autouse=True)
 def _neutralize_verify_admission(monkeypatch, request):
     """Patch verify._verify_admission_active to False for every test except
     those marked ``real_verify_admission``.
@@ -1053,7 +1024,7 @@ def _neutralize_verify_admission(monkeypatch, request):
     every commit before that stays green without this fixture touching
     anything.
 
-    Mirrors ``_mock_merge_queue_verification`` (conftest.py:231-275).
+    Mirrors ``_no_dry_run_unblock``'s marker opt-out in this file.
     """
     if request.node.get_closest_marker('real_verify_admission'):
         return
@@ -1176,7 +1147,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` / ``agent_cgroups`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -1201,6 +1172,10 @@ def make_steward(tmp_path: Path):
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
+      - ``build_canon`` = ``BuildCanonConfig()``, the real default container
+        (unassigned, its ``shim_dir`` would be a truthy ``MagicMock`` reaching
+        ``build_canon.py::agent_path``); a test sets a shim through
+        ``config_overrides={'build_canon': BuildCanonConfig(shim_dir=...)}``
 
     Collaborator defaults: the mock queue's ``queue_dir`` is derived from the
     fixture-owned worktree (``<worktree.parent>/<worktree.name>-escalations``,
@@ -1224,6 +1199,7 @@ def make_steward(tmp_path: Path):
         cost_store=None,
         escalation_queue=None,
         shadow=None,
+        agent_cgroups=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1277,6 +1253,7 @@ def make_steward(tmp_path: Path):
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
         stamp_stock_routing_config(config)
+        config.build_canon = BuildCanonConfig()
         for k, v in (config_overrides or {}).items():
             setattr(config, k, v)
 
@@ -1317,6 +1294,7 @@ def make_steward(tmp_path: Path):
             event_store=event_store,
             cost_store=cost_store,
             shadow=shadow,
+            agent_cgroups=agent_cgroups,
         )
 
     return _make
@@ -1393,6 +1371,9 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.orphan_l0_check_interval_secs = 60.0
     config.orphan_l0_reaper_enabled = False
     config.orphan_l0_timeout_secs = 600.0
+    config.stale_l0_surface_enabled = False
+    config.stale_l0_surface_interval_secs = 900.0
+    config.stale_l0_surface_threshold_secs = 3600.0
     config.terminal_status_watcher_enabled = False
     config.terminal_status_poll_interval_secs = 30.0
     # Stranded-in-progress reconcile sweep — disabled by default in tests so
@@ -1444,6 +1425,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always-on services (task 5344): no enable gate, so the interval must be real.
     config.merge_heartbeat_interval_secs = 15.0
     config.stale_service_restart_interval_secs = 15.0
+    # The agent-cgroup sweep is always registered, so its interval must be real.
+    config.agent_cgroups = AgentCgroupsConfig()
     give_lane_timing_inputs(config)
     point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would

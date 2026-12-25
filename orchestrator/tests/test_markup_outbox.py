@@ -9,6 +9,7 @@ a linked lane and a real ``EscalationQueue``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from _git_checkouts import main_checkout_with_lane
 from _markup_helpers import LT, closer, param_opener
 from _markup_records import declared_residue_record, storm_record
 from _markup_sink_rig import LossRecorder, RefusingQueue
+from escalation.filing import EscalationFiler, FilingOnLoopThread
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.mcp_markup_middleware import SpooledResidue
@@ -67,6 +69,16 @@ def pending_under(checkout: Path, anchor: str) -> list[Escalation]:
     return main_queue(checkout).get_by_task(anchor, status='pending')
 
 
+async def deliver_off_loop(
+    outbox: markup_outbox.MarkupOutbox, **kwargs: Any,
+) -> markup_outbox.OutboxDelivery:
+    """Deliver *outbox* on a worker thread, as the orchestrator's relay does.
+
+    The filing door refuses a blocking filing on a thread running an event loop.
+    """
+    return await asyncio.to_thread(markup_outbox.deliver_outbox, outbox, **kwargs)
+
+
 async def spool(
     outbox: markup_outbox.MarkupOutbox,
     lane: Path,
@@ -110,8 +122,16 @@ def error_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 
 
 def snapshot(directory: Path) -> dict[str, bytes]:
-    """Every file *directory* holds, dotfiles included, as its bytes."""
-    return {name: (directory / name).read_bytes() for name in os.listdir(directory)}
+    """Every file under *directory*, dotfiles and subdirectories included, as its bytes.
+
+    The walk is recursive because a queue dir holds subdirectories of its own:
+    the per-task landing index (``by-task/``, task 9177) sits beside the records.
+    """
+    return {
+        str(path.relative_to(directory)): path.read_bytes()
+        for path in sorted(directory.rglob('*'))
+        if path.is_file()
+    }
 
 
 class TestTheWriterSpoolsEachRecord:
@@ -159,6 +179,18 @@ class TestTheWriterSpoolsEachRecord:
         assert [json.loads(p.read_text())['record'] for p in entries(outbox)] == [first, second]
 
     @pytest.mark.asyncio
+    async def test_the_first_spool_creates_the_outbox_a_delivery_looks_for(
+        self, checkout_and_lane, outbox,
+    ):
+        """``has_outbox`` is the workflow's gate on its relay (``TaskWorkflow._has_markup_outbox``)."""
+        _, lane = checkout_and_lane
+        assert not markup_outbox.has_outbox(outbox.root)
+
+        await spool(outbox, lane, residue_record())
+
+        assert markup_outbox.has_outbox(outbox.root)
+
+    @pytest.mark.asyncio
     async def test_an_unwritable_outbox_is_a_counted_loss(self, checkout_and_lane, outbox):
         _checkout, lane = checkout_and_lane
         outbox.root.parent.mkdir(parents=True)
@@ -180,7 +212,7 @@ class TestDeliveryFilesIntoTheMainQueue:
         record = residue_record()
         await spool(outbox, lane, record)
 
-        report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        report = await deliver_off_loop(outbox, worktree=lane)
 
         assert report == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=0)
         (filed,) = pending_under(checkout, SPEC.residue_anchor_task_id)
@@ -196,7 +228,7 @@ class TestDeliveryFilesIntoTheMainQueue:
         checkout, lane = checkout_and_lane
         await spool(outbox, lane, storm_record(), storm_record())
 
-        report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        report = await deliver_off_loop(outbox, worktree=lane)
 
         assert report == markup_outbox.OutboxDelivery(filed=2, kept=0, rejected=0)
         assert len(pending_under(checkout, SPEC.storm_anchor_task_id)) == 1
@@ -211,13 +243,13 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
         checkout, lane = checkout_and_lane
         await spool(outbox, lane, residue_record('a'), residue_record('b'))
 
-        kept = markup_outbox.deliver_outbox(outbox, worktree=lane, resolve_root=lambda _wt: None)
+        kept = await deliver_off_loop(outbox, worktree=lane, resolve_root=lambda _wt: None)
 
         assert kept == markup_outbox.OutboxDelivery(filed=0, kept=2, rejected=0)
         assert len(entries(outbox)) == 2
         assert not escalation_queue_dir(checkout).exists()
 
-        filed = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        filed = await deliver_off_loop(outbox, worktree=lane)
 
         assert filed == markup_outbox.OutboxDelivery(filed=2, kept=0, rejected=0)
         assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 2
@@ -231,8 +263,9 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
         await spool(outbox, lane, residue_record())
 
         with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
-            report = markup_outbox.deliver_outbox(
-                outbox, worktree=lane, open_channel=lambda _root: (Escalation, RefusingQueue()),
+            report = await deliver_off_loop(
+                outbox, worktree=lane,
+                open_channel=lambda _root: EscalationFiler(RefusingQueue(checkout / 'refusing-queue')),
             )
 
         assert report == markup_outbox.OutboxDelivery(filed=0, kept=1, rejected=0)
@@ -243,7 +276,34 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
         ]
         assert isinstance(traced.exc_info[1], OSError)
 
-        assert markup_outbox.deliver_outbox(outbox, worktree=lane).filed == 1
+        assert (await deliver_off_loop(outbox, worktree=lane)).filed == 1
+        assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_delivery_on_the_loop_thread_keeps_every_entry(
+        self, checkout_and_lane, outbox, caplog,
+    ):
+        """A wrong-thread delivery is a programming error, not a record the queue refused.
+
+        The door refuses the blocking filing, and the entry stays for the next
+        delivery rather than being set aside as ``.rejected``, which is never
+        retried.
+        """
+        checkout, lane = checkout_and_lane
+        await spool(outbox, lane, residue_record())
+
+        with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
+            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+
+        assert report == markup_outbox.OutboxDelivery(filed=0, kept=1, rejected=0)
+        assert len(entries(outbox)) == 1
+        assert sorted(outbox.records_dir.glob('*.rejected')) == []
+        assert any(
+            r.exc_info and isinstance(r.exc_info[1], FilingOnLoopThread)
+            for r in error_records(caplog)
+        )
+
+        assert (await deliver_off_loop(outbox, worktree=lane)).filed == 1
         assert len(pending_under(checkout, SPEC.residue_anchor_task_id)) == 1
 
     @pytest.mark.asyncio
@@ -254,7 +314,7 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
         await spool(outbox, lane, residue_record('a'), residue_record('b'))
         opener = UnopenableQueue()
 
-        report = markup_outbox.deliver_outbox(outbox, worktree=lane, open_channel=opener)
+        report = await deliver_off_loop(outbox, worktree=lane, open_channel=opener)
 
         assert report == markup_outbox.OutboxDelivery(filed=0, kept=2, rejected=0)
         assert opener.calls == 1
@@ -272,7 +332,7 @@ class TestAFailedDeliveryIsRetriedWithoutDuplication:
             raise RuntimeError('git is gone')
 
         with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
-            report = markup_outbox.deliver_outbox(outbox, worktree=lane, resolve_root=broken_root)
+            report = await deliver_off_loop(outbox, worktree=lane, resolve_root=broken_root)
 
         assert report == markup_outbox.OutboxDelivery(filed=0, kept=2, rejected=0)
         assert len(entries(outbox)) == 2
@@ -341,7 +401,7 @@ class TestAgentWritableEntriesAreParsedAtTheBoundary:
         plant(bad)
 
         with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
-            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+            report = await deliver_off_loop(outbox, worktree=lane)
 
         assert report == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=1)
         assert not os.path.lexists(bad)
@@ -358,8 +418,8 @@ class TestAgentWritableEntriesAreParsedAtTheBoundary:
         checkout, lane = checkout_and_lane
         await spool(outbox, lane, {**residue_record('forged'), **override}, residue_record('valid'))
 
-        first = markup_outbox.deliver_outbox(outbox, worktree=lane)
-        second = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        first = await deliver_off_loop(outbox, worktree=lane)
+        second = await deliver_off_loop(outbox, worktree=lane)
 
         assert first == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=1)
         assert second == markup_outbox.OutboxDelivery(filed=0, kept=0, rejected=0)
@@ -423,7 +483,7 @@ class TestDeliveryActsOnlyOnRealOutboxDirectories:
         before = snapshot(target)
 
         with caplog.at_level(logging.INFO, logger=OUTBOX_LOGGER):
-            report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+            report = await deliver_off_loop(outbox, worktree=lane)
 
         assert report == NOTHING_DELIVERED
         assert snapshot(target) == before
@@ -438,13 +498,13 @@ class TestDeliveryActsOnlyOnRealOutboxDirectories:
         checkout, lane = checkout_and_lane
         other = markup_outbox.MarkupOutbox(root=tmp_path / 'other-task-root' / 'markup_outbox', spec=SPEC)
         await spool(other, lane, residue_record('queued'))
-        markup_outbox.deliver_outbox(other, worktree=lane)
+        await deliver_off_loop(other, worktree=lane)
         (queued,) = pending_under(checkout, SPEC.residue_anchor_task_id)
         outbox.root.mkdir(parents=True)
         outbox.records_dir.symlink_to(escalation_queue_dir(checkout))
         before = snapshot(escalation_queue_dir(checkout))
 
-        report = markup_outbox.deliver_outbox(outbox, worktree=lane)
+        report = await deliver_off_loop(outbox, worktree=lane)
 
         assert report == NOTHING_DELIVERED
         assert snapshot(escalation_queue_dir(checkout)) == before

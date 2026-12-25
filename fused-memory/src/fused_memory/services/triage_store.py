@@ -17,11 +17,9 @@ import contextlib
 import dataclasses
 import json
 import operator
-import os
 import re
 import secrets
 import sqlite3
-import stat
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -33,18 +31,26 @@ from typing import NamedTuple
 import aiosqlite
 from shared.async_sqlite_base import (
     AtomicConnection,
+    CheckpointResult,
     apply_full_durability_pragmas,
     connect_daemon,
 )
 
 from fused_memory.services.triage_evidence import (
+    BARE_COUNT_GAPS,
+    JOURNAL_AUDIT_GAPS,
+    SEPARATIONS,
     TRIAL_PHASES,
     UNENROLLED_GAPS,
     ArmRequest,
     EpochChange,
     EpochState,
+    EvaluatedCursor,
+    EvaluatedTrial,
     FrozenReport,
     GapReason,
+    JournalAudit,
+    JournalAuditResult,
     OfferOutcome,
     OfferResult,
     PendingTrial,
@@ -71,16 +77,24 @@ from fused_memory.services.triage_evidence import (
     WorkState,
     may_transition,
     require_cause,
+    require_gap_in,
 )
 from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.utils.private_file import (
+    PrivateFileFault,
+    PrivateFileRefused,
+    prepare_private_file,
+)
 
 STORE_FILENAME = 'write_triage.db'
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 #: The most rows any one list read materialises.
 MAX_PAGE = 256
 
-#: The v2 schema (v1 plus the shadow's evidence, task 14596), one statement each, so creating it runs inside one transaction.
+#: The v4 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801, as v3;
+#: v3 plus trials.related_earlier_id, task 15174), one
+#: statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
     # A consumed release never re-arms: kept apart from everything purge or erase touches.
     """CREATE TABLE consumed_releases (
@@ -150,6 +164,7 @@ _DDL: tuple[str, ...] = (
         parent_sha256 TEXT,
         child_sha256 TEXT,
         linked_parent_id TEXT,
+        related_earlier_id TEXT,
         PRIMARY KEY (write_key, lifetime)
     )""",
     'CREATE INDEX trials_by_work ON trials (work, priority, offered_at)',
@@ -195,6 +210,13 @@ _DDL: tuple[str, ...] = (
         erased_at TEXT NOT NULL
     )""",
     'CREATE INDEX erased_ids_by_time ON erased_ids (erased_at)',
+    # Text-free: a trial whose pair text an erasure dropped or withheld, kept as long as the trial,
+    # so an audit tells an erasure from a purge after the erased_ids tombstone is forgotten.
+    """CREATE TABLE erased_pairs (
+        write_key TEXT NOT NULL,
+        lifetime INTEGER NOT NULL,
+        PRIMARY KEY (write_key, lifetime)
+    )""",
     # Text-free: a write that never became a trial (dropped, refused, or never offered at all),
     # so it is counted once, under its own reason.
     """CREATE TABLE unenrolled_offers (
@@ -218,7 +240,7 @@ _LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
 _TRIAL_COLUMN_NAMES = (
     'write_key', 'lifetime', 'epoch_id', 'phase_version', 'write_op_id', 'project_id', 'bucket',
     'priority', 'state', 'work', 'offered_at', 'settled_at', 'stored_id', 'parent_id',
-    'parent_sha256', 'child_sha256', 'linked_parent_id',
+    'parent_sha256', 'child_sha256', 'linked_parent_id', 'related_earlier_id',
 )
 _TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
 _INSERT_TRIAL = (
@@ -256,6 +278,11 @@ class UnavailableReason(StrEnum):
     BUSY = 'busy'
     TIMEOUT = 'timeout'
     STORAGE = 'storage'
+
+    @property
+    def transient(self) -> bool:
+        """May answer on a retry, because another writer holds the lock or the op deadline ran out."""
+        return self in (UnavailableReason.BUSY, UnavailableReason.TIMEOUT)
 
 
 class TriageStoreUnavailable(RuntimeError):
@@ -333,6 +360,7 @@ def _trial_record(row: aiosqlite.Row) -> TrialRecord:
         parent_sha256=row['parent_sha256'],
         child_sha256=row['child_sha256'],
         linked_parent_id=row['linked_parent_id'],
+        related_earlier_id=row['related_earlier_id'],
     )
 
 
@@ -344,7 +372,7 @@ def _trial_values(trial: TrialRecord) -> tuple:
         trial.work.value, _stamp(trial.offered_at),
         None if trial.settled_at is None else _stamp(trial.settled_at),
         trial.stored_id, trial.parent_id, trial.parent_sha256, trial.child_sha256,
-        trial.linked_parent_id,
+        trial.linked_parent_id, trial.related_earlier_id,
     )
 
 
@@ -362,7 +390,22 @@ def _pending_trial(row: aiosqlite.Row) -> PendingTrial:
     )
 
 
-def _page(limit: int) -> int:
+def _evaluated_trial(row: aiosqlite.Row) -> EvaluatedTrial:
+    """A trial row left-joined to its measures, verdict and pair."""
+    measures, verdict = row['measures_json'], row['verdict_json']
+    evidence = TrialEvidence(
+        record=_trial_record(row),
+        measures=None if measures is None else TrialMeasures.from_json(measures),
+        verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
+    )
+    return EvaluatedTrial(
+        evidence=evidence,
+        pair=_pending_trial(row).pair if row['has_pair'] else None,
+        pair_erased=bool(row['pair_erased']),
+    )
+
+
+def require_page(limit: int) -> int:
     """*limit*, refused unless it is in ``1..MAX_PAGE``, so no list read is unbounded."""
     if not 1 <= limit <= MAX_PAGE:
         raise ValueError(f'a page holds 1 to {MAX_PAGE} rows; got {limit}')
@@ -474,6 +517,16 @@ async def _unenrolled(unit: aiosqlite.Connection, write_op_id: str) -> bool:
     ) is not None
 
 
+async def _mark_pairs_erased(unit: aiosqlite.Connection, rows: str, params: tuple) -> None:
+    """Mark the trials *rows* names as ones whose pair text an erasure dropped or withheld.
+
+    *rows* is ``VALUES (?, ?)`` for one trial key or a ``SELECT write_key,
+    lifetime ...``. The one spelling of the mark, used wherever an erasure
+    touches a pair: at offer, at settle and at :meth:`TriageStore.erase_memory`.
+    """
+    await unit.execute(f'INSERT OR IGNORE INTO erased_pairs (write_key, lifetime) {rows}', params)
+
+
 async def _drop_pairs(
     unit: aiosqlite.Connection, selection: str, params: tuple, reason: GapReason,
 ) -> int:
@@ -557,12 +610,13 @@ async def _settle_pair(
 ) -> tuple[WorkState, bool]:
     """Keep *trial*'s pair only while it can still be evaluated; returns its work and whether an erasure dropped text.
 
-    The pair is kept, its child id bound, only when *ending* is SETTLED, the
-    durable write links to the pair's own parent (a fallback stored standalone
-    has nothing to compare), the evaluation is still pending and no stored id
-    was erased. Any other ending deletes it and ends pending work, counting a
-    SOURCE_ERASED gap when an erasure is what stopped a settled trial's
-    evaluation.
+    The pair is kept, its child id bound, only when *ending* is SETTLED, no
+    stored id was erased, and either the durable write links to the pair's own
+    parent while the evaluation is still pending or already has a verdict (a
+    live verdict recorded before settle), or a recorded separating verdict
+    came with a standalone receipt (a treated separation). Any other ending
+    deletes it and ends pending work, counting a SOURCE_ERASED gap when an
+    erasure is what stopped a settled trial's evaluation.
     """
     stored_ids = receipt.stored_ids
     key = _key_values(trial.key)
@@ -570,11 +624,7 @@ async def _settle_pair(
         unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
     ) is not None
     erased = has_pair and await _erased(unit, stored_ids)
-    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
-    if (
-        has_pair and ending.state is TrialState.SETTLED and links_pair
-        and trial.work is WorkState.PENDING and not erased
-    ):
+    if has_pair and ending.state is TrialState.SETTLED and not erased and await _evaluable(unit, trial, receipt):
         await unit.execute(
             'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
             (ending.stored_id, *key),
@@ -582,11 +632,28 @@ async def _settle_pair(
         return trial.work, False
     if has_pair:
         await unit.execute('DELETE FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key)
+    if erased:
+        await _mark_pairs_erased(unit, 'VALUES (?, ?)', key)
     if trial.work is not WorkState.PENDING:
         return trial.work, erased
     if ending.state is TrialState.SETTLED and erased:
         await _count_gap(unit, trial.epoch_id, GapReason.SOURCE_ERASED)
     return WorkState.DONE, erased
+
+
+async def _evaluable(unit: aiosqlite.Connection, trial: TrialRecord, receipt: Receipt) -> bool:
+    """Whether a settled *trial*'s pair can still be evaluated against what *receipt* stored."""
+    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
+    if trial.work is WorkState.PENDING:
+        return links_pair
+    row = await _first(
+        unit, 'SELECT verdict_json FROM trial_verdicts WHERE write_key = ? AND lifetime = ?',
+        _key_values(trial.key),
+    )
+    if row is None:
+        return False
+    separates = ShadowVerdict.from_json(row[0]).action in SEPARATIONS
+    return links_pair or (separates and receipt.linked_parent_id is None)
 
 
 class _Refused(Exception):
@@ -603,25 +670,39 @@ async def _latest_epoch(unit: aiosqlite.Connection) -> EpochState | None:
     return _epoch_state(rows[0]) if rows else None
 
 
+class _WatermarkMove(NamedTuple):
+    """Whether a watermark write applied, and the position stored after it."""
+
+    applied: bool
+    position: int
+
+
 async def _advance_watermark(
     unit: aiosqlite.Connection, epoch_id: str, source: WatermarkSource, position: int, stamp: str,
-) -> int:
-    """Persist *position* for *source*; refuse a regression, which would re-read settled history."""
+    *, expected: int | None = None,
+) -> _WatermarkMove:
+    """Persist *position* for *source*; refuse a regression, which would re-read settled history.
+
+    With *expected*, this is the watermark's compare-and-set: when the stored
+    position (0 when none) is not *expected*, nothing is written and the move
+    reports ``applied=False`` with the stored position.
+    """
     rows = list(await unit.execute_fetchall(
         'SELECT position FROM watermarks WHERE epoch_id = ? AND source = ?',
         (epoch_id, source.value),
     ))
-    if rows and position < rows[0]['position']:
-        raise ValueError(
-            f'the {source.value} watermark cannot move back from {rows[0]["position"]} to {position}',
-        )
+    stored = rows[0]['position'] if rows else None
+    if expected is not None and (stored or 0) != expected:
+        return _WatermarkMove(applied=False, position=stored or 0)
+    if stored is not None and position < stored:
+        raise ValueError(f'the {source.value} watermark cannot move back from {stored} to {position}')
     await unit.execute(
         'INSERT INTO watermarks (epoch_id, source, position, updated_at) VALUES (?, ?, ?, ?)'
         ' ON CONFLICT (epoch_id, source)'
         ' DO UPDATE SET position = excluded.position, updated_at = excluded.updated_at',
         (epoch_id, source.value, position, stamp),
     )
-    return position
+    return _WatermarkMove(applied=True, position=position)
 
 
 async def _apply_transition(
@@ -680,48 +761,21 @@ async def _apply_transition(
     return dataclasses.replace(current, phase=target, version=version + 1, phase_started_at=_instant(stamp))
 
 
-#: The files SQLite keeps beside the database; each can hold the same note text.
-_SIBLING_SUFFIXES = ('-wal', '-shm', '-journal')
-
-
-def _owner_only(info: os.stat_result) -> bool:
-    """Whether *info* is a regular file of ours that no group or other user can read or write."""
-    return stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.geteuid()
-
-
 def _prepare_private_file(path: Path) -> None:
-    """Create *path* owner-only, or refuse an existing one that is not, or a sibling beside it that is not.
-
-    Blocking filesystem work: callers reach it through ``asyncio.to_thread``.
-    An existing file is never re-permissioned, so a copied or tampered file is
-    surfaced rather than adopted. SQLite reuses an existing ``-wal``, ``-shm``
-    or ``-journal`` as it finds it, so each one present is held to the same
-    rule as the database.
-    """
+    """:func:`fused_memory.utils.private_file.prepare_private_file`, refusing as the store does."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            if not _owner_only(os.lstat(path)):
-                raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open') from None
-        else:
-            os.close(fd)
-        for suffix in _SIBLING_SUFFIXES:
-            try:
-                sibling = os.lstat(path.with_name(path.name + suffix))
-            except FileNotFoundError:
-                continue
-            if not _owner_only(sibling):
-                raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open')
-    except PermissionError as exc:
-        raise TriageStoreUnavailable(UnavailableReason.PERMISSIONS, 'open', exc) from exc
-    except OSError as exc:
-        raise TriageStoreUnavailable(UnavailableReason.STORAGE, 'open', exc) from exc
+        prepare_private_file(path)
+    except PrivateFileRefused as refused:
+        reason = (
+            UnavailableReason.PERMISSIONS
+            if refused.kind is PrivateFileFault.PERMISSIONS
+            else UnavailableReason.STORAGE
+        )
+        raise TriageStoreUnavailable(reason, 'open', refused.__cause__) from refused
 
 
 async def _ensure_schema(unit: aiosqlite.Connection) -> None:
-    """Create the v1 schema in a fresh file, accept a complete v1 file, refuse anything else."""
+    """Create the current schema in a fresh file, accept a complete file of that version, refuse anything else."""
     await unit.execute('BEGIN IMMEDIATE')
     version_rows = await unit.execute_fetchall('PRAGMA user_version')
     version = next(iter(version_rows))[0]
@@ -862,6 +916,9 @@ class TriageStore:
             access, self._access = self._access, None
             if access is not None:
                 await access.close()
+
+    async def checkpoint(self) -> CheckpointResult:
+        return await AtomicConnection.checkpoint_or_unavailable(self._access)
 
     async def current_epoch(self) -> EpochState | None:
         """The latest epoch, live or stopped; None before the first arm."""
@@ -1016,7 +1073,7 @@ class TriageStore:
             ))
             if not known:
                 raise ValueError(f'no epoch {epoch_id!r} to hold a watermark')
-            return await _advance_watermark(unit, epoch_id, source, position, stamp)
+            return (await _advance_watermark(unit, epoch_id, source, position, stamp)).position
 
     async def offer(self, offer: TrialOffer) -> OfferResult:
         """Enroll one trial for a fresh write, at most once per write_key replay lifetime.
@@ -1080,6 +1137,7 @@ class TriageStore:
                 )
             if pair is not None and await _erased(unit, (pair.parent_id,)):
                 await _count_gap(unit, epoch.epoch_id, GapReason.SOURCE_ERASED)
+                await _mark_pairs_erased(unit, 'VALUES (?, ?)', _key_values(trial.key))
             elif pair is not None:
                 await unit.execute(
                     'INSERT INTO trial_pairs'
@@ -1095,9 +1153,11 @@ class TriageStore:
     async def settle(self, receipt: Receipt) -> SettleResult:
         """Settle the trial bound to *receipt.write_op_id* from the journal's account, once.
 
-        The pair text stays only for a SETTLED trial whose evaluation is still
-        pending and whose stored id was never erased; any other ending deletes
-        it in the same unit.
+        The pair text stays only for a SETTLED trial whose stored id was never
+        erased and whose evaluation is still pending, or already holds a live
+        verdict recorded before settle that the stored write can still be
+        judged against (``_settle_pair``); any other ending deletes it in the
+        same unit.
 
         When a receipt id was erased, the WAL is truncated after the unit
         commits, and that truncation can itself raise
@@ -1123,22 +1183,22 @@ class TriageStore:
             ending = _receipt_ending(receipt)
             work, erased = await _settle_pair(unit, trial, ending, receipt)
             settled_stamp = _stamp(receipt.at)
+            stored = ending.state is TrialState.SETTLED
             settled = dataclasses.replace(
                 trial,
                 state=ending.state,
                 work=work,
                 settled_at=_instant(settled_stamp),
                 stored_id=ending.stored_id,
-                linked_parent_id=(
-                    receipt.linked_parent_id if ending.state is TrialState.SETTLED else None
-                ),
+                linked_parent_id=receipt.linked_parent_id if stored else None,
+                related_earlier_id=receipt.related_earlier_id if stored else None,
             )
             await unit.execute(
                 'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?,'
-                ' linked_parent_id = ? WHERE write_key = ? AND lifetime = ?',
+                ' linked_parent_id = ?, related_earlier_id = ? WHERE write_key = ? AND lifetime = ?',
                 (
                     settled.state.value, settled.work.value, settled_stamp, settled.stored_id,
-                    settled.linked_parent_id, *_key_values(trial.key),
+                    settled.linked_parent_id, settled.related_earlier_id, *_key_values(trial.key),
                 ),
             )
         if erased:
@@ -1149,7 +1209,7 @@ class TriageStore:
 
     async def unsettled(self, limit: int) -> tuple[TrialRecord, ...]:
         """OFFERED trials awaiting a receipt, oldest first."""
-        page = _page(limit)
+        page = require_page(limit)
         async with self._read('unsettled') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_COLUMNS} FROM trials WHERE state = ?'
@@ -1160,7 +1220,7 @@ class TriageStore:
 
     async def pending_work(self, limit: int) -> tuple[PendingTrial, ...]:
         """Settled trials whose evaluation is still due, with their frozen pair; live first, then oldest."""
-        page = _page(limit)
+        page = require_page(limit)
         async with self._read('pending_work') as access:
             rows = await access.read_all(
                 f'SELECT {_TRIAL_JOIN_COLUMNS}, p.parent_text, p.child_text'
@@ -1204,16 +1264,46 @@ class TriageStore:
             verdict=None if verdict is None else ShadowVerdict.from_json(verdict),
         )
 
+    async def evaluated_trials(
+        self, epoch_id: str, *, after: EvaluatedCursor | None = None, limit: int,
+    ) -> tuple[EvaluatedTrial, ...]:
+        """*epoch_id*'s SETTLED trials after *after*, in (settled_at, write_key, lifetime) order.
+
+        Each comes with its measures, its verdict (``None`` while its evaluation
+        is pending) and its frozen pair (``None`` once purged or erased, with
+        ``pair_erased`` set for an erasure), so an audit sees every member and
+        never drops one silently. Pass the last
+        row's :attr:`EvaluatedTrial.cursor` as *after* to read the next page.
+        """
+        page = require_page(limit)
+        resume, resume_params = '', ()
+        if after is not None:
+            resume = ' AND (t.settled_at, t.write_key, t.lifetime) > (?, ?, ?)'
+            resume_params = (_stamp(after.settled_at), after.write_key, after.lifetime)
+        async with self._read('evaluated_trials') as access:
+            rows = await access.read_all(
+                f'SELECT {_TRIAL_JOIN_COLUMNS}, m.measures_json, v.verdict_json,'
+                ' p.parent_text, p.child_text, p.write_key IS NOT NULL AS has_pair,'
+                ' e.write_key IS NOT NULL AS pair_erased FROM trials t'
+                ' LEFT JOIN trial_measures m ON m.write_key = t.write_key AND m.lifetime = t.lifetime'
+                ' LEFT JOIN trial_verdicts v ON v.write_key = t.write_key AND v.lifetime = t.lifetime'
+                ' LEFT JOIN trial_pairs p ON p.write_key = t.write_key AND p.lifetime = t.lifetime'
+                ' LEFT JOIN erased_pairs e ON e.write_key = t.write_key AND e.lifetime = t.lifetime'
+                f' WHERE t.epoch_id = ? AND t.state = ?{resume}'
+                ' ORDER BY t.settled_at, t.write_key, t.lifetime LIMIT ?',
+                (epoch_id, TrialState.SETTLED.value, *resume_params, page),
+            )
+        return tuple(_evaluated_trial(row) for row in rows)
+
     async def record_gaps(self, epoch_id: str, reason: GapReason, count: int) -> None:
         """Count *count* *reason* gaps for *epoch_id*, for events the store itself never saw.
 
-        An offer that never became a trial is counted by its id through
-        :meth:`record_unenrolled`, never by a bare count here.
+        Only a :data:`BARE_COUNT_GAPS` reason enters here. A per-write gap
+        enters only by its id, through :meth:`record_unenrolled` for
+        :data:`UNENROLLED_GAPS` or :meth:`record_journal_audit` for
+        :data:`JOURNAL_AUDIT_GAPS`.
         """
-        if reason in UNENROLLED_GAPS:
-            raise ValueError(
-                f'{reason.value!r} is counted per write_op_id; use record_unenrolled, not record_gaps',
-            )
+        require_gap_in(reason, BARE_COUNT_GAPS, 'a bare-count')
         if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError(f'a gap count is a non-negative int; got {count!r}')
         if count == 0:
@@ -1221,32 +1311,40 @@ class TriageStore:
         async with self._write('record_gaps') as unit:
             await _count_gap(unit, epoch_id, reason, count)
 
-    async def record_journal_audit(
-        self, epoch_id: str, missing: Sequence[str], position: int, at: datetime,
-    ) -> int:
-        """Record each of *missing* as a MISSING_OFFER and advance the JOURNAL watermark to *position*, as one unit.
+    async def record_journal_audit(self, audit: JournalAudit) -> JournalAuditResult:
+        """Record *audit*'s per-write gaps and move the JOURNAL watermark to its position, as one unit.
 
-        A missing offer is counted once per write_op_id, as an offer that
+        One journal range is audited once: the audit applies only while the
+        stored JOURNAL position (0 when none) is still *audit.after*. A pass
+        that read from a watermark another pass has since moved records
+        nothing, raises nothing, and gets ``applied=False`` with the stored
+        position. A gap is counted once per write_op_id, as an offer that
         never became a trial is: each new id gets one ``unenrolled_offers``
         row and one gap, so a second intent of the same write, in this audit
         or a later one, settles UNENROLLED and counts nothing. An id already
         recorded, or bound to a trial, counts nothing. The rows and the
         watermark covering them are coupled: committed apart, a fault
-        between them would leave the journal rows to be read, and counted,
-        again. A lower *position* raises ValueError and changes nothing.
-        Returns the persisted position.
+        between them would leave the journal rows to be read, and counted, again.
         """
-        if isinstance(missing, str):
-            raise ValueError(f'missing is a sequence of write_op_ids, not one str; got {missing!r}')
-        unique = tuple(dict.fromkeys(missing))
-        stamp = _stamp(at)
+        for reason in audit.gaps:
+            require_gap_in(reason, JOURNAL_AUDIT_GAPS, 'a journal-audit')
+        total = sum(len(ids) for ids in audit.gaps.values())
+        if total:
+            require_page(total)
+        stamp = _stamp(audit.at)
         async with self._write('record_journal_audit') as unit:
-            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
-                raise ValueError(f'no epoch {epoch_id!r} to hold a journal audit')
-            position = await _advance_watermark(unit, epoch_id, WatermarkSource.JOURNAL, position, stamp)
-            if unique:
-                await _record_unenrolled(unit, epoch_id, GapReason.MISSING_OFFER, unique, stamp)
-            return position
+            if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (audit.epoch_id,)) is None:
+                raise ValueError(f'no epoch {audit.epoch_id!r} to hold a journal audit')
+            move = await _advance_watermark(
+                unit, audit.epoch_id, WatermarkSource.JOURNAL, audit.position, stamp, expected=audit.after,
+            )
+            if not move.applied:
+                return JournalAuditResult(applied=False, position=move.position, recorded={})
+            recorded = {
+                reason: await _record_unenrolled(unit, audit.epoch_id, reason, ids, stamp)
+                for reason, ids in audit.gaps.items() if ids
+            }
+            return JournalAuditResult(applied=True, position=move.position, recorded=recorded)
 
     async def record_unenrolled(
         self, epoch_id: str, reason: GapReason, write_op_ids: Sequence[str], at: datetime,
@@ -1257,15 +1355,11 @@ class TriageStore:
         retried flush never counts twice. A recorded id settles UNENROLLED and
         refuses a later offer as WRITE_OP_CONFLICT.
         """
-        if reason not in UNENROLLED_GAPS:
-            raise ValueError(
-                f'{reason.value!r} is not an unenrolled-offer gap; expected one of'
-                f' {sorted(r.value for r in UNENROLLED_GAPS)}',
-            )
+        require_gap_in(reason, UNENROLLED_GAPS, 'an unenrolled-offer')
         unique = tuple(dict.fromkeys(write_op_ids))
         if not unique:
             return 0
-        _page(len(unique))
+        require_page(len(unique))
         stamp = _stamp(at)
         async with self._write('record_unenrolled') as unit:
             if await _first(unit, 'SELECT 1 FROM epochs WHERE epoch_id = ?', (epoch_id,)) is None:
@@ -1277,7 +1371,7 @@ class TriageStore:
         unique = tuple(dict.fromkeys(ids))
         if not unique:
             return 0
-        _page(len(unique))
+        require_page(len(unique))
         marks = ', '.join('?' for _ in unique)
         async with self._write('count_redirects') as unit:
             row = await _first(
@@ -1345,7 +1439,7 @@ class TriageStore:
         committed. A retry is safe: it deletes only what is still due, then
         truncates again.
         """
-        page = _page(limit)
+        page = require_page(limit)
         pair_cutoff = _stamp(now - self._limits.pair_text_retention)
         hold_cutoff = _stamp(now - self._limits.receipt_hold)
         async with self._write('purge_expired') as unit:
@@ -1375,18 +1469,16 @@ class TriageStore:
         keeps the later erasure time, and truncates again.
         """
         stamp = _stamp(at)
+        bound = 'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?'
         async with self._write('erase_memory') as unit:
             await unit.execute(
                 'INSERT INTO erased_ids (memory_id, erased_at) VALUES (?, ?)'
                 ' ON CONFLICT (memory_id) DO UPDATE SET erased_at = max(erased_at, excluded.erased_at)',
                 (memory_id, stamp),
             )
-            deleted = await _drop_pairs(
-                unit,
-                'SELECT write_key, lifetime FROM trial_pairs WHERE parent_id = ? OR child_id = ?',
-                (memory_id, memory_id),
-                GapReason.SOURCE_ERASED,
-            )
+            # Marked first: the selection reads the pair rows the drop deletes.
+            await _mark_pairs_erased(unit, bound, (memory_id, memory_id))
+            deleted = await _drop_pairs(unit, bound, (memory_id, memory_id), GapReason.SOURCE_ERASED)
         return PurgeReport(
             pair_texts_deleted=deleted,
             receipts_expired=0,

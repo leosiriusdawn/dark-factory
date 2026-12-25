@@ -144,7 +144,7 @@ class TestBuildTrialReviewerRole:
         spec = ReviewerSpec(name='r', model='sonnet', specialization='S.')
         role = build_trial_reviewer_role(spec)
         assert 'Read' in role.allowed_tools
-        assert 'Glob' in role.allowed_tools
+        assert 'Glob' in role.disallowed_tools
         assert 'Grep' in role.allowed_tools
         assert 'Edit' in role.disallowed_tools
         assert 'Write' in role.disallowed_tools

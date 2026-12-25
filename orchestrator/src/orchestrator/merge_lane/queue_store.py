@@ -58,6 +58,7 @@ from shared.safe_io import load_json_or_warn
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.intake import normalize_lane
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
@@ -84,29 +85,6 @@ logger = logging.getLogger('orchestrator.merge_lane')
 # ---------------------------------------------------------------------------
 
 
-MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""The reason :func:`is_merge_worker_shutdown` matches."""
-
-
-def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
-    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
-
-    stop() and the _merger_loop finally block resolve a still-live request with
-    it. Such a request comes back on the next start; see :func:`survives_restart`.
-    """
-    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
-
-
-def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
-
-    A pending, cancelled or exception-set Future was not.
-    """
-    if not result.done() or result.cancelled() or result.exception() is not None:
-        return False
-    return is_merge_worker_shutdown(result.result())
-
-
 def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     """Whether the request settled through *result* comes back on the next start.
 
@@ -125,6 +103,10 @@ def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     ``merge_queue.json`` without bound. A Future still pending has settled
     nothing and does not count. A true process crash never asks: the journal
     entry recorded at admission simply stays.
+
+    intake.py::enqueue_merge_request writes merge_suspended rather than
+    merge_finalized on the same predicate, so a kept request finalizes once;
+    test_merge_lane_suspension.py pins that the two agree.
     """
     return resolved_with_shutdown(result)
 

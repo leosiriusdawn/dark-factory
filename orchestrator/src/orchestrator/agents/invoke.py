@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
@@ -34,10 +34,13 @@ from shared.cli_invoke import (
     require_non_blank_prompt,
     run_cli_subprocess,
 )
+from shared.cli_result import CliSubtype
 from shared.process_cost import ProcessCostBasis
 from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
+from orchestrator.agent_cgroups import placement_kwargs
 from orchestrator.agents.agent_run_home import require_operator_home
 from orchestrator.agents.agy_backend import (
     AGY_SHUTDOWN_GRACE_SECS,
@@ -45,7 +48,7 @@ from orchestrator.agents.agy_backend import (
     agy_agent_result,
     agy_argv,
     agy_run_home,
-    agy_signin_token_path,
+    agy_signin,
     agy_spawn_env,
     agy_stdin,
     agy_usage_argv,
@@ -53,6 +56,13 @@ from orchestrator.agents.agy_backend import (
     read_agy_run,
     refuse_workspace_mcp,
 )
+from orchestrator.agents.codex_login import (
+    CodexAuth,
+    chatgpt_login_present,
+    codex_child_credentials,
+    codex_home,
+)
+from orchestrator.agents.codex_sandbox_env import codex_read_only_cell, codex_sandbox_env
 from orchestrator.agents.mimo_backend import (
     SESSION_READ_TIMEOUT_SECS,
     MimoEndpoint,
@@ -68,7 +78,7 @@ from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.agents.zcode_backend import (
     ZCodeEndpoint,
-    parse_zcode_output,
+    run_zcode_with_mcp,
     zcode_argv,
     zcode_run_home,
     zcode_spawn_env,
@@ -76,6 +86,10 @@ from orchestrator.agents.zcode_backend import (
 
 # MCP startup-timeout injection (bounded drop-on-fail for all projects)
 from orchestrator.mcp_connect_limit import apply_mcp_startup_env
+
+if TYPE_CHECKING:
+    from shared.cgroup_placement import CgroupPlacement
+    from shared.sandbox.backends import ResolvedBackend
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +150,22 @@ def _estimate_cost(
     return price_tokens(entry, usage).cost_usd
 
 
+def _deny_uncalled_builtins(disallowed_tools: list[str] | None, backend: str) -> list[str]:
+    """*disallowed_tools* in order, then each uncalled built-in it lacks.
+
+    On the claude backend a list holding '*' is returned unchanged: there the
+    wildcard already denies every built-in (alone it empties the registry; with
+    an output schema ``shared.claude_argv.build_claude_argv`` renders
+    ``--tools ''``). No other backend reads '*' as a deny of each built-in (zcode
+    and mimo drop it as an inexpressible spec, codex reads it only as read-only
+    confinement), so there the six are appended to a '*' list too.
+    """
+    tools = list(disallowed_tools or ())
+    if backend == 'claude' and '*' in tools:
+        return tools
+    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
+
+
 async def invoke_agent(
     prompt: str,
     system_prompt: str,
@@ -172,6 +202,8 @@ async def invoke_agent(
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
+    placement: CgroupPlacement | None = None,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
@@ -219,12 +251,24 @@ async def invoke_agent(
     packaged default price table; see ``_estimate_cost``.
     The codex backend maps *allowed_tools* / *disallowed_tools* onto its
     sandbox (see ``codex_exec_argv``).
+    *codex_auth* (codex backend ONLY): ``CodexAuth.CHATGPT_LOGIN`` removes the
+    API-key variables from the child and refuses to spawn without the ChatGPT
+    login (``agents/codex_login.py``); the default ``ANY`` keeps them.
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
     *canon_root*, when set, is the canonical build path a sandboxed session
     sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
     launch ignores it.
+    *placement* (claude backend ONLY) puts the spawn in its own cgroup and
+    returns its reading on ``AgentResult.cgroup_resources``; the other
+    backends ignore it, so their rows' resource columns stay null.
+    Every backend that takes *disallowed_tools* (all but gemini, which is
+    never passed it) receives it with the uncalled built-ins
+    (``shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS``)
+    appended once here, so no caller has to list them; see
+    ``_deny_uncalled_builtins`` for the claude-only '*' passthrough.
     """
+    disallowed_tools = _deny_uncalled_builtins(disallowed_tools, backend)
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
@@ -251,6 +295,7 @@ async def invoke_agent(
             required_mcp_servers=required_mcp_servers,
             runner=runner,
             canon_root=canon_root,
+            placement=placement,
         )
     elif backend == 'codex':
         return await _invoke_codex(
@@ -263,6 +308,7 @@ async def invoke_agent(
             allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
             runner=runner,
             canon_root=canon_root,
+            codex_auth=codex_auth,
         )
     elif backend == 'gemini':
         return await _invoke_agy(
@@ -320,14 +366,23 @@ def _sandbox_wrap(
     sandbox_extras: list[str] | None,
     *,
     canon_root: str,
+    backend: ResolvedBackend | None = None,
 ) -> ArgvWrapper | None:
-    """The argv wrap a requested sandbox applies, or None when none is requested."""
+    """The argv wrap a requested sandbox applies, or None when none is requested.
+
+    A *backend* the caller already resolved is applied as given (see
+    ``sandbox_dispatch.wrap_command``); None resolves it at wrap time.
+    """
     if sandbox_modules is None:
         return None
     from orchestrator.agents.sandbox_dispatch import wrap_command
 
     def wrap(cmd: list[str]) -> list[str]:
-        return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root)
+        if backend is None:
+            return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root)
+        return wrap_command(
+            cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root, backend=backend,
+        )
     return wrap
 
 
@@ -346,9 +401,10 @@ def _sandbox_spawn(
     sandbox_extras: list[str] | None,
     *,
     canon_root: str,
+    backend: ResolvedBackend | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """The argv and env every backend spawns: a requested sandbox wraps *cmd* and turns rerere off."""
-    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root)
+    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root, backend=backend)
     return (wrap(cmd) if wrap is not None else cmd), _sandbox_env(env, sandbox_modules)
 
 
@@ -407,6 +463,7 @@ async def _invoke_claude_with_sandbox(
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner,
     canon_root: str = '',
+    placement: CgroupPlacement | None = None,
 ) -> AgentResult:
     """Invoke Claude Code CLI with optional bwrap sandboxing.
 
@@ -425,6 +482,7 @@ async def _invoke_claude_with_sandbox(
     # miss a dispatch site.  setdefault lets explicit caller values win.
     # claude_md_in_system_prompt: see shared/src/shared/claude_md_system_prompt.py.
     env_overrides = apply_bash_cwd_reset_env(apply_mcp_startup_env(env_overrides))
+    placement_kw = placement_kwargs(placement)
     if claude_md_in_system_prompt:
         system_prompt, env_overrides = await claude_md_dispatch(
             system_prompt, env_overrides, session_dir=cwd,
@@ -499,6 +557,7 @@ async def _invoke_claude_with_sandbox(
                         server_error_startup_grace_secs=server_error_startup_grace_secs,
                         required_mcp_servers=required_mcp_servers,
                     ),
+                    **placement_kw,
                 )
                 agent_result = parse_claude_output(
                     result,
@@ -536,6 +595,7 @@ async def _invoke_claude_with_sandbox(
         server_error_startup_grace_secs=server_error_startup_grace_secs,
         required_mcp_servers=required_mcp_servers,
         runner=runner,
+        **placement_kw,
     )
 
 
@@ -543,37 +603,54 @@ async def _invoke_claude_with_sandbox(
 # Codex backend
 # ---------------------------------------------------------------------------
 
-# codex-cli's auth env vars (0.167.0 binary: "provide an API key through a supported auth env var");
-# its ChatGPT login lives in ~/.codex and needs none.
-CODEX_CREDENTIAL_VARS = frozenset({'OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'})
-
 _CODEX_WRITE_TOOLS = frozenset({'Edit', 'Write'})
 
 
-def _codex_sandbox_mode(
+def _codex_cannot_write(
     allowed_tools: list[str] | None,
     disallowed_tools: list[str] | None,
-) -> str | None:
-    """`codex exec` offers no per-tool lever, only its sandbox axis, so a role's tool lists collapse onto it.
-
-    A role that cannot write runs 'read-only'; every other caller keeps the existing bypass (None).
-    """
+) -> bool:
+    """Whether a role's tool lists deny it every write: Edit/Write or '*' denied, or an allowlist naming neither."""
     allowed = set(allowed_tools or ())
     disallowed = set(disallowed_tools or ())
-    cannot_write = (
+    return (
         '*' in disallowed
         or bool(_CODEX_WRITE_TOOLS & disallowed)
         or (bool(allowed) and not _CODEX_WRITE_TOOLS & allowed)
     )
-    return 'read-only' if cannot_write else None
+
+
+class _CodexConfinement(NamedTuple):
+    sandbox_mode: str | None
+    """The ``-s`` value codex runs, or None for its bypass flag."""
+    read_only_cell: bool
+    """Whether the outer cell must make the child read-only."""
+
+
+def _codex_confinement(
+    allowed_tools: list[str] | None,
+    disallowed_tools: list[str] | None,
+    *,
+    outer_sandbox: ResolvedBackend,
+) -> _CodexConfinement:
+    """`codex exec` offers no per-tool lever, only its sandbox axis, so a role's tool lists collapse onto it.
+
+    Under an outer sandbox every role runs codex's bypass, because codex's own
+    sandbox cannot nest there, and a role that cannot write gets a read-only
+    cell instead (``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only
+    roles in a cell). Unwrapped, such a role runs 'read-only' and every other
+    one the bypass. Both the argv and the cell read this one decision.
+    """
+    cannot_write = _codex_cannot_write(allowed_tools, disallowed_tools)
+    if outer_sandbox != 'none':
+        return _CodexConfinement(sandbox_mode=None, read_only_cell=cannot_write)
+    return _CodexConfinement(sandbox_mode='read-only' if cannot_write else None, read_only_cell=False)
 
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
 
-# Claude Code built-ins with no codex counterpart, so a deny of one already holds on codex.
-_CODEX_ABSENT_BUILTINS = frozenset({
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-})
+# Every uncalled Claude built-in is one codex lacks, so invoke_agent's deny of it already holds on codex.
+_CODEX_ABSENT_BUILTINS = frozenset(UNCALLED_BUILTIN_TOOLS)
 
 
 def _codex_inexpressible_tool_specs(
@@ -600,9 +677,9 @@ def _codex_mcp_override_args(mcp_config: dict | None) -> list[str]:
     codex reads each server's ``command`` (the executable alone), an ``args``
     list and an optional ``env`` inline table, all JSON-encoded, which is valid
     TOML for strings, string arrays and quoted inline-table keys. Each server's
-    tools are pre-approved: ``-s read-only`` runs with approval policy
-    ``never``, which fails every unapproved MCP call, and the bypass flag
-    ignores the setting.
+    tools are pre-approved: an unwrapped read-only child (``-s read-only``)
+    runs with approval policy ``never``, which fails every unapproved MCP
+    call, and the bypass flag ignores the setting.
     """
     overrides: list[str] = []
     for name, cfg in (mcp_config or {}).get('mcpServers', {}).items():
@@ -626,11 +703,13 @@ def codex_exec_argv(
     mcp_config: dict | None = None,
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
+    outer_sandbox: ResolvedBackend = 'none',
 ) -> list[str]:
     """The ``codex exec`` argv for one invocation, before any sandbox wrap; it ends in ``-``, so the prompt goes on stdin.
 
-    The tool lists only pick the confinement (see ``_codex_sandbox_mode``), and
-    every spec that axis cannot honour is logged as dropped. MCP servers ride
+    The tool lists and *outer_sandbox*, the backend that will wrap this argv,
+    pick the confinement (see ``_codex_confinement``), and every spec that
+    axis cannot honour is logged as dropped. MCP servers ride
     as ``-c`` overrides (see ``_codex_mcp_override_args``), which raises
     ValueError for a server name codex cannot carry.
     """
@@ -641,7 +720,7 @@ def codex_exec_argv(
             'sandbox axis (no per-tool allowlist): %s',
             ', '.join(dropped_specs),
         )
-    sandbox_mode = _codex_sandbox_mode(allowed_tools, disallowed_tools)
+    sandbox_mode = _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer_sandbox).sandbox_mode
     confinement = (
         ['-s', sandbox_mode] if sandbox_mode
         else ['--dangerously-bypass-approvals-and-sandbox']
@@ -672,11 +751,16 @@ async def _invoke_codex(
     *,
     runner: CliRunner,
     canon_root: str = '',
+    codex_auth: CodexAuth = CodexAuth.ANY,
 ) -> AgentResult:
     """Invoke OpenAI Codex CLI.
 
-    The sandbox-bypass flag survives only for roles that legitimately write;
-    a role that cannot runs ``-s read-only`` (see ``codex_exec_argv``).
+    The backend is resolved once, and both the confinement and the wrap read
+    that one value. Under an OS sandbox every role runs codex's bypass, and a
+    role that cannot write gets a cell with no tree grant
+    (``codex_sandbox_env.py::codex_read_only_cell``); with no wrap, such a
+    role runs ``-s read-only``. Rationale:
+    ``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only roles in a cell.
 
     No instruction file (AGENTS.md) is ever written into the worktree —
     system_prompt and prompt are folded together and delivered entirely via
@@ -689,7 +773,15 @@ async def _invoke_codex(
     (git_ops.py:5320) — can ever pick it up. MCP servers likewise arrive as
     ``-c`` overrides (see ``codex_exec_argv``), so nothing at all is
     written into *cwd*. CODEX_HOME is deliberately left alone: a temp home
-    silently drops the ChatGPT login for OPENAI_API_KEY.
+    silently drops the ChatGPT login for OPENAI_API_KEY. A sandboxed run
+    relocates only codex's sqlite state and temp files, into the worktree's
+    ``.task`` dir, because those DBs live in the codex-home root that no
+    enumerated grant can cover (``plans/os-sandbox-codex-home-writer-audit.md``).
+
+    *codex_auth* picks the credential variables the child keeps
+    (``agents/codex_login.py``). Under ``CHATGPT_LOGIN`` the child keeps none,
+    and without the ChatGPT login in codex's home nothing is spawned: an
+    API-key login there would otherwise still bill the key.
 
     *max_turns* and *max_budget_usd* are accepted for dispatcher-signature
     uniformity/observability only: codex-cli (verified 0.143.0, full `codex
@@ -710,16 +802,37 @@ async def _invoke_codex(
         'the wall-clock watchdog (timeout_seconds=%r) is enforced',
         max_turns, max_budget_usd, timeout_seconds,
     )
+    if codex_auth is CodexAuth.CHATGPT_LOGIN and not chatgpt_login_present(os.environ):
+        return AgentResult(
+            success=False,
+            output=(
+                f'codex ChatGPT login absent at {codex_home(os.environ) / "auth.json"}; '
+                'an eval codex child runs on no other credential'
+            ),
+            subtype=CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT,
+            timed_out=False,
+        )
+    outer: ResolvedBackend = 'none'
+    if sandbox_modules is not None:
+        from orchestrator.agents.sandbox_dispatch import resolve_active_backend
+        outer = resolve_active_backend()
     cmd = codex_exec_argv(
         model, effort=effort, mcp_config=mcp_config,
-        allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
+        allowed_tools=allowed_tools, disallowed_tools=disallowed_tools, outer_sandbox=outer,
     )
     codex_input = f'{system_prompt}\n\n{prompt}'.encode()
 
+    cell_modules: list[str] | None
+    if _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer).read_only_cell:
+        cell_modules, cell_extras = codex_read_only_cell(sandbox_extras, cwd)
+    else:
+        cell_modules, cell_extras = sandbox_modules, sandbox_extras
     cmd, env = _sandbox_spawn(
-        cmd, agent_subprocess_env(os.environ, credentials=CODEX_CREDENTIAL_VARS),
-        cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
+        cmd, agent_subprocess_env(os.environ, credentials=codex_child_credentials(codex_auth)),
+        cwd, cell_modules, cell_extras, canon_root=canon_root, backend=outer,
     )
+    if sandbox_modules is not None:
+        env.update(codex_sandbox_env(cwd))
 
     result = await runner(
         cmd, cwd, env, backend='codex', model=model, timeout_seconds=timeout_seconds,
@@ -1400,21 +1513,22 @@ async def _invoke_zcode(
         system_prompt=system_prompt, model=model, endpoint=endpoint, mcp_config=mcp_config,
         operator_home=operator_home, worktree=cwd,
     ) as home:
-        cmd, env = _sandbox_spawn(
-            zcode_argv(prompt, home, disallowed_tools),
-            zcode_spawn_env(base_env, home),
-            cwd, sandbox_modules, [*(sandbox_extras or []), str(home.root)], canon_root=canon_root,
+        extras = [*(sandbox_extras or []), str(home.root)]
+        return await run_zcode_with_mcp(
+            home, zcode_argv(prompt, home, disallowed_tools), zcode_spawn_env(base_env, home),
+            mcp_config=mcp_config,
+            wrap=lambda argv, env: _sandbox_spawn(
+                argv, env, cwd, sandbox_modules, extras, canon_root=canon_root,
+            ),
+            run=lambda cmd, env, timeout: runner(
+                cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout,
+                transcript=None,
+            ),
+            cost_of=lambda uncached, output, cached: _estimate_cost(
+                model, uncached + cached, output, prices, cached_input_tokens=cached,
+            ),
+            timeout_seconds=timeout_seconds,
         )
-        result = await runner(
-            cmd, cwd, env, backend='zcode', model=model, timeout_seconds=timeout_seconds,
-            transcript=None,
-        )
-    return parse_zcode_output(
-        result,
-        cost_of=lambda uncached, output, cached: _estimate_cost(
-            model, uncached + cached, output, prices, cached_input_tokens=cached,
-        ),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1527,7 +1641,7 @@ async def _invoke_agy(
 
     with agy_run_home(
         system_prompt=system_prompt, mcp_config=mcp_config,
-        signin_token=agy_signin_token_path(base_env), operator_home=operator_home,
+        signin=agy_signin(base_env), operator_home=operator_home,
     ) as home:
         env = agy_spawn_env(base_env, home)
         extras = [*(sandbox_extras or []), str(home.root)]

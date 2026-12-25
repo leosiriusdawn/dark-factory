@@ -10,16 +10,21 @@ the lane's own stop killed is never observed (see :func:`run_pass`).
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
 from escalation.queue import EscalationQueue
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.git_tree_files import present_files
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook
 from orchestrator.offline_lane_confirm import (
     Confirmed,
     ConfirmTarget,
@@ -28,7 +33,12 @@ from orchestrator.offline_lane_confirm import (
     Unconfirmable,
     outcome_to_json,
 )
-from orchestrator.offline_lane_episode_state import PassEffect, PassObservation
+from orchestrator.offline_lane_episode_state import (
+    CommandRecord,
+    EpisodeStore,
+    PassEffect,
+    PassObservation,
+)
 from orchestrator.offline_lane_filing import EvidenceNote
 from orchestrator.offline_lane_records import (
     LEGACY_INFRA_COMMAND,
@@ -58,6 +68,7 @@ from orchestrator.verify_cache.registry import Registry, registry_db_path
 
 if TYPE_CHECKING:
     from orchestrator.config import LaneCommand, OrchestratorConfig
+    from orchestrator.merge_lane.known_red import KnownRedBook
 
 logger = logging.getLogger(__name__)
 
@@ -69,15 +80,38 @@ ConfirmOutcome = Confirmed | Unconfirmable
 ConfirmSeam = Callable[[ConfirmTarget, RunRecord | None, ConfirmRunner], Awaitable[ConfirmOutcome]]
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _lane_record_reader(project_root: Path) -> Callable[[str], CommandRecord]:
+    """Each call reads a fresh EpisodeStore, whose map caches what it read at construction."""
+
+    def read(command: str) -> CommandRecord:
+        return EpisodeStore(project_root, clock=_utc_now).load(command)
+
+    return read
+
+
 def lane_pass_outcome_hooks(
-    config: OrchestratorConfig, escalation_queue: EscalationQueue | None,
+    config: OrchestratorConfig, escalation_queue: EscalationQueue | None, book: KnownRedBook | None = None,
 ) -> tuple[PassOutcomeHook, ...]:
     """The production section 5.7 hooks, each asked once per red pass that reached an outcome:
     the verify-cache audit's red handler, over the project's cache registry, filing on the
-    project's on-disk escalation queue when no queue is wired."""
+    project's on-disk escalation queue when no queue is wired; then, given the known-red *book*,
+    the hook that arms it from a confirmed audit red."""
     project_root = Path(config.project_root)
     queue = escalation_queue if escalation_queue is not None else EscalationQueue(escalation_queue_dir(project_root))
-    return (VerifyCacheAuditHook(Registry(registry_db_path(project_root)), queue),)
+    verify_cache = VerifyCacheAuditHook(Registry(registry_db_path(project_root)), queue)
+    if book is None:
+        return (verify_cache,)
+    known_red = KnownRedAuditHook(
+        book,
+        settings=lambda: config.merge_known_red,
+        lane_record=_lane_record_reader(project_root),
+        present=functools.partial(present_files, project_root),
+    )
+    return (verify_cache, known_red)
 
 
 class PassObserver(Protocol):
@@ -145,13 +179,30 @@ def _green(returncode: int, record: RunRecord | None) -> bool:
     return returncode == 0 and (record is None or record.ended_by == EndedBy.EXIT)
 
 
+def _gave_no_verdict(target: LaneLeg, returncode: int, record: RunRecord | None) -> bool:
+    """A generic command's detection exited ``NO_VERDICT_EXIT_STATUS`` on its own and shows no sign of a test run.
+
+    A named failure, a per-test outcome or a cut-off run keeps it an ordinary red, so the status
+    can never hide one.  An injected seam that wrote no record is judged by its exit code, as in :func:`_green`.
+    """
+    if target.lane_command is None or returncode != NO_VERDICT_EXIT_STATUS:
+        return False
+    return record is None or (record.ended_by == EndedBy.EXIT and not record.failures and record.outcomes is None)
+
+
 def _log_sub_run(
     target: LaneLeg, head: str, returncode: int, record: RunRecord | None, duration: float,
 ) -> None:
     ended_by = classify_exit(returncode) if record is None else record.ended_by
+    if _green(returncode, record):
+        status = 'PASS'
+    elif _gave_no_verdict(target, returncode, record):
+        status = 'NO_VERDICT'
+    else:
+        status = 'FAIL'
     logger.info(
         'offline-lane: %s sub-run head=%s status=%s ended_by=%s duration=%.1fs',
-        target.label, head[:12], 'PASS' if _green(returncode, record) else 'FAIL', ended_by, duration,
+        target.label, head[:12], status, ended_by, duration,
     )
 
 
@@ -215,6 +266,8 @@ async def run_pass(
     confirm answers ``Unconfirmable(NO_DETECT_RECORD)``.  A detect, outage probe or confirm
     ended by a signal while *stopping* holds is the lane's own stop killing it (PRD
     ``plans/offline-lane-red-path-prd.md`` D4, section 14 item 25), so the pass has no effect.
+    A generic detection that gave no verdict (:func:`_gave_no_verdict`) skips the probe, the confirm and
+    the hooks and is observed with no outcome, so it shows nothing for any held episode (PRD D5).
     The confirm sub-run is bounded by *run_bound*, read when it launches, and its window pressure read by *meter*;
     it starts through the launcher *launcher_for* resolves for *worktree*.
     """
@@ -230,7 +283,7 @@ async def run_pass(
     outcome: PassOutcome | None = None
     probe: ProbeResult | None = None
     notes: tuple[EvidenceNote, ...] = ()
-    if not green:
+    if not green and not _gave_no_verdict(target, returncode, detect_record):
         probe = await _probed(target, worktree, store, lane_pass, probe_runner)
         if _probe_killed_by_the_stop(probe, stopping):
             _log_killed_by_the_stop(target, lane_pass, 'outage probe', probe.returncode)

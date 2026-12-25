@@ -101,6 +101,7 @@ class _PassStamp:
             psi_cpu_some10=self.psi_cpu_some10,
             unconfirmable_reason=reason,
             evidence=self.evidence(nodes),
+            command=self.observation.command,
         )
 
 

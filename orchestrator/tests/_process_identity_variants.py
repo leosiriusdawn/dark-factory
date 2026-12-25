@@ -2,7 +2,7 @@
 
 Every variant names ``os.getpid()``, so a pid-only liveness check reads each
 one as alive; ``IdentityVariant.judged_dead`` says which ones
-``shared/src/shared/session_liveness.py::judge`` reads as DEAD regardless.
+``shared/src/shared/session/liveness.py::judge`` reads as DEAD regardless.
 """
 
 from __future__ import annotations

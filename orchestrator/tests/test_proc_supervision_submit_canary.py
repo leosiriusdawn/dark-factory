@@ -7,7 +7,10 @@ this interpreter, and the restart is scheduled regardless.
 Failures are simulated only through ``sys.modules`` (restored by monkeypatch),
 never by patching the probe, so these cells hold for any probe that really
 imports the module. The real chain they break is
-``escalation.submit`` -> ``escalation.queue`` -> ``shared.timestamps``.
+``escalation.submit`` -> ``escalation.filing`` -> ``escalation.queue`` ->
+``shared.timestamps``: every module on it is evicted from ``sys.modules`` so
+the import really walks it (a cached ``escalation.filing`` would satisfy
+``escalation.submit`` without re-reading ``escalation.queue``).
 """
 
 from __future__ import annotations
@@ -47,12 +50,18 @@ _EXPLODING_TIMESTAMPS: dict[str, type[BaseException]] = {
 }
 
 
+#: The first-party modules ``escalation.submit`` reaches ``shared.timestamps`` through.
+_SUBMIT_IMPORT_CHAIN: tuple[str, ...] = (
+    'escalation.submit', 'escalation.filing', 'escalation.queue',
+)
+
+
 def _break_submit_import(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
     if how == 'submit_absent':
         monkeypatch.setitem(sys.modules, 'escalation.submit', None)
         return
-    monkeypatch.delitem(sys.modules, 'escalation.submit', raising=False)
-    monkeypatch.delitem(sys.modules, 'escalation.queue', raising=False)
+    for module_name in _SUBMIT_IMPORT_CHAIN:
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
     if how == 'transitive_import_error':
         monkeypatch.setitem(sys.modules, 'shared.timestamps', None)
     elif how in _EXPLODING_TIMESTAMPS:

@@ -1089,7 +1089,7 @@ class TestRecoverPendingMergesRegistryDedup:
         the winner and the loser are absorbed by the ACTUAL in-flight
         primary — they appear in its entry's absorbed_request_ids, which its
         merge_finalized row publishes — not by the winner, matching
-        ``coalesce_or_enqueue_merge_request`` (a durable poll on any coalesced id
+        ``dedupe_merge_request`` (a durable poll on any coalesced id
         must resolve to the real primary outcome)."""
         config = _real_config(tmp_path)
         wt = tmp_path / 'wt'

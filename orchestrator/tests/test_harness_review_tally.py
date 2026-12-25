@@ -2,11 +2,14 @@
 
 The two harness review call sites are invoked directly on a bare ``Harness``:
 ``Harness.run()`` is never driven in this suite, and per-tick methods are
-exercised by calling them (see test_harness_service_restart.py).
+exercised by calling them (see test_harness_service_restart.py). A focused
+review starts from a merge landing, so it is reached through
+``_note_merge_all``, the merge worker's ``on_merge_landed`` callback.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import cast
@@ -17,16 +20,26 @@ from _review_reports import review_report
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
+from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
 
 
 def _harness_with_review(tmp_path: Path, review: ReviewReport) -> Harness:
     harness = Harness(OrchestratorConfig(project_root=tmp_path))
+    harness.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))
     stand_in = MagicMock(spec_set=ReviewCheckpoint)
+    stand_in.due_review.return_value = ReviewMode.FOCUSED
     stand_in.run_focused = AsyncMock(return_value=review)
     stand_in.run_full = AsyncMock(return_value=review)
     harness.review_checkpoint = cast(ReviewCheckpoint, stand_in)
     return harness
+
+
+async def _land_a_merge_that_makes_a_focused_review_due(harness: Harness) -> None:
+    await harness._note_merge_all('1', 'base-sha', 'head-sha')
+    reviews = [task for task in asyncio.all_tasks() if task.get_name() == 'review-checkpoint']
+    assert len(reviews) == 1
+    await reviews[0]
 
 
 def _assert_skip_warned(caplog: pytest.LogCaptureFixture, review_id: str) -> None:
@@ -48,7 +61,7 @@ class TestReviewCallSitesRecordOutcome:
         )
         caplog.set_level(logging.WARNING, logger='orchestrator.harness')
 
-        await harness._run_review_checkpoint()
+        await _land_a_merge_that_makes_a_focused_review_due(harness)
 
         assert harness.report.review_checkpoints == 0
         assert harness.report.review_checkpoints_skipped == 1
@@ -71,6 +84,6 @@ class TestReviewCallSitesRecordOutcome:
     async def test_focused_checkpoint_that_ran_is_counted(self, tmp_path: Path) -> None:
         harness = _harness_with_review(tmp_path, review_report(ReviewOutcome.RAN))
 
-        await harness._run_review_checkpoint()
+        await _land_a_merge_that_makes_a_focused_review_due(harness)
 
         assert harness.report.review_checkpoints == 1

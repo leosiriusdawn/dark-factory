@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from shared.cancel_dispositions import CANCEL_CHILDREN_SKILL, CancelChildrenRefusalCode
 
+from escalation.action_effects import DISMISSING_ACTIONS
 from escalation.categories import EscalationCategory
 from escalation.grant_delivery import GrantDelivery
 from escalation.level_forbidden_audit import LEVEL_FORBIDDEN_CODE
@@ -30,13 +31,14 @@ from escalation.models import (
     AGENT_FILABLE_LEVELS,
     BORN_AT_L2_SEVERITIES,
     HARNESS_SENTINEL_ROLE_PREFIXES,
+    INVALID_DUPLICATE_OF_CODE,
     KNOWN_SEVERITIES,
     NOTE_TO_FILE_CLASS,
     RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
 )
-from escalation.policy_gate import RESIDUE_CLOSE_REFUSED_CODE
+from escalation.policy_gate import MERGE_HALT_CLOSE_REFUSED_CODE, RESIDUE_CLOSE_REFUSED_CODE
 
 # The abandon pre-flight's refusals that resolve_issue can return.
 _ABANDON_PREFLIGHT_CODES = (
@@ -55,7 +57,7 @@ Args:
 - resolution: your text. It reaches the agent only on an L0 resume; otherwise it is stored for audit.
 - action (default 'resume'):
   - resume: the task continues from its pause point.
-  - restart: the task is re-pended; its branch, worktree and plan are reused. recut=True (restart only) instead re-cuts it fresh from main with a fresh architect plan; the old branch and worktree are set aside, nothing is deleted. Recut when the plan or branch itself is in question; a plain restart keeps committed branch work.
+  - restart: the task is re-pended, reusing its branch and worktree; a plan confirmed before this ruling goes back to the architect with it. replan=True (restart only) plans fresh and keeps the branch; the old plan is archived as reference. recut=True (restart only) re-cuts fresh from main; the old branch and worktree are set aside, nothing deleted. Recut when the branch itself is in question.
   - park: the record stays open at L2 and the task is blocked, with no re-dispatch. Refused on an info record (park_on_info): follow its hint.
   - abandon: the record is dismissed and the task cancelled. Decide its live children with children and superseded_by, in set_task_status's cancel shape (recipe: the {CANCEL_CHILDREN_SKILL} skill).
   - close_only: the record is dismissed, with no task effect.
@@ -63,19 +65,24 @@ Args:
 - resolution_class: one of {', '.join(sorted(RESOLUTION_CLASSES))}. A level-2 close needs one unless the resolver has a default ({RESOLUTION_CLASS_REQUIRED_CODE}). {NOTE_TO_FILE_CLASS} goes on a note_to_file record and nothing else, and a note_to_file record takes no other class.
 - granted_files: resume only. File-level, project-relative paths that widen the task's scope.
 - acknowledge_declared_pins: see declared_pin_refused.
+- duplicate_of: {' or '.join(DISMISSING_ACTIONS)} only; the exact id of the record this one duplicates (any status, not itself). Stored on the dismissed record; members do not inherit it.
 - escalate_model: resume or restart only; the next dispatch runs one model rung stronger.
 - ruled_by_human: assert True only when a human ruled on this record and resolution cites that ruling.
-- project_root: optional; when given it must name the project root this store serves, else an error and nothing changes.
+- project_root: optional; if given it must name this store's project root, else it is refused.
+- cited_task_id: optional audit note naming the task your resolution cites; it is logged and authorises nothing. A stale_task_scoped auto-close is decided by the task store's read of the record's own task (and its pending members' tasks).
 - terminate: removed. Passing it is refused; name the action instead.
 
 Refusals. Each changes nothing; fix the call and resend:
 - illegal_transition: action is not one of the five above.
 - recut_requires_restart: recut=True needs action='restart'.
+- replan_requires_restart: replan=True needs action='restart'.
+- {INVALID_DUPLICATE_OF_CODE}: duplicate_of on another action, or not the exact id of another record.
 - invalid_resolution_class: the class is not listed, or conflicts with the record's note_to_file flag.
 - {', '.join(_ABANDON_PREFLIGHT_CODES)}: the abandon pre-flight; the payload names the children to fix.
 - bad_capability_header, {LEVEL_FORBIDDEN_CODE}, claimed_by_executor, ruled_by_human_forbidden, policy_state_unreadable: identity gates. The policy executor must hold a fresh claim_policy_class claim and pass resolution_class; the refusal names what is missing.
 - declared_pin_refused: something outside this store relies on the record, or a cluster member, staying open. First read what each declared_pins entry's declared_by names. To spend the pins, resend with acknowledge_declared_pins naming every listed id; a partial list still refuses.
 - {RESIDUE_CLOSE_REFUSED_CODE}: only a human disposes a residue record; leave it pending.
+- {MERGE_HALT_CLOSE_REFUSED_CODE}: resolving a merge-halt record unhalts the merge queue; only a human rules that, so leave it pending.
 - {RESOLUTION_CLASS_REQUIRED_CODE}: pass resolution_class.
 
 Reply keys to read:
@@ -147,17 +154,19 @@ _AGENT_FILING_CATEGORIES = (
 # common arguments. It ends inside the Args list, so each tool continues that
 # list with its own arguments.
 _FILING_CONTRACT = f"""\
-State observations as fact. In summary, detail and each evidence observation record only what you measured; put any cause on its own line prefixed 'Hypothesis:'. Never recommend a destructive intervention (a ref move, a rewind) on a single observation: re-run or re-measure first.
+State observations as fact. In summary, detail and each evidence observation record only what you measured; put any cause in hypothesis. Never recommend a destructive intervention (a ref move, a rewind) on a single observation: re-run or re-measure first.
 
 Args:
 - task_id: the task the filing is about. agent_role: your role.
 - category: {', '.join(_AGENT_FILING_CATEGORIES)}. Any registered escalation category is accepted; an unregistered one is refused, naming the closest.
 - summary: one line. detail: the full context. suggested_action: what you propose (optional).
 - worktree, workflow_state: your worktree path and the workflow's state (optional).
-- evidence: optional raw observations, each {{observation, measured_at, ref}}: a HEAD sha, a rerun result, a raw exit code. Stored verbatim.
+- evidence: optional raw observations, each {{observation, measured_at, ref}}: a HEAD sha, a rerun result, a raw exit code. A malformed entry is refused.
+- hypothesis: your causal diagnosis, kept apart from the observations (optional).
+- failure_signature: a stable id for this failure (optional); same-signature filings fold where the category folds.
 - terminal_state_is_the_bug: True when the filing stands although its task is already terminal; it then skips the auto-resolve that closes such a filing.
 - project_root: optional; when given it must name the project root this store serves, else an error and nothing is filed.
-- severity: one of {', '.join(sorted(KNOWN_SEVERITIES))}; an unknown value is refused. {' and '.join(sorted(BORN_AT_L2_SEVERITIES))} go straight to a human at L2 and are reserved for harness sentinels (agent_role starting with {' or '.join(HARNESS_SENTINEL_ROLE_PREFIXES)}): any other role's filing at either is downgraded to 'blocking'.
+- severity: one of {', '.join(sorted(KNOWN_SEVERITIES))}; an unknown value is refused. {' and '.join(sorted(BORN_AT_L2_SEVERITIES))} go straight to a human at L2 and are reserved for harness sentinels (agent_role starting with {' or '.join(HARNESS_SENTINEL_ROLE_PREFIXES)}): any other role's filing at either is downgraded to 'blocking', the request kept as original_severity.
 """
 
 ESCALATE_BLOCKER_DESCRIPTION = f"""\

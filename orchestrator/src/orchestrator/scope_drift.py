@@ -21,7 +21,7 @@ from typing import Any
 
 from shared.locking import is_file_path
 
-from orchestrator.module_charter import derive_modules
+from orchestrator.module_charter import contested_paths
 from orchestrator.pin_reservation import Blocker
 
 
@@ -249,31 +249,20 @@ def build_scope_drift_report(
     """Split *requested* into acquired paths and contested ``(path, holder)`` pairs.
 
     A path is contested when its lock key matches a blocker's module; the
-    holder recorded is the lowest blocker in :class:`Blocker` order. Every
+    holder recorded is the lowest blocker in :class:`Blocker` order, by
+    ``orchestrator/src/orchestrator/module_charter.py::contested_paths``. Every
     other path, including one that derives no lock key, counts as acquired.
     """
-    holder_by_module: dict[str, str] = {}
-    for blocker in sorted(contested):
-        holder_by_module.setdefault(blocker.module, blocker.owner)
     paths = tuple(requested)
-    acquired: list[str] = []
-    contested_paths: list[tuple[str, str]] = []
-    for path in paths:
-        holders = [
-            holder_by_module[key]
-            for key in derive_modules([path], lock_depth, task_id=task_id)
-            if key in holder_by_module
-        ]
-        if holders:
-            contested_paths.append((path, holders[0]))
-        else:
-            acquired.append(path)
+    contested_pairs = contested_paths(paths, contested, lock_depth, task_id=task_id)
+    contested_by_path = dict(contested_pairs)
+    acquired = tuple(path for path in paths if path not in contested_by_path)
     return ScopeDriftReport(
-        reason=ScopeDriftReason.for_implement(contested=bool(contested_paths)),
+        reason=ScopeDriftReason.for_implement(contested=bool(contested_pairs)),
         boundary=boundary,
         role=role,
         iteration=iteration,
         requested=paths,
-        acquired=tuple(acquired),
-        contested=tuple(contested_paths),
+        acquired=acquired,
+        contested=contested_pairs,
     )

@@ -13892,6 +13892,861 @@
           "canonical": 1
         }
       }
+    },
+    {
+      "stamp": "2026-12-20T05:02:21+00:00",
+      "canonical_uniqueness_enforced": true,
+      "registry_error": null,
+      "projects": {
+        "dark_factory": {
+          "records": 44979,
+          "topic_present": 4330,
+          "topic_coverage_pct": 9.6267,
+          "distinct_topics": 2349,
+          "topics_with_one_canonical": 87,
+          "topics_with_zero_canonical": 2262,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 87,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 2258,
+          "slug_non_conforming": 91,
+          "canonical_slug_conforming": 87,
+          "canonical_slug_non_conforming": 0,
+          "registry_topics_total": 11,
+          "registry_topics_with_exactly_one_canonical": 2,
+          "registry_topics_with_zero_canonical": 9,
+          "registry_topics_with_multiple_canonical": 0
+        },
+        "reify": {
+          "records": 45012,
+          "topic_present": 2687,
+          "topic_coverage_pct": 5.9695,
+          "distinct_topics": 1620,
+          "topics_with_one_canonical": 122,
+          "topics_with_zero_canonical": 1498,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 122,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 1554,
+          "slug_non_conforming": 66,
+          "canonical_slug_conforming": 120,
+          "canonical_slug_non_conforming": 2,
+          "registry_topics_total": 20,
+          "registry_topics_with_exactly_one_canonical": 18,
+          "registry_topics_with_zero_canonical": 2,
+          "registry_topics_with_multiple_canonical": 0
+        }
+      },
+      "registry_topics": {
+        "dark_factory::architect-report-task-already-done-main-reachability": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::escalation-store-ambiguity": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::eval-worktree-plan-tools-missing": {
+          "records": 1,
+          "canonical": 1
+        },
+        "dark_factory::eval-worktree-venv-shadowing": {
+          "records": 2,
+          "canonical": 0
+        },
+        "dark_factory::git-conventions": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::memory-hygiene": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::patch_import_site_testing": {
+          "records": 6,
+          "canonical": 0
+        },
+        "dark_factory::prd-gates": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::pytest-xdist-serial-override": {
+          "records": 26,
+          "canonical": 1
+        },
+        "dark_factory::pytest_importlib_relative_import_gotcha": {
+          "records": 4,
+          "canonical": 0
+        },
+        "dark_factory::reconciliation_cost_model": {
+          "records": 7,
+          "canonical": 0
+        },
+        "reify::architect-plan-files-write-set": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::background-task-reaping-and-wake-mechanisms": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::boolean-operand-consumption-edges": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-fmt-no-gate": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-rerun-if-changed-warm-lane-mtime": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::compiled-module-functions-user-source-only": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::docs-prd-landing": {
+          "records": 2,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-decision-rule": {
+          "records": 30,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-move-gotchas": {
+          "records": 4,
+          "canonical": 0
+        },
+        "reify::inv-geo-1-mesh-contract-mock": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::nextest-less-host-simulation": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::pkill-pgrep-self-match": {
+          "records": 10,
+          "canonical": 1
+        },
+        "reify::recon-project-root-misroute-retired": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-audit-ptodo-from-worktree": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-driving": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-gotchas": {
+          "records": 1,
+          "canonical": 0
+        },
+        "reify::reify-debug-mcp-tool-addition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::task-5422-fabrication-episode-disposition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::tracing-interest-cache-poisoning": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::warm-lane-plan-json-loss-reconstruction": {
+          "records": 1,
+          "canonical": 1
+        }
+      }
+    },
+    {
+      "stamp": "2026-12-21T05:03:31+00:00",
+      "canonical_uniqueness_enforced": true,
+      "registry_error": null,
+      "projects": {
+        "dark_factory": {
+          "records": 45245,
+          "topic_present": 4347,
+          "topic_coverage_pct": 9.6077,
+          "distinct_topics": 2357,
+          "topics_with_one_canonical": 87,
+          "topics_with_zero_canonical": 2270,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 87,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 2266,
+          "slug_non_conforming": 91,
+          "canonical_slug_conforming": 87,
+          "canonical_slug_non_conforming": 0,
+          "registry_topics_total": 11,
+          "registry_topics_with_exactly_one_canonical": 2,
+          "registry_topics_with_zero_canonical": 9,
+          "registry_topics_with_multiple_canonical": 0
+        },
+        "reify": {
+          "records": 45136,
+          "topic_present": 2710,
+          "topic_coverage_pct": 6.0041,
+          "distinct_topics": 1633,
+          "topics_with_one_canonical": 122,
+          "topics_with_zero_canonical": 1511,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 122,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 1567,
+          "slug_non_conforming": 66,
+          "canonical_slug_conforming": 120,
+          "canonical_slug_non_conforming": 2,
+          "registry_topics_total": 20,
+          "registry_topics_with_exactly_one_canonical": 18,
+          "registry_topics_with_zero_canonical": 2,
+          "registry_topics_with_multiple_canonical": 0
+        }
+      },
+      "registry_topics": {
+        "dark_factory::architect-report-task-already-done-main-reachability": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::escalation-store-ambiguity": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::eval-worktree-plan-tools-missing": {
+          "records": 1,
+          "canonical": 1
+        },
+        "dark_factory::eval-worktree-venv-shadowing": {
+          "records": 2,
+          "canonical": 0
+        },
+        "dark_factory::git-conventions": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::memory-hygiene": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::patch_import_site_testing": {
+          "records": 6,
+          "canonical": 0
+        },
+        "dark_factory::prd-gates": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::pytest-xdist-serial-override": {
+          "records": 26,
+          "canonical": 1
+        },
+        "dark_factory::pytest_importlib_relative_import_gotcha": {
+          "records": 4,
+          "canonical": 0
+        },
+        "dark_factory::reconciliation_cost_model": {
+          "records": 7,
+          "canonical": 0
+        },
+        "reify::architect-plan-files-write-set": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::background-task-reaping-and-wake-mechanisms": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::boolean-operand-consumption-edges": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-fmt-no-gate": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-rerun-if-changed-warm-lane-mtime": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::compiled-module-functions-user-source-only": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::docs-prd-landing": {
+          "records": 2,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-decision-rule": {
+          "records": 30,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-move-gotchas": {
+          "records": 4,
+          "canonical": 0
+        },
+        "reify::inv-geo-1-mesh-contract-mock": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::nextest-less-host-simulation": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::pkill-pgrep-self-match": {
+          "records": 10,
+          "canonical": 1
+        },
+        "reify::recon-project-root-misroute-retired": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-audit-ptodo-from-worktree": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-driving": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-gotchas": {
+          "records": 1,
+          "canonical": 0
+        },
+        "reify::reify-debug-mcp-tool-addition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::task-5422-fabrication-episode-disposition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::tracing-interest-cache-poisoning": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::warm-lane-plan-json-loss-reconstruction": {
+          "records": 1,
+          "canonical": 1
+        }
+      }
+    },
+    {
+      "stamp": "2026-12-22T05:00:50+00:00",
+      "canonical_uniqueness_enforced": true,
+      "registry_error": null,
+      "projects": {
+        "dark_factory": {
+          "records": 45394,
+          "topic_present": 4366,
+          "topic_coverage_pct": 9.618,
+          "distinct_topics": 2363,
+          "topics_with_one_canonical": 87,
+          "topics_with_zero_canonical": 2276,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 87,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 2272,
+          "slug_non_conforming": 91,
+          "canonical_slug_conforming": 87,
+          "canonical_slug_non_conforming": 0,
+          "registry_topics_total": 11,
+          "registry_topics_with_exactly_one_canonical": 2,
+          "registry_topics_with_zero_canonical": 9,
+          "registry_topics_with_multiple_canonical": 0
+        },
+        "reify": {
+          "records": 45190,
+          "topic_present": 2713,
+          "topic_coverage_pct": 6.0035,
+          "distinct_topics": 1635,
+          "topics_with_one_canonical": 122,
+          "topics_with_zero_canonical": 1513,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 122,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 1569,
+          "slug_non_conforming": 66,
+          "canonical_slug_conforming": 120,
+          "canonical_slug_non_conforming": 2,
+          "registry_topics_total": 20,
+          "registry_topics_with_exactly_one_canonical": 18,
+          "registry_topics_with_zero_canonical": 2,
+          "registry_topics_with_multiple_canonical": 0
+        }
+      },
+      "registry_topics": {
+        "dark_factory::architect-report-task-already-done-main-reachability": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::escalation-store-ambiguity": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::eval-worktree-plan-tools-missing": {
+          "records": 1,
+          "canonical": 1
+        },
+        "dark_factory::eval-worktree-venv-shadowing": {
+          "records": 2,
+          "canonical": 0
+        },
+        "dark_factory::git-conventions": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::memory-hygiene": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::patch_import_site_testing": {
+          "records": 6,
+          "canonical": 0
+        },
+        "dark_factory::prd-gates": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::pytest-xdist-serial-override": {
+          "records": 26,
+          "canonical": 1
+        },
+        "dark_factory::pytest_importlib_relative_import_gotcha": {
+          "records": 4,
+          "canonical": 0
+        },
+        "dark_factory::reconciliation_cost_model": {
+          "records": 7,
+          "canonical": 0
+        },
+        "reify::architect-plan-files-write-set": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::background-task-reaping-and-wake-mechanisms": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::boolean-operand-consumption-edges": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-fmt-no-gate": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-rerun-if-changed-warm-lane-mtime": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::compiled-module-functions-user-source-only": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::docs-prd-landing": {
+          "records": 2,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-decision-rule": {
+          "records": 30,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-move-gotchas": {
+          "records": 4,
+          "canonical": 0
+        },
+        "reify::inv-geo-1-mesh-contract-mock": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::nextest-less-host-simulation": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::pkill-pgrep-self-match": {
+          "records": 10,
+          "canonical": 1
+        },
+        "reify::recon-project-root-misroute-retired": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-audit-ptodo-from-worktree": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-driving": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-gotchas": {
+          "records": 1,
+          "canonical": 0
+        },
+        "reify::reify-debug-mcp-tool-addition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::task-5422-fabrication-episode-disposition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::tracing-interest-cache-poisoning": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::warm-lane-plan-json-loss-reconstruction": {
+          "records": 1,
+          "canonical": 1
+        }
+      }
+    },
+    {
+      "stamp": "2026-12-23T05:01:34+00:00",
+      "canonical_uniqueness_enforced": true,
+      "registry_error": null,
+      "projects": {
+        "dark_factory": {
+          "records": 45616,
+          "topic_present": 4383,
+          "topic_coverage_pct": 9.6085,
+          "distinct_topics": 2370,
+          "topics_with_one_canonical": 87,
+          "topics_with_zero_canonical": 2283,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 87,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 2279,
+          "slug_non_conforming": 91,
+          "canonical_slug_conforming": 87,
+          "canonical_slug_non_conforming": 0,
+          "registry_topics_total": 11,
+          "registry_topics_with_exactly_one_canonical": 2,
+          "registry_topics_with_zero_canonical": 9,
+          "registry_topics_with_multiple_canonical": 0
+        },
+        "reify": {
+          "records": 45239,
+          "topic_present": 2719,
+          "topic_coverage_pct": 6.0103,
+          "distinct_topics": 1640,
+          "topics_with_one_canonical": 122,
+          "topics_with_zero_canonical": 1518,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 122,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 1574,
+          "slug_non_conforming": 66,
+          "canonical_slug_conforming": 120,
+          "canonical_slug_non_conforming": 2,
+          "registry_topics_total": 20,
+          "registry_topics_with_exactly_one_canonical": 18,
+          "registry_topics_with_zero_canonical": 2,
+          "registry_topics_with_multiple_canonical": 0
+        }
+      },
+      "registry_topics": {
+        "dark_factory::architect-report-task-already-done-main-reachability": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::escalation-store-ambiguity": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::eval-worktree-plan-tools-missing": {
+          "records": 1,
+          "canonical": 1
+        },
+        "dark_factory::eval-worktree-venv-shadowing": {
+          "records": 2,
+          "canonical": 0
+        },
+        "dark_factory::git-conventions": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::memory-hygiene": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::patch_import_site_testing": {
+          "records": 6,
+          "canonical": 0
+        },
+        "dark_factory::prd-gates": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::pytest-xdist-serial-override": {
+          "records": 26,
+          "canonical": 1
+        },
+        "dark_factory::pytest_importlib_relative_import_gotcha": {
+          "records": 4,
+          "canonical": 0
+        },
+        "dark_factory::reconciliation_cost_model": {
+          "records": 7,
+          "canonical": 0
+        },
+        "reify::architect-plan-files-write-set": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::background-task-reaping-and-wake-mechanisms": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::boolean-operand-consumption-edges": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-fmt-no-gate": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-rerun-if-changed-warm-lane-mtime": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::compiled-module-functions-user-source-only": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::docs-prd-landing": {
+          "records": 2,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-decision-rule": {
+          "records": 30,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-move-gotchas": {
+          "records": 4,
+          "canonical": 0
+        },
+        "reify::inv-geo-1-mesh-contract-mock": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::nextest-less-host-simulation": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::pkill-pgrep-self-match": {
+          "records": 10,
+          "canonical": 1
+        },
+        "reify::recon-project-root-misroute-retired": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-audit-ptodo-from-worktree": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-driving": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-gotchas": {
+          "records": 1,
+          "canonical": 0
+        },
+        "reify::reify-debug-mcp-tool-addition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::task-5422-fabrication-episode-disposition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::tracing-interest-cache-poisoning": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::warm-lane-plan-json-loss-reconstruction": {
+          "records": 1,
+          "canonical": 1
+        }
+      }
+    },
+    {
+      "stamp": "2026-12-24T05:02:09+00:00",
+      "canonical_uniqueness_enforced": true,
+      "registry_error": null,
+      "projects": {
+        "dark_factory": {
+          "records": 45936,
+          "topic_present": 4425,
+          "topic_coverage_pct": 9.633,
+          "distinct_topics": 2379,
+          "topics_with_one_canonical": 87,
+          "topics_with_zero_canonical": 2292,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 87,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 2288,
+          "slug_non_conforming": 91,
+          "canonical_slug_conforming": 87,
+          "canonical_slug_non_conforming": 0,
+          "registry_topics_total": 11,
+          "registry_topics_with_exactly_one_canonical": 2,
+          "registry_topics_with_zero_canonical": 9,
+          "registry_topics_with_multiple_canonical": 0
+        },
+        "reify": {
+          "records": 45349,
+          "topic_present": 2732,
+          "topic_coverage_pct": 6.0244,
+          "distinct_topics": 1651,
+          "topics_with_one_canonical": 122,
+          "topics_with_zero_canonical": 1529,
+          "topics_with_multiple_canonical": 0,
+          "canonical_true": 122,
+          "canonical_true_without_topic": 0,
+          "slug_conforming": 1585,
+          "slug_non_conforming": 66,
+          "canonical_slug_conforming": 120,
+          "canonical_slug_non_conforming": 2,
+          "registry_topics_total": 20,
+          "registry_topics_with_exactly_one_canonical": 18,
+          "registry_topics_with_zero_canonical": 2,
+          "registry_topics_with_multiple_canonical": 0
+        }
+      },
+      "registry_topics": {
+        "dark_factory::architect-report-task-already-done-main-reachability": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::escalation-store-ambiguity": {
+          "records": 8,
+          "canonical": 0
+        },
+        "dark_factory::eval-worktree-plan-tools-missing": {
+          "records": 1,
+          "canonical": 1
+        },
+        "dark_factory::eval-worktree-venv-shadowing": {
+          "records": 2,
+          "canonical": 0
+        },
+        "dark_factory::git-conventions": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::memory-hygiene": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::patch_import_site_testing": {
+          "records": 6,
+          "canonical": 0
+        },
+        "dark_factory::prd-gates": {
+          "records": 1,
+          "canonical": 0
+        },
+        "dark_factory::pytest-xdist-serial-override": {
+          "records": 26,
+          "canonical": 1
+        },
+        "dark_factory::pytest_importlib_relative_import_gotcha": {
+          "records": 4,
+          "canonical": 0
+        },
+        "dark_factory::reconciliation_cost_model": {
+          "records": 7,
+          "canonical": 0
+        },
+        "reify::architect-plan-files-write-set": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::background-task-reaping-and-wake-mechanisms": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::boolean-operand-consumption-edges": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-fmt-no-gate": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::cargo-rerun-if-changed-warm-lane-mtime": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::compiled-module-functions-user-source-only": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::docs-prd-landing": {
+          "records": 2,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-decision-rule": {
+          "records": 30,
+          "canonical": 1
+        },
+        "reify::harness-layout-gate-move-gotchas": {
+          "records": 4,
+          "canonical": 0
+        },
+        "reify::inv-geo-1-mesh-contract-mock": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::nextest-less-host-simulation": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::pkill-pgrep-self-match": {
+          "records": 10,
+          "canonical": 1
+        },
+        "reify::recon-project-root-misroute-retired": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-audit-ptodo-from-worktree": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-driving": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::reify-debug-mcp-gotchas": {
+          "records": 1,
+          "canonical": 0
+        },
+        "reify::reify-debug-mcp-tool-addition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::task-5422-fabrication-episode-disposition": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::tracing-interest-cache-poisoning": {
+          "records": 1,
+          "canonical": 1
+        },
+        "reify::warm-lane-plan-json-loss-reconstruction": {
+          "records": 1,
+          "canonical": 1
+        }
+      }
     }
   ]
 }

@@ -89,7 +89,7 @@ from shared.task_transitions import ActorClass, is_legal_transition, outcome_all
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import _FAMILY_TOOL_PREFIXES, LEAF_OWNER, ROLES, AgentRole
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
@@ -276,11 +276,10 @@ class TestGuardCollapseEquivalence:
         # isolation this exact shape resolves has_work=True — see
         # test_workflow_merge_provenance.py's
         # main_implementer_nonempty_steps_completed classification case).
-        f.artifacts.append_iteration_log({
-            'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'oldbase',
-        })
+        f.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='oldbase', summary='s1',
+        ))
 
         # Producer-level: SHA equality (wt_head == base_commit == 'oldbase')
         # must veto the log noise directly.

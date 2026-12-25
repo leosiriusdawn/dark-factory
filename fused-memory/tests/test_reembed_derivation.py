@@ -169,9 +169,9 @@ class TestCuratorParity:
     def test_an_untitled_task_has_no_curator_text(self):
         assert derivation.curator_text({'id': '1', 'title': '   ', 'description': 'd'}) is None
 
-    def test_top_level_files_to_modify_beats_metadata_files(self):
+    def test_top_level_files_beats_metadata_files(self):
         task = {
-            'id': '9', 'title': 't', 'files_to_modify': ['top.py'],
+            'id': '9', 'title': 't', 'files': ['top.py'],
             'metadata': {'files': ['meta.py']},
         }
 

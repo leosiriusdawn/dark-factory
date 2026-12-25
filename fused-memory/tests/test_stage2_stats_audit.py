@@ -984,8 +984,7 @@ class TestPostFlightLoudDegradation:
 
     def _degraded_stages(self):
         """The three ways corroboration can fail to confirm anything."""
-        no_taskmaster = _make_stage(known_projects=_KNOWN_PROJECTS)
-        no_taskmaster.taskmaster = None
+        no_taskmaster = build_stage(TaskKnowledgeSync, {**_mock_deps(known_projects=_KNOWN_PROJECTS), 'taskmaster': None})
 
         no_projects = _make_stage(taskmaster=_StubTaskmaster())
         assert no_projects.known_projects == {}

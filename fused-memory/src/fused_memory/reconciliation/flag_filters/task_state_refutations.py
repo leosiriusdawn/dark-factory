@@ -6,6 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
+from shared.mcp_envelope import McpErrorType
 from shared.task_statuses import TERMINAL
 
 from fused_memory.reconciliation.flag_identity import FamilyMatch, FlagTypeFamily
@@ -308,6 +309,12 @@ TASK_ABSENCE_FAMILY = FlagTypeFamily(
 #: Matched case-insensitively to tolerate minor message variations.
 _NOT_FOUND_PHRASE: str = 'no tasks found for id'
 
+#: The declared wire codes of the backend's not-found errors: TaskNotFoundError,
+#: and the TaskmasterError base for any caller still surfacing it.
+_ABSENCE_ERROR_TYPES: frozenset[McpErrorType] = frozenset(
+    {McpErrorType.TASKMASTER, McpErrorType.TASK_NOT_FOUND}
+)
+
 
 async def filter_false_absence_flags(
     taskmaster: Any,
@@ -326,7 +333,8 @@ async def filter_false_absence_flags(
     its TaskInterceptor middleware) RAISES ``TaskmasterError(
     'TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): N')`` on absence rather
     than returning a dict.  When get_task raises, the exception is normalised to
-    ``{'error': str(exc), 'error_type': type(exc).__name__}`` and passed to
+    ``{'error': str(exc), 'error_type': <its declared McpErrorType code>}`` by
+    ``reconciliation/task_corroboration.py::safe_get_task`` and passed to
     ``confirm_task_absent``.  If that returns True (the not-found phrase is in
     ``str(exc)``), the flag is kept (task positively absent); otherwise it is
     dropped (fail-closed: TASKMASTER_UNAVAILABLE / timeout / generic raise →
@@ -416,7 +424,8 @@ def confirm_task_absent(get_task_result: object) -> bool:
     Recognises the not-found signal produced by the SQLite task backend /
     get_task MCP wrapper: a dict where **both** of the following hold:
 
-    * ``error_type`` is ``'TaskmasterError'`` or ``'TaskNotFoundError'`` —
+    * ``error_type`` is one of :data:`_ABSENCE_ERROR_TYPES`, the declared
+      codes ``McpErrorType.TASKMASTER`` and ``McpErrorType.TASK_NOT_FOUND`` —
       tightens the match to the structured backend error class(es) rather
       than relying on a phrase alone. ``TaskNotFoundError`` is the more
       specific ``TaskmasterError`` subclass that ``get_task`` raises on a
@@ -428,9 +437,9 @@ def confirm_task_absent(get_task_result: object) -> bool:
     Requiring the structured ``error_type`` reduces the risk of misclassifying
     an unrelated backend message that happens to embed the not-found phrase,
     while still matching the MCP-wrapper ``{error, error_type}`` dict and the
-    normalised ``{'error': str(exc), 'error_type': type(exc).__name__}`` dict
-    produced by filter_false_absence_flags for raised TaskmasterErrors (base
-    or the TaskNotFoundError subclass).
+    ``error_envelope`` dict produced by filter_false_absence_flags for raised
+    TaskmasterErrors (base or the TaskNotFoundError subclass). Both carry the
+    exception's declared code, so a renamed subclass of either still matches.
 
     All other inputs — a valid task record, a generic/inconclusive error, None,
     an empty dict, or a non-dict value — return False (fail-closed).  The
@@ -443,8 +452,8 @@ def confirm_task_absent(get_task_result: object) -> bool:
             (present) or an error dict (absent / inconclusive).
 
     Returns:
-        True if and only if the result is a dict whose ``error_type`` is
-        ``'TaskmasterError'`` or ``'TaskNotFoundError'`` and whose ``error``
+        True if and only if the result is a dict whose ``error_type`` is in
+        :data:`_ABSENCE_ERROR_TYPES` and whose ``error``
         string contains the canonical not-found phrase.  False in all other
         cases.
     """
@@ -454,4 +463,4 @@ def confirm_task_absent(get_task_result: object) -> bool:
     if not isinstance(error, str):
         return False
     error_type = get_task_result.get('error_type', '')
-    return error_type in {'TaskmasterError', 'TaskNotFoundError'} and _NOT_FOUND_PHRASE in error.lower()
+    return error_type in _ABSENCE_ERROR_TYPES and _NOT_FOUND_PHRASE in error.lower()

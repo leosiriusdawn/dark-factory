@@ -27,7 +27,7 @@ from typing import NamedTuple
 import pytest
 from linked_worktree_copy import linked_worktree_copy, probe_env
 from reclaim_orphaned_worktrees import PARKING_ROOT_NAME
-from shared.project_layout import escalation_queue_dir, runs_db, tasks_db
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, escalation_queue_dir, runs_db, tasks_db
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -142,14 +142,19 @@ def test_parsing_leaves_the_default_root_for_main_to_resolve(row: ParsedFlag) ->
 
 
 def test_reclaim_sweeps_the_main_checkouts_quarantine_base(main_checkout: Path, worktree: Path) -> None:
+    env = {key: value for key, value in probe_env().items() if key != KNOWN_PROJECT_ROOTS_ENV}
     proc = subprocess.run(
         [sys.executable, '-s', 'reclaim_orphaned_worktrees.py', '--check'],
         cwd=worktree / 'scripts',
-        env=probe_env(),
+        env=env,
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
     assert proc.returncode == 0, f'reclaim exited {proc.returncode}\n--- stderr ---\n{proc.stderr}'
-    assert json.loads(proc.stdout)['root'] == str(main_checkout / PARKING_ROOT_NAME)
+    (line,) = proc.stdout.splitlines()
+    report = json.loads(line)
+    assert report['root'] == str(main_checkout / PARKING_ROOT_NAME)
+    assert report['repo'] == str(main_checkout)
+    assert proc.stderr.count(KNOWN_PROJECT_ROOTS_ENV) == 1

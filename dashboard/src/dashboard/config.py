@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import yaml
+from shared import project_layout
 
 from dashboard.project_labels import ProjectLabels
 
@@ -27,7 +28,7 @@ DEFAULT_FUSED_MEMORY_URLS: Final = ('http://localhost:8002',)
 # 97f0bd9f85). Every onboarded project's top-level orchestrator config MUST
 # live at ``<project_root>/dark-factory-orchestrator.yaml`` — this is the
 # name dashboard discovery reads.
-_CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
+CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
 
 _ON_OFF: Final = {'on': True, 'off': False}
 
@@ -115,7 +116,7 @@ def discover_root_escalation_url(root: Path) -> str | None:
     That is the only file read. Returns None when it is absent, malformed or
     has no ``escalation.port`` (see ``_read_escalation_url``).
     """
-    return _read_escalation_url(root / _CANONICAL_CONFIG_NAME)
+    return _read_escalation_url(root / CANONICAL_CONFIG_NAME)
 
 
 def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
@@ -142,11 +143,16 @@ def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
             logger.warning(
                 'No escalation URL discovered for project root %s (checked %s)',
                 root,
-                _CANONICAL_CONFIG_NAME,
+                CANONICAL_CONFIG_NAME,
             )
             continue
         out[labels.of(root)] = url
     return out
+
+
+def burndown_db_of(root: Path) -> Path:
+    """The dashboard's own burndown store under the project at *root*; ``shared.project_layout`` owns no such store."""
+    return root / 'data' / 'burndown' / 'burndown.db'
 
 
 @dataclass
@@ -180,8 +186,8 @@ class DashboardConfig:
     known_project_roots: list[Path] = field(default_factory=list)
     escalation_urls: dict[str, str] = field(default_factory=dict)
     # Whether lifespan starts the three background samplers
-    # (dashboard/src/dashboard/loops.py::_burndown_loop / ::_metrics_loop /
-    # ::_quality_loop), the only writers of the history the charts read.
+    # (dashboard/src/dashboard/loops.py::burndown_loop / ::metrics_loop /
+    # ::quality_loop), the only writers of the history the charts read.
     # Env DASHBOARD_SAMPLERS=on|off, default on. What off means for an operator:
     # SETUP.md §"7. Dashboard + watchdog units", the DASHBOARD_SAMPLERS entry.
     # The whole test suite runs with it off
@@ -268,11 +274,11 @@ class DashboardConfig:
 
     @property
     def runs_db(self) -> Path:
-        return self.project_root / 'data' / 'orchestrator' / 'runs.db'
+        return project_layout.runs_db(self.project_root)
 
     @property
     def escalations_dir(self) -> Path:
-        return self.project_root / 'data' / 'escalations'
+        return project_layout.escalation_queue_dir(self.project_root)
 
     @property
     def reconciliation_escalations_dir(self) -> Path:
@@ -297,7 +303,7 @@ class DashboardConfig:
 
     @property
     def burndown_db(self) -> Path:
-        return self.project_root / 'data' / 'burndown' / 'burndown.db'
+        return burndown_db_of(self.project_root)
 
     @property
     def metrics_db(self) -> Path:
@@ -351,8 +357,7 @@ class DashboardConfig:
             kwargs['project_root'] = Path(root)
         if (urls := os.environ.get('DASHBOARD_FUSED_MEMORY_URLS')) is not None:
             kwargs['fused_memory_urls'] = [u.strip() for u in urls.split(',') if u.strip()]
-        if (roots := os.environ.get('DASHBOARD_KNOWN_PROJECT_ROOTS')) is not None:
-            kwargs['known_project_roots'] = [Path(p.strip()) for p in roots.split(',') if p.strip()]
+        kwargs['known_project_roots'] = list(project_layout.known_project_roots(os.environ))
         if (samplers := os.environ.get('DASHBOARD_SAMPLERS')) is not None:
             kwargs['samplers_enabled'] = _parse_on_off('DASHBOARD_SAMPLERS', samplers)
 

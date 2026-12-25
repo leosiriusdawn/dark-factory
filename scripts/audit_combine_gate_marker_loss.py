@@ -60,9 +60,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import _checkout as _checkout
+from _exit_table import render_exit_table
 
 # Tier 1 (tasks.db discovery) and Tier 3 (audit-script CLI plumbing: the roots
-# loop, the warn-and-continue skip, the exit-code ladder and the two reporting
+# loop, the warn-and-continue skip, the AuditExit ladder and the two reporting
 # layout primitives), imported as a flat sibling and shared with
 # audit_wiped_metadata_files.py as of task 3616. Tier 2 is the LEAK-SCANNER
 # skeleton and does not apply here — it sweeps db paths and accumulates
@@ -73,27 +74,24 @@ import _checkout as _checkout
 # rather than array-shaped JSON, its --project-id handling, its epilog wording
 # (ACTIONABLE findings and terminal-row suppression) and its COVERAGE
 # caveat/labels are genuinely different behaviour, not duplication. main() is
-# no longer among them, and neither is exit 3 — both are Tier 3's, shared.
+# no longer among them: it is Tier 3's, shared, and so are exit 2 and 3's
+# meanings (this script states 0 and 1's in EXIT_MEANINGS).
 #
 # IMPORT-RESOLUTION CONTRACT: _task_db_scan.py must stay a flat sibling in
 # scripts/, and this script must NEVER be invoked via `python -m` — the CLI
 # tests shell out to the script path and resolve this import solely because a
 # DIRECTLY-EXECUTED script puts its own directory at sys.path[0].
 from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
+    AuditExit,
+    audit_exit_meanings,
     decode_metadata,
     format_coverage_block,
     format_kv_line,
     run_audit_cli,
     tasks_db_path,
 )
-from shared.capability_manifest import (
-    MECHANICAL_CHECK_KINDS,
-    load_capability_manifest,
-)
+from shared.capability_manifest import SIDECAR_SUFFIX, load_capability_manifest
+from shared.delivered_check import MECHANICAL_CHECK_KINDS
 from shared.project_id import project_id_for_root
 from shared.tasks_db_readonly import connect_ro
 
@@ -261,8 +259,8 @@ def load_ticket_expectations(tickets_db_path: str, project_id: str) -> dict[str,
 # Both manifest homes, swept in this order. Sorted within each glob so the
 # report is deterministic run-to-run.
 _MANIFEST_GLOBS = (
-    ("plans", "*.capability-manifest.yaml"),
-    ("docs/prds", "*.capability-manifest.yaml"),
+    ("plans", f"*{SIDECAR_SUFFIX}"),
+    ("docs/prds", f"*{SIDECAR_SUFFIX}"),
 )
 
 class ManifestExpectation(NamedTuple):
@@ -642,7 +640,7 @@ class Finding(NamedTuple):
 
 
 def is_actionable(finding: Finding) -> bool:
-    """Whether *finding* should drive :data:`EXIT_LIVE_FINDINGS`.
+    """Whether *finding* should drive ``_task_db_scan.AuditExit.FINDINGS``.
 
     THREE independent exclusions, each for a different reason:
 
@@ -1066,26 +1064,15 @@ def format_json(audits: list[ProjectAudit]) -> str:
 # CLI.
 # ---------------------------------------------------------------------------
 
-# Named rather than spelled inline so the epilog, main()'s docstring and the
-# returns can never drift into disagreeing about what a number means. Each
-# denotes EXACTLY ONE outcome -- that is the whole reason 3 exists rather than
-# being folded into 0.
-#
-# The per-script NAMES survive because the epilog wording is per-script (this
-# one is about ACTIONABLE findings and terminal-row suppression; wiped's is
-# about candidates), but since task 3616 the VALUES have ONE home: the returns
-# now live in _task_db_scan.run_audit_cli, so a local re-spelling would drift
-# from what actually gets returned. test_exit_constants_alias_the_shared_
-# tier_3_codes is what keeps these aliases honest.
-EXIT_OK = AUDIT_EXIT_OK                       # audited; no ACTIONABLE findings
-                                              # and no id mismatch
-EXIT_LIVE_FINDINGS = AUDIT_EXIT_FINDINGS      # an actionable finding
-                                              # (is_actionable), or the
-                                              # project_id guard fired
-EXIT_NO_ROOT = AUDIT_EXIT_NO_ROOT             # no project root resolved to a
-                                              # readable tasks.db
-EXIT_NOTHING_SCANNED = AUDIT_EXIT_NOTHING_AUDITED  # roots resolved but EVERY
-                                                   # one failed to audit
+# This script's AuditExit meanings, rendered into --help.
+EXIT_MEANINGS = audit_exit_meanings(
+    ok="audited, no ACTIONABLE findings",
+    findings=(
+        "at least one actionable finding -- a NON-TERMINAL loss whose severity "
+        "is gate_removing, provenance or dispatch -- or the project-id "
+        "mismatch guard fired"
+    ),
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1099,12 +1086,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "separate, individually-reviewed follow-up."
         ),
         epilog=(
-            "exit codes: 0 = audited, no ACTIONABLE findings; 1 = at least "
-            "one actionable finding -- a NON-TERMINAL loss whose severity is "
-            "gate_removing, provenance or dispatch -- or the project-id "
-            "mismatch guard fired; 2 = no project root resolved to a readable "
-            "tasks.db; 3 = roots resolved but every one failed to audit, so "
-            "NOTHING was scanned (never treat 3 as a clean run). Terminal "
+            f"{render_exit_table(EXIT_MEANINGS)} Terminal "
             "(done/cancelled) findings, informational/benign findings, and "
             "'(no comparison source)' rows are always reported in full but "
             "never affect the exit code."
@@ -1184,19 +1166,12 @@ def _warn_project_id_across_roots(roots: list[str], args: argparse.Namespace) ->
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> AuditExit:
     """CLI entry point.
 
-    Exit codes: 0 = audited, no ACTIONABLE findings; 1 = at least one
-    actionable finding (see :func:`is_actionable`) or a fired project-id
-    mismatch guard; 2 = no project root resolved to a readable tasks.db;
-    3 = roots resolved but EVERY one failed to audit, so NOTHING was scanned.
-
-    3 exists because 0 would otherwise be returned for two opposite outcomes --
-    "audited everything, found nothing" and "audited nothing at all" -- and a
-    CI/cron consumer reading only the exit code would take a total failure for
-    a clean run. That is exactly the silent fail-soft this module refuses to do
-    (see the module docstring).
+    Exit codes: :class:`_task_db_scan.AuditExit`, with this script's meanings
+    in :data:`EXIT_MEANINGS` (rendered into --help); an actionable finding is
+    :func:`is_actionable`.
 
     1 keys on ACTIONABLE findings only -- non-terminal AND severity in
     {gate_removing, provenance, dispatch} AND not the '(no comparison source)'

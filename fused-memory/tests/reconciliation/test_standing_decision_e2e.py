@@ -49,7 +49,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
 
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.recon_state.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
@@ -58,10 +58,9 @@ from fused_memory.recon_state.standing_decision_constants import (
     STATE_ACTIVE,
 )
 from fused_memory.reconciliation import cli_stage_runner
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.server.recon_report import ReconReportState
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import finish_stage
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -343,9 +342,6 @@ async def run_one_cycle(ledger, items_flagged: list[dict]) -> tuple[StageReport,
 
     module = 'fused_memory.reconciliation.stage1_flag_chain'
     with (
-        patch.object(
-            BaseStage, 'run', new=AsyncMock(return_value=make_base_report(items_flagged))
-        ),
         patch(f'{module}.dedup_flags', new=_dedup_spy),
         patch(
             f'{module}.filter_false_absence_flags',
@@ -353,11 +349,9 @@ async def run_one_cycle(ledger, items_flagged: list[dict]) -> tuple[StageReport,
         ),
         patch(f'{module}.acknowledge_resolved_flags', new=AsyncMock(return_value=0)),
     ):
-        report = await run_stage(
+        report = await finish_stage(
             stage,
-            events=[],
-            watermark=Watermark(project_id=PROJECT_ID),
-            prior_reports=[],
+            make_base_report(items_flagged),
             run_id='run-eta-e2e',
         )
     return report, dedup_seen

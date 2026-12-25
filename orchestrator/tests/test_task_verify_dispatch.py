@@ -82,7 +82,7 @@ from orchestrator.verify_admission_gate import (
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_outcome_store import NodeExecution, Outcome, run_identity
 from orchestrator.verify_plan import (
@@ -1079,7 +1079,9 @@ class TestRemoteLeg:
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
 
-    @pytest.mark.parametrize('category', sorted(INFRA_TRANSIENT_CATEGORIES))
+    @pytest.mark.parametrize(
+        'category', sorted(INFRA_TRANSIENT_CATEGORIES - {FailureCategory.DISK_FULL}),
+    )
     async def test_an_infra_transient_remote_red_is_reported_unavailable_and_reruns_locally(
         self, tmp_path: Path, category: str,
     ) -> None:
@@ -1097,6 +1099,27 @@ class TestRemoteLeg:
         [(name, exc)] = h.hooks.unavailable
         assert (name, exc.kind) == ('laptop', 'no_verdict')
         assert str(category) in str(exc)
+        assert h.transport.log.count('verify_task') == 1
+        _assert_turn_left(h)
+
+    async def test_a_disk_full_remote_red_is_reported_as_host_disk_pressure_and_reruns_locally(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 7038: a host out of disk is benched in the 'disk' class, not the 'skew' one."""
+        remote_red = _result(False, category=FailureCategory.DISK_FULL, summary='disk_full on the host')
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(remote_red)))
+
+        result = await h.call()
+
+        assert result is h.local.result
+        h.only_local_call_with_a_plan()
+        sidecar = h.only_sidecar()
+        assert (sidecar['reason'], sidecar['decision'], sidecar['runner']) == (
+            'infra_transient', 'local', 'local',
+        )
+        [(name, exc)] = h.hooks.unavailable
+        assert (name, exc.kind) == ('laptop', 'host_disk_pressure')
+        assert 'disk_full' in str(exc)
         assert h.transport.log.count('verify_task') == 1
         _assert_turn_left(h)
 

@@ -19,6 +19,8 @@ import pytest
 from _probe_session import run_probe_session
 from shared.secret_env import is_secret_env_name
 
+pytestmark = pytest.mark.security_invariant
+
 PROBE = Path(__file__).with_name('_import_time_dotenv_probe.py')
 FIXTURE_POOL_TOKEN = 'CLAUDE_OAUTH_TOKEN_DOTENV_PROBE'
 FIXTURE_API_KEY = 'DOTENV_PROBE_API_KEY'

@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config, make_lane
+from _leaked_task_shapes import survives_one_cancel, swallows_generator_exit
+from _merge_lane_fakes import FakeVerifier, LaneRun, VerifyScript, lane_scene_config, make_lane
 from _orch_helpers import wait_responsive
 from test_dry_run_unblock import _init_git_repo, _make_agent_result, _RecordingScheduler
 from test_merge_queue_main_health import (
@@ -45,6 +48,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.dry_run_unblock import investigation_task_name
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import (
@@ -470,8 +474,8 @@ class TestUnscopedTypecheckFailedSpawns:
             # real scoped verification in a real `_mainprobe-` worktree.
             with (
                 patch(
-                    'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                    new=AsyncMock(return_value=(True, MAIN_SHA)),
+                    'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                    new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
                 ),
             ):
                 outcome = await _drive_verify_with_handles(
@@ -620,6 +624,23 @@ def _lane_repo(tmp_path: Path) -> tuple[GitOps, OrchestratorConfig]:
     return git_ops, config
 
 
+async def _red_merge_request(git_ops: GitOps, config: OrchestratorConfig) -> MergeRequest:
+    """Commit work.py on task 99's worktree and return the request to merge it."""
+    worktree = (await git_ops.create_worktree('99')).path
+    (worktree / 'work.py').write_text('x = 1\n')
+    await git_ops.commit(worktree, 'Add work.py')
+    return MergeRequest(
+        task_id='99',
+        branch=QueuedBranch.parse('task/99', config.git.branch_prefix),
+        worktree=worktree,
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+    )
+
+
 async def _drive_red_merge_through_lane(
     git_ops: GitOps,
     config: OrchestratorConfig,
@@ -627,9 +648,7 @@ async def _drive_red_merge_through_lane(
     **lane_handles: object,
 ) -> MergeOutcome:
     """Land one branch through a real lane whose verify is scripted RED."""
-    worktree = (await git_ops.create_worktree('99')).path
-    (worktree / 'work.py').write_text('x = 1\n')
-    await git_ops.commit(worktree, 'Add work.py')
+    req = await _red_merge_request(git_ops, config)
 
     queue: asyncio.Queue = asyncio.Queue()
     lane = make_lane(
@@ -637,16 +656,6 @@ async def _drive_red_merge_through_lane(
     )
     lane_task = asyncio.create_task(lane.run())
     try:
-        req = MergeRequest(
-            task_id='99',
-            branch=QueuedBranch.parse('task/99', config.git.branch_prefix),
-            worktree=worktree,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=asyncio.get_running_loop().create_future(),
-        )
         await queue.put(req)
         return await wait_responsive(req.result, label='merge outcome')
     finally:
@@ -712,6 +721,127 @@ class TestLaneHandsItsHandlesToTheInvestigation:
         assert outcome.status == 'blocked', outcome
         assert verifier.investigations == [], verifier.investigations
 
+
+class _InvestigationAbsorbingCancels(FakeVerifier):
+    """A RED verify whose spawned investigation runs *absorbs*, a shape that swallows cancels.
+
+    A detached task cancelled between spawning a child and connecting its
+    pipes swallows the first cancel: a single cancel followed by an unbounded
+    await never returns.
+    """
+
+    def __init__(self, absorbs: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(default=VerifyScript(result=COMPILE_ERROR_RESULT))
+        self.entered = asyncio.Event()
+        self.task: asyncio.Task | None = None
+        self._absorbs = absorbs
+
+    def dry_run_unblock(self, **investigation: Any):
+        self.investigations.append(investigation)
+        return self._investigate()
+
+    async def _investigate(self) -> None:
+        self.task = asyncio.current_task()
+        self.entered.set()
+        await self._absorbs()
+
+
+# How long the test lets stop() run before calling it wedged. It only makes a
+# RED run fail fast: a green stop() returns in well under a second.
+_STOP_RETURNS_WITHIN_SECS = 10.0
+
+
+async def _stop_once_investigating(
+    tmp_path: Path, verifier: _InvestigationAbsorbingCancels, caplog: pytest.LogCaptureFixture,
+) -> bool:
+    """Drive a RED merge through a lane until its investigation starts, then stop the lane.
+
+    Returns whether stop() returned within the bound, capturing its
+    WARNING-and-above log in *caplog*.
+    """
+    git_ops, config = _lane_repo(tmp_path)
+    queue: asyncio.Queue = asyncio.Queue()
+    lane = make_lane(
+        git_ops, queue, verifier=verifier, clock=PRODUCTION_CLOCK,
+        scheduler=MagicMock(), mcp=MagicMock(),
+        usage_gate=MagicMock(), cost_store=MagicMock(),
+    )
+    lane.DETACHED_TASK_DRAIN_SECS = 0.3
+    req = await _red_merge_request(git_ops, config)
+    run = LaneRun(asyncio.create_task(lane.run()))
+    stopping: asyncio.Task | None = None
+    done: set[asyncio.Task] = set()
+    try:
+        await queue.put(req)
+        assert (await run.outcome(req, timeout=None)).status == 'blocked'
+        await run.reaches(verifier.entered, label='investigation started')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            stopping = asyncio.create_task(lane.stop())
+            done, _ = await asyncio.wait({stopping}, timeout=_STOP_RETURNS_WITHIN_SECS)
+    finally:
+        if stopping is None:
+            await lane.stop()
+        elif not stopping.done():
+            # The second cancel that unwedges an unfixed stop(), so a red
+            # run leaks nothing.
+            stopping.cancel()
+            await asyncio.wait({stopping})
+        await run.task
+    return stopping in done
+
+
+def _lane_logs_naming(caplog: pytest.LogCaptureFixture, level: int, name: str) -> list[str]:
+    return [
+        record.getMessage() for record in caplog.records
+        if record.levelno == level and record.name == 'orchestrator.merge_lane' and name in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+class TestLaneStopDrainsAnInvestigationThatSurvivesOneCancel:
+    """stop() ends a detached investigation that absorbs its first cancel (task 5817).
+
+    stop() is run as its own task and bounded with ``asyncio.wait``, never
+    ``asyncio.wait_for``: wait_for's own timeout cancel would reach the
+    investigation as the second cancel and unwedge the unfixed stop(), so
+    the test could not fail.
+    """
+
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
+    async def test_stop_cancels_the_investigation_twice_returns_and_names_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        verifier = _InvestigationAbsorbingCancels(survives_one_cancel)
+
+        assert await _stop_once_investigating(tmp_path, verifier, caplog), (
+            f'stop() did not return within {_STOP_RETURNS_WITHIN_SECS}s of an '
+            'investigation that survives one cancel'
+        )
+        assert verifier.task is not None and verifier.task.cancelled()
+        assert _lane_logs_naming(caplog, logging.WARNING, investigation_task_name('99')), [
+            record.getMessage() for record in caplog.records
+        ]
+
+    @pytest.mark.timing(reason='stop() must return within its bounded detached-task drain')
+    async def test_stop_returns_without_an_investigation_that_outlives_both_cancels_and_names_it(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        released = asyncio.Event()
+        verifier = _InvestigationAbsorbingCancels(lambda: swallows_generator_exit(released))
+        try:
+            assert await _stop_once_investigating(tmp_path, verifier, caplog), (
+                f'stop() did not return within {_STOP_RETURNS_WITHIN_SECS}s of an '
+                'investigation that outlives every cancel'
+            )
+            assert verifier.task is not None and not verifier.task.done()
+            assert _lane_logs_naming(caplog, logging.ERROR, investigation_task_name('99')), [
+                record.getMessage() for record in caplog.records
+            ]
+        finally:
+            released.set()
+            if verifier.task is not None:
+                verifier.task.cancel()
+                await asyncio.wait({verifier.task})
 
 
 class TestHarnessWiresDryRunHandlesIntoWorker:

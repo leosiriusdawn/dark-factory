@@ -13,7 +13,7 @@ on REACHABILITY would have passed for all 19.8 hours. Conversely a probe keyed
 on the fetch SUCCEEDING false-alarms: the journal shows routine
 ReadTimeout/recovered cycles against localhost:8002 that return the
 ``{'offline': True, ...}`` marker after ~2.0s, longer than any budget that fits
-inside ``_HEALTHZ_TOTAL_BUDGET``. Only "could a caller get THROUGH to the
+inside the /healthz total budget. Only "could a caller get THROUGH to the
 substrate, inside a bound" separates the two, and that is the property the
 incident actually violated.
 
@@ -21,35 +21,43 @@ So the probe keys on TRAVERSAL, through a raw uncached read of one row of the
 snapshot unit's row query (PRD decision 17, task 6321). A completed fan-out is ``'ok'`` whatever it returned, the offline marker
 included.
 
-Every test calls ``dashboard.app.healthz(request)`` directly through
-:func:`_call_healthz`, which wraps it in ``asyncio.wait_for`` and turns expiry
-into an explicit ``pytest.fail``. The rationale is copied from
-``test_healthz_deadline.py``'s module docstring: the house route-test pattern
-(the synchronous ``TestClient`` fixture in conftest.py) cannot be wrapped in
-``asyncio.wait_for``, so a RED test against a hanging handler would wedge the
-whole suite instead of failing fast.
+Every test builds a :class:`~dashboard.api.health.HealthProbe` over the REAL
+traversal (``traverse_task_read``) with only the network leg below it replaced,
+and calls ``probe.check()`` through :func:`_call_check`, which wraps it in
+``asyncio.wait_for`` and turns expiry into an explicit ``pytest.fail``. The
+rationale is ``test_healthz_deadline.py``'s module docstring: the house
+route-test pattern (the synchronous ``TestClient`` fixture in conftest.py)
+cannot be wrapped in ``asyncio.wait_for``, so a RED test against a hanging
+probe would wedge the whole suite instead of failing fast. A fresh probe per
+test is the isolation: the single-flight probe and the grace stamp are the
+instance's state.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
+import dataclasses
+import functools
 import logging
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
+import httpx
 import pytest
 from _canned_mcp import CannedMCP, _raw_row
-from fastapi import Request
-from fastapi.responses import JSONResponse
+from shared.testing_virtual_clock import virtual_clock_test
 
-import dashboard.app as app_module
 import dashboard.data.task_snapshot as task_snapshot
 import dashboard.data.tasks as tasks_module
-from dashboard.app import healthz
+from dashboard.api.health import (
+    DEFAULT_HEALTH_BUDGET,
+    HealthBudget,
+    HealthProbe,
+    HealthReport,
+    db_targets,
+    traverse_task_read,
+)
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import DatumState
 from dashboard.data.utils import resolve_now
@@ -66,10 +74,10 @@ from dashboard.data.utils import resolve_now
 class _NoDbPool:
     """A DbPool stand-in whose every target is simply absent.
 
-    ``_probe_db`` maps a ``None`` connection to ``'unavailable'``, which
-    ``healthz`` deliberately does NOT treat as unhealthy — so every DB check in
-    this module contributes nothing to the verdict and the only thing under
-    test is the new ``mcp_fanout`` check.
+    The probe maps a ``None`` connection to ``'unavailable'``, which it
+    deliberately does NOT treat as unhealthy — so every DB check in this
+    module contributes nothing to the verdict and the only thing under test is
+    the ``mcp_fanout`` check.
     """
 
     open_count = 0
@@ -78,48 +86,26 @@ class _NoDbPool:
         return None
 
 
-def _make_request(config: DashboardConfig, client=None) -> Request:
-    """A duck-typed Request carrying exactly what ``healthz`` reads."""
-    state = SimpleNamespace(
-        db=_NoDbPool(),
-        config=config,
-        start_time=time.monotonic(),
-        http_client=client,
+# In production a LIVE probe younger than mcp_outstanding_limit_seconds (20.0s)
+# reports 'probing' rather than 'timeout' -- see
+# test_an_unattended_dashboard_is_never_reported_wedged for the false alarm it
+# prevents. Most tests below are about what /healthz says once that allowance
+# is spent, so they zero it instead of waiting 20s each. Zero rather than a
+# small positive number: the assertion is then a property of the code path,
+# not of how fast the host got through it.
+_WEDGE_AT_ONCE = dataclasses.replace(DEFAULT_HEALTH_BUDGET, mcp_outstanding_limit_seconds=0.0)
+
+
+def _build_probe(
+    config: DashboardConfig, budget: HealthBudget, client: httpx.AsyncClient,
+) -> HealthProbe:
+    """A probe over the REAL traversal; no DB contributes to its verdict."""
+    return HealthProbe(
+        budget,
+        pool=_NoDbPool(),
+        db_targets=db_targets(config),
+        traverse=functools.partial(traverse_task_read, client, config),
     )
-    return cast(Request, SimpleNamespace(app=SimpleNamespace(state=state)))
-
-
-async def _call_healthz(request: Request, *, hard_cap: float = 10.0) -> tuple[dict, int, float]:
-    """Call ``healthz`` under a hard external cap; fail fast+loud on a hang.
-
-    Returns ``(body, status_code, elapsed_seconds)``.
-    """
-    start = time.monotonic()
-    try:
-        resp: JSONResponse = await asyncio.wait_for(healthz(request), timeout=hard_cap)
-    except TimeoutError:
-        pytest.fail(
-            f'/healthz did not return within {hard_cap}s. The handler is '
-            'expected to deliver a verdict inside _HEALTHZ_TOTAL_BUDGET '
-            f'({app_module._HEALTHZ_TOTAL_BUDGET}s) no matter how badly the '
-            'MCP fan-out is wedged — that bound is the whole point of the '
-            'data-plane probe, not an aspiration.'
-        )
-    elapsed = time.monotonic() - start
-    return json.loads(bytes(resp.body)), resp.status_code, elapsed
-
-
-@pytest.fixture
-def clean_probe_state():
-    """Clear the probe's memoised state, before AND after.
-
-    Both directions matter: the probe is deliberately single-flight and
-    grace-stamped module state, so a live probe or a grace stamp leaking
-    between cases would make a wedged-fan-out test pass for the wrong reason.
-    """
-    app_module._mcp_probe_state_clear()
-    yield
-    app_module._mcp_probe_state_clear()
 
 
 @pytest.fixture
@@ -128,20 +114,38 @@ def config(tmp_path) -> DashboardConfig:
 
 
 @pytest.fixture
-def wedge_reported_at_once(monkeypatch):
-    """Spend the outstanding-probe allowance, so a hang is reported on call 1.
+async def make_probe(config, dummy_client):
+    """Build probes for one test; aclose every one of them at teardown."""
+    probes: list[HealthProbe] = []
 
-    In production a LIVE probe younger than ``_MCP_PROBE_OUTSTANDING_LIMIT``
-    (20.0s) reports ``'probing'`` rather than ``'timeout'`` — see that
-    constant, and
-    ``test_an_unattended_dashboard_is_never_reported_wedged`` for the false
-    alarm it exists to prevent. Every test BELOW is about what /healthz says
-    once that allowance is spent, so they zero it instead of sleeping 20s each.
+    def _make(budget: HealthBudget = DEFAULT_HEALTH_BUDGET) -> HealthProbe:
+        probe = _build_probe(config, budget, dummy_client)
+        probes.append(probe)
+        return probe
 
-    Zero rather than a small positive number: the assertion is then a property
-    of the code path, not of how fast the host got through it.
+    yield _make
+    for probe in probes:
+        await probe.aclose()
+
+
+async def _call_check(probe: HealthProbe, *, hard_cap: float = 10.0) -> tuple[dict, int, float]:
+    """Run ``probe.check()`` under a hard external cap; fail fast+loud on a hang.
+
+    Returns ``(body, status_code, elapsed_seconds)``.
     """
-    monkeypatch.setattr(app_module, '_MCP_PROBE_OUTSTANDING_LIMIT', 0.0)
+    start = time.monotonic()
+    try:
+        report: HealthReport = await asyncio.wait_for(probe.check(), timeout=hard_cap)
+    except TimeoutError:
+        pytest.fail(
+            f'/healthz did not return within {hard_cap}s. The probe is '
+            'expected to deliver a verdict inside its total budget '
+            f'({probe.budget.total_seconds}s) no matter how badly the '
+            'MCP fan-out is wedged — that bound is the whole point of the '
+            'data-plane probe, not an aspiration.'
+        )
+    elapsed = time.monotonic() - start
+    return report.body, report.status_code, elapsed
 
 
 def _hanging_network_leg(
@@ -149,7 +153,7 @@ def _hanging_network_leg(
 ):
     """A ``tasks.first_success`` stub — the NETWORK leg, below every task read.
 
-    Patching here rather than at the read app.py imports is what lets a test
+    Patching here rather than at the read the probe issues is what lets a test
     exercise the REAL read the probe issues while still performing no I/O:
     everything above the fan-out is the shipped code, and only the leg that
     would touch the network is replaced. It also leaves the tests indifferent
@@ -179,9 +183,7 @@ def _hanging_network_leg(
 # ---------------------------------------------------------------------------
 
 
-async def test_a_hung_raw_read_is_reported_degraded(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
+async def test_a_hung_raw_read_is_reported_degraded(make_probe, monkeypatch):
     """ACCEPTANCE 1 — the incident shape: the probe's own read never returns.
 
     Only the NETWORK leg is replaced, so the shipped read runs and the hang the
@@ -196,7 +198,7 @@ async def test_a_hung_raw_read_is_reported_degraded(
         tasks_module, 'first_success', _hanging_network_leg(entered_network),
     )
 
-    body, status, _elapsed = await _call_healthz(_make_request(config))
+    body, status, _elapsed = await _call_check(make_probe(_WEDGE_AT_ONCE))
 
     assert entered_network == ['enter'], (
         'the probe never reached the network leg, so whatever it reported was '
@@ -212,9 +214,9 @@ async def test_a_hung_raw_read_is_reported_degraded(
     assert body['checks']['deadline_exceeded'] is True
 
 
-@pytest.mark.usefixtures('clean_probe_state', 'fresh_task_snapshot_state')
+@pytest.mark.usefixtures('fresh_task_snapshot_state')
 async def test_the_probe_asks_the_unit_row_question_for_one_row(
-    config, dummy_client, monkeypatch,
+    config, dummy_client, make_probe, monkeypatch,
 ):
     """The probe crosses the request path's own row query, and ships ONE row of it.
 
@@ -233,7 +235,7 @@ async def test_the_probe_asks_the_unit_row_question_for_one_row(
     unit_args = canned.calls_to('get_tasks')[0]['args']
     canned.calls = []
 
-    body, _status, _elapsed = await _call_healthz(_make_request(config))
+    body, _status, _elapsed = await _call_check(make_probe())
 
     assert unit_args.get('statuses') and 'page_size' not in unit_args, (
         f'the unit row read sent {unit_args!r}; this test needs it to be the '
@@ -259,7 +261,7 @@ async def test_the_probe_asks_the_unit_row_question_for_one_row(
 
 @pytest.mark.usefixtures('fresh_task_snapshot_state')
 async def test_a_stored_route_read_never_answers_the_probe(
-    config, dummy_client, clean_probe_state, wedge_reported_at_once, monkeypatch,
+    config, dummy_client, make_probe, monkeypatch,
 ):
     """A snapshot unit stored within its TTL never answers for the probe.
 
@@ -280,7 +282,7 @@ async def test_a_stored_route_read_never_answers_the_probe(
     entered: list[str] = []
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg(entered))
 
-    body, status, _elapsed = await _call_healthz(_make_request(config))
+    body, status, _elapsed = await _call_check(make_probe(_WEDGE_AT_ONCE))
 
     assert entered == ['enter'], (
         'the probe never reached the network leg: a unit another caller '
@@ -296,7 +298,7 @@ async def test_a_stored_route_read_never_answers_the_probe(
 # ---------------------------------------------------------------------------
 
 
-async def test_offline_marker_is_still_a_completed_fanout(config, clean_probe_state, monkeypatch):
+async def test_offline_marker_is_still_a_completed_fanout(make_probe, monkeypatch):
     """ACCEPTANCE 2b — routine MCP slowness must not flip the verdict.
 
     The journal's routine cycle is ``fetch_tasks[...] failed for
@@ -313,7 +315,7 @@ async def test_offline_marker_is_still_a_completed_fanout(config, clean_probe_st
 
     monkeypatch.setattr(tasks_module, 'first_success', _offline)
 
-    body, status, _elapsed = await _call_healthz(_make_request(config))
+    body, status, _elapsed = await _call_check(make_probe())
 
     assert status == 200, body
     assert body['status'] == 'healthy'
@@ -324,86 +326,102 @@ async def test_offline_marker_is_still_a_completed_fanout(config, clean_probe_st
     )
 
 
-async def test_grace_absorbs_a_blip_and_is_bounded(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
-    """ACCEPTANCE 2c — the grace window exists AND is bounded.
-
-    A recently-observed completion is enough to answer the next probe for free,
-    which is what stops one routine 2.0s ReadTimeout from reading as a wedge.
-    But the grace must be forgettable, or a system that completed once at boot
-    would report healthy forever.
-    """
+async def _complete_then_hang(probe: HealthProbe, monkeypatch) -> tuple[dict, int]:
+    """One completed fan-out, then a hanging one: only the grace can answer it."""
 
     async def _fast(*_args, **_kwargs):
         await asyncio.sleep(0.01)
         return []
 
     monkeypatch.setattr(tasks_module, 'first_success', _fast)
-    body, status, _ = await _call_healthz(_make_request(config))
-    assert status == 200 and body['checks']['mcp_fanout'] == 'ok'
+    body, status, _ = await _call_check(probe)
+    assert status == 200 and body['checks']['mcp_fanout'] == 'ok', body
 
-    # The stub now hangs — only the grace stamp can carry this call.
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg())
-    body, status, _ = await _call_healthz(_make_request(config))
+    body, status, _ = await _call_check(probe)
+    return body, status
+
+
+async def test_grace_absorbs_a_blip(make_probe, monkeypatch):
+    """ACCEPTANCE 2c — a recently-observed completion answers the next probe.
+
+    That is what stops one routine 2.0s ReadTimeout from reading as a wedge.
+    """
+    body, status = await _complete_then_hang(make_probe(_WEDGE_AT_ONCE), monkeypatch)
+
     assert status == 200, body
     assert body['checks']['mcp_fanout'] == 'ok', (
-        'a completion observed within _MCP_FANOUT_OK_GRACE_SECONDS must absorb '
-        'the next probe, or one routine slow fan-out would be reported as a '
-        'wedge'
+        'a completion observed within mcp_ok_grace_seconds must absorb the '
+        'next probe, or one routine slow fan-out would be reported as a wedge'
     )
 
-    # Forget the stamp: the same hanging stub must now be reported.
-    app_module._mcp_probe_state_clear()
-    body, status, _ = await _call_healthz(_make_request(config))
+
+async def test_the_grace_window_is_read_and_bounded(make_probe, monkeypatch):
+    """The SAME sequence with zero grace reports the hang.
+
+    A grace that does not move when its budget does was never read, and a
+    grace that is not bounded would let a system that completed once at boot
+    report healthy forever.
+    """
+    no_grace = dataclasses.replace(_WEDGE_AT_ONCE, mcp_ok_grace_seconds=0.0)
+
+    body, status = await _complete_then_hang(make_probe(no_grace), monkeypatch)
+
     assert status == 503, body
     assert body['checks']['mcp_fanout'] == 'timeout', (
-        'the grace must be a bounded window, not a latch: once forgotten, a '
-        'hung fan-out is reported again'
+        'with the grace window at 0.0 a stamp must answer for nothing; once '
+        'it lapses, a hung fan-out is reported again'
     )
 
 
-async def test_an_unattended_dashboard_is_never_reported_wedged(
-    config, clean_probe_state, monkeypatch,
-):
+@virtual_clock_test
+async def test_an_unattended_dashboard_is_never_reported_wedged(tmp_path, monkeypatch):
     """ACCEPTANCE 2d — an idle but healthy dashboard must not 503 on a cadence.
 
     Only a completed probe stamps the grace, so it lapses every 30s on a
     perfectly healthy system, and every /healthz arriving after it does starts
-    a probe it cannot observe inside 0.2s. Reporting THAT as a wedge hands an operator polling
-    /healthz a strict 503/200 alternation on an idle dashboard — a false alarm
-    on the exact signal this check adds, and the surest way to teach them to
-    ignore it before the next real wedge.
+    a probe it cannot observe inside 0.2s. Reporting THAT as a wedge hands an
+    operator polling /healthz a strict 503/200 alternation on an idle
+    dashboard — a false alarm on the exact signal this check adds, and the
+    surest way to teach them to ignore it before the next real wedge.
 
-    Deliberately does NOT take ``wedge_reported_at_once``: the shipped value of
-    ``_MCP_PROBE_OUTSTANDING_LIMIT`` is what is under test.
+    Runs on a virtual clock with the SHIPPED budget: its outstanding limit is
+    what is under test, and the clock lets the same live probe age past it
+    without a real 20 s wait.
     """
+    budget = DEFAULT_HEALTH_BUDGET
     entered: list[str] = []
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg(entered=entered))
+    async with httpx.AsyncClient() as client:
+        probe = _build_probe(DashboardConfig(project_root=tmp_path), budget, client)
+        try:
+            report = await probe.check()
 
-    body, status, _ = await _call_healthz(_make_request(config))
+            assert report.status_code == 200, report.body
+            checks = report.body['checks']
+            assert checks['mcp_fanout'] == 'probing', (
+                "a probe started moments ago has demonstrated nothing, and 'timeout' "
+                'claims it has — on an unattended dashboard that claim recurs every '
+                'time the grace lapses, for as long as the dashboard stays healthy'
+            )
+            assert checks['deadline_exceeded'] is False
 
-    assert status == 200, body
-    assert body['checks']['mcp_fanout'] == 'probing', (
-        "a probe started moments ago has demonstrated nothing, and 'timeout' "
-        'claims it has — on an unattended dashboard that claim recurs every '
-        'time the grace lapses, for as long as the dashboard stays healthy'
-    )
-    assert body['checks']['deadline_exceeded'] is False
+            # NOT an unconditional pass: the SAME live probe, once it has been
+            # outstanding past the limit, is reported — otherwise this would
+            # reopen the 19.8h blind spot it sits inside.
+            await asyncio.sleep(budget.mcp_outstanding_limit_seconds)
+            report = await probe.check()
 
-    # NOT an unconditional pass: the SAME live probe, once it has been
-    # outstanding past the limit, is reported — otherwise this fix would have
-    # reopened the 19.8h blind spot it sits inside.
-    monkeypatch.setattr(app_module, '_MCP_PROBE_OUTSTANDING_LIMIT', 0.0)
-    body, status, _ = await _call_healthz(_make_request(config))
-
-    assert status == 503, body
-    assert body['checks']['mcp_fanout'] == 'timeout'
-    assert body['checks']['deadline_exceeded'] is True
-    assert len(entered) == 1, (
-        f'the probe reached the network leg {len(entered)} times; both verdicts above '
-        'must describe the SAME single-flight probe, not two'
-    )
+            assert report.status_code == 503, report.body
+            checks = report.body['checks']
+            assert checks['mcp_fanout'] == 'timeout'
+            assert checks['deadline_exceeded'] is True
+            assert len(entered) == 1, (
+                f'the probe reached the network leg {len(entered)} times; both verdicts above '
+                'must describe the SAME single-flight probe, not two'
+            )
+        finally:
+            await probe.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -411,27 +429,26 @@ async def test_an_unattended_dashboard_is_never_reported_wedged(
 # ---------------------------------------------------------------------------
 
 
-async def test_worst_case_stays_inside_the_total_budget(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
+async def test_worst_case_stays_inside_the_total_budget(make_probe, monkeypatch):
     """ACCEPTANCE 3 — a wedged fan-out costs the budget, and leaks no thread.
 
     The whole design constraint of this probe is that it fits inside the
-    EXISTING envelope: ``_DB_PROBE_TIMEOUT * 3 + _MCP_PROBE_TIMEOUT =
-    0.9*3 + 0.2 = 2.9 <= 3.0``. Nothing was widened to make room.
+    EXISTING envelope: 0.9*3 + 0.2 = 2.9 <= 3.0. Nothing was widened to make
+    room.
     """
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg())
     threads_before = threading.active_count()
 
-    body, status, elapsed = await _call_healthz(_make_request(config))
+    body, status, elapsed = await _call_check(make_probe(_WEDGE_AT_ONCE))
 
     assert status == 503
     assert body['checks']['mcp_fanout'] == 'timeout'
-    assert elapsed <= app_module._HEALTHZ_TOTAL_BUDGET + 0.5, (
+    total = DEFAULT_HEALTH_BUDGET.total_seconds
+    assert elapsed <= total + 0.5, (
         f'/healthz took {elapsed:.3f}s against a wedged fan-out, over its own '
-        f'stated budget of {app_module._HEALTHZ_TOTAL_BUDGET}s. A verdict that '
-        'arrives after the caller gave up is not a verdict (measured 50.6s '
-        'before the whole-handler deadline existed).'
+        f'stated budget of {total}s. A verdict that arrives after the caller '
+        'gave up is not a verdict (measured 50.6s before the whole-handler '
+        'deadline existed).'
     )
 
     for _ in range(50):
@@ -440,14 +457,12 @@ async def test_worst_case_stays_inside_the_total_budget(
         await asyncio.sleep(0.02)
     assert threading.active_count() <= threads_before, (
         'the fan-out probe leaked a thread; /healthz must not manufacture the '
-        'very leak its _THREAD_LIMIT check exists to detect'
+        'very leak its thread-limit check exists to detect'
     )
 
 
-async def test_probe_is_single_flight(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
-    """Three /healthz calls against a wedged fan-out cost ONE network-leg entry.
+async def test_probe_is_single_flight(make_probe, monkeypatch):
+    """Three /healthz checks against a wedged fan-out cost ONE network-leg entry.
 
     The watchdog timer fires every 30s. A probe that launched a fresh doomed
     task per call would leak one task per tick for as long as the wedge lasted
@@ -455,9 +470,10 @@ async def test_probe_is_single_flight(
     """
     entered: list[str] = []
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg(entered=entered))
+    probe = make_probe(_WEDGE_AT_ONCE)
 
     for _ in range(3):
-        body, status, _ = await _call_healthz(_make_request(config))
+        body, status, _ = await _call_check(probe)
         assert status == 503
         assert body['checks']['mcp_fanout'] == 'timeout'
 
@@ -471,9 +487,7 @@ async def test_probe_is_single_flight(
     )
 
 
-async def test_probe_task_is_not_cancelled_at_expiry(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
+async def test_probe_task_is_not_cancelled_at_expiry(make_probe, monkeypatch):
     """NO-CANCEL — a healthy-but-cold system self-heals in one cycle.
 
     Budget expiry means "not yet", not "abort". The background task is left
@@ -486,28 +500,29 @@ async def test_probe_task_is_not_cancelled_at_expiry(
     entered: list[str] = []
     gate = asyncio.Event()
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg(entered=entered, gate=gate))
+    probe = make_probe(_WEDGE_AT_ONCE)
 
-    body, status, _ = await _call_healthz(_make_request(config))
+    body, status, _ = await _call_check(probe)
     assert status == 503
     assert body['checks']['mcp_fanout'] == 'timeout'
 
-    probe = app_module._mcp_probe
-    assert probe is not None and not probe.task.done(), (
-        'the probe task must still be live after budget expiry — it was '
-        'cancelled or dropped'
-    )
-    live = probe.task
-    assert live in app_module._MCP_PROBES, (
+    pending = probe.pending_tasks
+    assert len(pending) == 1, (
         'the event loop holds only a WEAK reference to a Task, so an '
         'unreferenced one can be garbage-collected mid-flight; the probe must '
-        'hold a strong reference exactly as _ABANDONED_PROBES/track_task do'
+        f'hold its one live task strongly, got {pending}'
+    )
+    (live,) = pending
+    assert not live.done(), (
+        'the probe task must still be live after budget expiry — it was '
+        'cancelled or dropped'
     )
 
     # Let the SAME task finish. Nothing is re-entered.
     gate.set()
     await asyncio.wait({live}, timeout=5)
 
-    body, status, _ = await _call_healthz(_make_request(config))
+    body, status, _ = await _call_check(probe)
     assert status == 200, body
     assert body['checks']['mcp_fanout'] == 'ok'
     assert len(entered) == 1, (
@@ -519,20 +534,19 @@ async def test_probe_task_is_not_cancelled_at_expiry(
 
 
 # ---------------------------------------------------------------------------
-# The three NON-'timeout' verdict branches
+# The non-'timeout' failure verdicts
 # ---------------------------------------------------------------------------
 
 
 async def test_a_raising_fetch_is_error_and_not_a_missed_deadline(
-    config, clean_probe_state, monkeypatch, caplog,
+    make_probe, monkeypatch, caplog,
 ):
     """A probe that fails FAST is 'error', and must NOT set deadline_exceeded.
 
-    The same invariant the DB loop carries (and has its own test for), stated
-    on ``healthz``'s own comment as load-bearing: ``deadline_exceeded`` is
-    keyed on ``'timeout'`` ALONE. Folding ``'error'`` back into it would make
-    the field lie about WHICH bound was hit, and an operator reading a 503
-    would go looking for a slow fan-out instead of a raising one.
+    ``deadline_exceeded`` is keyed on budget expiry ALONE. Folding ``'error'``
+    into it would make the field lie about WHICH bound was hit, and an
+    operator reading a 503 would go looking for a slow fan-out instead of a
+    raising one.
     """
 
     async def _boom(*_args, **_kwargs):
@@ -541,7 +555,7 @@ async def test_a_raising_fetch_is_error_and_not_a_missed_deadline(
     monkeypatch.setattr(tasks_module, 'first_success', _boom)
 
     with caplog.at_level(logging.WARNING):
-        body, status, _ = await _call_healthz(_make_request(config))
+        body, status, _ = await _call_check(make_probe())
 
     assert status == 503, body
     assert body['checks']['mcp_fanout'] == 'error'
@@ -557,57 +571,31 @@ async def test_a_raising_fetch_is_error_and_not_a_missed_deadline(
     )
 
 
-async def test_a_spent_budget_reports_deadline_exceeded_without_probing(
-    config, clean_probe_state, monkeypatch,
-):
-    """With no budget left, /healthz names the miss and starts NO probe.
+async def test_a_cancelled_probe_is_reported_error_not_laundered(make_probe, monkeypatch):
+    """A probe cancelled out from under the check is reported, not absorbed.
 
-    Launching a fan-out it has already run out of time to observe would cost
-    an MCP round trip per watchdog tick and still report nothing.
-    """
-
-    async def _must_not_be_called(*_args, **_kwargs):
-        pytest.fail(
-            '/healthz launched an MCP probe with none of its budget left — '
-            'the remaining<=0 branch must report the miss, not start work it '
-            'cannot wait for'
-        )
-
-    monkeypatch.setattr(tasks_module, 'first_success', _must_not_be_called)
-    monkeypatch.setattr(app_module, '_HEALTHZ_TOTAL_BUDGET', 0.0)
-
-    body, status, _ = await _call_healthz(_make_request(config))
-
-    assert status == 503, body
-    assert body['checks']['mcp_fanout'] == 'deadline_exceeded'
-    assert body['checks']['deadline_exceeded'] is True
-
-
-async def test_a_cancelled_probe_is_reported_error_not_laundered(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
-    """A probe cancelled out from under the handler is reported, not absorbed.
-
-    Only ``_mcp_probe_state_clear`` or loop shutdown cancels a probe, so a
-    cancelled one means something about THIS PROCESS is unusual — reporting it
-    as 'ok' (or as a wedge) would launder a fact about the dashboard into a
-    verdict about the data plane, which is exactly the confusion the
-    'timeout' vs 'error' split exists to prevent.
+    Only aclose() or loop shutdown cancels a probe, so a cancelled one means
+    something about THIS PROCESS is unusual — reporting it as 'ok' (or as a
+    wedge) would launder a fact about the dashboard into a verdict about the
+    data plane, which is exactly the confusion the 'timeout' vs 'error' split
+    exists to prevent.
     """
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg())
+    probe = make_probe(_WEDGE_AT_ONCE)
 
-    body, _status, _ = await _call_healthz(_make_request(config))
+    body, _status, _ = await _call_check(probe)
     assert body['checks']['mcp_fanout'] == 'timeout'
 
-    probe = app_module._mcp_probe
-    assert probe is not None, 'the expired probe must still be held for the next call'
-    probe.task.cancel()
+    pending = probe.pending_tasks
+    assert len(pending) == 1, 'the expired probe must still be held for the next call'
+    (live,) = pending
+    live.cancel()
     # Let the cancellation LAND — a cancel that has only been requested leaves
     # the task pending, and the next call would report 'timeout' again.
-    await asyncio.wait({probe.task}, timeout=5)
-    assert probe.task.cancelled()
+    await asyncio.wait({live}, timeout=5)
+    assert live.cancelled()
 
-    body, status, _ = await _call_healthz(_make_request(config))
+    body, status, _ = await _call_check(probe)
 
     assert status == 503, body
     assert body['checks']['mcp_fanout'] == 'error'
@@ -617,76 +605,40 @@ async def test_a_cancelled_probe_is_reported_error_not_laundered(
 
 
 # ---------------------------------------------------------------------------
-# The new constants must be READ, which only a behavioural test can show
+# The probe budget must be READ, which only a behavioural test can show
 # ---------------------------------------------------------------------------
-#
-# The earlier form of these two tests substring-matched the constant NAMES
-# against ``inspect.getsource(_probe_mcp_fanout) + inspect.getsource(healthz)``,
-# which includes docstrings and comments — and both names appear in
-# _probe_mcp_fanout's own docstring, so deleting the real read left the test
-# green. A constant is live when CHANGING it changes behaviour; nothing weaker
-# distinguishes READ from MENTIONED.
 
 
-async def test_the_grace_window_constant_is_read_not_merely_declared(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
-    """Zeroing _MCP_FANOUT_OK_GRACE_SECONDS must make a graced probe re-probe."""
-
-    async def _fast(*_args, **_kwargs):
-        return []
-
-    monkeypatch.setattr(tasks_module, 'first_success', _fast)
-    body, status, _ = await _call_healthz(_make_request(config))
-    assert status == 200 and body['checks']['mcp_fanout'] == 'ok'
-
-    # A hanging fan-out: only the grace stamp can answer now.
+async def test_the_probe_budget_is_read_not_merely_declared(make_probe, monkeypatch):
+    """Widening mcp_probe_seconds must widen the observed wait."""
     monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg())
-    body, status, _ = await _call_healthz(_make_request(config))
-    assert body['checks']['mcp_fanout'] == 'ok', body
-
-    # IDENTICAL state, zero grace. The stamp is deliberately NOT cleared —
-    # that is what makes this a test of the CONSTANT rather than of the hook.
-    monkeypatch.setattr(app_module, '_MCP_FANOUT_OK_GRACE_SECONDS', 0.0)
-    body, status, _ = await _call_healthz(_make_request(config))
-
-    assert status == 503, body
-    assert body['checks']['mcp_fanout'] == 'timeout', (
-        'with the grace window at 0.0 a stamp must answer for nothing; a '
-        'verdict that does not move when the constant does is a verdict that '
-        'never read it'
+    short = dataclasses.replace(
+        DEFAULT_HEALTH_BUDGET,
+        db_probe_seconds=0.1,
+        mcp_probe_seconds=0.01,
+        mcp_outstanding_limit_seconds=0.0,
     )
+    long_budget = 0.6
+    long = dataclasses.replace(short, mcp_probe_seconds=long_budget)
 
-
-async def test_the_probe_budget_constant_is_read_not_merely_declared(
-    config, clean_probe_state, wedge_reported_at_once, monkeypatch,
-):
-    """Widening _MCP_PROBE_TIMEOUT must widen the observed wait."""
-    monkeypatch.setattr(tasks_module, 'first_success', _hanging_network_leg())
-
-    monkeypatch.setattr(app_module, '_MCP_PROBE_TIMEOUT', 0.0)
-    body, _status, instant = await _call_healthz(_make_request(config))
+    body, _status, instant = await _call_check(make_probe(short))
     assert body['checks']['mcp_fanout'] == 'timeout'
 
-    app_module._mcp_probe_state_clear()
-    long_budget = 0.6
-    monkeypatch.setattr(app_module, '_MCP_PROBE_TIMEOUT', long_budget)
-    body, _status, waited = await _call_healthz(_make_request(config))
+    body, _status, waited = await _call_check(make_probe(long))
     assert body['checks']['mcp_fanout'] == 'timeout'
 
     # A LOWER bound, which is the race-free half: asyncio.wait cannot return
-    # before its own timeout, so a handler that ignored this constant (or that
+    # before its own timeout, so a probe that ignored this budget (or that
     # pinned the shipped 0.2) could not possibly spend 0.6s here.
     assert waited >= long_budget, (
         f'/healthz answered a wedged fan-out in {waited:.3f}s with '
-        f'_MCP_PROBE_TIMEOUT={long_budget} — the probe is not waiting on the '
-        'constant it claims to be bounded by'
+        f'mcp_probe_seconds={long_budget} — the probe is not waiting on the '
+        'budget it claims to be bounded by'
     )
-    # The pairing rules out a handler that simply always waits: the
-    # zero-budget call has 0.6s of slack against a call that does no I/O.
+    # The pairing rules out a probe that simply always waits.
     assert instant < long_budget, (
-        f'a zero-budget probe took {instant:.3f}s; the wait above is not '
-        'coming from _MCP_PROBE_TIMEOUT at all'
+        f'a {short.mcp_probe_seconds}s-budget probe took {instant:.3f}s; the '
+        'wait above is not coming from mcp_probe_seconds at all'
     )
 
 
@@ -713,7 +665,10 @@ def test_watchdog_probes_the_shallow_endpoint_not_healthz(monkeypatch):
     import pathlib
 
     monkeypatch.delenv('DASHBOARD_WATCHDOG_PROBE_URL', raising=False)
-    watchdog_path = pathlib.Path(__file__).parents[2] / 'scripts' / 'dashboard-watchdog.py'
+    scripts_dir = pathlib.Path(__file__).parents[2] / 'scripts'
+    # sys.path[0] when ExecStart runs the watchdog directly, so `from _systemd import` resolves.
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    watchdog_path = scripts_dir / 'dashboard-watchdog.py'
     spec = importlib.util.spec_from_file_location('dashboard_watchdog', watchdog_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

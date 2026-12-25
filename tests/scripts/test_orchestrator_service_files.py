@@ -109,7 +109,7 @@ def test_dark_factory_orchestrator_service_structure() -> None:
     assert "[Install]" in content
 
     # --- [Unit] ---
-    # After= must chain all four dependencies
+    # After= must chain its dependencies
     after_line = next(
         (ln for ln in content.splitlines() if ln.startswith("After=")), None
     )
@@ -117,7 +117,6 @@ def test_dark_factory_orchestrator_service_structure() -> None:
     assert "network.target" in after_line
     assert "fused-memory.service" in after_line
     assert "reify-jobserver.service" in after_line
-    assert "pytest-jobserver.service" in after_line
     # Wants=, NOT Requires=: a hard Requires= turns a single fused-memory
     # first-start failure (boot race) into a permanent cancel of our start
     # job — systemd never retries a dependency-failed job. See 2026-05-27
@@ -193,7 +192,6 @@ def test_reify_orchestrator_service_structure() -> None:
     assert "network.target" in after_line
     assert "fused-memory.service" in after_line
     assert "reify-jobserver.service" in after_line
-    assert "pytest-jobserver.service" in after_line
     assert "Wants=fused-memory.service" in content
     assert "Requires=fused-memory.service" not in content, (
         "Requires=fused-memory.service is a regression — use Wants= so a "

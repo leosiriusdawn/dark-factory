@@ -35,7 +35,7 @@ from uuid import uuid4
 sys.path.insert(
     0, os.environ.get("RUNPOD_TOOLKIT_PATH", str(Path(__file__).resolve().parents[2] / "runpod-toolkit"))
 )
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator" / "src"))
+import _checkout as _checkout
 from orchestrator.evals.configs import (
     FINAL_RUN_CONFIGS,
     VLLM_EVAL_CONFIGS,

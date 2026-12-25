@@ -193,10 +193,22 @@ _CODEX_ARMS = (
 )
 _REPOINTED_AFTER_SLATE_CHANGE = [_CODEX_ARMS]
 
+# Task 14783 (esc-12492-1): re-anchored after task 12492 retired the main-tip sweep
+# and its run_main_tip_sweep; the task-record half is operational ticket
+# tkt_0RYCASK4STCM3V0D29WH9EJ8RY.
+_VERIFY_MAIN_PROBE = "orchestrator/src/orchestrator/verify_main_probe.py"
+_PROBE_MODULE = (
+    "plans/review-all-s4-verify-run-context-and-runner-contract-prd.capability-manifest.yaml",
+    9156, "ξ", "probe-module",
+    {"kind": "grep", "pattern": "^async def verify_failure_is_preexisting_on_main",
+     "expect": "present", "paths": [_VERIFY_MAIN_PROBE]},
+)
+_REANCHORED_AFTER_SWEEP_RETIREMENT = [_PROBE_MODULE]
+
 _REPAIRED_DESCRIPTORS = [
     *_REANCHORED, *_RESYNCED_TO_TASK_RECORD, *_REPOINTED_AFTER_RENAME,
     *_WIDENED_TO_EVERY_RESTATEMENT, *_RETARGETED_AFTER_4857,
-    *_REPOINTED_AFTER_SLATE_CHANGE,
+    *_REPOINTED_AFTER_SLATE_CHANGE, *_REANCHORED_AFTER_SWEEP_RETIREMENT,
 ]
 
 _RETIRED_TO_MANUAL = [
@@ -304,9 +316,9 @@ def test_repaired_sidecar_carries_the_repaired_descriptor(
     )
 
 
-# Rows whose producer is done. The rest of _REANCHORED and _SUFFIX_GATE are left
-# out: their producers (5324, 6764) are pending, so their forward-looking gates
-# legitimately fail at HEAD.
+# Rows whose producer is done. The rest of _REANCHORED, _SUFFIX_GATE and
+# _PROBE_MODULE are left out: their producers (5324, 6764, 9156) are pending, so
+# their forward-looking gates legitimately fail at HEAD.
 _DONE_PRODUCER_HEADS = [
     r[:4] for r in [
         *_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME,
@@ -587,4 +599,40 @@ def test_codex_arms_gate_follows_a_surviving_arm_constant(
         f"task 5384's delivered_check evaluates {outcome.value} on a configs.py "
         f"holding only {source!r}; it must follow a surviving Codex arm constant, "
         f"not prose and not the retired Terra arm."
+    )
+
+
+@pytest.mark.parametrize(
+    "files,expected",
+    [
+        pytest.param(
+            {_VERIFY_MAIN_PROBE:
+                "async def verify_failure_is_preexisting_on_main(task_id):\n    return False\n"},
+            CheckOutcome.PASS, id="probe-moved",
+        ),
+        pytest.param(
+            {_VERIFY_MAIN_PROBE: "async def run_main_tip_sweep(project_root):\n    return None\n"},
+            CheckOutcome.FAIL, id="sweep-only",
+        ),
+        pytest.param(
+            {"orchestrator/src/orchestrator/verify.py":
+                "async def verify_failure_is_preexisting_on_main(task_id):\n    return False\n"},
+            CheckOutcome.FAIL, id="probe-still-in-verify",
+        ),
+    ],
+)
+def test_probe_module_gate_follows_the_surviving_probe_entry_point(
+        tmp_path, sidecar_rows, files, expected):
+    """9156's probe-module gate opens once verify_main_probe.py defines the
+    pre-existing-on-main probe; the retired run_main_tip_sweep and a probe still
+    left in verify.py do not deliver."""
+    row = _sidecar_row(sidecar_rows, _PROBE_MODULE)
+    repo = committed_repo(tmp_path / "orch", files)
+
+    outcome = evaluate_row(row, repo_root=repo, ref="HEAD")
+    assert outcome is expected, (
+        f"task 9156's probe-module delivered_check evaluates {outcome.value} on a "
+        f"tree holding only {sorted(files)}; it must follow "
+        f"verify_failure_is_preexisting_on_main in verify_main_probe.py, not the "
+        f"retired main-tip sweep and not an unmoved probe."
     )

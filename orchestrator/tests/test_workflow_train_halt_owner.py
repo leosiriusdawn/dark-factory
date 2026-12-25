@@ -457,7 +457,7 @@ def _make_consumer_fixture(
     )
 
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path(f'/tmp/wt-{task_id}')
     wf.event_store = None
 
@@ -720,7 +720,7 @@ async def test_consumer_no_merge_worker_preserves_existing_path(
         # merge_worker intentionally omitted → None
     )
     wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
+    wf.artifacts.read_iteration_entries = MagicMock(return_value=([], []))
     wf.worktree = Path('/tmp/wt-103-noworker')
     wf.event_store = None
 

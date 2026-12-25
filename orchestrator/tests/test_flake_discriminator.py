@@ -50,7 +50,7 @@ from _xdist_crash_fixtures import (
 )
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import VerifyResult, this_verify_host
 from orchestrator.verify_categories import FailureCategory
 
 
@@ -163,20 +163,28 @@ TEST_OUTPUT = (
 NO_NODEID_TEST_OUTPUT = 'ruff: 3 errors found in src/\n'
 
 
+#: This machine, as ``verify.this_verify_host`` names it (task 10240).
+_THIS_HOST = this_verify_host()
+
+
 def _failing_result(
     test_output: str = TEST_OUTPUT,
     *,
     lint_output: str = '',
     type_output: str = '',
     failing_leg_categories: Sequence[str] | None = ('test_failure',),
+    ran_on_host: str | None = _THIS_HOST,
 ) -> VerifyResult:
     """The failing VerifyResult handed to the discriminator.
 
     Records one category per failing leg by default, as production
     ``run_verification`` always does; pass ``None`` or ``()`` to model a
-    result whose legs were never recorded.
+    result whose legs were never recorded.  Stamped with THIS machine by
+    default, as ``LocalRunner.run_merge_verify`` stamps a merge-gate red (task
+    10240), so the merge gate's same-host rule admits the re-run.
     """
     return VerifyResult(
+        ran_on_host=ran_on_host,
         passed=False,
         test_output=test_output,
         lint_output=lint_output,
@@ -699,6 +707,289 @@ class TestTheMergeGateReRunsOnlyAtMerge:
             )
 
         rerun.assert_not_awaited()
+
+
+
+class TestMergeGateReRunsOnlyOnTheFailingHost:
+    """Task 10240: a merge-gate re-run is evidence about the red only on the machine
+    the red ran on.  The discriminator refuses before any re-run when the failing
+    result names another host, or none; every observation records both hosts."""
+
+    def _confirm(self, verify_module, tmp_path, failing, *, call_site='merge_gate'):
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rerun = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rerun):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    failing, call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+        return s, rerun
+
+    def test_a_red_from_another_host_is_unconfirmable_and_not_re_run(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host='some-other-host'),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'rerun_host_differs_from_failing_host', s
+        assert (s.failing_host, s.rerun_host) == ('some-other-host', _THIS_HOST), s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        rerun.assert_not_awaited()
+
+    def test_a_red_naming_no_host_is_unconfirmable_and_not_re_run(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host=None),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'failing_host_unknown', s
+        assert (s.failing_host, s.rerun_host) == (None, _THIS_HOST), s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        rerun.assert_not_awaited()
+
+    def test_a_red_from_this_host_is_re_run_and_records_both_hosts(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(verify_module, tmp_path, _failing_result())
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert (s.failing_host, s.rerun_host) == (_THIS_HOST, _THIS_HOST), s
+        rerun.assert_awaited()
+
+    def test_the_main_probe_still_re_runs_a_foreign_red_and_records_both_hosts(
+        self, tmp_path: Path,
+    ) -> None:
+        """The rule is merge-gate only: the main probe re-runs on a probe worktree
+        pinned at main, by design another tree, and its verdict lands nothing."""
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s, rerun = self._confirm(
+            verify_module, tmp_path, _failing_result(ran_on_host='some-other-host'),
+            call_site='main_probe',
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        assert (s.failing_host, s.rerun_host) == ('some-other-host', _THIS_HOST), s
+        rerun.assert_awaited()
+
+    def test_apply_returns_a_foreign_red_red_with_the_observation(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        failing = _failing_result(ran_on_host='some-other-host')
+        rerun = AsyncMock(return_value=_result(True))
+        with patch.object(verify_module, 'run_verification', rerun):
+            out = asyncio.run(
+                verify_module.apply_merge_flake_suppression(
+                    failing,
+                    worktree=tmp_path,
+                    config=_make_config(tmp_path),
+                    module_configs=[_module_config('orchestrator')],
+                )
+            )
+
+        assert out.passed is False, out
+        assert out.category != 'merge_flake_suppressed', out
+        assert out.flake_suppression is not None, out
+        assert out.flake_suppression.verdict is FlakeVerdict.unconfirmable
+        assert (
+            out.flake_suppression.unconfirmable_reason
+            == 'rerun_host_differs_from_failing_host'
+        )
+        rerun.assert_not_awaited()
+
+
+#: A pyproject registering the marker the merge gate refuses to suppress.
+_REGISTERS_SECURITY_INVARIANT = (
+    '[tool.pytest.ini_options]\n'
+    'markers = ["security_invariant: guards a security invariant"]\n'
+)
+
+
+class TestSecurityInvariantRedIsNeverSuppressed:
+    """Task 10240: a merge-gate red that includes a ``security_invariant`` test is
+    never suppressed, however its isolated re-run went.  The marker is read by a
+    collection probe (``verify.marker_selects_any``), patched here by attribute as
+    ``run_verification`` is."""
+
+    def _confirm(self, verify_module, tmp_path, *, probe, rerun_passes=True, call_site='merge_gate'):
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        rerun = AsyncMock(
+            return_value=_result(True) if rerun_passes else _rerun_result(TEST_OUTPUT),
+        )
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            patch.object(verify_module, 'marker_selects_any', probe),
+        ):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
+                    _failing_result(), call_site=call_site, role=_role_asked_at(call_site),
+                )
+            )
+        return s
+
+    def test_a_marked_red_that_passes_alone_is_unconfirmable(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'security_invariant', s
+        assert s.test_ids == (FAILED_ID, SECOND_FAILED_ID), s
+        probe.assert_awaited()
+        assert probe.await_args is not None
+        assert probe.await_args.kwargs['marker'] == 'security_invariant'
+
+    def test_an_undetermined_probe_is_unconfirmable(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.UNKNOWN)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == 'security_invariant_undetermined', s
+
+    def test_an_unmarked_red_that_passes_alone_is_still_suppressible(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.NONE)
+        s = self._confirm(verify_module, tmp_path, probe=probe)
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        probe.assert_awaited()
+
+    def test_a_red_that_fails_alone_stays_fails_in_isolation_unprobed(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe, rerun_passes=False)
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s
+        probe.assert_not_awaited()
+
+    def test_the_main_probe_never_asks_for_the_marker(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        probe = AsyncMock(return_value=verify_module.MarkerSelection.SOME)
+        s = self._confirm(verify_module, tmp_path, probe=probe, call_site='main_probe')
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s
+        probe.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ('selections', 'expected_reason'),
+        [
+            pytest.param(('UNKNOWN', 'SOME'), 'security_invariant', id='some-outranks-earlier-unknown'),
+            pytest.param(('NONE', 'UNKNOWN'), 'security_invariant_undetermined', id='unknown-plus-none-is-undetermined'),
+        ],
+    )
+    def test_cross_group_precedence(
+        self, tmp_path: Path, selections: tuple[str, str], expected_reason: str,
+    ) -> None:
+        """Two module groups: a SOME in any group wins over an UNKNOWN probed
+        before it, and an UNKNOWN beside a NONE is still undetermined."""
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        shared_id = 'shared/tests/test_s.py::test_t'
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py', 'shared/tests/test_s.py')
+        by_prefix = dict(zip(('orchestrator', 'shared'), selections, strict=True))
+        probed: list[str] = []
+
+        async def probe(tree, config, module_config, ids, *, marker):
+            probed.append(module_config.prefix)
+            return verify_module.MarkerSelection[by_prefix[module_config.prefix]]
+
+        rerun = AsyncMock(return_value=_result(True))
+        with (
+            patch.object(verify_module, 'run_verification', rerun),
+            patch.object(verify_module, 'marker_selects_any', probe),
+        ):
+            s = asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, _make_config(tmp_path),
+                    [_module_config('orchestrator'), _module_config('shared')],
+                    _failing_result(f'FAILED {FAILED_ID}\nFAILED {shared_id}\n'),
+                    call_site='merge_gate', role=_role_asked_at('merge_gate'),
+                )
+            )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s
+        assert s.unconfirmable_reason == expected_reason, s
+        assert probed == ['orchestrator', 'shared'], probed
+
+    @pytest.mark.parametrize(
+        ('tree_files', 'probed', 'expected'),
+        [
+            pytest.param(
+                {'orchestrator/pyproject.toml': '[tool.pytest.ini_options]\nmarkers = ["slow: slow tests"]\n'},
+                False, 'NONE', id='pyproject-registers-only-slow',
+            ),
+            pytest.param({}, False, 'NONE', id='no-pytest-config-in-tree'),
+            pytest.param(
+                {'orchestrator/pyproject.toml': '[tool.pytest.ini_options\nmarkers = ['},
+                True, 'SOME', id='malformed-pyproject',
+            ),
+            pytest.param({'orchestrator/pytest.ini': '[pytest]\n'}, True, 'SOME', id='pytest-ini-governs'),
+            pytest.param(
+                {'orchestrator/pyproject.toml': _REGISTERS_SECURITY_INVARIANT},
+                True, 'SOME', id='pyproject-registers-the-marker',
+            ),
+        ],
+    )
+    def test_the_registration_gate_skips_the_probe_only_on_proof(
+        self, tmp_path: Path, tree_files: dict[str, str], probed: bool, expected: str,
+    ) -> None:
+        """The static registration gate, at the seam, for every config lookup
+        outcome: only positive proof that the marker is unregistered skips the
+        collection subprocess (answer NONE); every other outcome runs it, and
+        the patched rc-0 collection answers SOME."""
+        from orchestrator import verify as verify_module
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+        for rel, text in tree_files.items():
+            (tmp_path / rel).write_text(text)
+        run_cmd = AsyncMock(return_value=(0, '', False))
+        with patch.object(verify_module, '_run_cmd', run_cmd):
+            answer = asyncio.run(
+                verify_module.marker_selects_any(
+                    tmp_path, _make_config(tmp_path), _module_config('orchestrator'),
+                    [FAILED_ID], marker='security_invariant',
+                )
+            )
+
+        assert answer is verify_module.MarkerSelection[expected]
+        assert run_cmd.await_count == (1 if probed else 0)
 
 
 class TestConfirmIsolatedRerunVerdictTotality:

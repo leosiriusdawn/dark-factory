@@ -3,8 +3,10 @@
 :func:`red_verify_outcome` answers one question for a verify that did not
 pass: which blocked outcome, with which frozen reason prefix, does this
 failure earn?  The arms run in a fixed order -- flock-worktree contention,
-the unscoped type-check gate, persistent ENOSPC, persistent infra-transient,
-a pre-existing main-HEAD break, and finally the task-fault outcome with its
+a stale candidate (a red single with no infra cause whose branch has moved
+past the tip the candidate merged, task 3962), the unscoped type-check gate,
+persistent ENOSPC, persistent infra-transient, a pre-existing main-HEAD
+break, and finally the task-fault outcome with its
 failing-id, merge-skew, timeout loop-breaker, dry-run and deferred main-health
 enrichments.  An entry that carries other requests (a red batch's owner)
 spawns no dry run and no main-health probe: the culprit scan decides who
@@ -17,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 from collections.abc import Sequence
 from enum import StrEnum
 from typing import Any
 
 from escalation.models import Escalation
-from shared.merge_evidence import Check, CheckKind
+from shared.merge_evidence import Check, CheckKind, VerdictFacts
 
 from orchestrator.dry_run_unblock import investigation_in_flight, investigation_task_name
 from orchestrator.event_store import EventStore
@@ -34,13 +37,30 @@ from orchestrator.merge_lane.disposition import (
     SkewEvidence,
     classify_merge_failure_disposition,
 )
+from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_arm import (
+    ArmCandidate,
+    ArmPorts,
+    ArmResult,
+    BlameOnly,
+    KnownRedHandles,
+    RedAtRoot,
+    Release,
+    TodaysPath,
+    arm_from_probe,
+    take_red,
+)
 from orchestrator.merge_lane.main_health_probe import (
+    ConfirmedBreak,
     MainHealthProbeHandles,
+    ProbeAnswer,
     classify_main_health_red,
     spawn_main_health_probe,
 )
-from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import MergeBlockCategory, StaleCandidate
 from orchestrator.merge_lane.ports import VerifyPort
+from orchestrator.merge_lane.root_control import FileCheck, red_test_modules
+from orchestrator.merge_lane.stale_candidate import overtaken_candidate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import (
@@ -52,6 +72,7 @@ from orchestrator.verify import (
 )
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_classify import reports_disk_full
+from orchestrator.verify_known_red import without_checks
 from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
     is_flock_contention_failure,
@@ -79,6 +100,9 @@ def transient_infra_reason(cause: str, message: str) -> str:
     """The ``'<prefix> (<cause>): <message>'`` reason of a transient-infra hold."""
     return f'{TRANSIENT_INFRA_REASON_PREFIX} ({cause}): {message}'
 
+
+#: Opens the note naming the failing checks of a blamed red that are main's known reds (task 12439).
+KNOWN_RED_BLAME_NOTE_PREFIX = "main's known reds, not this task's:"
 
 MAIN_HEALTH_PROBE_PENDING_NOTE = (
     'provisional: an off-critical-path main-health probe is still checking '
@@ -480,8 +504,11 @@ class RedVerifyContext:
     for every caller but the worker's lane verify, which makes the dry-run
     spawn a no-op and runs the main-health probe synchronously.
     *merge_base_sha* and *main_sha* are the dispatch-time base facts; both
-    must be set for merge-skew attribution to run.  *origin_is_local* records
-    (but never steers by) where the verify ran (task 2565).  *own_members*
+    must be set for merge-skew attribution to run.  *merge_sha* is the
+    verified candidate; ``None`` skips the stale-candidate check
+    (:meth:`overtaken`, task 3962).  *origin_is_local* records
+    (but never steers by) where the verify ran (task 2565).  *on_main_probe_answer*
+    is told main's probe answer, synchronous or deferred (the merge test schedule's would-leaks).  *own_members*
     counts the requests the verified entry carries as its own; an owner of
     two or more is investigated by the culprit scan, not here, so every
     investigation of the owner goes through a method that owns that rule:
@@ -499,13 +526,36 @@ class RedVerifyContext:
     main_health_probe_handles: MainHealthProbeHandles | None
     merge_base_sha: str | None
     main_sha: str | None
+    merge_sha: str | None
     origin_is_local: bool
     own_members: int = 1
+    on_main_probe_answer: ProbeAnswer | None = None
+    # The known-red book's inputs (task 12435): the entry's root, the book with the lane's control
+    # spawner (only the lane's own in-flight verify passes one), and the verdict's facts.
+    root_commit: str | None = None
+    known_red: KnownRedHandles | None = None
+    facts: VerdictFacts | None = None
+    # Task 12439: the failing files stale at the root (None: every one), the tested tree's tasks,
+    # whether the culprit scan takes this red, and whether a main probe may run for it.
+    stale_files: frozenset[str] | None = None
+    member_task_ids: frozenset[str] = frozenset()
+    will_be_scanned: bool = False
+    probe_main: bool = True
+    #: Told a break the deferred main probe confirmed; set when the known-red arm's probe may arm.
+    on_main_confirmed: ConfirmedBreak | None = None
 
     @property
     def investigates_owner(self) -> bool:
         """Whether this red earns its owner a dry run and a main-health probe: a red single does."""
         return self.own_members < 2
+
+    async def overtaken(self) -> StaleCandidate | None:
+        """The candidate's tips when its branch has moved past the tip it merged; None for a batch owner or no *merge_sha*."""
+        if not self.investigates_owner or self.merge_sha is None:
+            return None
+        return await overtaken_candidate(
+            self.git_ops, merge_sha=self.merge_sha, branch=self.req.branch.full_name,
+        )
 
     def bump_timeouts(self, exhausted_message: str) -> None:
         """Count one more consecutive timeout; warn *exhausted_message* once the budget is spent."""
@@ -522,28 +572,77 @@ class RedVerifyContext:
             event_store=self.event_store, verifier=self.verifier,
         )
 
+    async def take_known_red(self, verify: VerifyResult) -> ArmResult:
+        """What the known-red arm does with this red (plans/rotating-merge-test-schedule-prd.md §6.7).
+
+        A failure inside the arm is logged and gives today's path: the book never makes a red worse.
+        """
+        red = RedAtRoot(
+            candidate=ArmCandidate(
+                book_present=self.known_red is not None,
+                facts=self.facts,
+                red_test_modules=red_test_modules(verify.units),
+                root_commit=self.root_commit,
+                will_be_scanned=self.will_be_scanned,
+                stale_files=self.stale_files,
+            ),
+            member_task_ids=self.member_task_ids,
+            request_id=self.req.request_id,
+            task_id=self.req.task_id,
+        )
+        ports = ArmPorts(
+            git_ops=self.git_ops, config=self.req.config, module_configs=self.req.config.module_configs_or_empty,
+            event_store=self.event_store, escalation_queue=self.escalation_queue,
+        )
+        try:
+            return await take_red(self.known_red, red, settings=self.req.config.merge_known_red, ports=ports)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception('known-red: the arm failed on the red of %s; the red is unchanged', self.req.task_id)
+            return TodaysPath()
+
     async def classify_main_health(self, verify: VerifyResult) -> MergeOutcome | None:
         """The synchronous main-health probe's outcome; None when the probe is deferred or the owner not investigated."""
-        if self.main_health_probe_handles is not None or not self.investigates_owner:
+        if self.main_health_probe_handles is not None or not self.investigates_owner or not self.probe_main:
             return None
         return await classify_main_health_red(
             self.git_ops, self.req, verify, self.event_store, escalation_queue=self.escalation_queue,
+            on_answer=self.on_main_probe_answer,
             origin_is_local=self.origin_is_local,
         )
 
     def spawn_main_health_probe(self, verify: VerifyResult) -> bool:
         """Spawn the deferred main-health probe; True when one is in flight."""
-        if not self.investigates_owner:
+        if not self.investigates_owner or not self.probe_main:
             return False
         return spawn_main_health_probe(
             self.main_health_probe_handles, self.git_ops, self.req, verify,
             escalation_queue=self.escalation_queue, event_store=self.event_store,
-            origin_is_local=self.origin_is_local,
+            origin_is_local=self.origin_is_local, on_answer=self.on_main_probe_answer,
+            on_confirmed=self.on_main_confirmed,
+        )
+
+    def after_blame(self, taken: BlameOnly) -> RedVerifyContext:
+        """This context for a red blamed past main's armed checks: a main probe only for *taken*'s probe checks."""
+        if not taken.probe_checks:
+            return dataclasses.replace(self, probe_main=False)
+        return self.probe_arms(taken)
+
+    def probe_arms(self, taken: TodaysPath | BlameOnly) -> RedVerifyContext:
+        """This context with a deferred probe that arms those of *taken*'s checks the confirming probe saw failing on main."""
+        if self.known_red is None or not taken.probe_checks:
+            return self
+        return dataclasses.replace(
+            self, on_main_confirmed=functools.partial(arm_from_probe, self.known_red.book, taken.probe_checks),
         )
 
 
-async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
-    """The blocked outcome a red post-merge *verify* earns, arm by arm in priority order."""
+async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome | MainRedRelease:
+    """The blocked outcome a red post-merge *verify* earns, arm by arm in priority order.
+
+    In known-red mode on, a red whose failing checks all fail on the root is released instead.
+    """
     infra = infra_red(verify)
     # Flock-worktree-contention sentinel (task 2307 β): a laptop-side verify
     # reported that .merge_verify.lock was already held (task 2306 α).  Checked
@@ -563,6 +662,15 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             reason=f'Post-merge verification blocked: {verify.summary} [category: {verify.category}]',
             failure_category=verify.category,
         )
+
+    # Stale candidate (task 3962): the branch has moved past the tip this
+    # candidate merged, so the red says nothing about the branch as it is now.
+    # Infra reds blame no branch and keep their own routing; every arm below
+    # either blames the branch or spends a probe on a tree nobody will land.
+    if infra is None:
+        stale = await ctx.overtaken()
+        if stale is not None:
+            return _stale_candidate_outcome(verify, stale, ctx.req.branch.full_name)
 
     # Unscoped-gate sentinel: check this BEFORE the ENOSPC guard because the
     # sentinel's type_output field carries type-check output (gate.detail) that
@@ -595,6 +703,18 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             f'and did not clear after retry. {verify.summary}',
         )
 
+    # The known-red arm (tasks 12435, 12439): in log a detached control that steers nothing; in on a
+    # control on the root that may release the request or narrow its blame to main's other checks.
+    taken = await ctx.take_known_red(verify)
+    if isinstance(taken, Release):
+        return taken.release
+    if isinstance(taken, BlameOnly):
+        blamed = without_checks(verify, (check.covered for check in taken.armed))
+        return await _task_fault_outcome(
+            blamed, ctx.after_blame(taken), known_red_note=known_red_blame_note(taken.armed),
+        )
+    ctx = ctx.probe_arms(taken)
+
     # Main-health probe: classify whether this failure is pre-existing on bare
     # main HEAD rather than introduced by this merge.  The merge worktree is
     # already cleaned up; the probe builds its own _mainprobe- worktree and
@@ -610,6 +730,23 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     if main_health_outcome is not None:
         return main_health_outcome
     return await _task_fault_outcome(verify, ctx)
+
+
+def _stale_candidate_outcome(verify: VerifyResult, stale: StaleCandidate, branch: str) -> MergeOutcome:
+    """The blocked outcome of a red on a candidate *branch* has moved past: no dry run, probe or disposition."""
+    return MergeOutcome(
+        'blocked',
+        reason=(
+            f'Post-merge verification failed on a stale candidate: {branch} was '
+            f'verified at {stale.verified_tip} but has since moved to '
+            f'{stale.live_tip}, so this red says nothing about the live tip. '
+            f'{verify.summary} [category: {verify.category}]'
+        ),
+        failure_category=verify.category,
+        failure_cause_hint=verify.cause_hint,
+        block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+        stale_candidate=stale,
+    )
 
 
 def _unscoped_gate_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
@@ -648,9 +785,22 @@ def _transient_infra_outcome(verify: VerifyResult, cause: str, message: str) -> 
     return MergeOutcome('blocked', reason=reason)
 
 
-async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
+def known_red_blame_note(armed: Sequence[FileCheck]) -> str:
+    """The note a red blamed past main's known reds carries: which failing checks are main's, not the task's."""
+    if not armed:
+        return ''
+    ids = ', '.join(check.test_id for check in armed)
+    return (
+        f'[{KNOWN_RED_BLAME_NOTE_PREFIX} {ids}. They fail on main too and the known-red book holds them open, '
+        'so this task need not fix them; the test output below still shows them.]'
+    )
+
+
+async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext, *, known_red_note: str = '') -> MergeOutcome:
     detail = verify.failure_report()
     reason = await _task_fault_reason(verify, ctx.git_ops)
+    if known_red_note:
+        reason = f'{reason}\n\n{known_red_note}'
     if detail:
         reason = f'{reason}\n\n{detail}'
     # Merge-skew attribution (task 2383 β) runs BEFORE the dry-run spawn so the

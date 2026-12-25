@@ -18,8 +18,8 @@ from typing import Any
 
 import audit_resume_charter_breaches as arc
 import pytest
-from legibility.inventory import encode_cwd
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
+from shared.session.records import encode_cwd
 
 MERGE_REQUEST = 'mcp__escalation__merge_request'
 SET_TASK_STATUS = 'mcp__fused-memory__set_task_status'

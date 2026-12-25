@@ -108,7 +108,7 @@ _STANDING_RULES = (
     '`get_task` first, for every action; act on what the store says now.',
     f'Skip, recording `{_SKIPPED}` with why, a task that is in-progress or '
     f'{" or ".join(state.TERMINAL_STATUSES)}, or whose task branch already carries commits.',
-    'Metadata writes merge; never pass `append=True`.',
+    "Every metadata write states `metadata_mode='merge'`; `text_mode='append'` is for `details` only.",
     'Never write a task whose metadata carries `trigger_chain` (the gate), nor its dependencies.',
     f'An action whose effect the task already shows is recorded `{_APPLIED}` with no write, so '
     'an action batched twice is applied once.',

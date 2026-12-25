@@ -1152,14 +1152,6 @@ _ADJUDICATED_TMP_PROJECT_ROOT_LITERALS: dict[str, _Adjudicated] = {
             'from that list as already-adjudicated'
         ),
     ),
-    'test_review_checkpoint_full_gate.py': _Adjudicated(
-        sites=1,
-        reason=(
-            'same ReviewCheckpoint `/tmp/pytest`-guard family, and censused '
-            'rather than renamed, for the same reason as '
-            'test_review_checkpoint_cap.py above'
-        ),
-    ),
     'test_review_checkpoint_pre_test.py': _Adjudicated(
         sites=1,
         reason=(
@@ -1215,7 +1207,7 @@ def _tmp_literal(value: ast.expr) -> str | None:
     ``/tmp`` literal is the one that LOOKS sandboxed while sitting outside the
     retention sweep — the confusion this whole lineage is about.  The prefix is
     ``/tmp`` and not ``/tmp/`` because ``Path('/tmp')`` itself is a live site
-    (test_review_checkpoint_cap.py, test_review_checkpoint_full_gate.py); the
+    (test_review_checkpoint_cap.py); the
     cost is that a hypothetical ``/tmpfoo`` would also match, which is a
     false-positive costing one allowlist line rather than a blind spot.
 

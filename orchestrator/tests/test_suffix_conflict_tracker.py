@@ -127,7 +127,7 @@ def _make_tracker(
     frozen_requests=None,
     frozen_prefix_tip=None,
     retire_item=None,
-    is_reserved=None,
+    is_hidden=None,
     waiting=None,
     settings=None,
 ) -> SuffixConflictTracker:
@@ -162,17 +162,17 @@ def _make_tracker(
         def _default_retire_item(rid):
             return None
         retire_item = _default_retire_item
-    if is_reserved is None:
-        def _default_is_reserved(rid):
+    if is_hidden is None:
+        def _default_is_hidden(rid):
             return False
-        is_reserved = _default_is_reserved
+        is_hidden = _default_is_hidden
     return SuffixConflictTracker(
         git_ops=lambda: git_ops,
         lane_buffers=lane_buffers,
         frozen_requests=frozen_requests,
         frozen_prefix_tip=frozen_prefix_tip,
         retire_item=retire_item,
-        is_reserved=is_reserved,
+        is_hidden=is_hidden,
         waiting=waiting,
         settings=MergePoolConfig() if settings is None else settings,
     )
@@ -759,7 +759,7 @@ class TestTrackerBounceWithoutWorker:
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_prefix_tip=lambda s: 'FROZENTIP',
-            is_reserved=lambda rid: rid == reserved.request_id,
+            is_hidden=lambda rid: rid == reserved.request_id,
         )
         tracker.graph = SuffixConflictGraph(
             nodes=(reserved.request_id, peer.request_id),

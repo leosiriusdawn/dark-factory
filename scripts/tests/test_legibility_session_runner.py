@@ -28,12 +28,13 @@ from legibility.session_runner import (
     SessionRunner,
     StageSpec,
 )
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import WorkKind
+from shared.account_state import AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
+from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import UsageCapConfig
-from shared.invocation_outcome import AuthFailed
-from shared.testing import make_gate_mock
+from shared.testing import drive_to, make_gate_mock
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
@@ -488,12 +489,8 @@ def test_a_reserve_refusal_naming_rejected_credentials_promises_no_release(
 
 
 def _reject_credentials(gate, name: str) -> None:
-    """Mark *name* AUTH_FAILED as a real 401 on it would, through the gate's
-    public lease-and-report seams (cf. ``shared.testing_reserve.cap_account``)."""
-    others = [acct for acct in gate.account_names if acct != name]
-    lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
-    assert lease is not None and lease.name == name, lease
-    usage_gate.InvokeSlot(gate, lease).report(AuthFailed(status=401))
+    """Mark *name* AUTH_FAILED as a real 401 would, via ``shared.testing.drive_to``."""
+    drive_to(gate, name, AccountPhase.AUTH_FAILED)
     assert name in gate.auth_failed_account_names
 
 
@@ -509,3 +506,21 @@ def test_a_census_call_declares_background_work(fake_claude_cli, sentinel_login)
     work_class = admission.kwargs.get('work_class')
     assert work_class is not None, admission
     assert work_class.kind is WorkKind.BACKGROUND
+
+
+def test_a_session_runner_keeps_and_sweeps_its_config_dir_under_its_scratch_root(
+    tmp_path, private_tempdir, plant_dead_pid_dir, pool_roster, sentinel_login,
+):
+    prefix = CONFIG_DIR_PREFIX + 'legibility-session-'
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    ghost = plant_dead_pid_dir(scratch, prefix)
+    reset_sweep_once_state(prefix)
+    accounts_file, env_file = pool_roster('a')
+    gate = account_pool.build_pool(accounts_file=accounts_file, env_file=env_file)
+
+    with SessionRunner(gate, label='t', scratch_root=scratch):
+        assert (scratch / f'{prefix}{os.getpid()}').is_dir()
+        assert list(private_tempdir.glob(f'{prefix}*')) == []
+
+    assert not ghost.exists()

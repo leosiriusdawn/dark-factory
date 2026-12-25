@@ -157,20 +157,21 @@ def _recording_coordinator() -> MagicMock:
 
 
 class TestTaskReportFromRun:
-    def _metrics(self) -> WorkflowMetrics:
+    def _metrics(self, **steward: Any) -> WorkflowMetrics:
         return WorkflowMetrics(
             total_cost_usd=1.25, total_duration_ms=4321, agent_invocations=6,
-            execute_iterations=3, verify_attempts=2,
+            execute_iterations=3, verify_attempts=2, **steward,
         )
 
     def test_a_done_run(self):
         terminal = TerminalReport(
             outcome=WorkflowOutcome.DONE, reason='', phase=WorkflowState.DONE, detail='',
-            category=None, merge_sha='m' * 40,
+            category=None,
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 2, 0.5, 1,
+            _assignment(), terminal,
+            self._metrics(steward_invocations=1, steward_cost_usd=0.5), 2,
             block_reason='', completed_at=_COMPLETED_AT,
         )
 
@@ -180,7 +181,7 @@ class TestTaskReportFromRun:
             verify_attempts=2, review_cycles=2, steward_cost_usd=0.5, steward_invocations=1,
             completed_at=_COMPLETED_AT, block_reason='', block_detail='', block_phase='',
             block_category='', counts_against_requeue_cap=True, api_error_status=None,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha='m' * 40,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
     def test_a_blocked_run_names_the_phase_it_blocked_from(self):
@@ -192,7 +193,7 @@ class TestTaskReportFromRun:
         )
 
         report = task_report_from_run(
-            _assignment(), terminal, self._metrics(), 0, 0.0, 0,
+            _assignment(), terminal, self._metrics(), 0,
             block_reason='hard_cancel: drain', completed_at=_COMPLETED_AT,
         )
 
@@ -203,7 +204,7 @@ class TestTaskReportFromRun:
             completed_at=_COMPLETED_AT, block_reason='hard_cancel: drain',
             block_detail='3 tests failed', block_phase='verify', block_category='task_failure',
             counts_against_requeue_cap=False, api_error_status=429,
-            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None, merge_sha=None,
+            requeue_cause=RequeueCause.UNCLASSIFIED, charter_class=None,
         )
 
 

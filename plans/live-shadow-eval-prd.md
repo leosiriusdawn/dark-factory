@@ -677,6 +677,18 @@ are asked the same question, so a family's bias toward its own kind shows as a g
    - **`cap_excluded`, reason `provider_limit`,** for an endpoint candidate's HTTP 429 or 402
      that no detector classifies yet (eval outcome `provider_limit`). This holds until tasks
      7530 and 7994 classify those limits.
+   - **`cap_excluded`, reason `chatgpt_login_absent`,** for a codex cell whose run did not
+     reach done while the ChatGPT login is absent (task 14423). The login was there when the
+     arm opened and has gone since, or the cell was re-opened without it; a codex child runs
+     on no other credential, so the run says nothing of the candidate. Every runner shape
+     decides it by one rule,
+     `orchestrator/src/orchestrator/evals/shadow_chatgpt_login.py::ended_without_chatgpt_login`:
+     the implementer-family runners and the architect runner alike. Known limit: the rule reads
+     the login again at run end rather than carrying the refusal the dispatch returned, so a
+     login that changes during the run misjudges the cell. A cell that failed on its own
+     merits is excluded when the login has gone by its end (a logout, or an `auth.json` read
+     mid-rewrite), and a cell refused at dispatch is scored, and counts toward the failure
+     streak, when the login was restored before its end.
    - **A non-pool backend never waits on the Claude pool.** codex, zcode, mimo and
      endpoint-routed claude take no Claude pool slot (`invoke_with_cap_retry`'s unleased
      slot). They neither park on, lease from nor sleep their own window behind a frozen
@@ -1002,9 +1014,190 @@ are asked the same question, so a family's bias toward its own kind shows as a g
     architect-codex-gpt6.3-astra` once task 14423 lands. No arm is enabled before its route's
     run is recorded here, and a route that leaves no plan.json loses its arm.
 
+    **Measured 2026-12-20 (gate task 14609).** An operator ran each route from an unsandboxed
+    interactive shell on the orchestrator host, at main `e0f9cfed16`, on fixture
+    `orchestrator/src/orchestrator/evals/tasks/df_task_12.json`, as `uv run --project
+    orchestrator orchestrator eval --config dark-factory-orchestrator.yaml --task <fixture>
+    --config-name <arm>`. `ZAI_API_KEY` reaches that command from the checkout's `.env` through
+    the CLI's `load_dotenv()`. Each cell ran on a subscription: GLM on the Coding Plan key, codex
+    on the ChatGPT login (`EVAL_PROFILE` `codex_auth`, task 14423).
+    - `architect-glm-5.4-endpoint`: rc 0, `plan_steps` 2, `terminal_kind` `planned`, 40 turns,
+      591 s. **Route proved.** `invocation_errors` is not empty, but its one entry is the
+      Claude plan judge's: `judge` / `cap_hit` ("You've hit your weekly limit"). The plan went
+      unjudged, so its `plan_quality` 1.0 is the structural score
+      (`architect_eval.py::_plan_quality`), and the architect leg is clean.
+    - `architect-codex-gpt6.3-astra`: rc 0, `plan_steps` 0, `terminal_kind` `none`,
+      `invocation_errors` null. **Unmeasured, not unable**: the model was never reached. The
+      codex child exited 1 within 4 s with no stdout: `failed to initialize in-process
+      app-server client: Permission denied`, after EACCES at `~/.codex/tmp/arg0-linux`. The
+      refusal comes from the eval cell's OWN landlock sandbox, which has no write row for
+      codex's home (`orchestrator/src/orchestrator/agents/write_set.py::build_write_set`), not
+      from the dispatched session's sandbox as task 14579 supposed. So it fails from any shell,
+      and plan-tools' write of plan.json was never reached. Task 7003 owns the grant. The
+      arm's removal is not filed: the PRD's rule is for a route whose model leaves no plan,
+      and this one was never asked. The cell also floored the dead launch at 0.0 as a
+      candidate no-plan instead of excluding it as unmeasurable, which task 14739 fixes.
+      The live proof is re-run once task 7003 lands, under gate task 14742.
+    - `architect-glm-5.4-zcode` (optional): rc 0, `plan_steps` 0, `terminal_kind` `none`,
+      `invocation_errors` null, 35 turns, 1423 s. **Unable.** GLM-5.4 worked the plan out but
+      answered "plan-tools were not callable this session". ZCode 0.17.1 spawns the
+      plan-tools server from `$HOME/.zcode/cli/config.json` but does not expose its tools to
+      the model. Outside the sandbox, with the same config, it listed 15 tools and none was a
+      plan tool. Task 14743 removes the arm. The implementer arm `glm-5.4-zcode` needs
+      plan-tools too (`mark_step_committed`).
+    - `architect-gemini-4-neon-high-antigravity`: not run; its sign-in (task 14568) is not
+      provisioned.
+
+    No arm was enabled in any project's `shadow_eval.candidates`.
+
     Residuals. codex reads the servers in `~/.codex/config.toml` and ignores
     `strict_mcp_config`; agy enforces no tool lists; the isolation probe does not certify a
     codex, zcode or agy leg.
+
+    **Amended 2026-12-20 (task 14743): the ZCode architect route is unable, and its arm is
+    removed.** Measurement (gate 14609, orchestrator host, 2026-12-20): `uv run --project
+    orchestrator orchestrator eval --config dark-factory-orchestrator.yaml --task
+    orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-glm-5.4-zcode` exited 0. Its result
+    `orchestrator/src/orchestrator/evals/results/df_task_12__architect-glm-5.4-zcode__4f8de3fc.json`
+    (gitignored, main checkout) records plan_steps 0, terminal_kind none, invocation_errors
+    null, wall_clock_ms 1423349 (about 1423 s) and turns_used 35, on the Z.ai Coding Plan.
+    GLM-5.4 answered that the plan tools were not callable and that it could not call
+    `create_plan` or `confirm_plan`. zcode-cli did spawn the plan_tools server process. A probe
+    then ran outside landlock with the backend's own builders
+    (`orchestrator/src/orchestrator/agents/zcode_backend.py::zcode_run_home` and
+    `::zcode_argv`). It wrote the cell's mcp_config, from
+    `orchestrator/src/orchestrator/evals/architect_eval.py::architect_eval_mcp_scope`, to
+    `$HOME/.zcode/cli/config.json` as `{features:{mcp:true}, mcp:{servers:{plan-tools:{type:stdio,
+    ...}}}}`. GLM-5.4 on ZCode 0.17.1 listed 15 tools: Agent, Bash, Edit, Read, SendMessage,
+    Skill, TaskOutput, TaskStop, TodoRead, TodoWrite, WebFetch, WebSearch, Write,
+    ReadSessionContext and `mcp__web_reader__webReader`. None came from plan-tools. ZCode's
+    stderr shows `ZCode Built-in updated revision=52 source=CDN`. So the fault is the harness,
+    not the sandbox and not the model.
+    Hypothesis: the CLI updates its built-in layer from a CDN at runtime, so ZCode may no longer
+    read the user-scope MCP config shape that task 5399 recorded. The wiring test
+    `orchestrator/tests/test_eval_architect_steps.py::TestInvokeArchitectBounds` checks only the
+    dispatch kwargs and cannot see this. The rule above applies: a route that leaves no
+    plan.json loses its arm. `architect-glm-5.4-zcode` is removed from
+    `orchestrator/src/orchestrator/evals/configs.py::vendor_architect_candidates` and resolves to
+    `None`, so three architect arms remain. Re-admitting a ZCode architect needs a fresh live
+    proof that ZCode lists the plan-tools tools to the model. This task does not remove the
+    implementer arm `glm-5.4-zcode` (`configs.py::zcode_candidates`), but that arm shares the
+    defect: an implementer records each step with `mark_step_done`, which is a plan-tools call
+    too. That arm is not enabled in any project.
+
+    **Amended 2026-12-20 (task 14748, Leo's ruling): the ZCode architect route was not
+    unable, and its arm is restored.** ZCode's own run-home log from the same cell showed
+    plan-tools missing ZCode 0.17.1's fixed 15 s MCP startup window: it connected at 15.86 s,
+    against the tool snapshot taken at 15.015 s, which registered `registeredToolCount` 0. That
+    refutes the CDN built-in hypothesis above. Task 14748 makes plan-tools connect in time
+    (each per-invocation stdio server is prestarted and handed to ZCode over a socket relay)
+    and makes a miss read as the unmeasured cause `mcp_unregistered`, never as a candidate
+    no-plan; the mechanism is in `plans/zcode-harness-probe-2026-11.md` §"MCP startup window".
+    `architect-glm-5.4-zcode` is restored to
+    `orchestrator/src/orchestrator/evals/configs.py::vendor_architect_candidates`, so four
+    architect arms are registered, enabled in no project, pending the live re-proof of operator
+    gate task 14764. The implementer arm `glm-5.4-zcode` gets the same fix. The task-14743
+    paragraph above stays as history.
+
+    **Amended 2026-12-21 (task 14835).** Gate 14764's live re-proof (2026-12-21, a scratch
+    worktree at b07980dec0, the task-14748 merge) ran `orchestrator eval --task
+    orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-glm-5.4-zcode` twice. Run 1, on the landed code (load 226 to 235): rc 0,
+    plan_steps 0, terminal_kind none, 13 turns, 433 s, invocation_errors [architect /
+    mcp_unregistered: "MCP server(s) ['plan-tools'] never registered"]. The cell was excluded
+    as unmeasurable, so task 14748's fail-loudly half works. The startup race was gone; the new
+    cause was ZCode's `server/discover` probe spawning the relay entry a second time, which
+    burned the relay's one connection (mechanism in `plans/zcode-harness-probe-2026-11.md`
+    §"MCP startup window"). Run 2, with every stdio entry pinned to `protocolVersion:
+    "legacy"` by a process-level monkeypatch (load 188 to 285): plan-tools connected in 495 ms
+    with 22 tools registered; rc 0, plan_steps 2, terminal_kind planned, plan_quality 0.96,
+    invocation_errors null, 25 turns, 1144 s. Task 14835 lands that pin in
+    `orchestrator/src/orchestrator/agents/zcode_backend.py::_zcode_mcp_server`.
+    `architect-glm-5.4-zcode` stays registered in `configs.py::vendor_architect_candidates` and
+    enabled in no project, pending gate 14764's re-run on the landed fix; the implementer arm
+    `glm-5.4-zcode` gets the same fix. No config changes: no project enables either arm.
+
+    **Amended 2026-12-22 (gate 14764, re-run on the landed fix): the ZCode architect route
+    leaves a confirmed plan.** A scratch worktree at 09883cfd09, which carries the task-14835
+    merge 6bfd9a386f, ran the same command twice with no monkeypatch. Evidence:
+    `~/.cache/df-gate-14764-2026-12-22/`.
+    - Run 1, high load (147 at the start, 5-minute mean 170). ZCode's run-home log shows
+      plan-tools at `mcp.server.connected` with `mcpVersionNegotiationMode` legacy (no
+      `server/discover` probe) in 2957 ms, then `mcp.tools.registered` with
+      `registeredToolCount` 22. GLM-5.4 called `create_plan`, `add_plan_step` twice, 4
+      `add_design_decision`, 4 `add_reuse_item` and `confirm_plan`, and every call completed.
+      The architect leg exited 0 after 490 s.
+    - Run 2, low load (78). plan-tools connected in 78 ms and registered 22 tools. The call
+      sequence was the same, with 5 design decisions this time, and confirm_plan completed. The
+      architect leg exited 0 after 631 s.
+    - Neither run wrote a result JSON yet. Each then reached the Claude plan judge with every
+      Claude account at its weekly cap and waited for one to open, as Leo's 2026-12-20 ruling
+      requires. Run 1's eval process was killed in that wait by the operator session's own
+      shell time limit. Run 2 runs on as a `systemd-run --user` unit and writes
+      `df_task_12__architect-glm-5.4-zcode__*.json` (plan_quality, terminal_kind) once an
+      account opens.
+    - So rc, plan_quality and terminal_kind from the eval's own record are still to come.
+      plan_steps 2 and a confirmed plan are read from the plan-tools calls. No
+      `mcp_unregistered` error can arise, since registration succeeded in both runs.
+    The route is proved at both loads. `architect-glm-5.4-zcode` stays registered and enabled
+    in no project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (gate 14742): the codex gpt-6.3-astra architect route leaves a
+    confirmed plan.** A scratch worktree at main 7c33ac8af6, which carries task 7003's merge
+    d440bb48d4 (codex's home rows in the cell's landlock write set), ran `orchestrator eval
+    --task orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-codex-gpt6.3-astra` once, at load 169 at the start and 245 at the end. It ran on
+    the ChatGPT login: `~/.codex/auth.json` read `auth_mode` chatgpt, and no API key was set.
+    Evidence: `~/.cache/df-gate-14742-2026-12-23/`.
+    - codex 0.177.4 started under the cell's landlock. plan-tools ran as its MCP child, and
+      its writes of plan.json went through. GPT-6.3-astra called the tools from codex's code
+      mode: `create_plan`, 2 `add_design_decision`, 3 `add_reuse_item`, `add_plan_step`
+      twice and `confirm_plan`, which answered finalized with 2 steps and 2 files.
+    - The result `df_task_12__architect-codex-gpt6.3-astra__668a73ee.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.98 (the
+      Claude judge ran on the first uncapped account), with 1 turn and 556 s.
+    - The model had no working shell. For a role that cannot write,
+      `orchestrator/src/orchestrator/agents/invoke.py::_codex_sandbox_mode` asks for codex's
+      `-s read-only` sandbox, which needs bwrap. Under landlock, bwrap cannot write
+      `/proc/self/uid_map` ("setting up uid map: Permission denied", reproduced with
+      `shared/src/shared/sandbox/landlock_exec.py` alone). codex exec has no approver, so every
+      escalation was refused except `curl`, which a prefix rule in the user's `~/.codex/rules`
+      allows. The model read the source through `curl file://`. Task 15129 fixes the nested
+      sandbox, so the arm is not measured with that handicap.
+    The route is proved. `architect-codex-gpt6.3-astra` stays registered and enabled in no
+    project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (task 15129): the nested-sandbox handicap is removed.** Under an OS
+    sandbox a read-only codex child now runs codex's bypass in a cell with no tree grant, so
+    the cell's landlock enforces read-only and the model has a working shell
+    (`plans/os-sandbox-codex-home-writer-audit.md` §Read-only roles in a cell). The operator's
+    `~/.codex/rules` still reach the cell: allow rules are moot under the bypass, and forbid or
+    prompt rules remain a residual beside the `config.toml` one above. The live re-measure is
+    operator gate 15150. No config changes.
+
+    **Amended 2026-12-23 (gate 15150): the codex architect cell has a working shell and stays
+    read-only.** A scratch worktree at main ddd14c0a65, which carries task 15129's merge
+    313b099665, ran the gate 14742 command once, at load 121 at the start and 146 at the end,
+    on the ChatGPT login (`auth_mode` chatgpt, no API key, no `CODEX_HOME`). Evidence:
+    `~/.cache/df-gate-15129-2026-12-23/`.
+    - codex ran its bypass inside the cell, with no `-s read-only`, and the cell's write set
+      carried no worktree-root grant. 28 of the model's 29 shell commands exited 0, among them
+      `git status`, `git grep` and two runs of the worktree's Python; the one failure was a
+      read of a missing file. No bwrap error appears in the rollout. The model reproduced the
+      defect live (dash rc 127, bash rc 0) instead of reading source through `curl`.
+    - No file under the cell's worktree outside `.task/` changed: inotify watches on every
+      directory of the worktree saw no write event from before codex started until the
+      harness's cleanup. The model attempted no worktree write, so 15129's real-landlock tests
+      in `orchestrator/tests/test_invoke_codex_sandbox.py` remain the proof that one is denied
+      (rerun at the gate, 4 passed).
+    - The result `df_task_12__architect-codex-gpt6.3-astra__9e42f3f0.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.97, with
+      1 turn and 544 s (gate 14742, without a shell: 0.98).
+    A first attempt never started codex: a systemd user unit's PATH lacks the npm prefix codex
+    is installed under, so landlock_exec found no `codex` (exit 127). The eval excluded the cell
+    as `launch_failed` rather than scoring it. `architect-codex-gpt6.3-astra` stays registered
+    and enabled in no project: enabling it is Leo's separate decision.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**
@@ -1145,10 +1338,21 @@ are asked the same question, so a family's bias toward its own kind shows as a g
   allowance is spent settles the cell `cap_excluded` with reason `credits_exhausted`.
 - The orchestrator's own Antigravity sign-in file must exist before
   `gemini-4-neon-high-antigravity` can open a cell: `$ORCH_ANTIGRAVITY_HOME`, else
-  `~/.config/orchestrator/antigravity`, at `.gemini/antigravity-cli/antigravity-oauth-token`
-  (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin_token_path`). Only Leo can
+  `~/.config/orchestrator/antigravity`, at the token file agy's marker rule names
+  (`.gemini/antigravity-cli/antigravity-oauth-token-unified` while
+  `.gemini/antigravity-unified-session` exists, else
+  `.gemini/antigravity-cli/antigravity-oauth-token`;
+  `orchestrator/src/orchestrator/agents/agy_backend.py::agy_signin`). Only Leo can
   create it (browser OAuth); operator task 14568 provisions it, by the recipe in `OPERATIONS.md`.
   Until it exists the arm skips as `no_credentials`.
+- The Codex arms run on the ChatGPT login only (task 14423). Every eval and shadow codex child
+  has `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` removed, and refuses to spawn
+  without the login (`orchestrator/src/orchestrator/evals/profile.py::EVAL_PROFILE`
+  `codex_auth`, `orchestrator/src/orchestrator/agents/codex_login.py`). So a `codex login`
+  with ChatGPT must be present in `$CODEX_HOME` (default `~/.codex`: `auth.json` in chatgpt
+  mode, in codex's file store) for a Codex arm to open. Without it the arm skips as
+  `shadow_cell_skipped reason=no_credentials`, never a run that bills the API key or fails. A
+  login kept in the OS keyring reads as absent, so its arm skips too.
 - Nothing else is novel: every substrate item in §Premise exists on main.
 
 ## Cross-PRD relationship
@@ -1550,8 +1754,9 @@ debugger, reviewer and any other) is included.
      at its metered (list) dollars;
   3. a codex-backend candidate model (`evals/configs.py::codex_pi_candidates`): the ChatGPT
      login, list dollars x weekly login price / measured weekly capacity in list dollars, and
-     unpriced while that capacity is unmeasured. Codex arms are taken to run on the ChatGPT
-     login; a cell cannot show which codex credential served it;
+     unpriced while that capacity is unmeasured. Codex arms can only run on the ChatGPT
+     login: the API-key variables never reach the codex child, and a missing login refuses
+     the spawn (task 14423), so the purchase is known;
   4. a model with its own weekly limit (`shared/usage_gate.py::scope_for` over
      `usage_cap.scoped_cap_models`, i.e. Fable): the Claude seat at the scoped rate, list dollars
      x weekly seat price / the scoped weekly limit. Caveat: this rule keys on the scoping
@@ -1652,6 +1857,7 @@ are rejected when the config loads (task 11756).
 | 7b | Non-pool candidate on a frozen Claude pool | a codex candidate; every pool account capped | the codex implementer dispatches at once, with no pool token; the cell's Claude-backed judge waits for the pool's reset, as production's would; the cell completes |
 | 7c | Cap-wait sanity bound spent | the cell's implementer invocation raises `AllAccountsCappedException` | `cap_excluded`, reason `usage_cap` |
 | 7d | Unclassified provider limit | an endpoint candidate's implementer fails with HTTP 429 | `cap_excluded`, reason `provider_limit`; counts in no failure streak |
+| 7e | Codex ChatGPT login absent (task 14423; not in `TestRow7CapsWaitLikeProduction`, executed by `orchestrator/tests/test_eval_shadow_runner.py::test_a_codex_cell_that_failed_without_its_login_ends_chatgpt_login_absent`, `orchestrator/tests/test_eval_shadow_runner.py::test_a_real_codex_cell_refused_its_login_at_dispatch_ends_chatgpt_login_absent` and `orchestrator/tests/test_shadow_coordinator.py::test_a_login_absent_run_neither_extends_nor_breaks_the_failure_streak`) | a codex candidate's run ends short of done while `$CODEX_HOME/auth.json` holds no ChatGPT login | `cap_excluded`, reason `chatgpt_login_absent`; counts in no failure streak |
 | 8 | Host saturated | `saturated()` true at trigger | `skipped(reason=host_saturated)`; production dispatch proceeds |
 | 9 | Consequence leg 2 | leg-1 architect cell produced a plan with `plan_steps>0` | a second cell, `plan_source=candidate`, incumbent implementer config, same `base_sha`; leg 1 and leg 2 rows linked by the `parent_cell_id` **column** — never a `cell_id` string prefix (heuristic 12; INV-1) |
 | 10 | Consequence leg 1 declines | leg-1 `terminal_kind` is a decline | **no** leg 2; leg 1 settles with the decline recorded; report counts it in the `terminal_kind` split |
@@ -1978,7 +2184,8 @@ and resolving the escalation re-runs the check and re-escalates.
 - **Blind side-by-side judging** *(task **11771**, after tasks 11768 and 11772)*. The
   pre-registered procedure of §"Blind side-by-side judging (task 11771)", in
   `orchestrator/src/orchestrator/evals/`: `judge.py` (the one blinded pairwise judge, with its
-  opus and codex seats), `chatgpt_login.py` (codex on the ChatGPT login in an empty repo),
+  opus and codex seats), `empty_repo.py` (the fresh empty repo codex runs in; the ChatGPT
+  login is `invoke_agent`'s `codex_auth`, task 14423, which retired `chatgpt_login.py`),
   `shadow_judge_records.py` (typed records and the order and swap-sample rules),
   `shadow_judging.py` (population, blinded cases and the resumable run) and
   `shadow_judge_report.py` (the per-candidate-vs-control report), run by

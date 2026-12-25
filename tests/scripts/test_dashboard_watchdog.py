@@ -26,10 +26,13 @@ dashboard/tests/test_dashboard_watchdog_storm_escape.py instead.
 
 import importlib.util
 import inspect
+import json
 import os
 import pathlib
 import re
+import socket
 import subprocess
+import sys
 import time
 import types
 import urllib.error
@@ -37,6 +40,7 @@ import urllib.parse
 
 import pytest
 import yaml
+from _systemd import JournalLog, Phase, ReviveOutcome
 from orchestrator.config import YamlSettingsSource, _deep_merge, _load_defaults
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -411,6 +415,8 @@ class _TickRecorder:
     ``requested`` is every URL the probe actually asked for, which is how "the
     watchdog never touches the deep DB-probing endpoint" is asserted as
     behaviour rather than as source text.
+
+    ``journal`` is every line handed to ``systemd-cat`` on stdin, in order.
     """
 
     def __init__(self) -> None:
@@ -419,6 +425,7 @@ class _TickRecorder:
         self.escalations: list[list[str]] = []
         self.states: list[dict] = []
         self.requested: list[str] = []
+        self.journal: list[str] = []
 
     @property
     def restarts(self) -> list[list[str]]:
@@ -503,6 +510,7 @@ def _run_ticks(
     def fake_run(argv, *args, **kwargs):
         argv_list = list(argv)
         if argv_list[:1] == ["systemd-cat"]:
+            rec.journal.append(kwargs.get("input") or "")
             return subprocess.CompletedProcess(argv_list, 0, stdout="", stderr="")
         if argv_list[:2] == ["systemctl", "--user"]:
             if "show" in argv_list:
@@ -733,112 +741,101 @@ def test_b3_streak_resets_after_the_restart(monkeypatch, state_env):
 
 
 # ---------------------------------------------------------------------------
-# B5 — startup grace
-#
-# (a) _unit_active_enter_epoch() parsing, against verbatim systemctl output.
-# (b) The behavioural gate: a freshly-activated unit is not probed at all.
+# The host boundary: the revive's closing line, the argv the dashboard's
+# revive and grace query issue, and the journal (scripts/_systemd.py)
 # ---------------------------------------------------------------------------
 
 
-def _patch_systemctl_show(monkeypatch, mod, returncode: int, stdout: str):
-    """Fake ``subprocess.run`` for the ``systemctl show`` query only.
+def _revive_closing_lines(rec: _TickRecorder) -> list[str]:
+    return [line for line in rec.journal if "restart issued" in line]
 
-    Returns the list of recorded argvs so the test can assert the query
-    actually asked for the field the task mandates.
-    """
-    import subprocess as _sp
 
-    calls: list[list[str]] = []
+def test_a_completed_streak_journals_the_clean_revive_closing_line(monkeypatch, state_env):
+    mod = _load_watchdog()
+    rec = _run_ticks(monkeypatch, [False] * mod.FAIL_STREAK)
+
+    assert _revive_closing_lines(rec) == [
+        ReviveOutcome(mod.DASHBOARD_UNIT, (), ()).describe()
+    ] == ["dark-factory-dashboard.service restart issued"]
+
+
+def test_a_timed_out_restart_is_recorded_and_closes_as_unconfirmed(monkeypatch, state_env):
+    mod = _load_watchdog()
+
+    def restart_times_out(argv: list[str]):
+        if argv[2:3] == ["restart"]:
+            return subprocess.TimeoutExpired(argv, timeout=45)
+        return None
+
+    rec = _run_ticks(
+        monkeypatch, [False] * mod.FAIL_STREAK, subprocess_effect=restart_times_out
+    )
+
+    assert len(rec.states[-1]["restarts"]) == 1, "a timed-out restart must still be recorded"
+    closing = _revive_closing_lines(rec)
+    assert closing == [ReviveOutcome(mod.DASHBOARD_UNIT, (Phase.RESTART,), ()).describe()]
+    assert (
+        "restart issued, but systemctl phase(s) restart timed out; unit state unconfirmed"
+        in closing[0]
+    )
+
+
+def test_the_dashboard_revive_is_a_blocking_restart_with_no_socket_and_no_stop(
+    monkeypatch, state_env
+):
+    mod = _load_watchdog()
+    rec = _run_ticks(monkeypatch, [False] * mod.FAIL_STREAK)
+
+    assert rec.actuations == [
+        ["systemctl", "--user", "reset-failed", "dark-factory-dashboard.service"],
+        ["systemctl", "--user", "restart", "dark-factory-dashboard.service"],
+    ]
+
+
+def test_the_grace_query_reads_active_enter_timestamp_as_a_unix_epoch(monkeypatch, state_env):
+    """ActiveEnterTimestamp marks when THIS activation began, and ``--timestamp=unix``
+    makes it a timezone-independent ``@<epoch>``; a locale-formatted date would
+    silently disable the grace gate."""
+    rec = _run_ticks(monkeypatch, [True, False])
+
+    assert rec.queries == [
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "dark-factory-dashboard.service",
+            "--timestamp=unix",
+            "-p",
+            "ActiveEnterTimestamp",
+        ]
+    ] * 2
+
+
+def test_the_module_journal_is_the_shared_journal_log_tagged_dashboard_watchdog(monkeypatch):
+    mod = _load_watchdog()
+    calls: list[tuple[list[str], object]] = []
 
     def fake_run(argv, *args, **kwargs):
-        argv_list = list(argv)
-        calls.append(argv_list)
-        return _sp.CompletedProcess(argv_list, returncode, stdout=stdout, stderr="")
+        calls.append((list(argv), kwargs.get("input")))
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
 
-    monkeypatch.setattr(_sp, "run", fake_run)
-    return calls
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
+    mod.log("hello")
+    mod.log.warning("x")
 
-def test_active_enter_epoch_parses_the_unix_timestamp(monkeypatch):
-    """``--timestamp=unix`` yields ``@<epoch>``; the leading @ is stripped."""
-    mod = _load_watchdog()
-    _patch_systemctl_show(
-        monkeypatch, mod, 0, "ActiveEnterTimestamp=@1753900000\n"
-    )
-    assert mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT) == 1753900000
+    assert isinstance(mod.log, JournalLog)
+    assert calls == [
+        (["systemd-cat", "-t", "dashboard-watchdog"], "hello"),
+        (["systemd-cat", "-t", "dashboard-watchdog"], "WARNING: x"),
+    ]
 
 
-def test_active_enter_epoch_queries_the_mandated_field(monkeypatch):
-    """The argv must ask for ActiveEnterTimestamp with ``--timestamp=unix``.
-
-    ActiveEnterTimestamp — not ExecMainStartTimestamp — is the field the task
-    mandates: it marks when the unit reached 'active', i.e. when the grace
-    window for THIS activation began.  ``--timestamp=unix`` is what makes the
-    value a timezone-independent integer instead of a locale-formatted string
-    that int() would reject (silently disabling the grace gate).
-    """
-    mod = _load_watchdog()
-    calls = _patch_systemctl_show(
-        monkeypatch, mod, 0, "ActiveEnterTimestamp=@1753900000\n"
-    )
-
-    mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT)
-
-    assert len(calls) == 1
-    argv = calls[0]
-    assert argv[:3] == ["systemctl", "--user", "show"]
-    assert "--timestamp=unix" in argv
-    assert "ActiveEnterTimestamp" in argv
-    assert mod.DASHBOARD_UNIT in argv
-
-
-def test_active_enter_epoch_never_activated_is_none(monkeypatch):
-    """``@0`` is systemd's 'never activated' sentinel, not the 1970 epoch.
-
-    Read as an epoch it would put activation 56 years in the past — grace
-    would never apply, and the very first tick after a boot-time failure to
-    start could restart a unit that had not even tried to come up yet.
-    """
-    mod = _load_watchdog()
-    _patch_systemctl_show(monkeypatch, mod, 0, "ActiveEnterTimestamp=@0\n")
-    assert mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT) is None
-
-
-def test_active_enter_epoch_nonzero_returncode_is_none(monkeypatch):
-    """systemctl failing (no user manager, unknown unit) → undeterminable."""
-    mod = _load_watchdog()
-    _patch_systemctl_show(monkeypatch, mod, 1, "")
-    assert mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT) is None
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    [
-        "ActiveEnterTimestamp=Thu 2026-07-30 11:02:03 BST\n",  # --timestamp=unix ignored
-        "ActiveEnterTimestamp=\n",  # empty value
-        "ActiveEnterTimestamp=@notanumber\n",
-        "",  # no output at all
-        "no-equals-sign-here\n",
-    ],
-)
-def test_active_enter_epoch_unparseable_is_none(monkeypatch, stdout):
-    """Anything that is not a clean integer is None, never a guess."""
-    mod = _load_watchdog()
-    _patch_systemctl_show(monkeypatch, mod, 0, stdout)
-    assert mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT) is None
-
-
-def test_active_enter_epoch_is_fail_soft_on_oserror(monkeypatch):
-    """A missing systemctl binary must not crash the oneshot."""
-    import subprocess as _sp
-
-    mod = _load_watchdog()
-
-    def boom(*args, **kwargs):
-        raise FileNotFoundError("systemctl")
-
-    monkeypatch.setattr(_sp, "run", boom)
-    assert mod._unit_active_enter_epoch(mod.DASHBOARD_UNIT) is None
+# ---------------------------------------------------------------------------
+# B5 — startup grace: a freshly-activated unit is not probed at all. The
+# ActiveEnterTimestamp read itself is scripts/_systemd.py's
+# (tests/scripts/test_systemd_host.py).
+# ---------------------------------------------------------------------------
 
 
 def test_b5_freshly_activated_unit_is_not_probed_or_restarted(monkeypatch, state_env):
@@ -1029,6 +1026,68 @@ def test_b6_watchdog_script_is_executable():
         f"{WATCHDOG_PATH} is not executable; ExecStart= invokes it directly, "
         "so systemd would fail every tick with 203/EXEC"
     )
+
+
+# A stand-in for systemctl and systemd-cat on PATH: it records each call, with
+# systemd-cat's stdin, and answers `show` as a unit that never activated.
+_HOST_SHIM = """#!{python}
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+stdin = sys.stdin.read() if name == "systemd-cat" else None
+with open(os.environ["DASHBOARD_WATCHDOG_TEST_CALLS"], "a", encoding="utf-8") as calls:
+    calls.write(json.dumps({{"argv": [name, *sys.argv[1:]], "stdin": stdin}}) + "\\n")
+if name == "systemctl":
+    print("ActiveEnterTimestamp=@0")
+"""
+
+
+def test_b6_watchdog_runs_as_a_directly_executed_script(tmp_path: pathlib.Path) -> None:
+    """ExecStart runs the file directly, so its flat ``_systemd`` import resolves from the script's own directory.
+
+    Every other test here loads the module under a sys.path that already holds
+    scripts/, which would mask a broken sibling import. The probe targets a
+    port this test holds bound but not listening, so it is refused, and the
+    tick's journal lines, its below-the-gate WARNING among them, must reach
+    systemd-cat.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("systemctl", "systemd-cat"):
+        shim = bin_dir / name
+        shim.write_text(_HOST_SHIM.format(python=sys.executable), encoding="utf-8")
+        shim.chmod(0o755)
+    calls_path = tmp_path / "calls.jsonl"
+    state_path = tmp_path / "state.json"
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONSAFEPATH")}
+
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        env.update(
+            PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+            DASHBOARD_WATCHDOG_TEST_CALLS=str(calls_path),
+            DASHBOARD_WATCHDOG_STATE=str(state_path),
+            DASHBOARD_WATCHDOG_QUEUE_DIR=str(tmp_path / "escalations"),
+            DASHBOARD_WATCHDOG_PROBE_URL=f"http://127.0.0.1:{refused.getsockname()[1]}/api/health",
+            DASHBOARD_WATCHDOG_PROBE_TIMEOUT="2",
+            DASHBOARD_WATCHDOG_FAIL_STREAK="3",
+        )
+        result = subprocess.run(
+            [sys.executable, str(WATCHDOG_PATH)],
+            env=env,
+            cwd=tmp_path,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    assert result.returncode == 0, f"direct execution failed: {result.stderr}"
+    calls = [json.loads(line) for line in calls_path.read_text(encoding="utf-8").splitlines()]
+    journal = [call for call in calls if call["argv"][0] == "systemd-cat"]
+    assert journal, calls
+    assert all(call["argv"] == ["systemd-cat", "-t", "dashboard-watchdog"] for call in journal), journal
+    assert any("probe failed (1/3 consecutive)" in call["stdin"] for call in journal), journal
+    assert json.loads(state_path.read_text(encoding="utf-8"))["streak"] == 1
 
 
 def test_b6_unit_bounds_the_whole_tick():
@@ -2090,7 +2149,11 @@ def test_i5_main_exits_zero_even_when_tick_raises(monkeypatch, state_env, boom):
         raise boom
 
     monkeypatch.setattr(mod, "tick", exploding_tick)
-    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(
+        mod.subprocess,
+        "run",
+        lambda argv, *a, **k: subprocess.CompletedProcess(list(argv), 0, stdout="", stderr=""),
+    )
 
     assert mod.main() == 0
 
@@ -2109,158 +2172,6 @@ def test_i5_main_exits_zero_on_a_normal_tick(monkeypatch, state_env, queue_env):
     _patch_urlopen(monkeypatch, mod, _FakeResponse(200))
 
     assert mod.main() == 0
-
-
-# ---------------------------------------------------------------------------
-# log() — the never-raises contract (task 4106, parity with task 3392's
-# orchestrator-watchdog fix)
-# ---------------------------------------------------------------------------
-
-
-def test_log_swallows_only_os_and_subprocess_errors(monkeypatch):
-    """log() must not widen its except clause into a bare `except Exception`:
-    an unrelated bug (e.g. a TypeError from a bad call site) must still
-    surface rather than being silently swallowed alongside the two
-    tooling-failure cases it is meant to catch.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(argv, *args, **kwargs):
-        raise ValueError("not a systemd-cat failure at all")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    with pytest.raises(ValueError):
-        wdog.log("hello")
-
-
-class _BrokenStderr:
-    """A stderr that is BROKEN: a dead pipe, or a full/failing journal socket.
-
-    Both surface as an OSError out of ``write``.
-    """
-
-    def write(self, _s: str) -> int:
-        raise BrokenPipeError("stderr is gone too")
-
-    def flush(self) -> None:
-        raise BrokenPipeError("stderr is gone too")
-
-
-def _closed_stderr():
-    """A stderr that is CLOSED — a real stream, not a double.
-
-    ``print`` to one raises ``ValueError: I/O operation on closed file``, which
-    is not an OSError. Handing back the genuine article rather than a fake that
-    re-states that message keeps the pin honest: a double can drift from what
-    CPython actually does, and then the test passes while log() would not.
-    """
-    with open(os.devnull, "w") as stream:
-        pass
-    return stream
-
-
-@pytest.mark.parametrize(
-    "make_stderr", [_BrokenStderr, _closed_stderr], ids=["broken", "closed"]
-)
-def test_log_never_raises_when_the_stderr_fallback_is_unusable(monkeypatch, make_stderr):
-    """The stderr fallback is best-effort too: an unusable stderr must not
-    raise out of log(). Stderr is unusable in more than one way, and they do
-    not share an exception type — broken raises OSError, closed raises
-    ValueError — so the fallback guard has to cover the class, not a list.
-
-    dashboard-watchdog has no per-unit loop (unlike orchestrator-watchdog,
-    whose main() calls log() from inside a per-unit ``except Exception``).
-    The damage here is that an escape aborts tick() MID-BRANCH: every log()
-    call site in tick() — the startup-grace streak reset, the healthy-again
-    streak reset, and the ceiling re-trip log that precedes the ceiling_open
-    write — is ordered BEFORE the save_state() it narrates, so a streak reset
-    or the ``ceiling_open`` write would be silently skipped. A skipped streak
-    reset arms a restart of a *healthy* dashboard on the very next missed
-    probe — and this all lands on a 30s timer, twice as tight as
-    orchestrator-watchdog's 60s.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(argv, *args, **kwargs):
-        raise FileNotFoundError("systemd-cat not found")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.sys, "stderr", make_stderr())
-
-    wdog.log("hello")  # must not raise — both journal routes are gone
-
-
-def test_log_stderr_fallback_still_emits_when_stderr_is_healthy(monkeypatch, capsys):
-    """The stderr fallback must still emit the message when stderr is healthy.
-
-    Pins the placement of the OSError-suppress guard: it has to wrap only
-    the fallback print, not the whole try/except (which would also swallow
-    the original systemd-cat OSError before ever trying stderr) and not
-    simply delete the print. This test is what stops the companion
-    never-raises test above from being satisfied by the wrong fix.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(argv, *args, **kwargs):
-        raise FileNotFoundError("systemd-cat not found")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    wdog.log("hello")
-
-    captured = capsys.readouterr()
-    assert "hello" in captured.err, f"expected the message on stderr, got: {captured!r}"
-
-
-def test_log_bounds_systemd_cat_with_a_five_second_timeout(monkeypatch):
-    """log() must pass an explicit timeout=5 to its systemd-cat subprocess call.
-
-    The bound is load-bearing HERE in particular. ``dashboard-watchdog.timer``
-    is ``OnUnitActiveSec=30`` — twice as tight as orchestrator-watchdog's 60s —
-    and systemd disables ``TimeoutStartSec`` for ``Type=oneshot`` by default,
-    so an unbounded systemd-cat blocked on a stuck journald or a full /run
-    hangs the tick forever. Because the timer measures from this unit's LAST
-    ACTIVATION, it then never re-fires: supervision of the dashboard stops
-    entirely, with no signal, through the LOGGING path.
-    """
-    wdog = _load_watchdog()
-    seen_kwargs = []
-
-    def fake_run(argv, *args, **kwargs):
-        seen_kwargs.append(kwargs)
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    wdog.log("hello")
-
-    assert len(seen_kwargs) == 1, f"expected exactly one subprocess.run call: {seen_kwargs}"
-    assert seen_kwargs[0].get("timeout") == 5, (
-        f"log() must bound systemd-cat with timeout=5, got {seen_kwargs[0]!r}"
-    )
-
-
-def test_log_falls_through_to_stderr_on_timeout(monkeypatch, capsys):
-    """A systemd-cat call that exceeds its bound must still emit on stderr.
-
-    This is the direct sibling of the ``timeout=5`` pin above: the bound only
-    helps if the ``TimeoutExpired`` it produces is then CAUGHT and the message
-    still reaches the journal by the ``StandardError=journal`` route. Without
-    this half, a wedged systemd-cat would stop hanging the tick only to kill it
-    instead — the tick would die at the logging call rather than continue.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(argv, *args, **kwargs):
-        raise subprocess.TimeoutExpired(argv, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    wdog.log("hello")  # must not raise
-
-    captured = capsys.readouterr()
-    assert "hello" in captured.err, f"expected the message on stderr, got: {captured!r}"
 
 
 if __name__ == "__main__":  # pragma: no cover

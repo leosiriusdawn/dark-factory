@@ -58,6 +58,7 @@ from orchestrator.merge_lane.types import (
     RemergeReason,
     SpecPermit,
 )
+from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 
 _MAIN = 'sha-main'
 
@@ -427,6 +428,55 @@ class TestChooseRemergeBaseWalksBack:
         newest, dead = await _refused(config, verifies, 'dead', 'b', base='sha-a')
         chosen = _choose([live, newest], dead=dead, permit_available=False)
         assert chosen == RemergeBase(None, RemergeReason.NO_PERMIT)
+
+
+_RUNNER_UNAVAILABLE = InflightVerifyResult(
+    outcome=None, merge_wt=None, status=InflightStatus.RUNNER_UNAVAILABLE,
+)
+
+_ADOPTING_VOUCH = Vouch(
+    VouchingVerdict(request_id='r-z', merge_sha='sha-z', host='local'), None, deep=False,
+)
+
+
+async def _own_verify_after_adoption(verifies: VerifyTasks, ending: str) -> VerifyTask | None:
+    """The own verify an adoption leaves behind: nulled by its teardown,
+    cancelled, or finished red or runner-unavailable."""
+    endings = {
+        'cancelled': verifies.cancelled,
+        'red': lambda: verifies.finished(_RED),
+        'runner_unavailable': lambda: verifies.finished(_RUNNER_UNAVAILABLE),
+    }
+    return None if ending == 'nulled' else await endings[ending]()
+
+
+@pytest.mark.asyncio
+class TestAnAdoptedEntryIsALiveAnchor:
+    """Task 12922: an entry adopted on a vouch lands on that verdict whatever
+    its own verify became, so it can still anchor a successor."""
+
+    @pytest.mark.parametrize('ending', ['nulled', 'cancelled', 'red', 'runner_unavailable'])
+    async def test_an_adopted_entry_anchors_whatever_its_own_verify_became(
+        self, config: OrchestratorConfig, verifies: VerifyTasks, ending: str,
+    ) -> None:
+        entry = _entry(
+            config, 'a', base=_MAIN, commit='sha-a',
+            verify=await _own_verify_after_adoption(verifies, ending),
+        )
+        entry.vouch = _ADOPTING_VOUCH
+
+        assert _choose([entry]) == RemergeBase('sha-a', RemergeReason.LIVE_TIP)
+
+    async def test_an_adopted_entry_parked_on_a_gate_is_still_no_anchor(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        entry = _entry(
+            config, 'a', base=_MAIN, commit='sha-a', verify=None,
+            gate_task=verifies.pending_gate(),
+        )
+        entry.vouch = _ADOPTING_VOUCH
+
+        assert _choose([entry]) == RemergeBase(None, RemergeReason.TIP_VERIFY_DEAD)
 
 
 @pytest.mark.asyncio

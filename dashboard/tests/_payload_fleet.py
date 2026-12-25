@@ -62,12 +62,12 @@ from _payload_fleet_seed import (
 )
 from _quality_rows import NO_COST, NO_OUTCOMES, history, write_quality_db
 from _quality_snapshots import placed_point, snapshot_doc, write_snapshot
-from _runs_db_fixture import runs_db_path
 from _served_reads import forget_served_reads
 from _tasks_db_fixture import task_row, write_tasks_db
 from fastapi.testclient import TestClient
 from httpx import Response
 from shared.project_id import normalize_project_id, project_id_for_root
+from shared.project_layout import runs_db
 from shared.quality_series.git_lines import LandedLines, ModuleLines
 from shared.quality_series.landings import GitCrossCheck
 from shared.quality_series.rows import ReviewRoundsSource
@@ -79,12 +79,12 @@ from dashboard.config import DashboardConfig
 from dashboard.data import task_lookup
 from dashboard.data.datum import DatumState
 from dashboard.data.escalation_corpus import corpus_queues, reconciliation_queue
-from dashboard.data.memory import mcp_tool_call
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.orchestrator import find_running_orchestrators
 from dashboard.data.quality_snapshots import BASELINE_HOME, ComputedDiff, DiffState, RootScan
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.data.scheduler import _scheduler_cache_clear
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 from dashboard.payload_budgets import EndpointBudget
 
 
@@ -238,6 +238,13 @@ class FleetCensus:
     holds a link-heal eval (8 metric rows over 24 runs, 8,402 bytes), which
     the fleet does not seed.
 
+    The live merge queue's verify hosts were read on 2026-12-20 (task 10758)
+    from df's get_merge_queue reply committed as
+    shared/tests/fixtures/merge_queue_snapshot_chain.json: its ``hosts[]``
+    lists local, verify-trial and laptop. The fleet occupies every one with a
+    waiting task's verify, the head one owning a reserved chain, so the sweep
+    measures each probed project's verifying_now as the busy reading.
+
     Re-grow this census, rather than loosening a budget, whenever a budget
     raised for real growth would otherwise trip the sweep's slack rule.
     """
@@ -258,6 +265,7 @@ class FleetCensus:
     reconciliation_escalations: int
     merge_history_days: int
     live_queue_depth: int
+    verify_hosts: tuple[str, ...]
     costs: CostShape
     burndown: BurndownShape
     memory: MemoryShape
@@ -370,6 +378,7 @@ CENSUS = FleetCensus(
     reconciliation_escalations=120,
     merge_history_days=196,
     live_queue_depth=5,
+    verify_hosts=('local', 'verify-trial', 'laptop'),
     costs=CostShape(
         spend_days=189,
         invocations_per_day=3,
@@ -442,14 +451,11 @@ _ESCALATION_BASE_PORT = 47000
 _TASK_TOOLS = frozenset({'get_tasks', 'get_status_counts', 'get_statuses', 'get_task'})
 
 _KNOWN_MCP_IMPORTERS = frozenset({
+    'dashboard.data.mcp_client',
     'dashboard.data.memory',
     'dashboard.data.tasks',
     'dashboard.data.scheduler',
-    'dashboard.data.merge_queue',
-    'dashboard.data.escalations',
-    'dashboard.data.task_runtime',
     'dashboard.data.metrics',
-    'dashboard.data.merge_halt',
 })
 _KNOWN_PS_IMPORTERS = frozenset({
     'dashboard.data.orchestrator',
@@ -629,6 +635,10 @@ class _TreeBuilder:
         return TaskRuntimeSnapshot(tasks=entries).model_dump(mode='json')
 
 
+_FLEET_MAIN_SHA = '3264e904528b5c728fbe8f23ddf0e5f2eaae8e66'
+_FLEET_TIP_SHA = 'd8e580472bbd2639b29fe07238bb24c4624e348e'
+
+
 class FleetMcp:
     """A stand-in for ``mcp_tool_call`` that answers every read from the fleet.
 
@@ -675,6 +685,8 @@ class FleetMcp:
             'get_referent_source_counts': server.referent_source_counts,
         }
         self._live_queue_depth = fleet.live_queue_depth
+        self._verify_hosts = fleet.verify_hosts
+        self._now = now
         self._refused: list[str] = []
 
     async def __call__(self, client, url, tool, args, **kwargs):
@@ -749,16 +761,42 @@ class FleetMcp:
         return dict.fromkeys(args['deps'], 'done')
 
     def _merge_queue(self, base_url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
-        """The orchestrator's live merge queue: its newest pending tasks, waiting."""
+        """The orchestrator's live merge queue: its newest pending tasks, the head ones verifying.
+
+        Each verify host verifies one waiting task, and the head verify owns a
+        reserved chain holding the next waiting task, in the shape of df's live
+        reply (shared/tests/fixtures/merge_queue_snapshot_chain.json).
+        """
         tree = self._tree_at(base_url)
-        waiting = tree.ids(TaskStatus.PENDING)[-self._live_queue_depth:]
+        waiting = [str(tid) for tid in tree.ids(TaskStatus.PENDING)[-self._live_queue_depth:]]
+        verifying = waiting[:len(self._verify_hosts)]
+        links = waiting[len(verifying):len(verifying) + 1]
+        started_ts = self._now.timestamp() - 600.25
         return {
             'entries': [
-                {'task_id': str(tid), 'branch': f'task/{tid}', 'state': 'queued',
-                 'age_secs': 60.0 * (n + 1), 'position': n, 'waiter_alive': True}
+                {'task_id': tid, 'branch': f'task/{tid}',
+                 'state': 'verifying' if n < len(verifying) else 'queued',
+                 'age_secs': 60.0 * (n + 1), 'position': n, 'waiter_alive': True,
+                 'verify_base': (
+                     {'main_sha': _FLEET_MAIN_SHA, 'merge_base_sha': _FLEET_MAIN_SHA}
+                     if n < len(verifying) else None
+                 )}
                 for n, tid in enumerate(waiting)
             ],
             'metrics': {},
+            'restart_drain': {
+                'admission_halted': False,
+                'admission_halt_reason': None,
+                'verifies_in_flight': [
+                    {'task_id': tid, 'host': host, 'kind': 'verify',
+                     'started_ts': started_ts, 'deadline_ts': started_ts + 7200.0}
+                    for tid, host in zip(verifying, self._verify_hosts, strict=False)
+                ],
+            },
+            'chain_reservations': [
+                {'owner_task_id': verifying[0], 'link_task_ids': links,
+                 'tip': _FLEET_TIP_SHA, 'seconds_left': 6948.032258065417}
+            ] if verifying and links else [],
         }
 
     def _merge_halt_status(self, base_url: str, _args: Mapping[str, Any]) -> dict[str, Any]:
@@ -937,15 +975,15 @@ def _seed_ledgers_and_stores(
     paths = [config.project_root, *config.known_project_roots]
     for index, (root, path) in enumerate(zip(fleet.roots, paths, strict=True)):
         rows = substrate.tree(root.label).rows
-        runs_db = runs_db_path(path)
+        store = runs_db(path)
         project_id = normalize_project_id(root.label)
-        seed_task_results(runs_db, project_id, root.completed_hours, now=now)
+        seed_task_results(store, project_id, root.completed_hours, now=now)
         if root.orchestrator_running:
-            seed_invocations(runs_db, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
-            seed_account_events(runs_db, project_id, fleet.costs, offset=index, now=now)
+            seed_invocations(store, project_id, fleet.costs, fleet.costs.model_roles, root.completed_hours, now=now)
+            seed_account_events(store, project_id, fleet.costs, offset=index, now=now)
         if rows:
             seed_merge_events(
-                runs_db, [row['id'] for row in rows], root.merges, root.trains,
+                store, [row['id'] for row in rows], root.merges, root.trains,
                 history_days=fleet.merge_history_days, now=now,
             )
         finished = [row for row in rows if row['status'] in TERMINAL]
@@ -1053,7 +1091,7 @@ def _snapshot_scan(
 async def _write_snapshot_scan(
     config: DashboardConfig, project_id: str, scan: RootScan, *, now: datetime,
 ) -> None:
-    async with _QualityStore(config.quality_db) as store:
+    async with QualityStore(config.quality_db) as store:
         await write_snapshot_scan(store.connection, project_id, scan, now)
         await store.connection.commit()
 

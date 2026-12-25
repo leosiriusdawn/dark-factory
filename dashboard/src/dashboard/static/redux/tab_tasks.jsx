@@ -15,7 +15,8 @@ const { rtCell, rtAge, rtProbe, rtProbeSummary } = window.DF_RUNTIME_FMT;
 const { tasksBannerNoticesFor } = window.DF_TASKS_OFFLINE_BANNER;
 const { invariantChipFor, chainChipFor } = window.DF_INVARIANT_CHIP;
 const { deferralCellState, deferralNeedsHumanChip } = window.DF_DEFERRAL_CELL;
-// Const exports renamed, function exports not: test_tab_tasks_prose.py::_LOAD_SAFETY_MECHANISM.
+// Const exports renamed, function exports not: the SCOPE note in
+// dashboard/tests/js/classic_script_scope.test.mjs, whose text/babel collision test enforces it.
 const {
   projectCensus, projectRows, viewRows, snapshotRowsOver, unrequestedTerminalRows, terminalWindowProjects,
   terminalWindowEntrants,
@@ -271,7 +272,10 @@ function TaskGraph({ tasks, selectedId, onSelect, onEnterFocus }) {
   );
 }
 
-function fmtAge(t) {
+// Not `fmtAge`: every .jsx top-level binding is a global var (the SCOPE note
+// in dashboard/tests/js/classic_script_scope.test.mjs), and scheduler_drawer.jsx,
+// loaded later, binds fmtAge to DF_SCHED_UTILS's seconds formatter.
+function taskAgeText(t) {
   if (t.status === 'done')             return t.completed ? window.DF_SHELL.timeago(t.completed) : '—';
   if (t.status === 'pending')          return 'unstarted';
   if (t.status === 'merge-deferred')   return 'parked for train';
@@ -412,7 +416,7 @@ function TaskDetail({ task, allTasks }) {
   return (
     <div className="task-detail">
       <h4>{task.title}</h4>
-      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {fmtAge(task)}</div>
+      <div className="sub">{window.DF_SHELL.taskId(task.id)} · {task.project} · {taskAgeText(task)}</div>
 
       <div className="kv">
         <span className="k">status</span>
@@ -606,8 +610,9 @@ function TasksTab({ projectFilter, search }) {
   // single global notice and never evaluates the other kinds — so a probe
   // notice routed through it would vanish during precisely the fused-memory
   // outage we must not gate on, which is when an operator is already
-  // mid-triage and least able to afford a missing signal. Pinned by
-  // test_tab_tasks_runtime.py::test_probe_banner_is_not_a_tasksbannernotices_kind.
+  // mid-triage and least able to afford a missing signal. Rendered by
+  // dashboard/tests/js/render_tasks_tab.test.mjs (the probe banner beside the
+  // offline notice).
   //
   // Computed over the UNFILTERED rows, and deliberately NOT narrowable.
   // `selfInflicted` is an assertion about the DASHBOARD's own health — that it

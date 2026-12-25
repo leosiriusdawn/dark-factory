@@ -17,6 +17,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,7 +66,7 @@ from shared.proc_group import terminate_process_group
 from shared.project_layout import verify_outcomes_db
 from shared.psi import cpu_some10_or_none, read_psi_sample
 from shared.python_env import without_python_env_selection
-from shared.secret_env import without_account_pool
+from shared.secret_env import without_secret_env
 from shared.task_metadata import RetryLedger
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
 from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
@@ -98,7 +99,7 @@ from orchestrator.config import (
     LOCAL_VERIFY_HOST_NAME,
     ModuleConfig,
     OrchestratorConfig,
-    _discover_module_configs,
+    discover_module_configs,
 )
 from orchestrator.event_store import EventType
 
@@ -115,13 +116,16 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
 )
 from orchestrator.full_breadth_targets import drop_foreign_test_targets
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.isolated_rerun_reach import (
     is_root_pytest_run,
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
+from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
     BaselineShadow,
     ColdFill,
@@ -139,6 +143,8 @@ from orchestrator.main_probe_record import (
     probe_cpu_secs,
 )
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
+from orchestrator.merge_test_schedule.record import ScheduledDispatch
+from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.narrow_gate_class import (
     ChangedPath,
     GateClassification,
@@ -149,6 +155,7 @@ from orchestrator.narrow_gate_class import (
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.open_file_limit import current_open_file_limit
+from orchestrator.pytest_markers import marker_provably_unregistered
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -171,6 +178,7 @@ from orchestrator.verify_admission_record import (
     legs_from_wire,
     plan_request,
 )
+from orchestrator.verify_breadth import Breadth, derive_breadth
 from orchestrator.verify_cache import per_test
 from orchestrator.verify_cache.attested_counts import (
     TEST_COUNTS_ENV,
@@ -233,6 +241,7 @@ from orchestrator.verify_cmd import (
     with_collect_only,
     with_defect_plugin,
     with_junitxml,
+    with_marker_expression,
     with_pytest_timeout,
 )
 from orchestrator.verify_command_resources import (
@@ -847,7 +856,7 @@ _XDIST_WORKER_CRASH_RE = re.compile(
 # plugin terminal summaries after its FAILURES section, whose body the own
 # stream drops, so the barred form counts only when no report section
 # precedes it. The unanchored _XDIST_SESSION_ABORTED_RE serves only
-# _shows_xdist_worker_death, which is deliberately wider.
+# shows_xdist_worker_death, which is deliberately wider.
 #
 # Both emissions are gated on ``verbose >= 0``, so under ``-q`` (every
 # module-scoped leg in dark-factory-orchestrator.yaml) the literal is absent;
@@ -1051,7 +1060,7 @@ def _session_truncation_evidence(stream: str) -> str | None:
     return f'run stopped at {stop_percent}% of collected tests'
 
 
-def _is_worker_death_truncated_session(output: str) -> bool:
+def is_worker_death_truncated_session(output: str) -> bool:
     """Return True when *output* shows xdist ABANDONING the rest of the suite.
 
     True means: a worker died, the `--max-worker-restart` cap was exceeded,
@@ -1071,10 +1080,10 @@ def _is_worker_death_truncated_session(output: str) -> bool:
     return _worker_death_truncation_evidence(output) is not None
 
 
-def _shows_xdist_worker_death(output: str) -> bool:
+def shows_xdist_worker_death(output: str) -> bool:
     """Return True when *output* carries ANY xdist worker-death marker.
 
-    Deliberately WIDER than ``_is_worker_death_truncated_session``: under
+    Deliberately WIDER than ``is_worker_death_truncated_session``: under
     ``--max-worker-restart=0`` every worker death aborts the session, and the
     ``-q`` witness reads only the FINAL progress line, which
     ``_aggregate_results``'s per-module join can hand to a later, completed
@@ -1657,7 +1666,7 @@ def _junit_dotted_path(path: str) -> str:
     return path.replace('/', '.').removesuffix('.py')
 
 
-def _junit_spelling(node_id: str) -> str:
+def junit_spelling(node_id: str) -> str:
     """*node_id* as :func:`_junit_testcase_id` spells its testcase, when the rootdir is the id's root.
 
     Mirrors ``_pytest/junitxml.py::mangle_test_address``.
@@ -1884,7 +1893,7 @@ def _extract_cause_hint(output: str) -> str:
         filtered. If only progress lines remain, returns an opaque-exit message.
 
     RUNG 0 (task 5082, ``_worker_death_cause_hint``) fires only when
-    `_is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
+    `is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
     the suite, and it must precede two specific rungs for two specific
     reasons:
 
@@ -1956,6 +1965,25 @@ def _extract_cause_hint(output: str) -> str:
     if not meaningful:
         return 'opaque test exit (no failure markers in output)'
     return meaningful[0].strip()[:200]
+
+
+def _failed_line_node_id(line: str) -> str | None:
+    match = _FAILED_LINE_NODEID_RE.match(line)
+    return None if match is None else strip_xdist_group_suffix(match.group(1))
+
+
+def cause_hint_without(test_output: str, passed_over: Collection[CoveredCheck]) -> str:
+    """The cause hint of *test_output* with the FAILED lines of the checks *passed_over* left out, every other line kept.
+
+    Lines split on '\\n' alone, the ladder's own line model. Which printed id names a passed-over check
+    is ``not_passed_over``'s answer, so a FAILED line in another module with the same relative id is
+    left out too: the joined output does not say which module printed it.
+    """
+    lines = test_output.split('\n')
+    node_ids = [_failed_line_node_id(line) for line in lines]
+    still_failing = set(not_passed_over((node_id for node_id in node_ids if node_id is not None), passed_over))
+    kept = [line for line, node_id in zip(lines, node_ids, strict=True) if node_id is None or node_id in still_failing]
+    return _extract_cause_hint('\n'.join(kept))
 
 
 # ---------------------------------------------------------------------------
@@ -3564,7 +3592,7 @@ def _summarize_checks(
         # task 3173's wording for that case must not regress.
         if is_external_kill_rc(rc):
             parts.append(_killed_leg_note(label, rc, duration, module=module))
-        elif label is LegSlot.TEST and _is_worker_death_truncated_session(out):
+        elif label is LegSlot.TEST and is_worker_death_truncated_session(out):
             if _first_surviving_failure_line(out) is not None:
                 parts.append(tool_verdict)
             parts.append(_worker_death_leg_note(
@@ -3582,6 +3610,7 @@ def _build_summary_payload(
     cause_hint: str,
     *,
     role: Literal['merge', 'task', 'background'],
+    tested_commit: str | None,
 ) -> dict:
     """Build the summary.json payload dict from a list of run dicts.
 
@@ -3622,6 +3651,10 @@ def _build_summary_payload(
     role-less. It is a required keyword so no writer can emit a record
     without it.
 
+    ``tested_commit`` (task 3962) is the HEAD of the verified worktree when
+    its legs started, None when git could not answer. It is required for
+    the same reason ``role`` is.
+
     ``carried_over`` (task 5624) marks a leg whose started_at/duration_secs
     come from the attempt's first pass, not this one; a reader computing
     attempt timing must exclude it, never difference or sum across it. It is
@@ -3657,6 +3690,7 @@ def _build_summary_payload(
 
     return {
         'role': role,
+        'tested_commit': tested_commit,
         'category': category,
         'cause_hint': cause_hint,
         'label': worst['label'],
@@ -4385,13 +4419,15 @@ def archive_verify_logs(
     *,
     module_prefix: 'str | None' = None,
     role: Literal['merge', 'task'],
+    tested_commit: str | None,
     archive_subdir: 'str | None' = None,
 ) -> list[Path]:
     """Write a verify's run outputs + summary DIRECTLY to the durable archive.
 
     ``role`` is stamped into the summary: 'merge' from the local merge lane
     and ``verify_runner.RemoteRunner.run_merge_verify``, 'task' from
-    ``verify_runner.RemoteRunner.run_task_verify``.
+    ``verify_runner.RemoteRunner.run_task_verify``. ``tested_commit`` is
+    stamped beside it (``_build_summary_payload``).
 
     Unlike ``_archive_attempt_log`` (which copies files from the worktree's
     ``.task/verify/``), this function writes directly to
@@ -4449,7 +4485,9 @@ def archive_verify_logs(
             archived.append(path)
 
     summary_path = _archive_attempt_summary(
-        _build_summary_payload(runs, category, cause_hint, role=role),
+        _build_summary_payload(
+            runs, category, cause_hint, role=role, tested_commit=tested_commit,
+        ),
         archive_root, task_id, attempt_id,
         module_prefix=module_prefix, stamp=utc_ts, archive_subdir=archive_subdir,
     )
@@ -6046,6 +6084,14 @@ class VerifyResult:
     # compare=False a failing CLI verify that produced an `unconfirmable` observation
     # would break test_cli test_verify_merge_cli_wrapper_transparency.
     flake_suppression: FlakeSuppression | None = field(default=None, compare=False)
+    # Task 10240: the machine whose processes ran this result's commands
+    # (`this_verify_host()`), stamped by the runner that ran them
+    # (verify_runner.py::LocalRunner.run_merge_verify via `on_this_host`); None when
+    # unstamped.  A WIRE field (JSON str), so a dispatcher holding a remote result
+    # sees the remote's host, and the merge gate's discriminator can refuse a
+    # re-run on any other machine.  compare=False, as for `duration_secs`: which
+    # machine ran a verify is not part of its logical outcome.
+    ran_on_host: str | None = field(default=None, compare=False)
     # Task 5628: one record per gated test-leg admission, retries and the
     # env-recovery rerun included: each test CheckRun's ``admission``. None =
     # no gated leg ran. compare=False because the stamps are wall clock, as for
@@ -6092,6 +6138,20 @@ class VerifyResult:
     # on; None when the gate failed, did not run (narrow or trivial verdict) or did
     # not report. Plain JSON-native, so the generic codec round-trips it.
     typecheck_gate_passed_tree: str | None = None
+    # Task 7038: a verify host's refusal below its disk floor (host_disk.py); RemoteRunner._dispatch
+    # raises it as RunnerUnavailable('host_disk_pressure'), so it never reaches a caller as a red.
+    host_disk_pressure: HostDiskReading | None = None
+    # Task 12427: a merge runner's answer to the schedule's selection (plans/rotating-merge-test-schedule-prd.md
+    # §6.4), on the wire; None when the dispatcher sent none (mode off, or a task verify).
+    schedule_report: ScheduleReport | None = field(default=None, compare=False)
+    # Task 12427: the dispatcher's own plan for this verify, carried to its landing the way run_key rides.
+    schedule_dispatch: ScheduledDispatch | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 12439: the known-red checks this verdict passed over (known_red_wire.py, PRD §6.7), on the wire;
+    # () when it subtracted nothing. Set only by verify_known_red.py::subtract_known_red.
+    over_known_red: tuple[CoveredCheck, ...] = ()
+    # Task 12439: the dispatcher's known-red cover for this verify, carried to its landing the way
+    # schedule_dispatch rides; None outside merge_known_red.mode on.
+    known_red_cover: WireCover | None = remote_gate.off_wire_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -6108,6 +6168,7 @@ class VerifyResult:
             self.command_resources = command_resources_from_wire(self.command_resources)
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
+        self.over_known_red = covered_from_wire(self.over_known_red)
         self.cache_mode = CacheMode(self.cache_mode)
         if self.narrow_gate is not None:
             self.narrow_gate = MergeGateResolution(self.narrow_gate)
@@ -6122,16 +6183,27 @@ class VerifyResult:
         return self.narrow_gate is not None and self.narrow_gate.is_narrow
 
     @property
+    def breadth(self) -> Breadth:
+        """How much of the tree this verdict ran (verify_breadth.py::derive_breadth)."""
+        return derive_breadth(trivial=self.trivial, ran_narrow_gate=self.ran_narrow_gate, plan=self.plan)
+
+    @property
     def is_whole_tree_evidence(self) -> bool:
-        """Whether this verdict ran a gate over the whole tree: not a trivial pass, nor a narrow gate's."""
-        return not self.trivial and not self.ran_narrow_gate
+        """Whether this verdict ran the whole tree and passed over no known red: what may seed a main baseline."""
+        return self.breadth is Breadth.WHOLE_TREE and not self.over_known_red
+
+    @property
+    def ran_a_suite(self) -> bool:
+        """Whether a full-breadth suite ran, over the whole tree or a scheduled subset, known reds passed over or not."""
+        return self.breadth in (Breadth.WHOLE_TREE, Breadth.SUBSET)
 
     @property
     def partial_evidence_label(self) -> str | None:
-        """What this verdict ran short of the whole tree, its narrow gate or 'trivial'; None for whole-tree evidence."""
-        if self.is_whole_tree_evidence:
-            return None
-        return self.narrow_gate.value if self.narrow_gate is not None else 'trivial'
+        """A narrow gate's resolution or 'trivial' for a verdict that ran short of a suite; None otherwise."""
+        breadth = self.breadth
+        if breadth is Breadth.NARROW and self.narrow_gate is not None:
+            return self.narrow_gate.value
+        return 'trivial' if breadth is Breadth.TRIVIAL else None
 
     @property
     def plan_hash(self) -> str | None:
@@ -6161,7 +6233,7 @@ class VerifyResult:
         # generic `asdict`/`VerifyResult(**d)` codec and compared by equality
         # in the CLI transparency tests, so every added field carries codec
         # and `compare=` risk for a fact that is already recoverable here.
-        if self.test_output and _is_worker_death_truncated_session(self.test_output):
+        if self.test_output and is_worker_death_truncated_session(self.test_output):
             sections.append(
                 '## Session Aborted After Worker Death\n\n'
                 'A pytest-xdist worker died and the --max-worker-restart cap '
@@ -6238,6 +6310,11 @@ class VerifyResult:
                 note=_NO_FAILURE_MARKER_NOTE, logs_listed=logs_listed,
             ))
         return '\n\n'.join(sections) if sections else self.summary
+
+
+def failing_ids_not_passed_over(result: VerifyResult) -> list[str]:
+    """The failing ids *result*'s test output names, less the known-red checks it passed over."""
+    return not_passed_over(_extract_failing_test_ids(result.test_output), result.over_known_red)
 
 
 def _verify_scope_name(scope_tag: str) -> str:
@@ -6618,9 +6695,9 @@ def _target_subprocess_env(
     """Build the subprocess env for a TARGET project's verify/build/test spawn.
 
     Starts from ``os.environ`` minus the orchestrator's own venv/uv activation
-    vars (``shared.python_env.without_python_env_selection``), minus the Claude
-    OAuth account pool (``shared/src/shared/secret_env.py::without_account_pool``),
-    minus the orchestrator's ``ORCH_*``
+    vars (``shared.python_env.without_python_env_selection``), minus every
+    secret-named variable (``shared/src/shared/secret_env.py::without_secret_env``;
+    task 15250), minus the orchestrator's ``ORCH_*``
     control-plane namespace (``_ORCH_ENV_PREFIX`` — so an ambient, leaked
     ``ORCH_CONFIG_PATH`` can't make a snapshot-era test load the production
     config; task 2957), minus an enclosing verify's ``TEST_COUNTS_ENV`` (a
@@ -6657,7 +6734,7 @@ def _target_subprocess_env(
     """
     env = {
         k: v
-        for k, v in without_account_pool(without_python_env_selection(os.environ)).items()
+        for k, v in without_secret_env(without_python_env_selection(os.environ)).items()
         if not k.startswith(_ORCH_ENV_PREFIX) and k != TEST_COUNTS_ENV
     }
     env['PYTHONUNBUFFERED'] = '1'
@@ -8745,7 +8822,7 @@ def _leg_incomplete_cause(
     if cause is not None or slot is not LegSlot.TEST:
         return cause
     output = attempt.test.output
-    if _is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
+    if is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
         return IncompleteRunCause.WORKER_DIED
     channel = attempt.test.event_channel
     return channel.incomplete_run_cause() if channel is not None else None
@@ -8816,7 +8893,9 @@ async def run_verification(
     rather than the task's own archive directory (task 8927).
 
     *outcome_run* names the run each archived junit report's tests are
-    recorded under in the verify outcome store; None records nothing.
+    recorded under in the verify outcome store; None records nothing. Its
+    ``sha`` is the ``tested_commit`` every summary this call writes names;
+    without it the worktree HEAD is read once, before the first leg.
 
     *in_verify_cache* is True when the verify joined the verify-result cache:
     only then is the ``cache_record`` built, saying what each leg that ran
@@ -9577,6 +9656,15 @@ async def run_verification(
             worktree, config, verify_env=verify_env, timeout=timeout,
         )
 
+    # The tree the legs start on (task 3962): every summary this call writes
+    # names it, None when git cannot answer. A recorded run already read HEAD
+    # for the outcome store (_outcome_run), so the summary names that same
+    # read rather than a second one that could disagree with it.
+    tested_commit = (
+        outcome_run.sha if outcome_run is not None
+        else await _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    )
+
     # Every check this call ran: each retry's three legs and the env-recovery rerun.
     ran: list[CheckRun] = []
     retries = 0
@@ -9811,7 +9899,8 @@ async def run_verification(
                 arch_paths = archive_verify_logs(
                     runs, archive_root, task_id, _archive_attempt_id(attempt_id),
                     category, cause_hint, module_prefix=module_prefix,
-                    role=role, archive_subdir=archive_subdir,
+                    role=role, tested_commit=tested_commit,
+                    archive_subdir=archive_subdir,
                 )
                 archive_log_paths = [str(p) for p in arch_paths]
             except Exception as exc:
@@ -9825,7 +9914,7 @@ async def run_verification(
         # into the archive only when the category warrants it.
         try:
             summary_record = _build_summary_payload(
-                runs, category, cause_hint, role=role,
+                runs, category, cause_hint, role=role, tested_commit=tested_commit,
             )
             # A runner's worktree dies with it: the record also ships (task 14087).
             attempt_summaries = (AttemptSummary(module_prefix, summary_record),)
@@ -10264,7 +10353,7 @@ async def run_full_verification(
     meaning discovery ran and found no subprojects) and *project_root* resolves
     to the same absolute path as ``config.project_root``, the pre-discovered
     dict is reused directly and no additional filesystem walk is performed.  A
-    fresh walk via ``_discover_module_configs`` is retained as a fallback for
+    fresh walk via ``discover_module_configs`` is retained as a fallback for
     two cases: (1) *project_root* differs from ``config.project_root``; or (2)
     the config was constructed without going through ``load_config`` (e.g.
     direct instantiation in tests) so ``_module_configs`` is still ``None``.
@@ -10287,7 +10376,7 @@ async def run_full_verification(
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
         module_configs = config._module_configs
     else:
-        module_configs = _discover_module_configs(project_root)
+        module_configs = discover_module_configs(project_root)
     admission_plan = begin_plan(role, task_id=None)
 
     async def verify_all() -> VerifyResult:
@@ -12093,7 +12182,7 @@ async def _wholly_preexisting_after_flake_gate(
     baseline lookup. ``flake_gate_secs`` is set once the re-run worktree was asked for.
     """
     preexisting = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
-    if not _extract_failing_test_ids(failing_result.test_output):
+    if not failing_ids_not_passed_over(failing_result):
         return preexisting
     cache_key = _mu_fork_confirmed_red_key(main_sha, branch_ids)
     cached = _PROBE_CACHE.get(cache_key)
@@ -12172,7 +12261,7 @@ def _red_modules_to_probe(
     return red
 
 
-async def verify_failure_is_preexisting_on_main(
+async def main_probe_verdict(
     worktree: Path,
     config: 'OrchestratorConfig',
     module_configs: 'list[ModuleConfig]',
@@ -12183,7 +12272,7 @@ async def verify_failure_is_preexisting_on_main(
     role: CallerVerifyRole,
     flake_sink: FlakeObservationSink | None = None,
     record_sink: MainProbeSink | None = None,
-) -> tuple[bool, str]:
+) -> MainProbeVerdict:
     """Detect whether *failing_result* is inherited from the current main HEAD.
 
     The caller's *role* admits every verify this probe runs: the signature
@@ -12212,7 +12301,7 @@ async def verify_failure_is_preexisting_on_main(
     (category, normalised cause_hint) signature comparison below is
     environment-robust for genuine main breaks; a host-specific failure
     that doesn't reproduce locally correctly falls through to
-    ``(False, '')`` (task-fault, fail-safe).  Callers thread an
+    ``NOT_MAIN`` (task-fault, fail-safe).  Callers thread an
     ``origin_is_local`` signal (derived from the triggering verify's
     ``runner``) through ``_run_deferred_main_health_probe`` down to the
     ``origin_host``/``probe_host`` pair recorded on the
@@ -12221,18 +12310,26 @@ async def verify_failure_is_preexisting_on_main(
     function itself probes.
 
     Returns:
-        ``(True, main_sha)`` iff the same (category, normalised cause_hint) signature
+        A :class:`~orchestrator.main_probe_answer.MainProbeVerdict`, one of three answers.
+
+        ``PREEXISTING`` with *main_sha* iff the same (category, normalised cause_hint) signature
         reproduces on main — the break is preexisting.  The caller can reuse
         *main_sha* for fingerprint composition without a second ``get_main_sha`` call.
+        Its ``failing_on_main`` (task 15254) is the ids main's own signature probe printed
+        failing, the red's printed ids when the id diff found every one in main's baseline,
+        and empty on a signature cache hit or a lint/type unit probe.
 
-        ``(False, '')`` (fail-safe) for any of:
+        ``DROPPED`` when the probe cannot answer, for any of:
+          - ``git_ops.get_main_sha()`` fails or returns empty.
+          - ``git worktree add --detach`` fails after retries.
+          - A probe verify raises, or any unexpected exception during probing.
+          - A red lint or type unit's probe on main cannot answer.
+
+        ``NOT_MAIN`` (the probe answered: main does not fail this way) for any of:
           - Main probe passes (break is task-own).
           - Different signature (break is task-own or different inherited break).
           - A ``no_tests_ran`` failure: a property of the diff's fallback
             scoping, never of main, so it is never probed (task 7041).
-          - ``git_ops.get_main_sha()`` fails or returns empty.
-          - ``git worktree add --detach`` fails after retries.
-          - Any unexpected exception during probing.
           - UNATTRIBUTABLE IDS (task 3226): the task-μ id-diff fast path
             found branch-failing ids absent from main's failing baseline,
             and EVERY one of them is in main's SKIPPED baseline — main never
@@ -12240,7 +12337,7 @@ async def verify_failure_is_preexisting_on_main(
             falls through to the (category, cause_hint) signature comparison
             and returns whatever THAT concludes.  One attributable id (main
             ran it green) is enough to establish task fault, so a mixed set
-            still returns ``(False, '')`` from the diff — the same partition
+            still returns ``NOT_MAIN`` from the diff — the same partition
             :func:`partition_new_failing_ids` gives the merge-queue reason.
             See the 2026-07-29 reify-allowlist incident, whose shape was a
             guard that skipped on one side of a comparison and looked
@@ -12304,7 +12401,7 @@ async def verify_failure_is_preexisting_on_main(
 
     RECORD (task 12045): each call decides through exactly one
     :class:`~orchestrator.main_probe_record.ProbeDecision`, and the returned
-    tuple is derived from it, so the two cannot disagree. When *record_sink* is
+    verdict is derived from it (:func:`_verdict_of`), so the two cannot disagree. When *record_sink* is
     given it receives the call's
     :class:`~orchestrator.main_probe_record.MainProbeRecord` once, after the
     verdict is fixed; building the record or a raising sink is logged and never
@@ -12317,16 +12414,56 @@ async def verify_failure_is_preexisting_on_main(
     )
     if record_sink is not None:
         await _hand_main_probe_record(record_sink, failing_result, outcome, time.monotonic() - started)
-    if outcome.decision.inherited and outcome.main_sha:
-        return True, outcome.main_sha
-    return False, ''
+    return _verdict_of(outcome)
+
+
+def _verdict_of(outcome: '_GuardOutcome') -> MainProbeVerdict:
+    """*outcome*'s decision as the probe's answer (task 12427 over task 12045's record).
+
+    Inherited with main's sha is PREEXISTING and task-own is NOT_MAIN. A failsafe decision is
+    NOT_MAIN on a skip path, a failure the guard declines to probe (``no_tests_ran``, a red unit
+    in a probe-skip category), and DROPPED on every other path, where the probe could not answer.
+    """
+    decision = outcome.decision
+    if decision.inherited:
+        if outcome.main_sha:
+            return MainProbeVerdict(
+                MainProbeAnswer.PREEXISTING, outcome.main_sha, failing_on_main=decision.failing_on_main,
+            )
+        return MainProbeVerdict(MainProbeAnswer.DROPPED)
+    if decision.verdict is ProbeVerdict.FAILSAFE and not decision.path.is_skip:
+        return MainProbeVerdict(MainProbeAnswer.DROPPED)
+    return MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
+
+
+async def verify_failure_is_preexisting_on_main(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    module_configs: 'list[ModuleConfig]',
+    task_files: 'list[str] | None',
+    failing_result: VerifyResult,
+    git_ops: 'GitOps',
+    *,
+    role: CallerVerifyRole,
+    flake_sink: FlakeObservationSink | None = None,
+    record_sink: MainProbeSink | None = None,
+) -> tuple[bool, str]:
+    """``(True, main_sha)`` when *failing_result* is inherited from main HEAD, else ``(False, '')``.
+
+    A dropped probe reads as ``(False, '')``, fail-safe. The contract, and the three answers
+    a caller that must tell a drop from an answer reads, are :func:`main_probe_verdict`'s.
+    """
+    return (await main_probe_verdict(
+        worktree, config, module_configs, task_files, failing_result, git_ops,
+        role=role, flake_sink=flake_sink, record_sink=record_sink,
+    )).as_pair()
 
 
 def probed_failure(result: VerifyResult) -> ProbedFailure:
     """*result* as the contagion guard's record names the failure it was asked about (task 12045)."""
     units = None if result.units is None else verify_evidence.units_from_wire(result.units)
     return ProbedFailure.of(
-        result.category or '', result.cause_hint, units, _extract_failing_test_ids(result.test_output),
+        result.category or '', result.cause_hint, units, failing_ids_not_passed_over(result),
     )
 
 
@@ -12393,7 +12530,7 @@ def _entry_shadows(
             return tip_seeded, None
         prefixes = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
         return tip_seeded, _ids_wholly_in_baseline(
-            _extract_failing_test_ids(failing_result.test_output), known_failing_ids_on_main(main_sha), prefixes,
+            failing_ids_not_passed_over(failing_result), known_failing_ids_on_main(main_sha), prefixes,
         )
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: entry shadow facts unreadable', exc_info=True)
@@ -12414,10 +12551,10 @@ def _ids_wholly_in_baseline(
     prefixes = sorted((p for p in module_prefixes if p), key=len, reverse=True)
     wholly, mapped = True, False
     for node_id in node_ids:
-        if _junit_spelling(node_id) in baseline:
+        if junit_spelling(node_id) in baseline:
             continue
         rest = next((node_id[len(p) + 1:] for p in prefixes if node_id.startswith(f'{p}/')), None)
-        if rest is not None and _junit_spelling(rest) in baseline:
+        if rest is not None and junit_spelling(rest) in baseline:
             mapped = True
             continue
         wholly = False
@@ -12601,7 +12738,11 @@ async def _id_diff_decision(
             failing_result, branch_ids, config, module_configs,
             git_ops, main_sha, flake_sink, role=role,
         )
-        return replace(gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs)
+        seen_failing = frozenset(failing_ids_not_passed_over(failing_result)) if gated.inherited else frozenset()
+        return replace(
+            gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs,
+            failing_on_main=seen_failing,
+        )
     # Task 3226: a SKIP is not a PASS.  An attributable id (main
     # ran it green) blames the branch; a diff made up entirely of
     # ids main skipped proves nothing and defers to the signature
@@ -12729,6 +12870,10 @@ async def _signature_probe_verdict(
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
+    seen_failing = (
+        frozenset(failing_ids_not_passed_over(main_result))
+        if verdict is ProbeVerdict.INHERITED and main_result is not None else frozenset()
+    )
     return ProbeDecision(
         ProbePath.LEGACY_PROBE, verdict, reason,
         probe=_probe_run(
@@ -12736,6 +12881,7 @@ async def _signature_probe_verdict(
             _signature_probe_modules(config, module_configs, only_modules, role=role),
         ),
         flake_gate_secs=flake_gate_secs,
+        failing_on_main=seen_failing,
     )
 
 
@@ -13868,7 +14014,7 @@ def _node_id_results(
     results: dict[str, NodeIdResult] = {}
     for node_id, qualified in qualified_by_id.items():
         rooted = (qualified, qualified.removeprefix(f'{prefix}/'))
-        spellings = {_junit_spelling(spelled) for spelled in rooted}
+        spellings = {junit_spelling(spelled) for spelled in rooted}
         containers = {_junit_container(spelled) for spelled in rooted}
         named = [
             result for testcase, result in testcases.items()
@@ -14028,19 +14174,36 @@ async def node_id_collections(
     return held
 
 
-def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
-    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+def _collect_only_probe(
+    module_config: ModuleConfig, targets: Sequence[str], *, tree: Path, marker: str | None = None,
+) -> tuple[str, VerifyCmd] | None:
+    """The module's test command scoped to *targets*, serial, collect-only, and
+    selecting by *marker* when given: the command to run, with its structured core
+    (uv sync flags peeled); None when it cannot be formed."""
     if module_config.test_command is None:
         return None
     peeled = peel_uv_run_sync_flags(module_config.test_command)
     serial = _serial_confirm_pytest_str(
-        _isolation_scope_str(peeled.core, [target]), invocation_dir=tree,
+        _isolation_scope_str(peeled.core, list(targets)), invocation_dir=tree,
     )
     if serial is None:
         return None
     parsed = parse_config_command(serial)
     probe = with_collect_only(parsed)
-    return None if probe is parsed else peeled.restore(render(probe))
+    if probe is parsed:
+        return None
+    if marker is not None:
+        marked = with_marker_expression(probe, marker)
+        if marked is probe:
+            return None
+        probe = marked
+    return peeled.restore(render(probe)), probe
+
+
+def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
+    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+    formed = _collect_only_probe(module_config, [target], tree=tree)
+    return None if formed is None else formed[0]
 
 
 async def _collect_only_rc(
@@ -14054,17 +14217,104 @@ async def _collect_only_rc(
             module_config.prefix, module_config.test_command, target,
         )
         return None
+    return await _collect_only_exit(tree, config, module_config, cmd, label='node_id_collections')
+
+
+async def _collect_only_exit(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, cmd: str, *, label: str,
+) -> int | None:
+    """The exit code of the collect-only *cmd* in *tree*; None when it was not run to an exit."""
     try:
         outcome = await _run_cmd(
             cmd, tree, _NODE_ID_RUN_TIMEOUT_SECS,
             env=_resolve_verify_env(config, module_config, role='merge'),
         )
     except Exception:
-        logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
+        logger.warning('%s: collecting %r in %s raised', label, cmd, tree, exc_info=True)
         return None
     if isinstance(outcome, LaunchRefused) or outcome[2]:
         return None
     return outcome[0]
+
+
+class MarkerSelection(StrEnum):
+    """Whether a pytest marker selects any of a set of node ids (:func:`marker_selects_any`)."""
+
+    SOME = 'some'
+    NONE = 'none'
+    UNKNOWN = 'unknown'
+
+
+#: The marker whose tests the merge gate never suppresses a red of (task 10240).
+SECURITY_INVARIANT_MARKER = 'security_invariant'
+
+
+async def marker_selects_any(
+    tree: Path,
+    config: OrchestratorConfig,
+    module_config: ModuleConfig,
+    qualified_ids: Iterable[str],
+    *,
+    marker: str,
+) -> MarkerSelection:
+    """Whether *marker* selects any of *qualified_ids* in *tree*, from one pytest
+    ``--collect-only -m <marker>`` exit code (task 10240).
+
+    The probe is the module's test command in ``_node_id_test_config``'s serial
+    form, minus the per-test timeout, as :func:`node_id_collections` builds its
+    own, and is read by exit code alone for the same reason: exit 0 is ``SOME``,
+    5 (nothing selected) is ``NONE``, anything else, or a probe that cannot be
+    formed, is refused, times out or raises, is ``UNKNOWN``. A collection pass is
+    authoritative for every way a mark arrives (decorators, ``pytestmark``,
+    inherited classes, parametrize marks, conftest hooks).
+
+    The subprocess runs only when the governing config might register *marker*:
+    positive proof that it does not is ``NONE`` with no subprocess, so a project
+    that never opted in pays nothing. Which config lookup outcomes are proof is
+    ``pytest_markers.py::marker_provably_unregistered``'s to say.
+
+    RESIDUAL, chosen fail-closed: the registration gate reads the governing
+    config from the FORMED probe, so a module whose test command cannot be
+    formed into one (``make test``, ``timeout 600 pytest tests/``,
+    ``python -m pytest tests/``: the shapes ``parse_config_command`` keeps
+    OPAQUE) is ``UNKNOWN`` whatever its config registers. Gating first would
+    not help: the config lookup refuses exactly those raw-retained commands
+    (``verify_plan.py::pytest_config_lookup_for_command``, rule 2), so no proof
+    is available for them either. ``_node_id_test_config`` hands such a
+    command back whole, so its re-run can still pass; the merge gate then
+    records ``unconfirmable('security_invariant_undetermined')``, and that
+    module's reds are never suppressed, opted in or not. No hosted project's
+    module command had that shape when this was written (task 10240 review).
+    Never raises.
+    """
+    try:
+        ids = list(qualified_ids)
+        if not ids:
+            return MarkerSelection.NONE
+        formed = _collect_only_probe(module_config, ids, tree=tree, marker=marker)
+        if formed is None:
+            logger.info(
+                'marker_selects_any: module %r test command %r cannot be made a -m %s '
+                'collect-only probe for %s',
+                module_config.prefix, module_config.test_command, marker, ids[:10],
+            )
+            return MarkerSelection.UNKNOWN
+        cmd, probe = formed
+        if marker_provably_unregistered(
+            verify_plan.pytest_config_lookup_for_command(probe, _worktree_reader(tree, cache={})), marker,
+        ):
+            return MarkerSelection.NONE
+        rc = await _collect_only_exit(tree, config, module_config, cmd, label='marker_selects_any')
+    except Exception:
+        logger.warning(
+            'marker_selects_any: probing %s for -m %s raised', tree, marker, exc_info=True,
+        )
+        return MarkerSelection.UNKNOWN
+    if rc == _PYTEST_RC_OK:
+        return MarkerSelection.SOME
+    if rc == _PYTEST_RC_NO_TESTS:
+        return MarkerSelection.NONE
+    return MarkerSelection.UNKNOWN
 
 
 def _node_ids_by_module(
@@ -14283,7 +14533,7 @@ async def _sweep_failure_reproduces_in_isolation(
 
         # Discover module configs on the SWEEP worktree (never config's
         # snapshot — that is for a different worktree/SHA).
-        module_configs = _discover_module_configs(worktree)
+        module_configs = discover_module_configs(worktree)
 
         groups = _group_node_ids_by_subproject(
             worktree, module_configs, node_ids,
@@ -14453,7 +14703,7 @@ async def confirm_main_tip_failure_is_real(
             return True
 
         try:
-            module_configs = _discover_module_configs(tmp_path)
+            module_configs = discover_module_configs(tmp_path)
         except Exception:
             logger.debug(
                 'confirm_main_tip_failure_is_real: module discovery raised',
@@ -14681,6 +14931,16 @@ class _RerunPolicy:
     #: The one role this site may be asked at, or None for a site that re-runs
     #: at whichever role its caller asks.
     fixed_role: CallerVerifyRole | None = None
+    #: Whether the re-run must run on the machine the failing result ran on
+    #: (``VerifyResult.ran_on_host``, task 10240); a missing or foreign host is
+    #: ``unconfirmable`` before any re-run. merge_gate only: the main probe
+    #: re-runs on a probe worktree pinned at main, by design another tree, and
+    #: its failing result is not runner-stamped.
+    requires_same_host_rerun: bool = False
+    #: Whether a red whose every group passed alone is still refused when any of
+    #: its tests carries ``SECURITY_INVARIANT_MARKER`` (task 10240), read by
+    #: :func:`marker_selects_any`. merge_gate only: there a pass lands the tree.
+    refuses_security_invariant_reds: bool = False
 
 
 def _load_sample(
@@ -14876,7 +15136,7 @@ def _unmeasured_session_reason(failing_result: VerifyResult) -> str | None:
     )
     if without_verdict is not None:
         return f'leg_without_verdict:{without_verdict}'
-    if _shows_xdist_worker_death(failing_result.test_output):
+    if shows_xdist_worker_death(failing_result.test_output):
         return 'session_truncated'
     if not recorded:
         return 'leg_categories_unrecorded'
@@ -14951,15 +15211,102 @@ def _failure_evidence(
         return None
 
 
+async def _security_invariant_refusal(
+    worktree: Path,
+    config: 'OrchestratorConfig',
+    mc_by_prefix: Mapping[str, ModuleConfig],
+    groups: Mapping[str, list[str]],
+    node_ids: Sequence[str],
+    *,
+    policy: _RerunPolicy,
+) -> str | None:
+    """Why a red whose every group passed alone must still not be suppressed, else None.
+
+    Task 10240: each group is probed for ``SECURITY_INVARIANT_MARKER``. Any
+    group that selects one is ``'security_invariant'`` at once; any that cannot
+    be read is ``'security_invariant_undetermined'``. The tests passed alone, so
+    the refusal is policy, and ``unconfirmable`` is the honest observation.
+    """
+    undetermined = False
+    for prefix, group_node_ids in groups.items():
+        selection = await marker_selects_any(
+            worktree, config, mc_by_prefix[prefix], group_node_ids,
+            marker=SECURITY_INVARIANT_MARKER,
+        )
+        if selection is MarkerSelection.SOME:
+            logger.info(
+                '%s: a %s test is among %s — unconfirmable, never suppressing it',
+                policy.log_label, SECURITY_INVARIANT_MARKER, list(node_ids[:10]),
+            )
+            return 'security_invariant'
+        if selection is not MarkerSelection.NONE:
+            undetermined = True
+    if undetermined:
+        logger.info(
+            '%s: could not tell whether %s includes a %s test — unconfirmable, '
+            'not suppressing',
+            policy.log_label, list(node_ids[:10]), SECURITY_INVARIANT_MARKER,
+        )
+        return 'security_invariant_undetermined'
+    return None
+
+
+@dataclass(frozen=True)
+class _ObservationStamp:
+    """The per-call facts every observation of one discriminator call carries,
+    bound once at the top of :func:`confirm_isolated_rerun_verdict`."""
+
+    call_site: FlakeCallSite | str
+    #: The dispatcher's runner name, as the caller supplied it.
+    runner: str
+    #: Observation timestamp for deterministic tests; None means now.
+    now: datetime | None
+    #: The machine the failing result says it ran on (``VerifyResult.ran_on_host``).
+    failing_host: str | None
+    #: This machine: where the discriminator observes and any re-run runs.
+    rerun_host: str | None
+
+
+def _same_host_refusal(stamp: _ObservationStamp) -> str | None:
+    """Why a re-run on this machine is no evidence about the red *stamp* describes,
+    or None when the red ran here."""
+    if stamp.failing_host is None:
+        return 'failing_host_unknown'
+    if stamp.failing_host != stamp.rerun_host:
+        return 'rerun_host_differs_from_failing_host'
+    return None
+
+
+def _observation_stamp(
+    failing_result: VerifyResult,
+    *,
+    call_site: FlakeCallSite | str,
+    runner: str,
+    now: datetime | None,
+) -> _ObservationStamp:
+    """Bind one call's :class:`_ObservationStamp`.  Never raises: an unreadable host
+    is recorded as None, which the merge gate's same-host rule refuses."""
+    failing_host = failing_result.ran_on_host
+    try:
+        rerun_host: str | None = this_verify_host()
+    except Exception:
+        rerun_host = None
+    return _ObservationStamp(
+        call_site=call_site,
+        runner=runner,
+        now=now,
+        failing_host=failing_host if isinstance(failing_host, str) else None,
+        rerun_host=rerun_host,
+    )
+
+
 def _observe(
     verdict: FlakeVerdict,
     test_ids: Iterable[str],
     *,
     failing: _FailingOutput,
-    call_site: FlakeCallSite | str,
-    runner: str,
+    stamp: _ObservationStamp,
     reason: str | None = None,
-    now: datetime | None = None,
 ) -> FlakeSuppression:
     """The ONLY construction site for a ``FlakeSuppression`` in this module.
 
@@ -14975,15 +15322,18 @@ def _observe(
     idempotency key: a replayed merge-path write must land one row, not two.
     """
     ids = tuple(test_ids)
+    call_site = stamp.call_site
     return FlakeSuppression(
         verdict=verdict,
         test_ids=ids,
-        observed_at=(now or datetime.now(UTC)).isoformat(),
+        observed_at=(stamp.now or datetime.now(UTC)).isoformat(),
         call_site=call_site,  # type: ignore[arg-type]  # see coercion in the caller
-        runner=runner,
+        runner=stamp.runner,
         psi_cpu_some10=_psi_cpu_some10_or_none(),
         unconfirmable_reason=reason,
         evidence=_failure_evidence(ids, failing),
+        failing_host=stamp.failing_host,
+        rerun_host=stamp.rerun_host,
     )
 
 
@@ -15000,6 +15350,9 @@ async def confirm_isolated_rerun_verdict(
 ) -> FlakeSuppression:
     """THE isolated-rerun discriminator: did *failing_result*'s named failures
     pass when re-run alone (PRD §8.1)?
+
+    The named failures exclude the checks *failing_result* passed over as
+    known reds (``over_known_red``, task 12439).
 
     ONE implementation of "passes in isolation", shared by every gate that
     needs the question answered, so the gates cannot drift into different
@@ -15053,6 +15406,18 @@ async def confirm_isolated_rerun_verdict(
     xdist worker death is ``unconfirmable('session_truncated')`` (task 5492),
     because no re-run of the named tests can vouch for the ones never judged.
 
+    Also at the merge gate (``policy.requires_same_host_rerun``, task 10240) the
+    re-run must run on the machine the red ran on: a *failing_result* whose
+    ``ran_on_host`` is None is ``unconfirmable('failing_host_unknown')`` and one
+    naming another machine is
+    ``unconfirmable('rerun_host_differs_from_failing_host')``, both before any
+    re-run. Every observation, at every site, records ``failing_host`` and
+    ``rerun_host``. And where every group passed alone, the merge gate
+    (``policy.refuses_security_invariant_reds``) probes each group with
+    :func:`marker_selects_any`: a ``security_invariant`` test among them is
+    ``unconfirmable('security_invariant')``, an unreadable probe
+    ``unconfirmable('security_invariant_undetermined')``; neither suppresses.
+
     That command is one WE BUILD, which is why pytest REJECTING it
     (``FailureCategory.PYTEST_USAGE_ERROR``) is ``unconfirmable`` rather than
     a red: no test ran, so nothing in the result is evidence about the code,
@@ -15093,9 +15458,10 @@ async def confirm_isolated_rerun_verdict(
         role: The verify role every isolated re-run is admitted under: the
             role of the caller asking. Must be the site's ``fixed_role`` when
             its policy has one.
-        runner: WHERE the re-run ran. ``'local'`` is correct for both of this
-            task's in-process call sites; it exists so the dispatcher can
-            supply the true origin at the remote boundary (task ε).
+        runner: The dispatcher's runner name. ``'local'`` is correct for both
+            in-process call sites; it exists so the dispatcher can supply the
+            true origin at the remote boundary (task ε). The machine itself is
+            recorded separately, as ``rerun_host``.
         now: Observation timestamp, for deterministic tests. Defaults to
             ``datetime.now(UTC)``.
     """
@@ -15112,6 +15478,8 @@ async def confirm_isolated_rerun_verdict(
         # coerces + degrades loudly through B12 rather than persisting a
         # guess. Fall through to the catch-all so this fails CLOSED.
         coerced_site = call_site
+    # Task 10240: every observation of this call names both machines.
+    stamp = _observation_stamp(failing_result, call_site=coerced_site, runner=runner, now=now)
 
     try:
         policy = _CALL_SITE_POLICY[coerced_site]  # type: ignore[index]
@@ -15126,8 +15494,8 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=f'unsupported_call_site:{coerced_site}', now=now,
+                stamp=stamp,
+                reason=f'unsupported_call_site:{coerced_site}',
             )
         logger.warning(
             'confirm_isolated_rerun_verdict: uncoercible call_site %r — '
@@ -15135,7 +15503,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, (), failing=_NO_FAILING_OUTPUT,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
     if policy.fixed_role is not None and role != policy.fixed_role:
         raise ValueError(
@@ -15150,8 +15518,8 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.category == _MERGE_NO_EVIDENCE_CATEGORY:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason=_MERGE_NO_EVIDENCE_CATEGORY, now=now,
+                stamp=stamp,
+                reason=_MERGE_NO_EVIDENCE_CATEGORY,
             )
 
         # PRECONDITION, both gates: bail before ANY work when another leg is
@@ -15171,11 +15539,11 @@ async def confirm_isolated_rerun_verdict(
         if failing_result.lint_output or failing_result.type_output:
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=_NO_FAILING_OUTPUT,
-                call_site=coerced_site, runner=runner,
-                reason='other_leg_failed', now=now,
+                stamp=stamp,
+                reason='other_leg_failed',
             )
 
-        node_ids = _extract_failing_test_ids(failing_result.test_output)
+        node_ids = failing_ids_not_passed_over(failing_result)
         failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured
@@ -15199,16 +15567,33 @@ async def confirm_isolated_rerun_verdict(
             )
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason=unmeasured_reason, now=now,
+                stamp=stamp,
+                reason=unmeasured_reason,
             )
+        # PRECONDITION, merge_gate only (task 10240): a re-run is evidence about a
+        # red only on the machine the red ran on, so the re-run must run THERE.
+        # A failing result that names no host, or another one, is refused before
+        # any re-run, naming the ids so the ledger counts them.
+        if policy.requires_same_host_rerun:
+            host_reason = _same_host_refusal(stamp)
+            if host_reason is not None:
+                logger.info(
+                    '%s: failing result ran on %r, this host is %r (%s) — '
+                    'unconfirmable, not re-running %s',
+                    policy.log_label, stamp.failing_host, stamp.rerun_host,
+                    host_reason, node_ids[:10],
+                )
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=host_reason,
+                )
         if not node_ids:
             # We examined NOTHING — an opaque/lint/type-only failure names no
             # test. test_ids is empty, which §8 permits only on `unconfirmable`.
             return _observe(
                 FlakeVerdict.unconfirmable, (), failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='no_recoverable_node_ids', now=now,
+                stamp=stamp,
+                reason='no_recoverable_node_ids',
             )
 
         mc_by_prefix, groups = _rerun_groups(
@@ -15242,8 +15627,8 @@ async def confirm_isolated_rerun_verdict(
             # — unlike the "nothing to examine" branch above.
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
-                reason='node_ids_unmapped_to_subproject', now=now,
+                stamp=stamp,
+                reason='node_ids_unmapped_to_subproject',
             )
 
         # Each subproject group gets its own scoped + forced-serial +
@@ -15286,7 +15671,7 @@ async def confirm_isolated_rerun_verdict(
                 # preserving today's early `return None`.
                 return _observe(
                     FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
-                    call_site=coerced_site, runner=runner, now=now,
+                    stamp=stamp,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
             # red. Reporting it as `fails_in_isolation` would launder an
@@ -15301,15 +15686,24 @@ async def confirm_isolated_rerun_verdict(
         if unconfirmable_observation is not None:
             return _observe(
                 FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
-                call_site=coerced_site, runner=runner,
+                stamp=stamp,
                 reason=_unconfirmable_rerun_reason(unconfirmable_observation),
-                now=now,
             )
+
+        if policy.refuses_security_invariant_reds:
+            security_reason = await _security_invariant_refusal(
+                worktree, config, mc_by_prefix, groups, node_ids, policy=policy,
+            )
+            if security_reason is not None:
+                return _observe(
+                    FlakeVerdict.unconfirmable, node_ids, failing=failing_output,
+                    stamp=stamp, reason=security_reason,
+                )
 
         policy.log_success(node_ids, worktree)
         return _observe(
             FlakeVerdict.passes_in_isolation, node_ids, failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
     except Exception:
@@ -15319,7 +15713,7 @@ async def confirm_isolated_rerun_verdict(
         )
         return _observe(
             FlakeVerdict.fails_in_isolation, tuple(node_ids), failing=failing_output,
-            call_site=coerced_site, runner=runner, now=now,
+            stamp=stamp,
         )
 
 
@@ -15339,6 +15733,8 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         log_success=_log_merge_gate_success,
         log_group_not_confirmed=_log_merge_gate_group_not_confirmed,
         fixed_role='merge',
+        requires_same_host_rerun=True,
+        refuses_security_invariant_reds=True,
     ),
     FlakeCallSite.main_probe: _RerunPolicy(
         log_label='verify_failure_is_preexisting_on_main confirm gate',
@@ -15404,7 +15800,12 @@ async def confirm_merge_verify_flake_suppressible(
     death truncated, ``session_truncated``; a session with a failing leg that
     reached no test verdict, ``leg_without_verdict:<category>``; a
     failing result whose per-leg categories were never recorded,
-    ``leg_categories_unrecorded``) are different facts, and
+    ``leg_categories_unrecorded``; a failing result naming no host,
+    ``failing_host_unknown``, or another host than this one,
+    ``rerun_host_differs_from_failing_host``; a red whose tests passed alone
+    but which includes a ``security_invariant`` test, ``security_invariant``,
+    or for which that could not be determined, ``security_invariant_undetermined``
+    (task 10240)) are different facts, and
     θ's class-1 health check is an unconfirmable RATE that cannot be computed
     from a ``None``. The caller — ``apply_merge_flake_suppression`` — still
     suppresses on ``passes_in_isolation`` alone, so the GATE's behaviour is
@@ -15516,7 +15917,7 @@ async def _main_probe_failure_is_isolated_flake(
     ``verify_failure_is_preexisting_on_main``'s own caller — reused as-is
     rather than re-discovered on *probe_worktree*, unlike
     ``confirm_main_tip_failure_is_real`` (which re-runs
-    ``_discover_module_configs`` against its own fresh probe tree). This is
+    ``discover_module_configs`` against its own fresh probe tree). This is
     consistent with, not a new departure from,
     ``verify_failure_is_preexisting_on_main``'s own PRE-EXISTING behaviour:
     it already runs ``run_scoped_verification(tmp_path, config,
@@ -15678,3 +16079,20 @@ def _is_attachable(result: object) -> bool:
     verdict it describes.
     """
     return is_dataclass(result) and not isinstance(result, type)
+
+
+def this_verify_host() -> str:
+    """The name of this machine in verify records (task 10240): its hostname, the
+    host vocabulary of verify_command_resources.py and shared/process_identity.py."""
+    return socket.gethostname()
+
+
+def on_this_host(result: VerifyResult) -> VerifyResult:
+    """*result*, with ``ran_on_host`` set to :func:`this_verify_host`.
+
+    For a runner that ran *result*'s commands in this process.  A test fake that is
+    not a dataclass instance passes through unchanged, per :func:`_is_attachable`.
+    """
+    if not _is_attachable(result):
+        return result
+    return replace(result, ran_on_host=this_verify_host())

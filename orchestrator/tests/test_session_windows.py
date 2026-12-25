@@ -1,4 +1,4 @@
-"""Tests for orchestrator.session_windows: the one home of the wmctrl window-id contract (PRD C6)."""
+"""Tests for shared.session.windows: the one home of the wmctrl window-id contract (PRD C6)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import subprocess
 from collections.abc import Callable
 
 import pytest
-
-from orchestrator import session_windows
+from shared.session import windows as session_windows
 
 WmctrlRun = Callable[[list[str]], subprocess.CompletedProcess[str]]
 

@@ -18,7 +18,7 @@ this batch:
       entries enqueues exactly ONE winner (descendant-most snapshot tip);
       every loser attaches as a peer waiter whose future mirrors the
       winner's terminal outcome.
-  delta (2927) -- coalesce_or_enqueue_merge_request's duplicate_in_verify
+  delta (2927) -- dedupe_merge_request's duplicate_in_verify
       reject (merge_lane/intake.py, reject code _C3_DUPLICATE_IN_VERIFY_CODE): a
       newer SHA submitted while the earlier SHA is IN VERIFY is structurally
       REJECTed, not coalesced or replaced.
@@ -260,7 +260,7 @@ now. Measured by a full assertion-level diff, not estimated:
              |   TestC3SubmitGateInVerify::test_in_verify_newer_sha_rejects.
              |   NOTE: the gate passes event_store=None where upstream
              |   passes a real EventStore; this is DELIBERATE and INERT
-             |   -- coalesce_or_enqueue_merge_request's duplicate_in_verify
+             |   -- dedupe_merge_request's duplicate_in_verify
              |   reject returns BEFORE any of the function's
              |   event_store emit sites (all of which sit on the
              |   coalesce/registry branches), so a real EventStore is
@@ -269,9 +269,9 @@ now. Measured by a full assertion-level diff, not estimated:
   9          | vs upstream: PARTIAL, and the ONE port with genuinely NEW
              |   detection -- the retirement -> IMMEDIATE-resubmit
              |   composition driven through the production entry point
-             |   coalesce_or_enqueue_merge_request is absent upstream,
-             |   which never composes retirement with
-             |   coalesce_or_enqueue_merge_request (it drives
+             |   dedupe_merge_request is absent upstream, which
+             |   never composes retirement with
+             |   dedupe_merge_request (it drives
              |   retire_cancelled_merge_request alone, in
              |   test_merge_cancel_retire.py). Segments A (full
              |   retirement) and C (late stale retirement / identity
@@ -317,7 +317,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import (
-    coalesce_or_enqueue_merge_request,
+    dedupe_merge_request,
     retire_cancelled_merge_request,
 )
 from orchestrator.merge_lane.intake import enqueue_merge_request
@@ -1429,7 +1429,7 @@ def _verify_snapshot(request_id: str, branch: str, *, verify_age_secs: float = 4
 
 @pytest.mark.asyncio
 class TestIdentityFaceInVerifyReject:
-    """PRD Sec.9 row 8: coalesce_or_enqueue_merge_request's duplicate_in_verify
+    """PRD Sec.9 row 8: dedupe_merge_request's duplicate_in_verify
     reject (delta, task 2927). Ported from
     test_merge_queue_c3_submit_identity.py::TestC3SubmitGateInVerify::
     test_in_verify_newer_sha_rejects.
@@ -1462,7 +1462,7 @@ class TestIdentityFaceInVerifyReject:
             'task-new', '5326', tmp_path, config, request_id='mr-new', snapshot_tip=sha2,
         )
 
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req_new, event_store, registry,
             git_ops=None,
             live_snapshot=_verify_snapshot('mr-old', '5326', verify_age_secs=42.0),
@@ -1568,7 +1568,7 @@ class TestIdentityFaceCancelResubmit:
         # IMMEDIATE resubmit through the PRODUCTION entry point -- a genuinely
         # FRESH DISPATCH, not a coalesce onto / mirror of the retired corpse.
         #
-        # Driven via coalesce_or_enqueue_merge_request (NOT a bare
+        # Driven via dedupe_merge_request (NOT a bare
         # registry.acquire) precisely because that is the production call
         # that decides coalesce-vs-dispatch from the registry slot the
         # retirement just released. A direct acquire on a just-released
@@ -1580,7 +1580,7 @@ class TestIdentityFaceCancelResubmit:
             'T2', '5326', tmp_path, config,
             request_id='mr-new', snapshot_tip='sha-new',
         )
-        result = await coalesce_or_enqueue_merge_request(
+        result = await dedupe_merge_request(
             queue, req_new, None, registry, git_ops=None,
         )
 

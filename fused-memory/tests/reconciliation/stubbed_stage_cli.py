@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.reconciliation.cli_stage_runner import StageResult, run_stage_via_cli

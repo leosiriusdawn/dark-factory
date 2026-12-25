@@ -217,7 +217,7 @@ the finding as handled:
 
 - Not `done`: the finding is already filed. For `terminal`, append the rows the task does not
   list yet: `update_task(id=<task_id>, project_root=$DARK_FACTORY_ROOT, details=<rows>,
-  append=True)`.
+  text_mode='append')`.
 - `done`: the finding came back after its fix. That is news, not a duplicate. File again with
   `after = f" after {task_id}"`, so both watchers still mint one key for the recurrence. Read a hit
   on that key the same way.

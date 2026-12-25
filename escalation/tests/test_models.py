@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import Any
 
 import pytest
+from shared import escalation_layout
 from shared.cancel_dispositions import (
     ChildRelation,
     ChildRow,
@@ -21,26 +24,43 @@ from shared.cancel_dispositions import (
 )
 from shared.task_statuses import TaskStatus
 
+from escalation.categories import EscalationCategory
 from escalation.models import (
+    ABSENT,
     BORN_AT_L2_SEVERITIES,
     KNOWN_SEVERITIES,
+    OPEN_STATUSES,
     RESOLUTION_CLASSES,
     SEVERITY_RANK,
+    TERMINAL_STATUSES,
     Amendment,
     DeliveredCheckOwner,
     Escalation,
+    EscalationStatus,
     EvidenceEntry,
     EwaRateTripFacts,
+    FilingSite,
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    ResolveAction,
     RetryCapTripFacts,
     ReviewDueState,
+    Severity,
     TaskMetaGcFailureFacts,
     TrainState,
+    UnknownEscalationValue,
     VerifyFailure,
+    declared_failure_identity,
+    failure_identity,
     max_severity,
     normalised_severity,
+    parse_action,
+    parse_evidence,
+    parse_filing_site,
+    parse_original_severity,
+    parse_severity,
+    parse_status,
 )
 
 
@@ -62,6 +82,232 @@ class TestBornAtL2Severities:
     def test_constant_contains_exactly_critical_and_urgent(self):
         """BORN_AT_L2_SEVERITIES contains exactly {'critical', 'urgent'} — no extras."""
         assert frozenset({'critical', 'urgent'}) == BORN_AT_L2_SEVERITIES
+
+
+class TestTypedVocabulary:
+    """The closed escalation vocabularies are enums (S2 PRD C1, task 9687).
+
+    status, severity and resolution_action are each one StrEnum, and the sets
+    and the rank every classifier reads are derived from them, never kept by
+    hand beside them.
+    """
+
+    def test_status_members(self):
+        assert issubclass(EscalationStatus, StrEnum)
+        assert [s.value for s in EscalationStatus] == ['pending', 'resolved', 'dismissed']
+        assert EscalationStatus.RESOLVED.value == escalation_layout.RESOLVED
+        assert EscalationStatus.DISMISSED.value == escalation_layout.DISMISSED
+
+    def test_open_and_terminal_partition_the_statuses(self):
+        assert {EscalationStatus.PENDING} == OPEN_STATUSES
+        assert {EscalationStatus.RESOLVED, EscalationStatus.DISMISSED} == TERMINAL_STATUSES
+        assert not OPEN_STATUSES & TERMINAL_STATUSES
+        assert set(EscalationStatus) == OPEN_STATUSES | TERMINAL_STATUSES
+        assert {s.value for s in TERMINAL_STATUSES} == escalation_layout.TERMINAL_STATUS_NAMES
+
+    def test_severity_members_in_rank_order(self):
+        assert issubclass(Severity, StrEnum)
+        assert [s.value for s in Severity] == ['info', 'blocking', 'critical', 'urgent']
+        assert list(SEVERITY_RANK) == list(Severity)
+        assert [SEVERITY_RANK[s] for s in Severity] == [0, 1, 2, 3]
+
+    def test_born_at_l2_severities_are_members(self):
+        assert {Severity.CRITICAL, Severity.URGENT} == BORN_AT_L2_SEVERITIES
+        assert all(isinstance(s, Severity) for s in BORN_AT_L2_SEVERITIES)
+
+    def test_known_severities_are_plain_str_values(self):
+        """A sorted() render of KNOWN_SEVERITIES shows plain values, no enum reprs."""
+        assert {s.value for s in Severity} == KNOWN_SEVERITIES
+        assert all(type(s) is str for s in KNOWN_SEVERITIES)
+        assert 'Severity.' not in repr(sorted(KNOWN_SEVERITIES))
+
+    def test_resolve_action_members(self):
+        assert issubclass(ResolveAction, StrEnum)
+        assert {a.value for a in ResolveAction} == {
+            'resume', 'restart', 'park', 'abandon', 'close_only',
+        }
+        assert len(ResolveAction) == 5
+
+
+_PARSERS = [
+    pytest.param(parse_status, EscalationStatus, 'status', id='status'),
+    pytest.param(parse_severity, Severity, 'severity', id='severity'),
+    pytest.param(parse_action, ResolveAction, 'resolution_action', id='resolution_action'),
+    pytest.param(parse_filing_site, FilingSite, 'filing_site', id='filing_site'),
+    pytest.param(parse_original_severity, Severity, 'original_severity', id='original_severity'),
+]
+
+_ILLEGAL_RAW: list[object] = ['resolvd', '', None, 'Pending', ' info ', ['pending']]
+
+
+class TestParseFunctions:
+    """parse_status / parse_severity / parse_action: the one parse every check uses."""
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_every_legal_value_parses_to_its_member(self, parse, enum, field_name):
+        for member in enum:
+            assert parse(member.value) is member
+            assert parse(member) is member
+
+    @pytest.mark.parametrize('raw', _ILLEGAL_RAW, ids=repr)
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_illegal_value_raises_unknown_escalation_value(self, parse, enum, field_name, raw):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse(raw, record_id='esc-9-1')
+        exc = info.value
+        assert isinstance(exc, ValueError)
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.legal == tuple(m.value for m in enum)
+        assert exc.record_id == 'esc-9-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        for legal in exc.legal:
+            assert legal in message
+        assert 'esc-9-1' in message
+
+    def test_message_caps_a_huge_record_id_and_value(self):
+        """Both come from the file being read; readers quote the message."""
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_status('x' * 5000, record_id='h' * 5000)
+        assert info.value.value == 'x' * 5000
+        assert info.value.record_id == 'h' * 5000
+        assert len(str(info.value)) < 400
+        assert str(info.value).count('…') == 2
+
+    @pytest.mark.parametrize(('parse', 'enum', 'field_name'), _PARSERS)
+    def test_record_id_defaults_to_none(self, parse, enum, field_name):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse('nonsense')
+        assert info.value.record_id is None
+
+
+
+def _record(**overrides: Any) -> Escalation:
+    fields: dict[str, Any] = {
+        'id': 'esc-9687-1', 'task_id': '9687', 'agent_role': 'implementer',
+        'severity': 'blocking', 'category': 'design_concern', 'summary': 's',
+    }
+    fields.update(overrides)
+    return Escalation(**fields)
+
+
+# One closed field varied at a time, the other two held at _record()'s legal
+# defaults: the three parses are independent, so N axes cost N cases, not
+# their product.
+_LEGAL_FIELD_VALUES = [
+    *(pytest.param('status', m, id=f'status-{m}') for m in EscalationStatus),
+    *(pytest.param('severity', m, id=f'severity-{m}') for m in Severity),
+    *(pytest.param('resolution_action', m, id=f'resolution_action-{m}') for m in [None, *ResolveAction]),
+]
+
+
+class TestConstructionParsesTheClosedFields:
+    """`Escalation.__post_init__` parses status, severity and resolution_action
+    (S2 PRD boundary rows 1-2, task 9687)."""
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw'),
+        [('status', 'resolvd'), ('severity', 'Blocking'), ('resolution_action', 'resumee')],
+    )
+    def test_out_of_vocabulary_value_raises(self, field_name: str, raw: str):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(**{field_name: raw})
+        exc = info.value
+        assert exc.field == field_name
+        assert exc.value == raw
+        assert exc.record_id == 'esc-9687-1'
+        message = str(exc)
+        assert field_name in message
+        assert repr(raw) in message
+        assert 'esc-9687-1' in message
+        for legal in exc.legal:
+            assert legal in message
+
+    def test_resolution_action_none_stays_none(self):
+        assert _record().resolution_action is None
+
+    @pytest.mark.parametrize(('field_name', 'member'), _LEGAL_FIELD_VALUES)
+    def test_every_legal_value_rehydrates_to_its_member(self, field_name, member):
+        raw = None if member is None else member.value
+        payload = _record().to_dict()
+        payload[field_name] = raw
+
+        record = Escalation.from_json(json.dumps(payload))
+
+        assert getattr(record, field_name) is member
+        text = record.to_json()
+        assert json.loads(text)[field_name] == raw
+        # The on-disk spelling is the bare value, never an enum repr.
+        assert f'"{field_name}": {json.dumps(raw)}' in text
+
+    def test_dataclasses_replace_reparses(self):
+        replaced = dataclasses.replace(_record(), status='dismissed')
+        assert replaced.status is EscalationStatus.DISMISSED
+
+
+class TestConstructionCoercesCategory:
+    def test_registered_category_becomes_its_member(self):
+        record = Escalation.from_json(_record(category='design_concern').to_json())
+        assert type(record.category) is EscalationCategory
+        assert record.category is EscalationCategory.DESIGN_CONCERN
+
+    def test_unregistered_category_rehydrates_verbatim(self):
+        """Kept verbatim so a retired category's records stay readable; the
+        submit refusal is queue behaviour, pinned in test_queue.py."""
+        payload = _record().to_dict()
+        payload['category'] = 'retired_category_x'
+        record = Escalation.from_dict(payload)
+
+        assert record.category == 'retired_category_x'
+        assert type(record.category) is str
+
+
+def _entry(**overrides: Any) -> dict[str, Any]:
+    return {'observation': 'main red', 'measured_at': 'HEAD=abc', 'ref': 'rerun#1', **overrides}
+
+
+class TestConstructionChecksEvidence:
+    def test_missing_key_names_the_index_and_the_key(self):
+        partial = _entry()
+        del partial['observation']
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(), partial])
+        assert info.value.field == 'evidence[1].observation'
+        assert info.value.value is ABSENT
+        assert 'evidence[1].observation=<absent>: expected a str' in str(info.value)
+        assert info.value.record_id == 'esc-9687-1'
+
+    def test_a_literal_absent_string_is_a_value_not_a_missing_key(self):
+        """The sentinel keeps a missing key apart from any value a key holds."""
+        record = _record(evidence=[_entry(ref='<absent>')])
+        assert record.evidence[0]['ref'] == '<absent>'
+
+    def test_non_str_measured_at_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=[_entry(measured_at=1234)])
+        assert info.value.field == 'evidence[0].measured_at'
+        assert info.value.value == 1234
+        # A shape failure says what shape it expected; it lists no vocabulary.
+        assert info.value.legal == ()
+        assert info.value.expected == 'a str'
+        assert str(info.value).endswith('evidence[0].measured_at=1234: expected a str')
+
+    def test_non_dict_entry_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence=['main red'])
+        assert info.value.field == 'evidence[0]'
+
+    def test_non_list_evidence_raises(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(evidence={'observation': 'x'})
+        assert info.value.field == 'evidence'
+
+    def test_extra_keys_survive_a_round_trip(self):
+        record = _record(evidence=[_entry(rerun_count=3)])
+        again = Escalation.from_json(record.to_json())
+        assert again.evidence == [_entry(rerun_count=3)]
 
 
 class TestNormalisedSeverity:
@@ -707,6 +953,51 @@ class TestReviewDueField:
         del payload['review_due']
         restored = Escalation.from_json(json.dumps(payload))
         assert restored.review_due is None
+
+
+class TestReviewDueWithheldField:
+    """Escalation carries why a human gate filed milestone_gate rather than
+    review_due (task 9458).  Same additive zero-migration contract as
+    `review_due`."""
+
+    _REASON = 'trigger_chain is invalid: skill: must be the bare skill name'
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-42-1',
+            'task_id': '42',
+            'agent_role': 'orchestrator-deterministic',
+            'severity': 'critical',
+            'category': 'milestone_gate',
+            'summary': 'Human gate 42 is due',
+            'level': 2,
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.review_due_withheld is None
+        d = esc.to_dict()
+        assert 'review_due_withheld' in d
+        assert d['review_due_withheld'] is None
+
+    def test_round_trip_via_to_dict_from_dict(self):
+        esc = self._make_base_esc(review_due_withheld=self._REASON)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.review_due_withheld == self._REASON
+
+    def test_round_trip_via_to_json_from_json(self):
+        esc = self._make_base_esc(review_due_withheld=self._REASON)
+        restored = Escalation.from_json(esc.to_json())
+        assert restored.review_due_withheld == self._REASON
+        assert restored.to_json() == esc.to_json()
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['review_due_withheld']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.review_due_withheld is None
 
 _EWA_RATE_TRIP: EwaRateTripFacts = {
     'ewa': 73.59,
@@ -2692,3 +2983,252 @@ class TestNoteToFileField:
         esc = self._make_base_esc(note_to_file=True)
         assert Escalation.from_dict(esc.to_dict()).note_to_file is True
         assert Escalation.from_json(esc.to_json()).note_to_file is True
+
+
+# ---------------------------------------------------------------------------
+# The system-escalation-id registry and the harness role predicate (S1 α)
+# ---------------------------------------------------------------------------
+
+
+class TestIsHarnessSentinelRole:
+    """models.is_harness_sentinel_role: the one home of the harness role namespace check."""
+
+    @pytest.mark.parametrize('role', ['harness-x', 'orchestrator-x'])
+    def test_harness_and_orchestrator_prefixes_are_sentinel_roles(self, role):
+        from escalation.models import is_harness_sentinel_role
+
+        assert is_harness_sentinel_role(role) is True
+
+    @pytest.mark.parametrize('role', ['implementer', 'steward', '', None])
+    def test_agent_roles_empty_and_none_are_not(self, role):
+        from escalation.models import is_harness_sentinel_role
+
+        assert is_harness_sentinel_role(role) is False
+
+
+class TestSentinelRegistry:
+    """Sentinel: every system escalation task id, values byte-identical to the filers' literals."""
+
+    def test_is_a_str_enum_with_unique_values(self):
+        from escalation.models import Sentinel
+
+        assert issubclass(Sentinel, StrEnum)
+        values = [member.value for member in Sentinel]
+        assert len(values) == len(set(values))
+
+    @pytest.mark.parametrize(('name', 'value'), [
+        ('FM_READ_STORM', '__fm_read_storm__'),
+        ('MERGE_COALESCE_LIVE_ORIGINAL', '__merge_coalesce_live_original__'),
+        ('REVIEW', 'review-'),
+        ('RECON_RUN', 'recon-'),
+        ('BACKFILL_OVERSTAY_RATE', '__backfill_overstay_rate__'),
+        ('MCP_MARKUP_RESIDUE', 'mcp-markup-residue'),
+        ('L2_AMENDMENT_TRUNCATION', 'l2-amendment-truncation'),
+        ('INFO_L0_STATUS_INFO', '__info_l0_status_info_'),
+        ('ORCHESTRATOR_SELF_REDEPLOY', 'orchestrator-self-redeploy'),
+    ])
+    def test_named_members_carry_todays_literal(self, name, value):
+        from escalation.models import Sentinel
+
+        assert Sentinel[name] == value
+
+    def test_prefix_sentinels_names_only_prefix_members(self):
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        assert isinstance(PREFIX_SENTINELS, frozenset)
+        assert all(isinstance(member, Sentinel) for member in PREFIX_SENTINELS)
+        assert {
+            Sentinel.MERGE_COALESCE_LIVE_ORIGINAL, Sentinel.REVIEW, Sentinel.RECON_RUN,
+        } <= PREFIX_SENTINELS
+        assert Sentinel.FM_READ_STORM not in PREFIX_SENTINELS
+
+    def test_production_anchor_constants_each_have_a_member(self):
+        """A representative set of public anchor constants read from their own modules."""
+        from orchestrator.drift_conclusion import DRIFT_ESCALATION_TASK_ID
+        from orchestrator.escalation_router import OVERFLOW_SENTINEL
+        from orchestrator.merge_lane.batch_state import ESCALATION_TASK_ID as BATCH_STATE_TASK_ID
+        from orchestrator.merge_lane.scan_lane import ESCALATION_TASK_ID as SCAN_TASK_ID
+        from orchestrator.park_stop_trip import PARK_STOP_SENTINEL, PARK_STOP_STREAK_SENTINEL
+        from orchestrator.startup_steps import CRASH_LOOP_SENTINEL, STARTUP_STEP_SENTINEL_PREFIX
+        from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
+
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        values = {member.value for member in Sentinel}
+        for constant in (
+            DRIFT_ESCALATION_TASK_ID, OVERFLOW_SENTINEL, BATCH_STATE_TASK_ID, SCAN_TASK_ID,
+            PARK_STOP_SENTINEL, PARK_STOP_STREAK_SENTINEL, CRASH_LOOP_SENTINEL,
+            TASK_META_GC_SENTINEL,
+        ):
+            assert constant in values, constant
+        assert Sentinel(STARTUP_STEP_SENTINEL_PREFIX) in PREFIX_SENTINELS
+
+    def test_router_status_info_aggregate_parses_as_its_prefix_member(self):
+        """The info-L0 router's per-class aggregate id, and the self-redeploy spec's id, are registered."""
+        from orchestrator.escalation_router import status_info_sentinel
+
+        from escalation.filing import SentinelSubject, subject_for
+        from escalation.models import PREFIX_SENTINELS, Sentinel
+
+        assert subject_for(status_info_sentinel('orchestrator-starvation-watchdog')) == SentinelSubject(
+            Sentinel.INFO_L0_STATUS_INFO, 'orchestrator-starvation-watchdog__',
+        )
+        assert Sentinel.INFO_L0_STATUS_INFO in PREFIX_SENTINELS
+        assert subject_for('orchestrator-self-redeploy') == SentinelSubject(Sentinel.ORCHESTRATOR_SELF_REDEPLOY)
+
+
+class TestCheckEvidencePublic:
+    """models.check_evidence: the evidence shape check, public for the filing layer."""
+
+    def test_entry_missing_ref_is_refused(self):
+        from escalation.models import check_evidence
+
+        with pytest.raises(UnknownEscalationValue):
+            check_evidence([{'observation': 'o', 'measured_at': 'm'}], 'esc-1-1')
+
+    def test_well_formed_entry_is_accepted(self):
+        from escalation.models import check_evidence
+
+        check_evidence([{'observation': 'o', 'measured_at': 'm', 'ref': 'r'}], 'esc-1-1')
+
+
+_FACT_FIELDS: tuple[str, ...] = ('filing_site', 'failure_signature', 'original_severity', 'hypothesis')
+
+
+class TestFilingSiteVocabulary:
+    """FilingSite: the closed set of filing sites a reader discriminates on (S2 PRD C4)."""
+
+    def test_members(self):
+        assert issubclass(FilingSite, StrEnum)
+        assert {s.name: s.value for s in FilingSite} == {
+            'SCOPE_DIVERGENCE': 'scope_divergence',
+            'DONE_STEP_COMMIT_ORPHAN': 'done_step_commit_orphan',
+        }
+
+
+class TestFilerDeclaredFactFields:
+    """filing_site, failure_signature, original_severity and hypothesis on the record (C4)."""
+
+    def test_a_minimal_record_declares_none_of_them(self):
+        record = _record()
+        for name in _FACT_FIELDS:
+            assert getattr(record, name) is None, name
+
+    def test_legacy_json_without_the_keys_rehydrates_to_none(self):
+        payload = _record().to_dict()
+        for name in _FACT_FIELDS:
+            del payload[name]
+        record = Escalation.from_json(json.dumps(payload))
+        for name in _FACT_FIELDS:
+            assert getattr(record, name) is None, name
+
+    def test_all_four_round_trip(self):
+        record = _record(
+            filing_site='done_step_commit_orphan', failure_signature='sig-1',
+            original_severity='critical', hypothesis='H: stale lock',
+        )
+        again = Escalation.from_json(record.to_json())
+        assert again.filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert again.failure_signature == 'sig-1'
+        assert again.original_severity is Severity.CRITICAL
+        assert again.hypothesis == 'H: stale lock'
+        on_disk = json.loads(record.to_json())
+        assert on_disk['filing_site'] == 'done_step_commit_orphan'
+        assert on_disk['original_severity'] == 'critical'
+
+    def test_closed_fields_become_their_members(self):
+        record = _record(filing_site='scope_divergence', original_severity='urgent')
+        assert record.filing_site is FilingSite.SCOPE_DIVERGENCE
+        assert record.original_severity is Severity.URGENT
+
+    @pytest.mark.parametrize(
+        ('field_name', 'raw', 'enum'),
+        [('filing_site', 'nope', FilingSite), ('original_severity', 'severe', Severity)],
+    )
+    def test_an_unknown_value_names_its_field(self, field_name, raw, enum):
+        with pytest.raises(UnknownEscalationValue) as info:
+            _record(**{field_name: raw})
+        assert info.value.field == field_name
+        assert info.value.value == raw
+        assert info.value.legal == tuple(m.value for m in enum)
+        assert info.value.record_id == 'esc-9687-1'
+
+
+class TestDeclaredFailureIdentity:
+    """declared_failure_identity: the failure identity a filer declared, if any."""
+
+    def test_the_signature_when_set(self):
+        assert declared_failure_identity(_record(failure_signature='sig-1')) == 'sig-1'
+
+    def test_the_signature_outranks_the_fingerprint(self):
+        record = _record(failure_signature='sig-1', dedupe_fingerprint='fp-1')
+        assert declared_failure_identity(record) == 'sig-1'
+
+    def test_falls_back_to_the_fingerprint(self):
+        assert declared_failure_identity(_record(dedupe_fingerprint='fp-1')) == 'fp-1'
+
+    @pytest.mark.parametrize(
+        ('signature', 'fingerprint'), [(None, None), ('', ''), ('', None), (None, '')],
+    )
+    def test_none_when_neither_is_declared(self, signature, fingerprint):
+        record = _record(failure_signature=signature, dedupe_fingerprint=fingerprint)
+        assert declared_failure_identity(record) is None
+
+    def test_a_filing_draft_is_accepted(self):
+        from escalation.filing import EscalationDraft, TaskSubject
+
+        draft = EscalationDraft(
+            subject=TaskSubject('9724'), agent_role='implementer', severity='blocking',
+            category=EscalationCategory.INFRA_ISSUE, summary='s', failure_signature='sig-d',
+            dedupe_fingerprint='fp-d',
+        )
+        assert declared_failure_identity(draft) == 'sig-d'
+
+
+class TestFailureIdentity:
+    """failure_identity: the declared identity, else Harness._reblock_signature's legacy form."""
+
+    def test_the_declared_identity_when_there_is_one(self):
+        record = _record(failure_signature='sig-1', summary='anything at all')
+        assert failure_identity(record) == 'sig-1'
+        assert failure_identity(_record(dedupe_fingerprint='fp-1')) == 'fp-1'
+
+    def test_spacing_and_case_do_not_change_the_legacy_identity(self):
+        a = _record(category='infra_issue', summary='Merge  lost\n the LINK')
+        b = _record(category='infra_issue', summary='merge lost the link')
+        assert failure_identity(a) == failure_identity(b) == 'infra_issue:merge lost the link'
+
+    def test_the_category_separates_legacy_identities(self):
+        a = _record(category='infra_issue', summary='merge lost the link')
+        b = _record(category='design_concern', summary='merge lost the link')
+        assert failure_identity(a) != failure_identity(b)
+        assert failure_identity(b) == 'design_concern:merge lost the link'
+
+    def test_the_normalised_summary_is_cut_at_120_chars(self):
+        summary = 'x' * 130
+        identity = failure_identity(_record(category='infra_issue', summary=summary))
+        assert identity == 'infra_issue:' + 'x' * 120
+
+    def test_an_empty_summary_is_still_an_identity(self):
+        assert failure_identity(_record(category='infra_issue', summary='')) == 'infra_issue:'
+
+
+class TestParseEvidence:
+    """parse_evidence: check_evidence's validate-and-narrow sibling for the filing boundary."""
+
+    def test_well_formed_entries_come_back_with_extra_keys(self):
+        raw = [_entry(), _entry(ref='rerun#2', rerun_count=3)]
+        assert parse_evidence(raw, record_id='9724') == raw
+
+    def test_an_entry_missing_ref_is_refused(self):
+        partial = _entry()
+        del partial['ref']
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_evidence([partial], record_id='9724')
+        assert info.value.field == 'evidence[0].ref'
+        assert info.value.record_id == '9724'
+
+    def test_a_non_list_is_refused(self):
+        with pytest.raises(UnknownEscalationValue) as info:
+            parse_evidence({'observation': 'x'}, record_id='9724')
+        assert info.value.field == 'evidence'

@@ -43,8 +43,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from shared.declared_files import declared_files
+
 from fused_memory.middleware.deterministic_task_guard import DETERMINISTIC_ROUTING_HINT
-from fused_memory.middleware.lock_charter_guard import extract_files
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
 
@@ -98,7 +99,7 @@ def gitignored_deliverable_finding(
         return None
     if parsed.get('cross_repo'):
         return None
-    declared = [f.strip() for f in extract_files(parsed) if f.strip()]
+    declared = [f.strip() for f in declared_files(parsed)]
     if not declared:
         return None
     ignored = probe(declared)

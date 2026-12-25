@@ -202,8 +202,8 @@ class TestTerminalAutoResolve:
     async def test_dedupe_eligible_terminal_task_auto_resolves(self, tmp_path: Path):
         """dedupe-eligible infra_issue + terminal task → auto-resolve wins over dedupe.
 
-        Characterization test: the explicit _submit_or_dedupe bypass at
-        server.py:153-155 (inside the status-in-done/cancelled branch) ensures
+        Characterization test: the filer's terminal-task step (C2 step 7 in
+        escalation/filing.py::EscalationFiler, before the dedup step) ensures
         that even when DedupeConfig is active and a matching pending parent exists,
         Gate 4 auto-resolve fires first and the child is NOT folded into the parent.
         """
@@ -240,7 +240,7 @@ class TestTerminalAutoResolve:
         """dedupe-eligible + terminal → pre-seeded parent's dedupe_count stays 0 (not folded).
 
         Characterization test: the bypass ensures the child is auto-resolved via
-        submit_resolved (or submit+resolve), never routed through _submit_or_dedupe,
+        submit_resolved (or submit+resolve), never routed through the dedup step,
         so the parent's dedupe_children and dedupe_count remain at their initial values.
         """
         queue = EscalationQueue(tmp_path / 'esc')
@@ -579,7 +579,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('done')
         server = create_server(queue, task_status_lookup=lookup)
@@ -601,7 +601,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('cancelled')
         server = create_server(queue, task_status_lookup=lookup)
@@ -637,7 +637,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -2758,15 +2758,15 @@ class TestBoundaryTableMcpSurface:
 
         First submit for branch B → 'queued', R1 in registry.
         Second submit for B at same tip → 'attached', request_id==R1.
-        merge_coalesced event emitted on second submit.
+        merge_deduplicated event emitted on second submit.
         Extends test_wait_secs_zero_inflight_returns_attached /
         test_default_call_inflight_branch_returns_attached with the
-        request_id-equality + merge_coalesced-event assertions.
+        request_id-equality + merge_deduplicated-event assertions.
         """
-        coalesced_spy: list[int] = []
+        deduplicated_spy: list[int] = []
         monkeypatch.setattr(
-            'orchestrator.merge_lane.intake.emit_merge_coalesced',
-            lambda *a, **kw: coalesced_spy.append(1),
+            'orchestrator.merge_lane.intake.emit_merge_deduplicated',
+            lambda *a, **kw: deduplicated_spy.append(1),
         )
 
         server, mq, _, _, _ = _build_merge_server(tmp_path)
@@ -2803,8 +2803,8 @@ class TestBoundaryTableMcpSurface:
         assert result2.get('request_id') == r1, (
             f"Expected request_id={r1!r} (existing entry's id, D8), got: {result2.get('request_id')!r}"
         )
-        assert len(coalesced_spy) == 1, (
-            f"Expected exactly 1 merge_coalesced event, got: {len(coalesced_spy)}"
+        assert len(deduplicated_spy) == 1, (
+            f"Expected exactly 1 merge_deduplicated event, got: {len(deduplicated_spy)}"
         )
 
         # Cleanup
@@ -3110,7 +3110,7 @@ class TestMergeRequestSnapshotReconcile:
     """1756 step-5 RED: server.merge_request reconciles stale slot with live snapshot.
 
     RED on (a): server.merge_request does not yet pass live_snapshot to
-    coalesce_or_enqueue_merge_request, so the gate trusts the stale registry
+    dedupe_merge_request, so the gate trusts the stale registry
     slot and returns status='attached' with the dead request_id instead of
     dispatching fresh.  GREEN after step-6 wires live_snapshot from the
     worker.
@@ -3253,7 +3253,7 @@ class TestMergeRequestSnapshotReconcile:
 @pytest.mark.asyncio
 class TestMergeRequestTipRecency:
     """RED: merge_request dispatches (not coalesces) a SUPERSET re-submission
-    when the server passes classifier_git_ops to coalesce_or_enqueue.
+    when the server passes classifier_git_ops to dedupe_merge_request.
 
     Step-5 tests fail until step-6 wires classifier_git_ops in server.py.
     Without the wiring, the MCP path always coalesces (returns 'attached').
@@ -4520,3 +4520,240 @@ class TestPositionIsNoneWhenTheSnapshotIsUnavailable:
         assert isinstance(result['position'], int), (
             f"Expected an int position from a healthy snapshot, got: {result}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Boundary row 1: golden responses of the MCP filing door (S1 α)
+# ---------------------------------------------------------------------------
+#
+# Written against the pre-filer server closure and kept green across the move
+# to escalation/filing.py::EscalationFiler: each branch's response dict is
+# compared whole (the minted id by prefix), and the persisted record's filer
+# fields are checked.
+
+_GOLDEN_FILING: dict[str, Any] = {
+    'task_id': '4711',
+    'agent_role': 'implementer',
+    'category': 'scope_violation',
+    'summary': 'golden filing summary',
+    'detail': 'golden detail',
+}
+_TERMINATE = {'action': 'terminate_cleanly'}
+
+
+def _lookup_returning(value: str | None):
+    async def _lookup(task_id: str) -> str | None:
+        return value
+
+    return _lookup
+
+
+def _golden_server(
+    queue: EscalationQueue, *, status: str | None = 'in-progress', claimant: str | None = None,
+):
+    return create_server(
+        queue, startup_sweep=False,
+        task_status_lookup=_lookup_returning(status),
+        task_claimant_lookup=_lookup_returning(claimant),
+    )
+
+
+def _assert_golden(result: dict[str, Any], expected: dict[str, Any], *, id_prefix: str) -> None:
+    """*result* equals *expected* whole, with the volatile ids compared by prefix."""
+    volatile = {k for k in ('id', 'child_id') if k in expected and expected[k] is None}
+    for key in volatile:
+        assert str(result.get(key, '')).startswith(id_prefix), (key, result)
+    assert {k: v for k, v in result.items() if k not in volatile} == {
+        k: v for k, v in expected.items() if k not in volatile
+    }
+
+
+def _assert_filer_fields(queue: EscalationQueue, esc_id: str, **expected: Any) -> Escalation:
+    record = queue.get(esc_id)
+    assert record is not None, esc_id
+    defaults = {
+        'task_id': _GOLDEN_FILING['task_id'], 'agent_role': _GOLDEN_FILING['agent_role'],
+        'category': _GOLDEN_FILING['category'], 'summary': _GOLDEN_FILING['summary'],
+        'detail': _GOLDEN_FILING['detail'],
+    }
+    for name, value in {**defaults, **expected}.items():
+        assert getattr(record, name) == value, (name, getattr(record, name), value)
+    return record
+
+
+class TestGoldenFilingResponses:
+    """Boundary row 1: escalate_blocker / escalate_info return today's dicts on every branch."""
+
+    @pytest.mark.parametrize('level', [0, 1])
+    @pytest.mark.asyncio
+    async def test_blocker_queued(self, tmp_path: Path, level: int):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue), **_GOLDEN_FILING, level=level)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': level, **_TERMINATE},
+            id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(queue, result['id'], severity='blocking', level=level, status='pending')
+
+    @pytest.mark.asyncio
+    async def test_info_queued(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _info(_golden_server(queue), **_GOLDEN_FILING)
+        _assert_golden(result, {'id': None, 'status': 'queued', 'level': 0}, id_prefix='esc-4711-')
+        _assert_filer_fields(queue, result['id'], severity='info', level=0, status='pending')
+
+    @pytest.mark.asyncio
+    async def test_dedup_skipped(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue)
+        infra = {**_GOLDEN_FILING, 'category': 'infra_issue'}
+        first = await _blocker(server, **infra)
+        second = await _blocker(server, **infra)
+        _assert_golden(
+            second,
+            {
+                'id': first['id'], 'status': 'dedup_skipped', 'parent_id': first['id'],
+                'child_id': None, 'level': 0, **_TERMINATE,
+            },
+            id_prefix='esc-4711-',
+        )
+        parent = _assert_filer_fields(queue, first['id'], category='infra_issue', status='pending')
+        assert parent.dedupe_count == 1
+        assert queue.get(second['child_id']) is None
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    @pytest.mark.asyncio
+    async def test_auto_resolved_terminal(self, tmp_path: Path, status: str):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, status=status)
+        expected = {
+            'id': None, 'status': 'resolved',
+            'resolution': f'auto-resolved: task already terminal (status={status})',
+            'resolved_by': 'escalation-mcp-pre-submit-check', 'level': 0,
+        }
+        blocker = await _blocker(server, **_GOLDEN_FILING)
+        _assert_golden(blocker, {**expected, **_TERMINATE}, id_prefix='esc-4711-')
+        info = await _info(server, **_GOLDEN_FILING)
+        _assert_golden(info, expected, id_prefix='esc-4711-')
+        record = _assert_filer_fields(queue, blocker['id'], status='resolved', severity='blocking')
+        assert record.resolution_class == 'benign'
+
+    @pytest.mark.parametrize('bypass', [
+        {'terminal_state_is_the_bug': True}, {'category': 'review_suggestions'},
+    ], ids=['terminal_state_is_the_bug', 'review_suggestions'])
+    @pytest.mark.asyncio
+    async def test_terminal_bypasses_queue_despite_done(self, tmp_path: Path, bypass: dict[str, Any]):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, status='done')
+        result = await _blocker(server, **{**_GOLDEN_FILING, **bypass})
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        category = bypass.get('category', _GOLDEN_FILING['category'])
+        _assert_filer_fields(queue, result['id'], status='pending', category=category)
+
+    @pytest.mark.asyncio
+    async def test_accepted_unpersisted(self, tmp_path: Path):
+        class BlindGet(EscalationQueue):
+            def get(self, escalation_id: str) -> Escalation | None:
+                return None
+
+        queue = BlindGet(tmp_path / 'esc')
+        server = _golden_server(queue)
+        expected = {
+            'id': None, 'status': 'accepted_unpersisted', 'persist_check': 'unreadable', 'level': 0,
+        }
+        blocker = await _blocker(server, **_GOLDEN_FILING)
+        _assert_golden(blocker, {**expected, 'action': 'keep_driving'}, id_prefix='esc-4711-')
+        info = await _info(server, **_GOLDEN_FILING)
+        _assert_golden(info, expected, id_prefix='esc-4711-')
+        on_disk = EscalationQueue(tmp_path / 'esc')
+        _assert_filer_fields(on_disk, blocker['id'], status='pending')
+
+    @pytest.mark.asyncio
+    async def test_sentinel_critical_lands_at_level_2_despite_level_1(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        filing = {**_GOLDEN_FILING, 'agent_role': 'orchestrator-x', 'severity': 'critical'}
+        result = await _blocker(_golden_server(queue), **filing, level=1)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 2, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(
+            queue, result['id'], agent_role='orchestrator-x', severity='critical', level=2,
+            status='pending',
+        )
+
+    @pytest.mark.asyncio
+    async def test_non_sentinel_critical_is_downgraded_and_records_the_original_severity(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue), **_GOLDEN_FILING, severity='critical')
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(
+            queue, result['id'], severity='blocking', level=0, status='pending',
+            summary=_GOLDEN_FILING['summary'], original_severity='critical',
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_claimant_is_stamped_from_the_lookup(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue, claimant='run-golden'), **_GOLDEN_FILING)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(queue, result['id'], filing_claimant_run_id='run-golden')
+
+    @pytest.mark.asyncio
+    async def test_note_to_file_on_escalate_info(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, claimant='run-note')
+        result = await _info(server, **_GOLDEN_FILING, note_to_file=True)
+        _assert_golden(
+            result,
+            {'id': None, 'status': 'resolved', 'resolution_class': 'note-to-file', 'level': 0},
+            id_prefix='esc-4711-',
+        )
+        record = _assert_filer_fields(
+            queue, result['id'], severity='info', status='resolved', note_to_file=True,
+            filing_claimant_run_id='run-note',
+        )
+        assert record.resolution_class == 'note-to-file'
+
+
+class TestFilingDoorRefusals:
+    """The draft's construction-time refusals reach the MCP caller as an error dict."""
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_an_unregistered_dunder_task_id_is_refused(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(
+            _golden_server(queue), **{**_GOLDEN_FILING, 'task_id': '__never_registered__'},
+        )
+        assert set(result) == {'error'}, result
+        assert '__never_registered__' in result['error']
+        assert list((tmp_path / 'esc').glob('esc-*.json')) == []
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_an_empty_summary_is_refused(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(_golden_server(queue), **{**_GOLDEN_FILING, 'summary': '   '})
+        assert set(result) == {'error'}, result
+        assert list((tmp_path / 'esc').glob('esc-*.json')) == []
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_a_registered_sentinel_task_id_queues_under_that_exact_id(self, tmp_path: Path, call):
+        from escalation.models import Sentinel
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(
+            _golden_server(queue),
+            **{**_GOLDEN_FILING, 'task_id': Sentinel.FM_READ_STORM.value, 'agent_role': 'orchestrator-x'},
+        )
+        assert result['status'] == 'queued', result
+        record = queue.get(result['id'])
+        assert record is not None
+        assert record.task_id == '__fm_read_storm__'

@@ -145,7 +145,7 @@ def _tracked_python_files(root: Path) -> tuple[str, ...]:
     REFUSES RATHER THAN DEGRADING TO ``[]``.  An empty corpus and a clean
     corpus are indistinguishable in a violation count, and only one of them is
     good news — the argument
-    ``scripts/audit_manifest_descriptor_drift.py::ManifestDiscoveryUnavailable``
+    ``shared/src/shared/capability_manifest.py::ManifestDiscoveryUnavailable``
     makes.  It is sharper here: an empty scan handed to ``--seed`` or
     ``--tighten`` writes an empty baseline, which compares clean against
     everything and opens the gate for good.

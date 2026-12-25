@@ -17,6 +17,10 @@ that spent the cap-wait sanity bound, or that its provider refused on a limit,
 is excluded rather than scored. A subscription cell is charged the credits of
 its candidate's own tokens, and ends ``credits_exhausted`` when its plan's
 classifier reads the refusal of its last candidate invocation as exhaustion (``evals/credit_exhaustion.py``).
+A codex cell that did not reach done while codex's ChatGPT login is absent
+ends ``chatgpt_login_absent``: the eval profile lets a codex child run on no
+other credential, so the run says nothing of the candidate
+(``evals/shadow_chatgpt_login.py``). The login is read only on that path.
 However a run ends, its final tip is kept before the worktree is released
 (``shadow_cell.py::keep_cell_tip``); a tip that cannot be kept never fails the cell.
 """
@@ -54,6 +58,11 @@ from orchestrator.evals.shadow_cell import (
     open_cell_worktree,
     refuse_other_shapes,
     release_cell,
+)
+from orchestrator.evals.shadow_chatgpt_login import (
+    ended_without_chatgpt_login,
+    log_chatgpt_login_absent,
+    resolve_chatgpt_login,
 )
 from orchestrator.evals.shadow_invocation import run_shadow_end_to_end, run_shadow_eval
 from orchestrator.shadow_run_contract import CellRequest, CellRunOutcome, RunEnd
@@ -110,11 +119,13 @@ def _served_model(metrics: EvalMetrics) -> str | None:
 
 
 def _run_end(
-    outcome: str, metrics: EvalMetrics, executor: EvalConfig,
+    outcome: str, metrics: EvalMetrics, executor: EvalConfig, chatgpt_login: Callable[[], bool],
 ) -> tuple[RunEnd, ProviderRefusalRecord | None]:
     """How the run ended, with the refusal that ended it CREDITS_EXHAUSTED (None for any other end)."""
     if outcome == EvalOutcome.CAP_PATIENCE_SPENT:
         return RunEnd.USAGE_CAP, None
+    if ended_without_chatgpt_login(outcome, executor, chatgpt_login):
+        return RunEnd.CHATGPT_LOGIN_ABSENT, None
     if not reached_done(outcome):
         refusal = exhausting_refusal(executor.model, metrics.candidate_refusals or ())
         if refusal is not None:
@@ -151,12 +162,15 @@ def _run_outcome(
     *,
     served_model: str | None,
     cost_credits: float,
+    chatgpt_login: Callable[[], bool],
 ) -> CellRunOutcome:
     """The outcome of *executor*'s run of the cell: the candidate, or consequence leg 2's incumbent implementer."""
-    end, exhausting = _run_end(result.outcome, metrics, executor)
+    end, exhausting = _run_end(result.outcome, metrics, executor, chatgpt_login)
     result_path = results.path_for(result)
     if exhausting is not None:
         _log_exhaustion(request.cell.cell_id, executor, exhausting, result_path)
+    if end is RunEnd.CHATGPT_LOGIN_ABSENT:
+        log_chatgpt_login_absent(request.cell.cell_id, executor)
     return CellRunOutcome(
         end=end,
         metrics=metrics,
@@ -173,6 +187,7 @@ def _candidate_outcome(
     results: ResultStore,
     started_at: datetime,
     finished_at: datetime,
+    chatgpt_login: Callable[[], bool],
 ) -> CellRunOutcome:
     """The outcome of the candidate's own run of the cell, charged for its tokens over the run."""
     metrics = EvalMetrics.from_dict(result.metrics)
@@ -180,6 +195,7 @@ def _candidate_outcome(
         request, request.candidate, result, metrics, results,
         served_model=_served_model(metrics),
         cost_credits=charged_credits(request, _candidate_tokens(metrics), started_at, finished_at),
+        chatgpt_login=chatgpt_login,
     )
 
 
@@ -246,8 +262,10 @@ class ImplementerShadowRunner:
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
         clock: Callable[[], datetime] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> None:
         self._clock = resolve_wall_time_source(clock)
+        self._chatgpt_login = resolve_chatgpt_login(chatgpt_login)
         self._base_config = base_config
         self._usage_gate = usage_gate
         self._results = results
@@ -265,7 +283,9 @@ class ImplementerShadowRunner:
         result = await _execute_plan(
             worktree, request.candidate, self._base_config, self._usage_gate, self._results,
         )
-        outcome = _candidate_outcome(request, result, self._results, started_at, self._clock())
+        outcome = _candidate_outcome(
+            request, result, self._results, started_at, self._clock(), self._chatgpt_login,
+        )
         return await _keeping_tip(
             outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
         )
@@ -295,7 +315,9 @@ class ConsequenceShadowRunner:
         usage_gate: UsageGate | None,
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> None:
+        self._chatgpt_login = resolve_chatgpt_login(chatgpt_login)
         self._base_config = base_config
         self._usage_gate = usage_gate
         self._results = results
@@ -315,6 +337,7 @@ class ConsequenceShadowRunner:
         metrics = EvalMetrics.from_dict(result.metrics)
         outcome = _run_outcome(
             request, implementer, result, metrics, self._results, served_model=None, cost_credits=0.0,
+            chatgpt_login=self._chatgpt_login,
         )
         return await _keeping_tip(
             outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
@@ -335,8 +358,10 @@ class EndToEndShadowRunner:
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
         clock: Callable[[], datetime] | None = None,
+        chatgpt_login: Callable[[], bool] | None = None,
     ) -> None:
         self._clock = resolve_wall_time_source(clock)
+        self._chatgpt_login = resolve_chatgpt_login(chatgpt_login)
         self._base_config = base_config
         self._usage_gate = usage_gate
         self._results = results
@@ -367,7 +392,9 @@ class EndToEndShadowRunner:
             usage_gate=self._usage_gate,
             store=self._results,
         )
-        outcome = _candidate_outcome(request, result, self._results, started_at, self._clock())
+        outcome = _candidate_outcome(
+            request, result, self._results, started_at, self._clock(), self._chatgpt_login,
+        )
         return await _keeping_tip(
             outcome, request, worktree, self._base_config.project_root, self._results.path_for(result),
         )

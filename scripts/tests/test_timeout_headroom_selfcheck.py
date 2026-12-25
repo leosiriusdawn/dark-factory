@@ -763,23 +763,28 @@ class _Escalations:
 
     With a ``queue``, ``escalate_info`` mints its id through the real
     ``EscalationQueue.make_id``, so a slot the server cannot mint fails here as it does there.
+    ``get_task_escalations`` answers the bare record list, as the real
+    list-annotated tool does, unless ``history_answer`` scripts another answer.
     """
 
     history: Mapping[str, list[dict]] = field(default_factory=dict)
     fail_on: str | None = None
     answer_error: bool = False
+    history_answer: Mapping[str, object] | None = None
     queue: EscalationQueue | None = None
     calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     minted: list[str] = field(default_factory=list)
 
-    def __call__(self, tool: str, args: dict[str, object]) -> Mapping[str, object]:
+    def __call__(self, tool: str, args: dict[str, object]) -> object:
         self.calls.append((tool, args))
         if tool == self.fail_on:
             raise ConnectionError('escalation server unreachable')
         if self.answer_error:
             return {'error': 'boom'}
         if tool == 'get_task_escalations':
-            return {'result': list(self.history.get(str(args['task_id']), []))}
+            if self.history_answer is not None:
+                return self.history_answer
+            return list(self.history.get(str(args['task_id']), []))
         if tool == 'escalate_info' and self.queue is not None:
             self.minted.append(self.queue.make_id(str(args['task_id'])))
             return {'id': self.minted[-1]}
@@ -1107,7 +1112,15 @@ def test_a_quiet_night_files_nothing_and_still_stamps(tmp_path: Path) -> None:
     assert json.loads(_config(root).stamp_path.read_text(encoding='utf-8'))['ok'] is True
 
 
-@pytest.mark.parametrize('escalations', [_Escalations(fail_on='get_task_escalations'), _Escalations(answer_error=True)])
+@pytest.mark.parametrize(
+    'escalations',
+    [
+        _Escalations(fail_on='get_task_escalations'),
+        _Escalations(answer_error=True),
+        _Escalations(history_answer={'result': []}),
+    ],
+    ids=['unreachable', 'error-answer', 'pre-6722-wrapper'],
+)
 def test_an_escalation_fault_fails_the_run_at_its_stage_and_stamps_it(tmp_path: Path, escalations: _Escalations) -> None:
     root = _project(tmp_path, scan_seconds=_BREACHING_SCAN_SECS)
 

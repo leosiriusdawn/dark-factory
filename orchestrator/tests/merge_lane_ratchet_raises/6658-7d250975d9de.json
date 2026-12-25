@@ -1,0 +1,24 @@
+{
+  "task_id": "6658",
+  "reason": "Net-additive regression tests for task 6658: the new train main-health-red tests drive TaskWorkflow._maybe_enqueue_group_merge and the re-drive contract test drives TaskWorkflow._resume_merge_retry_if_pending, the same private entry points the existing tests in those files already exercise; no public seam reaches either consumer.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_main_health_routing.py",
+      "baseline": 6,
+      "current": 8
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_retry_pending.py",
+      "baseline": 54,
+      "current": 55
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6106,
+      "current": 6109
+    }
+  ]
+}

@@ -22,10 +22,10 @@ pytestmark = [pytest.mark.whole_tree_guard]
 # Drift guard — pins shared.locking.FILE_EXTENSIONS to the canonical vector.
 #
 # Update _CANONICAL_EXTENSIONS AND FILE_EXTENSIONS together when the allowlist
-# changes.  Also update the verbatim copy in
-# fused-memory/src/fused_memory/middleware/lock_charter_guard.py AND its
-# corresponding _CANONICAL_EXTENSIONS in
-# fused-memory/tests/test_lock_charter_guard.py.
+# changes, and the _CANONICAL_EXTENSIONS copy in
+# fused-memory/tests/test_lock_charter_guard.py, whose corpus tests read it.
+# fused_memory.middleware.lock_charter_guard holds no copy of this module's
+# vectors (task 9204), so this is the one tier-1 literal pin.
 # ---------------------------------------------------------------------------
 
 _CANONICAL_EXTENSIONS = [
@@ -45,18 +45,16 @@ _CANONICAL_EXTENSIONS = [
 
 # ---------------------------------------------------------------------------
 # Classification corpora — deliberate verbatim duplicates of the corpora in
-# fused-memory/tests/test_lock_charter_guard.py, for the same reason the two
-# FILE_EXTENSIONS frozensets are duplicated (locking.py:16-25): the two copies
-# are NOT linked by a re-export, so each must be pinned INDEPENDENTLY — and
-# this is the copy the orchestrator scheduler (the α enforcement point) actually
-# imports.  Keeping the two lists byte-identical is what lets a reader diff them.
+# fused-memory/tests/test_lock_charter_guard.py.  They were pinned twice while
+# lock_charter_guard held its own copy of the predicate; since task 9204 both
+# suites import this module's, so they classify through one object and the
+# duplication is a follow-up (task 14921).  Keeping the two lists byte-identical is what lets
+# a reader diff them until then.
 #
 # Rejected alternative: factor the corpora into one fixture module both suites
 # import.  ``shared`` and ``fused-memory`` are separate packages with separate
 # virtual environments and no shared test-support package; a cross-package test
-# import would couple them exactly where the design deliberately does not, and
-# would defeat the point of independent pinning.  Duplication + the two drift
-# guards below is the cheaper and more faithful trade.
+# import would couple them exactly where the design deliberately does not.
 #
 # One real tracked path per canonical extension — dark-factory unless the
 # comment says reify.  Enforced by
@@ -187,8 +185,7 @@ _DOTTED_DIRECTORY_PATHS = [
 # per-task `task-<id>` synthetic lock, holding no lock on the file it edits.
 #
 # Update _CANONICAL_EXTENSIONLESS AND EXTENSIONLESS_FILENAMES together when the
-# vector changes.  Also update the verbatim copies in
-# fused-memory/src/fused_memory/middleware/lock_charter_guard.py AND
+# vector changes, and the verbatim copy in
 # fused-memory/tests/test_lock_charter_guard.py.
 #
 # EVIDENCE — `git ls-files -s` over BOTH repos, re-measured 2026-08-09 (and
@@ -401,10 +398,9 @@ class TestIsFilePath:
         fused-memory/tests/test_lock_charter_guard.py, which also carries the
         complementary corpus→allowlist sweep over both repos' tracked files.
         That sweep is deliberately NOT duplicated here: it checks a repo-level
-        property of the tree (no tracked extension is missing), and this copy's
-        vector is already pinned identical to the γ copy's by the two drift
-        guards, so a second subprocess sweep would add cost without adding
-        detection power.
+        property of the tree (no tracked extension is missing), and γ reads
+        this module's vector, so a second subprocess sweep would
+        add cost without adding detection power.
 
         Coverage is derived from ``is_file_path`` itself rather than a
         hand-written re-implementation of its segment parsing: a path counts for
@@ -590,24 +586,22 @@ class TestStripDirectoryLocks:
 class TestFileExtensionsDriftGuard:
     """Pin shared.locking.FILE_EXTENSIONS to the canonical extension vector.
 
-    This is the α-copy drift guard for the shared.locking canonical source.
-    The corresponding γ-copy guard lives in
-    fused-memory/tests/test_lock_charter_guard.py::test_extension_drift_guard
-    and uses the same ``_CANONICAL_EXTENSIONS`` vector.  Both must be updated
-    together whenever the allowlist changes.
+    This is the one Python copy's drift guard: lock_charter_guard (γ)
+    reads this object, pinned identical by
+    fused-memory/tests/test_lock_charter_guard.py::test_lock_charter_guard_reads_shared_locking_s_own_vector.
     """
 
     def test_extension_drift_guard(self):
         """sorted(FILE_EXTENSIONS) must match _CANONICAL_EXTENSIONS.
 
         Update _CANONICAL_EXTENSIONS AND FILE_EXTENSIONS together when the
-        allowlist changes.  Also update the verbatim copy in
-        lock_charter_guard.py and its _CANONICAL_EXTENSIONS list.
+        allowlist changes, and the _CANONICAL_EXTENSIONS copy in
+        fused-memory/tests/test_lock_charter_guard.py.
         """
         assert sorted(FILE_EXTENSIONS) == _CANONICAL_EXTENSIONS, (
             f'shared.locking.FILE_EXTENSIONS has drifted from the canonical vector.\n'
             f'  canonical : {_CANONICAL_EXTENSIONS!r}\n'
             f'  actual    : {sorted(FILE_EXTENSIONS)!r}\n'
             f'Update FILE_EXTENSIONS and _CANONICAL_EXTENSIONS together; also update '
-            f'lock_charter_guard.py.'
+            f'the _CANONICAL_EXTENSIONS copy in fused-memory/tests/test_lock_charter_guard.py.'
         )

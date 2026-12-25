@@ -59,6 +59,13 @@ _UNSCOPED_RED = VerifyResult(
 )
 
 
+async def _blocked_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
+    """red_verify_outcome on a context without known-red handles, which never releases."""
+    out = await red_verify_outcome(verify, ctx)
+    assert isinstance(out, MergeOutcome), out
+    return out
+
+
 class _Scene:
     def __init__(self, tmp_path: Path) -> None:
         config = OrchestratorConfig(
@@ -83,7 +90,8 @@ class _Scene:
             git_ops=self.git_ops, req=self.req, verifier=self.verifier, timeouts={}, max_timeouts=3,
             event_store=self.events, escalation_queue=None, dry_run_handles=self.dry_runs,
             main_health_probe_handles=self.probes if deferred else None,
-            merge_base_sha=None, main_sha=None, origin_is_local=True, own_members=own_members,
+            merge_base_sha=None, main_sha=None, merge_sha=None, origin_is_local=True,
+            own_members=own_members,
         )
 
     def spawned(self) -> set[asyncio.Task]:
@@ -109,7 +117,7 @@ async def scene(tmp_path: Path) -> AsyncIterator[_Scene]:
 class TestARedBatchOwnerInvestigatesNothing:
 
     async def test_a_batch_owner_spawns_no_dry_run_and_no_probe(self, scene: _Scene) -> None:
-        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=2))
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=2))
 
         assert (out.status, out.block_category) == ('blocked', MergeBlockCategory.POST_MERGE_VERIFY)
         assert (out.failure_category, out.failure_cause_hint) == ('test_failure', 'AssertionError: 1 != 2')
@@ -119,18 +127,26 @@ class TestARedBatchOwnerInvestigatesNothing:
         assert scene.verifier.investigations == []
 
     async def test_a_red_single_spawns_both_as_before(self, scene: _Scene) -> None:
-        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=1))
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=1))
 
         assert MAIN_HEALTH_PROBE_PENDING_NOTE in out.reason
         assert len(scene.dry_runs.background_tasks) == 1
         assert len(scene.probes.background_tasks) == 1
         assert len(scene.verifier.investigations) == 1
 
+    async def test_a_red_single_with_no_merge_sha_is_never_called_stale(self, scene: _Scene) -> None:
+        """merge_sha=None skips the stale-candidate check (task 3962), as absent base facts skip skew."""
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=1))
+
+        assert out.stale_candidate is None
+        assert len(scene.dry_runs.background_tasks) == 1
+        assert len(scene.probes.background_tasks) == 1
+
     @pytest.mark.parametrize(('own_members', 'investigations'), [(2, 0), (1, 1)], ids=['batch', 'single'])
     async def test_the_unscoped_gate_arm_spawns_a_dry_run_only_for_a_single(
         self, scene: _Scene, own_members: int, investigations: int,
     ) -> None:
-        out = await red_verify_outcome(_UNSCOPED_RED, scene.context(own_members=own_members))
+        out = await _blocked_outcome(_UNSCOPED_RED, scene.context(own_members=own_members))
 
         assert out.block_category is MergeBlockCategory.POST_MERGE_VERIFY
         assert len(scene.verifier.investigations) == investigations
@@ -140,7 +156,7 @@ class TestARedBatchOwnerInvestigatesNothing:
         scene.git_ops.get_main_sha.return_value = MAIN_SHA
         script_bare_main(_TEST_FAILURE, fails=True, main_sha=MAIN_SHA)
 
-        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=1, deferred=False))
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=1, deferred=False))
 
         assert out.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX)
         assert [row['task_id'] for row in scene.main_health_red_rows()] == ['77']
@@ -149,7 +165,7 @@ class TestARedBatchOwnerInvestigatesNothing:
         scene.git_ops.get_main_sha.return_value = MAIN_SHA
         script_bare_main(_TEST_FAILURE, fails=True, main_sha=MAIN_SHA)
 
-        out = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=2, deferred=False))
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=2, deferred=False))
 
         assert not out.reason.startswith(MAIN_HEALTH_RED_REASON_PREFIX)
         assert out.block_category is MergeBlockCategory.POST_MERGE_VERIFY
@@ -181,7 +197,7 @@ class TestConvictionOutcome:
     @pytest.mark.asyncio
     async def test_a_conviction_shares_a_red_single_s_thrash_signature(self, scene: _Scene) -> None:
         """Row 42: the merge-thrash ladder keys a conviction as it keys a red single."""
-        single = await red_verify_outcome(_TEST_FAILURE, scene.context(own_members=1))
+        single = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=1))
         conviction = conviction_outcome(_EVIDENCE, (_CHECK,))
 
         assert (_TEST_FAILURE.category, _TEST_FAILURE.cause_hint) == (_EVIDENCE.category, _EVIDENCE.cause_hint)

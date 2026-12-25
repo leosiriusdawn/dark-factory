@@ -25,6 +25,7 @@ from test_session_resume_integration_gate import (
 )
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.artifacts import CommitProvenance, ImplementerIteration
 from orchestrator.config import GitConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
@@ -73,7 +74,10 @@ async def _resumed_workflow(
     monkeypatch.setattr(workflow, '_check_escalations', MagicMock(return_value=[]))
     monkeypatch.setattr(workflow, '_get_head_commit', AsyncMock(return_value='abc123'))
     monkeypatch.setattr(workflow, '_reconcile_done_step_commits', AsyncMock())
-    monkeypatch.setattr(workflow, '_iteration_commit_provenance', AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        workflow, '_iteration_commit_provenance',
+        AsyncMock(return_value=CommitProvenance(commit='abc123', committed=True)),
+    )
     return workflow, sink, store
 
 
@@ -116,8 +120,9 @@ async def test_a_downgraded_resumed_run_that_completed_the_plan_is_kept(
     assert invoke_agent.await_args_list[0].kwargs['resume_session_id'] == SID
     assert outcome == WorkflowOutcome.DONE
     assert workflow.artifacts is not None
-    entries, _ = workflow.artifacts.read_iteration_log()
-    assert sorted(entries[-1]['steps_completed']) == STEP_IDS
+    entries, _ = workflow.artifacts.read_iteration_entries()
+    assert isinstance(entries[-1], ImplementerIteration)
+    assert sorted(entries[-1].steps_completed) == STEP_IDS
     assert store.of_type(EventType.session_resume_failed) == []
     assert sink.failures == []
     assert sink.successes == 1

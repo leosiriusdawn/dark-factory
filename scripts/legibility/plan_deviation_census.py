@@ -16,13 +16,14 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
+import _checkout as _checkout
 from escalation.categories import EscalationCategory
 from escalation.disposition import ObservationConsumed
 from escalation.models import NOTE_TO_FILE_CLASS, Escalation, normalised_severity
 from escalation.scan import iter_all_escalation_paths, read_escalation_for_scan
 from legibility import alarm, state_docs, trickle_state
 from legibility.config import LegibilityConfig, PlanDeviationCensus
-from shared.mcp_session import SyncMcpSession
+from shared.mcp_session import SyncMcpSession, tool_records
 from shared.plan_deviation import DEVIATION_KINDS
 from shared.project_layout import escalation_queue_dir
 
@@ -751,12 +752,12 @@ def _failure(exc: BaseException) -> str:
 def _default_call_tool(cfg: LegibilityConfig) -> CallTool:
     base_url = f'http://localhost:{cfg.escalation_port}'
 
-    def call_tool(tool_name: str, arguments: dict) -> dict:
+    def call_tool(tool_name: str, arguments: dict) -> object:
         alarm.refuse_real_post_under_test(base_url, tool_name)
         with SyncMcpSession(
             base_url, client_name='legibility-plan-deviation-census', timeout=_MCP_TIMEOUT_SECS,
         ) as session:
-            return session.call_tool(tool_name, arguments)
+            return session.call_tool_payload(tool_name, arguments)
 
     return call_tool
 
@@ -893,10 +894,9 @@ def _pending_hold(call_tool: CallTool, task_id: str) -> _Disposition | None:
 
 
 def _pending_ids(response: object) -> list[str]:
-    rows = response.get('result') if isinstance(response, dict) else None
-    if not isinstance(rows, list):
-        raise ValueError(f'unexpected get_pending_escalations response {_bounded(repr(response))}')
-    return [str(row.get('id', '?')) if isinstance(row, dict) else '?' for row in rows]
+    """The ids in get_pending_escalations' record list; ``shared.mcp_session.tool_records`` refuses any other answer."""
+    records = tool_records('get_pending_escalations', response)
+    return [str(row.get('id', '?')) if isinstance(row, dict) else '?' for row in records]
 
 
 def _filing_arguments(verdict: Verdict, task_id: str) -> dict:

@@ -16,6 +16,7 @@ from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from shared.mcp_envelope import McpErrorType
 from shared.task_statuses import ACTIVE
 
 from fused_memory.backends.task_backend_errors import (
@@ -51,6 +52,7 @@ class PathHoldUnavailableError(TaskmasterError):
     Every filing that names files in that project fails the same way while this lasts.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.PATH_HOLD_UNAVAILABLE
     ERROR: ClassVar[str] = 'path_hold_unavailable'
 
     def __init__(self, *, project_id: str, paths_file: str, reason: str) -> None:
@@ -69,7 +71,7 @@ class PathHoldUnavailableError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'project_id': self.project_id,
             'paths_file': self.paths_file,
             'reason': self.reason,

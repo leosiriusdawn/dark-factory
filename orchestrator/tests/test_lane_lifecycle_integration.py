@@ -58,7 +58,7 @@ from _lane_test_helpers import (
 )
 from _seed_script_stubs import seed_default_warm_base
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, WorktreeInfo, _run
 from orchestrator.lane_lifecycle import (
@@ -406,7 +406,7 @@ class TestB4Contamination:
         ta = TaskArtifacts.for_task(lane, '42')
         ta.init('42', 'B4', 'd')
         ta.write_plan(make_plan(1, 2, '42'))
-        ta.append_iteration_log({'k': 1})
+        ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='k'))
 
         # Metadata lives OUTSIDE the worktree: TaskArtifacts was pointed at
         # the sibling `.task-meta` roots, never at `<lane>/.task`.  Nothing

@@ -13,10 +13,10 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from shared.account_reserve import WorkClass, WorkKind
-from shared.backends import parse_backend
+from shared.backends import Backend, parse_backend
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
 from orchestrator.agents.invocation_scope import invocation_scope
@@ -41,12 +41,7 @@ from orchestrator.workflow import _inject_plan_tools_mcp
 
 from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig
-from .eval_gate import (
-    GateFactory,
-    InjectedGate,
-    build_eval_usage_gate,
-    owned_usage_gate,
-)
+from .eval_gate import GateFactory, build_eval_usage_gate
 from .judge import PlanQualityVerdict, judge_plan_quality, score_plan_structure
 from .measurement import (
     MeasurementStage,
@@ -79,6 +74,9 @@ from .snapshots import (
     get_diff_between_commits,
 )
 
+if TYPE_CHECKING:
+    from shared.usage_gate import UsageGate
+
 logger = logging.getLogger(__name__)
 
 _RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval')
@@ -89,8 +87,16 @@ OpenArtifacts = Callable[[Path], TaskArtifacts]
 BuildPrompt = Callable[[OrchestratorConfig, dict, Path, str], Awaitable[str]]
 InvokeAgent = Callable[..., Awaitable[AgentResult]]
 CapRetry = Callable[..., Awaitable[AgentResult]]
-JudgePlan = Callable[[dict, str, dict], Awaitable[Scored[PlanQualityVerdict] | Unmeasured]]
 ReadDiff = Callable[[Path, str, str], Awaitable[str]]
+
+
+class JudgePlan(Protocol):
+    """The plan judge: scores a plan against the landed diff, riding the cell's gate."""
+
+    def __call__(
+        self, plan: dict, reference_diff: str, task: dict, /, *, usage_gate: UsageGate | None,
+    ) -> Awaitable[Scored[PlanQualityVerdict] | Unmeasured]: ...
+
 
 CANDIDATE_ATTRIBUTABLE_CAUSES = frozenset({UnmeasuredCause.TIMEOUT})
 """Architect causes that still asked the candidate, so they never taint a cell."""
@@ -129,6 +135,7 @@ def architect_eval_isolation(orch_config: OrchestratorConfig, worktree: Path) ->
     scope = invocation_scope(orch_config, ARCHITECT)
     return {
         'sandbox_modules': scope.sandbox_modules,
+        'codex_auth': scope.codex_auth,
         **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
 
@@ -248,10 +255,14 @@ async def invoke_architect(
     deps: ArchitectEvalDeps,
     *,
     build_orch_config: Callable[[], OrchestratorConfig],
-    usage_gate: InjectedGate,
+    usage_gate: UsageGate | None,
     timeout_minutes: float,
 ) -> ArchitectAttempt:
-    """Invoke the architect once in a fresh worktree and record what it left behind."""
+    """Invoke the architect once in a fresh worktree and record what it left behind.
+
+    *usage_gate* is borrowed: its owner, ``runner.py::run_architect_eval``,
+    tears it down.
+    """
     project_root = Path(task['project_root'])
     worktree, run_id = await deps.create_worktree(
         project_root, task['id'], task['pre_task_commit'],
@@ -296,7 +307,7 @@ class _ArchitectCall:
     deps: ArchitectEvalDeps
     worktree: Path
     build_orch_config: Callable[[], OrchestratorConfig]
-    usage_gate: InjectedGate
+    usage_gate: UsageGate | None
     timeout_minutes: float
 
     @property
@@ -368,20 +379,23 @@ class _ArchitectCall:
         if dispatch.write_set is not None:
             _ensure_carve_outs(dispatch.write_set, self.label)
         try:
-            async with owned_usage_gate(
-                self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
-            ) as gate:
-                result = await self.deps.cap_retry(
-                    gate,
-                    f'Architect eval {self.label}',
-                    invoke_fn=timed_attempt,
-                    backend=self.config.backend,
-                    work_class=_RESERVE_CLASS,
-                    **dispatch.kwargs,
-                )
+            result = await self.deps.cap_retry(
+                self.usage_gate,
+                f'Architect eval {self.label}',
+                invoke_fn=timed_attempt,
+                backend=self.config.backend,
+                work_class=_RESERVE_CLASS,
+                **dispatch.kwargs,
+            )
         finally:
             if dispatch.write_set is not None:
-                _deliver_plan_tools_outbox(artifacts, self.label)
+                # Shielded as the workflow's relay is
+                # (workflow.py::TaskWorkflow._deliver_markup_outboxes): a
+                # cancellation that arrives while the job is still queued
+                # must not drop the cell's spooled entries.
+                await asyncio.shield(
+                    asyncio.to_thread(_deliver_plan_tools_outbox, artifacts, self.label),
+                )
         return result, artifacts
 
 
@@ -389,8 +403,11 @@ def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
     """Pre-create the write set's carve-outs outside the sandbox; WARN for each that could not be.
 
     The cell's counterpart of ``workflow.py::TaskWorkflow._ensure_sandbox_dirs``,
-    and best-effort like it: a missing carve-out costs the one capability
-    that writes beneath it, not the cell.
+    and like it best-effort for the claude carve-outs only: a missing one
+    costs the one capability that writes beneath it, not the cell. A codex
+    candidate's codex-home rows are fail-loud
+    (``agents/write_set.py::ensure_codex_home``): their ``OSError`` propagates
+    and ends the cell as a harness error.
     """
     for failed_path in ensure_sandbox_dirs(write_set):
         logger.warning(
@@ -401,7 +418,14 @@ def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
 
 
 def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
-    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome."""
+    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome.
+
+    Run on a worker thread: the delivery files through the door's blocking
+    entry (``escalation/filing.py::EscalationFiler.file_blocking``), which
+    refuses a thread running an event loop. ``_ArchitectCall._ask`` awaits it
+    under ``asyncio.shield``, so a cancellation cannot skip a queued job: it
+    runs to completion, and the default executor's shutdown waits for it.
+    """
     try:
         deliver_markup_outbox(artifacts)
     except Exception:
@@ -411,12 +435,15 @@ def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
         )
 
 
-def eval_write_set(worktree: Path, *, task_id: str) -> WriteSet:
+def eval_write_set(worktree: Path, *, task_id: str, backend: Backend = Backend.CLAUDE) -> WriteSet:
     """An eval dispatch's write set: its worktree, with the meta root as its task root.
 
     The architect's and the shadow steward's confined dispatches share it.
+    *backend* is the candidate's parsed backend (codex adds its codex-home rows).
     """
-    return compute_write_set(worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree))
+    return compute_write_set(
+        worktree, task_id=task_id, task_root=meta_root_for_worktree(worktree), backend=backend,
+    )
 
 
 class ArchitectDispatch(NamedTuple):
@@ -438,7 +465,8 @@ def architect_invocation(
 
     The isolation is ``architect_eval_isolation``'s, spread unchanged. The
     write set is derived as ``workflow.py::TaskWorkflow._invoke`` derives a
-    workflow cell's, the full contract set, and only for a confined cell.
+    workflow cell's, the full contract set (with the codex-home rows for a codex
+    candidate), and only for a confined cell.
     The env takes three layers in the order
     ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
     over the one before: the sandbox_tool_env redirect (sandboxed cells only),
@@ -449,7 +477,9 @@ def architect_invocation(
     """
     isolation = architect_eval_isolation(orch_config, worktree)
     confined = isolation['sandbox_modules'] is not None
-    write_set = eval_write_set(worktree, task_id=str(task['id'])) if confined else None
+    write_set = eval_write_set(
+        worktree, task_id=str(task['id']), backend=parse_backend(config.backend),
+    ) if confined else None
     tool_env = sandbox_tool_env(write_set) if write_set is not None else {}
     invocation: dict[str, Any] = {
         'prompt': prompt,
@@ -649,8 +679,9 @@ async def read_reference_diff(task: dict, deps: ArchitectEvalDeps) -> str:
 
 async def judge_plan(
     plan: dict, reference_diff: str, task: dict, deps: ArchitectEvalDeps,
+    *, usage_gate: UsageGate | None,
 ) -> PlanJudgement:
-    """Ask the plan judge; a raise becomes an ``Unmeasured`` with unknown spend."""
+    """Ask the plan judge on the cell's *usage_gate*; a raise becomes an ``Unmeasured`` with unknown spend."""
     blind = not reference_diff
     if blind:
         logger.warning(
@@ -658,7 +689,7 @@ async def judge_plan(
             f'reference diff — no ground truth to grade against'
         )
     try:
-        outcome = await deps.judge(plan, reference_diff, task)
+        outcome = await deps.judge(plan, reference_diff, task, usage_gate=usage_gate)
     except Exception as e:
         logger.warning(
             f"plan judge raised for {task['id']}; degrading to structural floor",

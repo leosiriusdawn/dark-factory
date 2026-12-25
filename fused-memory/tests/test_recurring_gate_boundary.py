@@ -75,7 +75,12 @@ def _carrier(
     subject_key: str = 'gate_subject',
     subject: str = '5879',
 ) -> dict[str, Any]:
-    """A persisted human-gate carrier row in the `_row_to_task` wire shape."""
+    """A persisted human-gate carrier row in the `_row_to_task` wire shape.
+
+    Its metadata is what inject_operational_routing stored at submit: a stored
+    row is a carrier only when it is a human gate on that stored shape
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``).
+    """
     return {
         'id': task_id,
         'title': 'GATE: stranded task 5879 needs a human ruling',
@@ -83,6 +88,8 @@ def _carrier(
         'metadata': {
             'execution_class': 'operational',
             'operational_mode': 'gate',
+            'task_kind': 'deterministic',
+            'always_escalates': True,
             subject_key: subject,
         },
     }
@@ -428,7 +435,7 @@ class TestSubmitTaskPreservedSpecimenWiring:
 
     @pytest.mark.asyncio
     async def test_llm_mode_reset_gate_for_preserved_specimen_is_refused(self):
-        """operational+'llm' escalates, though is_gate_submission does not cover it."""
+        """operational+'llm' is coerced into a human gate, so is_gate_submission covers it."""
         server, mock_ti = self._server(specimen_memory())
 
         result = await server._tool_manager.call_tool(

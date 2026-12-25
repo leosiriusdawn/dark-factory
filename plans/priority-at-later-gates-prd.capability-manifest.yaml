@@ -11,7 +11,7 @@ tasks:
         binding: "producer:task-9908 upstream (TaskPriority, read_task_priority, Scheduler.task_priority; hand-carried, wired as a dependency)"
         verdict: PASS
       - name: "pin-rows-readable-at-construction"
-        binding: "`grep:orchestrator/src/orchestrator/overrides.py::OverrideStore.get_overrides` exists; α1 adds the construction-time read"
+        binding: "`grep:shared/src/shared/scheduler_overrides.py::OverrideStore.get_overrides` exists; α1 adds the construction-time read"
         verdict: PASS
       - name: "state-snapshot-written"
         binding: "`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.get_state_snapshot` writes effective_priorities; α1 adds the start-up read"

@@ -108,7 +108,12 @@ class _StormHarness:
 
 @pytest.fixture()
 def storm(monkeypatch, tmp_path):
-    """Point state + queue dir at tmp_path and install the dispatching fake."""
+    """Point state + queue dir at tmp_path and install the dispatching fake.
+
+    scripts/ goes on sys.path, as it is at sys.path[0] when ExecStart runs the
+    watchdog directly, so its ``from _systemd import ...`` resolves.
+    """
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     monkeypatch.setenv("DASHBOARD_WATCHDOG_STATE", str(tmp_path / "wd" / "state.json"))
     monkeypatch.setenv("DASHBOARD_WATCHDOG_QUEUE_DIR", str(tmp_path / "escalations"))
 

@@ -27,6 +27,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from shared.declared_files import declared_files
 from shared.memory_hints import executed_hint_queries
 
 AREA_TERM_LIMIT = 8
@@ -101,9 +102,11 @@ def _breadth_first(per_path: list[list[str]]) -> tuple[str, ...]:
 
 
 def _string_tuple(value: Any) -> tuple[str, ...]:
-    """Coerce a wire-read ``files`` value to a tuple of paths.
+    """Coerce a frozen plan's ``files`` value to a tuple of paths.
 
-    A bare string is rejected rather than accepted as a one-element sequence:
+    A task's ``metadata.files`` is read by
+    :func:`shared.declared_files.declared_files` instead: plan JSON is not
+    task metadata.  A bare string is rejected rather than accepted as a one-element sequence:
     it is iterable, so a permissive ``tuple(...)`` would shred it into single
     characters and phrase the query from the letter ``s``.
     """
@@ -153,7 +156,7 @@ class BriefingScope:
         return cls(
             task_id=str(raw_id) if raw_id is not None and str(raw_id) else None,
             title=task.get('title') or '',
-            files=_string_tuple(metadata.get('files') if isinstance(metadata, Mapping) else None),
+            files=declared_files(metadata),
             hint_queries=executed_hint_queries(metadata),
         )
 

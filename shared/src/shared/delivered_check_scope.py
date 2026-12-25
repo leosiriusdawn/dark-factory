@@ -33,6 +33,7 @@ __all__ = [
     'ScopePath',
     'classify_scope_paths',
     'is_literal_scope_path',
+    'path_is_under',
     'resolve_commit',
     'stale_scope_paths',
 ]
@@ -161,6 +162,11 @@ def is_literal_scope_path(path: object) -> bool:
         and not path.startswith(':')
         and _PATHSPEC_GLOB_CHARS.isdisjoint(path)
     )
+
+
+def path_is_under(path: str, entry: str) -> bool:
+    """*path* is the scope *entry* itself, or lies beneath it as a directory."""
+    return path == entry or path.startswith(entry.rstrip('/') + '/')
 
 
 def _with_ancestors(names: Iterable[str]) -> frozenset[str]:

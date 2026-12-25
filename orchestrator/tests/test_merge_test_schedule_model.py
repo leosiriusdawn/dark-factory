@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from _merge_test_schedule_fit import FULL_RUN_SECONDS, START_HAZARDS, model_fit
 
 from orchestrator.merge_test_schedule.model import (
+    CATCH_JOIN_WINDOW,
     PRICED_CLASSES,
     Catch,
     ClassExposure,
@@ -17,11 +19,14 @@ from orchestrator.merge_test_schedule.model import (
     FlakyRed,
     Mode,
     Prices,
+    RedSighting,
     RunReason,
     ScheduleParams,
     StartHazards,
     file_class,
     fit_model,
+    is_scheduling,
+    joins,
     value,
 )
 
@@ -54,6 +59,18 @@ class TestVocabulary:
             'changed', 'helper_changed', 'gate_only', 'full_breadth', 'must_run',
             'no_coverage', 'value', 'bound', 'rotation',
         }
+
+
+class TestIsScheduling:
+    def test_log_schedules(self):
+        assert is_scheduling(Mode.LOG) is True
+
+    def test_off_does_not_schedule(self):
+        assert is_scheduling(Mode.OFF) is False
+
+    @pytest.mark.parametrize('configured', [None, 'log', MagicMock()], ids=['none', 'plain-string', 'config-double'])
+    def test_anything_that_is_no_mode_does_not_schedule(self, configured):
+        assert is_scheduling(configured) is False
 
 
 class TestFileClass:
@@ -207,3 +224,36 @@ class TestScheduleParams:
     def test_older_window_shorter_than_recent_is_rejected(self):
         with pytest.raises(ValueError, match=r'older_red_days.*3.*recent_red_days.*7'):
             ScheduleParams(_PRICES, bound_main_moves=8, recent_red_days=7, older_red_days=3)
+
+
+def _sighting(file='A/tests/test_a.py', at=_NOW, requests=('r1',), tasks=('t1',)) -> RedSighting:
+    return RedSighting(file=file, observed_at=at, request_ids=frozenset(requests), task_ids=frozenset(tasks))
+
+
+class TestCatchJoin:
+    """§6.1's catch rule: two reds of one file join within the window when they share a request or a task."""
+
+    def test_window_is_seven_days(self):
+        assert timedelta(days=7) == CATCH_JOIN_WINDOW
+
+    @pytest.mark.parametrize(
+        ('later', 'joined'),
+        [
+            (_sighting(at=_NOW), True),
+            (_sighting(at=_NOW + timedelta(days=7)), True),
+            (_sighting(at=_NOW + timedelta(days=7, seconds=1)), False),
+            (_sighting(at=_NOW - timedelta(seconds=1)), False),
+            (_sighting(file='A/tests/test_b.py', at=_NOW + timedelta(days=1)), False),
+            (_sighting(at=_NOW + timedelta(days=1), requests=('r2',), tasks=('t1',)), True),
+            (_sighting(at=_NOW + timedelta(days=1), requests=('r1',), tasks=('t2',)), True),
+            (_sighting(at=_NOW + timedelta(days=1), requests=('r2',), tasks=('t2',)), False),
+        ],
+        ids=['same_time', 'at_window', 'past_window', 'before', 'other_file', 'shared_task', 'shared_request',
+             'disjoint'],
+    )
+    def test_joins(self, later, joined):
+        assert joins(_sighting(), later) is joined
+
+    def test_a_naive_time_is_refused(self):
+        with pytest.raises(ValueError, match='observed_at'):
+            _sighting(at=_NOW.replace(tzinfo=None))

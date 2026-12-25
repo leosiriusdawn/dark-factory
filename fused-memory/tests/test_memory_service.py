@@ -37,12 +37,11 @@ from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware import dead_letter_escalator
-from fused_memory.middleware import mem0_update_storm_escalator as storm_mod
+from fused_memory.escalators import mem0_update_storm_escalator as storm_mod
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
-from fused_memory.services import memory_metadata_policy, memory_service
+from fused_memory.services import dead_letter_escalator, memory_metadata_policy, memory_service
 from fused_memory.services.memory_reads import StoreInventory
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
@@ -6800,11 +6799,13 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
         that synthetic value is (mis)backfilled into run_id with no
         warning. See class docstring for why this is a tracked gap rather
         than intended behavior."""
+        from shared.agent_identity import parse_agent_identity
+
         from fused_memory.server.tools import _extract_causation
 
         causation_id, _source, cleaned_meta = _extract_causation(
             {'kind': 'cycle_summary', 'stage': 'memory_consolidator'},
-            'recon-stage-memory_consolidator',
+            parse_agent_identity('recon-stage-memory_consolidator'),
         )
         assert cleaned_meta is not None
         assert '_causation_id' not in cleaned_meta, (

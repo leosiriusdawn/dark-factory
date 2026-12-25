@@ -14,6 +14,8 @@ from a table keyed by control tree name or member task name. ``stacked``
 runs a batch built on an unlanded head whose own verify is held on a remote.
 ``submit_together`` enqueues requests as the harness does, all reaching the
 lane at once, so a cost-rule-sized batch is chosen from every one of them.
+For a ``ScanQueue`` driven with no lane, ``batch_verdict`` builds the verdict
+the lane would note: own members over ``own_tree``, owned by ``scan_owner``.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import asyncio
 import contextlib
 import dataclasses
 from collections.abc import AsyncIterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from _batch_state_scene import Running, running
@@ -33,19 +36,25 @@ from _merge_lane_fakes import (
     TreeScanRunner,
     TreeTest,
     TreeVerdict,
+    lane_scene_config,
     passes,
     pinned_batch_size,
 )
+from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
+from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.batch_rule import Rates
+from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
 from orchestrator.merge_lane.culprit_scan import CheckStatus, ScanInput, ScanMember, TreeRun
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
@@ -61,17 +70,21 @@ __all__ = [
     'T',
     'absent_on_root',
     'answers_by_tree',
+    'batch_verdict',
     'event_rows',
     'fails_where',
     'holding',
     'holding_all',
+    'member_tip',
     'observations',
+    'own_tree',
     'recorded_rates',
     'red_leg_on',
     'red_of',
     'red_on',
     'red_result',
     'scan_on',
+    'scan_owner',
     'scan_rows',
     'scan_runner',
     'scanning',
@@ -300,4 +313,51 @@ def seed_scanned_trees(scene: RestartScene, *, trees: int, tree_secs: float, ver
     write_merge_observation(
         store, task_id='earlier', request_id='earlier-1', merge_commit='m1', tree=None, facts=passed, rule_plan=None,
         chain_build=ChainBuild(reserved=1, built=1, truncated_reason=None),
+    )
+
+
+def member_tip(request_id: str) -> str:
+    """The tip commit an own member's ``MemberTip`` and ``TreeMember`` carry in a ``batch_verdict``."""
+    return f't{request_id}'
+
+
+def own_tree(own: Sequence[str], *, stacked: bool = False, root: str | None = 'root') -> TestedTree:
+    """The tree the own members *own* were verified on, over *root*; *stacked* builds it on unlanded X."""
+    built_on = (TreeMember('X', 'X', 'mX', 'tX', False),) if stacked else ()
+    members = tuple(TreeMember(rid, rid, f'm{rid}', member_tip(rid), True) for rid in own)
+    return TestedTree(base_commit='mX' if stacked else 'root', root_commit=root, members=(*built_on, *members))
+
+
+def scan_owner() -> MergeRequest:
+    """The batch's owner, request S: never run, only named by a scan's probe."""
+    config = lane_scene_config(
+        Path('/nonexistent'),
+        GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+        max_concurrent_tasks=1,
+    )
+    return MergeRequest(
+        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
+        task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
+    )
+
+
+def batch_verdict(
+    own: Sequence[str],
+    *,
+    facts: VerdictFacts | None,
+    result: VerifyResult | None,
+    observation_id: str,
+    passed: bool = False,
+    tree: TestedTree | None = None,
+) -> EntryVerdict:
+    """The verdict on the batch of own members *own*, over ``own_tree(own)`` unless *tree* is named."""
+    return EntryVerdict(
+        members=tuple(MemberTip(rid, member_tip(rid)) for rid in own),
+        passed=passed,
+        facts=facts,
+        observation_id=observation_id,
+        tree=own_tree(own) if tree is None else tree,
+        result=result,
+        owner=scan_owner(),
+        origin_is_local=False,
     )

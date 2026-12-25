@@ -78,7 +78,7 @@ from fused_memory.maintenance.link_heal_report import (
 )
 from fused_memory.maintenance.link_heal_store import CreatedWindow
 from fused_memory.maintenance.link_heal_sweep import SweepReport, SweepSettings, run_sweep
-from fused_memory.server.grouped_read import SIGHTING_KIND
+from fused_memory.memory_metadata import SIGHTING_KIND
 
 NOW = datetime(2026, 11, 15, 2, 15, tzinfo=UTC)
 DAY = timedelta(days=1)

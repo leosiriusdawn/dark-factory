@@ -161,6 +161,7 @@ class TestModuleLevelAll:
             'AgentResult',
             'CliSubtype',
             'classify_cap_kill',
+            'is_aware',
             'is_cli_invocation_rejected',
             'is_server_error_status',
             'is_timed_out_with_progress',

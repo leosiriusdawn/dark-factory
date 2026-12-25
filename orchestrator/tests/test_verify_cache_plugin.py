@@ -87,7 +87,10 @@ class TestClassifyRead:
         assert 'untracked' in access.reason
 
     def test_a_home_path_is_unkeyable_naming_it(self, scope):
-        path = Path.home() / '.config' / 'systemd' / 'user' / 'x.service'
+        # A pure path, not Path.home(): the scope is synthetic, and a masked
+        # home lies in the real system tmp, which this scope does not name.
+        home = Path('/home/df-classify')
+        path = home / '.config' / 'systemd' / 'user' / 'x.service'
 
         access = _read(path, scope)
 

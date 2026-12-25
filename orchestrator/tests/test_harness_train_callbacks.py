@@ -25,10 +25,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
+from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture(autouse=True)
@@ -443,6 +445,165 @@ class TestRedriveMember:
         assert sched.statuses['task-9001'][-1] == 'pending', (
             f"expected 'pending' on error fall-through; got {sched.statuses['task-9001']!r}"
         )
+
+
+class _StampGitOps:
+    """git_ops stand-in for the re-drive stamp (task 6658): branch tip + main SHA."""
+
+    def __init__(self, *, tip: str | None = 'TIP-SHA', main: str = 'MAIN-SHA') -> None:
+        self.config = MagicMock(branch_prefix='task/', main_branch='main')
+        self._tip = tip
+        self._main = main
+        self.resolved: list[str] = []
+        self.release_lane_for_terminal_task = AsyncMock()
+
+    async def resolve_branch_sha(self, branch_name: str) -> str | None:
+        self.resolved.append(branch_name)
+        return self._tip if branch_name == 'task/5001' else None
+
+    async def get_main_sha(self) -> str:
+        return self._main
+
+
+def _ordered_call_log(
+    sched: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[str, str, Any]]:
+    """Wrap the fake's two writers so their relative order is recorded."""
+    log: list[tuple[str, str, Any]] = []
+    orig_update, orig_status = sched.update_task, sched.set_task_status
+
+    async def update_task(task_id, metadata, **kwargs):
+        log.append(('update_task', task_id, metadata))
+        return await orig_update(task_id, metadata, **kwargs)
+
+    async def set_task_status(task_id, status, **kwargs):
+        log.append(('set_task_status', task_id, status))
+        return await orig_status(task_id, status, **kwargs)
+
+    monkeypatch.setattr(sched, 'update_task', update_task)
+    monkeypatch.setattr(sched, 'set_task_status', set_task_status)
+    return log
+
+
+@pytest.mark.asyncio
+class TestRedriveStampsMergeRetryPending:
+    """task 6658: a member re-pended by redrive_member resumes at the merge phase.
+
+    The not-on-main arm stamps ``metadata.merge_retry_pending`` with the
+    member's branch tip BEFORE the pending flip, so any dispatch that reads
+    'pending' also reads the stamp that the 2795 resume guard accepts.
+    """
+
+    async def test_not_on_main_stamps_branch_tip_before_the_pending_flip(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from datetime import datetime
+
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'merge-deferred')
+        log = _ordered_call_log(sched, monkeypatch)
+        git_ops = _StampGitOps()
+
+        cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5001', False, None)
+
+        stamps = [
+            entry for entry in log
+            if entry[0] == 'update_task' and 'merge_retry_pending' in entry[2]
+        ]
+        assert len(stamps) == 1, log
+        _, task_id, metadata = stamps[0]
+        assert task_id == '5001'
+        stamp = metadata['merge_retry_pending']
+        assert stamp['branch_head'] == 'TIP-SHA'
+        assert stamp['base_sha'] == 'MAIN-SHA'
+        datetime.fromisoformat(stamp['resolved_at'])  # ISO timestamp
+        # The fused-memory write boundary accepts the stamp the re-drive
+        # persists, which FakeScheduler does not check.
+        _, warnings = parse_metadata(metadata, direction='write', enforce=True)
+        assert warnings == []
+        assert git_ops.resolved == ['task/5001']
+
+        flip = ('set_task_status', '5001', 'pending')
+        assert flip in log, log
+        assert log.index(stamps[0]) < log.index(flip), (
+            f'stamp must be written before the pending flip: {log!r}'
+        )
+        assert sched.statuses['5001'][-1] == 'pending'
+
+    async def test_found_on_main_writes_no_stamp(self) -> None:
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5002', 'merge-deferred')
+        cbs = build_train_callback_factory(sched, _StampGitOps())('train-abc')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5002', True, 'cafe1234beef')
+
+        assert not any(
+            isinstance(md, dict) and 'merge_retry_pending' in md
+            for _, md in sched.update_task_calls
+        ), sched.update_task_calls
+        assert sched.statuses['5002'][-1] == 'done'
+
+    async def test_member_a_live_workflow_owns_gets_neither_stamp_nor_flip(self) -> None:
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'in-progress')
+        cbs = build_train_callback_factory(sched, _StampGitOps())('train-xyz')
+        assert cbs.redrive_member is not None
+        await cbs.redrive_member('5001', False, None)
+
+        assert sched.update_task_calls == []
+        assert sched.statuses['5001'] == ['in-progress']
+
+    @pytest.mark.parametrize(
+        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_refused'],
+    )
+    async def test_stamp_failure_never_blocks_the_pending_flip(
+        self, failure: str, caplog, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from orchestrator.harness import build_train_callback_factory
+
+        sched = FakeScheduler()
+        await sched.set_task_status('5001', 'merge-deferred')
+        git_ops = _StampGitOps(tip=None if failure == 'tip_unresolved' else 'TIP-SHA')
+        if failure == 'main_sha_raises':
+            monkeypatch.setattr(
+                git_ops, 'get_main_sha', AsyncMock(side_effect=RuntimeError('git down')),
+            )
+        elif failure == 'update_raises':
+            outage = MetadataWriteFailed.unreachable('5001', ConnectionError('mcp down'))
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=outage))
+        elif failure == 'update_refused':
+            refusal = MetadataWriteFailed.refused('5001', {'error': 'refused', 'error_type': 'X'})
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=refusal))
+
+        cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
+        assert cbs.redrive_member is not None
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await cbs.redrive_member('5001', False, None)  # must NOT raise
+
+        assert sched.statuses['5001'][-1] == 'pending'
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(
+            '5001' in r.getMessage() and 'train-xyz' in r.getMessage() for r in warned
+        ), [r.getMessage() for r in warned]
+        if failure in ('update_raises', 'update_refused'):
+            assert all(r.exc_info is None for r in warned), 'a write that did not land is no crash'
+        if failure == 'main_sha_raises':
+            # base_sha is advisory: the stamp still lands, carrying ''.
+            stamps = [
+                md['merge_retry_pending'] for tid, md in sched.update_task_calls
+                if tid == '5001' and isinstance(md, dict) and 'merge_retry_pending' in md
+            ]
+            assert len(stamps) == 1, sched.update_task_calls
+            assert stamps[0]['branch_head'] == 'TIP-SHA'
+            assert stamps[0]['base_sha'] == ''
 
 
 # ---------------------------------------------------------------------------

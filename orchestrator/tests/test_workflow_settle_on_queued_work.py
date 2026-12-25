@@ -29,7 +29,7 @@ from _queued_work_settle_rig import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
-from _stacked_repo import commit_files, git, ledger_of
+from _stacked_repo import commit_files, git, ledger_of, merge_main_resolving
 from _startup_harness import merge_lane_harness_factory
 from _workflow_helpers import submit_blocking_l0
 from escalation.models import Escalation
@@ -148,6 +148,112 @@ class TestRows17And39AWaitThenAReplayOntoMain:
                 assert all(released > finalized for released in _row_ids(scene, EventType.lock_released, task_id))
 
 
+async def _commit_on_main(scene: BoundaryScene, writes: dict[str, str], message: str) -> str:
+    """Commit *writes* on main from a scratch worktree, then carry the main
+    checkout's index and tree from the old main to the new one, as a landing
+    does: the lane's merge guard reads a stale main checkout as WIP."""
+    root = scene.git_ops.project_root
+    old_main = await scene.main()
+    scratch = root.parent / f'main-commit-{old_main[:12]}'
+    await git(root, 'worktree', 'add', '--detach', str(scratch), old_main)
+    await git(scratch, 'config', 'user.email', 'test@test.com')
+    await git(scratch, 'config', 'user.name', 'Test')
+    new_main = await commit_files(scratch, writes, message)
+    await git(root, 'update-ref', 'refs/heads/main', new_main, old_main)
+    await git(root, 'read-tree', '-m', '-u', old_main, new_main)
+    await git(root, 'worktree', 'remove', '--force', str(scratch))
+    return new_main
+
+
+def _reviewer_calls(scene: BoundaryScene, task_id: str) -> int:
+    return len([call for call in scene.agents.calls if call.task_id == task_id and call.role.startswith('reviewer')])
+
+
+class TestABranchThatMergedMainCarriesItsResolvedTree:
+    """Task 14699: N merges main over a conflict after S lands; the settle carries N's resolved tree onto that main."""
+
+    async def _n_merged_main(
+        self, scene: BoundaryScene, *, then: Callable[[], Any] | None = None,
+    ) -> tuple[Any, asyncio.Task[TaskReport | None], dict[str, str]]:
+        """S queued holding f.py; N's work, then S lands, main writes g.py, and N merges main resolving g.py."""
+        s_request = await scene.queue_in_lane('S', {'f.py': 's\n'}, files=('f.py',))
+        scene.agents.work['N'] = {'f.py': 's\nn\n', 'g.py': 'n\n'}
+        seen: dict[str, str] = {}
+
+        async def merge_main(worktree: Path) -> None:
+            # S lands first: on a main that moved, the lane would land S's
+            # commit re-applied, and N would no longer be built on a tip that is on main.
+            s_outcome = await scene.land(s_request)
+            assert s_outcome.status == 'done', s_outcome
+            await _commit_on_main(scene, {'g.py': 'x\n'}, 'main writes g.py')
+            seen['merged_main'] = await merge_main_resolving(worktree, {'g.py': 'x\nn\n'})
+            if then is not None:
+                await then()
+
+        scene.agents.after_work['N'] = merge_main
+        n_slot = scene.start(pending('N', 'f.py', 'g.py'))
+        return s_request, n_slot, seen
+
+    async def test_n_lands_its_resolved_tree_without_its_base_and_without_a_merger(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            root = scene.git_ops.project_root
+            _, n_slot, seen = await self._n_merged_main(scene)
+            await scene.until(lambda: 'merged_main' in seen, label='N merges main', slot=n_slot)
+            n_base = (await ledger_of(scene.git_ops).read('task/N')).base
+            assert n_base is not None
+            await scene.until(lambda: _at_merge_entry(scene, 'N'), label='N reaches merge entry', slot=n_slot)
+            verifies, reviews = scene.verify.count('N'), _reviewer_calls(scene, 'N')
+
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert await _on_main(scene, 'g.py') == 'x\nn\n'
+            assert await _on_main(scene, 'f.py') == 's\nn\n'
+            assert not is_ancestor(root, n_base, await scene.main()), 'the base landed with N'
+            assert _merger_calls(scene, 'N') == []
+            assert scene.verify.count('N') == verifies, 'the carried tree is the verified tree'
+            assert _reviewer_calls(scene, 'N') == reviews
+            [n_request] = _requests_of(scene, 'N')
+            assert n_request.submitted_by_settle is True
+            assert _first_enqueue_stamped(scene, 'N')
+            [settled_id] = _row_ids(scene, EventType.early_start_settled, 'N')
+            assert settled_id < min(_row_ids(scene, EventType.merge_queued, 'N'))
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['own_work'] == 'carried'
+            finalized = min(_row_ids(scene, EventType.merge_finalized, 'N'))
+            assert all(released > finalized for released in _row_ids(scene, EventType.lock_released, 'N'))
+
+    async def test_n_still_lands_after_main_advanced_past_the_main_it_merged(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            root = scene.git_ops.project_root
+            landed_a: list[str] = []
+
+            async def land_a() -> None:
+                a_request = await scene.queue_in_lane('A', {'a.py': 'a\n'}, files=('a.py',))
+                a_outcome = await scene.land(a_request)
+                assert a_outcome.status == 'done', a_outcome
+                landed_a.append(await scene.main())
+
+            _, n_slot, seen = await self._n_merged_main(scene, then=land_a)
+            await scene.until(lambda: 'merged_main' in seen, label='N merges main', slot=n_slot)
+            n_base = (await ledger_of(scene.git_ops).read('task/N')).base
+            assert n_base is not None
+
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert landed_a and landed_a[0] != seen['merged_main']
+            assert await _on_main(scene, 'a.py') == 'a\n'
+            assert await _on_main(scene, 'g.py') == 'x\nn\n'
+            assert not is_ancestor(root, n_base, await scene.main()), 'the base landed with N'
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['own_work'] == 'carried'
+
+
 class TestRow29AGatingEscalationAtMergeEntry:
     async def test_n_is_not_sealed_and_neither_replays_nor_submits_until_it_is_resolved(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -258,6 +364,51 @@ class TestRow22TheWorkBuiltOnWasCancelled:
             assert await _on_main(scene, 'f.py') == _text(l10='n')
             assert not is_ancestor(scene.git_ops.project_root, s_tip, await scene.main())
             assert await scene.tip('S') == s_tip
+
+
+class TestAMainHealthFixWaitingOnAHaltedLane:
+    """Task 14732: a fix built on a request waiting undecided in a halted lane is named at once, and only a fix."""
+
+    @pytest.mark.parametrize('heal', [True, False], ids=['main-health-fix', 'ordinary'])
+    async def test_the_wait_alarm_names_the_waiters_request_at_once_only_for_a_fix(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heal: bool,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch, lane_as_merge_worker=True) as scene:
+            await _seed(scene, 'f.py')
+            scene.merge_worker.halt_lane('normal', 'main is red: the normal lane waits for its fix')
+            s_request = await scene.queue_in_lane('S', {'f.py': _text(l1='s')}, files=('f.py',))
+            await scene.lane.until(
+                lambda: scene.merge_worker.halted_lane_waiter('S') is s_request,
+                label="S's request waits in the halted normal lane", unresolved=(s_request,),
+            )
+            n_task = pending('N', 'f.py')
+            # N's own request goes to the high lane, which stays open while the normal lane is halted.
+            n_task['metadata'] = {
+                **n_task['metadata'], 'merge_lane': 'high',
+                **({'main_health_signature': 'sig-red-main'} if heal else {}),
+            }
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            n_slot = scene.start(n_task)
+            await scene.until(lambda: bool(_row_ids(scene, EventType.early_start_waiting, 'N')), label='N waits', slot=n_slot)
+
+            alarms = scene.escalations.get_by_task('N', status='pending', agent_role=SETTLE_AGENT_ROLE)
+            if heal:
+                [alarm] = alarms
+                assert alarm.category == WAIT_CATEGORY == 'merge_request_stuck'
+                assert alarm.level == 1
+                assert 'task S attempt' in alarm.detail
+                assert s_request.request_id in alarm.detail
+                assert 'normal' in alarm.detail
+            else:
+                assert alarms == [], 'an ordinary task waits for the fix to land: only the time arm names it'
+
+            # The waiter's request was cancelled: its attempt drops out.
+            scene.end('S')
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            assert scene.escalations.get_by_task('N', status='pending', agent_role=SETTLE_AGENT_ROLE) == []
+            assert scene.merge_worker.is_lane_halted('normal'), 'nothing unhalted or preempted the waiter\'s lane'
 
 
 class TestRow42OneCancelledOneQueued:
@@ -501,6 +652,58 @@ def _debug_loop_green(scene: BoundaryScene) -> dict[str, Any]:
     ]
     return greens[-1]
 
+
+
+class TestTheSettleVerifyRunsOutsideThePreEnqueueWindow:
+    """Task 15057, 8438's shape: S resubmits on a new tip while N implements, so N re-stacks at merge entry.
+
+    The re-stack's task-role verify must run with no pre-enqueue stamp held:
+    Scheduler.merge_phase_ages is what
+    orchestrator/src/orchestrator/harness.py::Harness._recover_stranded_merge_phases reads, and
+    its threshold excludes a task-role verify.
+
+    The boundary scene leaves config.pre_merge_reverify off, so every verify of N after its merge-phase entry
+    is one of the settle's: the re-stack's, then the replay's verify_rerun once S lands changed.
+    """
+
+    async def test_the_restack_verify_holds_no_pre_enqueue_stamp(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with boundary_scene(schedulers, tmp_path, monkeypatch) as scene:
+            await _seed(scene, 'f.py')
+            s_request = await scene.launch.queue('S', ('f.py',), {'f.py': _text(l1='s')})
+            scene.agents.work['N'] = {'f.py': _text(l1='s', l10='n')}
+            resubmitted: list[asyncio.Future] = []
+
+            async def resubmit_s(_worktree: Path) -> None:
+                resubmitted.append(await _resubmit(scene, 'S', s_request, {'s.txt': 's again\n'}))
+
+            scene.agents.after_work['N'] = resubmit_s
+            stamped_at_merge_phase_verify: list[bool] = []
+
+            def on_verify(task_id: str) -> None:
+                if task_id == 'N' and _at_merge_entry(scene, 'N'):
+                    stamped_at_merge_phase_verify.append('N' in scene.scheduler.merge_phase_ages())
+
+            scene.verify.on_call = on_verify
+            n_slot = scene.start(pending('N', 'f.py'))
+
+            await scene.until(
+                lambda: _attempt_state(scene, 'N') is AttemptState.SEALED and _at_merge_entry(scene, 'N'),
+                label='N re-stacks and waits on S at merge entry', slot=n_slot,
+            )
+            # The re-stack's verify only: S has not landed yet, so there is no replay.
+            assert stamped_at_merge_phase_verify == [False], stamped_at_merge_phase_verify
+
+            [s_again] = resubmitted
+            await scene.land_changed('S', {'f.py': _text(l1='s'), 's.txt': 's again\n'}, s_again)
+            report = await wait_responsive(n_slot, label="N's slot ends")
+
+            assert report is not None and report.outcome == WorkflowOutcome.DONE, report
+            [settled] = [row['data'] for row in scene.events(EventType.early_start_settled) if row['task_id'] == 'N']
+            assert settled['restacks'] == 1
+            # The re-stack's verify, then the replay's verify_rerun onto the main S landed on changed.
+            assert stamped_at_merge_phase_verify == [False, False], stamped_at_merge_phase_verify
 
 class TestRow28TheWayBackToTheDebugLoop:
     """Row 28, PRD 5.6 step 5: a red verify at the settle sends the task back to its debug loop, not out of its slot."""

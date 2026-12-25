@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 from _fm_helpers import load_script_module
+from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, default_project_root
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 
 from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
@@ -151,9 +153,10 @@ async def test_refused_get_task_is_an_error_not_a_noop(capsys, get_task_reply):
     assert get_task_reply['error_type'] in capsys.readouterr().err
 
 
-def _args_for(stub: StubMcpServer) -> argparse.Namespace:
+def _args_for(stub: StubMcpServer, *, project_roots: tuple[str, ...] | None = (_PROJECT_ROOT,)) -> argparse.Namespace:
     return argparse.Namespace(
-        server_url=stub.url, project_roots=[_PROJECT_ROOT], task_ids='9999', dry_run=False,
+        server_url=stub.url, project_roots=None if project_roots is None else list(project_roots),
+        task_ids='9999', dry_run=False,
     )
 
 
@@ -174,3 +177,40 @@ async def test_main_async_exits_nonzero_on_an_is_error_tool_result(capsys):
     captured = capsys.readouterr()
     assert 'no-op' not in captured.out
     assert 'scripted stub failure' in captured.err
+
+
+@pytest.mark.asyncio
+async def test_main_async_handshakes_with_the_shared_protocol_under_its_own_name():
+    with StubMcpServer(stateful=False, payload=_TASK_NOT_FOUND_REPLY) as stub:
+        await _mod.main_async(_args_for(stub))
+        initializes = [r.body for r in stub.requests if isinstance(r.body, dict) and r.body.get('method') == 'initialize']
+
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'strip-leaked-control-keys'
+
+
+def _roots_read(stub: StubMcpServer) -> list[str]:
+    return [arguments['project_root'] for arguments in stub.tool_call_arguments('get_task')]
+
+
+@pytest.mark.asyncio
+async def test_without_project_roots_the_known_project_roots_are_cleaned(monkeypatch):
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, '/r1, /r2')
+
+    with StubMcpServer(stateful=False, payload=_TASK_NOT_FOUND_REPLY) as stub:
+        await _mod.main_async(_args_for(stub, project_roots=None))
+        read = _roots_read(stub)
+
+    assert read == ['/r1', '/r2']
+
+
+@pytest.mark.asyncio
+async def test_without_project_roots_or_known_roots_the_main_checkout_is_cleaned(monkeypatch):
+    monkeypatch.delenv(KNOWN_PROJECT_ROOTS_ENV, raising=False)
+
+    with StubMcpServer(stateful=False, payload=_TASK_NOT_FOUND_REPLY) as stub:
+        await _mod.main_async(_args_for(stub, project_roots=None))
+        read = _roots_read(stub)
+
+    assert read == [str(default_project_root())]

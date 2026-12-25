@@ -48,8 +48,6 @@ Invoked by scripts/orchestrator-watchdog.service (launched via
 scripts/orchestrator-watchdog.timer).
 """
 
-import contextlib
-import math
 import os
 import shlex
 import subprocess
@@ -57,17 +55,22 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 
+import _checkout as _checkout
+
 # Flat siblings in scripts/, found because a directly executed script puts its
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
+from _systemd import JournalLog, Registration, ReviveOutcome, Systemd
+from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
     CRASH_LOOP_SENTINEL_PREFIX,
     UNKNOWN_RESTART_STATUS,
     UnitRestartStatus,
     crash_loop_pass,
+    watchdog_uv_bin,
 )
 from _watchdog_dashboard_parity import print_unit_parity, unit_parity_pass
 from _watchdog_state import (
@@ -79,6 +82,18 @@ from _watchdog_state import (
     within_min_interval,
 )
 from _watched_module_removals import removals_since
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    FM_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
+    WATCH_CLOSURE,
+    LeaseReading,
+    Tier,
+    classify,
+    describe,
+    report_line,
+    resolve,
+)
 
 # (port, systemd unit name) pairs to watch.  Port values match each
 # orchestrator's configured escalation.port (guarded by the drift test in
@@ -180,19 +195,8 @@ FUSED_MEMORY_ALIVE_URL = f"http://127.0.0.1:{FUSED_MEMORY_PORT}/alive"
 FUSED_MEMORY_ALIVE_TIMEOUT_SECS = 15
 
 # Working directory shared by every orchestrator-*.service unit; the repo the
-# staleness pass diffs against.
+# staleness passes diff against, each over its tier's WATCH_CLOSURE row.
 REPO_DIR = "/home/leo/src/dark-factory"
-
-# Paths whose newest commit defines "fresh" for the staleness pass (mirrors
-# orchestrator/config.yaml's orchestrator_restart_watch_prefixes — see
-# plans/orchestrator-fleet-staleness-prd.md §Resolved 1/4).
-WATCHED_PATHS = [
-    "orchestrator/src/",
-    "escalation/src/",
-    "orchestrator/pyproject.toml",
-    "orchestrator/uv.lock",
-    "escalation/pyproject.toml",
-]
 
 # Fleet-wide head start for the polite event-driven restart coordinator
 # (PRD: orchestrator-fleet-staleness) before the backstop staleness pass acts
@@ -210,7 +214,7 @@ except (KeyError, ValueError):
 # (orchestrator.service_restart.StaleServiceRestartCoordinator's
 # min_interval_secs, sourced from
 # OrchestratorConfig.orchestrator_restart_min_interval_secs, default 259200.0
-# = 72h). The watchdog is a stdlib-only systemd oneshot that cannot import the
+# = 72h). The watchdog is a systemd oneshot that cannot import the
 # orchestrator package, so this is a hardcoded env-mirror of the config
 # default (drift-tested in tests/scripts/test_orchestrator_watchdog.py
 # against a live OrchestratorConfig, task 2396 Open-Q1) rather than a live
@@ -226,10 +230,6 @@ try:
 except (KeyError, ValueError):
     ORCH_RESTART_MIN_INTERVAL_SECS = 259200
 
-# Watched trees whose .py removal arms a ModuleNotFoundError in every running
-# orchestrator; shared/src/ is added because the fleet imports shared.
-MODULE_REMOVAL_WATCHED_PATHS = [*WATCHED_PATHS, "shared/src/"]
-
 # Bounds how long a removal of one of those modules may wait, after it first
 # lands on main, before the staleness backstop redeploys the fleet ahead of
 # the clock gates above (task 7198; rationale in OPERATIONS.md section 8).
@@ -242,58 +242,10 @@ except (KeyError, ValueError):
 # Path to the shared fleet-deploy clock file: the SAME file
 # restart-all-orchestrators.sh stamps (atomically, only on its verified-fresh
 # exit-0 path) and the orchestrator's own StaleServiceRestartCoordinator
-# reads/seeds from (state_path, task 2371/2396). Mirrors
-# orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH — neither this
-# stdlib script nor that constant can import each other, so the literal path
-# is duplicated here and guarded by a drift/consistency test. Env-overridable
-# so tests can point every tier at a tmp file without touching real data/.
-FLEET_DEPLOY_CLOCK_PATH = os.environ.get(
-    "ORCH_FLEET_DEPLOY_CLOCK",
-    os.path.join(REPO_DIR, "data", "orchestrator", "last_redeploy_orchestrator.json"),
-)
-
-# Path to the IN-FLIGHT LEASE (task 4755), sibling of the clock above and
-# deliberately NOT the same file: the clock says "a sweep FINISHED and
-# verified", the lease says "a sweep is RUNNING RIGHT NOW". The clock alone
-# cannot express the second, because restart-all-orchestrators.sh stamps it
-# only on its verified-fresh exit-0 path (I2), so for the whole ~80-minute
-# duration of a --drain sweep every other tier sees a clock that is 8h stale
-# and concludes nothing is happening. Written by that script at sweep start,
-# removed on every catchable exit path.
-#
-# Mirrors orchestrator.service_restart.FLEET_LEASE_RELPATH. FOUR copies of this
-# literal exist — that module, this file, restart-all-orchestrators.sh
-# (LEASE_FILE) and df_pytest_isolation.py — because none of those four can
-# import any of the others (this script is stdlib-only; df_pytest_isolation is
-# stdlib+pytest only; the third is bash). They are pinned equal by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_path_matches_across_tiers.
-# Env-overridable so tests can point every tier at a tmp file without touching
-# real data/.
-FLEET_LEASE_PATH = os.environ.get(
-    "ORCH_FLEET_LEASE",
-    os.path.join(REPO_DIR, "data", "orchestrator", "fleet_redeploy_lease.json"),
-)
-
-# How long a lease may go unrefreshed before every reader treats it as expired,
-# whatever its pid says. FIXED: a --drain sweep is fitted under it by the
-# script's sweep-wide verify-wait ceiling, derived at
-# scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS. 4h stays far below
-# the 72h ORCH_RESTART_MIN_INTERVAL_SECS, and that inequality is the whole
-# point: a leaked lease can therefore delay at most ONE redeploy window and can
-# never wedge the fleet indefinitely — the same reasoning that makes the pid
-# test alone insufficient. A sweep that overruns the bound loses the lease
-# mid-sweep and degrades to exactly the pre-4755 collision; that is bounded and
-# deliberate, never a new failure.
-#
-# Mirrors OrchestratorConfig.orchestrator_restart_lease_max_age_secs (this
-# stdlib script cannot import it), pinned by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_max_age_matches_config_default.
-# Uses the module's env-with-default try/except idiom: a typo'd env var must
-# not crash the oneshot watchdog.
-try:
-    FLEET_LEASE_MAX_AGE_SECS = int(os.environ["ORCH_FLEET_LEASE_MAX_AGE_SECS"])
-except (KeyError, ValueError):
-    FLEET_LEASE_MAX_AGE_SECS = 14400
+# reads/seeds from (state_path, task 2371/2396). Resolved through
+# shared/src/shared/fleet_coordination.py (C1), whose ORCH_FLEET_DEPLOY_CLOCK
+# override lets tests point every tier at a tmp file.
+FLEET_DEPLOY_CLOCK_PATH = str(resolve(FLEET_DEPLOY_CLOCK))
 
 # staleness_pass() is a stateless oneshot: every ~60s timer tick
 # (orchestrator-watchdog.timer's OnUnitActiveSec=60) is a FRESH process (see
@@ -341,18 +293,10 @@ except (KeyError, ValueError):
 # (staleness_pass below): a merged fm change otherwise sits undeployed until a
 # human/PRD files a deploy task (survey finding A2). fused_memory_staleness_pass()
 # is a single-unit mirror of staleness_pass() over FUSED_MEMORY_UNIT; the
-# constants below are fm siblings of WATCHED_PATHS / FLEET_DEPLOY_CLOCK_PATH /
+# constants below are fm siblings of FLEET_DEPLOY_CLOCK_PATH /
 # ORCH_RESTART_MIN_INTERVAL_SECS, kept deliberately independent so fm's redeploy
-# cadence never couples to the orchestrator fleet's.
-
-# Paths whose newest commit defines "fresh" for the fm staleness pass: the src/
-# of fused-memory and of every workspace member the fm process loads, directly
-# or through another member (shared.*; escalation.queue and escalation.server;
-# orchestrator.* via fused_memory/reconciliation/sandbox_guard.py and
-# escalation.server's lazy imports). A change to any of them can alter fm's
-# behaviour. Derived and enforced by
-# tests/scripts/test_fm_watched_paths_import_closure.py.
-FM_WATCHED_PATHS = ["fused-memory/src/", "shared/src/", "escalation/src/", "orchestrator/src/"]
+# cadence never couples to the orchestrator fleet's. Its watched set is
+# WATCH_CLOSURE[Tier.FUSED_MEMORY].
 
 # fused-memory's OWN deploy-clock file — a DIFFERENT file than the orchestrator
 # fleet clock (FLEET_DEPLOY_CLOCK_PATH), so an orchestrator fleet redeploy never
@@ -360,12 +304,9 @@ FM_WATCHED_PATHS = ["fused-memory/src/", "shared/src/", "escalation/src/", "orch
 # restart-all-orchestrators.sh (which stamps the fleet clock itself),
 # restart-fused-memory.sh does NOT write this file — the watchdog does, via the
 # `--stamp-fm-deploy-clock` subcommand chained after a verified restart (see
-# _delegate_fm_restart / _stamp_fm_deploy_clock below). Env-overridable so tests
-# can point it at a tmp file without touching real data/.
-FM_DEPLOY_CLOCK_PATH = os.environ.get(
-    "FM_DEPLOY_CLOCK",
-    os.path.join(REPO_DIR, "data", "fused-memory", "last_redeploy_fused_memory.json"),
-)
+# _delegate_fm_restart / _stamp_fm_deploy_clock below). Resolved through
+# shared/src/shared/fleet_coordination.py (C1).
+FM_DEPLOY_CLOCK_PATH = str(resolve(FM_DEPLOY_CLOCK))
 
 # Minimum wall-clock seconds between successive fm redeploys — fm's own
 # independent cap with its own 8h default, mirroring ORCH_RESTART_MIN_INTERVAL_SECS's
@@ -380,10 +321,7 @@ except (KeyError, ValueError):
 
 # Fixed transient unit names for the two detached staleness redeploys — the
 # natural overlap guard (a second tick fails to re-register the same unit name
-# while a redeploy is still running). Named constants rather than literals
-# because each is now used twice per call site: once in the ``--unit=`` flag
-# and once as the name _register_transient_unit classifies the outcome for,
-# which it takes explicitly rather than re-parsing out of the flag.
+# while a redeploy is still running).
 FM_STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 FLEET_STALENESS_REDEPLOY_UNIT = "orch-fleet-staleness-redeploy.service"
 
@@ -516,88 +454,12 @@ ORCH_LIVENESS_RESTART_CLOCK_DIR = os.environ.get(
 )
 
 
-def log(msg: str) -> None:
-    """Write *msg* to the systemd journal tagged as ``orchestrator-watchdog``.
-
-    Falls back to stderr when ``systemd-cat`` is unavailable (e.g. a test
-    environment, or a systemd-less host) or wedged. That is not a silent
-    swallow: the unit sets ``StandardError=journal``, so the message still
-    reaches the same journal by the other route.
-
-    BOUNDED, like every other subprocess in this file (probe/show 5s,
-    reset-failed 10s, restart 45s, the ``systemd-run --no-block`` delegations
-    10s) — this one matters MORE than it looks. ``orchestrator-watchdog.timer``
-    is ``OnUnitActiveSec=60``, measured from this unit's last activation, and
-    systemd disables ``TimeoutStartSec`` for ``Type=oneshot`` by default — so
-    a systemd-cat blocked on a stuck journald or a full /run would hang the
-    tick forever, the timer would never re-trigger, and supervision would stop
-    entirely with no signal. That is precisely the silent degradation this
-    watchdog exists to catch elsewhere, arriving through its own LOGGING path
-    (same defect fixed for scripts/dashboard-watchdog.py in 87ff5d1870).
-    ``TimeoutStartSec`` in the unit file is the belt-and-braces second bound.
-
-    NEVER raises from either journal route. A tooling failure in the logging
-    path must not become a control-flow event at a call site — main()'s
-    per-unit ``except Exception`` handler calls log() from INSIDE the except
-    block, so an exception escaping here would abort the for-loop and leave
-    the remaining WATCHED units unprobed for that tick. (An unrelated
-    non-tooling exception type is still deliberately propagated — see the
-    narrow except clause below.)
-    """
-    try:
-        subprocess.run(
-            ["systemd-cat", "-t", "orchestrator-watchdog"],
-            input=msg,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        # systemd-cat missing/unexecutable (OSError) or wedged past the bound
-        # (TimeoutExpired, a SubprocessError) — still emit, just via stderr.
-        # The fallback print is guarded BROADLY BY DESIGN, like
-        # _JournalLog.warning below: both journal routes are already gone by
-        # the time it runs, so there is nothing left to report WITH, and
-        # dropping the message beats dropping the rest of the tick with it
-        # (see the never-raises contract in the docstring). Enumerating what
-        # a degraded stderr can raise would close instances rather than the
-        # class that contract promises — a broken pipe or a full/failing
-        # journal socket raise OSError, a CLOSED stream raises ValueError,
-        # and the message is formatted INSIDE the guard. Bug-surfacing lives
-        # in the narrow OUTER clause above, which stays narrow and is pinned
-        # by test_log_swallows_only_os_and_subprocess_errors.
-        with contextlib.suppress(Exception):
-            print(
-                f"orchestrator-watchdog: {msg} [systemd-cat unusable: {exc!r}]",
-                file=sys.stderr,
-            )
+log = JournalLog("orchestrator-watchdog")
 
 
-class _JournalLog:
-    """Route ``.warning(...)`` through the systemd-cat ``log()`` helper (single
-    'orchestrator-watchdog' tag).
-
-    Itself fail-soft: a journald-write failure must never convert a probe's
-    return-None contract into a raised exception.
-
-    Intentionally exposes ONLY ``.warning()`` — the minimal attribute-call
-    surface required by the silent-fallthrough gate's WARN_METHODS check
-    (see tests/repo_guards/silent_fallthrough_scan.py::_handler_has_warn_log).
-    This is not a general-purpose logging facade: other call sites in this
-    module (e.g. probe_port's diagnostics) intentionally keep calling the
-    bare ``log()`` helper directly, since those are not silent-fallthrough
-    sig-b handlers and do not need gate exoneration. Do not add ``.info()``/
-    ``.error()``/etc. here without re-checking whether they're actually
-    needed for a gated handler.
-    """
-
-    def warning(self, msg: str) -> None:
-        # Broad by design: logging must never break a fail-soft probe.
-        with contextlib.suppress(Exception):
-            log(f"WARNING: {msg}")
-
-
-logger = _JournalLog()
+def _systemd_reader() -> Systemd:
+    """A Systemd whose failure warnings go to the module's journal as it is at call time."""
+    return Systemd(warn=log.warning)
 
 
 def probe_port(port: int) -> bool:
@@ -753,376 +615,90 @@ def _fused_memory_liveness_verdict() -> str:
     return "wedged"
 
 
-def restart_unit(unit: str) -> tuple[str, ...]:
-    """Revive *unit* via ``systemctl --user reset-failed`` then ``restart --no-block``.
+def restart_unit(unit: str) -> ReviveOutcome:
+    """Revive *unit*: ``reset-failed`` it and its socket, then queue ``restart --no-block``.
 
-    NEVER STOPS THE UNIT. Each service unit gets
-    an ``ExecStopPost`` hook that stops ITS SOCKET whenever the unit has a
-    ``stop`` job — a deliberate operator stop or disable — but leaves the
-    socket bound across a ``restart`` job or a crash awaiting auto-restart.
-    So a watchdog-issued ``stop`` would close the listening socket on every
-    revive, and every open MCP client would see refused connections for the
-    ~50s the restart takes, instead of the queued-but-silent gap socket
-    activation exists to avoid. A prior stop→reset-failed→start sequence
-    (task 4131 era) is retired for exactly this reason.
-
-    - ``reset-failed <unit> <unit-with-.socket-for-.service>`` clears the
-      StartLimit state (StartLimitBurst / start-limit-hit) on BOTH the
-      service and its socket-activation sibling, so a rate-limited unit is
-      not a silent no-op on the restart below. It also runs, and still
-      matters, against a unit that is not currently failed — it resets the
-      start-rate-limit counter regardless of current state. A project whose
-      *unit* has no matching ``.socket`` unit just makes that half of the
-      call exit non-zero (``check=False``), which is fine. main() never
-      reaches this for an orchestrator unit in start-limit-hit: it leaves that
-      unit down for a human (task 8270). fused_memory_liveness_pass still does.
-    - ``restart --no-block`` re-launches *unit* without waiting for it to
-      finish starting. A blocking ``restart`` on a ``Type=notify`` unit can
-      take 45s+ to return, which is most of this oneshot watchdog's own 60s
-      tick; ``--no-block`` returns as soon as the job is QUEUED. Callers must
-      not assume *unit* has finished restarting when this function returns —
-      they only log "restart issued", never "restart complete".
-
-    Each phase is independently bounded (reset-failed 10s, restart 45s) so a
-    wedged systemctl invocation cannot hang the oneshot watchdog.
-    ``subprocess.TimeoutExpired`` is caught and logged, never raised, and the
-    restart phase still runs after a reset-failed timeout.
-
-    Returns the names of the phases whose systemctl invocation exceeded its
-    budget (``()`` when every phase returned in time). A timeout here is the
-    watchdog's own subprocess budget expiring, not evidence about what systemd
-    did, so callers pass the result to ``_log_restart_outcome`` to keep their
-    closing line from reading as an unqualified success.
+    Never stops the unit (scripts/_systemd.py::Systemd.revive). ``reset-failed``
+    clears the start-rate limit on both the service and its socket-activation
+    sibling, so a rate-limited unit is not a silent no-op on the restart. The
+    socket is named only when systemd reports it loaded.
+    ``--no-block`` returns once the job is queued, because a blocking restart
+    of a ``Type=notify`` unit can take most of this oneshot's 60s tick; callers
+    log "restart issued", never "restart complete". main() never reaches this
+    for an orchestrator unit in start-limit-hit: it leaves that unit down for a
+    human (task 8270). fused_memory_liveness_pass still does.
     """
-    socket_unit = unit.replace(".service", ".socket")
-    timed_out: list[str] = []
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "reset-failed", unit, socket_unit],
-            check=False,
-            timeout=10,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out.append("reset-failed")
-        log(f"systemctl reset-failed {unit} {socket_unit} timed out after 10s")
-
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", "--no-block", unit],
-            check=False,
-            timeout=45,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out.append("restart")
-        log(f"systemctl restart --no-block {unit} timed out after 45s")
-    return tuple(timed_out)
-
-
-def _log_restart_outcome(unit: str, timed_out_phases: tuple[str, ...]) -> None:
-    """Close a ``restart_unit`` call with a line that names what was observed.
-
-    Clean run: ``<unit> restart issued``. Any phase timeout: the line says so
-    and that the unit's state is unconfirmed, because a timed-out ``systemctl``
-    says nothing about whether systemd completed the transition.
-    """
-    if not timed_out_phases:
-        log(f"{unit} restart issued")
-        return
-    log(
-        f"{unit} restart issued, but systemctl phase(s) "
-        f"{', '.join(timed_out_phases)} timed out; unit state unconfirmed"
-    )
+    return _systemd_reader().revive(unit, no_block=True, reset_socket=True)
 
 
 def _unit_start_elapsed_secs(unit: str) -> float | None:
-    """Seconds since *unit*'s main process started (monotonic clock), or None.
+    """Seconds since *unit*'s main process started, on CLOCK_MONOTONIC, or None.
 
-    Queries ``ExecMainStartTimestampMonotonic`` (microseconds since boot) via
-    ``systemctl --user show`` and compares it against
-    ``time.clock_gettime(time.CLOCK_MONOTONIC)`` — the same CLOCK_MONOTONIC
-    source systemd uses — so a host suspend no longer skews the elapsed
-    estimate (unlike /proc/uptime which advances during suspend).
-
-    Returns None if the unit has no recorded start time, the value cannot be
-    parsed, or any subprocess/OS error occurs — callers must treat None as
-    "grace window does not apply, proceed with probe".
+    Systemd stamps ``ExecMainStartTimestampMonotonic`` on the same clock, so a
+    host suspend does not skew the estimate. None (never started, or the probe
+    failed) means the startup grace window does not apply.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--property=ExecMainStartTimestampMonotonic",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            try:
-                start_mono_us = int(val)
-            except ValueError:
-                return None
-            if start_mono_us == 0:
-                return None  # unit has never started (or no PID recorded)
-            now_secs = time.clock_gettime(time.CLOCK_MONOTONIC)
-            return max(0.0, now_secs - start_mono_us / 1_000_000)
+    show = _systemd_reader().show(unit, "ExecMainStartTimestampMonotonic")
+    start = None if show is None else show.monotonic_secs("ExecMainStartTimestampMonotonic")
+    if start is None:
         return None
-    except Exception:
-        return None
+    return max(0.0, time.clock_gettime(time.CLOCK_MONOTONIC) - start)
 
 
 def is_unit_enabled(unit: str) -> bool:
-    """Return True iff ``systemctl --user is-enabled <unit>`` exits 0.
+    """True iff ``systemctl --user is-enabled <unit>`` exits 0; False when it cannot run.
 
-    Disabling a unit is explicit operator intent (a staged-but-not-yet-active
-    deployment, or a temporarily-disabled service) — the watchdog must respect
-    it and not auto-revive. ``is-enabled`` exits 0 for ``enabled`` /
-    ``enabled-runtime`` / ``static`` / ``alias``; non-zero for ``disabled`` /
-    ``masked`` / unknown. Subprocess errors fall safe to False (skip).
+    Disabling a unit is explicit operator intent (a staged deployment, or a
+    temporarily disabled service), so the watchdog never revives one.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", "--quiet", unit],
-            check=False,
-            timeout=5,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        log(
-            f"is-enabled probe for {unit} could not complete "
-            f"({type(exc).__name__}); skipping unit"
-        )
-        return False
-
-
-# systemd's own ActiveState values meaning "this unit has not finished yet".
-UNIT_IN_FLIGHT_ACTIVE_STATES = frozenset({"active", "activating", "reloading"})
-
-
-def _unit_is_active(unit: str) -> bool:
-    """Return True iff systemd reports *unit* still in flight.
-
-    The probe that separates a benign transient-unit name COLLISION from a
-    genuine registration failure (task 4131), a distinction systemd-run's exit
-    code cannot carry: MEASURED on this host, ``systemd-run --user --collect
-    --no-block --unit=X`` exits 1 for a name collision ("Unit X was already
-    loaded or has a fragment file"), 1 for an unrecognised option, and 1 for a
-    missing executable. Asking systemd directly DOES separate them — measured
-    "active" (rc=0) during a live collision, "inactive" (rc=4) for a
-    never-registered or already-collected unit.
-
-    BRANCHES ON THE STDOUT VALUE, NOT THE RETURN CODE: ``is-active`` exits 0
-    only for "active", so an rc-only test would misread a unit still
-    "activating" as not-in-flight. These are systemd's documented ActiveState
-    enum values, so this is a structured read and not an ad-hoc parse of a
-    human-readable message — matching systemd-run's "was already loaded"
-    stderr instead would be a parser over locale- and version-sensitive prose
-    that breaks silently on an upgrade.
-
-    Shape mirrors is_unit_enabled, this file's established probe idiom, but
-    the FAIL DIRECTION IS THE OPPOSITE ONE and deliberately so: a probe error
-    here returns False, which routes the caller to its LOUD branch, so a
-    registration whose outcome cannot be classified is reported as a failure
-    rather than downgraded to "benign". False means "skip this unit" for
-    is_unit_enabled and "say something" here; each is the conservative
-    direction for its own caller.
-
-    ANY probe error takes that direction — not merely a missing binary or a
-    timeout — so the handler below is blanket, for the same reason
-    _register_transient_unit's is: fork/exec raises PermissionError and
-    OSError(EAGAIN|ENOMEM) under memory pressure, and `text=True` decoding
-    raises UnicodeDecodeError, which is not an OSError at all. An enumerated
-    handler would honour this contract for the classes it names and violate it
-    silently for the rest, letting the exception escape past the caller's own
-    guard: _delegate_fleet_restart is called from staleness_pass's TAIL,
-    outside its per-unit try/except, so an escape here aborts the whole tick
-    and takes the fused-memory staleness backstop behind it.
-    """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-active", unit],
-            check=False,
-            timeout=5,
-            capture_output=True,
-            text=True,
-        )
-        return (result.stdout or "").strip() in UNIT_IN_FLIGHT_ACTIVE_STATES
-    except Exception as exc:
-        log(
-            f"is-active probe for {unit} could not complete "
-            f"({type(exc).__name__}); treating the registration as failed"
-        )
-        return False
+    return _systemd_reader().is_enabled(unit)
 
 
 def _enumerate_running_units() -> list[str]:
-    """Return the names of all running ``orchestrator-*.service`` units.
+    """The running ``orchestrator-*.service`` units, the watchdog's own excluded.
 
-    Runs the same enumeration as scripts/restart-all-orchestrators.sh
-    (``systemctl --user list-units 'orchestrator-*.service' --state=running
-    --no-legend --plain``) so the staleness pass and ``--report`` cover
-    exactly the units restart-all touches — new projects are covered
-    automatically with no watchdog code change.
-
-    Returns [] on a non-zero exit, a subprocess error (missing binary /
-    timeout), or empty output — a tooling failure yields no units to act on
-    rather than a crash.
-
-    Explicitly excludes WATCHDOG_UNIT_NAME (the watchdog's own unit) even
-    though it should also match `orchestrator-*.service`, so callers never
-    have to rely on oneshot SUB-state timing to keep the watchdog from
-    probing or restarting itself.
+    The same enumeration scripts/restart-all-orchestrators.sh runs, so the
+    staleness pass and ``--report`` cover exactly the units restart-all touches
+    and a new project is covered with no watchdog change. A failed enumeration
+    is no units. WATCHDOG_UNIT_NAME is excluded explicitly, so no caller relies
+    on oneshot SUB-state timing to keep the watchdog from restarting itself.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "list-units",
-                "orchestrator-*.service",
-                "--state=running",
-                "--no-legend",
-                "--plain",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
     return [
-        fields[0]
-        for line in result.stdout.splitlines()
-        if (fields := line.split()) and fields[0] != WATCHDOG_UNIT_NAME
+        unit
+        for unit in _systemd_reader().running_units("orchestrator-*.service")
+        if unit != WATCHDOG_UNIT_NAME
     ]
 
 
 def _unit_start_epoch(unit: str) -> int | None:
-    """Return *unit*'s realtime start epoch (Unix seconds since epoch), or None.
+    """*unit*'s ``ExecMainStartTimestamp`` as a Unix epoch, or None.
 
-    Queries ``ExecMainStartTimestamp`` via ``systemctl --user show
-    --timestamp=unix``, which yields a clean, timezone-independent ``@<epoch>``
-    value directly comparable to git's ``%ct`` committer epoch. Deliberately
-    does NOT parse systemd's human-readable timestamp string (locale/TZ
-    fragile) and does NOT derive from the monotonic twin
-    _unit_start_elapsed_secs (a different clock domain, unusable here).
-
-    Returns None if the unit has no recorded start time (the ``@0`` sentinel),
-    the value cannot be parsed, or any subprocess/OS error occurs — callers
-    must treat None as "staleness cannot be determined for this unit".
+    Directly comparable to git's ``%ct`` committer epoch. Not derived from the
+    monotonic twin _unit_start_elapsed_secs, a different clock domain. None
+    (never started, or the probe failed) means staleness cannot be determined.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--timestamp=unix",
-                "-p",
-                "ExecMainStartTimestamp",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            if val.startswith("@"):
-                val = val[1:]
-            try:
-                epoch = int(val)
-            except ValueError:
-                return None
-            if epoch == 0:
-                return None  # unit has never started (or no PID recorded)
-            return epoch
-        return None
-    except Exception as exc:
-        logger.warning(
-            f"_unit_start_epoch({unit!r}): swallowed {exc!r}; "
-            "returning None (staleness undeterminable this tick)"
-        )
-        return None
+    show = _systemd_reader().show(unit, "ExecMainStartTimestamp")
+    return None if show is None else show.epoch("ExecMainStartTimestamp")
 
 
 def _unit_active_enter_epoch(unit: str) -> int | None:
-    """Return *unit*'s realtime ActiveEnterTimestamp epoch (Unix seconds), or None.
+    """*unit*'s ``ActiveEnterTimestamp`` as a Unix epoch, or None.
 
-    fm sibling of _unit_start_epoch, structurally identical but querying
-    ``ActiveEnterTimestamp`` instead of ``ExecMainStartTimestamp``.
-    fused_memory_staleness_pass() (task 2714) uses this field per the task's
-    explicit choice: ActiveEnterTimestamp marks when a Type=notify service
-    signalled readiness (= "when did this version start serving"), which is
-    the semantically-correct staleness anchor for fused-memory and is exactly
-    the field restart-all-orchestrators.sh's own freshness verify reads.
-
-    Queries ``systemctl --user show --timestamp=unix`` which yields a clean,
-    timezone-independent ``@<epoch>`` value directly comparable to git's
-    ``%ct`` committer epoch. Returns None if the unit has never activated (the
-    ``@0`` sentinel), the value cannot be parsed, or any subprocess/OS error
-    occurs — callers must treat None as "staleness cannot be determined for
-    this unit" (skip, don't guess).
+    fused_memory_staleness_pass() (task 2714) anchors on this field rather than
+    ``ExecMainStartTimestamp``: it marks when a Type=notify service signalled
+    readiness, i.e. when this version started serving, and it is the field
+    restart-all-orchestrators.sh's own freshness verify reads. None (never
+    activated, or the probe failed) means staleness cannot be determined.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--timestamp=unix",
-                "-p",
-                "ActiveEnterTimestamp",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            if val.startswith("@"):
-                val = val[1:]
-            try:
-                epoch = int(val)
-            except ValueError:
-                return None
-            if epoch == 0:
-                return None  # unit has never activated (no readiness signal recorded)
-            return epoch
-        return None
-    except Exception as exc:
-        logger.warning(
-            f"_unit_active_enter_epoch({unit!r}): swallowed {exc!r}; "
-            "returning None (staleness undeterminable this tick)"
-        )
-        return None
+    show = _systemd_reader().show(unit, "ActiveEnterTimestamp")
+    return None if show is None else show.epoch("ActiveEnterTimestamp")
 
 
-def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
-    """Return the newest committer epoch touching *paths* on HEAD, or None.
+def _newest_watched_commit_epoch() -> int | None:
+    """Return the newest committer epoch touching the orchestrator closure on HEAD, or None.
 
-    Runs ``git -C REPO_DIR log -1 --format=%ct HEAD -- <paths>``. *paths*
-    defaults to WATCHED_PATHS, read at call time; _module_removal_staleness_mode
-    passes MODULE_REMOVAL_WATCHED_PATHS.
+    Runs ``git -C REPO_DIR log -1 --format=%ct HEAD -- <paths>`` over
+    WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], which both staleness modes read.
     Committer time approximates landing time (the merge queue rebases
     immediately before merging; direct-to-main commits are committed at
     landing) — file mtimes are rejected as a source since they drift under
@@ -1146,7 +722,7 @@ def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
                 "--format=%ct",
                 "HEAD",
                 "--",
-                *(WATCHED_PATHS if paths is None else paths),
+                *WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
             ],
             capture_output=True,
             text=True,
@@ -1162,7 +738,7 @@ def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
         except ValueError:
             return None
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_newest_watched_commit_epoch: swallowed {exc!r}; "
             "returning None (staleness undeterminable this tick)"
         )
@@ -1170,10 +746,10 @@ def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
 
 
 def _newest_fm_watched_commit_epoch() -> int | None:
-    """Return the newest committer epoch touching FM_WATCHED_PATHS on HEAD, or None.
+    """Return the newest committer epoch touching the fused-memory closure on HEAD, or None.
 
     fm sibling of _newest_watched_commit_epoch, identical body but diffing
-    FM_WATCHED_PATHS instead of WATCHED_PATHS.
+    WATCH_CLOSURE[Tier.FUSED_MEMORY] instead of the orchestrator tier's row.
     fused_memory_staleness_pass() (task 2714) compares this against
     fused-memory.service's ActiveEnterTimestamp to detect a merged-but-
     undeployed fm change.
@@ -1195,7 +771,7 @@ def _newest_fm_watched_commit_epoch() -> int | None:
                 "--format=%ct",
                 "HEAD",
                 "--",
-                *FM_WATCHED_PATHS,
+                *WATCH_CLOSURE[Tier.FUSED_MEMORY],
             ],
             capture_output=True,
             text=True,
@@ -1211,7 +787,7 @@ def _newest_fm_watched_commit_epoch() -> int | None:
         except ValueError:
             return None
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_newest_fm_watched_commit_epoch: swallowed {exc!r}; "
             "returning None (fm staleness undeterminable this tick)"
         )
@@ -1254,124 +830,18 @@ def _within_fleet_deploy_min_interval() -> bool:
     )
 
 
-def _pid_alive(pid) -> bool:
-    """Return True iff *pid* names a live process.
+def _sweep_in_flight(tier: Tier) -> LeaseReading | None:
+    """*tier*'s lease reading when its restart sweep holds its kernel lock, else None.
 
-    A deliberate COPY of shared/src/shared/proc_liveness.py::pid_alive, with
-    parity pinned by tests/scripts/test_watchdog_pid_alive_parity.py. The copy
-    is FORCED, not a second opinion: this script is a stdlib-only systemd
-    oneshot that imports no first-party package — the same constraint that
-    forces the FLEET_LEASE_PATH literal above.
+    Any held state is in flight, OVERRUN included (PRD C2 L2): only the
+    kernel, never an age or a pid, frees a tier.
     """
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
-        return False
+    reading = classify(tier, now=time.time(), log=log)
+    return reading if reading.held else None
 
 
-def _read_fleet_lease() -> dict | None:
-    """Return the in-flight fleet-redeploy lease body at FLEET_LEASE_PATH, or None.
-
-    The LEASE-layer read primitive, one level above read_json_state (which
-    owns the missing/corrupt/non-object branches), so the lease inherits one
-    fail-open contract shared with the clocks rather than introducing another.
-    A MISSING file is the normal "no sweep running" case and is
-    deliberately SILENT — logging it would spam the journal every 60s tick;
-    corrupt/unreadable/non-object IS logged and swallowed.
-
-    Returns the RAW body, liveness unevaluated, so report() can distinguish
-    WHY a lease is not live (pid dead vs. past the bound) — a distinction
-    _live_fleet_lease below deliberately collapses.
-
-    Reads FLEET_LEASE_PATH at CALL time, not at def time, so tests that
-    monkeypatch the module global still work — the same requirement
-    _read_last_fleet_deploy_epoch states.
-    """
-    return read_json_state(FLEET_LEASE_PATH, log)
-
-
-def _fleet_lease_age_secs(lease: dict) -> float | None:
-    """Wall-clock age of *lease* in seconds, or None when its started_ts is unusable.
-
-    THE single place a lease's age is derived, for _live_fleet_lease,
-    _describe_lease and _format_fleet_lease alike. Two independent parses of
-    one field are how the gate and --report came to disagree about the same
-    lease in the first place (heuristic 11).
-
-    Unusable means missing, non-numeric, OR non-finite. json.loads accepts
-    bare NaN / Infinity / -Infinity and hands back a float, so float() lets
-    them straight through and they then DEFEAT the bound rather than failing
-    it: every comparison against NaN is False, and an Infinity started_ts
-    gives an age of -inf, which is under any bound. A lease whose age cannot
-    be computed has no age, and saying so once here is what keeps every reader
-    of it in agreement.
-    """
-    try:
-        age = time.time() - float(lease["started_ts"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return age if math.isfinite(age) else None
-
-
-def _live_fleet_lease() -> dict | None:
-    """Return the lease body iff a fleet sweep is genuinely in flight, else None.
-
-    LIVE requires BOTH tests, and they fail in opposite directions so neither
-    alone suffices. Age alone would let a lease left behind by a SIGKILLed
-    sweep suppress every redeploy for the full bound — the exact hole the
-    stamp-on-verified-success clock (I2) exists to close, which a naive lease
-    would reintroduce. Pid alone would be defeated by pid reuse, where an
-    unrelated process inherits the number and the lease becomes immortal.
-    Requiring both means a crashed sweep costs at most ONE delayed window.
-
-    Any unusable pid or started_ts yields None: a lease that cannot be
-    evaluated must fail toward RELEASING, never toward holding the fleet. A
-    FUTURE-dated lease (negative age) is released for that same reason, and the
-    asymmetry is the one the bound itself rests on — honouring a negative age
-    makes the lease immortal, since no bound can expire it, while releasing it
-    costs at most one collision. Note the deliberate divergence from the repo's
-    OTHER lease (session_leases.LEASE_HEARTBEAT_TTL), which fails toward
-    KEEPING the lease — that one protects a holder against eviction, this one
-    suppresses fleet redeploys.
-
-    The AGE is tested before the pid deliberately: it is the cheaper test, and
-    it means a nonsense lease never reaches os.kill at all.
-
-    Both module globals are read INSIDE the body (not defaulted at def time)
-    so tests that monkeypatch them still work.
-    """
-    lease = _read_fleet_lease()
-    if lease is None:
-        return None
-    age = _fleet_lease_age_secs(lease)
-    if age is None or age < 0.0 or age >= FLEET_LEASE_MAX_AGE_SECS:
-        return None
-    if not _pid_alive(lease.get("pid")):
-        return None
-    return lease
-
-
-def _describe_lease(lease: dict) -> str:
-    """Render *lease* for a human: ``pid N, unit U, age Xs``.
-
-    Every tier that suppresses an action because of a lease says so in the
-    journal, and each needs the SAME three facts — they are exactly what
-    distinguishes a genuinely held lease from a leftover one without opening
-    the file. Rendering them in one place keeps those lines readable as a set.
-    """
-    age = _fleet_lease_age_secs(lease)
-    return (
-        f"pid {lease.get('pid')}, "
-        f"unit {lease.get('current_unit') or '-'}, "
-        f"age {'unknown' if age is None else f'{age:.0f}s'}"
-    )
+def _render_reading(reading: LeaseReading) -> str:
+    return f"lease {reading.state.value}: {describe(reading.lease, now=time.time())}"
 
 
 def _within_fleet_staleness_head_start() -> bool:
@@ -1416,7 +886,7 @@ def _within_fleet_staleness_head_start() -> bool:
 
 
 class _BucketedWarnings:
-    """A ``logger`` whose warnings reach the journal only in the skip-line emit slot.
+    """A warning sink whose warnings reach the journal only in the skip-line emit slot.
 
     The module-removal probe runs on every tick a fleet clock gate holds, which
     is most ticks of the whole min-interval, so an unthrottled persistent git
@@ -1426,7 +896,7 @@ class _BucketedWarnings:
 
     def warning(self, msg: str) -> None:
         if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
-            logger.warning(msg)
+            log.warning(msg)
 
 
 _bucketed_logger = _BucketedWarnings()
@@ -1468,7 +938,7 @@ def _due_module_removals() -> tuple[str, ...]:
     if oldest_start is None:
         return ()
     removals = removals_since(
-        REPO_DIR, oldest_start, MODULE_REMOVAL_WATCHED_PATHS, _bucketed_logger
+        REPO_DIR, oldest_start, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], _bucketed_logger
     )
     if removals is None or time.time() - removals.first_landed < MODULE_REMOVAL_GRACE_SECS:
         return ()
@@ -1834,32 +1304,16 @@ def _record_fm_liveness_failure(
 
 
 def _unit_active_state(unit: str) -> str | None:
-    """Return *unit*'s systemd ActiveState, or None on any probe failure.
+    """*unit*'s systemd ActiveState, or None when the probe fails.
 
-    Queries ``systemctl --user show -p ActiveState --value <unit>`` — the
-    signal main() needs under socket activation (module docstring): each
-    service's escalation port is held by an independent systemd ``.socket``
-    unit, so it can stay LISTEN-ing across a dead service and probe_port()
-    alone can no longer tell a dead-but-enabled unit from a live one merely
-    holding its socket.
-
-    Fails SAFE like probe_port(): a missing systemctl, a timeout, a non-zero
-    exit, or blank output all return None. Every caller must read None as
-    "not dead" — a tooling hiccup here must never manufacture a restart.
+    The signal main() needs under socket activation (module docstring): each
+    unit's escalation port is held by its own ``.socket`` unit, so probe_port()
+    alone cannot tell a dead-but-enabled unit from a live one holding its
+    socket. Every caller reads None as "not dead", so a tooling hiccup never
+    manufactures a restart.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    state = result.stdout.strip()
-    return state or None
+    show = _systemd_reader().show(unit, "ActiveState")
+    return None if show is None else show.text("ActiveState")
 
 
 def _unit_restart_status(unit: str) -> UnitRestartStatus:
@@ -1867,37 +1321,18 @@ def _unit_restart_status(unit: str) -> UnitRestartStatus:
 
     NRestarts counts only Restart= restarts and is flushed by any manual start
     (task 5739 constraint 6); _watchdog_crash_loop.py::restart_growth counts
-    through the flush. Parsed by key, because systemd prints Result before
-    NRestarts whatever the --property order.
+    through the flush.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "show", unit, "--property=NRestarts,Result"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return UNKNOWN_RESTART_STATUS
-        fields = dict(
-            line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-        )
-        try:
-            n_restarts = int(fields.get("NRestarts", "").strip())
-        except ValueError:
-            n_restarts = None
-        return UnitRestartStatus(
-            n_restarts=n_restarts, result=fields.get("Result", "").strip() or None
-        )
-    except Exception as exc:
-        logger.warning(f"could not read NRestarts/Result for {unit}: {exc!r}")
+    show = _systemd_reader().show(unit, "NRestarts", "Result")
+    if show is None:
         return UNKNOWN_RESTART_STATUS
+    return UnitRestartStatus(n_restarts=show.integer("NRestarts"), result=show.text("Result"))
 
 
 # ActiveState values under which an enabled unit counts as dead even while its
 # escalation port still listens (systemd socket activation — module
-# docstring). Deliberately NOT derived from UNIT_IN_FLIGHT_ACTIVE_STATES /
-# _unit_is_active: that pair answers a different question ("is a TRANSIENT
+# docstring). Deliberately NOT derived from _systemd.IN_FLIGHT_ACTIVE_STATES:
+# that set answers a different question ("is a TRANSIENT
 # registration unit still in flight") and its vocabulary reads "deactivating"
 # as NOT in-flight (task 4131's own parametrization pins this negative) — the
 # wrong direction here, since a unit mid-stop (an orchestrator's stop can take
@@ -1958,8 +1393,8 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     revive cap (ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS, task 8270), and the
     log line names which signal fired.
 
-    One exception, scoped to ONE unit (task 4755): the unit an in-flight fleet
-    sweep is currently restarting is skipped, because a unit mid-restart is
+    One exception (task 4755): every unit in the held lease's current_units
+    is skipped, because a unit an in-flight sweep is restarting is
     indistinguishable from a dead one to either probe.
 
     A unit whose *status* is start-limit-hit is never revived (task 8270):
@@ -2015,17 +1450,17 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     # overwhelmingly common case) costs zero extra I/O, and the
     # read is maximally fresh at the decision point.
     #
-    # Scoped to current_unit and nothing else: I5 (liveness is not
+    # Scoped to the held lease's current_units and nothing else: I5 (liveness is not
     # gated by any deploy clock and never stamps one; it is capped only
     # by its own per-unit revive clock, task 8270 — brokenness is not a
     # scheduled deploy) must survive for every OTHER unit. A blanket
     # liveness disable for the ~80 minutes of a sweep would leave a
     # genuinely wedged unit unattended for over an hour.
-    lease = _live_fleet_lease()
-    if lease is not None and lease.get("current_unit") == unit:
+    reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+    if reading is not None and reading.lease is not None and unit in reading.lease.current_units:
         log(
             f"{unit} {reason}, but an "
-            f"in-flight fleet redeploy (lease {_describe_lease(lease)}) "
+            f"in-flight fleet redeploy ({_render_reading(reading)}) "
             "is restarting this unit; skipping the liveness restart"
         )
         return
@@ -2042,7 +1477,7 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     # sequence revives every case.
     log(f"{unit} {reason}; restarting")
     try:
-        _log_restart_outcome(unit, restart_unit(unit))
+        log(restart_unit(unit).describe())
     finally:
         # Armed on the raising path too, as fused_memory_liveness_pass does.
         if not _stamp_orch_liveness_restart_clock(unit):
@@ -2076,17 +1511,14 @@ def fused_memory_liveness_pass() -> None:
     streak makes a wrong verdict RARE, the cap makes a wrong verdict HARMLESS.
 
     THE BOOKKEEPING RUNS ON THE RAISING PATH TOO (task 4131). The cap is armed
-    and the streak consumed in a ``finally``, so a restart_unit that RAISES —
-    it catches only subprocess.TimeoutExpired, leaving a fork/exec
-    OSError(EAGAIN|ENOMEM), a PermissionError or a mid-tick systemctl swap to
-    propagate — still bounds the next attempt. Otherwise the cap stayed unarmed
-    while the streak stayed at/above threshold, and (since the streak is
+    and the streak consumed in a ``finally``, so an exception escaping the
+    restart attempt still bounds the next attempt. Otherwise the cap stayed
+    unarmed while the streak stayed at/above threshold, and (since the streak is
     recorded BEFORE the cap check) the pass re-attempted the restart on every
-    60s tick, unbounded. Arming after a failed restart is consistent with the
-    already-shipped behaviour rather than a new policy: restart_unit uses
-    ``check=False``, so a non-zero systemctl exit arms the cap today. The
-    exception still propagates to the outer handler below, so the failure stays
-    LOUD instead of being made indistinguishable from a clean revive.
+    60s tick, unbounded. Arming after a failed restart is not a new policy: a
+    revive whose systemctl phases failed or timed out arms the cap too, and its
+    closing line says so. An exception still propagates to the outer handler
+    below, so the failure stays LOUD.
 
     EVIDENCE. The pass previously restarted on a SINGLE non-healthy verdict,
     uncapped. A controlled experiment (2026-08-06 07:14-09:14Z, kill path
@@ -2189,7 +1621,7 @@ def fused_memory_liveness_pass() -> None:
             f"(streak {streak}/{FM_LIVENESS_STREAK_THRESHOLD}); restarting"
         )
         try:
-            _log_restart_outcome(FUSED_MEMORY_UNIT, restart_unit(FUSED_MEMORY_UNIT))
+            log(restart_unit(FUSED_MEMORY_UNIT).describe())
         finally:
             # Arming before the streak clear, and on the raising path too —
             # see THE BOOKKEEPING RUNS ON THE RAISING PATH TOO above.
@@ -2207,63 +1639,25 @@ def fused_memory_liveness_pass() -> None:
         log(f"watchdog error for {FUSED_MEMORY_UNIT} (port {FUSED_MEMORY_PORT}): {exc}")
 
 
-def _register_transient_unit(argv: list[str], unit: str) -> None:
-    """Run *argv* to register transient *unit*, and REPORT what happened to it.
+def _register_transient_unit(
+    unit: str, command: Sequence[str], *, setenv: Mapping[str, str]
+) -> None:
+    """Register *command* as the detached transient *unit*, and journal what happened.
 
-    The shared run-and-classify tail of _delegate_fleet_restart and
-    _delegate_fm_restart (task 4131). Both used to discard systemd-run's
-    CompletedProcess entirely, so the benign overlap their docstrings describe
-    — a second tick while a redeploy is still running fails to re-register the
-    same unit name and no-ops — was indistinguishable in the journal from a
-    genuine registration failure, and a persistently failing registration was
-    invisible.
-
-    THE EXIT CODE ALONE CANNOT CARRY THAT DISTINCTION (measured: systemd-run
-    exits 1 for a name collision, an unrecognised option and a missing
-    executable alike), so a non-zero exit asks _unit_is_active which case it
-    was and emits ONE of two deliberately distinguishable lines. The residual
-    TOCTOU — an in-flight unit that exits between the failed registration and
-    the probe — misclassifies a collision as a failure, i.e. logs LOUDER than
-    necessary, which is the correct direction under no-silent-fail-soft.
-
-    *unit* IS PASSED EXPLICITLY rather than recovered from argv's ``--unit=``
-    element: re-parsing a flag we just built would be exactly the
-    meaningful-string parse to avoid, and every caller already holds the
-    value.
-
-    The happy path still costs exactly ONE subprocess call — the probe runs
-    only after a non-zero exit. Its banner is relayed only when systemd-run
-    actually emitted one, since an empty capture has nothing to report;
-    relaying it at all is what keeps "Running as unit / invocation ID"
-    attributable to the watchdog's own log tag now that stderr is captured
-    rather than inherited.
-
-    Fail-soft: a missing systemd-run binary, a timeout, or any other
-    registration error is logged and swallowed, never raised — a registration
-    hiccup must not crash the Type=oneshot watchdog. Nothing here changes the
-    recovery cadence: the NEXT tick simply tries again (stateless — I6), so
-    this adds signal without adding state.
+    The shared tail of _delegate_fleet_restart and _delegate_fm_restart (task
+    4131). systemd-run's banner is relayed only when it emitted one, which
+    keeps "Running as unit" attributable to the watchdog's tag. A collision
+    with a unit still in flight is the benign overlap of two ticks and says
+    so, without the word "fail". A failure is journalled by Systemd's one
+    WARNING, carrying the unit, the exit code and systemd-run's stderr. Nothing
+    changes the recovery cadence: the next tick simply tries again (stateless,
+    I6).
     """
-    try:
-        result = subprocess.run(
-            argv, check=False, timeout=10, capture_output=True, text=True
-        )
-    except Exception as exc:
-        logger.warning(f"systemd-run registration of {unit} failed: {exc!r}")
-        return
-
-    banner = (result.stderr or "").strip()
-    if result.returncode == 0:
-        if banner:
-            log(f"registered {unit}: {banner}")
-        return
-    if _unit_is_active(unit):
+    outcome = _systemd_reader().register_transient(unit, command, setenv=setenv)
+    if outcome.registration is Registration.REGISTERED and outcome.detail:
+        log(f"registered {unit}: {outcome.detail}")
+    elif outcome.registration is Registration.ALREADY_RUNNING:
         log(f"{unit} is already in flight; this tick's registration is a no-op")
-        return
-    log(
-        f"systemd-run registration of {unit} failed with exit "
-        f"{result.returncode}: {banner or '<no stderr captured>'}"
-    )
 
 
 def _delegate_fleet_restart() -> None:
@@ -2301,16 +1695,9 @@ def _delegate_fleet_restart() -> None:
     the NEXT tick's staleness_pass simply tries again (stateless — I6).
     """
     _register_transient_unit(
-        [
-            "systemd-run",
-            "--user",
-            "--collect",
-            "--no-block",
-            f"--unit={FLEET_STALENESS_REDEPLOY_UNIT}",
-            os.path.join(REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
-            "--drain",
-        ],
         FLEET_STALENESS_REDEPLOY_UNIT,
+        [os.path.join(REPO_DIR, "scripts", "restart-all-orchestrators.sh"), "--drain"],
+        setenv={},
     )
 
 
@@ -2318,9 +1705,10 @@ def _delegate_fm_restart() -> None:
     """Delegate a fused-memory staleness redeploy to restart-fused-memory.sh (task 2714).
 
     fm sibling of _delegate_fleet_restart: fires a detached, named transient
-    unit via ``systemd-run --user`` so the defer-if-busy restart and the
-    exit-0-gated clock stamp run identically whether triggered by this backstop
-    or (later) any other caller.
+    unit via ``systemd-run --user`` that runs ``restart-fused-memory.sh
+    --drain``, exactly as the on-merge coordinator does (task 9951), then the
+    exit-0-gated clock stamp. What the drain waits for and what happens at its
+    bound: OPERATIONS.md §"fused-memory drain restart (--drain)".
 
     - ``--unit=fm-staleness-redeploy.service`` (FM_STALENESS_REDEPLOY_UNIT) is a
       FIXED transient unit name — the natural overlap guard. A second tick while
@@ -2330,9 +1718,9 @@ def _delegate_fm_restart() -> None:
       re-register the same name.
     - ``--no-block`` detaches: this call returns as soon as the transient unit
       is *registered*, without waiting for restart-fused-memory.sh to finish.
-      Essential because restart-fused-memory.sh's default defer-if-busy path can
-      hold up to RECON_GATE_TIMEOUT (35 min) while a full recon cycle runs — the
-      60s oneshot watchdog must never block on that (task 2703 δ).
+      Essential because the drain can hold up to
+      shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS
+      (7,200 s) — the 60s oneshot watchdog must never block on that.
     - ``--setenv=FM_DEPLOY_CLOCK=<path>`` forwards the reader's RESOLVED clock
       path into the detached unit. ``systemd-run --user`` runs the transient
       unit under the systemd user *manager's* environment, NOT this watchdog
@@ -2344,10 +1732,8 @@ def _delegate_fm_restart() -> None:
       keeps writer==reader in all cases (a no-op at the default path;
       load-bearing under an operator/test override).
 
-    KEY divergence from _delegate_fleet_restart (task ο design decision):
-    restart-fused-memory.sh is invoked in its DEFAULT defer-if-busy mode (NO
-    --now / --drain), and — because it does NOT stamp its own clock (unlike
-    restart-all-orchestrators.sh) — the command chains ``&& <self>
+    restart-fused-memory.sh does NOT stamp its own clock (unlike
+    restart-all-orchestrators.sh), so the command chains ``&& <self>
     --stamp-fm-deploy-clock`` inside the SAME detached ``bash -c`` payload. The
     ``&&`` short-circuit means the fm clock is stamped ONLY on the restart
     script's verified exit-0, and the whole thing stays non-blocking (the stamp
@@ -2361,29 +1747,22 @@ def _delegate_fm_restart() -> None:
     the NEXT tick's fused_memory_staleness_pass simply tries again
     (stateless — I6).
     """
-    restart_script = os.path.join(REPO_DIR, "scripts", "restart-fused-memory.sh")
+    restart_script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "restart-fused-memory.sh"
+    )
     stamp_cmd = (
         f"{shlex.quote(sys.executable)} "
         f"{shlex.quote(os.path.abspath(__file__))} --stamp-fm-deploy-clock"
     )
     _register_transient_unit(
-        [
-            "systemd-run",
-            "--user",
-            "--collect",
-            "--no-block",
-            # Pin the detached stamp to the SAME clock file the reader
-            # consults — systemd-run --user does not propagate this
-            # process's env, so the chained --stamp-fm-deploy-clock would
-            # otherwise default the path (see docstring). No-op at the
-            # default path; load-bearing under a FM_DEPLOY_CLOCK override.
-            f"--setenv=FM_DEPLOY_CLOCK={FM_DEPLOY_CLOCK_PATH}",
-            f"--unit={FM_STALENESS_REDEPLOY_UNIT}",
-            "/bin/bash",
-            "-c",
-            f"{shlex.quote(restart_script)} && {stamp_cmd}",
-        ],
         FM_STALENESS_REDEPLOY_UNIT,
+        ["/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp_cmd}"],
+        # Pin the detached stamp to the SAME clock file the reader consults —
+        # systemd-run --user does not propagate this process's env, so the
+        # chained --stamp-fm-deploy-clock would otherwise default the path (see
+        # docstring). No-op at the default path; load-bearing under a
+        # FM_DEPLOY_CLOCK override.
+        setenv={"FM_DEPLOY_CLOCK": FM_DEPLOY_CLOCK_PATH},
     )
 
 
@@ -2445,13 +1824,13 @@ def _routine_staleness_mode() -> _StalenessMode:
 def _module_removal_staleness_mode(removed: tuple[str, ...]) -> _StalenessMode:
     """The mode for a tick a clock gate holds but a due module removal waives (task 7198).
 
-    Units are measured against MODULE_REMOVAL_WATCHED_PATHS, the commit grace
-    is waived, and a cap found held just before delegating is crossed only
+    Units are measured against WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], as in
+    the routine mode, the commit grace is waived, and a cap found held just before delegating is crossed only
     while a fresh probe still finds the removal due: a sweep that restarted
     the units mid-pass has already covered it.
     """
     return _StalenessMode(
-        newest_commit_epoch=lambda: _newest_watched_commit_epoch(MODULE_REMOVAL_WATCHED_PATHS),
+        newest_commit_epoch=_newest_watched_commit_epoch,
         honours_commit_grace=False,
         waives_held_cap=lambda: bool(_due_module_removals()),
         delegation_line=(
@@ -2487,7 +1866,8 @@ def staleness_pass() -> None:
 
     Fleet-wide backstop for the event-driven restart-all coordinator
     (plans/orchestrator-fleet-staleness-prd.md): a unit is stale when its
-    realtime start epoch predates the newest commit touching WATCHED_PATHS.
+    realtime start epoch predates the newest commit touching
+    WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET].
     Stateless — staleness is recomputed from live systemd + git state on
     every call, so a successful restart (from this pass, the coordinator, a
     deploy capstone, or manual operator action) makes the unit read fresh on
@@ -2535,18 +1915,12 @@ def staleness_pass() -> None:
     event-driven coordinator" is true AT THE WINDOW BOUNDARY for the first
     time.
 
-    In-flight lease (task 4755): a THIRD clock-layer gate, checked after the
-    head start and still ahead of the commit-grace gate. The two gates above
-    order this tier against the OTHER tier at each window boundary; neither
-    can see THIS tier's own in-flight sweep, because the clock they read is
-    stamped only when a sweep FINISHES and verifies (I2). For the ~80 minutes
-    a --drain sweep takes, every gate above therefore sees an 8h-stale clock
-    and concludes nothing is happening — measured: the backstop delegated a
-    second redeploy into its own running sweep. restart-all-orchestrators.sh
-    now writes a lease for the duration, and this gate honours it. A lease is
-    live only while its pid is alive AND it is under FLEET_LEASE_MAX_AGE_SECS,
-    so a SIGKILLed sweep costs at most one delayed window rather than wedging
-    the fleet — see scripts/orchestrator-watchdog.py::_live_fleet_lease.
+    In-flight sweep (task 4755): a THIRD gate, checked after the head start
+    and still ahead of the commit-grace gate. The clock gates cannot see this
+    tier's own running sweep, because the clock is stamped only when a sweep
+    FINISHES and verifies (I2). The sweep's kernel lock can (PRD C2 L2): any
+    held state defers, OVERRUN included, and the kernel frees the lock on any
+    exit, SIGKILL included.
 
     That gate and the min-interval cap are BOTH re-evaluated a second time
     immediately before delegating (task 4755), because the unit probes between
@@ -2567,26 +1941,20 @@ def staleness_pass() -> None:
     (liveness is not gated by any deploy clock and never stamps one; it is
     capped only by its own per-unit revive clock, task 8270 — I5:
     brokenness is not a scheduled deploy). Task 4755 added the single
-    exception, and it is deliberately as narrow as one: main() skips the
-    liveness restart of the ONE unit a live lease names as current_unit,
-    because a unit mid-restart is indistinguishable from a wedged one to a
+    exception, and it is deliberately narrow: main() skips the liveness
+    restart of every unit in the held lease's current_units, because a unit mid-restart is indistinguishable from a wedged one to a
     port probe. Every other unit, and every other tick, is unchanged.
     """
     mode = _staleness_mode()
     if mode is None:
         return
 
-    lease = _live_fleet_lease()
-    if lease is not None:
-        # Same bucket idiom again. The skip line names the pid, the unit and
-        # the age because those are exactly what distinguishes a HELD lease
-        # from a stale one in the journal — an operator asking "why didn't the
-        # backstop fire?" must not have to hand-read JSON to find out.
+    reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+    if reading is not None:
+        # Same bucket idiom again; the line names the state, pid, units and
+        # age, so "why didn't the backstop fire?" needs no hand-read JSON.
         if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
-            log(
-                "skip: a fleet redeploy is already in flight "
-                f"(lease {_describe_lease(lease)})"
-            )
+            log(f"skip: a fleet redeploy is already in flight ({_render_reading(reading)})")
         return
 
     commit_epoch = mode.newest_commit_epoch()
@@ -2650,11 +2018,11 @@ def staleness_pass() -> None:
                 "probing units; another tier got there first"
             )
             return
-        lease = _live_fleet_lease()
-        if lease is not None:
+        reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+        if reading is not None:
             log(
                 "skip: a fleet redeploy started while this pass was probing "
-                f"units (lease {_describe_lease(lease)})"
+                f"units ({_render_reading(reading)})"
             )
             return
         log(mode.delegation_line)
@@ -2698,19 +2066,9 @@ def fused_memory_staleness_pass() -> None:
     an orchestrator fleet redeploy does not open or reset fm's head-start
     window and vice-versa.
 
-    SCOPE, and a RESIDUAL the orchestrator tier no longer has: this orders the
-    two TIERS at each clock-open only. It does NOT address the fm backstop
-    colliding with its OWN in-flight sweep (a tick whose min-interval check
-    passed before an in-flight redeploy stamped the clock), because fm has no
-    in-flight state. Task 4755 added a lease for the ORCHESTRATOR fleet only,
-    written by restart-all-orchestrators.sh and read by staleness_pass above;
-    this tier is a genuinely separate fleet — its own unit, its own
-    restart-fused-memory.sh, its own clock (deliberately never shared in
-    either direction, see the FM_DEPLOY_CLOCK_PATH module comment) and its own
-    transient unit name — so gating it on the orchestrator fleet's lease would
-    be exactly the cross-fleet coupling that two-clock design forbids, and no
-    writer ever creates a lease for fm anyway. Closing this needs an fm lease
-    of its own, on 4755's four-tier-mirror-plus-drift-test template.
+    A held fused-memory sweep lock (PRD C2 L2) defers the pass, read after the
+    head-start gate and again immediately before delegating; the
+    orchestrator-fleet lock never does (L3).
 
     Stateless (I6): staleness is recomputed from live systemd + git each tick,
     so a successful restart (from this pass or the fm coordinator) advances
@@ -2720,7 +2078,7 @@ def fused_memory_staleness_pass() -> None:
     Wrapped in a single try/except Exception around the per-unit probes
     (mirroring fused_memory_liveness_pass()'s isolation) so a probe hiccup is
     logged and swallowed rather than crashing the oneshot watchdog. Uses
-    _delegate_fm_restart() (detached defer-if-busy chokepoint), never
+    _delegate_fm_restart() (detached drain chokepoint), never
     restart_unit() directly — liveness stays the only revive path no deploy
     clock gates (I5: brokenness is not a scheduled deploy).
     """
@@ -2751,6 +2109,12 @@ def fused_memory_staleness_pass() -> None:
             )
         return
 
+    reading = _sweep_in_flight(Tier.FUSED_MEMORY)
+    if reading is not None:
+        if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
+            log(f"skip: a fused-memory restart is already in flight ({_render_reading(reading)})")
+        return
+
     commit_epoch = _newest_fm_watched_commit_epoch()
     if commit_epoch is None:
         return  # undeterminable — fall safe, no restart this tick
@@ -2776,6 +2140,13 @@ def fused_memory_staleness_pass() -> None:
                 f"WARNING: {FUSED_MEMORY_UNIT} activated at {active} before the newest "
                 f"fm-watched commit ({commit_epoch}); delegating fused-memory staleness redeploy"
             )
+            reading = _sweep_in_flight(Tier.FUSED_MEMORY)
+            if reading is not None:
+                log(
+                    "skip: a fused-memory restart started while this pass was "
+                    f"probing ({_render_reading(reading)})"
+                )
+                return
             _delegate_fm_restart()
     except Exception as exc:
         log(f"fm staleness probe error for {FUSED_MEMORY_UNIT}: {exc}")
@@ -2786,53 +2157,6 @@ def _format_epoch(epoch: int | None) -> str:
     if epoch is None:
         return "unknown"
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(epoch))
-
-
-def _format_fleet_lease() -> str:
-    """Render the in-flight fleet-redeploy lease for ``--report``, in one line.
-
-    Reads via _read_fleet_lease, NOT _live_fleet_lease, deliberately: the
-    latter collapses every not-live reason into None, and the not-live reasons
-    call for DIFFERENT operator actions. A dead holder means a sweep crashed
-    with its work unfinished; an overrun one means the sweep is probably still
-    running and merely past the bound; a future-dated one means a clock
-    stepped, and no sweep is implicated at all. An operator must be able to
-    tell which without opening the file — that is the whole reason the lease
-    is surfaced at all.
-
-    Distinguishing WHY is this function's purpose, but agreeing with
-    _live_fleet_lease about WHETHER is its contract: both derive the age from
-    _fleet_lease_age_secs and test it in the same order, so a lease the gate
-    treats as expired can never be rendered here as live.
-
-    Strictly read-only, like every other --report field (I7/I8): this never
-    creates, rewrites or removes the lease. The producer's lease_release is an
-    ``rm -f``, so doctor mode must be visibly not that.
-    """
-    lease = _read_fleet_lease()
-    if lease is None:
-        # _read_fleet_lease cannot distinguish absent from corrupt (both are
-        # None by its fail-open contract), so ask the filesystem directly.
-        return "none" if not os.path.exists(FLEET_LEASE_PATH) else "unreadable"
-    age = _fleet_lease_age_secs(lease)
-    if age is None:
-        return "unreadable"
-    pid = lease.get("pid")
-    # Arm order mirrors _live_fleet_lease's test order, which is what keeps
-    # the two from ever disagreeing about whether a lease is live.
-    if age < 0.0:
-        return f"future-dated (pid {pid}, stamped {-age / 60:.0f}m ahead of this clock)"
-    if not _pid_alive(pid):
-        return f"stale (pid {pid} not running, age {age / 60:.0f}m)"
-    if age >= FLEET_LEASE_MAX_AGE_SECS:
-        return (
-            f"expired (pid {pid}, age {age / 3600:.1f}h > "
-            f"{FLEET_LEASE_MAX_AGE_SECS / 3600:.1f}h bound)"
-        )
-    return (
-        f"live (pid {pid}, unit {lease.get('current_unit') or '-'}, "
-        f"age {age / 60:.0f}m)"
-    )
 
 
 def _render_age_hours(epoch: float | None) -> str:
@@ -2867,30 +2191,22 @@ def _safe_age(read: Callable[[], float | None], label: str) -> str:
 def _classify_unit_heartbeat(unit: str, now: float) -> str:
     """Classify *unit*'s merge-idle heartbeat for report()'s MERGE-IDLE column.
 
-    Reuses scripts/drain_check.py's classify()/_read_heartbeat()/
-    heartbeat_path()/resolve_fleet_dir() (task 2397, γ) via a lazy import, so
-    this column predicts restart-all-orchestrators.sh's drain gate exactly
-    rather than risking a reimplementation drifting from it. report() (doctor
-    mode) is the ONLY caller — the liveness/staleness timer path (main() /
-    staleness_pass()) never imports drain_check at all.
+    Classifies _unit_heartbeat's reading with scripts/drain_check.py's
+    classify() (task 2397, γ) via a lazy import, so this column predicts
+    restart-all-orchestrators.sh's drain gate exactly rather than risking a
+    reimplementation drifting from it. report() (doctor mode) is the ONLY
+    caller — the liveness/staleness timer path (main() / staleness_pass())
+    never imports drain_check at all.
 
-    Fail-soft: any exception (drain_check missing/unimportable, an unreadable
-    fleet dir, or anything else) is swallowed and degrades this single column
-    to 'unknown' rather than breaking report() as a whole.
-
-    Inserts this module's own directory onto sys.path (guarded — a no-op if
-    already present, e.g. via tests/scripts/conftest.py under test) so
-    ``import drain_check`` resolves regardless of how this script was
-    invoked.
+    Fail-soft: any exception (drain_check missing/unimportable, an
+    unresolvable fleet dir, or anything else) is swallowed and degrades this
+    single column to 'unknown' rather than breaking report() as a whole.
     """
     try:
         drain_check = _import_drain_check()
-        heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
-        )
-        return drain_check.classify(heartbeat, now, DRAIN_FRESH_WINDOW_SECS)
+        return drain_check.classify(_unit_heartbeat(unit), now, DRAIN_FRESH_WINDOW_SECS)
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_classify_unit_heartbeat({unit!r}): swallowed {exc!r}; returning 'unknown'"
         )
         return "unknown"
@@ -2936,7 +2252,7 @@ def _unit_heartbeat(unit: str) -> dict | None:
     """
     drain_check = _import_drain_check()
     return drain_check._read_heartbeat(
-        drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+        drain_check.heartbeat_path(resolve(HEARTBEAT_DIR), unit)
     )
 
 
@@ -2950,7 +2266,7 @@ def _unit_code_sha(unit: str) -> str:
     try:
         heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
-        logger.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
+        log.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
         return "unknown"
     return _render_code_sha(None if heartbeat is None else heartbeat.get("deployed_sha"))
 
@@ -2967,13 +2283,13 @@ def _unit_verify_host_benches(unit: str) -> list[dict]:
     try:
         heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
-        logger.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
+        log.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
         return []
     benches = None if heartbeat is None else heartbeat.get("verify_host_benches", [])
     if benches is None:
         return []
     if not isinstance(benches, list):
-        logger.warning(
+        log.warning(
             f"_unit_verify_host_benches({unit!r}): heartbeat carries no verify_host_benches "
             f"list ({benches!r}); returning []"
         )
@@ -3060,15 +2376,11 @@ def report() -> int:
     Restart= restarts and resets on any manual start; OPERATIONS.md §8,
     "Crash loop", says what the detector does with it.
 
-    FLEET-LEASE is a single fleet-wide LINE printed above the table (task
-    4755), not an eighth column: the lease is one fact about the whole fleet,
-    so a column would repeat it on every row for no gain — DEPLOY-AGE already
-    pays that cost and is the reason not to add a second. It renders six
-    distinguishable states — none / live / stale (holder not running) /
-    expired (past FLEET_LEASE_MAX_AGE_SECS) / future-dated (stamped ahead of
-    this clock) / unreadable — because the not-live reasons call for different
-    operator actions. It is the only way to see, without hand-reading JSON,
-    why the backstop and the coordinator are both declining to redeploy.
+    FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
+    orchestrator-fleet then fused-memory, not a column: each is one fact about
+    a whole tier. shared/src/shared/fleet_coordination.py::report_line renders
+    it with the tier's LeaseState, so an operator sees, without hand-reading
+    JSON, why the backstop and the coordinator are declining to redeploy.
 
     VERIFY-HOST-BENCHES (task 9050) is a fleet LINE printed right after
     FLEET-LEASE, not a column, for the same reason: one line per unit whose
@@ -3077,9 +2389,8 @@ def report() -> int:
     'power' bench is a laptop draining its battery) and is read-only too.
 
     Read-only: report() never writes the fleet-deploy clock file, never
-    creates, rewrites or removes the in-flight lease, and issues zero mutating
-    systemctl calls (I8). The lease clause is explicit because the producer's
-    lease_release is an ``rm -f``: doctor mode must be visibly not that.
+    creates, rewrites or removes the lease, its sweep locks or its body lock,
+    and issues zero mutating systemctl calls (I8).
     """
     commit_epoch = _newest_watched_commit_epoch()
     units = _enumerate_running_units()
@@ -3093,7 +2404,8 @@ def report() -> int:
         "head-start / commit-grace restraint gates staleness_pass() applies "
         "before actually restarting a unit."
     )
-    print(f"FLEET-LEASE: {_format_fleet_lease()}")
+    for tier in Tier:
+        print(report_line(tier, now=now, log=log))
     for line in _format_verify_host_benches(units):
         print(line)
     print(
@@ -3130,10 +2442,10 @@ def _fused_memory_recon_busy_verdict() -> str:
     """Classify fused-memory's in-flight reconciliation state for ``--report``.
 
     Reuses scripts/recon_busy_check.py's parse_health()/classify() (task 2703
-    δ) via a lazy import — the SAME busy/idle/unreachable gate
-    restart-fused-memory.sh's default defer-if-busy path consumes — so this
-    ``--report`` column predicts the restart script's recon gate exactly
-    rather than risking a reimplementation drifting from it. Mirrors
+    δ) via a lazy import — the SAME busy/idle/unreachable classifier
+    restart-fused-memory.sh reads, for its hand-run default gate and for the
+    runs a timed-out drain names — rather than risking a reimplementation
+    drifting from it. Mirrors
     _classify_unit_heartbeat's lazy-reuse-of-a-sibling-script pattern.
 
     Fetches FUSED_MEMORY_HEALTH_URL's body and runs it through
@@ -3165,7 +2477,7 @@ def _fused_memory_recon_busy_verdict() -> str:
             body = resp.read().decode("utf-8", errors="replace")
         return recon_busy_check.classify(recon_busy_check.parse_health(body))
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_fused_memory_recon_busy_verdict: swallowed {exc!r}; returning 'unknown'"
         )
         return "unknown"
@@ -3279,7 +2591,9 @@ def _cli(argv: list[str] | None = None) -> int:
     unit_parity_pass() (the dashboard unit-parity check in
     scripts/_watchdog_dashboard_parity.py, task 4883), and returns 0 — grouping immediate brokenness-revives ahead of scheduled
     deploys (I5). The parity pass runs LAST on the same argument: it is purely
-    observational and must never delay a revive. Unknown flags are not treated
+    observational and must never delay a revive. The write-triage rollout pass
+    and its --report row (scripts/_triage_watchdog.py) follow it on each path,
+    and never touch a restart decision. Unknown flags are not treated
     as an error — they fall through to the timer path.
     """
     argv = sys.argv[1:] if argv is None else argv
@@ -3294,12 +2608,14 @@ def _cli(argv: list[str] | None = None) -> int:
         rc = report()
         _print_fused_memory_liveness()
         print_unit_parity(REPO_DIR, log)
+        print_triage_status(REPO_DIR, log)
         return rc
     main()
     fused_memory_liveness_pass()
     staleness_pass()
     fused_memory_staleness_pass()
     unit_parity_pass(REPO_DIR, log)
+    triage_watchdog_pass(REPO_DIR, log, uv_bin=watchdog_uv_bin())
     return 0
 
 

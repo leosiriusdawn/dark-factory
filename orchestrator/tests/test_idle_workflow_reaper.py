@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.account_reserve import ReserveRefusal
 from shared.built_on_edge import EdgeKind
 
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
@@ -181,6 +182,7 @@ class _Rig:
         self.paused = False
         self.settings = SETTINGS
         self.evict = AsyncMock(side_effect=_evicted)
+        self.reserve_waits: dict[str, ReserveRefusal] = {}
         self.reaper = IdleWorkflowReaper(
             slots=lambda: self.slots,
             event_store=lambda: self.store,
@@ -188,6 +190,7 @@ class _Rig:
             attempts=lambda: self.attempts,
             edges=self._edges_of,
             fleet_paused=lambda: self.paused,
+            reserve_waits=lambda: self.reserve_waits,
             thresholds=lambda: CFG,
             settings=lambda: self.settings,
             clock=self.clock,
@@ -394,3 +397,53 @@ class TestExemptions:
         rig.at_boundary()
         await rig.reaper.run_pass()
         assert rig.evicted_ids() == {OTHER}
+
+
+@pytest.mark.asyncio
+class TestReserveWait:
+    async def test_a_task_waiting_on_the_reserve_before_its_release_is_not_evicted(self, rig):
+        boundary = rig.started_at + timedelta(seconds=CFG.threshold_secs + GRACE)
+        rig.reserve_waits[TID] = ReserveRefusal(
+            'max-h', boundary + timedelta(seconds=10 * CFG.threshold_secs)
+        )
+        rig.at_boundary(60)
+
+        await rig.reaper.run_pass()
+
+        assert rig.evicted_ids() == {OTHER}
+
+    async def test_after_the_wait_ends_the_age_counts_from_the_last_pass_that_saw_it(self, rig):
+        del rig.slots[OTHER]
+        seen = rig.at_boundary(60)
+        rig.reserve_waits[TID] = ReserveRefusal(
+            'max-h', seen + timedelta(seconds=10 * CFG.threshold_secs)
+        )
+        await rig.reaper.run_pass()
+        rig.reserve_waits.clear()
+
+        rig.clock.now = seen + timedelta(seconds=CFG.threshold_secs + GRACE - 1)
+        await rig.reaper.run_pass()
+        rig.evict.assert_not_awaited()
+
+        rig.clock.now = seen + timedelta(seconds=CFG.threshold_secs + GRACE)
+        await rig.reaper.run_pass()
+
+        tid, target, idle_secs = rig.evict.await_args.args
+        assert (tid, target) == (TID, EvictionTarget.RETRY)
+        assert idle_secs == pytest.approx(CFG.threshold_secs + GRACE)
+
+    async def test_a_wait_overrunning_its_release_is_evicted_after_the_threshold_and_grace(
+        self, rig
+    ):
+        del rig.slots[OTHER]
+        release_at = rig.started_at + timedelta(seconds=CFG.threshold_secs)
+        rig.reserve_waits[TID] = ReserveRefusal('max-h', release_at)
+
+        rig.clock.now = release_at + timedelta(seconds=CFG.threshold_secs + GRACE - 1)
+        await rig.reaper.run_pass()
+        rig.evict.assert_not_awaited()
+
+        rig.clock.now = release_at + timedelta(seconds=CFG.threshold_secs + GRACE)
+        await rig.reaper.run_pass()
+
+        assert rig.evicted() == [(TID, EvictionTarget.RETRY)]

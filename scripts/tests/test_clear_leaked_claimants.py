@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 from _task_db_scan import UNREADABLE_STORE_ERRORS
 from clear_leaked_claimants import (
+    CLIENT_NAME,
     REPAIRABLE_TIERS,
     REREAD_FAILED_DETAIL,
     STILL_VIOLATING_DETAIL,
@@ -35,13 +36,16 @@ from clear_leaked_claimants import (
     emit_report,
     exit_code,
     exit_conditions,
+    main,
     render_json,
     render_text,
     sweep,
     take_census,
 )
 from cli_subprocess_timeout import cli_timeout_from_env
+from shared.mcp_session import MCP_PROTOCOL_VERSION
 from shared.project_layout import scheduler_state_json
+from shared.testing_mcp_stub import StubMcpServer
 
 pytestmark = pytest.mark.medium
 
@@ -299,7 +303,7 @@ class _FakeClaimantServer:
         self.ack_without_write: set[int] = set()
         self.concurrent_traffic: dict[int, Callable[[], object]] = {}
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         self.calls.append((name, dict(arguments)))
         if name != 'set_task_claimant':
             raise AssertionError(f'unexpected tool call: {name}')
@@ -1106,6 +1110,19 @@ class TestExitCode:
     def test_apply_without_a_client_is_refused_before_any_read(self, tmp_path):
         with pytest.raises(ValueError):
             _sweep([str(tmp_path / 'missing')], None)
+
+
+def test_apply_handshakes_once_under_the_scripts_own_name(seed_root):
+    root = seed_root([])
+
+    with StubMcpServer(stateful=False) as server:
+        code = main(['--apply', '--project-root', root, '--server-url', server.url])
+        initializes = [r.body for r in server.requests if r.body and r.body.get('method') == 'initialize']
+
+    assert code == ExitCode.OK
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == CLIENT_NAME == 'clear-leaked-claimants-4625'
 
 
 def test_apply_against_an_unreachable_server_exits_4_and_writes_nothing(seed_root):

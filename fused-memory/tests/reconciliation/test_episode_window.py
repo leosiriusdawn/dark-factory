@@ -22,12 +22,12 @@ from fused_memory.reconciliation.episode_window import (
 )
 
 RUN_START = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
-STAGE1 = StageId.memory_consolidator.value
+STAGE1 = StageId.memory_consolidator
 
 
 def _run(stage1_stats: dict | None) -> ReconciliationRun:
     """A run whose Stage 1 report carries *stage1_stats*; None = no Stage 1 report."""
-    reports: dict[str, StageReport | dict] = {}
+    reports: dict[StageId, StageReport] = {}
     if stage1_stats is not None:
         reports[STAGE1] = StageReport(
             stage=StageId.memory_consolidator,
@@ -91,7 +91,6 @@ def test_anchor_survives_the_journal_stage_report_round_trip():
     start = RUN_START - timedelta(minutes=3)
     run = _run_recording(start)
     report = run.stage_reports[STAGE1]
-    assert isinstance(report, StageReport)
     reloaded = run.model_copy(
         update={'stage_reports': {STAGE1: StageReport(**report.model_dump(mode='json'))}},
     )

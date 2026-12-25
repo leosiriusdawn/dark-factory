@@ -1,0 +1,18 @@
+{
+  "task_id": "9191",
+  "reason": "Net-additive coverage: two new tests pin TaskWorkflow._maybe_form_train's handling of a raising update_task (a refused member write leaves a logged half-formed train; a refused anchor write abandons the train). They drive the method under test through the same private entry point as the file's 26 existing reads; no refactor failed to lower anything.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_train_former.py",
+      "baseline": 26,
+      "current": 28
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6244,
+      "current": 6246
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "task_id": "12439",
+  "reason": "known-red red path (B3): on arm, release status, pass-over cover, landing clearing; call sites only in worker/types/inflight_verify/post_merge_verify/verify_failure_outcome/main_health_probe (D15)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 88,
+      "current": 91
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::_take_verdict",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::run",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py",
+      "baseline": 163,
+      "current": 167
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red.py::KnownRedBook::note_moved",
+      "baseline": 4,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_arm.py",
+      "baseline": 27,
+      "current": 66
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_pass.py",
+      "baseline": 5,
+      "current": 23
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py",
+      "baseline": 30,
+      "current": 32
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 72,
+      "current": 75
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify::_verdict",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 59,
+      "current": 65
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::RedVerifyContext::spawn_main_health_probe",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome",
+      "baseline": 6,
+      "current": 10
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1540,
+      "current": 1542
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_finalize_inflight",
+      "baseline": 49,
+      "current": 51
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7004,
+      "current": 7081
+    }
+  ]
+}

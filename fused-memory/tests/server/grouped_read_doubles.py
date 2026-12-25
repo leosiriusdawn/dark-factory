@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock
 
+from fused_memory.memory_metadata import AMENDMENT_KIND, SIGHTING_KIND
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import AMENDMENT_KIND, SIGHTING_KIND
 
 PROJECT_ID = 'dark_factory'
 

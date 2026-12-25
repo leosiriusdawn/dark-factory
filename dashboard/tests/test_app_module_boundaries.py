@@ -9,7 +9,7 @@ route unregistered, or make a new module reach back into `app.py` for a
 symbol — and every behavioural test would still pass, because the
 behaviour is what the move deliberately did not change.
 
-So this module asserts the *structure* rather than the behaviour, in four
+So this module asserts the *structure* rather than the behaviour, in five
 parts, parsing the real tree with `ast` the way
 `test_clock_discipline.py` does:
 
@@ -17,7 +17,7 @@ parts, parsing the real tree with `ast` the way
 2. `app.py` defines none of them. This is the executable form of "no moved
    handler or loop body remains in app.py". `app.py` legitimately
    *imports* several of these names back (`lifespan` constructs the stores
-   and spawns the loops; `api_costs` still parses a window), so only
+   and spawns the loops, and installs the health probe), so only
    definition nodes count — an `Import`/`ImportFrom` is never a definition.
    Module-level control flow is descended into, because a definition
    tucked inside an `if TYPE_CHECKING:` or a `try:`/`except ImportError:`
@@ -27,7 +27,11 @@ parts, parsing the real tree with `ast` the way
    its `endpoint` is the function object from the module that owns it — so
    a route dropped during registration, or served by a stale copy left
    behind in `app.py`, fails loudly.
-4. No extracted module imports `dashboard.app` (code-quality heuristic 13:
+4. The only routes `app.py` serves from its own module are its shell routes,
+   `/` and `/api/health` (`APP_SHELL_ROUTES`). Checks 1 to 3 catch a moved
+   name coming back; this one catches a new route added under an
+   `@app.<verb>` decorator, which none of those tables names.
+5. No extracted module imports `dashboard.app` (code-quality heuristic 13:
    a file makes sense in isolation, and a reach-back here would also be a
    circular import). Matched on `Import`/`ImportFrom` nodes, not on source
    substrings, so a mention of `app.py` inside a docstring is not a false
@@ -58,18 +62,19 @@ from pathlib import Path
 from typing import TypeGuard
 
 import pytest
+from _ast_imports import absolute_module, package_parts
 
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 _APP_PY = _SRC / 'dashboard' / 'app.py'
 
 # New module dotted path -> the top-level names it must define.
 MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
-    'dashboard.api.window': ('_WINDOW_DAYS', '_parse_window'),
+    'dashboard.api.window': ('WINDOW_DAYS', 'parse_window'),
     'dashboard.project_dbs': (
-        '_project_scoped_dbs',
-        '_project_scoped_dbs_labeled',
-        '_cost_dbs',
-        '_burndown_dbs',
+        'project_scoped_dbs',
+        'project_scoped_dbs_labeled',
+        'cost_dbs',
+        'burndown_dbs',
     ),
     'dashboard.api.tasks': ('api_tasks',),
     'dashboard.api.orchestrators': ('api_orchestrators',),
@@ -77,7 +82,6 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.burndown': ('_BURNDOWN_WINDOWS', 'api_burndown'),
     'dashboard.api.merge_queue': ('api_merge_queue',),
     'dashboard.api.escalations': (
-        '_analytics_memo',
         '_analytics_memo_clear',
         'api_escalations',
         'api_escalation_analytics',
@@ -85,11 +89,51 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.loops': (
         '_DOWNSAMPLE_INTERVAL_SECONDS',
         '_CHECKPOINT_INTERVAL_SECONDS',
-        '_BurndownStore',
-        '_MetricsStore',
+        'BurndownStore',
+        'MetricsStore',
         '_sleep_to_aligned_tick',
-        '_burndown_loop',
-        '_metrics_loop',
+        'burndown_loop',
+        'metrics_loop',
+    ),
+    'dashboard.api.health': (
+        'THREAD_LIMIT',
+        'ProbeVerdict',
+        'HealthBudget',
+        'DEFAULT_HEALTH_BUDGET',
+        'HealthReport',
+        'HealthProbe',
+        'db_targets',
+        'traverse_task_read',
+        'build_health_probe',
+        'install_health',
+        'app_health',
+        'healthz',
+    ),
+    'dashboard.api.costs': ('api_costs',),
+    'dashboard.api.performance': ('_performance_resources', 'api_performance'),
+    'dashboard.api.recon': ('api_recon',),
+    'dashboard.api.memory_graphs': ('api_memory_graphs',),
+    'dashboard.api.load': ('api_load',),
+    'dashboard.api.curator': ('_CURATOR_ENDPOINT_TIMEOUT_SECONDS', 'api_curator'),
+    'dashboard.api.scheduler': ('api_scheduler',),
+    'dashboard.api.memory_evals': (
+        '_memory_evals_cache_clear',
+        'api_memory_evals',
+    ),
+    'dashboard.api.write_proxy': (
+        '_MCP_WRITE_DETAIL_CHAR_LIMIT',
+        '_mcp_write_proxy',
+        'api_curator_cancel',
+        'api_scheduler_override',
+        'api_scheduler_clear_override',
+        'api_scheduler_reorder_pin_queue',
+        'api_scheduler_evict_park',
+        'OverrideBody',
+        'ClearOverrideBody',
+        'ClearableField',
+        'ReorderPinQueueBody',
+        'EvictParkBody',
+        'CancelTicketBody',
     ),
 }
 
@@ -104,7 +148,37 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
     '/api/v2/dashboard/memory': ('dashboard.api.memory', 'api_memory'),
     '/api/v2/dashboard/orchestrators': ('dashboard.api.orchestrators', 'api_orchestrators'),
     '/api/v2/dashboard/tasks': ('dashboard.api.tasks', 'api_tasks'),
+    '/healthz': ('dashboard.api.health', 'healthz'),
+    '/api/v2/dashboard/costs': ('dashboard.api.costs', 'api_costs'),
+    '/api/v2/dashboard/performance': ('dashboard.api.performance', 'api_performance'),
+    '/api/v2/dashboard/recon': ('dashboard.api.recon', 'api_recon'),
+    '/api/v2/dashboard/memory-graphs': (
+        'dashboard.api.memory_graphs', 'api_memory_graphs',
+    ),
+    '/api/load': ('dashboard.api.load', 'api_load'),
+    '/api/v2/dashboard/curator': ('dashboard.api.curator', 'api_curator'),
+    '/api/v2/dashboard/scheduler': ('dashboard.api.scheduler', 'api_scheduler'),
+    '/api/v2/dashboard/memory-evals': (
+        'dashboard.api.memory_evals', 'api_memory_evals',
+    ),
+    '/api/v2/dashboard/curator/cancel': ('dashboard.api.write_proxy', 'api_curator_cancel'),
+    '/api/v2/dashboard/scheduler/override': (
+        'dashboard.api.write_proxy', 'api_scheduler_override',
+    ),
+    '/api/v2/dashboard/scheduler/clear-override': (
+        'dashboard.api.write_proxy', 'api_scheduler_clear_override',
+    ),
+    '/api/v2/dashboard/scheduler/reorder-pin-queue': (
+        'dashboard.api.write_proxy', 'api_scheduler_reorder_pin_queue',
+    ),
+    '/api/v2/dashboard/scheduler/evict-park': (
+        'dashboard.api.write_proxy', 'api_scheduler_evict_park',
+    ),
 }
+
+# The only routes app.py may register from its own module: the SPA shell and
+# the liveness ping. Every other route lives in a dashboard.api.* router.
+APP_SHELL_ROUTES: frozenset[str] = frozenset({'/', '/api/health'})
 
 # Repo-relative path of every file this extraction created.
 NEW_MODULES: tuple[str, ...] = (
@@ -118,6 +192,16 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/project_dbs.py',
     'dashboard/src/dashboard/loops.py',
     'dashboard/src/dashboard/api/tasks.py',
+    'dashboard/src/dashboard/api/health.py',
+    'dashboard/src/dashboard/api/costs.py',
+    'dashboard/src/dashboard/api/performance.py',
+    'dashboard/src/dashboard/api/recon.py',
+    'dashboard/src/dashboard/api/memory_graphs.py',
+    'dashboard/src/dashboard/api/load.py',
+    'dashboard/src/dashboard/api/curator.py',
+    'dashboard/src/dashboard/api/scheduler.py',
+    'dashboard/src/dashboard/api/memory_evals.py',
+    'dashboard/src/dashboard/api/write_proxy.py',
 )
 
 _REACH_BACK = 'dashboard.app'
@@ -177,32 +261,6 @@ def _parse(path: Path) -> ast.Module:
     return ast.parse(path.read_text())
 
 
-def _package_parts(path: Path) -> tuple[str, ...]:
-    """Dotted parts of the package *containing* `path`, for resolving `.` imports.
-
-    `dashboard/api/window.py` and `dashboard/api/__init__.py` both sit in
-    package `dashboard.api`, which is what dropping the file's own stem
-    gives for either spelling.
-    """
-    return path.resolve().relative_to(_SRC).with_suffix('').parts[:-1]
-
-
-def _absolute_module(node: ast.ImportFrom, pkg_parts: tuple[str, ...]) -> str:
-    """The absolute module an `ImportFrom` reads from, `.`-relative levels resolved.
-
-    `node.level` counts the leading dots: 0 is already absolute, 1 is the
-    importing file's own package, 2 its parent, and so on. A level that
-    climbs above `src/` names nothing importable, so it resolves to `''`.
-    """
-    if node.level == 0:
-        return node.module or ''
-    kept = len(pkg_parts) - node.level + 1
-    if kept <= 0:
-        return ''
-    prefix = pkg_parts[:kept]
-    return '.'.join((*prefix, node.module) if node.module else prefix)
-
-
 def _reaches_back(
     node: ast.AST, pkg_parts: tuple[str, ...]
 ) -> TypeGuard[ast.Import | ast.ImportFrom]:
@@ -218,7 +276,7 @@ def _reaches_back(
     if isinstance(node, ast.Import):
         return any(alias.name == _REACH_BACK for alias in node.names)
     if isinstance(node, ast.ImportFrom):
-        module = _absolute_module(node, pkg_parts)
+        module = absolute_module(node, pkg_parts)
         return module == _REACH_BACK or any(
             f'{module}.{alias.name}' == _REACH_BACK for alias in node.names
         )
@@ -309,6 +367,35 @@ def test_every_extracted_route_is_registered_from_its_own_module():
     )
 
 
+def test_app_py_serves_only_the_shell_routes_itself():
+    """The only routes whose handler is defined in `app.py` are `/` and `/api/health`.
+
+    Equality, not a subset check: a set that shrank to nothing would pass a
+    subset check vacuously, and a route quietly re-added under an
+    `@app.<verb>` decorator is exactly what this exists to catch.
+    """
+    from dashboard.app import app
+
+    # path -> handler name, for every route whose handler app.py defines.
+    served_by_app: dict[str, str] = {}
+    for route in app.routes:
+        endpoint = getattr(route, 'endpoint', None)
+        path = getattr(route, 'path', None)
+        if isinstance(path, str) and getattr(endpoint, '__module__', None) == 'dashboard.app':
+            served_by_app[path] = getattr(endpoint, '__name__', repr(endpoint))
+    extra = sorted(
+        f'{path} (handler {name})'
+        for path, name in served_by_app.items()
+        if path not in APP_SHELL_ROUTES
+    )
+    assert set(served_by_app) == APP_SHELL_ROUTES, (
+        'app.py serves routes other than its shell routes; move each into a '
+        'dashboard.api.* router:\n'
+        + '\n'.join(extra)
+        + f'\nmissing shell routes: {sorted(APP_SHELL_ROUTES - set(served_by_app))}'
+    )
+
+
 def test_no_extracted_module_reaches_back_into_app():
     """No new module imports `dashboard.app` (heuristic 13; also a cycle)."""
     assert NEW_MODULES, 'NEW_MODULES is empty — this guard would pass vacuously'
@@ -317,7 +404,7 @@ def test_no_extracted_module_reaches_back_into_app():
     reach_backs: list[str] = []
     for rel in NEW_MODULES:
         path = repo_root / rel
-        pkg_parts = _package_parts(path)
+        pkg_parts = package_parts(path, _SRC)
         reach_backs.extend(
             f'{rel}:{node.lineno}: imports {_REACH_BACK}'
             for node in ast.walk(_parse(path))
@@ -336,12 +423,12 @@ def test_no_extracted_module_reaches_back_into_app():
 # Every one of these would sail past a walk of `tree.body` alone.
 _HIDDEN_DEFINITIONS: tuple[tuple[str, str], ...] = (
     ('if TYPE_CHECKING:\n    def api_tasks(): ...\n', 'api_tasks'),
-    ('if True:\n    pass\nelse:\n    class _MetricsStore: ...\n', '_MetricsStore'),
+    ('if True:\n    pass\nelse:\n    class MetricsStore: ...\n', 'MetricsStore'),
     ('try:\n    _SAMPLE_INTERVAL_SECONDS = 600\nexcept NameError:\n    pass\n',
      '_SAMPLE_INTERVAL_SECONDS'),
-    ('try:\n    pass\nexcept ImportError:\n    async def _metrics_loop(): ...\n',
-     '_metrics_loop'),
-    ('try:\n    pass\nfinally:\n    _WINDOW_DAYS: dict[str, int] = {}\n', '_WINDOW_DAYS'),
+    ('try:\n    pass\nexcept ImportError:\n    async def metrics_loop(): ...\n',
+     'metrics_loop'),
+    ('try:\n    pass\nfinally:\n    WINDOW_DAYS: dict[str, int] = {}\n', 'WINDOW_DAYS'),
     ('if TYPE_CHECKING:\n    if True:\n        def _load_task_cards(): ...\n',
      '_load_task_cards'),
 )
@@ -371,10 +458,10 @@ _REACH_BACK_SPELLINGS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     ('from .. import app', ('dashboard', 'api'), True),
     ('from ..app import lifespan', ('dashboard', 'api'), True),
     ('from dashboard import config', ('dashboard', 'api'), False),
-    ('from dashboard.api.window import _parse_window', ('dashboard', 'api'), False),
+    ('from dashboard.api.window import parse_window', ('dashboard', 'api'), False),
     ('import dashboard.loops', ('dashboard', 'api'), False),
     ('from . import window', ('dashboard', 'api'), False),
-    ('from ..project_dbs import _cost_dbs', ('dashboard', 'api'), False),
+    ('from ..project_dbs import cost_dbs', ('dashboard', 'api'), False),
     ('from ... import app', ('dashboard', 'api'), False),
     ('"""Prose naming dashboard.app is not an import."""', ('dashboard', 'api'), False),
 )
@@ -392,13 +479,6 @@ def test_a_definition_inside_module_level_control_flow_still_counts(
 def test_an_import_or_a_local_binding_is_not_a_definition(source: str) -> None:
     """Importing a moved name back, or reusing it as a local, is not a resurrection."""
     assert 'api_tasks' not in _defined_names(ast.parse(source))
-
-
-def test_package_parts_locate_the_file_a_relative_import_resolves_against():
-    """A module and its package's `__init__` both resolve to the package they sit in."""
-    assert _package_parts(_SRC / 'dashboard' / 'api' / 'window.py') == ('dashboard', 'api')
-    assert _package_parts(_SRC / 'dashboard' / 'api' / '__init__.py') == ('dashboard', 'api')
-    assert _package_parts(_APP_PY) == ('dashboard',)
 
 
 @pytest.mark.parametrize(('source', 'pkg_parts', 'reaches_back'), _REACH_BACK_SPELLINGS)

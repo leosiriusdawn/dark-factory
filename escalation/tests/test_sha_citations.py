@@ -53,20 +53,11 @@ class TestCitedShas:
 
         assert cited_shas(esc) == ['cafebabe']
 
-    def test_tolerates_evidence_without_a_str_observation(self):
-        esc = _esc(evidence=[
-            {'measured_at': SHA_A},
-            {'observation': 1234567},
-            {'observation': f'rerun at {SHA_B}'},
-        ])
-
-        assert cited_shas(esc) == [SHA_B]
-
     def test_a_token_repeated_across_fields_appears_once(self):
         esc = _esc(
             summary=SHA_A,
             detail=f'{SHA_B} then {SHA_A}',
-            evidence=[{'observation': SHA_B}],
+            evidence=[{'observation': SHA_B, 'measured_at': 'now', 'ref': 'rerun#1'}],
         )
 
         assert cited_shas(esc) == [SHA_A, SHA_B]
@@ -92,7 +83,7 @@ class TestResolveCitedShas:
     @pytest.mark.asyncio
     async def test_resolves_each_distinct_token_once(self):
         resolver = StubCitationResolver()
-        esc = _esc(summary=SHA_A, detail=f'{SHA_A} {SHA_B}', evidence=[{'observation': SHA_B}])
+        esc = _esc(summary=SHA_A, detail=f'{SHA_A} {SHA_B}', evidence=[{'observation': SHA_B, 'measured_at': 'now', 'ref': 'rerun#1'}])
 
         assert (await resolve_cited_shas(esc, resolver)).resolved == ()
         assert resolver.lookups == [SHA_A, SHA_B]

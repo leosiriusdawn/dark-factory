@@ -1355,7 +1355,7 @@ async def dedup_flags(
     flags: list[dict[str, Any]],
     *,
     taskmaster: Any = None,
-    known_projects: dict[str, str] | None = None,
+    known_projects: Mapping[str, str] | None = None,
     stats: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Annotate Stage 1 flagged items against prior ``stage1_flag_marker`` ledger rows.
@@ -2371,7 +2371,7 @@ class _LiveFixTask(NamedTuple):
 
 async def _resolve_live_cross_project_fix_task(
     taskmaster: Any,
-    known_projects: dict[str, str] | None,
+    known_projects: Mapping[str, str] | None,
     project_id: str,
     cited_tasks: Any,
     *,
@@ -2554,7 +2554,7 @@ PHANTOM_TASK_CREATION_FAMILY = FlagTypeFamily(
 
 async def filter_false_phantom_task_creation_flags(
     taskmaster: Any,
-    known_projects: dict[str, str] | None,
+    known_projects: Mapping[str, str] | None,
     flags: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Drop phantom-tasks_created findings corroborated by a cross-project task.
@@ -2688,7 +2688,7 @@ _DISCOVERY_MIN_TASK_TERM_PRECISION: float = 0.2
 
 async def _discover_foreign_fix_task_citations(
     taskmaster: Any,
-    known_projects: dict[str, str] | None,
+    known_projects: Mapping[str, str] | None,
     project_id: str,
     candidates: list[dict[str, Any]],
     *,

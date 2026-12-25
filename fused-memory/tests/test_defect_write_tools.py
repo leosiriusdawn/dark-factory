@@ -334,7 +334,7 @@ async def test_the_update_task_tool_refuses_the_defect_keys(stack: ToolStack) ->
     task_id = await stack.seed()
 
     reply = await stack.call(
-        'update_task', id=task_id, metadata={'defects': [_json(_declaration())]}
+        'update_task', id=task_id, metadata={'defects': [_json(_declaration())]}, metadata_mode='merge'
     )
 
     assert reply['error'] == 'defect_records_via_update_task'

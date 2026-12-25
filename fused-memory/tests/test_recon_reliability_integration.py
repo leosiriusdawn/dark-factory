@@ -808,7 +808,7 @@ class TestInterceptorReconWritePolicy:
             return_value={'id': self._TASK_ID, 'status': 'in-progress', 'title': 'T'},
         )
         return await interceptor.update_task(
-            self._TASK_ID, '/project', metadata={'snapshot_status': 'pending'}, agent_id=AGENT_ID,
+            self._TASK_ID, '/project', metadata={'snapshot_status': 'pending'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
 
@@ -1082,7 +1082,7 @@ class TestComputedStatsOverride:
     ``test_stats_verifier.py::test_verify_boundary_s1_computed_stats_override_llm_report``.
     """
 
-    _STAGE = 'memory_consolidator'
+    _STAGE = StageId.memory_consolidator
 
     async def test_journal_truth_overrides_self_reported_stats(self, journal) -> None:
         """Given 2 real journal-observed add_memory ops and a self-reported

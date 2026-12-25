@@ -31,6 +31,7 @@ from shared.runs_read.query import (
     read_runs_db,
     read_runs_db_async,
     run_query,
+    run_query_async,
 )
 from shared.tasks_db_readonly import (
     SqliteStore,
@@ -388,6 +389,102 @@ async def test_read_runs_db_async_on_a_pooled_connection_answers_unreadable_on_a
     assert result.path == db.resolve()
     assert result.error_type == "OperationalError"
     assert "no such table" in result.reason
+
+
+def _on_the_loop(rows) -> bool:
+    """A decode that answers whether it ran on a thread running an event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+_WHERE_DECODED = RunsQuery(sql="SELECT a FROM t", params=(), decode=_on_the_loop)
+
+
+async def test_read_runs_db_async_on_a_pooled_connection_decodes_off_the_event_loop(tmp_path):
+    """A large window's decode must not stall the caller's loop."""
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        result = await read_runs_db_async(conn, _WHERE_DECODED, path=db)
+
+    assert result == Read(False)
+
+
+# --- run_query_async on a caller's aiosqlite connection ----------------------
+
+
+async def test_run_query_async_decodes_off_the_event_loop(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        assert await run_query_async(conn, _WHERE_DECODED) is False
+
+
+async def test_run_query_async_returns_the_decoded_value(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        assert await run_query_async(conn, _ALL_ROWS) == [(1, "x"), (2, "y")]
+
+
+async def test_run_query_async_runs_the_fallback_when_a_required_column_is_missing(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        value = await run_query_async(conn, _needs_c(fallback=_ALL_ROWS))
+
+    assert value == [(1, "x"), (2, "y")]
+
+
+async def test_run_query_async_raises_schema_too_old_when_no_variant_fits(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        with pytest.raises(SchemaTooOld) as excinfo:
+            await run_query_async(conn, _needs_c())
+
+    assert (excinfo.value.table, excinfo.value.column) == ("t", "c")
+
+
+async def test_run_query_async_raises_sqlite_errors(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+    query = RunsQuery(sql="SELECT * FROM nope", params=(), decode=list)
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        with pytest.raises(sqlite3.Error) as excinfo:
+            await run_query_async(conn, query)
+
+    assert "no such table" in str(excinfo.value)
+
+
+async def test_run_query_async_lets_a_decode_bug_propagate(tmp_path):
+    db = _make_db(tmp_path / "runs.db")
+    query = RunsQuery(sql="SELECT a FROM t", params=(), decode=_boom)
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        with pytest.raises(ZeroDivisionError):
+            await run_query_async(conn, query)
+
+
+async def test_run_query_async_leaves_the_connections_row_factory_alone(tmp_path):
+    """The factory is a class: aiosqlite types ``row_factory`` as ``type | None``."""
+    db = _make_db(tmp_path / "runs.db")
+
+    class _Mine(tuple):
+        def __new__(cls, cursor, row):
+            return super().__new__(cls, ("mine", *row))
+
+    async with aiosqlite.connect(read_only_uri(db), uri=True) as conn:
+        conn.row_factory = _Mine
+        value = await run_query_async(conn, _needs_c(fallback=_ALL_ROWS))
+
+        assert conn.row_factory is _Mine
+        async with conn.execute("SELECT a FROM t ORDER BY a") as cursor:
+            assert await cursor.fetchone() == ("mine", 1)
+    assert value == [(1, "x"), (2, "y")]
 
 
 # --- RunsQuery construction --------------------------------------------------

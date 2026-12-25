@@ -20,9 +20,9 @@ Three tables in the project's existing ``data/orchestrator/runs.db``:
 Living in the shared ``orchestrator`` package, on a DB every client project already
 has, is what hands this facility to all 8 projects with ZERO provisioning: the tables
 appear on first write via ``CREATE TABLE IF NOT EXISTS``, with no migration to sequence
-(§5.2).  The one schema change past the original §5.3 schema is a guarded additive
-column, ``flake_debt.owner_assigned_at`` (task 13188), which :func:`_open` adds to an
-older ledger.
+(§5.2).  The schema changes past the original §5.3 schema are guarded additive
+columns, which :func:`_open` adds to an older ledger: ``flake_debt.owner_assigned_at``
+(task 13188), and ``flake_occurrence.failing_host`` / ``.rerun_host`` (task 10240).
 
 TWO BINDING CONTRACTS, both machine-checked:
 
@@ -97,11 +97,13 @@ CREATE TABLE IF NOT EXISTS flake_occurrence (   -- append-only; many rows per te
     project_id      TEXT    NOT NULL,   -- denormalised: the dashboard aggregates across runs.db files
     verdict         TEXT    NOT NULL,   -- passes_in_isolation | fails_in_isolation | unconfirmable
     call_site       TEXT    NOT NULL,   -- merge_gate | main_probe | chronic_marker | offline_lane
-    runner          TEXT,               -- 'local' | remote host name — WHERE the discriminator ran
+    runner          TEXT,               -- the dispatcher's runner name ('local' | remote runner name); the machine is rerun_host
     merge_sha       TEXT,
     task_id         TEXT,
     psi_cpu_some10  REAL,               -- host pressure AT observation (shared.psi), NULL if read_ok=False
-    detail          TEXT    DEFAULT '{}'
+    detail          TEXT    DEFAULT '{}',
+    failing_host    TEXT,               -- machine the failing leg ran on, as its result reported; NULL if unknown or recorded before this column existed
+    rerun_host      TEXT                -- machine the discriminator observed on (and ran any re-run on); NULL as above
 );
 
 CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the invariant governs
@@ -264,10 +266,19 @@ class FlakeSuppression:
     test_ids: tuple[str, ...]  # node-ids examined — EMPTY is legal only for `unconfirmable`
     observed_at: str  # ISO-8601 UTC, stamped by the DISCRIMINATOR at observation
     call_site: FlakeCallSite  # WHICH gate observed this
-    runner: str  # 'local' | remote host name — WHERE the re-run ran
+    runner: str  # the DISPATCHER's runner name ('local' | remote runner name), stamped after the fact
     psi_cpu_some10: float | None  # shared.psi at observation; None when read_ok is False
     unconfirmable_reason: str | None  # populated iff verdict is unconfirmable
     evidence: Mapping[str, FailureEvidence] | None = None  # per test id, for those it covers
+    # Machine hostnames (task 10240).  ``failing_host``: the machine the failing leg ran
+    # on, as its result reported (``VerifyResult.ran_on_host``); ``rerun_host``: the
+    # machine where the discriminator observed and ran any re-run.  None when unknown,
+    # including on a wire payload from an older producer.
+    failing_host: str | None = None
+    rerun_host: str | None = None
+    # The offline-lane command whose pass observed this, written into each row's
+    # detail; None at every other call site.
+    command: str | None = None
 
 
 def _coerce_test_ids(value: object, *, context: str, warn: bool = True) -> tuple[str, ...]:
@@ -440,6 +451,8 @@ class FlakeOccurrenceRow:
     task_id: str | None
     psi_cpu_some10: float | None
     detail: str
+    failing_host: str | None = None
+    rerun_host: str | None = None
 
 
 @dataclass(frozen=True)
@@ -525,6 +538,16 @@ def _open(db_path: Path) -> sqlite3.Connection:
         if add_column_if_missing_sync(conn, 'flake_debt', 'owner_assigned_at', 'TEXT'):
             conn.commit()
             logger.info('flake_ledger: added flake_debt.owner_assigned_at to %s', db_path)
+        added_hosts = [
+            column
+            for column in ('failing_host', 'rerun_host')
+            if add_column_if_missing_sync(conn, 'flake_occurrence', column, 'TEXT')
+        ]
+        if added_hosts:
+            conn.commit()
+            logger.info(
+                'flake_ledger: added flake_occurrence.%s to %s', '/'.join(added_hosts), db_path,
+            )
     except BaseException:
         conn.close()
         raise
@@ -694,7 +717,9 @@ def _occurrence_rows(
             merge_sha,
             task_id,
             s.psi_cpu_some10,  # bound directly, so None becomes SQL NULL, never 0.0
-            _row_detail(s.unconfirmable_reason, evidence.get(test_id)),
+            _row_detail(s.unconfirmable_reason, s.command, evidence.get(test_id)),
+            s.failing_host,
+            s.rerun_host,
         )
         for test_id in test_ids
     ]
@@ -724,9 +749,14 @@ def _evidence_by_test(s: FlakeSuppression) -> Mapping[str, FailureEvidence]:
         return {}
 
 
-def _row_detail(reason: str | None, evidence: FailureEvidence | None) -> str:
-    """One row's ``detail`` JSON.  A row with no evidence keeps the bytes it always had."""
+def _row_detail(
+    reason: str | None, command: str | None, evidence: FailureEvidence | None,
+) -> str:
+    """One row's ``detail`` JSON.  A row with no command and no evidence keeps the bytes
+    it always had."""
     detail: dict[str, Any] = {'unconfirmable_reason': reason} if reason else {}
+    if isinstance(command, str) and command:
+        detail['command'] = command
     if evidence is not None:
         detail['evidence'] = {
             'kind': EvidenceKind(evidence.kind).value,
@@ -756,8 +786,8 @@ def _write_observation(conn: sqlite3.Connection, rows: Sequence[tuple]) -> set[_
         cursor = conn.execute(
             'INSERT OR IGNORE INTO flake_occurrence '
             '(observed_at, test_id, project_id, verdict, call_site, runner, '
-            ' merge_sha, task_id, psi_cpu_some10, detail) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' merge_sha, task_id, psi_cpu_some10, detail, failing_host, rerun_host) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             row,
         )
         if cursor.rowcount == 1:
@@ -808,6 +838,8 @@ def _to_occurrence_row(row: sqlite3.Row) -> FlakeOccurrenceRow:
         task_id=row['task_id'],
         psi_cpu_some10=row['psi_cpu_some10'],
         detail=row['detail'],
+        failing_host=row['failing_host'],
+        rerun_host=row['rerun_host'],
     )
 
 

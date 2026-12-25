@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
-from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _queued_work_rig import pin_switch
 from _scene_git import commit
@@ -33,6 +31,7 @@ from _startup_harness import (
     held_by_task,
     held_by_task_on_disk,
     lock_keys,
+    merged_outcome,
     recover_requests,
     rejoin_scene,
 )
@@ -119,17 +118,9 @@ def _request_future(scene: RejoinScene, tid: str) -> asyncio.Future:
 
 async def _merged(scene: RejoinScene, tid: str) -> Any:
     """Run the real merge worker until task *tid*'s request finalizes, then settle; its outcome."""
-    future = _request_future(scene, tid)
-    worker = scene.harness._merge_worker
-    assert worker is not None
-    async with running_merge_worker(worker):
-        outcome = await wait_responsive(
-            asyncio.shield(future), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
-            label=f'task {tid} merge outcome',
-        )
-        await drain_until_settled(scene.harness)
-    await drain_until_settled(scene.harness)
-    return outcome
+    return await merged_outcome(
+        scene.harness, _request_future(scene, tid), label=f'task {tid} merge outcome',
+    )
 
 
 def _l1s(scene: RejoinScene, tid: str) -> list[Any]:

@@ -40,8 +40,9 @@ task 3105 so it is not reset out of in-progress"), the twin specimen's loss
 mode; at this layer a false positive is not a dropped flag but a gate no
 human ever sees.
 
-ESCALATING GATES ONLY.  The scope is whatever ``inject_operational_routing``
-stamps ``always_escalates=True``, at admission.  Four named residuals are not
+ESCALATING GATES ONLY.  The scope is whatever
+``recurring_gate_guard.is_gate_submission`` classifies as a human gate, read
+after the submit-time coercion, at admission.  Four named residuals are not
 covered here:
 
 1. a recon filing that does not become an escalating gate;
@@ -69,8 +70,7 @@ escalation channel, so a persistent outage is audible here only as those
 WARNINGs; the gate it admits still lands in front of a human.
 
 IMPORT CONTRACT.  This module imports ``recurring_gate_guard``'s public subject
-readers, ``operational_routing_guard.inject_operational_routing``,
-``preservation_specimen_guard``'s public primitive, discriminator and action
+readers and submission classifier, ``preservation_specimen_guard``'s public primitive, discriminator and action
 vocabulary, ``flag_identity.parse_flag_subject``,
 ``shared.task_statuses.TaskStatus`` and ``models.scope.resolve_project_id``.
 It never imports ``task_interceptor`` or ``server/`` at module level.
@@ -83,13 +83,14 @@ import logging
 import re
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
 from shared.task_statuses import TaskStatus
 
-from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.middleware.recurring_gate_guard import (
     GATE_SUBJECT_KEY,
     GATE_SUBJECT_SUBMISSION_ALIASES,
     extract_gate_subject,
+    is_gate_submission,
 )
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.flag_identity import parse_flag_subject
@@ -103,7 +104,6 @@ from fused_memory.reconciliation.preservation_specimen_guard import (
 
 __all__ = [
     'PRESERVED_SPECIMEN_GATE_TIMEOUT_SECONDS',
-    'files_an_escalating_gate',
     'preserved_specimen_gate_error',
     'preserved_specimen_reset_error',
     'reset_gate_subject_required_error',
@@ -184,18 +184,6 @@ _NAMES_THE_HARM: re.Pattern[str] = re.compile(
 
 #: A component the corroboration reads can key on: a task id, or a subtask id.
 _TASK_ID: re.Pattern[str] = re.compile(r'[1-9][0-9]*(?:\.[1-9][0-9]*)?')
-
-
-def files_an_escalating_gate(metadata: str | dict[str, Any] | None) -> bool:
-    """True when routing turns *metadata* into an ``always_escalates`` gate.
-
-    Asks the routing itself rather than copying its coerced-class set:
-    ``recurring_gate_guard.is_gate_submission`` answers False for
-    operational+``llm`` and for ``decision``, and routing escalates both.
-    Pure, sync, no I/O.
-    """
-    routed = inject_operational_routing(metadata)
-    return isinstance(routed, dict) and routed.get('always_escalates') is True
 
 
 def _moves_a_task_out_of_in_progress(text: str | None) -> bool:
@@ -379,14 +367,15 @@ async def preserved_specimen_gate_error(
 ) -> dict[str, Any] | None:
     """Refuse a recon reset gate that names no task id or names a preserved specimen.
 
-    Gates run cheapest-first, so a non-recon caller costs one ``startswith``
-    and memory is read only on the narrow recon reset-gate path.  Returns
+    Gates run cheapest-first, so a non-recon caller (judged by
+    ``shared/agent_identity.py::AgentIdentity.is_recon_stage``) costs one
+    parse, and memory is read only on the narrow recon reset-gate path.  Returns
     ``None`` whenever the submission may proceed, including every fail-open
     outcome.  ``asyncio.CancelledError`` propagates.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
-    if not files_an_escalating_gate(metadata):
+    if not is_gate_submission(metadata):
         return None
     if not submission_requests_reset(title, description, prompt):
         return None

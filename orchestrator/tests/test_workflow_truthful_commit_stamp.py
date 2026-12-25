@@ -10,14 +10,14 @@ unrelated pre-existing commit. Recovery guards then consumed that false
 provenance (reify 5164 RCA).
 
 The fix factors a single shared helper
-``TaskWorkflow._iteration_commit_provenance(pre_head)`` that every writer
-merges into its entry dict: HEAD advanced ⇒ ``{commit: <new sha>,
-committed: True}``; HEAD unchanged ⇒ ``{commit: None, committed: False,
-dirty: <porcelain-nonempty>}``. Two recovery guards
-(``_iteration_entry_is_work`` and the ``_rederive_step_status_from_branch_state``
-union) then treat ``committed is False`` as "no durable work this entry",
-discriminating on the explicit ``False`` flag only so pre-2759 legacy entries
-(no ``committed`` key) keep today's classification.
+``TaskWorkflow._iteration_commit_provenance(pre_head)`` whose typed result
+every writer passes to its entry kind: HEAD advanced ⇒ ``commit=<new sha>,
+committed=True``; HEAD unchanged ⇒ ``commit=None, committed=False,
+dirty=<porcelain-nonempty>``. The kind then derives ``is_work=False`` for a
+``committed is False`` round, so neither ``_has_prior_implementation`` nor the
+``_rederive_step_status_from_branch_state`` union counts it, discriminating on
+the explicit ``False`` flag only so pre-2759 legacy lines (no ``committed``
+key) keep their classification.
 
 This file holds everything — the small real-git harness is replicated here
 (mirroring test_harness_plan_step_rederive.py / test_workflow_verify_retry.py)
@@ -32,21 +32,20 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
+from _iteration_log_fixtures import disk_lines, seed_implementer_round, write_raw_lines
 from _orch_helpers import pydantic_spec
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import Amendment, DebuggerAttempt, ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import (
-    TaskWorkflow,
-    WorkflowOutcome,
-    _iteration_entry_is_work,
-)
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
+
+
 
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
@@ -155,8 +154,9 @@ def _write_plan(
 @pytest.mark.asyncio
 class TestIterationCommitProvenanceHelper:
     """The shared helper compares pre/post HEAD and reports truthful
-    provenance: advanced ⇒ {commit, committed:True} (no dirty read);
-    unchanged ⇒ {commit:None, committed:False, dirty:<porcelain-nonempty>}.
+    provenance as a typed value: advanced ⇒ (commit, committed=True,
+    dirty=False) with no dirty read; unchanged ⇒ (commit=None,
+    committed=False, dirty=<porcelain-nonempty>).
     """
 
     async def test_head_advanced_records_new_commit_and_no_dirty(
@@ -170,16 +170,18 @@ class TestIterationCommitProvenanceHelper:
         (wt / 'impl.py').write_text('implementation\n')
         new_commit = await git_ops.commit(wt, 'feat: real commit')
         assert new_commit, 'Setup: expected a real commit to be made'
+        dirty_probe = AsyncMock(wraps=git_ops.has_uncommitted_work)
+        workflow.git_ops.has_uncommitted_work = dirty_probe
 
         result = await workflow._iteration_commit_provenance(pre_head)
 
         post_head = await workflow._get_head_commit()
-        assert result['commit'] == post_head
-        assert result['commit'] != pre_head
-        assert result['committed'] is True
-        assert 'dirty' not in result, (
-            'the committed (happy) path must not perform the extra dirty read'
-        )
+        assert result.commit == post_head
+        assert result.commit != pre_head
+        assert result.committed is True
+        assert result.dirty is False
+        # The committed (happy) path must not perform the extra dirty read.
+        dirty_probe.assert_not_awaited()
 
     async def test_head_unchanged_clean_tree_records_null_commit(
         self, config, git_ops, task_assignment,
@@ -192,9 +194,7 @@ class TestIterationCommitProvenanceHelper:
 
         result = await workflow._iteration_commit_provenance(pre_head)
 
-        assert result['commit'] is None
-        assert result['committed'] is False
-        assert result['dirty'] is False
+        assert (result.commit, result.committed, result.dirty) == (None, False, False)
 
     async def test_head_unchanged_dirty_tree_records_null_commit_dirty_true(
         self, config, git_ops, task_assignment,
@@ -209,9 +209,7 @@ class TestIterationCommitProvenanceHelper:
 
         result = await workflow._iteration_commit_provenance(pre_head)
 
-        assert result['commit'] is None
-        assert result['committed'] is False
-        assert result['dirty'] is True
+        assert (result.commit, result.committed, result.dirty) == (None, False, True)
 
     async def test_dirty_probe_error_is_fail_soft_and_does_not_propagate(
         self, config, git_ops, task_assignment,
@@ -233,7 +231,7 @@ class TestIterationCommitProvenanceHelper:
         # Must return normally (not raise) despite the probe error.
         result = await workflow._iteration_commit_provenance(pre_head)
 
-        assert result == {'commit': None, 'committed': False, 'dirty': False}
+        assert (result.commit, result.committed, result.dirty) == (None, False, False)
         # The probe was genuinely attempted — i.e. we exercised the except
         # branch, not some path that skips the read entirely.
         workflow.git_ops.has_uncommitted_work.assert_awaited_once()
@@ -255,7 +253,7 @@ class TestIterationCommitProvenanceHelper:
 
         result = await workflow._iteration_commit_provenance(pre_head)
 
-        assert result == {'commit': None, 'committed': False, 'dirty': False}
+        assert (result.commit, result.committed, result.dirty) == (None, False, False)
 
 
 # ---------------------------------------------------------------------------
@@ -299,14 +297,17 @@ class TestAmendWriterTruthfulCommit:
         ok = await workflow._amend(in_scope, amendment_round=1)
         assert ok is True
 
-        entries, _ = artifacts.read_iteration_log()
-        amendments = [e for e in entries if e.get('source') == 'amendment']
+        entries, _ = artifacts.read_iteration_entries()
+        amendments = [e for e in entries if isinstance(e, Amendment)]
         assert len(amendments) == 1, f'expected one amendment entry, got {entries}'
         entry = amendments[0]
-        assert entry['commit'] is None, (
-            f'amender made no commit ⇒ commit must be null, got {entry.get("commit")!r}'
+        assert entry.commit is None, (
+            f'amender made no commit ⇒ commit must be null, got {entry.commit!r}'
         )
-        assert entry['committed'] is False
+        assert entry.committed is False
+        assert entry.is_work is False
+        [line] = disk_lines(artifacts, 'amendment')
+        assert (line['source'], line['committed'], line['is_work']) == ('amendment', False, False)
 
     async def test_amend_with_commit_records_new_head_and_committed(
         self, config, git_ops, task_assignment,
@@ -327,15 +328,18 @@ class TestAmendWriterTruthfulCommit:
         assert ok is True
 
         head = await workflow._get_head_commit()
-        entries, _ = artifacts.read_iteration_log()
-        amendments = [e for e in entries if e.get('source') == 'amendment']
+        entries, _ = artifacts.read_iteration_entries()
+        amendments = [e for e in entries if isinstance(e, Amendment)]
         assert len(amendments) == 1, f'expected one amendment entry, got {entries}'
         entry = amendments[0]
-        assert entry['commit'] == head, (
+        assert entry.commit == head, (
             f'amender committed ⇒ commit must be the new HEAD {head!r}, '
-            f'got {entry.get("commit")!r}'
+            f'got {entry.commit!r}'
         )
-        assert entry['committed'] is True
+        assert entry.committed is True
+        assert entry.is_work is True
+        [line] = disk_lines(artifacts, 'amendment')
+        assert (line['source'], line['commit'], line['is_work']) == ('amendment', head, True)
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +406,8 @@ def _make_mock_workflow(*, tmp_path: Path, max_execute_iterations: int = 1) -> T
 
 def _stub_impl_loop(wf: TaskWorkflow, *, head_sha: str, dirty: bool) -> AsyncMock:
     """Stub the loop-driving artifacts/collaborators so _execute_iterations
-    runs one no-op implementer iteration, WITHOUT mocking append_iteration_log
-    / read_iteration_log (the entry must be genuinely written and read back).
+    runs one no-op implementer iteration, WITHOUT mocking append_iteration_entry
+    / read_iteration_entries (the entry must be genuinely written and read back).
     Returns the mocked _invoke."""
     wf.artifacts.get_pending_steps = MagicMock(  # type: ignore[method-assign]
         return_value=[{'id': 'step-1'}],
@@ -446,18 +450,19 @@ class TestImplementerWriterTruthfulCommit:
         assert outcome == WorkflowOutcome.BLOCKED  # cap fires after one write
 
         assert wf.artifacts is not None  # narrow Optional; loop set it up
-        entries, _ = wf.artifacts.read_iteration_log()
-        impl = [
-            e for e in entries
-            if e.get('agent') == 'implementer' and e.get('source') == 'orchestrator'
-        ]
+        entries, _ = wf.artifacts.read_iteration_entries()
+        impl = [e for e in entries if isinstance(e, ImplementerIteration)]
         assert len(impl) == 1, f'expected exactly one implementer entry, got {entries}'
         entry = impl[0]
-        assert entry['commit'] is None, (
-            f'no HEAD advance ⇒ commit must be null, got {entry.get("commit")!r}'
+        assert entry.commit is None, (
+            f'no HEAD advance ⇒ commit must be null, got {entry.commit!r}'
         )
-        assert entry['committed'] is False
-        assert entry['dirty'] is True
+        assert entry.committed is False
+        assert entry.dirty is True
+        assert entry.is_work is False
+        [line] = disk_lines(wf.artifacts, 'implementer')
+        assert (line['committed'], line['dirty'], line['is_work']) == (False, True, False)
+        assert line['source'] == 'orchestrator'
 
 
 # ---------------------------------------------------------------------------
@@ -541,18 +546,24 @@ class TestDebuggerWriterTruthfulCommit:
         outcome = await workflow._verify_debugfix_loop()
         assert outcome == WorkflowOutcome.DONE  # fail → debug → pass
 
-        entries, _ = artifacts.read_iteration_log()
-        debug = [e for e in entries if e.get('agent') == 'debugger']
+        entries, _ = artifacts.read_iteration_entries()
+        debug = [e for e in entries if isinstance(e, DebuggerAttempt)]
         assert len(debug) == 1, f'expected exactly one debugger entry, got {entries}'
         entry = debug[0]
-        assert entry['commit'] is None, (
-            f'no HEAD advance ⇒ commit must be null, got {entry.get("commit")!r}'
+        assert entry.commit is None, (
+            f'no HEAD advance ⇒ commit must be null, got {entry.commit!r}'
         )
-        assert entry['committed'] is False
+        assert entry.committed is False
+        assert entry.is_work is False
+        assert entry.verify_attempt == 1
+        [line] = disk_lines(artifacts, 'debugger')
+        assert line['verify_attempt'] == 1
+        assert 'iteration' not in line, 'a debugger line names its verify attempt, not an iteration'
+        assert (line['committed'], line['is_work']) == (False, False)
 
 
 # ---------------------------------------------------------------------------
-# step-9 RED: _iteration_entry_is_work treats committed:False as no work
+# step-9 RED: a committed:False round is not work
 # ---------------------------------------------------------------------------
 
 
@@ -560,46 +571,46 @@ class TestIterationEntryIsWorkCommittedGuard:
     """A committed:False entry recorded no durable commit (task 2759) and must
     not count as prior-implementation work, regardless of agent type. The guard
     keys strictly on the explicit False flag, so legacy entries lacking the key
-    keep today's classification (backward compatible with all live logs)."""
+    keep today's classification (backward compatible with all live logs).
 
-    def test_committed_false_entries_are_never_work(self):
-        # All of these classify as work TODAY (RED) but must be False once the
-        # explicit-False guard lands.
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'committed': False,
-        }) is False
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [], 'committed': False,
-        }) is False
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'source': 'amendment', 'committed': False,
-        }) is False
+    Each case seeds one untagged orchestrator line (the shape writers produced
+    before task 9178) and reads it back through ``read_iteration_entries``."""
 
-    def test_legacy_entries_without_committed_key_unchanged(self):
-        # No 'committed' key ⇒ entry.get('committed') is None (≠ False) ⇒ the
-        # guard falls through to today's classification.
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'source': 'amendment',
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [],
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': [],
-        }) is False
+    @staticmethod
+    def _is_work(tmp_path: Path, line: dict) -> bool:
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        artifacts = TaskArtifacts(worktree)
+        artifacts.init('1', 'T', 'd')
+        write_raw_lines(artifacts, {'source': 'orchestrator'} | line)
+        (entry,), _ = artifacts.read_iteration_entries()
+        return entry.is_work
 
-    def test_committed_true_entries_unchanged(self):
-        assert _iteration_entry_is_work({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'committed': True,
-        }) is True
-        assert _iteration_entry_is_work({
-            'agent': 'debugger', 'steps_completed': [], 'committed': True,
-        }) is True
+    @pytest.mark.parametrize('line', [
+        {'agent': 'implementer', 'steps_completed': ['step-1'], 'committed': False},
+        {'agent': 'debugger', 'steps_completed': [], 'committed': False},
+        {'agent': 'implementer', 'source': 'amendment', 'committed': False},
+    ])
+    def test_committed_false_entries_are_never_work(self, tmp_path, line):
+        assert self._is_work(tmp_path, line) is False
+
+    @pytest.mark.parametrize(('line', 'expected'), [
+        ({'agent': 'implementer', 'source': 'amendment'}, True),
+        ({'agent': 'debugger', 'steps_completed': []}, True),
+        ({'agent': 'implementer', 'steps_completed': ['step-1']}, True),
+        ({'agent': 'implementer', 'steps_completed': []}, False),
+    ])
+    def test_legacy_entries_without_committed_key_unchanged(self, tmp_path, line, expected):
+        # No 'committed' key ⇒ committed is None (≠ False) ⇒ the guard falls
+        # through to the kind's own classification.
+        assert self._is_work(tmp_path, line) is expected
+
+    @pytest.mark.parametrize('line', [
+        {'agent': 'implementer', 'steps_completed': ['step-1'], 'committed': True},
+        {'agent': 'debugger', 'steps_completed': [], 'committed': True},
+    ])
+    def test_committed_true_entries_unchanged(self, tmp_path, line):
+        assert self._is_work(tmp_path, line) is True
 
 
 # ---------------------------------------------------------------------------
@@ -631,15 +642,9 @@ class TestRederiveUnionExcludesUncommitted:
             {'id': 'step-2', 'type': 'impl', 'status': 'pending', 'commit': None},
         ])
         # Durable legacy entry (no committed key) — genuine prior work.
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-1'],
-            'commit': real_sha,
-        })
+        seed_implementer_round(artifacts, 'step-1', commit=real_sha)
         # No-durable-work entry — HEAD did not advance for this round.
-        artifacts.append_iteration_log({
-            'agent': 'implementer', 'steps_completed': ['step-2'],
-            'commit': None, 'committed': False,
-        })
+        seed_implementer_round(artifacts, 'step-2', commit=None, committed=False)
 
         result = await workflow._rederive_step_status_from_branch_state()
 

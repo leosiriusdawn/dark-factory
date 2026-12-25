@@ -9,7 +9,8 @@ Task epsilon adds ``resolve_route`` -- the single layered authority for
 docstring for the layer precedence.
 
 Kept import-light at module top (stdlib, plus the stdlib-only
-``orchestrator.implementer_brief_variant`` and ``shared.routing_split``);
+``orchestrator.implementer_brief_variant``, ``shared.route_rejection`` and
+``shared.routing_split``);
 heavier imports (e.g. ``shared.cli_invoke.invoke_claude_agent``) are deferred
 to inside the functions that need them.
 """
@@ -21,6 +22,7 @@ import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 from shared.routing_split import split_bucket
 
 from orchestrator.implementer_brief_variant import invocation_bounds
@@ -222,6 +224,9 @@ async def probe_models(
         statuses: dict[str, str] = {}
         for model in target_models:
             try:
+                # Deliberately not invoke_with_cap_retry: the probe reports this named
+                # account's state now, and a cap IS that state ('capped').  Waiting would
+                # report a later state and failing over another account's.
                 result = await invoke(
                     prompt=prompt,
                     system_prompt='',
@@ -356,9 +361,13 @@ class RoutingDecision:
     single decision carries only one source_layer axis (see
     ``resolve_route``). ``rule_id`` is set whenever a policy rule matched
     (independent of whether that rule went on to set ``model`` -- see
-    ``resolve_route``). ``rejected`` accumulates a namespaced reason string
-    for every layer that was skipped (fail-safe allowlist/ceiling
-    rejections, or a ladder-relative bump that could not be applied).
+    ``resolve_route``). ``rejections`` accumulates one ``RouteRejection``
+    (layer, reason, refused model) for every layer that was skipped
+    (fail-safe allowlist/ceiling/capacity rejections, or a ladder-relative
+    bump that could not be applied, which names no model). ``rejected`` is
+    their ``'<layer>:<reason>'`` rendering, in the same order: the spelling
+    the metadata mirror carries (plans/review-all-s25-scripts-instruments-prd.md
+    C4/D7).
     """
 
     model: str
@@ -367,7 +376,11 @@ class RoutingDecision:
     max_turns: int
     source_layer: str
     rule_id: str | None
-    rejected: tuple[str, ...] = ()
+    rejections: tuple[RouteRejection, ...] = ()
+
+    @property
+    def rejected(self) -> tuple[str, ...]:
+        return tuple(rejection.render() for rejection in self.rejections)
 
 
 @dataclass(frozen=True)
@@ -486,49 +499,51 @@ def _rule_matches(rule: RoutingRule, inputs: RouteInputs) -> bool:
     return True
 
 
-def _model_rejection_reason(
+def model_rejection_reason(
     candidate: str,
     config: OrchestratorConfig,
     spend_by_model: Mapping[str, float | None],
     scope_capacity: Mapping[str, bool] | None = None,
-) -> str | None:
+) -> RejectionReason | None:
     """Return a fail-safe rejection reason for *candidate*, or None if it
     passes validation (invariants 2, 6, and S7).
 
     Invariant 2: *candidate* must be a member of ``config.routing.
-    allowed_models`` -- ``'model-not-in-allowlist'`` otherwise. Invariant 6:
+    allowed_models`` -- ``NOT_IN_ALLOWLIST`` otherwise. Invariant 6:
     when ``config.routing.per_model_daily_ceiling_usd`` configures a ceiling
     for *candidate* and *spend_by_model* (caller-supplied -- see
     ``RouteInputs.spend_by_model``) carries it, its trailing-24h spend must
-    be strictly under the ceiling -- ``'model-ceiling-exhausted'``
-    otherwise. A spend of ``None`` could not be read, so the ceiling is
-    unevaluated and the candidate is refused -- ``'model-ceiling-unevaluated'``
-    (fail closed, task 5366). A model with no configured ceiling, or one the
+    be strictly under the ceiling -- ``CEILING_EXHAUSTED`` otherwise. A
+    spend of ``None`` could not be read, so the ceiling is unevaluated and
+    the candidate is refused -- ``CEILING_UNEVALUATED`` (fail closed, task
+    5366). A model with no configured ceiling, or one the
     caller left out of *spend_by_model*, never trips this second check.
 
     Invariant S7 (task δ): when *scope_capacity* (the resolve-time advisory
     snapshot -- see ``RouteInputs.scope_capacity``) reports *candidate*'s
     account scope as having no headroom (``scope_capacity[candidate] is
-    False``), the model is rejected -- ``'model-capacity-exhausted'``. This
+    False``), the model is rejected -- ``CAPACITY_EXHAUSTED``. This
     check is skipped entirely (no rejection) when *scope_capacity* is
     ``None`` or *candidate* is ABSENT from the mapping, so an absent/stale
     snapshot never blocks dispatch. Checked LAST (after allowlist/ceiling):
-    ordering only decides which reason string wins when several checks fail
+    ordering only decides which reason wins when several checks fail
     at once, and the more fundamental allowlist/ceiling cause is the more
     informative one to surface first. All three checks are gated to
-    claude-backend roles by the callers (see ``resolve_route``).
+    claude-backend roles by the callers (see ``resolve_route``). The
+    members are ``shared.route_rejection.RejectionReason``'s, a StrEnum, so
+    a caller reading the reason as a plain string still can.
     """
     if candidate not in config.routing.allowed_models:
-        return 'model-not-in-allowlist'
+        return RejectionReason.NOT_IN_ALLOWLIST
     ceiling = config.routing.per_model_daily_ceiling_usd.get(candidate)
     if ceiling is not None and candidate in spend_by_model:
         spend = spend_by_model[candidate]
         if spend is None:
-            return 'model-ceiling-unevaluated'
+            return RejectionReason.CEILING_UNEVALUATED
         if spend >= ceiling:
-            return 'model-ceiling-exhausted'
+            return RejectionReason.CEILING_EXHAUSTED
     if scope_capacity is not None and scope_capacity.get(candidate) is False:
-        return 'model-capacity-exhausted'
+        return RejectionReason.CAPACITY_EXHAUSTED
     return None
 
 
@@ -548,6 +563,17 @@ def _resolve_ladder_relative(spec: str, incoming_model: str, ladder: list[str]) 
         return None
     idx = ladder.index(incoming_model)
     return ladder[min(idx + offset, len(ladder) - 1)]
+
+
+def _refusal(layer: RejectionLayer, reason: RejectionReason, candidate: object) -> RouteRejection:
+    """The rejection of *candidate* at *layer*, naming it when it is a model name at all.
+
+    A hand-edited override or rule can carry an empty or non-str model, which
+    is refused (not in the allowlist) but names no model; the resolver never
+    raises on it (invariant 1).
+    """
+    model = candidate if isinstance(candidate, str) and candidate else None
+    return RouteRejection(layer, reason, model)
 
 
 def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDecision:
@@ -585,8 +611,10 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     scope_capacity`` (the resolve-time advisory account-scope headroom
     snapshot -- see ``RouteInputs.scope_capacity``). On failure that layer's
     model assignment is skipped -- ``model``/``source_layer`` keep whatever
-    the next-lower-precedence layer already validated -- and a namespaced
-    ``"<layer>:<reason>"`` string is appended to ``rejected``. A ceiling
+    the next-lower-precedence layer already validated -- and a
+    ``RouteRejection(layer, reason, candidate)`` is appended to
+    ``rejections`` (a ladder miss forms no candidate, so its model is None).
+    A ceiling
     whose spend could not be read (``None`` in ``inputs.spend_by_model``)
     refuses the candidate (fail closed, task 5366); like every other
     rejection it falls back one layer, so invariant 6 holds. A dispatch is
@@ -608,7 +636,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     max_turns = inputs.role_defaults.max_turns
     source_layer = 'role_default'
     rule_id: str | None = None
-    rejected: list[str] = []
+    rejections: list[RouteRejection] = []
 
     key = _config_key(inputs.role_name)
 
@@ -631,7 +659,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     candidate = configured_model(inputs.role_name, config.models)
     if candidate is not None:
         reason = (
-            _model_rejection_reason(
+            model_rejection_reason(
                 candidate, config, inputs.spend_by_model, inputs.scope_capacity,
             )
             if claude_backend else None
@@ -640,7 +668,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
             model = candidate
             source_layer = 'config'
         else:
-            rejected.append(f'config:{reason}')
+            rejections.append(_refusal(RejectionLayer.CONFIG, reason, candidate))
     if hasattr(config.budgets, key):
         budget_usd = getattr(config.budgets, key)
     if hasattr(config.max_turns, key):
@@ -657,12 +685,14 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
             if rule.set.model.startswith('+'):
                 candidate = _resolve_ladder_relative(rule.set.model, model, config.routing.ladder)
                 if candidate is None:
-                    rejected.append('policy_rule:model-not-in-ladder')
+                    rejections.append(RouteRejection(
+                        RejectionLayer.POLICY_RULE, RejectionReason.NOT_IN_LADDER, None,
+                    ))
             else:
                 candidate = rule.set.model
             if candidate is not None:
                 reason = (
-                    _model_rejection_reason(
+                    model_rejection_reason(
                         candidate, config, inputs.spend_by_model, inputs.scope_capacity,
                     )
                     if claude_backend else None
@@ -671,7 +701,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
                     model = candidate
                     source_layer = 'policy_rule'
                 else:
-                    rejected.append(f'policy_rule:{reason}')
+                    rejections.append(_refusal(RejectionLayer.POLICY_RULE, reason, candidate))
         if rule.set.effort is not None:
             effort = rule.set.effort
         if rule.set.budget_usd is not None:
@@ -690,7 +720,7 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
     override_model = overrides.get(inputs.role_name) if isinstance(overrides, dict) else None
     if override_model is not None:
         reason = (
-            _model_rejection_reason(
+            model_rejection_reason(
                 override_model, config, inputs.spend_by_model, inputs.scope_capacity,
             )
             if claude_backend else None
@@ -699,7 +729,9 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
             model = override_model
             source_layer = 'metadata_override'
         else:
-            rejected.append(f'metadata_override:{reason}')
+            rejections.append(
+                _refusal(RejectionLayer.METADATA_OVERRIDE, reason, override_model),
+            )
 
     budget_usd, max_turns = invocation_bounds(
         config.implementer_brief_variant, inputs.role_name, budget_usd, max_turns,
@@ -712,5 +744,5 @@ def resolve_route(inputs: RouteInputs, config: OrchestratorConfig) -> RoutingDec
         max_turns=max_turns,
         source_layer=source_layer,
         rule_id=rule_id,
-        rejected=tuple(rejected),
+        rejections=tuple(rejections),
     )

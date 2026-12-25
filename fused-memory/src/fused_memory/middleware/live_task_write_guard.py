@@ -136,8 +136,9 @@ def has_live_claimant(task_data: Any) -> bool:
 def is_terminal_reopenable(task_data: Any) -> bool:
     """True iff *task_data*'s status is a TERMINAL status (done/cancelled).
 
-    A terminal task is the before-state of a "reopen" transition (see
-    ``task_interceptor``'s terminal-exit gate). This predicate identifies
+    A terminal task is the before-state of a "reopen" transition (see the
+    backend's transition verdict,
+    ``sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify``). This predicate identifies
     the before-states whose reopen attempts the guard must also self-check
     (task 2649, requirement #4) — the inverse-signal counterpart of
     :func:`has_live_claimant` for the in-progress case: mutually exclusive

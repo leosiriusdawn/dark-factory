@@ -1,0 +1,18 @@
+{
+  "task_id": "13663",
+  "reason": "Task 13663 items 1 and 4: the scan drain's death is now watched (a done-callback that files one L1 and wakes the merger, and a _can_scan read shared by _scanning_at and _alarm_if_auto_off that turns scanning off once the drain has died), and every L1 the scan queue files goes through one guarded _file_l1, so _file_auto_off's open-L1 probe keeps its own try/except. Net-additive bug fix for defect followup:11052:esc-11052-2-s1-drain, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_lane.py",
+      "baseline": 74,
+      "current": 76
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6526,
+      "current": 6528
+    }
+  ]
+}

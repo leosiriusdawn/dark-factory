@@ -81,7 +81,9 @@ LANDED_MERGE_STATUSES: frozenset[str] = frozenset({'done', 'already_merged'})
 
 # The ``merge_lane/worker.py::reconcile_landed_row`` dispositions that leave the
 # task done, or resting in a status its steward owns.
-_LANDING_RECONCILED: frozenset[str] = frozenset({'marked_done', 'already_done_pruned'})
+_LANDING_RECONCILED: frozenset[str] = frozenset({
+    'marked_done', 'already_done_pruned', 'skipped_parked',
+})
 
 _BLOCKABLE_STATUSES: frozenset[str] = frozenset({
     TaskStatus.IN_PROGRESS, TaskStatus.PENDING,

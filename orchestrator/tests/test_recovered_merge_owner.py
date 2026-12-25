@@ -16,7 +16,7 @@ from typing import Any, get_args, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from shared.merge_rejoin_record import RecordedVerifyFailure, RejoinKind, RejoinStamp
 
@@ -129,9 +129,10 @@ class FakeMergeHalt:
         self.halt_owner_esc_id = None
 
 
-def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[Escalation], None]:
+def _unhalt_when_its_owner_resolves(halt: FakeMergeHalt) -> Callable[[ResolutionEvent], None]:
     """The halt rule of ``harness.py::Harness._on_escalation_resolved``."""
-    def on_resolved(esc: Escalation) -> None:
+    def on_resolved(event: ResolutionEvent) -> None:
+        esc = event.record
         if esc.status != 'pending' and halt.is_halt_owner(esc.id):
             halt.unhalt_wip()
     return on_resolved
@@ -345,6 +346,7 @@ class TestLandingDrivesTheLandedOutboxDoneWrite:
     @pytest.mark.parametrize('disposition,settled', [
         ('marked_done', Settled.LANDED),
         ('already_done_pruned', Settled.LANDED),
+        ('skipped_parked', Settled.LANDED),
         ('skipped', Settled.LANDING_NOT_DONE),
         ('stale_conflict', Settled.LANDING_NOT_DONE),
         ('delivered_checks_withheld', Settled.LANDING_NOT_DONE),

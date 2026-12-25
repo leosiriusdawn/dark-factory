@@ -579,7 +579,7 @@ class TestStealFailedSentinel:
         must NOT walk the census / _note_structural_exhaustion path.
 
         Today one acquire reaches the reclaim-returned-None branch at most
-        once, so it bumps ``_consecutive_exhausted`` at most once. With up to
+        once, so it bumps ``_exhaustion_streak`` at most once. With up to
         _WARM_LANE_STEAL_MAX_ATTEMPTS attempts per acquire, a single
         hostile-lane event on a small or heavily-pinned pool would bump the
         counter on every retry too, driving it toward the L2 threshold and
@@ -594,7 +594,7 @@ class TestStealFailedSentinel:
         git_ops._on_structural_exhaustion = (
             lambda count, census: fires.append((count, census))
         )
-        git_ops._consecutive_exhausted = 0
+        git_ops._exhaustion_streak.clear(None)
         seen = _install_selective_seed_failure(git_ops, fail_lanes=set(lanes))
 
         result = await git_ops.acquire_warm_lane('Z', start_ref)
@@ -610,9 +610,9 @@ class TestStealFailedSentinel:
             f'the retry must NOT fire the structural-exhaustion callback; '
             f'fired {fires!r}'
         )
-        assert git_ops._consecutive_exhausted == 0, (
+        assert git_ops._exhaustion_streak.value(None) == 0, (
             f'the retry must NOT bump the consecutive-exhausted counter; it '
-            f'is {git_ops._consecutive_exhausted}'
+            f'is {git_ops._exhaustion_streak.value(None)}'
         )
 
     async def test_first_attempt_no_victim_still_exhausted(
@@ -622,7 +622,7 @@ class TestStealFailedSentinel:
 
         With no eligible victim at all the steal path never fires, so the
         existing backpressure signal — EXHAUSTED, the census WARNING, and the
-        _consecutive_exhausted bump — must survive the new retry loop intact.
+        _exhaustion_streak bump — must survive the new retry loop intact.
         """
         from orchestrator.git_ops import WarmLaneUnavailable
 
@@ -636,7 +636,7 @@ class TestStealFailedSentinel:
         git_ops._on_structural_exhaustion = (
             lambda count, census: fires.append((count, census))
         )
-        git_ops._consecutive_exhausted = 0
+        git_ops._exhaustion_streak.clear(None)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             result = await git_ops.acquire_warm_lane('Z', start_ref)
@@ -645,9 +645,9 @@ class TestStealFailedSentinel:
             f'a genuine first-attempt exhaustion must still be EXHAUSTED; '
             f'got {result!r}'
         )
-        assert git_ops._consecutive_exhausted == 1, (
+        assert git_ops._exhaustion_streak.value(None) == 1, (
             f'the existing backpressure counter must still increment; it is '
-            f'{git_ops._consecutive_exhausted}'
+            f'{git_ops._exhaustion_streak.value(None)}'
         )
         messages = [r.getMessage() for r in caplog.records]
         assert any(

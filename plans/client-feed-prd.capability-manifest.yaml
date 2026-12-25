@@ -291,7 +291,7 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "FEED_VERSION = ['\"]1\\.1['\"]"
+          pattern: "^FEED_VERSION(:[^=]*)?[[:space:]]*=[[:space:]]*['\"]1\\.1['\"]"
           paths: ["client-feed/src/client_feed/contract.py"]
           expect: present
       - name: "unfiled-scan-cursor"

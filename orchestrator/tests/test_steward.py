@@ -11,19 +11,28 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
+from _dispatch_argv import (
+    assert_uncalled_builtins_denied,
+    flag_values,
+    invoke_agent_argv,
+    invoke_agent_env,
+)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
-from escalation import archive
+from escalation.models import IDENTITY_HEADER
 from escalation.queue import EscalationQueue
+from shared import escalation_layout
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
 from shared.usage_gate import AccountLease, InvokeSlot
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import EarlierAttempts
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.steward import (
     StewardMetrics,
     TaskSteward,
@@ -325,7 +334,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
     ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
-    and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
+    hook and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
     is asserted independent of the retry loop's own behavior (that behavior —
@@ -342,7 +351,6 @@ class TestStewardInvokeWithCapRetryWiring:
     ):
         """No prior session: resume_session_id must be absent from the call."""
         from orchestrator.agents.roles import STEWARD
-        from orchestrator.steward import _MAX_CAP_RETRIES
 
         esc = _make_escalation()
         mcp_config = mock_mcp.mcp_config_json()
@@ -372,7 +380,10 @@ class TestStewardInvokeWithCapRetryWiring:
         # to invoke_agent.  The forwarding + per-attempt tick are covered by
         # TestStewardCapHitBackoff against the real cap-retry loop.
         assert kwargs['invoke_fn'] == steward._invoke_agent_counted
-        assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
+        # The steward takes the shared default cap patience (task 14772): a
+        # cap is waited out, never cut short by a steward-local bound.
+        assert 'max_cap_retries' not in kwargs
+        assert 'cap_wait_sanity_secs' not in kwargs
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
         assert callable(kwargs['build_prompt'])
@@ -803,6 +814,35 @@ class TestStewardCapHitBackoff:
             f'signal is a separate counter, not a redefinition; '
             f'got {steward.metrics.invocations}'
         )
+
+    async def test_a_cap_storm_past_sixteen_hits_is_waited_out(
+        self, steward, mock_briefing,
+    ):
+        """A cap storm of 17 hits ends in the real answer, not an exception.
+
+        Leo's 2026-12-20 rule (task 14766): a capped pool is waited out, never
+        recorded as a failure.  An AllAccountsCappedException escaping here
+        would land in ``_run_loop``'s generic error path, where three in a row
+        stop the steward.
+        """
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = esc
+        steward.usage_gate = _make_invoke_slot_gate(
+            cap_effects=[True] * 17 + [False],
+        )
+
+        with (
+            patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
+            patch('asyncio.sleep', new_callable=AsyncMock),
+        ):
+            mock_invoke.side_effect = [
+                *(_make_capped_result() for _ in range(17)),
+                _make_result(session_id='sess-new'),
+            ]
+            await steward._handle_escalation(esc)
+
+        assert mock_invoke.call_count == 18
+        assert steward.metrics.invocations == 1
 
     async def test_preserves_session_on_cap_hit(self, steward, mock_briefing):
         """Cap hit with session_id → session preserved, resume on next account."""
@@ -2932,7 +2972,7 @@ class TestPatchResolutionMetadataDefect2:
         assert not (queue.queue_dir / 'esc-42-7.json').exists(), (
             'queue root must be empty after resolve() archives the file'
         )
-        archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(archive_files) == 1, 'exactly one archive copy must exist after resolve()'
         archived_data = json.loads(archive_files[0].read_text())
         assert archived_data['resolved_by'] is None, (
@@ -2949,7 +2989,7 @@ class TestPatchResolutionMetadataDefect2:
             'into the queue root (should have updated the archive copy in place)'
         )
         # Post-condition (b): archive still has exactly one copy (no duplication).
-        post_archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        post_archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(post_archive_files) == 1, 'archive must still have exactly one copy'
         # Post-condition (c): archive copy carries the patched fields.
         patched = json.loads(post_archive_files[0].read_text())
@@ -3603,9 +3643,13 @@ class TestStewardDispatchArgv:
                 escalation=_make_escalation(),
             )
 
-        argv = claude_argv(mock_iwcr.call_args.kwargs)
+        argv = await invoke_agent_argv(mock_iwcr.call_args.kwargs)
         assert_uncalled_builtins_denied(argv, 'steward')
         assert ('--strict-mcp-config' in argv) is strict
+        # Its tool surface (task 14137): curation tools hidden, its own levers kept.
+        denied = flag_values(argv, '--disallowed-tools')
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__escalation__resolve_issue' not in denied
 
 
 @pytest.mark.asyncio
@@ -3628,6 +3672,103 @@ async def test_steward_session_forwards_the_claude_md_switch(make_steward, liste
         )
 
     assert mock_iwcr.call_args.kwargs['claude_md_in_system_prompt'] is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('codex_auth', list(CodexAuth), ids=[auth.value for auth in CodexAuth])
+async def test_steward_session_forwards_the_configs_codex_auth(make_steward, codex_auth):
+    """The steward forwards its codex_auth decision (task 14423)."""
+    steward = make_steward(config_overrides={'codex_auth': codex_auth})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['codex_auth'] is codex_auth
+
+
+@pytest.mark.asyncio
+async def test_steward_session_env_names_its_escalation_identity(make_steward):
+    """The steward's env carries its own id for the ambient .mcp.json (task 9817, row 26a)."""
+    steward = make_steward()
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['env_overrides'] == {
+        ESCALATION_IDENTITY_ENV: f'claude-task-{steward.task_id}-steward',
+    }
+
+
+@pytest.mark.asyncio
+async def test_steward_session_cargo_resolves_to_the_build_canon_shim(
+    make_steward, tmp_path, monkeypatch,
+):
+    """A steward session's ``command -v cargo`` finds the build_canon shim, as every workflow role's does (PRD C8)."""
+    shim = tmp_path / 'canon-shim'
+    shim.mkdir()
+    (shim / 'cargo').write_text('#!/bin/sh\nexit 0\n')
+    (shim / 'cargo').chmod(0o755)
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    steward = make_steward(config_overrides={'build_canon': BuildCanonConfig(shim_dir=str(shim))})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    env = await invoke_agent_env(mock_iwcr.call_args.kwargs)
+    proc = await asyncio.create_subprocess_exec(
+        '/bin/sh', '-c', 'command -v cargo', env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    assert proc.returncode == 0, err.decode()
+    assert out.decode().strip() == str(shim / 'cargo')
+    assert env[ESCALATION_IDENTITY_ENV] == f'claude-task-{steward.task_id}-steward'
+
+
+@pytest.mark.asyncio
+async def test_steward_escalation_entry_sends_its_identity(make_steward):
+    """The steward's escalation MCP entry names it (task 9817, row 26)."""
+    steward = make_steward()
+    steward.mcp = McpLifecycle(steward.config)
+    steward.escalation_queue.get.return_value = _make_escalation(
+        status='resolved', resolution='fixed',
+    )
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._handle_escalation(_make_escalation())
+
+    escalation_entry = mock_iwcr.call_args.kwargs['mcp_config']['mcpServers']['escalation']
+    assert escalation_entry['headers'] == {
+        IDENTITY_HEADER: f'claude-task-{steward.task_id}-steward',
+    }
 
 
 

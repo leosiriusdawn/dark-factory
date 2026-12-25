@@ -1309,6 +1309,126 @@ class TestClassifyInvocationBackends:
         assert outcome.resets_at is not None
 
 
+_CODEX_1_07_PM_WINDOW = (
+    "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+    'visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 1:07 PM.'
+)
+
+_NON_POOL_BACKENDS = ('zcode', 'mimo', 'codex', 'gemini')
+
+
+class TestClassifyInvocationStructured429:
+    """A non-pool backend's HTTP 429 is a cap its retry loop waits out (task 14767).
+
+    A pool backend (claude, pi) keeps the banner-only rule: its CapHit fails
+    an account over, and a bare 429 is no evidence the account is capped.
+    """
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_non_pool_429_is_a_cap_hit(self, backend):
+        result = AgentResult(success=False, output='', stderr='', api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == CapHit(resets_at=None, reason=f'{backend} cap hit: HTTP 429')
+
+    @pytest.mark.parametrize('backend', ['claude', 'pi'])
+    def test_a_pool_429_without_banner_text_stays_a_failure(self, backend):
+        result = AgentResult(success=False, output='', stderr='', api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == Failure(kind='unclassified')
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_successful_run_carrying_429_is_ok(self, backend):
+        result = AgentResult(success=True, output='done', api_error_status=429)
+        assert classify_invocation(result, strict_confirm=True, backend=backend) == OK()
+
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_an_auth_rejection_is_still_auth_failed(self, backend, status):
+        result = AgentResult(success=False, output='', api_error_status=status)
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert isinstance(outcome, AuthFailed)
+        assert outcome.status == status
+
+    @pytest.mark.parametrize('backend', _NON_POOL_BACKENDS)
+    def test_a_local_cli_error_outranks_the_429(self, backend):
+        result = AgentResult(
+            success=False, output='', stderr='Error: permission denied', api_error_status=429,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend=backend)
+        assert outcome == CliLocalError(marker='permission denied')
+
+    def test_a_text_cap_keeps_its_reason_and_reset(self):
+        result = AgentResult(success=False, output=_CODEX_1_07_PM_WINDOW, api_error_status=429)
+        outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+        assert outcome.reason.startswith('Codex cap hit')
+        assert outcome.resets_at is not None
+
+    def test_a_zcode_503_is_still_a_server_error(self):
+        result = AgentResult(success=False, output='', api_error_status=503)
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == ServerError(status=503)
+
+
+_PROVIDER_RETRY_AT = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+
+class TestClassifyInvocationProviderRetryAt:
+    """A CapHit takes the provider's own structured retry time as its reset (task 14767)."""
+
+    def test_a_bare_429_takes_the_provider_retry_time(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=_PROVIDER_RETRY_AT, reason='zcode cap hit: HTTP 429')
+
+    def test_a_text_cap_keeps_its_reason_and_takes_the_structured_time(self):
+        result = AgentResult(
+            success=False,
+            output=(
+                'RESOURCE_EXHAUSTED: the Antigravity plan refused '
+                '(gemini-5h at 0, resets 2026-12-21T06:00:00Z)'
+            ),
+            api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='gemini')
+        assert outcome == CapHit(
+            resets_at=_PROVIDER_RETRY_AT, reason='Gemini cap hit: RESOURCE_EXHAUSTED',
+        )
+
+    def test_the_structured_time_outranks_a_parsed_one(self):
+        result = AgentResult(
+            success=False, output=_CODEX_1_07_PM_WINDOW, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='codex')
+        assert isinstance(outcome, CapHit)
+        assert outcome.reason.startswith('Codex cap hit')
+        assert outcome.resets_at == _PROVIDER_RETRY_AT
+
+    def test_a_naive_provider_retry_time_is_ignored(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=429,
+            provider_retry_at=_PROVIDER_RETRY_AT.replace(tzinfo=None),
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
+
+    def test_a_server_error_is_unchanged_by_the_field(self):
+        result = AgentResult(
+            success=False, output='', api_error_status=503, provider_retry_at=_PROVIDER_RETRY_AT,
+        )
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == ServerError(status=503)
+
+    def test_without_the_field_a_bare_429_names_no_reset(self):
+        result = AgentResult(success=False, output='', api_error_status=429)
+        assert result.provider_retry_at is None
+        outcome = classify_invocation(result, strict_confirm=True, backend='zcode')
+        assert outcome == CapHit(resets_at=None, reason='zcode cap hit: HTTP 429')
+
+
 class TestClassifyInvocationWedgeOkFailure:
     """ZeroOutputWedge + OK + Failure tail, and the full precedence chain."""
 

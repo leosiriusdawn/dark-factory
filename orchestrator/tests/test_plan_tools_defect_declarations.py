@@ -26,6 +26,7 @@ from shared.governed_exceptions import Debt, TicketRef
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
 SECOND_REF = mint_human_ref(datetime(2026, 12, 1, 11, 30, tzinfo=UTC), 'greeting drops a comma')
@@ -44,7 +45,10 @@ async def _call(
     artifacts: TaskArtifacts, name: str, arguments: dict[str, Any],
     added_at_clock: plan_tools.Clock = plan_tools.utc_now,
 ) -> dict[str, Any]:
-    async with Client(plan_tools.create_server(artifacts, added_at_clock=added_at_clock)) as client:
+    server = plan_tools.create_server(
+        artifacts, added_at_clock=added_at_clock, channels=MarkupChannels.production(),
+    )
+    async with Client(server) as client:
         result = await client.call_tool(name, arguments, raise_on_error=False)
     assert result.structured_content is not None
     return result.structured_content

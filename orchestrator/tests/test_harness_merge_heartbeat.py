@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator import fleet_heartbeat
+from orchestrator.agents.related_notes import RENDERER_VERSION
 from orchestrator.fleet_drain import DrainParticipant, DrainPass
 from orchestrator.harness import Harness
 
@@ -100,6 +101,7 @@ class TestWriteMergeHeartbeat:
             'verifies_in_flight': [],
             'deployed_sha': None,
             'verify_host_benches': [],
+            'renderer_witness': {'related_notes': RENDERER_VERSION},
         }
         assert isinstance(payload['ts_epoch'], float)
 

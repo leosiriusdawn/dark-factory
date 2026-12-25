@@ -26,6 +26,7 @@ from _task_store_shapes import (
 )
 from shared.project_layout import tasks_db
 from shared.task_created_at import CreatedAtSource
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends import sqlite_task_backend
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -171,7 +172,7 @@ async def test_a_deferred_insert_is_stamped_and_no_later_write_rewrites_its_fili
         added = await backend.add_task(project_root=project_root, title='planned', status='deferred')
         task_id = int(added['id'])
         filed = _created_at_values(db_path)[task_id]
-        await backend.set_task_status(added['id'], 'pending', project_root)
+        await backend.set_task_status(added['id'], 'pending', project_root, actor=ActorClass.HUMAN)
         await backend.update_task(added['id'], project_root, title='planned, renamed')
         task = await backend.get_task(added['id'], project_root)
 

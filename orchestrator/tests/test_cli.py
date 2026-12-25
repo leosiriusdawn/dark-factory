@@ -754,6 +754,19 @@ class TestRunAppliesProjectSliceWeight:
             f'kwargs={fake_harness.run.call_args.kwargs!r}'
         )
 
+    def test_run_requests_the_agent_cgroup_split(self, monkeypatch):
+        fake_report = MagicMock()
+        fake_report.blocked = 0
+        fake_report.summary.return_value = 'ok'
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, fake_report)
+
+        result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
+
+        assert result.exit_code == 0, result.output
+        assert fake_harness.run.call_args.kwargs.get('split_agent_cgroups') is True, (
+            f'run must pass split_agent_cgroups=True; kwargs={fake_harness.run.call_args.kwargs!r}'
+        )
+
 
 def _clean_report() -> MagicMock:
     report = MagicMock()

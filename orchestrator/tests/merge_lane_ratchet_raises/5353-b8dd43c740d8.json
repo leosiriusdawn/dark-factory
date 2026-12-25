@@ -1,0 +1,24 @@
+{
+  "task_id": "5353",
+  "reason": "Net-additive regression tests for task 5353: two cancel tests in test_workflow_cancellation.py wedge _verify_debugfix_loop and set _cancel_event, and the verify-attempt tests in test_workflow_verify_retry.py stub _inter_iteration_rebase, exactly as the existing rigs in those files do.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_cancellation.py",
+      "baseline": 42,
+      "current": 44
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_verify_retry.py",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6137,
+      "current": 6139
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "task_id": "15335",
+  "reason": "TestedTree.task_ids becomes the one home of the tasks a tested tree holds (heuristic 11): its comprehension moves out of post_merge_verify._member_task_ids, which now reads it, and the culprit scan reads it too",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/tested_tree.py",
+      "baseline": 36,
+      "current": 37
+    }
+  ]
+}

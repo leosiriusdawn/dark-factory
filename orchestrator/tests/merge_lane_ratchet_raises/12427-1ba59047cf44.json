@@ -1,0 +1,30 @@
+{
+  "task_id": "12427",
+  "reason": "Rotating merge test schedule, record-only leaf A2 (task 12427): call sites into merge_test_schedule/record.py. post_merge_verify.py (56->62): plans the schedule once per verify (none for a narrow gate or history leg), hands the selection to the remote spec only, records the verdict after the cross-check, and passes the probe-answer hook to the red path. inflight_verify.py (83->87): builds the ScheduleTree from the entry's published tree and the live trees, and carries the delivered verdict's schedule_dispatch on both pass exits. main_health_probe.py (27->29): awaits the probe-answer hook after _bare_main_fails_alike, in both the synchronous and the detached probe, guarded so a raising hook changes no outcome. Each is net-additive wiring, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 83,
+      "current": 87
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py",
+      "baseline": 27,
+      "current": 29
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 56,
+      "current": 62
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6494,
+      "current": 6506
+    }
+  ]
+}

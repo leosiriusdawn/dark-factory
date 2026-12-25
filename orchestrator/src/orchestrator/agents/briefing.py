@@ -52,7 +52,14 @@ from orchestrator.agents.steward_digest import (
     render_earlier_attempts,
     render_handled_digest,
 )
-from orchestrator.artifacts import format_issue_section
+from orchestrator.artifacts import (
+    AgentAuthored,
+    DebuggerAttempt,
+    IterationEntry,
+    OrchestratorEntry,
+    StaleBaseReverify,
+    format_issue_section,
+)
 from orchestrator.base_staleness import BaseStaleness
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
@@ -65,6 +72,7 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant, is_o
 from orchestrator.plan_descope import DESCOPE_DISPOSITIONS, DoneStepIntegrityVerdict
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scope_drift import ScopeDriftReport
+from orchestrator.superseded_plan import SupersededPlan, render_superseded_plan_section
 
 logger = logging.getLogger(__name__)
 
@@ -357,13 +365,14 @@ _DELIVERED_CHECK_FIELDS_BY_KIND = {
     'script': ('script', 'args', 'timeout_secs'),
 }
 """Descriptor fields to render per ``kind``, mirroring
-``shared.capability_manifest.DeliveredCheckMeta``'s mutually exclusive
+``shared.delivered_check.DeliveredCheckMeta``'s mutually exclusive
 grep/script slices. Single source for BOTH the recognised-kind bullet and the
 unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
-live model's ``model_fields``, so a field added to ``_CheckFieldsBase`` and not
+live model's ``model_fields``, so a field added to ``CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
-``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
+``premise`` and ``role`` are the cross-kind fields, rendered by
+:func:`_delivered_check_premise` and :func:`_delivered_check_role`.
 """
 
 _DELIVERED_CHECK_LIST_FIELDS = {'paths': 'whole tree', 'args': 'none'}
@@ -380,7 +389,7 @@ def _format_delivered_checks(declared: DeclaredChecks) -> str:
     omit the whole section on the common path (most tasks declare no capability).
 
     One bullet per descriptor, field-labelled so the rendered text names every
-    field of :class:`shared.capability_manifest.DeliveredCheckMeta` — a field
+    field of :class:`shared.delivered_check.DeliveredCheckMeta` — a field
     added to that model must not vanish silently from the prompt, which
     ``test_briefing.py::TestFormatDeliveredChecks`` pins against the live
     schema. Output is capped at ``DELIVERED_CHECK_BULLET_LIMIT`` with a visible
@@ -454,7 +463,9 @@ Deliver the BEHAVIOUR each capability names. Satisfying a pattern with a comment
 docstring, or a variable named after the thing is a defect, not a pass. If a
 descriptor cannot be satisfied by the work this task should do, escalate it
 (`escalate_blocker(category='design_concern')`) rather than writing the string to
-make the check match. The descriptor contract lives in `docs/task-authoring.md` §3.3
+make the check match. A check whose role is `substrate` asserts a precondition this
+task relies on, not a deliverable: it is green before the task starts and must stay
+green. The descriptor contract lives in `docs/task-authoring.md` §3.3
 — read it there rather than inferring it from these bullets.
 """
 
@@ -481,9 +492,11 @@ def _delivered_check_bullet(check: dict) -> str:
             for name in group
             if name in check
         ]
-    premise = _delivered_check_premise(check)
-    if premise is not None:
-        fields.append(premise)
+    fields += [
+        segment
+        for segment in (_delivered_check_premise(check), _delivered_check_role(check))
+        if segment is not None
+    ]
     return f'- name: `{check.get("name")}` — ' + ', '.join(fields)
 
 
@@ -495,6 +508,13 @@ def _delivered_check_premise(check: dict) -> str | None:
     if isinstance(premise, dict) and 'stated' in premise and 'as_of' in premise:
         return f'premise: `{premise["stated"]}` (as of {premise["as_of"]})'
     return f'premise: `{premise}`'
+
+
+def _delivered_check_role(check: dict) -> str | None:
+    """Render a check's ``role`` when it declares one; an absent role is a producer."""
+    if 'role' not in check:
+        return None
+    return f'role: `{check["role"]}`'
 
 
 def _delivered_check_field(check: dict, name: str) -> str:
@@ -535,8 +555,8 @@ def _format_followup_items(raw: object) -> str:
     return _FOLLOWUP_ITEMS_BLOCK.render(raw, parse_item, _numbered_followup_items)
 
 
-def _caller_agent_id(task_id: str | None, role: str) -> str:
-    """The agent-id a dispatch is known by, in its prompt and in the journal.
+def caller_agent_id(task_id: str | None, role: str) -> str:
+    """The agent-id a dispatch is known by: in its prompt, in the journal, to the escalation server.
 
     One home for the format (INV-5): :meth:`BriefingAssembler._agent_identity`
     renders the prompt's ``## Agent Identity`` block from this, and every
@@ -549,7 +569,7 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
 
 def _caller(scope: BriefingScope, role: str) -> Caller:
     """Who a dispatch about *scope* by *role* asks the task store as."""
-    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+    return Caller(caller_agent_id(scope.task_id, role), scope.task_id)
 
 
 def _plan_scope(
@@ -617,6 +637,16 @@ def _format_verify_attempt(ctx: VerifyAttemptContext) -> str:
             'not work — find a different root cause instead of repeating it.'
         )
     return '# Verify Attempt\n\n' + '\n'.join(lines) + '\n\n'
+
+
+def _judge_iteration_line(entry: OrchestratorEntry) -> str:
+    """One orchestrator iterations.jsonl entry as a completion-judge bullet."""
+    match entry:
+        case DebuggerAttempt(verify_attempt=attempt) | StaleBaseReverify(verify_attempt=attempt):
+            ordinal = f'verify attempt {attempt}'
+        case _:
+            ordinal = f'iter {entry.iteration}'
+    return f'- {ordinal} [{entry.kind}]: {entry.summary}'
 
 
 def _format_scope_drift(report: ScopeDriftReport | None) -> str:
@@ -697,7 +727,7 @@ class BriefingAssembler:
         )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
-        agent_id = _caller_agent_id(task_id, role)
+        agent_id = caller_agent_id(task_id, role)
         return (
             f'## Agent Identity\n\n'
             f'- **agent_id:** `{agent_id}`\n'
@@ -730,6 +760,7 @@ class BriefingAssembler:
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         """Build prompt for the architect agent.
 
@@ -756,6 +787,7 @@ class BriefingAssembler:
                 the common path.
             rulings: rendered by ``orchestrator/escalation_rulings.py`` for the PLAN audience.
             retired_reviews: the lock-scoped view, ``orchestrator/workflow.py::TaskWorkflow._retired_reviews_since``.
+            superseded_plan: the plan a replan ruling retired, rendered by ``orchestrator/superseded_plan.py`` as reference only.
         """
         preamble = await self._task_preamble(
             task, 'architect', context, include_files=False,
@@ -770,7 +802,7 @@ class BriefingAssembler:
         return f"""\
 {preamble}
 
-{prior_proposal_section}{committed_section}
+{render_superseded_plan_section(superseded_plan)}{prior_proposal_section}{committed_section}
 {_retired_review_section(retired_reviews)}{render_rulings_section(rulings, RulingAudience.PLAN)}# Action
 
 Build the plan using the plan-tools MCP tools, as your role instructions direct, and follow their rules.
@@ -1668,12 +1700,17 @@ This task holds locks for the following modules:
     async def build_completion_judge_prompt(
         self,
         plan: dict,
-        iteration_log: list[dict],
+        iteration_log: Sequence[IterationEntry],
         diff: str,
         task_id: str | None = None,
         context: str | None = None,
     ) -> str:
-        """Build prompt for the completion judge agent."""
+        """Build prompt for the completion judge agent.
+
+        The judge sees only entries the orchestrator wrote: agents append to
+        iterations.jsonl by hand (task 5726), so ``AgentAuthored`` entries are
+        left out, and the prompt states how many were.
+        """
         scope = _plan_scope(plan, task_id)
         if context is None:
             context = await self._get_memory_context(scope, 'judge', landed_paths=scope.files)
@@ -1684,16 +1721,19 @@ This task holds locks for the following modules:
         if len(diff) > 50000:
             diff = diff[:50000] + '\n\n... [diff truncated] ...'
 
-        # Last 5 iteration log entries (reviewer uses 3; judge benefits from
+        # Last 5 orchestrator entries (reviewer uses 3; judge benefits from
         # seeing more of the arc of work)
         log_section = ''
         if iteration_log:
-            recent = iteration_log[-5:]
-            lines = [
-                f"- iter {e.get('iteration', '?')} [{e.get('agent', '?')}]: "
-                f"{e.get('summary', 'N/A')}"
-                for e in recent
-            ]
+            written = [e for e in iteration_log if not isinstance(e, AgentAuthored)]
+            lines = [_judge_iteration_line(e) for e in written[-5:]]
+            if excluded := len(iteration_log) - len(written):
+                lines.append(
+                    f'{excluded} agent-written iterations.jsonl '
+                    f'{"entry was" if excluded == 1 else "entries were"} excluded: '
+                    'the orchestrator did not write '
+                    f'{"it" if excluded == 1 else "them"}.'
+                )
             log_section = "## Recent Iterations\n\n" + '\n'.join(lines)
 
         # Serialize only the plan fields the judge needs

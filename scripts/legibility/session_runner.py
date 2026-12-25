@@ -31,37 +31,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-# Bind `shared` to the SAME checkout as this script via a __file__-relative
-# path, never a hardcoded absolute -- same reasoning and same form as coder.py
-# and census.py (tasks 2881/2882/3329). An editable install puts the MAIN
-# checkout's shared/src on sys.path for a bare `python3`, so without this a
-# copy running from a worktree would invoke through the MAIN checkout's runner.
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-
-from legibility import account_pool  # noqa: E402
-from shared.account_reserve import WorkClass, WorkKind  # noqa: E402  # debt: task 6760
-from shared.cli_invoke import (  # noqa: E402
-    AgentResult,
-    AllAccountsCappedException,
-    invoke_with_cap_retry,
-    no_mcp_servers_config,
-)
-from shared.config_dir import (  # noqa: E402
+import _checkout as _checkout
+from legibility import account_pool
+from shared.account_reserve import WorkClass, WorkKind
+from shared.account_state import PoolFrozen
+from shared.claude_argv import no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
+from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
-from shared.neutral_cwd import neutral_cli_cwd  # noqa: E402
-from shared.usage_gate import PoolFrozen  # noqa: E402
+from shared.neutral_cwd import neutral_cli_cwd
 
 logger = logging.getLogger("legibility.session_runner")
 
@@ -202,13 +190,14 @@ class SessionRunner:
     QUOTES a cap banner is a verdict, and this codebook is full of them.
     """
 
-    def __init__(self, gate, *, label: str) -> None:
+    def __init__(self, gate, *, label: str, scratch_root: Path | None = None) -> None:
         self._gate = gate
         self._label = label
         self._loop = asyncio.Runner()
-        _sweep_stale_session_config_dirs_once()
+        root = default_scratch_root() if scratch_root is None else scratch_root
+        _sweep_stale_session_config_dirs_once(root)
         self._config_dir = TaskConfigDir(
-            f"{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}", cleanup_at_exit=True,
+            f"{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}", base_dir=root, cleanup_at_exit=True,
         )
 
     def __enter__(self) -> SessionRunner:
@@ -418,8 +407,8 @@ def open_pooled_runner(label: str, *, accounts_file=None, env_file=None) -> Sess
     )
 
 
-def _sweep_stale_session_config_dirs_once() -> None:
-    """Reclaim session config dirs whose owning process is dead. Never raises.
+def _sweep_stale_session_config_dirs_once(base_dir: Path) -> None:
+    """Reclaim session config dirs under *base_dir* whose owning process is dead. Never raises.
 
     The ``atexit`` cleanup covers only clean exits; a SIGKILLed trickle leaves
     its dir behind, so the next process sweeps them (the curator's shape,
@@ -428,7 +417,7 @@ def _sweep_stale_session_config_dirs_once() -> None:
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         on_reclaimed=lambda reclaimed: logger.info(
             "reclaimed %d stale legibility config dir(s) under %s", reclaimed, prefix,
         ),

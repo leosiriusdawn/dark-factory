@@ -89,29 +89,26 @@ async def _seed_run(
     reports: dict[str, list[dict[str, Any]]],
 ) -> None:
     """Seed one run the way ``build_journal_with_closed_run`` does, at *started_at*."""
-    await journal.start_run(
-        ReconciliationRun(
-            id=run_id,
-            project_id=project_id,
-            run_type=RunType.full,
-            trigger_reason='test',
+    run = ReconciliationRun(
+        id=run_id,
+        project_id=project_id,
+        run_type=RunType.full,
+        trigger_reason='test',
+        started_at=started_at,
+        completed_at=None,
+        status=RunStatus.running,
+    )
+    await journal.start_run(run)
+    run.stage_reports = {
+        StageId(stage): StageReport(
+            stage=StageId(stage),
             started_at=started_at,
-            completed_at=None,
-            status=RunStatus.running,
+            completed_at=started_at,
+            items_flagged=findings,
         )
-    )
-    await journal.update_run_stage_reports(
-        run_id,
-        {
-            stage: StageReport(
-                stage=StageId(stage),
-                started_at=started_at,
-                completed_at=started_at,
-                items_flagged=findings,
-            )
-            for stage, findings in reports.items()
-        },
-    )
+        for stage, findings in reports.items()
+    }
+    await journal.update_run_stage_reports(run)
     if status != 'running':
         await journal.complete_run(run_id, status)
 

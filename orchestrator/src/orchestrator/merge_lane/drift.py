@@ -55,6 +55,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
 from shared.project_layout import verify_logs_dir
 
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.ports import VerifyPort
+    from orchestrator.warm_base_promote import PromoteDecision
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -104,8 +106,9 @@ _DRIFT_ARCHIVE_SUBDIR = 'drift'
 
 @dataclass(frozen=True)
 class DriftCheckPorts:
-    """What the drift check reads from the lane, each resolved when it is used, and how it
-    waits (*sleep*) before it reports an overdue slot claim."""
+    """What the drift check reads from the lane, each resolved when it is used, how it
+    waits (*sleep*) before it reports an overdue slot claim, and where a passing local
+    leg hands its warm-base promote decision (*on_promote_decision*)."""
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
@@ -114,6 +117,7 @@ class DriftCheckPorts:
     escalation_queue: Callable[[], Any]
     on_unavailable: RunnerUnavailableSink
     halted: Callable[[], bool]
+    on_promote_decision: Callable[[PromoteDecision | None, str], Awaitable[object]]
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
@@ -365,13 +369,14 @@ class DriftCheck:
             for held in self._held
         ]
 
-    async def stop(self) -> None:
-        """Cancel the running legs and env probes; a cancelled leg stays owed."""
-        running = {task for task in (self._legs, *self._env_checks) if task is not None and not task.done()}
-        for task in running:
-            task.cancel()
-        if running:
-            await asyncio.wait(running)
+    async def stop(self, *, timeout_secs: float) -> CancelRounds:
+        """Cancel the running legs and env probes, waiting at most *timeout_secs* in all; a cancelled leg stays owed.
+
+        Returns what each cancel round left running, for the caller to report.
+        """
+        return await cancel_all_within_rounds(
+            [t for t in (self._legs, *self._env_checks) if t is not None], timeout_secs=timeout_secs,
+        )
 
     def _counted(
         self,
@@ -416,7 +421,7 @@ class DriftCheck:
             escalation_queue=self._ports.escalation_queue(),
             task_id=task_id,
         )
-        task = asyncio.create_task(detector.check_env_safely(config.verify_env_probes))
+        task = asyncio.create_task(detector.check_env_safely(config.verify_env_probes), name='drift-check-env-probe')
         self._env_checks.add(task)
         task.add_done_callback(self._env_checks.discard)
 
@@ -455,7 +460,9 @@ class DriftCheck:
             return self._legs
         if state.sample is None:
             return None
-        self._legs = asyncio.create_task(self._check(config, state.sample))
+        self._legs = asyncio.create_task(
+            self._check(config, state.sample), name=f'drift-check-legs-{state.sample.merge_sha[:12]}',
+        )
         return self._legs
 
     async def _check(self, config: OrchestratorConfig, sample: DriftSample) -> None:
@@ -623,7 +630,7 @@ class DriftCheck:
                 result = await runner.run_merge_verify(sha, run.spec)
                 settle(result)
                 if result.passed:
-                    await git_ops.promote_warm_base_if_due(wt, sha)
+                    await self._ports.on_promote_decision(await git_ops.promote_warm_base_if_due(wt, sha), sha)
                 return result
         except WarmSeedUnavailable as unseeded:
             raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded

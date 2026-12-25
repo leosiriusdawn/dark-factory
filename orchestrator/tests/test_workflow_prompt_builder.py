@@ -31,7 +31,7 @@ from shared.usage_gate import AccountVerdict
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
@@ -239,9 +239,9 @@ class TestRetryOfFinishedWorkIsCancelled:
         assert inv.await_count == 1
         assert outcome == WorkflowOutcome.DONE
         assert wf.artifacts is not None
-        entries, _corrupted = wf.artifacts.read_iteration_log()
-        implementer = [e for e in entries if e.get('agent') == 'implementer']
-        assert implementer[-1]['steps_completed'] == ['step-1', 'step-2']
+        entries, _corrupted = wf.artifacts.read_iteration_entries()
+        implementer = [e for e in entries if isinstance(e, ImplementerIteration)]
+        assert implementer[-1].steps_completed == ('step-1', 'step-2')
         ends = [entry for (etype, entry) in rec.events if etype == EventType.invocation_end]
         assert ends[-1]['data']['retry_aborted'] is True
 
