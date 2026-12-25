@@ -31,6 +31,7 @@ import pathlib
 import socket
 import types
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import pytest
 from escalation.models import BORN_AT_L2_SEVERITIES
@@ -48,6 +49,15 @@ def _load_watchdog() -> types.ModuleType:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class _RunResult(NamedTuple):
+    """The fields scripts/_systemd.py::RunResult carries, which this lane does not import."""
+
+    rc: int | None
+    stdout: str
+    stderr: str
+    failure: str | None
 
 
 class _StormHarness:
@@ -74,20 +84,19 @@ class _StormHarness:
         return [a for a in self.actuations if "restart" in a]
 
     def run(self, argv: Sequence[str], timeout: float, *, stdin: str | None = None):
-        from _systemd import RunResult
         from escalation.submit import main as submit_main
 
         argv_list = list(argv)
         if argv_list[0] == "systemd-cat":
-            return RunResult(0, "", "", None)
+            return _RunResult(0, "", "", None)
         if argv_list[:2] == ["systemctl", "--user"]:
             if argv_list[2] not in ("is-enabled", "show"):
                 self.actuations.append(argv_list)
-            return RunResult(0, "", "", None)
+            return _RunResult(0, "", "", None)
         assert "submit" in argv_list, f"unrecognised subprocess argv: {argv_list}"
         rc = submit_main(argv_list[argv_list.index("submit") :])
         self.submit_rcs.append(rc)
-        return RunResult(rc, "", "", None)
+        return _RunResult(rc, "", "", None)
 
 
 class _Storm:
