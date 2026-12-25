@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from _gated_spawn import GatedSpawn
 from shared.git_async import MAX_CONCURRENT_SPAWNS, GitResult
 
 from orchestrator.git_run import (
@@ -106,57 +107,29 @@ class TestRunInWorktreeIsUnbounded:
         this test controls, so the git call can only have spawned by NOT
         having queued behind them.
         """
-        released = asyncio.Event()
-        spawned: list[str] = []
-
-        class _Blocking:
-            pid = -1
-            returncode = 0
-
-            def __init__(self, tag: str) -> None:
-                self._tag = tag
-
-            async def communicate(self, input: bytes | None = None):
-                spawned.append(self._tag)
-                await released.wait()
-                return b'', b''
-
-            def kill(self) -> None:
-                return None
-
-            async def wait(self) -> int:
-                return 0
-
-        async def _fake_spawn(*args: object, **kwargs: object) -> object:
-            return _Blocking('git' if args and args[0] == 'git' else 'script')
-
+        spawn = GatedSpawn()
         # Comfortably more scripts than the shared bound, so a bound that
         # applied here would certainly be saturated.
         script_count = MAX_CONCURRENT_SPAWNS * 2
 
-        with patch.object(asyncio, 'create_subprocess_exec', _fake_spawn):
+        with patch.object(asyncio, 'create_subprocess_exec', spawn):
             scripts = [
                 asyncio.create_task(run_in_worktree_triple(['sh', '-c', 'sleep forever']))
                 for _ in range(script_count)
             ]
             git_call = asyncio.create_task(run_in_worktree_triple(['git', 'rev-parse', 'HEAD']))
             try:
-                deadline = asyncio.get_running_loop().time() + 2.0
-                while (
-                    'git' not in spawned
-                    and asyncio.get_running_loop().time() < deadline
-                ):
-                    await asyncio.sleep(0)
+                await spawn.wait_for_spawns(script_count + 1)
 
-                assert spawned.count('script') == script_count, (
+                assert spawn.spawned.count('sh') == script_count, (
                     'script checks queued on a spawn bound the default runner must not have'
                 )
-                assert 'git' in spawned, (
+                assert 'git' in spawn.spawned, (
                     'the git call never spawned: the default runner is queueing behind '
                     'long-running script children (it must pass bounded=False)'
                 )
             finally:
-                released.set()
+                spawn.released.set()
                 await asyncio.wait_for(
                     asyncio.gather(git_call, *scripts, return_exceptions=True),
                     timeout=5,

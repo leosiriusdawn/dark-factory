@@ -9,6 +9,8 @@ VerifyResult) on success, or None on any infrastructure failure (fail-safe).
 Mirrors the mock strategy of test_verify_preexisting_main_break.py:
   - Real GitOps with get_main_sha patched (AsyncMock) and worktree_base
   - monkeypatch orchestrator.git_ops._run to simulate worktree add/remove
+    (the confirm-gate tests also patch orchestrator.verify.run_in_worktree_triple,
+    the runner verify's own git calls take)
   - monkeypatch orchestrator.verify.run_full_verification (AsyncMock)
 
 Test coverage:
@@ -1313,7 +1315,8 @@ _CONFIRM_PROJECT_LAYOUT_AMBIGUOUS = {
 
 
 def _make_confirm_fake_run(run_calls: list, project_layout: dict[str, str]):
-    """Fake orchestrator.git_ops._run: on a worktree add, materializes
+    """Fake runner for both git_ops._run (GitOps' spawns) and verify's
+    run_in_worktree_triple (the confirm's own git calls): on a worktree add, materializes
     *project_layout* under the target path so module discovery and the
     node-id -> subproject existence mapping run against real files without a
     real git checkout (the real ``git worktree add`` subprocess is never
@@ -1358,6 +1361,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
             patch.object(verify_module, 'logger') as mock_logger,
         ):
@@ -1426,6 +1430,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1460,6 +1465,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=_fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1492,6 +1498,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=_fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=_fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1519,6 +1526,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1548,6 +1556,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1585,6 +1594,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1621,6 +1631,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             result = asyncio.run(
@@ -1649,6 +1660,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
             patch.object(verify_module, 'logger') as mock_logger,
         ):
@@ -1709,6 +1721,7 @@ class TestConfirmMainTipFailureIsReal:
 
         with (
             patch('orchestrator.git_ops._run', side_effect=fake_run),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
             patch.object(verify_module, 'run_verification', rv),
         ):
             asyncio.run(
