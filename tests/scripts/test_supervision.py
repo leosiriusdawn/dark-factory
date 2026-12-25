@@ -24,6 +24,7 @@ from _supervision import (
     PortAndHttp,
     Probe,
     Redeploy,
+    RemovalProbe,
     RemovalWaiver,
     Revive,
     ReviveCap,
@@ -47,6 +48,7 @@ from _supervision import (
 )
 from _systemd import Phase, Registration, ReviveOutcome
 from _watchdog_crash_loop import AlarmKind, CrashLoopAlarm
+from _watched_module_removals import ModuleRemovals
 from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
@@ -1410,23 +1412,6 @@ class TestStalenessGatesRow16:
         assert TIER in line and f"gate {Gate.STATE}" in line and "int too large" in line
         assert host.mutating_calls == 0
 
-    def test_a_spec_with_a_removal_waiver_is_refused(self) -> None:
-        base = staleness_spec()
-        assert base.staleness is not None
-        spec = dataclasses.replace(
-            base,
-            staleness=dataclasses.replace(
-                base.staleness, removal_waiver=RemovalWaiver(("orchestrator/src/",), 600)
-            ),
-        )
-        host = stale_host()
-
-        decision = staleness_pass(spec, host)
-
-        assert decision.kind is StalenessOutcome.ERROR
-        assert "RemovalWaiver" in decision.detail
-        assert host.mutating_calls == 0
-
     def test_staleness_never_revives(self) -> None:
         spec, host = staleness_spec(), stale_host()
 
@@ -1482,6 +1467,195 @@ class TestInstalledSocketsStaleness:
 
     def test_the_service_glob_is_the_socket_globs_service_twin(self) -> None:
         assert InstalledSockets(FLEET_GLOB).service_glob == "orchestrator-*.service"
+
+
+REMOVAL_GRACE_SECS = 600
+GONE_MODULE = "orchestrator/src/orchestrator/gone.py"
+FLEET_WATCHED = WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]
+
+
+def waiver_spec() -> TierSpec:
+    return fleet_staleness_spec(removal_waiver=RemovalWaiver(FLEET_WATCHED, REMOVAL_GRACE_SECS))
+
+
+def removal(host: FakeHost, *paths: str, landed_ago: int = REMOVAL_GRACE_SECS) -> RemovalProbe:
+    return RemovalProbe(ModuleRemovals(paths or (GONE_MODULE,), int(host.now()) - landed_ago))
+
+
+def exec_main_start(host: FakeHost, unit: str) -> int:
+    return int(host.systemd.props[unit]["ExecMainStartTimestamp"].removeprefix("@"))
+
+
+def waiver_host() -> FakeHost:
+    """A stale running installed unit, the min interval held, and a removal that landed one grace ago."""
+    host = fleet_stale_host(FLEET_A)
+    host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 100
+    host.removals = removal(host)
+    return host
+
+
+class TestRemovalWaiver:
+    def test_a_due_removal_crosses_a_held_min_interval(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.waived is True
+        assert len(host.systemd.registrations) == 1
+        (line,) = host.lines
+        assert GONE_MODULE in line
+        probes = host.called("removed_modules_since")
+        assert probes[0] == (exec_main_start(host, FLEET_A), FLEET_WATCHED)
+
+    def test_a_due_removal_crosses_a_held_head_start(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - FLEET_MIN_INTERVAL_SECS - 100
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.waived is True
+        assert host.called("removed_modules_since") == [
+            (exec_main_start(host, FLEET_A), FLEET_WATCHED)
+        ]
+
+    @pytest.mark.parametrize(
+        ("landed_ago", "expected"),
+        [
+            (REMOVAL_GRACE_SECS - 1, StalenessOutcome.MIN_INTERVAL),
+            (REMOVAL_GRACE_SECS, StalenessOutcome.DELEGATED),
+        ],
+        ids=["inside-grace", "grace-elapsed"],
+    )
+    def test_the_removal_is_due_once_its_grace_has_elapsed(
+        self, landed_ago: int, expected: StalenessOutcome
+    ) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.removals = removal(host, landed_ago=landed_ago)
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is expected
+        assert len(host.systemd.registrations) == (expected is StalenessOutcome.DELEGATED)
+
+    def test_open_clock_gates_never_probe_for_removals(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        del host.clocks[FLEET_DEPLOY_CLOCK]
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.waived is False
+        assert host.called("removed_modules_since") == []
+
+    def test_a_due_removal_also_crosses_the_commit_grace(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.commit_epoch = int(host.now()) - 60
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert len(host.systemd.registrations) == 1
+
+    def test_a_due_removal_never_crosses_a_live_lease(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now() - 60
+        )
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.LEASED
+        assert decision.waived is True
+        assert host.systemd.registrations == []
+        assert host.pages == []
+
+    def test_a_due_removal_never_crosses_an_overrun_lease_and_the_overrun_pages(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, state=LeaseState.OVERRUN,
+            started_ts=host.now() - 90000,
+        )
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.LEASED
+        assert [page.sentinel for page in host.pages] == [f"{FLEET}-lease-overrun"]
+        assert host.systemd.registrations == []
+
+    def test_the_anchor_is_the_oldest_enabled_running_units_start(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.install_socket(FLEET_B, FLEET_PORTS[FLEET_B], enabled=False, ago_secs=7200)
+
+        staleness_pass(spec, host)
+
+        assert host.called("removed_modules_since")[0] == (
+            exec_main_start(host, FLEET_A), FLEET_WATCHED
+        )
+
+    @pytest.mark.parametrize("unreadable", ["disabled", "no-start"])
+    def test_no_enabled_running_unit_with_a_start_probes_nothing(self, unreadable: str) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        if unreadable == "disabled":
+            host.systemd.enabled.discard(FLEET_A)
+        else:
+            del host.systemd.props[FLEET_A]["ExecMainStartTimestamp"]
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.MIN_INTERVAL
+        assert host.called("removed_modules_since") == []
+        assert host.systemd.registrations == []
+
+    def test_a_held_min_interval_at_the_recheck_is_crossed_while_the_removal_is_still_due(
+        self,
+    ) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.clocks[FLEET_DEPLOY_CLOCK] = Answers(
+            host.now() - FLEET_MIN_INTERVAL_SECS - 100, host.now()
+        )
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert len(host.called("removed_modules_since")) == 2
+        assert len(host.systemd.registrations) == 1
+
+    def test_units_restarted_mid_pass_cancel_the_waivers_delegation(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.removals = Answers(removal(host), RemovalProbe(None))
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.RECHECK_HELD
+        assert host.systemd.registrations == []
+
+    def test_a_failing_probe_warns_once_per_skip_log_interval_and_delegates_nothing(
+        self,
+    ) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        host.clocks[FLEET_DEPLOY_CLOCK] = host.now()
+        host.removals = RemovalProbe(None, ("git exploded",))
+
+        for _ in range(2 * SKIP_LOG_INTERVAL_SECS // TICK_SECS):
+            stale_tick(spec, host)
+
+        warnings = [line for line in host.lines if line.startswith("WARNING:")]
+        assert len(warnings) == 2
+        assert all("git exploded" in line for line in warnings)
+        assert host.systemd.registrations == []
+
+    def test_more_than_five_removed_paths_name_the_first_five_and_count_the_rest(self) -> None:
+        spec, host = waiver_spec(), waiver_host()
+        paths = tuple(f"orchestrator/src/orchestrator/gone_{n}.py" for n in range(7))
+        host.removals = removal(host, *paths)
+
+        staleness_pass(spec, host)
+
+        (line,) = host.lines
+        assert all(path in line for path in paths[:5])
+        assert paths[5] not in line and "(+2 more)" in line
 
 
 class TestLeaseOverrunPage:
