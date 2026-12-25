@@ -53,7 +53,7 @@ async def own_delta_review_key(
     """``own-delta:<patch-id>`` of *branch*'s own work in *worktree*, or None.
 
     *run* is the ``(cmd, cwd, *, input_text) -> (rc, out, err)`` runner of
-    :func:`orchestrator.git_ops._run`; it pipes the diff into ``git patch-id``.
+    :func:`orchestrator.git_run.run_in_worktree_triple`; it pipes the diff into ``git patch-id``.
     """
     try:
         return await _key(run, worktree, ledger=ledger, branch=branch)

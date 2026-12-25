@@ -220,7 +220,8 @@ from orchestrator.fleet_heartbeat import (
     write_heartbeat,
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
-from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
+from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.grant_edits import scope_grants
 from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
 from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
@@ -10344,7 +10345,7 @@ class Harness:
         ):
             return queued_work_later_start.Proceed()
         verdict = await queued_work_later_start.ask_later_start(
-            task_id, git_ops=self.git_ops, run=_run, scheduler=self.scheduler, rows=self.event_store,
+            task_id, git_ops=self.git_ops, run=run_in_worktree_triple, scheduler=self.scheduler, rows=self.event_store,
         )
         if not isinstance(verdict, queued_work_later_start.Recut):
             return verdict
