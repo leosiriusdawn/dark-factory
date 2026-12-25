@@ -13,26 +13,41 @@ import pytest
 from _supervision import (
     SKIP_LOG_INTERVAL_SECS,
     CrashLoopPolicy,
+    Page,
     HttpOk,
     InstalledSockets,
     LivenessPolicy,
     PortAndActiveState,
     PortAndHttp,
     Probe,
+    Redeploy,
+    RemovalWaiver,
     Revive,
     ReviveCap,
+    StalenessOutcome,
+    StalenessPolicy,
+    StartProperty,
     StaticUnits,
     StormEscape,
     Streak,
+    TierDecision,
     TierSpec,
     UnitDecision,
     UnitOutcome,
     UnitState,
     liveness_pass,
+    staleness_pass,
 )
-from _systemd import Phase, ReviveOutcome
-from fake_watchdog_host import FakeHost, held_lease
-from shared.fleet_coordination import SUPERVISION_STATE, LeaseState, Tier
+from _systemd import Phase, Registration, ReviveOutcome
+from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
+from shared.fleet_coordination import (
+    FM_DEPLOY_CLOCK,
+    SUPERVISION_STATE,
+    WATCH_CLOSURE,
+    LeaseState,
+    Tier,
+    describe,
+)
 
 TIER = "fused-memory"
 FM_UNIT = "fused-memory.service"
@@ -515,6 +530,359 @@ class TestLivenessJournalRow15b:
         wedge(host)
 
         liveness_pass(spec, host)
+
+        assert len(host.called("read_state")) == 1
+        assert len(host.called("write_state")) == 1
+
+
+MIN_INTERVAL_SECS = 28800
+HEAD_START_SECS = 1800
+REDEPLOY_UNIT = "fm-staleness-redeploy.service"
+REDEPLOY_ARGV = ("/bin/bash", "-c", "restart-fused-memory.sh --drain && stamp")
+CLOCK_PATH = "/tmp/fm-deploy-clock.json"
+OVERRUN_SENTINEL = "fused-memory-lease-overrun"
+
+
+def staleness_spec() -> TierSpec:
+    return TierSpec(
+        name=TIER,
+        units=StaticUnits((FM_UNIT,)),
+        startup_grace_secs=120,
+        state_file=SUPERVISION_STATE[TIER],
+        lease_tier=Tier.FUSED_MEMORY,
+        liveness=None,
+        staleness=StalenessPolicy(
+            start_property=StartProperty.ACTIVE_ENTER,
+            watched_paths=WATCH_CLOSURE[Tier.FUSED_MEMORY],
+            clock=FM_DEPLOY_CLOCK,
+            min_interval_secs=MIN_INTERVAL_SECS,
+            head_start_secs=HEAD_START_SECS,
+            redeploy=Redeploy(REDEPLOY_UNIT, REDEPLOY_ARGV, {"FM_DEPLOY_CLOCK": CLOCK_PATH}),
+            removal_waiver=None,
+        ),
+    )
+
+
+def stale_host() -> FakeHost:
+    """fused-memory started an hour ago; the newest watched commit landed after it and is past its grace."""
+    host = FakeHost()
+    host.start_unit(FM_UNIT, ago_secs=3600)
+    host.commit_epoch = int(host.now()) - 2000
+    return host
+
+
+def active_enter(host: FakeHost) -> int:
+    return int(host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"].removeprefix("@"))
+
+
+def stale_tick(spec: TierSpec, host: FakeHost) -> TierDecision:
+    decision = staleness_pass(spec, host)
+    host.advance(TICK_SECS)
+    return decision
+
+
+class TestStalenessGatesRow16:
+    def test_a_stale_unit_is_delegated_once_with_the_clock_in_setenv(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.stale_units == (FM_UNIT,)
+        assert host.systemd.registrations == [
+            (REDEPLOY_UNIT, REDEPLOY_ARGV, {"FM_DEPLOY_CLOCK": CLOCK_PATH})
+        ]
+        assert host.called("newest_commit_epoch") == [(WATCH_CLOSURE[Tier.FUSED_MEMORY],)]
+
+    def test_inside_the_min_interval_nothing_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 100
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.MIN_INTERVAL
+        assert host.systemd.registrations == []
+
+    def test_inside_the_head_start_nothing_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS - 100
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.HEAD_START
+        assert host.systemd.registrations == []
+
+    def test_past_the_head_start_a_stale_unit_is_delegated(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS - HEAD_START_SECS
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.DELEGATED
+
+    def test_a_held_lease_defers_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(started_ts=host.now() - 30)
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.LEASED
+        assert host.systemd.registrations == []
+
+    def test_a_clock_stamped_mid_pass_is_caught_by_the_recheck(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = Answers(None, host.now())
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.RECHECK_HELD
+        assert decision.stale_units == (FM_UNIT,)
+        assert host.systemd.registrations == []
+
+    def test_a_lease_taken_mid_pass_is_caught_by_the_recheck(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = Answers(NO_LEASE, held_lease(started_ts=host.now()))
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.RECHECK_HELD
+        assert host.systemd.registrations == []
+
+    def test_a_disabled_unit_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.enabled.clear()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_a_unit_inside_startup_grace_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        stale_entry = host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"]
+        host.start_unit(FM_UNIT, ago_secs=30)
+        host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"] = stale_entry
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_no_commit_over_the_watched_paths_is_silent(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = None
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.NO_COMMIT
+        assert host.lines == []
+        assert host.systemd.registrations == []
+
+    def test_a_commit_inside_the_commit_grace_holds_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = int(host.now()) - HEAD_START_SECS + 1
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.HEAD_START
+        assert host.systemd.registrations == []
+
+    def test_an_unreadable_start_property_is_not_redeployed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        del host.systemd.props[FM_UNIT]["ActiveEnterTimestamp"]
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_a_unit_started_after_the_commit_is_fresh_and_silent(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.commit_epoch = active_enter(host) - 1
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.FRESH
+        assert host.lines == []
+        assert host.called("write_state") == []
+
+    def test_a_failed_registration_is_delegate_failed_with_one_line(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.registration = Registration.FAILED
+        host.systemd.registration_detail = "rc=1, failure=None: Failed to start transient unit"
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATE_FAILED
+        (line,) = host.lines
+        assert TIER in line and "Failed to start transient unit" in line
+
+    def test_a_redeploy_already_in_flight_reads_as_no_failure(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.systemd.registration = Registration.ALREADY_RUNNING
+        host.systemd.registration_detail = "Unit fm-staleness-redeploy.service already exists."
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        (line,) = host.lines
+        assert "already in flight" in line
+        assert "fail" not in line.lower()
+
+    def test_an_exception_is_an_error_with_one_line(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.raising["newest_commit_epoch"] = RuntimeError("git exploded")
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        (line,) = host.lines
+        assert TIER in line and "git exploded" in line
+        assert host.systemd.registrations == []
+
+    def test_a_spec_with_a_removal_waiver_is_refused(self) -> None:
+        base = staleness_spec()
+        assert base.staleness is not None
+        spec = dataclasses.replace(
+            base,
+            staleness=dataclasses.replace(
+                base.staleness, removal_waiver=RemovalWaiver(("orchestrator/src/",), 600)
+            ),
+        )
+        host = stale_host()
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        assert "RemovalWaiver" in decision.detail
+        assert host.mutating_calls == 0
+
+    def test_staleness_never_revives(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        for _ in range(5):
+            stale_tick(spec, host)
+
+        assert host.systemd.registrations
+        assert host.called("revive") == []
+
+
+class TestLeaseOverrunPage:
+    def overrun_host(self) -> FakeHost:
+        host = stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(
+            FM_UNIT, state=LeaseState.OVERRUN, started_ts=host.now() - 9000
+        )
+        return host
+
+    def test_an_overrun_lease_pages_once_and_records_it(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        holder = held_lease(FM_UNIT, state=LeaseState.OVERRUN, started_ts=host.now() - 9000)
+
+        decision = staleness_pass(spec, host)
+
+        (page,) = host.pages
+        assert page == Page(
+            sentinel=OVERRUN_SENTINEL,
+            severity="critical",
+            category="infra_issue",
+            agent_role="orchestrator-watchdog",
+            summary=page.summary,
+            detail=page.detail,
+        )
+        assert describe(holder.lease, now=host.now()) in page.detail
+        assert host.states[TIER].last_page[OVERRUN_SENTINEL] == host.now()
+        assert decision.kind is StalenessOutcome.LEASED
+        assert host.systemd.registrations == []
+
+    def test_ninety_one_minute_ticks_page_once_per_hour_and_never_delegate(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+
+        for _ in range(90):
+            stale_tick(spec, host)
+
+        assert [page.sentinel for page in host.pages] == [OVERRUN_SENTINEL] * 2
+        assert host.systemd.registrations == []
+
+    def test_the_page_is_filed_while_the_min_interval_still_holds(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        decisions = [stale_tick(spec, host) for _ in range(90)]
+
+        assert len(host.pages) == 2
+        assert {d.kind for d in decisions} == {StalenessOutcome.MIN_INTERVAL}
+        assert host.systemd.registrations == []
+
+    def test_a_failed_page_is_logged_and_retried_an_hour_later(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.page_fails = True
+
+        for _ in range(90):
+            stale_tick(spec, host)
+
+        assert len(host.pages) == 2
+        not_filed = [line for line in host.lines if OVERRUN_SENTINEL in line]
+        assert len(not_filed) == 2
+        assert all("not filed" in line.lower() for line in not_filed)
+
+    def test_a_live_lease_does_not_page(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(FM_UNIT, started_ts=host.now() - 60)
+
+        staleness_pass(spec, host)
+
+        assert host.pages == []
+
+
+class TestStalenessJournalRow15b:
+    def test_a_min_interval_hold_writes_at_most_one_line_per_skip_log_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        for _ in range(2 * SKIP_LOG_INTERVAL_SECS // TICK_SECS):
+            stale_tick(spec, host)
+
+        assert len(host.lines) == 2
+        assert all(TIER in line and str(MIN_INTERVAL_SECS) in line for line in host.lines)
+
+    def test_a_head_start_hold_writes_at_most_one_line_per_skip_log_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - MIN_INTERVAL_SECS
+
+        decisions = [stale_tick(spec, host) for _ in range(HEAD_START_SECS // TICK_SECS)]
+
+        assert {d.kind for d in decisions} == {StalenessOutcome.HEAD_START}
+        assert len(host.lines) == 1
+        assert TIER in host.lines[0] and str(HEAD_START_SECS) in host.lines[0]
+
+    def test_a_delegation_line_names_the_start_and_commit_epochs(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+
+        staleness_pass(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and FM_UNIT in line and REDEPLOY_UNIT in line
+        assert str(active_enter(host)) in line and str(host.commit_epoch) in line
+
+    def test_a_recheck_hold_line_names_the_clock_age_and_interval(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = Answers(None, host.now() - 5)
+
+        staleness_pass(spec, host)
+
+        (line,) = host.lines
+        assert TIER in line and "5s" in line and str(MIN_INTERVAL_SECS) in line
+
+    def test_a_lease_skip_writes_one_line_every_tick_naming_the_holder(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.FUSED_MEMORY] = held_lease(pid=919, started_ts=host.now())
+
+        for _ in range(3):
+            stale_tick(spec, host)
+
+        assert len(host.lines) == 3
+        assert all(TIER in line and "pid 919" in line for line in host.lines)
+
+    def test_the_state_is_read_once_and_written_once_when_changed(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+
+        staleness_pass(spec, host)
 
         assert len(host.called("read_state")) == 1
         assert len(host.called("write_state")) == 1
