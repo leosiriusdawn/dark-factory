@@ -6244,7 +6244,8 @@ The fused-memory tier is supervised by `scripts/_supervision.py`: one
 liveness pass and one staleness pass over a frozen `TierSpec` row, run on an
 injected host (`scripts/_watchdog_host.py::WatchdogHost` in production).
 The orchestrator fleet's liveness and staleness run on the same passes, as the
-`FLEET_TIER` row; the dashboard watchdog moves onto them in a later S24 task. The passes keep three invariants:
+`FLEET_TIER` row, and the dashboard watchdog runs on the liveness pass as
+`scripts/dashboard-watchdog.py::DASHBOARD_TIER`. The passes keep three invariants:
 
 - **I5 — liveness is not a deploy.** `liveness_pass` never reads or stamps a
   deploy clock and never registers a redeploy; `staleness_pass` never
@@ -6261,7 +6262,10 @@ The fail directions: a tier state file that is missing reads as empty
 silently; one that is corrupt or of another schema reads as empty with one
 WARNING naming its path; an unreadable clock counts as outside its window; a
 port probe that cannot run reads as up. Each fails toward not acting, except
-the clock, which fails toward letting the backstop run.
+the clock, which fails toward letting the backstop run. The dashboard's
+pre-engine state body (no `schema` key) is read as its open storm-escape
+episode, its revive epochs and its page epoch, and its streak is dropped; the
+file becomes schema 1 at the pass's first state change.
 
 **The journal rule.** Each actionable decision writes one line naming the
 tier, the unit, the gate and the values it compared, for example

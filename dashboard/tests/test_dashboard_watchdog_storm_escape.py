@@ -35,6 +35,8 @@ from collections.abc import Sequence
 import pytest
 from escalation.models import BORN_AT_L2_SEVERITIES
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 WATCHDOG_PATH = REPO_ROOT / "scripts" / "dashboard-watchdog.py"
 

@@ -354,17 +354,6 @@ _ALLOWED_RENAMERS = {
         'own docstring says the mechanism is copied \'(β does the same)\' — '
         'same shared artifact root, same mkstemp + os.replace, same candidacy. '
         'Migrate the two together or the copy-from-a-neighbour habit survives.',
-    ('scripts/dashboard-watchdog.py', 'save_state'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — the same constraint already '
-        'recorded above for fleet_files.atomic_write_text, so that '
-        'argument is not restated. This is a ``#!/usr/bin/env python3`` '
-        'systemd/cron oneshot; verified by reading its imports (contextlib, '
-        'json, os, subprocess, sys, tempfile, time, urllib) that it pulls in '
-        'nothing outside the stdlib, so a module-scope `from shared import '
-        'safe_io` would need an install or a sys.path graft it does not have. '
-        'This is NOT a blanket \'scripts/ cannot import shared\': '
-        'scripts/legibility/census.py does exactly that, via a '
-        '__file__-relative sys.path insert.',
     ('scripts/legibility/codebook.py', 'dump'):
         'Out of task 3223 enumerated scope; left alone deliberately. '
         'mkstemp(prefix=\'.codebook-\') + os.replace of a canonical '
@@ -382,8 +371,8 @@ _ALLOWED_RENAMERS = {
         'pre-replace seam, and the payload is decompressed bytes on disk '
         'rather than a str already in memory.',
     ('scripts/_watchdog_state.py', 'atomic_write_json'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — as dashboard-watchdog.save_state '
-        'above, and fleet_files.atomic_write_text before it. A flat '
+        'STDLIB-ONLY STANDALONE ENTRYPOINT — as fleet_files.atomic_write_text '
+        'above. A flat '
         'stdlib sibling that scripts/orchestrator-watchdog.py, a '
         '``#!/usr/bin/env python3`` systemd/cron oneshot, imports from its own '
         'directory; verified by reading both files\' imports that they are '
@@ -414,9 +403,9 @@ _ALLOWED_RENAMERS = {
     # folded into a merge resolution is an unreviewed change arriving on the
     # one path nobody diffs, which is the opposite of what this guard is for.
     ('scripts/render_systemd_unit.py', 'main'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — the class of dashboard-watchdog.'
-        'save_state and _watchdog_state.atomic_write_json above, and of '
-        'fleet_files.atomic_write_text before them, but under a HARDER '
+        'STDLIB-ONLY STANDALONE ENTRYPOINT — the class of '
+        '_watchdog_state.atomic_write_json and fleet_files.atomic_write_text '
+        'above, but under a HARDER '
         'constraint than any of them: setup-host.sh invokes it as bare '
         '``python3 <abs path>`` (never ``uv run``) while BOOTSTRAPPING the '
         'host, so at that moment there is no venv and no workspace install for '
@@ -467,7 +456,7 @@ _ALLOWED_RENAMERS = {
     # --- task 7045
     ('shared/src/shared/_pytest_inject/_df_defect_plugin.py', '_write_atomically'):
         'STDLIB-ONLY INJECTED PLUGIN — the class of fleet_files.atomic_write_text, '
-        'dashboard-watchdog.save_state and render_systemd_unit.main above, so '
+        '_watchdog_state.atomic_write_json and render_systemd_unit.main above, so '
         'that argument is not restated. verify loads this module into TARGET '
         'projects\' pytest runs via ``-p _df_defect_plugin``, merging only its '
         'own directory onto PYTHONPATH (orchestrator/src/orchestrator/'
