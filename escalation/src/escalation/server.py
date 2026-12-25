@@ -191,6 +191,7 @@ if TYPE_CHECKING:
         LaneMetadataWrite,
         QueuedBranch,
     )
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger(__name__)
 
@@ -1530,6 +1531,7 @@ def create_server(
     task_claimant_lookup: Callable[[str], Awaitable[str | None]] | None = None,
     merge_inflight_registry: Any = None,
     merge_hold: Callable[[str, QueuedBranch], Awaitable[IntakeHold | None]] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
     startup_sweep: bool = True,
     startup_sweep_now: datetime | None = None,
     store_identity: StoreIdentity | None = None,
@@ -1587,6 +1589,11 @@ def create_server(
     at intake (an ``orchestrator.merge_lane.IntakeHold``), or None.
     ``merge_request`` awaits it before the coalesce gate; when omitted, no
     submission takes a hold.
+
+    *task_priority* (default None; task 10118) is the orchestrator's
+    ``Harness._task_priority``: the tier lookup ``merge_request`` hands the
+    enqueue, so its merge_queued row records the task's ``tier`` and
+    ``pinned``.  When omitted, every submission records the unknown tier.
 
     *startup_sweep* (default True) — when True, runs
     ``sweep.run_startup_sweep(queue.queue_dir)`` at construction time, before
@@ -4861,6 +4868,7 @@ def create_server(
             classifier_git_ops=git_ops_for_scan,
             hold=intake_hold,
             pipeline_depth=pipeline_depth,
+            task_priority=task_priority,
         )
         held_payload: dict[str, list] = (
             dispatch.merge_hold.as_payload() if dispatch.merge_hold is not None

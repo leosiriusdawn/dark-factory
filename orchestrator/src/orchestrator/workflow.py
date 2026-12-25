@@ -10018,6 +10018,7 @@ class TaskWorkflow:
                 fut, tip=tip, evidence=evidence,
             ),
             update_task=self.scheduler.update_task,
+            task_priority=self._task_priority,
             pipeline_depth=self._merge_pipeline_depth,
         )
         if self.event_store:

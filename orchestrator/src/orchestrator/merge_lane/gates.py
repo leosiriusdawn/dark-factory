@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -803,9 +804,9 @@ class _GenerationChainContext:
     """Bundle passed from a worker into _finalize_advanced_merge for γ2 auto-chaining.
 
     Carries the worker's queue, the per-branch generation counter dict, the
-    configured maximum, and the worker's ``_maybe_auto_chain_generation`` so
+    configured maximum, the worker's ``_maybe_auto_chain_generation`` so
     _finalize_advanced_merge can delegate to it without a direct worker
-    reference.
+    reference, and the scheduler's tier lookup for the chained request.
 
     Defaulting to None in _finalize_advanced_merge preserves the function's
     behaviour for trains (_do_train_merge passes None, per PRD D9) and all
@@ -816,6 +817,8 @@ class _GenerationChainContext:
     counts: dict  # dict[str, int] — per-branch chain counter
     max_auto_generations: int
     maybe_auto_chain_generation: Callable[..., Awaitable[MergeOutcome | None]]
+    task_priority: TaskPriorityLookup | None = None
+    """The scheduler's tier lookup, recorded on the chained request's merge_queued row."""
 
 
 async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
@@ -1029,6 +1032,7 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
         counts=ctx.chain_ctx.counts,
         queue=ctx.chain_ctx.queue,
         max_auto_generations=ctx.chain_ctx.max_auto_generations,
+        task_priority=ctx.chain_ctx.task_priority,
     )
     if chained is None:
         return None

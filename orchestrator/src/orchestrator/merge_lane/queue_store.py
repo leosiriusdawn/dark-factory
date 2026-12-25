@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.landed_outbox import LandedRow
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -805,6 +806,7 @@ async def recover_pending_merges(
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
     pipeline_depth: Callable[[], int] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
@@ -859,6 +861,9 @@ async def recover_pending_merges(
     ``merge_lane/tip_relation.py``), injected by the caller.
     *pipeline_depth*, the merge worker's depth accessor, is forwarded to every
     enqueue for merge_queued's ``queue_depth`` (task 5622).
+    *task_priority* is the scheduler's tier lookup, forwarded to every
+    re-enqueue so each recovered request's merge_queued row carries its tier
+    (task 10118).
 
     Errors on individual records / branch groups are logged and skipped
     (fail-open) so one bad entry never aborts the whole recovery pass.
@@ -960,6 +965,7 @@ async def recover_pending_merges(
                 req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
                     queue, req, event_store, pipeline_depth=pipeline_depth,
+                    task_priority=task_priority,
                 )
                 recovered_requests.append(req)
                 recovered += 1
@@ -1015,6 +1021,7 @@ async def recover_pending_merges(
                     await enqueue_merge_request(
                         queue, winner_req, event_store,
                         registry=registry, pipeline_depth=pipeline_depth,
+                        task_priority=task_priority,
                     )
                 except BaseException:
                     # Slot-leak guard: release the freshly-claimed slot if the

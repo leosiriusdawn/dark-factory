@@ -829,6 +829,7 @@ async def dedupe_merge_request(
     classifier_git_ops: GitOps | None = None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> MergeDispatchResult:
     """De-dup gate for the merge_request MCP chokepoint.
 
@@ -922,9 +923,14 @@ async def dedupe_merge_request(
     *pipeline_depth* (keyword-only, default None; task 5622) is the merge
     worker's depth accessor, read for merge_queued's ``queue_depth`` only when
     the request is dispatched.
+
+    *task_priority* (keyword-only, default None; task 10118) is the
+    scheduler's tier lookup, read into merge_queued's ``tier``, ``base_tier``
+    and ``pinned`` only when the request is dispatched.
     """
     submission = _Submission(
         queue, req, event_store, registry, live_snapshot, hold, pipeline_depth,
+        task_priority,
     )
     decided = await _registry_fast_path(submission, git_ops, classifier_git_ops)
     if decided is None and git_ops is not None:
@@ -947,6 +953,8 @@ class _Submission:
     """Taken only when the submission is dispatched (:func:`_dispatch`)."""
     pipeline_depth: Callable[[], int] | None = None
     """Read for merge_queued's ``queue_depth`` only when the submission is dispatched."""
+    task_priority: TaskPriorityLookup | None = None
+    """Read for merge_queued's tier and pin only when the submission is dispatched."""
 
     @property
     def branch(self) -> str:
@@ -1372,6 +1380,7 @@ async def _dispatch(submission: _Submission) -> MergeDispatchResult:
         submission.queue, submission.req, submission.event_store,
         submission.registry, hold=submission.hold,
         pipeline_depth=submission.pipeline_depth,
+        task_priority=submission.task_priority,
     )
     return MergeDispatchResult(
         dispatched=True,

@@ -921,6 +921,7 @@ async def _maybe_auto_chain_generation(
     counts: dict[str, int],
     queue: asyncio.Queue,
     max_auto_generations: int,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> MergeOutcome | None:
     """Check whether a post-merge equivalence failure was caused by a tip advance,
     and if so, enqueue a gen-(n+1) MergeRequest for the delta (γ2).
@@ -1049,7 +1050,7 @@ async def _maybe_auto_chain_generation(
             )
 
     gen_next.result.add_done_callback(_cleanup_chain_counter)
-    await enqueue_merge_request(queue, gen_next, event_store)
+    await enqueue_merge_request(queue, gen_next, event_store, task_priority=task_priority)
     return MergeOutcome('superseded', superseded_by=gen_next.request_id, merge_sha=advanced_sha)
 
 
@@ -5639,6 +5640,7 @@ class SpeculativeMergeWorker:
         # Where the merger waits, before its look-ahead pop, for the chain
         # decision on the speculative item it just queued (task 7720).
         self._lookahead_hold = LookaheadHold()
+        self._task_priority = task_priority
         # The lane buffers, the redispatch park and the suffix-conflict state.
         # Every port re-reads the live worker attribute on each call.
         self._intake = MergeIntake(
@@ -16091,6 +16093,7 @@ class SpeculativeMergeWorker:
                 counts=self._generation_chain_counts,
                 max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
                 maybe_auto_chain_generation=_maybe_auto_chain_generation,
+                task_priority=self._task_priority,
             ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,

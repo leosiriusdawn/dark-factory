@@ -57,6 +57,7 @@ from orchestrator.merge_lane.types import (
     WaiterRecord,
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution
+from orchestrator.task_priority import TaskPriority
 
 pytestmark = pytest.mark.medium
 
@@ -1057,6 +1058,22 @@ async def test_the_mcp_door_forwards_the_provider_on_dispatch(
     assert result.dispatched is True
     [queued] = queued_rows(stored)
     assert queued['queue_depth'] == 12
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_door_records_the_tasks_tier_on_dispatch(
+    config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
+) -> None:
+    result = await dedupe_merge_request(
+        asyncio.Queue(), merge_request(config), stored, registry,
+        task_priority=lambda task_id: TaskPriority(tier='high', pinned=True, base_tier='low'),
+    )
+
+    assert result.dispatched is True
+    [queued] = queued_rows(stored)
+    assert queued['tier'] == 'high'
+    assert queued['base_tier'] == 'low'
+    assert queued['pinned'] is True
 
 
 # ---------------------------------------------------------------------------

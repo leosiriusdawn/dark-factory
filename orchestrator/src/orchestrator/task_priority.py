@@ -13,11 +13,16 @@ and every gate can import it.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from datetime import UTC, datetime
 from typing import Protocol
 
 from shared.task_priorities import DEFAULT_TIER, GATE_RANK, PINNED
+
+logger = logging.getLogger(__name__)
+
+_warned_lookup_failures: set[type[BaseException]] = set()
 
 _RANK_OF: dict[str, int] = {tier: rank for rank, tier in enumerate(GATE_RANK)}
 _HIGH_RANK = _RANK_OF['high']
@@ -57,6 +62,8 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
     the single guard that keeps a lookup from raising into its caller: a
     missing lookup, a raising one, or one answering anything but a
     ``TaskPriority`` all read as unknown, and so does a field of the wrong type.
+    A raising lookup also logs a warning with its traceback, once per
+    exception type.
     A ``PINNED`` tier with no well-typed order reads as order 0, and an order
     without the ``PINNED`` tier is dropped.
     """
@@ -64,7 +71,14 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
         return UNKNOWN_PRIORITY
     try:
         found = lookup(str(task_id))
-    except Exception:
+    except Exception as exc:
+        if type(exc) not in _warned_lookup_failures:
+            _warned_lookup_failures.add(type(exc))
+            logger.warning(
+                'task priority lookup %r raised %s for task %s; every task it fails '
+                'for reads as unknown tier (warned once per exception type)',
+                lookup, type(exc).__name__, task_id, exc_info=True,
+            )
         return UNKNOWN_PRIORITY
     if not isinstance(found, TaskPriority):
         return UNKNOWN_PRIORITY

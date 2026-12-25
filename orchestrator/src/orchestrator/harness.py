@@ -6706,6 +6706,7 @@ class Harness:
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
+            task_priority=self._task_priority,
             hold=hold,
             pipeline_depth=self._merge_pipeline_depth,
         )
@@ -14440,6 +14441,7 @@ class Harness:
             task_claimant_lookup=self._build_task_claimant_lookup(),
             merge_inflight_registry=self._merge_inflight_registry,
             merge_hold=self.prepare_merge_hold,
+            task_priority=self._task_priority,
             store_identity=StoreIdentity(  # type: ignore[possibly-unbound]
                 kind='project',
                 queue_dir=self._escalation_queue.queue_dir,
@@ -14869,6 +14871,7 @@ class Harness:
           double-enqueue).
         - Re-enqueues each surviving winner via ``enqueue_merge_request`` so a
           polling ``merge_request`` caller resolves once the merge finishes.
+          Each is queued at the tier the scheduler last wrote (task 10118).
 
         Passes ``registry=self._merge_inflight_registry`` — the SAME shared
         :class:`InFlightMergeRegistry` the live submit path uses — so a
@@ -14921,6 +14924,7 @@ class Harness:
             select_recovery_winner=select_recovery_winner,
             landed_lookup=MergeProvenance.lookup,
             pipeline_depth=self._merge_pipeline_depth,
+            task_priority=self._task_priority,
         )
         requests = report.get('requests', [])
         owner.adopt(requests, schedule=self._schedule_coro_threadsafe)
