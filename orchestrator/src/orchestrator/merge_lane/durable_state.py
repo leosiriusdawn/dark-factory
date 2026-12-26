@@ -161,8 +161,11 @@ def _outcome_from_wire(entry: object) -> _VerifyOutcome | None:
 
 
 def _stored_outcomes(row: object) -> list[_VerifyOutcome]:
+    """The stored window's well-formed outcomes; a window that is not a list holds none."""
     entries = row.get('outcomes') if isinstance(row, dict) else None
-    loaded = (_outcome_from_wire(entry) for entry in entries or ())
+    if not isinstance(entries, list):
+        return []
+    loaded = (_outcome_from_wire(entry) for entry in entries)
     return [outcome for outcome in loaded if outcome is not None]
 
 

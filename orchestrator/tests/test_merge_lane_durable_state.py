@@ -202,6 +202,22 @@ class TestProbeHistory:
 
         assert restarted.to_wire()['outcomes'] == [False, True]
 
+    @pytest.mark.parametrize('outcomes', [5, True], ids=['an-int', 'a-bool'])
+    def test_stored_outcomes_that_are_not_a_list_load_as_an_empty_window(
+        self, tmp_path: Path, outcomes: object,
+    ) -> None:
+        history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
+        history.record(False)
+        history.take_round()
+        sidecar = tmp_path / 'lane_state.json'
+        stored = json.loads(sidecar.read_text(encoding='utf-8'))
+        stored['probe_history']['value']['outcomes'] = outcomes
+        sidecar.write_text(json.dumps(stored), encoding='utf-8')
+
+        restarted = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
+
+        assert restarted.to_wire() == {'outcomes': [], 'fail_rate': None, 'probe_round': 1}
+
     def test_its_wire_shape(self, tmp_path: Path) -> None:
         history = LaneDurableState(tmp_path, now=_at(_T0)).probe_history(window=20)
         assert history.to_wire() == {'outcomes': [], 'fail_rate': None, 'probe_round': 0}
