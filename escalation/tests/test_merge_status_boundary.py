@@ -34,7 +34,6 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     WaiterRecord,
     dedupe_merge_request,
     enqueue_merge_request,
@@ -43,6 +42,7 @@ from orchestrator.merge_lane import (
 from orchestrator.merge_lane import worker as merge_worker
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 from orchestrator.merge_lane.queue_store import MergeQueueStore
+from shared.branch_names import QueuedBranch
 from shared.merge_state import (
     EPISTEMIC_STATES,
     LIVE_STATES,

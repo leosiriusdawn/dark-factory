@@ -64,12 +64,13 @@ from _verify_result_doubles import (
     real_verify_result,
 )
 from _wait_hygiene_scan import suppressed_result_wait_items
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.types import QueuedBranch, RemergeBase, RemergeReason
+from orchestrator.merge_lane.types import RemergeBase, RemergeReason
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,

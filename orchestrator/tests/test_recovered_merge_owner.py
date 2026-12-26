@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 from shared.merge_rejoin_record import RecordedVerifyFailure, RejoinKind, RejoinStamp
 
 from orchestrator.event_store import EventType
@@ -30,7 +31,6 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeBlockCategory,
     MergeOutcome,
-    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition

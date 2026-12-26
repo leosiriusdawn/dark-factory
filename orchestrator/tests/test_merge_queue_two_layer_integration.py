@@ -65,13 +65,13 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult, _run
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.intake_buffers import MergeIntake
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     NEEDS_REBASE_REASON_PREFIX,
     DecidedItem,

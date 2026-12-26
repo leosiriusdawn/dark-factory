@@ -42,9 +42,9 @@ from _merge_lane_fakes import (
     pinned_batch_size,
 )
 from _orch_helpers import make_placeholder_future, wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.merge_lane.landing_evidence import LandingEvidenceVerdict
-from orchestrator.merge_lane.types import QueuedBranch
 
 pytestmark = pytest.mark.medium
 

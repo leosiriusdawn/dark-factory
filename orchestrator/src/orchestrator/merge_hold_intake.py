@@ -26,11 +26,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
+from shared.branch_names import QueuedBranch
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.task_submit import looks_like_task_id
 
 from orchestrator.declared_files import declared_files
-from orchestrator.merge_lane import HeldElsewhere, MergeHold, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import HeldElsewhere, MergeHold, MergeRequest
 from orchestrator.recovered_merge_owner import ScheduleCoro
 
 if TYPE_CHECKING:

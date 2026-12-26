@@ -23,6 +23,7 @@ from _orch_helpers import (
     wait_responsive,
 )
 from escalation.models import BORN_AT_L2_SEVERITIES
+from shared.branch_names import QueuedBranch
 
 from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -47,7 +48,6 @@ from orchestrator.merge_lane.worker import (
     PRODUCTION_VERIFIER,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     SpeculativeMergeWorker,
     _maybe_schedule_shadow_compare,
 )

@@ -26,11 +26,12 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.types import MergeReadyPredicate, TrainCallbacks
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]

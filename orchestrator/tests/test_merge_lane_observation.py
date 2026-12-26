@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from _xdist_crash_fixtures import XDIST_Q_TRUNCATED_OUTPUT
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import (
     Check,
     CheckKind,
@@ -50,7 +51,6 @@ from orchestrator.merge_lane.types import (
     ChainTruncationReason,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, confirm_merge_verify_flake_suppressible

@@ -41,6 +41,7 @@ from _merge_lane_fakes import (
     pinned_batch_size,
 )
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
 from orchestrator.config import GitConfig
@@ -54,7 +55,6 @@ from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.observation import ChainBuild, write_merge_observation
 from orchestrator.merge_lane.scan_lane import ScanEnd, merge_scan_data
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,

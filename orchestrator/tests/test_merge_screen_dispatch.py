@@ -30,6 +30,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, git_env_with_ceiling
 from _screen_fixtures import lane_git_config
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeScreenConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -44,7 +45,7 @@ from orchestrator.merge_lane.screen import (
     ScreenDecision,
     ScreenSite,
 )
-from orchestrator.merge_lane.types import MergedOk, MergeOutcome, QueuedBranch
+from orchestrator.merge_lane.types import MergedOk, MergeOutcome
 from orchestrator.merge_lane.worker import (
     TRAIN_VERIFY_FAILED_REASON_PREFIX,
     GroupMergeRequest,

@@ -28,6 +28,7 @@ from _merge_tool_calls import (
     call_merge_request,
     call_merge_status,
 )
+from shared.branch_names import QueuedBranch
 from shared.merge_state import EPISTEMIC_STATES, MergeReason
 from shared.task_read import TaskFound
 
@@ -2289,7 +2290,6 @@ class TestBoundaryTableMcpSurface:
         """
         from orchestrator.merge_lane.worker import (
             MergeRequest,
-            QueuedBranch,
         )
 
         queued_spy: list[int] = []
@@ -3684,7 +3684,6 @@ class TestDecidedRequestSurfacesAgree:
         from orchestrator.merge_lane import (
             MergeOutcome,
             MergeRequest,
-            QueuedBranch,
             enqueue_merge_request,
         )
 

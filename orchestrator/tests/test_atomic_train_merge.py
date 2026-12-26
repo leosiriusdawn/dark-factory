@@ -33,12 +33,12 @@ from _free_space_fakes import ScriptedFreeSpace
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
+from shared.branch_names import QueuedBranch
 from shared.task_statuses import TaskStatus
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_lane.worker import (
     ABANDONED_REASON_PREFIX,

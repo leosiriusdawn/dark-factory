@@ -43,6 +43,7 @@ from _gate_fixtures import TEST_DEPLOYED_SHA
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeClock, lane_scene_config
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore
@@ -53,7 +54,6 @@ from orchestrator.merge_lane.types import (
     InflightStatus,
     LandingCandidate,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     RecoveryEvidence,
 )

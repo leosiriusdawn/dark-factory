@@ -47,6 +47,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import VerifyTasks, inflight_entry, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from shared.branch_names import QueuedBranch
 from test_merge_queue_two_layer_integration import _make_merged_item
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -65,7 +66,6 @@ from orchestrator.merge_lane.worker import (
     ItemLifecycleState,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
     SpeculativeItem,
     SpeculativeMergeWorker,

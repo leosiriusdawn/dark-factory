@@ -29,6 +29,7 @@ from _merge_lane_fakes import (
 from _orch_helpers import wait_responsive
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, GitOps
@@ -38,7 +39,6 @@ from orchestrator.merge_lane import (
     MergeCancelRefusal,
     MergeRequest,
     OperatorMergeCancel,
-    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore

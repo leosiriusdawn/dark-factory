@@ -312,6 +312,7 @@ from _merge_lane_fakes import (
     make_lane,
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, make_placeholder_future, wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
@@ -326,7 +327,6 @@ from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
 from orchestrator.quarantine_provenance import NOT_RELOCATED

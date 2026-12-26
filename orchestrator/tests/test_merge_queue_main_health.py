@@ -17,6 +17,7 @@ import pytest
 from _main_probe_doubles import MainProbeHarness
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -28,7 +29,6 @@ from orchestrator.merge_lane.main_health_probe import (
     _main_health_fingerprint,
 )
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.verify import _PROBE_CACHE, VerifyResult

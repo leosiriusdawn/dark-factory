@@ -30,6 +30,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -42,7 +43,6 @@ from orchestrator.merge_lane.worker import (
     InflightEntry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
     SpeculativeMergeWorker,
 )

@@ -31,6 +31,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.speculation_controller import (
@@ -39,7 +40,7 @@ from orchestrator.merge_lane.speculation_controller import (
     SpeculationController,
     fresh_dequeue_offer,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 
 # ---------------------------------------------------------------------------
 # Helpers (per-file duplication convention — see test_merge_request_ledger.py)

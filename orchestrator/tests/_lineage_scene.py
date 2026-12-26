@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from _merge_lane_fakes import VerifyTask, VerifyTasks
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, FailingChecks, NoEvidence, ScanBlocker, VerdictFacts
 
 from orchestrator.config import OrchestratorConfig
@@ -33,7 +34,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
 )
 

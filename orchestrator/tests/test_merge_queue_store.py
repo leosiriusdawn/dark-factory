@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 from test_verify_merge_flake_suppression import _module_config
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
@@ -48,7 +49,6 @@ from orchestrator.merge_lane.tip_relation import select_recovery_winner
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeRoute,
-    QueuedBranch,
     TerminalOutcomeRecord,
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict

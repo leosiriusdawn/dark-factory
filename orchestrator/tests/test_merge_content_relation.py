@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -41,7 +42,7 @@ from orchestrator.merge_lane.landing_evidence import (
     classify_containment,
     range_patch_ids,
 )
-from orchestrator.merge_lane.types import MergeContent, QueuedBranch
+from orchestrator.merge_lane.types import MergeContent
 
 pytestmark = pytest.mark.medium
 

@@ -52,13 +52,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import (
     RELOADABLE_FIELDS,
     OrchestratorConfig,
     SpeculationProbeConfig,
 )
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,

@@ -58,6 +58,7 @@ from _verify_result_doubles import fake_verify_result, real_verify_result
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared import project_layout
+from shared.branch_names import QueuedBranch
 from shared.project_layout import verify_logs_dir
 
 from orchestrator.artifacts import TaskArtifacts
@@ -89,7 +90,6 @@ from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance
 from orchestrator.merge_lane.types import (
     DiskGuardOutcome,
-    QueuedBranch,
     RemergeBase,
     RemergeReason,
 )

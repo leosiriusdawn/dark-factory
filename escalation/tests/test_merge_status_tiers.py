@@ -40,13 +40,13 @@ from orchestrator.merge_lane import (
     MergeOutcome,
     MergeRequest,
     OperatorMergeCancel,
-    QueuedBranch,
     WaiterRecord,
     enqueue_merge_request,
 )
 from orchestrator.merge_lane.queue_store import (
     MergeQueueStore,
 )
+from shared.branch_names import QueuedBranch
 from shared.merge_state import CANCEL_STATES, OUTCOME_STATES, MergeReason, MergeState
 
 from escalation import git_authority

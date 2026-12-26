@@ -23,6 +23,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
 from escalation.models import Escalation
+from shared.branch_names import QueuedBranch
 from shared.merge_rejoin_record import MAX_REJOINS_BETWEEN_LANDINGS, RejoinKind, RejoinStamp
 from shared.task_statuses import TaskStatus
 
@@ -38,7 +39,6 @@ from orchestrator.merge_lane import (
     MergeBlockCategory,
     MergeOutcome,
     MergeRoute,
-    QueuedBranch,
     is_merge_worker_shutdown,
 )
 from orchestrator.merge_rejoin import (

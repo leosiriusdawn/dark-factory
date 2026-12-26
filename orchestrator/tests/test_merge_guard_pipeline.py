@@ -45,6 +45,7 @@ from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_work
 from _merge_lane_fakes import lane_scene_config, remerge_on_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _resolution_merges import resolution_merge
+from shared.branch_names import QueuedBranch
 from shared.task_read import TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.artifacts import TaskArtifacts
@@ -53,7 +54,6 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeResult, _run
 from orchestrator.merge_lane.gates import DropGuardResult
 from orchestrator.merge_lane.intake_buffers import MergeIntake
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     Decided,

@@ -26,12 +26,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from shared.branch_names import QueuedBranch
 
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.task_priority import TaskPriority
 
 # ---------------------------------------------------------------------------

@@ -29,10 +29,11 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker

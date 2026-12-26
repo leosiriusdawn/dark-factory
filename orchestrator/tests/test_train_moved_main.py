@@ -35,6 +35,7 @@ from _moved_main_scene import (
     shared_lines_at,
 )
 from _recording_event_store import _RecordingEventStore
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -43,7 +44,6 @@ from orchestrator.merge_lane import (
     GroupMergeRequest,
     MergeLane,
     MergeOutcome,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 

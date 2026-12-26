@@ -57,10 +57,11 @@ from unittest.mock import MagicMock
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_timing
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeRequest
 
 pytestmark = pytest.mark.medium
 

@@ -35,6 +35,7 @@ from _orch_helpers import (
     wait_responsive,
 )
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -42,7 +43,6 @@ from orchestrator.merge_lane import (
     GroupMergeRequest,
     MergeLane,
     MergeRequest,
-    QueuedBranch,
     is_merge_worker_shutdown,
 )
 from orchestrator.merge_lane.halt import AdmissionHalt

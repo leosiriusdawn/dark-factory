@@ -33,6 +33,7 @@ from _git_fixtures import seed_repo
 from _leaked_task_shapes import survives_one_cancel, swallows_generator_exit
 from _merge_lane_fakes import FakeVerifier, LaneRun, VerifyScript, lane_scene_config, make_lane
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from test_dry_run_unblock import _init_git_repo, _make_agent_result, _RecordingScheduler
 from test_merge_queue_main_health import (
     COMPILE_ERROR_RESULT,
@@ -60,7 +61,6 @@ from orchestrator.merge_lane.worker import (
     PRODUCTION_VERIFIER,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult

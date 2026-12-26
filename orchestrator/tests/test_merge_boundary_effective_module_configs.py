@@ -49,6 +49,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _verify_cache_fixtures import TEST_CODE
+from shared.branch_names import QueuedBranch
 from test_merge_queue_main_health import _make_config, _make_git_ops, _make_req
 from test_merge_queue_store import NINE_PREFIXES
 from test_verify_merge_flake_suppression import (
@@ -68,7 +69,6 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore, reconstruct_merge_request
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.registry import Registry

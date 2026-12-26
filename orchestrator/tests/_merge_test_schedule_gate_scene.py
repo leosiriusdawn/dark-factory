@@ -25,6 +25,7 @@ from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript
 from _merge_test_schedule_fit import model_fit
 from _scene_git import commit, git
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 from shared.run_events import EventType
 
 from orchestrator import verify_runner
@@ -33,7 +34,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_test_schedule.model import Mode, RunReason
 from orchestrator.merge_test_schedule.plan import enumerate_test_files, excluded_from_bits
 from orchestrator.merge_test_schedule.record import (

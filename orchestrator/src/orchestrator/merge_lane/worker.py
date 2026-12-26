@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from escalation.models import Escalation
 from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
-from shared.branch_names import queued_branch_ref_candidates
+from shared.branch_names import QueuedBranch, queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_evidence import Evidence
 
@@ -325,7 +325,6 @@ from orchestrator.merge_lane.types import (
     OutcomeKind,
     ParkedDispatch,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     RelaneOutcome,
     RemergeBase,

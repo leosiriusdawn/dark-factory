@@ -9,9 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from shared.branch_names import resolve_queued_ref
-
-from orchestrator.merge_lane.types import QueuedBranch
+from shared.branch_names import QueuedBranch, resolve_queued_ref
 
 __all__ = ['BranchShaReader', 'ResolvedQueuedBranch', 'resolve_queued_branch']
 

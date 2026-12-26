@@ -30,6 +30,7 @@ import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _merge_queue_harness import drive_verify_and_advance
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -44,7 +45,7 @@ from orchestrator.merge_lane.main_health_probe import (
     classify_main_health_red,
 )
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-from orchestrator.merge_lane.types import OutcomeKind, QueuedBranch
+from orchestrator.merge_lane.types import OutcomeKind
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,

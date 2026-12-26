@@ -22,6 +22,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from escalation.categories import EscalationCategory
+from shared.branch_names import QueuedBranch
 
 from orchestrator import verify_runner
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -34,7 +35,7 @@ from orchestrator.merge_lane.outcome_facts import (
     ConflictEvidence,
     MergeBlockCategory,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_verify_facts import BaseRelation
 
 pytestmark = pytest.mark.medium

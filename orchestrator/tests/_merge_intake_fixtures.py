@@ -13,13 +13,15 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from shared.branch_names import QueuedBranch
+
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import IntakeLifecycle, MergeIntake
-from orchestrator.merge_lane.types import ItemLifecycleState, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import ItemLifecycleState, MergeRequest
 
 __all__ = ['INTAKE_GIT', 'RecordingLifecycle', 'build_intake', 'fresh_request', 'settled']
 

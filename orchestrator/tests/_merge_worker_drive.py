@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Literal
 
 from _orch_helpers import STOP_WORKER_JOIN_TIMEOUT, make_placeholder_future
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,

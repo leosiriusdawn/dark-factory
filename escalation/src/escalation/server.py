@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers, get_http_request
 from pydantic import Field
-from shared.branch_names import bare_queued_branch_id
+from shared.branch_names import QueuedBranch, bare_queued_branch_id
 from shared.escalation_project_scope import escalation_project_for
 from shared.eval_lane import eval_lane_provenance
 
@@ -189,7 +189,6 @@ if TYPE_CHECKING:
     from orchestrator.merge_lane.types import (
         IntakeHold,
         LaneMetadataWrite,
-        QueuedBranch,
     )
     from orchestrator.task_priority import TaskPriorityLookup
 
@@ -4476,7 +4475,6 @@ def create_server(
             MergeOutcome,
             MergeRequest,
             MergeRoute,
-            QueuedBranch,
             WaiterRecord,
             dedupe_merge_request,
             patch_content_contained,

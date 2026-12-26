@@ -32,10 +32,11 @@ from pathlib import Path
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_entry, lane_scene_config, make_lane
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import DecidedItem, MergeOutcome, QueuedBranch, RealMergeItem
+from orchestrator.merge_lane.types import DecidedItem, MergeOutcome, RealMergeItem
 from orchestrator.merge_lane.worker import MergeRequest
 
 pytestmark = pytest.mark.medium

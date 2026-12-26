@@ -28,11 +28,12 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from shared.testing_fake_clock import FakeClock
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.merge_lane.halt import HaltKind, HaltState, OperatorHalt
 
 pytestmark = pytest.mark.medium

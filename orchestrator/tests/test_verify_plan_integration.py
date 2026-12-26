@@ -80,6 +80,7 @@ import pytest
 # test failure instead.
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, VerifyScript
+from shared.branch_names import QueuedBranch
 from test_dry_run_unblock import _make_agent_result, _RecordingScheduler
 from test_verify_plan import (
     DATA_MODULE_DIFF as _SRC_DATA_MODULE_DIFF,
@@ -99,7 +100,7 @@ from orchestrator.git_ops import PROTECTED_PREFIXES, GitOps, WorktreeKind
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
-from orchestrator.merge_lane.worker import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.worker import MergeRequest
 from orchestrator.unblock_types import BlockClass, BlockRecord
 from orchestrator.verify import (
     CheckRun,
