@@ -25,6 +25,7 @@ from orchestrator.merge_verify_facts import (
     ChainMembers,
     ChainTruncation,
     ChainTruncationReason,
+    ChainTruncationViolation,
     MergeVerifyDispatchFacts,
     RemergeReason,
     RunnerReason,
@@ -244,6 +245,35 @@ class TestChainTruncationOnTheRow:
         assert facts.truncation == _CONFLICT_AT_B3
         fields = facts.event_fields()
         assert (fields['chain_truncated_reason'], fields['chain_truncated_at']) == ('conflict', 'b3')
+
+
+class TestChainTruncationInvariants:
+    def test_of_nothing_is_no_truncation(self) -> None:
+        assert ChainTruncation.of(None, None) is None
+
+    def test_of_a_reason_and_a_task_is_that_truncation(self) -> None:
+        assert ChainTruncation.of('conflict', 'b3') == _CONFLICT_AT_B3
+
+    @pytest.mark.parametrize(
+        ('reason', 'at'), [('conflict', None), (None, 'b3')], ids=['no_task', 'no_reason'],
+    )
+    def test_a_half_recorded_truncation_is_refused(
+        self, reason: ChainTruncationReason | None, at: str | None,
+    ) -> None:
+        with pytest.raises(ChainTruncationViolation) as raised:
+            ChainTruncation.of(reason, at)
+        assert isinstance(raised.value, ValueError)
+        message = str(raised.value)
+        assert 'truncated_together' in message
+        assert f'reason={reason}' in message and f'at={at}' in message
+
+    def test_an_unknown_reason_is_refused_by_name(self) -> None:
+        with pytest.raises(ChainTruncationViolation, match='gremlins'):
+            dataclasses.replace(_CONFLICT_AT_B3, reason='gremlins')
+
+    def test_an_empty_task_id_is_refused(self) -> None:
+        with pytest.raises(ChainTruncationViolation, match='at_task_id'):
+            ChainTruncation(reason='conflict', at_task_id='')
 
 
 class TestClosedVocabulary:
