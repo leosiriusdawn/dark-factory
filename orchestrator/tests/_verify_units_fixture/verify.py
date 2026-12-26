@@ -2,8 +2,10 @@
 
 Without $DF_VERIFY_UNITS it runs the workspace's tests with ``cargo nextest run`` and exits with its
 status. In a test-unit cache session (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4 The
-calls) it makes the calls a project makes: it builds the tests, lists them, tells ``open`` the pass,
-runs each test as nextest would start it under ``$DF_VERIFY_UNITS run``, and always calls ``close``.
+calls) it makes the calls a project makes: it asks ``begin`` which programs to build and writes its
+answer on stderr, builds the tests, lists them, tells ``open`` the pass, runs each test as nextest
+would start it under ``$DF_VERIFY_UNITS run``, and always calls ``close``. Its one ``cargo build``
+builds every program together whatever begin answered, which A8.4 allows: open counts each as built.
 
 It uses the standard library only, as a project's own verify would: it knows the calls, not the
 cache's code.
@@ -23,8 +25,12 @@ POLICY = CHECKOUT / 'policy.toml'
 BUILD_PASS = 'debug'
 #: The nextest filter every verify runs: none, so every test.
 STANDING_FILTER: tuple[str, ...] = ()
-#: How long open may take before every unit just runs: units/open_pass.py::CALL_DEADLINE_SECONDS.
-OPEN_DEADLINE_SECONDS = 120
+#: How long begin or open may take before every unit just runs: units/open_pass.py::CALL_DEADLINE_SECONDS.
+CALL_DEADLINE_SECONDS = 120
+#: What this verify writes on stderr before begin's answer.
+BEGIN_ANSWERED = 'verify.py: begin answered '
+#: What decides how a test is started apart from the test: this file, which starts every test.
+LAUNCH = {'files': ['verify.py'], 'facts': {}}
 
 
 def main() -> int:
@@ -38,6 +44,9 @@ def main() -> int:
 
 
 def _verify_in_session(client: str) -> int:
+    answer = _call(client, 'begin', _begin_document())
+    if answer is not None:
+        print(f'{BEGIN_ANSWERED}{answer.strip()}', file=sys.stderr)
     built = subprocess.run(['cargo', 'build', '--tests', '--locked'], cwd=CHECKOUT)
     if built.returncode != 0:
         return built.returncode
@@ -49,46 +58,83 @@ def _verify_in_session(client: str) -> int:
         sys.stderr.write(listed.stderr)
         return listed.returncode
     suites = json.loads(listed.stdout)['rust-suites'].values()
-    _open(client, _programs_document(suites))
+    _call(client, 'open', _programs_document(suites))
     failed = [unit for suite in suites for unit in _matching_tests(suite) if not _ran(client, suite, unit)]
     for test in failed:
         print(f'verify.py: {test} failed', file=sys.stderr)
     return 1 if failed else 0
 
 
+def _begin_document() -> dict:
+    """The pass's programs before its build: each test target of the workspace, by the binary id
+    nextest will give it."""
+    metadata = json.loads(subprocess.run(
+        ['cargo', 'metadata', '--locked', '--no-deps', '--format-version', '1'],
+        cwd=CHECKOUT, capture_output=True, text=True, check=True,
+    ).stdout)
+    facts, selection = _facts(), _selection()
+    return _document([
+        {'program': f'{binary_id}@{BUILD_PASS}', 'selection': selection, 'facts': facts}
+        for binary_id in _binary_ids(metadata)
+    ])
+
+
+def _binary_ids(metadata) -> list[str]:
+    """nextest's binary id of each test target of the fixture's kinds: a library's is its package's
+    name, an integration test's ``<package>::<target>``."""
+    ids: list[str] = []
+    for package in metadata['packages']:
+        for target in package['targets']:
+            if 'lib' in target['kind'] and target['test']:
+                ids.append(package['name'])
+            elif target['kind'] == ['test']:
+                ids.append(f'{package["name"]}::{target["name"]}')
+    return ids
+
+
 def _programs_document(suites) -> dict:
-    facts = {'rustc': _rustc_version(), 'packages': 'workspace'}
-    selection = hashlib.sha256(json.dumps(list(STANDING_FILTER)).encode()).hexdigest()
-    return {
-        'schema': 'df.verify-programs/1', 'class': 'rust',
-        'launch': {'files': ['verify.py'], 'facts': {}},
-        'programs': [
-            {
-                'program': _program(suite), 'selection': selection, 'facts': facts,
-                'path': suite['binary-path'], 'tests': _matching_tests(suite),
-                'inputs': [*_dep_info_sources(Path(suite['binary-path'])), 'Cargo.toml', 'Cargo.lock'],
-                'input_dirs': [_in_checkout(Path(suite['cwd']))], 'input_env': {},
-            }
-            for suite in suites
-        ],
-    }
+    facts, selection = _facts(), _selection()
+    return _document([
+        {
+            'program': _program(suite), 'selection': selection, 'facts': facts,
+            'path': suite['binary-path'], 'tests': _matching_tests(suite),
+            'inputs': [*_dep_info_sources(Path(suite['binary-path'])), 'Cargo.toml', 'Cargo.lock'],
+            'input_dirs': [_in_checkout(Path(suite['cwd']))], 'input_env': {},
+        }
+        for suite in suites
+    ])
 
 
-def _open(client: str, document: dict) -> None:
-    """Tells open the pass; a failed or late open leaves every unit to run."""
+def _document(programs: list[dict]) -> dict:
+    return {'schema': 'df.verify-programs/1', 'class': 'rust', 'launch': LAUNCH, 'programs': programs}
+
+
+def _facts() -> dict:
+    return {'rustc': _rustc_version(), 'packages': 'workspace'}
+
+
+def _selection() -> str:
+    return hashlib.sha256(json.dumps(list(STANDING_FILTER)).encode()).hexdigest()
+
+
+def _call(client: str, call: str, document: dict) -> str | None:
+    """Tells *call* (begin or open) the pass and returns its answer; a failed or late call answers
+    None, and then every program is built and every unit runs."""
     with tempfile.NamedTemporaryFile('w', suffix='.json', prefix='programs-') as programs:
         json.dump(document, programs)
         programs.flush()
         try:
-            opened = subprocess.run(
-                [client, 'open', '--programs', programs.name, '--policy', str(POLICY)],
-                cwd=CHECKOUT, capture_output=True, text=True, timeout=OPEN_DEADLINE_SECONDS,
+            called = subprocess.run(
+                [client, call, '--programs', programs.name, '--policy', str(POLICY)],
+                cwd=CHECKOUT, capture_output=True, text=True, timeout=CALL_DEADLINE_SECONDS,
             )
         except subprocess.TimeoutExpired:
-            print('verify.py: open was late; every unit runs', file=sys.stderr)
-            return
-    if opened.returncode != 0:
-        print(f'verify.py: open failed; every unit runs: {opened.stderr}', file=sys.stderr)
+            print(f'verify.py: {call} was late; every unit runs', file=sys.stderr)
+            return None
+    if called.returncode != 0:
+        print(f'verify.py: {call} failed; every unit runs: {called.stderr}', file=sys.stderr)
+        return None
+    return called.stdout
 
 
 def _ran(client: str, suite, test: str) -> bool:

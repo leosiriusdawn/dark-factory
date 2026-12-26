@@ -739,6 +739,37 @@ class TestProgram:
         assert answer.answer != _answer(K.PROGRAM, program, roots)
         assert _answer(K.PROGRAM, tmp_path / 'missing', roots) != answer.answer
 
+    def test_a_program_answers_as_program_answer_of_its_content_identity(self, tmp_path: Path) -> None:
+        program = tmp_path / 'app'
+        shutil.copyfile(_a_real_program(), program)
+
+        answer = _answer(K.PROGRAM, program, _roots(tmp_path))
+
+        assert answer == observations.program_answer(content_identity.content_identity(program).digest)
+        assert answer != observations.program_answer('another-identity')
+
+
+class TestAnswersAsStored:
+    def test_an_observation_answers_as_stored_until_what_it_read_changes(self, tmp_path: Path) -> None:
+        data = _file(tmp_path / 'data.json', b'{"span": 3}\n')
+        roots = _roots(tmp_path)
+        asker = observations.Asker(object_format='sha1')
+        stored = Observation(K.FILE, 'data.json', _answer(K.FILE, data, roots))
+
+        def ask(kind: ObservationKind, path: str) -> observations.Asked | observations.NotAskable:
+            return asker.ask(kind, roots.asked(path), roots)
+
+        assert observations.answers_as_stored(stored, ask)
+        data.write_bytes(b'{"span": 4}\n')
+        assert not observations.answers_as_stored(stored, ask)
+
+    def test_a_question_with_no_answer_does_not_answer_as_stored(self) -> None:
+        stored = Observation(K.BYTECODE, 'x.pyc', 'any')
+
+        assert not observations.answers_as_stored(
+            stored, lambda _kind, _path: observations.NotAskable(NotRecordedReason.NO_BYTECODE_SOURCE, 'gone'),
+        )
+
 
 class TestTree:
     def test_a_tree_answers_every_entry_beneath_it_by_relative_name_and_type_sorted(self, tmp_path: Path) -> None:
