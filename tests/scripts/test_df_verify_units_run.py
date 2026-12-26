@@ -670,6 +670,19 @@ class TestAHeldReplay:
         assert entered.command_matched is None
 
 
+#: Linux's CLOCK_REALTIME_COARSE, which Python's time module does not name.
+_CLOCK_REALTIME_COARSE = 5
+
+
+def _until_the_coarse_clock_passes_the_change_of(path: Path) -> None:
+    """Returns once CLOCK_REALTIME_COARSE, the clock a unit's start is taken from, is past *path*'s
+    st_ctime_ns: a unit started from now on starts after *path* last changed, so a shared observation
+    of it holds."""
+    changed = os.stat(path).st_ctime_ns
+    while time.clock_gettime_ns(_CLOCK_REALTIME_COARSE) <= changed:
+        os.sched_yield()
+
+
 def _with_recording(session: Mapping[str, str], replayable: Replayable) -> None:
     cited = docs.CitedRun(docs.Citation(1, 1), replayable.recorded)
     recordings = Path(docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings)
@@ -816,7 +829,7 @@ class TestSessionsOnOnePrivateStore:
     def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(self, scene: Scene) -> None:
         unit = 'scripts/shared.sh'
         (scene.checkout / 'untracked.txt').write_text('before\n')
-        time.sleep(0.05)
+        _until_the_coarse_clock_passes_the_change_of(scene.checkout / 'untracked.txt')
         arguments = _run_arguments(unit, 'sh', '-c', 'cat data.txt untracked.txt > /dev/null')
         first = scene.session()
         assert scene.call(arguments, first).returncode == 0
