@@ -76,7 +76,7 @@ from dashboard.data.deferral_summary import (
     HoldState,
     carrier_ids,
     deferral_row_fields,
-    escalation_ids,
+    escalation_holds,
     escalation_states,
     read_liveness,
     session_holders,
@@ -265,14 +265,32 @@ class TestEscalationHolds:
                 escalation_id='esc-9-9', deferred_at=NOW, stamped_at=NOW,
             ))},
         }
-        assert escalation_ids([*rows.values(), stray]) == frozenset({
+        assert escalation_holds([*rows.values(), stray]).keys() == {
             ESCALATION_PENDING, ESCALATION_RULED, ESCALATION_MISSING, ESCALATION_UNREAD,
-        })
+        }
+
+    def test_two_holds_on_one_escalation_name_the_later_stamp(self):
+        earlier, later = NOW - timedelta(hours=2), NOW - timedelta(hours=1)
+        held = [
+            {
+                'id': STRAY_HELD + offset,
+                'status': TaskStatus.DEFERRED.value,
+                'metadata': {'deferral': record_to_json(UntilEscalationDeferral(
+                    escalation_id='esc-9-9', deferred_at=stamped_at, stamped_at=stamped_at,
+                ))},
+            }
+            for offset, stamped_at in ((3, later), (4, earlier))
+        ]
+
+        assert escalation_holds(held) == {'esc-9-9': later}
 
     def test_a_complete_lookup_reads_found_ids_and_calls_the_rest_missing(self):
-        lookup = StatusLookup(found={'esc-1-1': 'pending', 'esc-1-2': 'dismissed'}, complete=True)
+        lookup = StatusLookup(
+            found={'esc-1-1': 'pending', 'esc-1-2': 'dismissed'}, complete=True, as_of=NOW,
+        )
+        holds = dict.fromkeys(('esc-1-1', 'esc-1-2', 'esc-1-3'), NOW - timedelta(days=1))
 
-        states = escalation_states(frozenset({'esc-1-1', 'esc-1-2', 'esc-1-3'}), lookup)
+        states = escalation_states(holds, lookup)
 
         assert states == {
             'esc-1-1': EscalationState.PENDING,
@@ -280,15 +298,42 @@ class TestEscalationHolds:
             'esc-1-3': EscalationState.NOT_FOUND,
         }
 
-    def test_an_incomplete_lookup_never_calls_an_absent_id_missing(self):
-        lookup = StatusLookup(found={'esc-1-1': 'resolved'}, complete=False)
+    @pytest.mark.parametrize(
+        ('stamped_after_walk', 'expected'),
+        [
+            (timedelta(seconds=1), None),
+            (timedelta(0), EscalationState.NOT_FOUND),
+            (-timedelta(seconds=1), EscalationState.NOT_FOUND),
+        ],
+        ids=['walk-predates-hold', 'walk-at-hold', 'walk-after-hold'],
+    )
+    @pytest.mark.defect('review:6579:ca6d773f8d6d')
+    def test_a_complete_walk_proves_absence_only_from_the_holds_stamp_on(
+        self, stamped_after_walk, expected
+    ):
+        lookup = StatusLookup(found={}, complete=True, as_of=NOW)
 
-        states = escalation_states(frozenset({'esc-1-1', 'esc-1-3'}), lookup)
+        states = escalation_states({'esc-1-3': NOW + stamped_after_walk}, lookup)
+
+        assert states == {'esc-1-3': expected}
+
+    def test_a_found_id_reads_its_status_whatever_the_walks_age(self):
+        lookup = StatusLookup(found={'esc-1-1': 'resolved'}, complete=True, as_of=NOW)
+
+        states = escalation_states({'esc-1-1': NOW + timedelta(days=1)}, lookup)
+
+        assert states == {'esc-1-1': EscalationState.RULED}
+
+    def test_an_incomplete_lookup_never_calls_an_absent_id_missing(self):
+        lookup = StatusLookup(found={'esc-1-1': 'resolved'}, complete=False, as_of=NOW)
+        holds = dict.fromkeys(('esc-1-1', 'esc-1-3'), NOW - timedelta(days=1))
+
+        states = escalation_states(holds, lookup)
 
         assert states == {'esc-1-1': EscalationState.RULED, 'esc-1-3': None}
 
     def test_no_lookup_reads_nothing(self):
-        assert escalation_states(frozenset({'esc-1-1'}), None) == {'esc-1-1': None}
+        assert escalation_states({'esc-1-1': NOW}, None) == {'esc-1-1': None}
 
 
 class TestUnreadReferents:

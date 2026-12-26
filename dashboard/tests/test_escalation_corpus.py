@@ -930,7 +930,7 @@ class TestEscalationStatuses:
 
         lookup = self._lookup(config, 'esc-4681-3')
 
-        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True)
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True, as_of=NOW)
 
     def test_a_resolved_archived_record_is_found_resolved(self, config):
         queue = EscalationQueue(config.escalations_dir)
@@ -940,7 +940,7 @@ class TestEscalationStatuses:
 
         lookup = self._lookup(config, 'esc-4681-4')
 
-        assert lookup == StatusLookup(found={'esc-4681-4': 'resolved'}, complete=True)
+        assert lookup == StatusLookup(found={'esc-4681-4': 'resolved'}, complete=True, as_of=NOW)
 
     def test_the_root_record_wins_over_an_archived_copy(self, config):
         _write(config.escalations_dir, _record('esc-4681-5', status='resolved'), archived=True)
@@ -948,14 +948,14 @@ class TestEscalationStatuses:
 
         lookup = self._lookup(config, 'esc-4681-5')
 
-        assert lookup == StatusLookup(found={'esc-4681-5': 'pending'}, complete=True)
+        assert lookup == StatusLookup(found={'esc-4681-5': 'pending'}, complete=True, as_of=NOW)
 
     def test_an_absent_id_on_a_fully_read_queue_is_not_found_and_complete(self, config):
         _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
 
         lookup = self._lookup(config, 'esc-4681-99')
 
-        assert lookup == StatusLookup(found={}, complete=True)
+        assert lookup == StatusLookup(found={}, complete=True, as_of=NOW)
 
     def test_only_the_named_ids_are_answered(self, config):
         queue = EscalationQueue(config.escalations_dir)
@@ -964,7 +964,7 @@ class TestEscalationStatuses:
 
         lookup = self._lookup(config, 'esc-4681-3')
 
-        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True)
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True, as_of=NOW)
 
     @pytest.mark.parametrize('archived', [False, True], ids=['root', 'archive'])
     def test_an_unreadable_file_leaves_the_lookup_incomplete(self, config, archived):
@@ -974,14 +974,14 @@ class TestEscalationStatuses:
 
         lookup = self._lookup(config, 'esc-4681-3', 'esc-4681-7')
 
-        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=False)
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=False, as_of=NOW)
 
     def test_an_unreached_queue_leaves_the_lookup_incomplete(self, config):
         config.escalations_dir.rmdir()
 
         lookup = self._lookup(config, 'esc-4681-3')
 
-        assert lookup == StatusLookup(found={}, complete=False)
+        assert lookup == StatusLookup(found={}, complete=False, as_of=NOW)
 
     def test_an_unread_corpus_is_no_lookup(self, config):
         unread = unknown_datum('corpus walk timed out', CORPUS_FRESHNESS_BOUND_SECONDS)
@@ -992,3 +992,46 @@ class TestEscalationStatuses:
         corpus_datum = measure_corpus(corpus_queues(config), now=NOW)
 
         assert escalation_statuses(corpus_datum, str(tmp_path / 'elsewhere'), ['esc-1-1']) is None
+
+    def test_a_complete_walk_proves_an_absent_id_absent_from_existed_by_on(self, config):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-99')
+
+        assert lookup is not None
+        assert lookup.proves_absent('esc-4681-99', existed_by=NOW)
+        assert lookup.proves_absent('esc-4681-99', existed_by=NOW - timedelta(seconds=1))
+
+    @pytest.mark.defect('review:6579:ca6d773f8d6d')
+    def test_a_walk_older_than_existed_by_proves_nothing(self, config):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-99')
+
+        assert lookup is not None
+        assert not lookup.proves_absent('esc-4681-99', existed_by=NOW + timedelta(seconds=1))
+
+    def test_a_found_id_is_never_proved_absent(self, config):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-3')
+
+        assert lookup is not None
+        assert not lookup.proves_absent('esc-4681-3', existed_by=NOW - timedelta(days=1))
+
+    def test_an_unreadable_file_proves_nothing_absent(self, config):
+        corrupt = _write(config.escalations_dir, _record('esc-4681-7'))
+        corrupt.write_text('{not json')
+
+        lookup = self._lookup(config, 'esc-4681-99')
+
+        assert lookup is not None
+        assert not lookup.proves_absent('esc-4681-99', existed_by=NOW - timedelta(days=1))
+
+    def test_an_unreached_queue_proves_nothing_absent(self, config):
+        config.escalations_dir.rmdir()
+
+        lookup = self._lookup(config, 'esc-4681-99')
+
+        assert lookup is not None
+        assert not lookup.proves_absent('esc-4681-99', existed_by=NOW - timedelta(days=1))
