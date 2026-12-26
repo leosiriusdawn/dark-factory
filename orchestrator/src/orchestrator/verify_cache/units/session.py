@@ -11,7 +11,8 @@ observation it made still holds (shared_paths.recheck); one that does not is cou
 SHARED_PATH. A replayed unit whose recording's shared observation no longer answers as stored is a
 SHARED_PATH divergence, which voids the session (R1). A Rust unit's recording carries its program's
 identity and launch from the pass; a unit of a class decided at run carries no code and a launch of
-its own start.
+its own start. A held unit whose command differed under its recording's launch marks that recording
+as of no use to begin (A8.4 Which process does this).
 
 An entered unit with no collected document is reported unended; when the journal says it did end,
 the collector was late, and the report is not complete.
@@ -24,7 +25,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Final
+from typing import Final, NamedTuple
 
 from shared.safe_io import atomic_write_text
 
@@ -46,6 +47,7 @@ from orchestrator.verify_cache.units.documents import (
     SavedProgram,
     SessionEnding,
     SessionReport,
+    TestUnitClass,
     TestUnitCommand,
     TestUnitDecision,
     TestUnitEnding,
@@ -89,6 +91,17 @@ class _Passes:
     def builds(self) -> tuple[RecordedBuild, ...]:
         return tuple(program.build for program, _ in self.programs.values() if program.build is not None)
 
+    def program_of(self, unit_class: TestUnitClass, test_unit: str) -> tuple[SavedProgram, RecordedLaunch] | None:
+        """*test_unit*'s program and the launch of its pass; None for a class decided at run, or a
+        program no pass saved."""
+        if unit_class is not decide.DECIDED_AT_OPEN:
+            return None
+        return self.programs.get(rust_unit_program(test_unit))
+
+    def launch_of(self, unit_class: TestUnitClass, test_unit: str) -> RecordedLaunch | None:
+        found = self.program_of(unit_class, test_unit)
+        return None if found is None else found[1]
+
 
 @dataclass
 class _Tally:
@@ -123,7 +136,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
         if unit is None and first.unit_dir in ended:
             tally.complete = False
         ran_as = decided or decide.undecided(first.unit_class, first.test_unit, session)
-        units.append(_ran_unit(first, ran_as, unit))
+        units.append(_ran_unit(first, ran_as, unit, passes.launch_of(first.unit_class, first.test_unit)))
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
     return SessionReport(
@@ -198,33 +211,49 @@ def _replayed_unit(replayed: journal.Replayed, decided: Decided | None) -> TestU
     )
 
 
-def _ran_unit(entered: journal.Entered, decided: Decided, unit: CollectedUnit | None) -> TestUnitReport:
+def _ran_unit(
+    entered: journal.Entered, decided: Decided, unit: CollectedUnit | None, launch: RecordedLaunch | None,
+) -> TestUnitReport:
     ending = TestUnitEnding.UNENDED if unit is None else unit.ended
     cpu = None if unit is None else unit.cpu_seconds
     tracer = None if unit is None else unit.tracer_cpu_seconds
-    decision, reason, differing, differed = _ran_decision(entered, decided, unit)
+    reported = _ran_decision(entered, decided, unit, launch)
     held = decided.held
     return TestUnitReport(
-        entered.test_unit, entered.unit_class, decision, reason, ending, cpu, tracer,
-        None if held is None else held.cites, None if held is None else held.run.cpu_seconds, differing, differed,
+        entered.test_unit, entered.unit_class, reported.decision, reported.reason, ending, cpu, tracer,
+        None if held is None else held.cites, None if held is None else held.run.cpu_seconds, reported.differing,
+        reported.differed, reported.of_no_use_to_begin,
     )
 
 
+class _RanDecision(NamedTuple):
+    """What a unit that was started reports as decided."""
+
+    decision: TestUnitDecision
+    reason: DecisionReason
+    differing: tuple[CommandPart, ...] = ()
+    differed: tuple[str, ...] = ()
+    of_no_use_to_begin: bool = False
+
+
 def _ran_decision(
-    entered: journal.Entered, decided: Decided, unit: CollectedUnit | None,
-) -> tuple[TestUnitDecision, DecisionReason, tuple[CommandPart, ...], tuple[str, ...]]:
-    """What a unit that was started reports as decided: a held recording it did not replay ran it
-    as a would-be replay when the command matched, for a differing command when it did not, and as a
-    fault when the client could not compare or could not replay."""
+    entered: journal.Entered, decided: Decided, unit: CollectedUnit | None, launch: RecordedLaunch | None,
+) -> _RanDecision:
+    """What a unit that was started, under *launch* when it came from a pass, reports as decided: a
+    held recording it did not replay ran it as a would-be replay when the command matched, for a
+    differing command when it did not, and as a fault when the client could not compare or could
+    not replay. A differing command under the held recording's own launch makes that recording of no
+    use to begin."""
     if decided.held is None:
-        return TestUnitDecision.RUN, decided.reason, (), ()
+        return _RanDecision(TestUnitDecision.RUN, decided.reason)
     if entered.command_matched and decided.decision is TestUnitDecision.WOULD_REPLAY:
-        return TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD, (), ()
+        return _RanDecision(TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
     if entered.command_matched is False and unit is not None and unit.command is not None:
         differing, differed = differing_parts(decided.held.run.command, unit.command)
         if differing:
-            return TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS, differing, differed
-    return TestUnitDecision.RUN, DecisionReason.FAULT, (), ()
+            under_its_launch = launch is not None and launch == decided.held.run.launch
+            return _RanDecision(TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS, differing, differed, under_its_launch)
+    return _RanDecision(TestUnitDecision.RUN, DecisionReason.FAULT)
 
 
 def differing_parts(held: TestUnitCommand, now: TestUnitCommand) -> tuple[tuple[CommandPart, ...], tuple[str, ...]]:
@@ -269,7 +298,7 @@ def _code_and_launch(unit: CollectedUnit, passes: _Passes) -> tuple[tuple[str, .
         return None
     if unit.unit_class is not decide.DECIDED_AT_OPEN:
         return (), RecordedLaunch(unit.command.start, files={}, facts={})
-    found = passes.programs.get(rust_unit_program(unit.test_unit))
+    found = passes.program_of(unit.unit_class, unit.test_unit)
     if found is None:
         return None
     program, launch = found
