@@ -532,11 +532,19 @@ do not go through `_invoke` and record nothing.
 
 **How the recorder loads.** `invoke_agent(pytest_record_dir=...)` gives every
 spawn `shared/src/shared/agent_pytest_recording.py::with_agent_pytest_recording`:
-`DF_AGENT_PYTEST_RECORD_DIR` names the record dir, and
-`shared/src/shared/_pytest_agent_recorder/` is appended to `PYTHONPATH`. That
-directory holds the plugin module and a `df_agent_pytest_recorder-1.dist-info`
-whose `pytest11` entry point pytest autoloads, under whatever interpreter the
-agent runs, a worktree without a `.venv` included. Consequences:
+`DF_AGENT_PYTEST_RECORD_DIR` names the record dir, and two entries are appended
+to `PYTHONPATH`. The first is the record dir, into which
+`orchestrator/src/orchestrator/agent_pytest_runs.py::open_record_dir` has
+written a `df_agent_pytest_recorder-1.dist-info` (its content is owned by
+`shared/src/shared/agent_pytest_recording.py`). The second is
+`shared/src/shared/_pytest_agent_recorder/`, which holds only the plugin
+module. pytest's entry-point autoload finds the dist-info's `pytest11` entry
+point in the first and imports the module from the second, under whatever
+interpreter the agent runs, a worktree without a `.venv` included. The tree
+tracks no dist-info. The two entries travel together: measured, a
+`PYTHONPATH` holding the record dir without the module dir makes pytest exit 1
+with `No module named '_df_agent_pytest_recorder'`. The inverse transform and
+the plugin's own scrub always remove both. Consequences:
 
 - An agent that replaces `PYTHONPATH` (`PYTHONPATH=. pytest`), runs
   `python -I`, or sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD` records nothing,
@@ -564,10 +572,12 @@ and a failed collector as an `error` of its own node id. Not recorded:
 **Where the files live.** `<worktree>/.task/agent-pytest/<invocation key>/<run_key>.jsonl`,
 one per session, plus `write-errors.jsonl` when the recorder could not write
 (it never fails or prints in the agent's run; the orchestrator logs one
-WARNING per line at ingestion). `orchestrator/src/orchestrator/agent_pytest_runs.py`
-ingests the dir as the last step of the invocation and removes it once every
-session is stored. An invocation the orchestrator never saw end leaves its dir
-until worktree teardown.
+WARNING per line at ingestion). The same dir holds the recorder's dist-info.
+At the end of the invocation, `orchestrator/src/orchestrator/agent_pytest_runs.py`
+ingests a dir that holds any `*.jsonl` on a worker thread, and removes it once
+every session is stored. A dir that holds none (the agent ran no pytest) is
+removed inline, with no thread hop. An invocation the orchestrator never saw
+end leaves its dir until worktree teardown.
 
 **How it is stored.** A session is a `verify_run` with stage `worktree`,
 runner `local`, `attempt` 0, `base_sha`, `chain_task_ids` and
@@ -593,6 +603,8 @@ tests, 20 runs alternating with and without the spawn env, took a median
 1036 ms plain and 1053 ms recorded, 17 ms more per session. Of that, the two
 git calls at session start take a median 6.1 ms (`rev-parse`) and 6.0 ms
 (`diff`).
+Writing the dist-info into the record dir adds two small files once per
+invocation and no per-session work.
 
 **The wire cost.** A passing or skipped case crosses as a `[node id,
 seconds]` pair, a failure or error as a full row with its exception type and
