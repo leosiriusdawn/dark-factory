@@ -7,7 +7,8 @@ under the sha256 of their canonical JSON, since the units of one session share m
 recording expires RECORDING_MAX_AGE after its run (R6): no read returns it, and every admitting
 write deletes what has expired, as eviction deletes what it evicts. A unit keeps only its
 RECORDINGS_PER_UNIT most recent recordings: admitting one deletes the rest in the same transaction.
-snapshot hands a session every live recording as one df.verify-recordings/1 document.
+A recording can be marked of no use to begin, and the mark is deleted with it. snapshot hands a
+session every live recording as one df.verify-recordings/1 document.
 """
 
 from __future__ import annotations
@@ -79,6 +80,9 @@ CREATE TABLE IF NOT EXISTS test_unit_recordings (
     recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS test_unit_recordings_by_unit ON test_unit_recordings (test_unit);
+CREATE TABLE IF NOT EXISTS test_unit_of_no_use_to_begin (
+    recording_id INTEGER PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS test_unit_builds (
     build_id INTEGER PRIMARY KEY AUTOINCREMENT,
     program TEXT NOT NULL,
@@ -132,7 +136,8 @@ CREATE TABLE IF NOT EXISTS test_unit_hosts (
 
 @dataclass(frozen=True)
 class TestUnitRecording:
-    """A recording admitted to the registry: its id, and the host, verify event and run that made it."""
+    """A recording admitted to the registry: its id, the host, verify event and run that made it, and
+    whether it is marked of no use to begin."""
 
     __test__ = False
 
@@ -142,6 +147,7 @@ class TestUnitRecording:
     evidence_event_id: int
     run_id: str
     recorded_at: datetime
+    of_no_use_to_begin: bool = False
 
     def __post_init__(self) -> None:
         _require_admitted(f'recording {self.recording_id}', self.recording_id, self.host, self.evidence_event_id,
@@ -390,6 +396,14 @@ class TestUnitStore:
         _require_provenance('record_builds', host, evidence_event_id, run_id, now)
         return await self._call(lambda conn: _record_builds(conn, batch, host, evidence_event_id, run_id, now))
 
+    async def mark_of_no_use_to_begin(self, citations: Iterable[Citation]) -> int:
+        """Mark each cited recording the store holds of no use to begin; how many it newly marked. A
+        citation of no recording marks nothing. No citations opens no store."""
+        recording_ids = tuple(dict.fromkeys(citation.recording_id for citation in citations))
+        if not recording_ids:
+            return 0
+        return await self._call(lambda conn: _mark_of_no_use_to_begin(conn, recording_ids))
+
     async def recordings(self, test_units: Iterable[str]) -> Mapping[str, tuple[TestUnitRecording, ...]]:
         """The live recordings of each of *test_units* that has one, most recent run first, in one batched read."""
         wanted, cutoff = tuple(dict.fromkeys(test_units)), self._clock() - RECORDING_MAX_AGE
@@ -491,11 +505,16 @@ def _content(conn: sqlite3.Connection, value: object) -> str:
     return digest
 
 
-def _drop_unreferenced_contents(conn: sqlite3.Connection) -> None:
+def _drop_unreferenced(conn: sqlite3.Connection) -> None:
+    """Deletes every content and every mark that no recording or build recording refers to."""
     conn.execute(
         'DELETE FROM test_unit_contents WHERE digest NOT IN ('
         'SELECT command FROM test_unit_recordings UNION SELECT launch FROM test_unit_recordings '
         'UNION SELECT observations FROM test_unit_recordings UNION SELECT inputs FROM test_unit_builds)',
+    )
+    conn.execute(
+        'DELETE FROM test_unit_of_no_use_to_begin WHERE recording_id NOT IN ('
+        'SELECT recording_id FROM test_unit_recordings)',
     )
 
 
@@ -509,12 +528,12 @@ def _observations(raw: object, where: str) -> tuple[Observation, ...]:
     return tuple(Observation.from_wire(item, f'{where}[{index}]') for index, item in enumerate(raw))
 
 
-def _chunks(values: Sequence[str]) -> Iterator[Sequence[str]]:
+def _chunks(values: Sequence[_T]) -> Iterator[Sequence[_T]]:
     for start in range(0, len(values), _CHUNK):
         yield values[start:start + _CHUNK]
 
 
-def _placeholders(values: Sequence[str]) -> str:
+def _placeholders(values: Sequence[object]) -> str:
     return ', '.join('?' * len(values))
 
 
@@ -554,17 +573,30 @@ def _record_runs(
             'ORDER BY julianday(ran_at) DESC, recording_id DESC LIMIT ?)',
             (test_unit, test_unit, RECORDINGS_PER_UNIT),
         )
-    _drop_unreferenced_contents(conn)
+    _drop_unreferenced(conn)
     return tuple(recorded)
+
+
+def _mark_of_no_use_to_begin(conn: sqlite3.Connection, recording_ids: tuple[int, ...]) -> int:
+    return sum(
+        conn.execute(
+            'INSERT OR IGNORE INTO test_unit_of_no_use_to_begin (recording_id) '
+            f'SELECT recording_id FROM test_unit_recordings WHERE recording_id IN ({_placeholders(chunk)})',
+            tuple(chunk),
+        ).rowcount
+        for chunk in _chunks(recording_ids)
+    )
 
 
 _RECORDING_SELECT = (
     'SELECT r.recording_id, r.test_unit, r.unit_class, r.code, command.body, launch.body, observations.body, '
-    'r.outputs, r.cpu_seconds, r.wall_seconds, r.ran_at, r.host, r.evidence_event_id, r.run_id, r.recorded_at '
+    'r.outputs, r.cpu_seconds, r.wall_seconds, r.ran_at, r.host, r.evidence_event_id, r.run_id, r.recorded_at, '
+    'mark.recording_id IS NOT NULL '
     'FROM test_unit_recordings AS r '
     'LEFT JOIN test_unit_contents AS command ON command.digest = r.command '
     'LEFT JOIN test_unit_contents AS launch ON launch.digest = r.launch '
     'LEFT JOIN test_unit_contents AS observations ON observations.digest = r.observations '
+    'LEFT JOIN test_unit_of_no_use_to_begin AS mark ON mark.recording_id = r.recording_id '
 )
 
 
@@ -587,7 +619,7 @@ def _recordings(
 def _test_unit_recording(row: tuple[Any, ...]) -> TestUnitRecording:
     (
         recording_id, test_unit, unit_class, code, command, launch, observations, outputs,
-        cpu_seconds, wall_seconds, ran_at, host, evidence_event_id, run_id, recorded_at,
+        cpu_seconds, wall_seconds, ran_at, host, evidence_event_id, run_id, recorded_at, of_no_use_to_begin,
     ) = row
     where = f'recording {recording_id} ({test_unit!r})'
     if None in (command, launch, observations):
@@ -604,7 +636,9 @@ def _test_unit_recording(row: tuple[Any, ...]) -> TestUnitRecording:
         wall_seconds=float(wall_seconds),
         ran_at=datetime.fromisoformat(ran_at),
     )
-    return TestUnitRecording(recording_id, run, host, evidence_event_id, run_id, datetime.fromisoformat(recorded_at))
+    return TestUnitRecording(
+        recording_id, run, host, evidence_event_id, run_id, datetime.fromisoformat(recorded_at), bool(of_no_use_to_begin),
+    )
 
 
 # --- build recordings ----------------------------------------------------------------------------
@@ -657,7 +691,7 @@ def _build_recordings(
 
 def _snapshot(conn: sqlite3.Connection, cutoff: datetime) -> SessionRecordings:
     tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if not {'test_unit_recordings', 'test_unit_builds', 'test_unit_contents'} <= tables:
+    if not {'test_unit_recordings', 'test_unit_builds', 'test_unit_contents', 'test_unit_of_no_use_to_begin'} <= tables:
         return SessionRecordings((), ())
     since = cutoff.isoformat()
     runs = (
@@ -671,7 +705,7 @@ def _snapshot(conn: sqlite3.Connection, cutoff: datetime) -> SessionRecordings:
         )
     )
     return SessionRecordings(
-        tuple(CitedRun(recording.citation, recording.run) for recording in runs),
+        tuple(CitedRun(recording.citation, recording.run, recording.of_no_use_to_begin) for recording in runs),
         tuple(CitedBuild(recording.build_id, recording.evidence_event_id, recording.build) for recording in builds),
     )
 
@@ -706,7 +740,7 @@ def _delete_where_in(conn: sqlite3.Connection, table: str, column: str, values: 
         conn.execute(f'DELETE FROM {table} WHERE {column} IN ({_placeholders(chunk)})', tuple(chunk)).rowcount
         for chunk in _chunks(values)
     )
-    _drop_unreferenced_contents(conn)
+    _drop_unreferenced(conn)
     return deleted
 
 
@@ -717,7 +751,7 @@ def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
     builds = conn.execute(
         'DELETE FROM test_unit_builds WHERE julianday(built_at) < julianday(?)', (cutoff.isoformat(),),
     ).rowcount
-    _drop_unreferenced_contents(conn)
+    _drop_unreferenced(conn)
     return PrunedTestUnits(recordings, builds)
 
 
