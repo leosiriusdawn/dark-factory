@@ -5,8 +5,10 @@ Contract: plans/deferral-flip-condition-prd.md decision 7.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -15,7 +17,9 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 from escalation.queue import EscalationQueue
-from shared.process_identity import Liveness, ProcessIdentity
+from shared import process_identity
+from shared.process_identity import Liveness, ProcessIdentity, ProcessIdentityUnreadable
+from shared.session.records import resolve_session_slug_for_pid
 from shared.task_claimant import has_live_claimant
 from shared.task_deferral import (
     CarriedByDeferral,
@@ -33,7 +37,14 @@ from shared.task_deferral import (
 )
 from shared.task_statuses import TaskStatus
 
-from orchestrator.deferral_notices import SWEEP_AGENT_ID
+from orchestrator.deferral_notices import (
+    SWEEP_AGENT_ID,
+    HeldTask,
+    HolderNotice,
+    file_holder_notice,
+    holder_sentinel,
+    notice_exists,
+)
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.scheduler import DeferralRejection
 
@@ -73,6 +84,10 @@ _HOLDER_SURFACES = {
 }
 
 
+def _release_at(record: HeldBySessionDeferral, first_dead: datetime) -> datetime:
+    return first_dead + timedelta(seconds=record.grace_secs)
+
+
 def _held_by_session(
     record: HeldBySessionDeferral,
     now: datetime,
@@ -84,7 +99,7 @@ def _held_by_session(
         return _HOLDER_SURFACES[liveness]
     first_dead = now if dead_since is None else dead_since
     if lapse_cause(record, now, first_dead) is None:
-        return Notify(release_at=first_dead + timedelta(seconds=record.grace_secs))
+        return Notify(release_at=_release_at(record, first_dead))
     if merge_in_flight is None:
         return Hold(surface=SurfaceReason.MERGE_UNREADABLE)
     if merge_in_flight:
@@ -191,6 +206,10 @@ class _Row:
         return cls(str(task['id']), task, parse_record(raw))
 
     @property
+    def holder(self) -> ProcessIdentity | None:
+        return self.record.holder if isinstance(self.record, HeldBySessionDeferral) else None
+
+    @property
     def stamped_at(self) -> str:
         """The record's stamped_at as stored, the flip's CAS value."""
         if self.record is None or isinstance(self.record, InvalidRecord):
@@ -225,6 +244,61 @@ class _Tally:
         )
 
 
+HolderLiveness = Mapping[ProcessIdentity, Liveness | None]
+
+
+def _read_liveness(holder: ProcessIdentity) -> Liveness | None:
+    try:
+        return process_identity.liveness(holder)
+    except ProcessIdentityUnreadable:
+        logger.warning(
+            'deferral sweep: the liveness of holder pid %s is unreadable', holder.pid,
+            exc_info=True,
+        )
+        return None
+
+
+async def _holder_liveness(rows: Sequence[_Row]) -> dict[ProcessIdentity, Liveness | None]:
+    holders = dict.fromkeys(row.holder for row in rows if row.holder is not None)
+    return {holder: await asyncio.to_thread(_read_liveness, holder) for holder in holders}
+
+
+def _remember_deaths(memory: SweepMemory, liveness: HolderLiveness, now: datetime) -> None:
+    """First-seen-dead times for this pass's holders; a holder holding nothing is forgotten."""
+    for holder in memory.dead_since.keys() - liveness.keys():
+        del memory.dead_since[holder]
+    memory.notified &= {holder_sentinel(holder) for holder in liveness}
+    for holder, state in liveness.items():
+        if state is Liveness.DEAD:
+            memory.dead_since.setdefault(holder, now)
+
+
+def _held_task(
+    ctx: SweepContext, task_id: str, record: HeldBySessionDeferral, first_dead: datetime,
+) -> HeldTask:
+    release_at = _release_at(record, first_dead)
+    worktree = ctx.worktree_base / task_id
+    if not worktree.is_dir():
+        return HeldTask(task_id, None, None, release_at)
+    return HeldTask(task_id, worktree, f'{ctx.branch_prefix}{task_id}', release_at)
+
+
+def _ensure_notice(queue: EscalationQueue, ctx: SweepContext, notice: HolderNotice) -> bool:
+    """File the notice unless its holder has one; True when this call filed it. Blocking."""
+    if notice_exists(queue, holder_sentinel(notice.identity)):
+        return False
+    slug = resolve_session_slug_for_pid(notice.identity.pid, root=ctx.session_root)
+    file_holder_notice(
+        queue, dataclasses.replace(notice, slug=slug),
+        filing_claimant_run_id=ctx.filing_claimant_run_id,
+    )
+    return True
+
+
+def _needs_notice(decision: Decision | None) -> bool:
+    return isinstance(decision, Notify) or decision == Flip(LapseCause.HOLDER_LOST)
+
+
 def _merge_custody(ctx: SweepContext) -> frozenset[str] | None:
     try:
         return ctx.merge_held()
@@ -239,23 +313,82 @@ class _SweepPass:
     ctx: SweepContext
     now: datetime
     custody: frozenset[str] | None
+    liveness: HolderLiveness
     tally: _Tally = field(default_factory=_Tally)
     flipping: bool = True
+    unnoticed: set[ProcessIdentity] = field(default_factory=set)
 
     def merge_in_flight(self, row: _Row) -> bool | None:
         return None if self.custody is None else row.task_id in self.custody
 
-    async def evaluate(self, row: _Row) -> None:
+    def plan(self, row: _Row) -> Decision | None:
+        """The row's decision, or None when a live claimant holds it."""
         self.tally.evaluated += 1
         if has_live_claimant(row.task, self.now, self.ctx.claimant_ttl):
+            return None
+        holder = row.holder
+        return decide(
+            row.record,
+            self.now,
+            None if holder is None else self.liveness[holder],
+            None if holder is None else self.memory.dead_since.get(holder),
+            self.merge_in_flight(row),
+        )
+
+    async def notify_holders(self, planned: Sequence[tuple[_Row, Decision | None]]) -> None:
+        """File each dead holder's notice before any of its rows flips."""
+        by_holder: dict[ProcessIdentity, list[tuple[str, HeldBySessionDeferral]]] = {}
+        needed: set[ProcessIdentity] = set()
+        for row, decision in planned:
+            record = row.record
+            if not isinstance(record, HeldBySessionDeferral):
+                continue
+            if self.liveness[record.holder] is not Liveness.DEAD:
+                continue
+            by_holder.setdefault(record.holder, []).append((row.task_id, record))
+            if _needs_notice(decision):
+                needed.add(record.holder)
+        for holder, held in by_holder.items():
+            if holder in needed and holder_sentinel(holder) not in self.memory.notified:
+                await self._notice(holder, held)
+
+    async def _notice(
+        self, holder: ProcessIdentity, held: Sequence[tuple[str, HeldBySessionDeferral]],
+    ) -> None:
+        queue = self.ctx.queue
+        if queue is None:
+            logger.warning('deferral sweep: no escalation queue for holder pid %s', holder.pid)
+            self.unnoticed.add(holder)
             return
-        decision = decide(row.record, self.now, None, None, self.merge_in_flight(row))
+        first_dead = self.memory.dead_since[holder]
+        notice = HolderNotice(
+            identity=holder,
+            slug=None,
+            held=tuple(_held_task(self.ctx, task_id, record, first_dead) for task_id, record in held),
+            noticed_at=self.now,
+            paused=self.ctx.tasks.is_paused,
+        )
+        try:
+            filed = await asyncio.to_thread(_ensure_notice, queue, self.ctx, notice)
+        except Exception:
+            logger.warning(
+                'deferral sweep: filing the notice of holder pid %s failed', holder.pid,
+                exc_info=True,
+            )
+            self.unnoticed.add(holder)
+            return
+        self.memory.notified.add(holder_sentinel(holder))
+        self.tally.notified += int(filed)
+
+    async def act(self, row: _Row, decision: Decision | None) -> None:
         match decision:
             case Hold(surface=SurfaceReason() as surface):
                 self.tally.surfaced[row.task_id] = surface
+            case Flip(cause=LapseCause.HOLDER_LOST) if row.holder in self.unnoticed:
+                self.tally.failed += 1
             case Flip():
                 await self.flip(row, decision)
-            case Hold() | Notify():
+            case Hold() | Notify() | None:
                 pass
 
     async def flip(self, row: _Row, decision: Flip) -> None:
@@ -326,7 +459,12 @@ async def run_deferral_sweep_pass(
     if tasks is None:
         logger.warning('deferral sweep: the deferred rows could not be read this pass')
         return PassReport(failed=1)
-    sweep = _SweepPass(memory, ctx, now, _merge_custody(ctx))
-    for task in tasks:
-        await sweep.evaluate(_Row.of(task))
+    rows = [_Row.of(task) for task in tasks]
+    liveness = await _holder_liveness(rows)
+    _remember_deaths(memory, liveness, now)
+    sweep = _SweepPass(memory, ctx, now, _merge_custody(ctx), liveness)
+    planned = [(row, sweep.plan(row)) for row in rows]
+    await sweep.notify_holders(planned)
+    for row, decision in planned:
+        await sweep.act(row, decision)
     return sweep.tally.report()

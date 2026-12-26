@@ -617,7 +617,8 @@ class TestHolders:
         await rig.sweep()
         [notice] = rig.queue.get_pending()
         rig.queue.resolve(
-            notice.id, 'read', resolved_by='test', resolution_action='close_only',
+            notice.id, 'read', resolved_by='test', resolution_class='benign',
+            resolution_action='close_only',
         )
         assert rig.queue.get_pending() == []
 
