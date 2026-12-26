@@ -544,3 +544,57 @@ class TestSnapshot:
         await registry.Registry(db_path).policy_state()
 
         assert await _store(db_path).snapshot() == docs.SessionRecordings((), ())
+
+
+def _marks(db_path: Path) -> int:
+    [(count,)] = _execute(db_path, 'SELECT COUNT(*) FROM test_unit_of_no_use_to_begin')
+    return count
+
+
+class TestOfNoUseToBegin:
+    @pytest.mark.asyncio
+    async def test_a_marked_recording_is_read_and_snapshotted_marked_and_no_other(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        first, second = await _record(store, run(unit), run(other))
+
+        marked = await store.mark_of_no_use_to_begin([first.citation])
+
+        assert marked == 1
+        assert not first.of_no_use_to_begin and not second.of_no_use_to_begin
+        snapshot = await store.snapshot()
+        assert [(cited.run.test_unit, cited.of_no_use_to_begin) for cited in snapshot.runs] == [
+            (unit, True), (other, False),
+        ]
+        assert (await store.recordings([unit]))[unit][0].of_no_use_to_begin
+        assert not (await store.recordings([other]))[other][0].of_no_use_to_begin
+
+    @pytest.mark.asyncio
+    async def test_marking_again_or_marking_a_citation_of_no_recording_marks_nothing(self, store, db_path):
+        [recorded] = await _record(store, run())
+
+        assert await store.mark_of_no_use_to_begin([docs.Citation(999, 7)]) == 0
+        assert _marks(db_path) == 0
+        assert await store.mark_of_no_use_to_begin([recorded.citation]) == 1
+        assert await store.mark_of_no_use_to_begin([recorded.citation]) == 0
+
+    @pytest.mark.asyncio
+    async def test_marking_no_citation_opens_no_store(self, store, db_path):
+        assert await store.mark_of_no_use_to_begin([]) == 0
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('deletion', ['evict', 'prune', 'a_fifth_recording'])
+    async def test_no_mark_outlives_its_recording(self, db_path, deletion):
+        unit = rust_unit('beam::cantilever')
+        [oldest] = await _record(_store(db_path), run(unit, ran_at=NOW - timedelta(hours=5)))
+        await _store(db_path).mark_of_no_use_to_begin([oldest.citation])
+        assert _marks(db_path) == 1
+
+        if deletion == 'evict':
+            await _store(db_path).evict_test_units([unit], reason=MISSED_INPUT)
+        elif deletion == 'prune':
+            await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
+        else:
+            await _record(_store(db_path), *(run(unit, ran_at=NOW - timedelta(hours=hours)) for hours in (4, 3, 2, 1)))
+
+        assert _marks(db_path) == 0
