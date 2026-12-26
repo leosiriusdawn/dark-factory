@@ -37,16 +37,15 @@ def _cited(recording_id: int, *, hours_ago: int = 0, test_unit: str = _UNIT,
     return docs.CitedRun(docs.Citation(recording_id, 7), recorded)
 
 
-def _holding(*recording_ids: int):
-    return lambda recorded: any(recorded is candidate.run for candidate in _CANDIDATES if
-                                candidate.cites.recording_id in recording_ids)
+def _holding(*recording_ids: int) -> Callable[[docs.CitedRun], bool]:
+    return lambda cited: cited.cites.recording_id in recording_ids
 
 
 _CANDIDATES = tuple(_cited(recording_id, hours_ago=recording_id) for recording_id in range(1, 7))
 
 
 def _decide(
-    candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds: Callable[[docs.RecordedRun], bool] = lambda _run: True,
+    candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds: Callable[[docs.CitedRun], bool] = lambda _cited: True,
     **given: Any,
 ) -> decide.Decided:
     return decide.decide(TestUnitClass.RUST, _UNIT, session(**given), candidates, holds)
@@ -79,7 +78,7 @@ class TestDecide:
         assert _decide(()).reason is DecisionReason.NO_RECORDING
 
     def test_candidates_none_of_which_holds_run_as_not_held(self) -> None:
-        decided = _decide(holds=lambda _run: False)
+        decided = _decide(holds=lambda _cited: False)
 
         assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
 
@@ -99,8 +98,8 @@ class TestDecide:
     def test_at_most_the_most_recent_recordings_per_unit_are_tried(self) -> None:
         tried: list[int] = []
 
-        def holds(recorded: docs.RecordedRun) -> bool:
-            tried.append(next(c.cites.recording_id for c in _CANDIDATES if c.run is recorded))
+        def holds(cited: docs.CitedRun) -> bool:
+            tried.append(cited.cites.recording_id)
             return False
 
         _decide(holds=holds)

@@ -997,7 +997,8 @@ class TestUnitReport:
     """One unit of a session: what was decided and why, how it ended, its CPU and the tracer's,
     the recording that held (required for a replay or would-be replay; a unit that ran anyway,
     such as a drawn one, may cite it too) and the CPU of that recording's run, the parts of the
-    command that differed from the recording's, and the variables among them."""
+    command that differed from the recording's, the variables among them, and whether the cited
+    recording is of no use to begin: it was made under this unit's launch, and the command differed."""
 
     __test__ = False
 
@@ -1012,6 +1013,7 @@ class TestUnitReport:
     cited_cpu_seconds: float | None
     differing: tuple[CommandPart, ...]
     differed: tuple[str, ...]
+    of_no_use_to_begin: bool = False
 
     def __post_init__(self) -> None:
         where = f'unit {self.test_unit!r}'
@@ -1032,6 +1034,9 @@ class TestUnitReport:
             raise ValueError(f'{where}: an unended unit has no cpu_seconds')
         if self.reason is DecisionReason.COMMAND_DIFFERS and (not self.differing or self.cites is None):
             raise ValueError(f'{where}: reason {self.reason} names the differing parts and cites the recording')
+        if self.of_no_use_to_begin and self.reason is not DecisionReason.COMMAND_DIFFERS:
+            raise ValueError(f'{where}: of_no_use_to_begin with reason {self.reason}; only a unit whose command '
+                             f'differed, {DecisionReason.COMMAND_DIFFERS}, marks its recording')
         if self.differed and CommandPart.ENV not in self.differing:
             raise ValueError(f'{where}: differed names variables, yet differing does not name {CommandPart.ENV}')
         _require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
@@ -1052,14 +1057,14 @@ class TestUnitReport:
             'tracer_cpu_seconds': self.tracer_cpu_seconds,
             'cites': None if self.cites is None else self.cites.to_wire(),
             'cited_cpu_seconds': self.cited_cpu_seconds, 'differing': [part.value for part in self.differing],
-            'differed': list(self.differed),
+            'differed': list(self.differed), 'of_no_use_to_begin': self.of_no_use_to_begin,
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'unit') -> TestUnitReport:
         fields = _Fields(raw, where, (
             'test_unit', 'class', 'decision', 'reason', 'ended', 'cpu_seconds', 'tracer_cpu_seconds',
-            'cites', 'cited_cpu_seconds', 'differing', 'differed',
+            'cites', 'cited_cpu_seconds', 'differing', 'differed', 'of_no_use_to_begin',
         ))
         cites = None if fields.is_null('cites') else fields.mapping('cites')
         return cls(
@@ -1074,6 +1079,7 @@ class TestUnitReport:
             cited_cpu_seconds=fields.optional_number('cited_cpu_seconds'),
             differing=tuple(_member(CommandPart, part, fields.at('differing')) for part in fields.texts('differing')),
             differed=fields.texts('differed'),
+            of_no_use_to_begin=fields.flag('of_no_use_to_begin'),
         )
 
 
@@ -1143,6 +1149,12 @@ class SessionReport:
     def void(self) -> bool:
         """R1: a shared-path divergence voids the session, since a real run might have seen the change."""
         return any(divergence.kind is DivergenceKind.SHARED_PATH for divergence in self.divergences)
+
+    @property
+    def citations_of_no_use_to_begin(self) -> tuple[Citation, ...]:
+        """The citations of the recordings begin must not use (A8.4 How a test is started): the cites
+        of the units marking theirs."""
+        return tuple(unit.cites for unit in self.units if unit.of_no_use_to_begin and unit.cites is not None)
 
     @property
     def checked(self) -> int:
@@ -1281,19 +1293,23 @@ class SavedPass:
 
 @dataclass(frozen=True)
 class CitedRun:
-    """A live recording of the store, and the citation a decision resting on it gives."""
+    """A live recording of the store, and the citation a decision resting on it gives. begin must not
+    use one *of_no_use_to_begin*: its unit's command differed under an equal launch (A8.4 How a test
+    is started)."""
 
     cites: Citation
     run: RecordedRun
+    of_no_use_to_begin: bool = False
 
     def to_wire(self) -> dict[str, Any]:
-        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire()}
+        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire(), 'of_no_use_to_begin': self.of_no_use_to_begin}
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'run') -> CitedRun:
-        fields = _Fields(raw, where, ('cites', 'run'))
+        fields = _Fields(raw, where, ('cites', 'run', 'of_no_use_to_begin'))
         return cls(Citation.from_wire(fields.mapping('cites'), fields.at('cites')),
-                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')))
+                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')),
+                   fields.flag('of_no_use_to_begin'))
 
 
 @dataclass(frozen=True)

@@ -544,3 +544,89 @@ class TestSnapshot:
         await registry.Registry(db_path).policy_state()
 
         assert await _store(db_path).snapshot() == docs.SessionRecordings((), ())
+
+
+def _marks(db_path: Path) -> int:
+    [(count,)] = _execute(db_path, 'SELECT COUNT(*) FROM test_unit_of_no_use_to_begin')
+    return count
+
+
+class TestOfNoUseToBegin:
+    @pytest.mark.asyncio
+    async def test_a_marked_recording_is_read_and_snapshotted_marked_and_no_other(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        first, second = await _record(store, run(unit), run(other))
+
+        marked = await store.mark_of_no_use_to_begin([first.citation])
+
+        assert marked == 1
+        assert not first.of_no_use_to_begin and not second.of_no_use_to_begin
+        snapshot = await store.snapshot()
+        assert [(cited.run.test_unit, cited.of_no_use_to_begin) for cited in snapshot.runs] == [
+            (unit, True), (other, False),
+        ]
+        assert (await store.recordings([unit]))[unit][0].of_no_use_to_begin
+        assert not (await store.recordings([other]))[other][0].of_no_use_to_begin
+
+    @pytest.mark.asyncio
+    async def test_marking_again_or_marking_a_citation_of_no_recording_marks_nothing(self, store, db_path):
+        [recorded] = await _record(store, run())
+
+        assert await store.mark_of_no_use_to_begin([docs.Citation(999, 7)]) == 0
+        assert _marks(db_path) == 0
+        assert await store.mark_of_no_use_to_begin([recorded.citation]) == 1
+        assert await store.mark_of_no_use_to_begin([recorded.citation]) == 0
+
+    @pytest.mark.asyncio
+    async def test_a_citation_of_the_recordings_id_under_another_verify_event_marks_nothing(self, store, db_path):
+        [recorded] = await _record(store, run(), event=7)
+
+        assert await store.mark_of_no_use_to_begin([docs.Citation(recorded.recording_id, 8)]) == 0
+        assert _marks(db_path) == 0
+        assert not (await store.snapshot()).runs[0].of_no_use_to_begin
+
+    @pytest.mark.asyncio
+    async def test_marking_no_citation_opens_no_store(self, store, db_path):
+        assert await store.mark_of_no_use_to_begin([]) == 0
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('deletion', ['evict', 'prune', 'a_fifth_recording'])
+    async def test_no_mark_outlives_its_recording(self, db_path, deletion):
+        unit = rust_unit('beam::cantilever')
+        [oldest] = await _record(_store(db_path), run(unit, ran_at=NOW - timedelta(hours=5)))
+        await _store(db_path).mark_of_no_use_to_begin([oldest.citation])
+        assert _marks(db_path) == 1
+
+        if deletion == 'evict':
+            await _store(db_path).evict_test_units([unit], reason=MISSED_INPUT)
+        elif deletion == 'prune':
+            await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
+        else:
+            await _record(_store(db_path), *(run(unit, ran_at=NOW - timedelta(hours=hours)) for hours in (4, 3, 2, 1)))
+
+        assert _marks(db_path) == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('write', ['record_another_unit', 'record_a_build', 'evict_another_unit',
+                                       'evict_a_program', 'prune'])
+    async def test_a_mark_outlives_every_write_that_keeps_its_recording(self, db_path, write):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        [marked, _] = await _record(_store(db_path), run(unit), run(other, ran_at=NOW - RECORDING_MAX_AGE))
+        await _record_build(_store(db_path), build())
+        await _store(db_path).mark_of_no_use_to_begin([marked.citation])
+
+        if write == 'record_another_unit':
+            await _record(_store(db_path), run(other))
+        elif write == 'record_a_build':
+            await _record_build(_store(db_path), build())
+        elif write == 'evict_another_unit':
+            await _store(db_path).evict_test_units([other], reason=MISSED_INPUT)
+        elif write == 'evict_a_program':
+            await _store(db_path).evict_programs([PROGRAM], reason=WRONG_BUILD)
+        else:
+            assert (await _store(db_path, NOW + timedelta(seconds=1)).prune()).recordings == 1
+
+        assert _marks(db_path) == 1
+        assert (await _store(db_path).recordings([unit]))[unit][0].of_no_use_to_begin
+        assert [cited.of_no_use_to_begin for cited in (await _store(db_path).snapshot()).runs_of(unit)] == [True]

@@ -111,7 +111,7 @@ class Decided:
 
 def decide(
     unit_class: TestUnitClass, test_unit: str, session: Session, candidates: Sequence[CitedRun],
-    holds: Callable[[RecordedRun], bool],
+    holds: Callable[[CitedRun], bool],
 ) -> Decided:
     """*test_unit*'s decision. It runs, in this order, in a retry session, when it or its program
     is pinned, when the flake debt is unreadable, when it is in debt, with no recording, and when no
@@ -122,7 +122,7 @@ def decide(
     if reason is not None:
         return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
     tried = sorted(candidates, key=lambda candidate: candidate.run.ran_at, reverse=True)[:RECORDINGS_PER_UNIT]
-    held = next((candidate for candidate in tried if holds(candidate.run)), None)
+    held = next((candidate for candidate in tried if holds(candidate)), None)
     if held is None:
         return Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
     on = session.classes.get(unit_class) is ClassState.ON
@@ -233,7 +233,7 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
         decided = faulted(unit_class, test_unit, session)
     else:
         ask = real_ask(checkout, Asker(object_format=checkout.object_format))
-        decided = decide(unit_class, test_unit, session, candidates, lambda run: holds(run, (), ask))
+        decided = decide(unit_class, test_unit, session, candidates, lambda cited: holds(cited.run, (), ask))
     write_decision(session_dir, decided)
     return decided
 

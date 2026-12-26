@@ -13,8 +13,8 @@ of the document, which names no inputs: begin asks a recording's own lists again
   stored value in begin's own environment. The builds that hold must agree on the program's content
   identity and tests, and hold at least one test, since only a unit's recording keeps the launch.
   Each of those tests is a unit that decide.decide has replay, or would in log, on a recording made
-  under the launch begin computes now (launch.py, as open computes it), with that identity as its
-  code and every observation answering again. The unit's own program is answered by the identity:
+  under the launch begin computes now (launch.py, as open computes it) and not marked of no use to
+  begin, with that identity as its code and every observation answering again. The unit's own program is answered by the identity:
   a program left out is never run, so what lies in target/ is not asked.
 - A program with a unit whose held recording read another test program, or the content of a file
   in a place a verify can write (shared_paths.is_shared), is always built.
@@ -37,6 +37,7 @@ from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,
     CitedBuild,
+    CitedRun,
     ClassState,
     DecisionReason,
     DocumentError,
@@ -261,7 +262,7 @@ def _units_verdict(
     for test in held.build.tests:
         test_unit = rust_unit_id(program, test)
         runs = recordings.runs_of(test_unit)
-        decided = decide.decide(unit_class, test_unit, session, runs, lambda run: _run_holds(run, identity, now))
+        decided = decide.decide(unit_class, test_unit, session, runs, lambda cited: _run_holds(cited, identity, now))
         if decided.held is None:
             differed = _differed(runs[0].run.launch, now.launch) if runs else ()
             return Built(program, BuildReason.UNIT_RUNS, test_unit, decided.reason, differed)
@@ -278,10 +279,11 @@ def _build_holds(cited: CitedBuild, now: _Now) -> bool:
     )
 
 
-def _run_holds(run: RecordedRun, identity: str, now: _Now) -> bool:
-    """Whether *run* holds before the build: made under this launch, with *identity* as its code, and
-    every observation but those of its own program answering again."""
-    if run.launch != now.launch:
+def _run_holds(cited: CitedRun, identity: str, now: _Now) -> bool:
+    """Whether *cited* holds before the build: not of no use to begin, made under this launch, with
+    *identity* as its code, and every observation but those of its own program answering again."""
+    run = cited.run
+    if cited.of_no_use_to_begin or run.launch != now.launch:
         return False
     others = tuple(observation for observation in run.observations if not _is_own_program(observation, identity))
     return decide.holds(replace(run, observations=others), (identity,), now.ask)

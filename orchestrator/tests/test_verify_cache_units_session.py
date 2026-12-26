@@ -101,11 +101,16 @@ class Scene:
     def decided(
         self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[docs.Observation, ...] = (TRACKED,),
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
+        launch: docs.RecordedLaunch | None = None,
     ) -> docs.CitedRun | None:
+        """Writes *test_unit*'s decision; a held recording is made under *launch*, or else under the
+        launch of the run() helper, which is not the pass's LAUNCH."""
         held = None
         if decision is not D.RUN:
             recorded = replace(run(test_unit, unit_class=unit_class, observations=observations, cpu_seconds=0.75),
                                command=_command(test_unit))
+            if launch is not None:
+                recorded = replace(recorded, launch=launch)
             held = docs.CitedRun(docs.Citation(3, 7), recorded)
         decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held))
         return held
@@ -178,9 +183,13 @@ def test_a_would_be_replay_that_passed_is_checked_and_recorded_again_with_its_pa
     assert recording.ran_at == collected.started_at
 
 
-def test_a_held_unit_whose_command_differed_ran_naming_the_variable(scene: Scene) -> None:
+@pytest.mark.parametrize(('launch', 'of_no_use_to_begin'), [(LAUNCH, True), (None, False)],
+                         ids=['held-under-the-pass-launch', 'held-under-another-launch'])
+def test_a_held_unit_whose_command_differed_ran_naming_the_variable(
+    scene: Scene, launch: docs.RecordedLaunch | None, of_no_use_to_begin: bool,
+) -> None:
     unit = rust_unit(TESTS[2])
-    held = scene.decided(unit, D.REPLAY)
+    held = scene.decided(unit, D.REPLAY, launch=launch)
     scene.ran(unit, 'u-differs', command_matched=False, env={**START.env, 'DF_NEW': 'x'})
 
     report = scene.report()
@@ -189,7 +198,21 @@ def test_a_held_unit_whose_command_differed_ran_naming_the_variable(scene: Scene
     reported = _unit(report, unit)
     assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.COMMAND_DIFFERS, held.cites)
     assert (reported.differing, reported.differed) == ((docs.CommandPart.ENV,), ('DF_NEW',))
+    assert reported.of_no_use_to_begin is of_no_use_to_begin
+    assert report.citations_of_no_use_to_begin == ((held.cites,) if of_no_use_to_begin else ())
     assert report.checked == 0
+
+
+def test_a_would_be_replay_held_under_the_pass_launch_whose_command_matched_is_of_use_to_begin(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY, launch=LAUNCH)
+    scene.ran(unit, 'u-would', command_matched=True)
+
+    report = scene.report()
+
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.of_no_use_to_begin) == (D.WOULD_REPLAY, False)
+    assert report.citations_of_no_use_to_begin == ()
 
 
 def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:
@@ -285,10 +308,13 @@ def test_a_session_the_collector_abandoned_ends_abandoned(scene: Scene) -> None:
 
 
 def test_the_report_written_reads_back_equal(scene: Scene) -> None:
-    unit = rust_unit(TESTS[1])
+    unit, differs = rust_unit(TESTS[1]), rust_unit(TESTS[2])
     scene.decided(unit, D.WOULD_REPLAY)
     scene.ran(unit, 'u-would', command_matched=True)
+    scene.decided(differs, D.REPLAY, launch=LAUNCH)
+    scene.ran(differs, 'u-differs', command_matched=False, env={**START.env, 'DF_NEW': 'x'})
     report = scene.report()
+    assert _unit(report, differs).of_no_use_to_begin
 
     session_report.write_report(scene.directory, report)
 
