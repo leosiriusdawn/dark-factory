@@ -19,8 +19,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from _tree_scan import TREE_PASS_XDIST_GROUP
+from _tree_scan import (
+    ORCHESTRATOR_SRC,
+    REPO_ROOT,
+    TREE_PASS_XDIST_GROUP,
+    ParsedModule,
+    TreeAnalysis,
+    TreePass,
+)
 
+from orchestrator.merge_lane import restart_state
 from orchestrator.merge_lane.restart_state import (
     ByKind,
     Disposition,
@@ -189,7 +197,10 @@ def callee_name(value: ast.expr) -> str | None:
 
 def facts_of_source(path: str, source: str) -> FileStateFacts:
     """Every name *source* holds, unscoped; *path* is repo-relative."""
-    tree = ast.parse(source)
+    return facts_of_tree(path, ast.parse(source))
+
+
+def facts_of_tree(path: str, tree: ast.Module) -> FileStateFacts:
     reader = ClassStateReader()
     reader.visit(tree)
     bindings = tuple(module_bindings(tree))
@@ -295,6 +306,64 @@ def register_gaps(
         *restart_test_gaps(entries, repo_root),
     )
     return tuple(sorted(gaps, key=lambda gap: (gap.kind.value, gap.key)))
+
+
+def lane_state_facts(module: ParsedModule) -> FileStateFacts:
+    """A covered file's every name; elsewhere only its stateful classes, so a lane instance of one is found."""
+    path = module.path.relative_to(REPO_ROOT).as_posix()
+    if LANE_SCOPE.covers_file(path):
+        return facts_of_tree(path, module.tree)
+    if not module.may_name('self', 'cls'):
+        return FileStateFacts(path)
+    return FileStateFacts(path, stateful_classes=facts_of_tree(path, module.tree).stateful_classes)
+
+
+ANALYSIS = TreeAnalysis(name=Path(__file__).stem, files=ORCHESTRATOR_SRC, extract=lane_state_facts)
+TREE_ANALYSES = (ANALYSIS,)
+
+
+def live_gaps(tree_pass: TreePass, kind: GapKind) -> tuple[RegisterGap, ...]:
+    found = found_state(tree_pass.facts(ANALYSIS).values())
+    return tuple(gap for gap in register_gaps(found, restart_state.ENTRIES, REPO_ROOT) if gap.kind is kind)
+
+
+def by_file(gaps: Iterable[RegisterGap]) -> str:
+    files: dict[str, list[str]] = {}
+    for gap in gaps:
+        path, symbol = gap.key.split('::', 1)
+        files.setdefault(path, []).append(symbol)
+    return '\n'.join(f'{path}:\n  ' + '\n  '.join(symbols) for path, symbols in sorted(files.items()))
+
+
+def test_the_pass_saw_the_lane_s_sources(tree_pass: TreePass) -> None:
+    facts = {file.path: file for file in tree_pass.facts(ANALYSIS).values()}
+
+    assert facts[LANE_DIRECTORY + 'worker.py'].class_attributes
+    assert ('HostAllocator', '_slots') in facts[VERIFY_RUNNER].class_attributes
+
+
+def test_every_name_the_code_holds_has_a_register_entry(tree_pass: TreePass) -> None:
+    gaps = live_gaps(tree_pass, GapKind.UNDECLARED)
+
+    assert not gaps, f'{len(gaps)} name(s) the merge lane holds have no restart disposition; {UNDECLARED_DETAIL}:\n{by_file(gaps)}'
+
+
+def test_no_register_entry_names_state_the_code_no_longer_holds(tree_pass: TreePass) -> None:
+    gaps = live_gaps(tree_pass, GapKind.STALE)
+
+    assert not gaps, 'remove the entries naming state the code no longer holds:\n' + by_file(gaps)
+
+
+def test_no_name_is_registered_twice(tree_pass: TreePass) -> None:
+    gaps = live_gaps(tree_pass, GapKind.DUPLICATE)
+
+    assert not gaps, '\n'.join(gap.render() for gap in gaps)
+
+
+def test_every_restored_or_rebuilt_entry_names_a_restart_test_that_exists(tree_pass: TreePass) -> None:
+    gaps = live_gaps(tree_pass, GapKind.MISSING_RESTART_TEST)
+
+    assert not gaps, '\n'.join(gap.render() for gap in gaps)
 
 
 SEED_LANE = LANE_DIRECTORY
