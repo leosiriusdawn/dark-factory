@@ -519,7 +519,13 @@ from orchestrator.task_status import (
     TERMINAL_STATUSES,
     WORKFLOW_PRESERVE_STATUSES,
 )
-from orchestrator.task_verify_dispatch import LOCAL_RUNNER, TaskVerifyPort, verdict_runner
+from orchestrator.task_verify_dispatch import (
+    LOCAL_RUNNER,
+    TaskSelectorSourcePort,
+    TaskVerifyPort,
+    selector_input_for,
+    verdict_runner,
+)
 from orchestrator.task_verify_reds import record_green_after_red, record_task_verify_red
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.triage_text import clip_cause, clip_document, clip_passage, clip_summary
@@ -1839,6 +1845,7 @@ class TaskWorkflow:
         task_verify: TaskVerifyPort | None = None,
         task_priority: TaskPriorityLookup | None = None,
         verify_cache: CacheAccess | None = None,
+        task_selector: TaskSelectorSourcePort | None = None,
         stack_target: StackTarget | None = None,
         shadow_coordinator: ShadowPhaseSink | None = None,
         queued_work_launch: QueuedWorkLaunch | None = None,
@@ -1877,6 +1884,8 @@ class TaskWorkflow:
         self._task_verify = task_verify
         # The dispatcher's verify-result cache, which the pre-merge re-verify joins; None keeps it outside.
         self._verify_cache = verify_cache
+        # Task 8396: the harness's task selector source, which the pre-merge re-verify plans with; None plans with none.
+        self._task_selector = task_selector
         # Task 9908: the scheduler's tier/pin lookup, recorded on merge_queued;
         # None leaves those keys null.
         self._task_priority = task_priority
@@ -5025,6 +5034,7 @@ class TaskWorkflow:
         # honors. Fails open on contention.
         # lane_in_use is leaf δ's IN_USE span, kept separate from the
         # lease; its call-site spy lives in test_lane_in_use.py.
+        task_selector = await selector_input_for(self._task_selector, self.config, self._task_files)
         async with (
             self.git_ops.task_verify_lease(self.worktree),
             self.git_ops.lane_in_use(self.worktree),
@@ -5046,6 +5056,7 @@ class TaskWorkflow:
                 event_store=self.event_store,
                 # It does not go through TaskVerifyDispatcher, so it joins the harness's cache directly.
                 verify_cache=self._verify_cache,
+                task_selector=task_selector,
             )
         if self.event_store is not None:
             tip = await self._verified_tip('the post-rebase re-verify')
@@ -23164,6 +23175,7 @@ def build_workflow(
     task_verify: TaskVerifyPort | None = None,
     task_priority: TaskPriorityLookup | None = None,
     verify_cache: CacheAccess | None = None,
+    task_selector: TaskSelectorSourcePort | None = None,
     stack_target: StackTarget | None = None,
     shadow_coordinator: ShadowPhaseSink | None = None,
     queued_work_launch: QueuedWorkLaunch | None = None,
@@ -23208,6 +23220,7 @@ def build_workflow(
         task_verify=task_verify,
         task_priority=task_priority,
         verify_cache=verify_cache,
+        task_selector=task_selector,
         stack_target=stack_target,
         shadow_coordinator=shadow_coordinator,
         queued_work_launch=queued_work_launch,

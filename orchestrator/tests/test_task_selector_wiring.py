@@ -70,7 +70,7 @@ async def _post_rebase_reverify(
     assert await workflow._rebase_before_enqueue() is True
 
     assert verify.await_args is not None
-    return config, verify.await_args.kwargs
+    return config, dict(verify.await_args.kwargs)
 
 
 @pytest.mark.asyncio

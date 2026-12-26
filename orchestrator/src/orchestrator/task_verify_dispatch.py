@@ -121,6 +121,19 @@ class TaskSelectorSourcePort(Protocol):
     async def input_for(self, config: OrchestratorConfig, task_files: list[str]) -> TaskSelectorInput | None: ...
 
 
+async def selector_input_for(
+    source: TaskSelectorSourcePort | None, config: OrchestratorConfig, task_files: list[str] | None,
+) -> TaskSelectorInput | None:
+    """*source*'s input for a task verify of *task_files*.
+
+    None without a source, or when the verify derives its own files (no
+    *task_files*), which leaves no file list to read reach from.
+    """
+    if source is None or task_files is None:
+        return None
+    return await source.input_for(config, task_files)
+
+
 HostPolicy = VerifyTaskHostPolicy
 
 
@@ -623,7 +636,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         call = _VerifyCall(
             worktree, config, module_configs, task_files, attempt_id, task_id,
             archive_root, force_workspace, role, event_store, self._verify_cache,
-            await self._selector_input(config, task_files),
+            await selector_input_for(self._task_selector, config, task_files),
         )
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
@@ -639,14 +652,6 @@ class TaskVerifyDispatcher(DispatchRecords):
             raise
         self._record(call, draft.freeze(recorded_at=datetime.now(UTC)))
         return result
-
-    async def _selector_input(
-        self, config: OrchestratorConfig, task_files: list[str] | None,
-    ) -> TaskSelectorInput | None:
-        """None without a source, or when the verify derives its own files, which leaves it no file list to read."""
-        if self._task_selector is None or task_files is None:
-            return None
-        return await self._task_selector.input_for(config, task_files)
 
     def decision_for(self, task_id: str, attempt_id: int) -> DispatchDecision | None:
         """The latest decision recorded for this task attempt, if any."""

@@ -455,6 +455,8 @@ from orchestrator.task_ground_truth import (
 from orchestrator.task_meta_gc import TaskMetaGc
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_runtime import TaskRuntimeState, build_task_runtime_snapshot
+from orchestrator.task_selector_reach import task_selector_index_service
+from orchestrator.task_selector_source import TaskSelectorSource
 from orchestrator.task_status import (
     ACTIVE_TASK_STATUSES,
     TERMINAL_STATUSES,
@@ -1893,6 +1895,8 @@ class Harness:
 
     # Built by the 'shadow-eval' service; None until then, or when this run hosts none.
     _shadow_coordinator: ShadowCoordinator | None = None
+    # Built in __init__; None leaves the workflows this harness builds with no task selector source.
+    _task_selector: TaskSelectorSource | None = None
 
     def __init__(
         self, config: OrchestratorConfig, *, deployed_sha: DeployedSha | None = None,
@@ -2547,12 +2551,14 @@ class Harness:
             on_unavailable=self._bench_verify_host,
         )
         self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._task_selector = TaskSelectorSource(config.project_root)
         self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
         self._task_verify_dispatcher = TaskVerifyDispatcher(
             self._host_pool, self.git_ops, policy_of=policy_from_config,
             verify_cache=self._verify_cache,
             priority_wiring=self._verify_admission_priority_wiring(),
             lane_alarm=self._task_verify_lane_alarm,
+            task_selector=self._task_selector,
         )
         self._abandoned_member_sweep = AbandonedMemberSweep()
         self._merge_phase_strand_sweep = MergePhaseStrandSweep()
@@ -2833,8 +2839,8 @@ class Harness:
         deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
         merge-heartbeat, verify-admission-watch, flake-debt-drain,
         flake-debt-resolution, flake-ledger-health, progress-age,
-        idle-workflow-reaper, merge-test-schedule-fit, known-red-tick,
-        known-red-search, agent-cgroup-sweep, shadow-settle.
+        idle-workflow-reaper, merge-test-schedule-fit, task-selector-index,
+        known-red-tick, known-red-search, agent-cgroup-sweep, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2857,7 +2863,8 @@ class Harness:
         sweep, task 3792, whose kill switch is read per tick; the progress-age
         detector, task 3171, and the idle-workflow reaper, task 5153, whose
         kill switches are read per pass). merge-test-schedule-fit is always
-        registered and reads its mode per pass (task 12429). agent-cgroup-sweep
+        registered and reads its mode per pass (task 12429), and so is
+        task-selector-index (task 8396). agent-cgroup-sweep
         always runs and is a no-op unless startup split the service (task 10462).
         """
         if self._lifecycle is not None:
@@ -3096,6 +3103,11 @@ class Harness:
         registry.register(self._idle_workflow_reaper_service(sweep_backoff))
         registry.register(model_fit_background_service(
             lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(task_selector_index_service(
+            lambda: self.config, backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             streak_port=streak_port,
         ))
@@ -11706,6 +11718,7 @@ class Harness:
                 task_verify=self._task_verify_dispatcher,
                 task_priority=self._task_priority,
                 verify_cache=self._verify_cache,
+                task_selector=self._task_selector,
                 resume_session_id=recovered_session,
                 run_id=self._run_id,
                 # ε (task 3733): the harness IS the sink — it owns the streak,
