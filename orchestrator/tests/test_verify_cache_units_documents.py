@@ -83,7 +83,7 @@ def _recorded_run() -> dict[str, Any]:
         'class': 'rust',
         'code': ['identity-1'],
         'command': {'argv': ['target/debug/deps/harness_modal-0123', '--exact', 'free_vibration::cantilever'],
-                    'start': _start()},
+                    'cwd': '@DF_CHECKOUT@/crates/reify-eval', 'start': _start()},
         'launch': {'start': _start(), 'files': {'.config/nextest.toml': 'sha256:aa'}, 'facts': {'nextest': '0.9.136'}},
         'observations': [
             {'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json', 'answer': 'blob:1f 100644'},
@@ -448,10 +448,27 @@ class TestReport:
         run['command']['start']['affinity'] = [3, 1]
         _refused(docs.load_report, _report(recordings=[run]), 'affinity')
 
+    @pytest.mark.parametrize('cwd', [None, ''])
+    def test_a_recorded_command_without_a_start_directory_is_refused(self, cwd):
+        run = _recorded_run()
+        if cwd is None:
+            del run['command']['cwd']
+        else:
+            run['command']['cwd'] = cwd
+        _refused(docs.load_report, _report(recordings=[run]), 'cwd')
+
     def test_a_recording_with_an_unknown_observation_kind_is_refused(self):
         run = _recorded_run()
         run['observations'][0]['kind'] = 'smell'
         _refused(docs.load_report, _report(recordings=[run]), 'kind', 'smell')
+
+
+class TestTheCommand:
+    def test_a_command_with_its_start_directory_round_trips(self):
+        command = docs.TestUnitCommand.from_wire(_recorded_run()['command'])
+
+        assert command.cwd == '@DF_CHECKOUT@/crates/reify-eval'
+        assert docs.TestUnitCommand.from_wire(command.to_wire()) == command
 
 
 class TestNames:

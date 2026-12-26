@@ -30,7 +30,9 @@ def run(
         test_unit=test_unit,
         unit_class=unit_class,
         code=('identity-1',),
-        command=docs.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), _START),
+        command=docs.TestUnitCommand(
+            ('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', _START,
+        ),
         launch=_LAUNCH,
         observations=observations,
         outputs=(docs.RecordedOutput('{output:0}', b'counts: 1\n'),),

@@ -6,6 +6,7 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from contextlib import ExitStack
@@ -19,7 +20,7 @@ import pytest
 from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, held, write_unit
 from df_access_classes import TrackedTree
 
-from orchestrator.verify_cache.units import collector, journal, observations
+from orchestrator.verify_cache.units import collector, journal, observations, tagged_fields
 from orchestrator.verify_cache.units import documents as docs
 
 R = docs.NotRecordedReason
@@ -197,6 +198,21 @@ class TestTheCommandFile:
         command = replace(COMMAND, start=replace(COMMAND.start, affinity=(), limits={'core': (None, None)}))
 
         assert collector.read_command(collector.render_command(command)) == command
+
+    def test_the_start_directory_reads_back(self) -> None:
+        command = replace(COMMAND, cwd=collector.CHECKOUT_PLACEHOLDER)
+
+        assert collector.read_command(collector.render_command(command)).cwd == collector.CHECKOUT_PLACEHOLDER
+
+    @pytest.mark.parametrize('times', [0, 2])
+    def test_a_command_file_naming_its_start_directory_other_than_once_is_refused(self, times: int) -> None:
+        rendered = collector.render_command(COMMAND)
+        cwd_field = b'cwd\0' + os.fsencode(COMMAND.cwd) + b'\0'
+        assert rendered.count(cwd_field) == 1, rendered
+        changed = rendered.replace(cwd_field, cwd_field * times)
+
+        with pytest.raises(tagged_fields.FieldsError, match='cwd'):
+            collector.read_command(changed)
 
 
 # --- the collector's life ---------------------------------------------------------------------------

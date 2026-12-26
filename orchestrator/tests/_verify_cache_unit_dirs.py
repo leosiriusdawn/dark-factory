@@ -21,6 +21,7 @@ TRACED_PID = 200
 TRACER_CPU_LINE = b'201 0.010000 0.020000\n'
 COMMAND = TestUnitCommand(
     argv=('sh', 'scripts/probe.sh', collector.output_placeholder(1)),
+    cwd=f'{collector.CHECKOUT_PLACEHOLDER}/sub',
     start=ProcessStart(
         env=MappingProxyType({
             'PATH': '/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': collector.UNIT_TEMP_PLACEHOLDER,

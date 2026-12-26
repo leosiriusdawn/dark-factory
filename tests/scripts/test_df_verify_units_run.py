@@ -90,10 +90,11 @@ class Scene:
 
     def call(
         self, arguments: Sequence[str], session: Mapping[str, str], extra: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.built.client), *arguments], cwd=self.checkout, env=self.env(session, extra), capture_output=True,
-            text=True, timeout=CALL_TIMEOUT_SECONDS, check=False,
+            [str(self.built.client), *arguments], cwd=cwd or self.checkout, env=self.env(session, extra),
+            capture_output=True, text=True, timeout=CALL_TIMEOUT_SECONDS, check=False,
         )
 
     def start(self, arguments: Sequence[str], session: Mapping[str, str]) -> subprocess.Popen[str]:
@@ -116,8 +117,10 @@ class Scene:
         return exported
 
 
-def _run_arguments(unit: str, *argv: str, attempt: int = 1, extra: Sequence[str] = ()) -> list[str]:
-    return ['run', '--class', 'infra', '--unit', unit, '--attempt', str(attempt), *extra, '--policy', 'policy.toml',
+def _run_arguments(
+    unit: str, *argv: str, attempt: int = 1, extra: Sequence[str] = (), policy: str = 'policy.toml',
+) -> list[str]:
+    return ['run', '--class', 'infra', '--unit', unit, '--attempt', str(attempt), *extra, '--policy', policy,
             '--', *argv]
 
 
@@ -442,3 +445,80 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
     assert not [write for write in units['scripts/plain.py'].writes if write.path.startswith('__pycache__')]
     assert any(write.path.startswith('__pycache__/mod.') for write in units['scripts/isolated.py'].writes), (
         units['scripts/isolated.py'].writes)
+
+
+# --- the start directory and the checkout placeholder (esc-15445-1) --------------------------------
+
+CHECKOUT = collector.CHECKOUT_PLACEHOLDER
+
+
+def _command(session: Mapping[str, str], unit: str) -> docs.TestUnitCommand:
+    command = _collected(session)[unit].command
+    assert command is not None, unit
+    return command
+
+
+def _run_from(scene: Scene, session: Mapping[str, str], unit: str, checkout: Path, relative: str, **kwargs) -> None:
+    ran = scene.call(_run_arguments(unit, 'sh', '-c', 'true', policy=str(checkout / 'policy.toml')), session,
+                     cwd=checkout / relative, **kwargs)
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_the_start_directory_is_kept_beneath_the_checkout_placeholder(scene: Scene) -> None:
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/in-sub.sh', scene.checkout, 'sub')
+    _run_from(scene, session, 'scripts/at-root.sh', scene.checkout, '.')
+    assert scene.call(['close'], session).returncode == 0
+
+    assert _command(session, 'scripts/in-sub.sh').cwd == f'{CHECKOUT}/sub'
+    assert _command(session, 'scripts/at-root.sh').cwd == CHECKOUT
+
+
+def test_values_beneath_the_checkout_or_a_second_root_are_kept_as_the_placeholder(
+    scene: Scene, tmp_path: Path,
+) -> None:
+    second = (tmp_path / 'canon').resolve()
+    (scene.checkout / 'policy.toml').write_text(f'schema = "df.verify-policy/1"\nsecond_roots = ["{second}"]\n')
+    session = scene.session()
+    beneath, alongside = str(scene.checkout / 'sub' / 'a.txt'), f'{scene.checkout}-other/a.txt'
+
+    ran = scene.call(
+        _run_arguments('scripts/values.sh', 'sh', '-c', 'true', beneath, alongside), session,
+        extra={'DF_TEST_BENEATH': beneath, 'DF_TEST_SECOND': f'{second}/ws/x', 'DF_TEST_ROOT': str(scene.checkout),
+               'DF_TEST_ALONGSIDE': alongside},
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert scene.call(['close'], session).returncode == 0
+
+    command = _command(session, 'scripts/values.sh')
+    assert command.argv[-2:] == (f'{CHECKOUT}/sub/a.txt', alongside)
+    env = command.start.env
+    assert env['DF_TEST_BENEATH'] == f'{CHECKOUT}/sub/a.txt'
+    assert env['DF_TEST_SECOND'] == f'{CHECKOUT}/ws/x'
+    assert env['DF_TEST_ROOT'] == CHECKOUT
+    assert env['DF_TEST_ALONGSIDE'] == alongside
+
+
+def test_one_script_started_alike_in_two_checkouts_collects_equal_commands(scene: Scene, tmp_path: Path) -> None:
+    other = tmp_path / 'another-checkout'
+    shutil.copytree(scene.checkout, other, symlinks=True)
+    other = other.resolve()
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/here.sh', scene.checkout, 'sub')
+    _run_from(scene, session, 'scripts/there.sh', other, 'sub')
+    assert scene.call(['close'], session).returncode == 0
+
+    assert _command(session, 'scripts/here.sh') == _command(session, 'scripts/there.sh')
+
+
+def test_the_clients_command_file_is_the_one_python_renders(scene: Scene) -> None:
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/in-sub.sh', scene.checkout, 'sub', extra={'DF_TEST_AT': str(scene.checkout)})
+    entered = _entered(session, 'scripts/in-sub.sh')
+    written = (journal.unit_directory(Path(session[df_verify_units.SESSION_VARIABLE]), entered.unit_dir)
+               / journal.COMMAND).read_bytes()
+
+    assert collector.render_command(collector.read_command(written)) == written
