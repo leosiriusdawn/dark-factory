@@ -65,8 +65,10 @@ _GIT_REGULAR = '100644'
 _GIT_EXECUTABLE = '100755'
 _CHUNK_BYTES = 1 << 20
 _OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+#: The type a regular file answers with.
+_REGULAR: Final = 'file'
 _TYPES = (
-    (stat.S_ISREG, 'file'), (stat.S_ISDIR, 'directory'), (stat.S_ISLNK, 'symlink'), (stat.S_ISFIFO, 'fifo'),
+    (stat.S_ISREG, _REGULAR), (stat.S_ISDIR, 'directory'), (stat.S_ISLNK, 'symlink'), (stat.S_ISFIFO, 'fifo'),
     (stat.S_ISSOCK, 'socket'), (stat.S_ISCHR, 'character-device'), (stat.S_ISBLK, 'block-device'),
 )
 
@@ -140,6 +142,18 @@ class NotAskable:
 Ask: TypeAlias = Callable[[ObservationKind, str], Asked | NotAskable]
 
 
+def answers_as_stored(observation: Observation, ask: Ask) -> bool:
+    """Whether *observation*, asked again through *ask*, answers as it was stored."""
+    asked = ask(observation.kind, observation.path)
+    return isinstance(asked, Asked) and asked.answer == observation.answer
+
+
+def program_answer(identity: str | None, file_type: str = _REGULAR) -> str:
+    """What a PROGRAM observation stores: the content identity of what it read, and its type; a
+    test program, a regular file, answers program_answer(its identity)."""
+    return _canonical({'identity': identity, 'type': file_type})
+
+
 @dataclass(frozen=True)
 class Reads:
     """The reads an answer is made of, besides its stats: a file's bytes, a directory's sorted
@@ -168,7 +182,7 @@ def _entry_type(entry: os.DirEntry[str]) -> str:
     if entry.is_dir(follow_symlinks=False):
         return 'directory'
     if entry.is_file(follow_symlinks=False):
-        return 'file'
+        return _REGULAR
     return _type(entry.stat(follow_symlinks=False))
 
 
@@ -302,7 +316,7 @@ class Asker:
             return _error_answer(exc)
         except ElfError:
             return Asked(_canonical({'error': _NOT_A_PROGRAM}), None)
-        return Asked(_canonical({'identity': read.digest, 'type': _type(read.found)}), read.changed_at_ns)
+        return Asked(program_answer(read.digest, _type(read.found)), read.changed_at_ns)
 
     def _tree(self, path: str) -> Asked:
         """Every entry beneath the directory, by its name relative to it and its type, sorted; a

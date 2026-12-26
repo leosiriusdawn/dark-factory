@@ -57,7 +57,7 @@ from orchestrator.verify_cache.units.documents import (
     require_test_unit,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Ask, Asked, Asker, NotAskable
+from orchestrator.verify_cache.units.observations import Ask, Asker, answers_as_stored
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -162,13 +162,7 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
 def holds(run: RecordedRun, code: Sequence[str], ask: Ask) -> bool:
     """Whether *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
     decided at run) and every observation asked again answers as it did."""
-    return run.code == tuple(code) and all(
-        _answers(ask(observation.kind, observation.path), observation.answer) for observation in run.observations
-    )
-
-
-def _answers(asked: Asked | NotAskable, answer: str) -> bool:
-    return isinstance(asked, Asked) and asked.answer == answer
+    return run.code == tuple(code) and all(answers_as_stored(observation, ask) for observation in run.observations)
 
 
 def real_ask(checkout: Checkout, asker: Asker) -> Ask:
