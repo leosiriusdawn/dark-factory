@@ -1687,6 +1687,10 @@ _QUEUE_FILERS_OUTSIDE_THE_SWEEP: dict[str, str] = {
     'fused_memory.middleware.task_refile':
         "only reads the source's pending escalations (`get_by_task`) and "
         'files nothing, so there is no anchor to squat',
+    'fused_memory.middleware.task_interceptor':
+        'only hands the queue path to `deferral_gate.corroborate`, which reads '
+        "an until_escalation hold's escalation (`EscalationQueue.get`) and "
+        'files nothing, so there is no anchor to squat',
 }
 
 

@@ -38,6 +38,7 @@ from shared.task_deferral import (
     NeedsHumanReason,
     PlanningDeferral,
     UntilConditionRequest,
+    UntilEscalationRequest,
     parse_request,
     record_to_json,
 )
@@ -47,6 +48,13 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
 HUMAN_DECOMPOSED_NOTE = 'human_decomposed: possibly an uncommitted planning birth'
+
+
+WATCHER_HOLD: dict[str, Any] = {
+    'escalation_id': 'esc-4681-3',
+    'until_condition': 'Leo rules esc-4681-3',
+    'reason': 'held behind the info question',
+}
 
 
 def wire_row(task_id: int, *, status: str = 'deferred', metadata: object = None, **extra: Any) -> dict[str, Any]:
@@ -116,6 +124,46 @@ class TestPlanRow:
         assert plan.source == Source.TRIGGER
         assert plan.request == UntilConditionRequest(condition='t', reason='migrated from metadata.trigger')
 
+    def test_an_x_deferral_naming_an_escalation_maps_to_until_escalation(self) -> None:
+        plan = planned(row(9, x_deferral=WATCHER_HOLD))
+
+        assert plan.source == Source.X_DEFERRAL == 'x_deferral'
+        assert plan.mapped_kind is DeferralKind.UNTIL_ESCALATION
+        assert plan.request == UntilEscalationRequest(
+            escalation_id='esc-4681-3', reason='migrated from metadata.x_deferral'
+        )
+        assert plan.fallback is None
+
+    @pytest.mark.parametrize(
+        'x_deferral',
+        [
+            {'ruled_by': 'leo', 'until_condition': 'the vendor answers', 'reason': 'free-form'},
+            {'escalation_id': None, 'until_condition': 'Leo rules', 'reason': 'interim'},
+            'held until Leo rules',
+        ],
+        ids=['free-form', 'null-escalation', 'not-an-object'],
+    )
+    def test_an_x_deferral_without_an_escalation_maps_nothing(self, x_deferral: object) -> None:
+        plan = planned(row(9, x_deferral=x_deferral))
+
+        assert plan.source is None
+        assert plan.mapped_kind is DeferralKind.LEGACY_UNKNOWN
+        assert 'x_deferral with escalation_id' in reason_of(plan)
+
+    def test_x_coalesced_into_wins_over_an_x_deferral_escalation(self) -> None:
+        plan = planned(row(9, x_coalesced_into=5255, x_deferral=WATCHER_HOLD))
+
+        assert plan.source == Source.X_COALESCED_INTO
+
+    def test_a_malformed_escalation_id_is_a_predicted_fallback(self) -> None:
+        plan = planned(row(9, x_deferral={**WATCHER_HOLD, 'escalation_id': 'esc 1'}))
+
+        assert plan.fallback == Fallback(
+            source=Source.X_DEFERRAL, value='esc 1', reason_code=DeferralInvalidReason.INVALID_VALUE
+        )
+        assert plan.request.kind is DeferralKind.LEGACY_UNKNOWN
+        assert 'metadata.x_deferral' in reason_of(plan) and 'invalid_value' in reason_of(plan)
+
     @pytest.mark.parametrize(
         'metadata',
         [
@@ -139,7 +187,10 @@ class TestPlanRow:
     def test_the_legacy_reason_names_what_each_mapping_needs(self, metadata: dict[str, Any]) -> None:
         reason = reason_of(planned(row(**metadata)))
 
-        assert reason == 'migrated: no mapped legacy key (x_coalesced_into, deferred_watch with trigger, x_armed_by)'
+        assert reason == (
+            'migrated: no mapped legacy key '
+            '(x_coalesced_into, deferred_watch with trigger, x_armed_by, x_deferral with escalation_id)'
+        )
 
     @pytest.mark.parametrize(('flag', 'noted'), [(True, True), ('yes', True), (False, False), (None, False)])
     def test_legacy_unknown_notes_a_human_decomposed_row(self, flag: object, noted: bool) -> None:
@@ -501,6 +552,53 @@ class TestMigrationRun:
         assert any('#311' in line and 'carrier_is_self' in line for line in fallbacks)
         assert any('#312' in line and 'text_too_long' in line for line in fallbacks)
         assert result.count(root, 'stamped') == 3
+
+    def test_an_interim_watcher_hold_is_planned_and_stamped_until_escalation(
+        self, migrate: Any, serve: Any, make_root: Any
+    ) -> None:
+        root = make_root('A')
+        fake = serve({str(root): [wire_row(320, x_deferral=WATCHER_HOLD)]})
+
+        dry = migrate(*_roots(root))
+        applied = migrate(*_roots(root), '--apply')
+
+        assert dry.ids(root, 'until_escalation') == {320}
+        assert applied.code == migrate_deferrals.MigrationExit.OK
+        (write,) = fake.calls_to('set_task_status')
+        assert write['deferral'] == {
+            'kind': 'until_escalation',
+            'escalation_id': 'esc-4681-3',
+            'reason': 'migrated from metadata.x_deferral',
+        }
+        assert _record_kind(fake, root, 320) == 'until_escalation'
+        assert applied.count(root, 'stamped') == 1
+
+    def test_a_refused_escalation_falls_back_to_legacy_unknown_and_reapplies_nothing(
+        self, migrate: Any, serve: Any, make_root: Any
+    ) -> None:
+        root = make_root('A')
+        fake = serve({str(root): [wire_row(321, x_deferral=WATCHER_HOLD)]})
+        fake.refuse_kind(str(root), 321, 'until_escalation', DeferralInvalidReason.ESCALATION_NOT_PENDING)
+
+        result = migrate(*_roots(root), '--apply')
+
+        assert result.code == migrate_deferrals.MigrationExit.OK
+        refused, fallback = [call['deferral'] for call in fake.calls_to('set_task_status')]
+        assert refused['kind'] == 'until_escalation'
+        assert fallback['kind'] == 'legacy_unknown'
+        for text in ('metadata.x_deferral', 'esc-4681-3', 'escalation_not_pending'):
+            assert text in fallback['reason']
+        assert _record_kind(fake, root, 321) == 'legacy_unknown'
+        assert any(
+            '#321' in line and 'escalation_not_pending' in line
+            for line in result.lines_with(root, 'fallback #')
+        )
+        writes = len(fake.calls_to('set_task_status'))
+
+        again = migrate(*_roots(root), '--apply')
+
+        assert len(fake.calls_to('set_task_status')) == writes
+        assert again.count(root, 'stamped') == 0
 
     def test_a_row_moved_since_read_is_reported_and_left_alone(
         self, migrate: Any, serve: Any, make_root: Any

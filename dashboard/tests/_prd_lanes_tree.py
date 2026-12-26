@@ -32,6 +32,7 @@ from shared.task_deferral import (
     LegacyUnknownDeferral,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
     record_to_json,
 )
 
@@ -46,6 +47,10 @@ CANCELLED_CARRIER = 903
 MISSING_CARRIER = 999
 """A carrier no store row holds."""
 STAMPED_BY = 'claude-task-6584-fixture'
+ESCALATION_PENDING = 'esc-391-1'
+ESCALATION_RULED = 'esc-392-1'
+ESCALATION_UNFILED = 'esc-393-1'
+"""Named by an until_escalation hold and filed in no queue; each harness asserts its own reading."""
 CONDITION = 'the upstream 2.0 release ships'
 _NO_EVENTS: Mapping[int, datetime] = MappingProxyType({})
 
@@ -61,6 +66,7 @@ class FiledEscalation(NamedTuple):
     escalation_id: str
     task_id: int
     level: int
+    status: str = 'pending'
 
 
 class Scenario(NamedTuple):
@@ -252,6 +258,17 @@ def lanes_tree(
         }),
         'invalid_record': Scenario({317: task('deferred', deferral={'kind': 'no_such_kind'})}),
         'legacy_record': Scenario({318: deferred(LegacyUnknownDeferral(**stamped(2)))}),
+        'parked_by_escalation': Scenario(
+            {391: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_PENDING, **stamped(2)))},
+            escalations=(FiledEscalation(ESCALATION_PENDING, 391, level=0),),
+        ),
+        'escalation_ruled': Scenario(
+            {392: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_RULED, **stamped(2)))},
+            escalations=(FiledEscalation(ESCALATION_RULED, 392, level=0, status='resolved'),),
+        ),
+        'escalation_unfiled': Scenario(
+            {393: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_UNFILED, **stamped(2)))},
+        ),
         'milestone_unfired': Scenario({321: task('pending', milestone=future)}),
         'milestone_fired': Scenario({331: task('pending', milestone=past)}),
         'milestone_malformed': Scenario({341: task('pending', milestone={'mode': 'dated'})}),

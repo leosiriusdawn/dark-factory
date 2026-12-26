@@ -4,10 +4,11 @@ The kinds, the records and the needs-human verdict are ``shared.task_deferral``'
 this module only words them. The texts are
 ``plans/deferral-flip-condition-prd.md`` decision 10's.
 
-A hold whose referent was not read is drawn UNKNOWN. Only an unread holder
-also needs a human, because only it has a shared-model reason
-(LIVENESS_UNKNOWN). An unread carrier has none, and unmeasured carrier statuses
-must not read as 'carrier missing', so it gets no verdict.
+A hold whose referent was not read is drawn UNKNOWN. An unread holder or
+escalation also needs a human, because each has a shared-model reason
+(LIVENESS_UNKNOWN, ESCALATION_UNKNOWN). An unread carrier has none, and
+unmeasured carrier statuses must not read as 'carrier missing', so it gets no
+verdict.
 """
 
 from __future__ import annotations
@@ -30,16 +31,21 @@ from shared.process_identity import (
 from shared.task_deferral import (
     CarriedByDeferral,
     Deferral,
+    EscalationState,
     HeldBySessionDeferral,
     InvalidRecord,
     LegacyUnknownDeferral,
     NeedsHumanReason,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
+    escalation_state_of,
     needs_human,
     parse_record,
 )
 from shared.task_statuses import TaskStatus
+
+from dashboard.data.escalation_corpus import StatusLookup
 
 __all__ = [
     'UNREAD',
@@ -47,6 +53,8 @@ __all__ = [
     'HoldState',
     'carrier_ids',
     'deferral_row_fields',
+    'escalation_holds',
+    'escalation_states',
     'read_liveness',
     'session_holders',
 ]
@@ -70,13 +78,20 @@ class HoldReads:
             no carrier reads as missing.
         holder_liveness: Each held_by_session row's holder liveness, by row id.
             An absent id or ``None`` means the holder was not read.
+        escalation_states: Each until_escalation hold's escalation, by
+            escalation id. An absent id or ``None`` means it was not read.
     """
 
     carrier_statuses: Mapping[int, str] | None
     holder_liveness: Mapping[int, Liveness | None]
+    escalation_states: Mapping[str, EscalationState | None]
 
 
-UNREAD: Final = HoldReads(carrier_statuses=None, holder_liveness=MappingProxyType({}))
+UNREAD: Final = HoldReads(
+    carrier_statuses=None,
+    holder_liveness=MappingProxyType({}),
+    escalation_states=MappingProxyType({}),
+)
 
 _CARRIER_QUALIFIERS: Final[Mapping[NeedsHumanReason | None, str]] = {
     None: '',
@@ -85,6 +100,15 @@ _CARRIER_QUALIFIERS: Final[Mapping[NeedsHumanReason | None, str]] = {
     NeedsHumanReason.CARRIER_MISSING: ' (carrier missing)',
 }
 _CARRIER_NOT_READ_QUALIFIER: Final = ' (carrier status unknown)'
+_ESCALATION_QUALIFIERS: Final[Mapping[NeedsHumanReason | None, str]] = {
+    None: '',
+    NeedsHumanReason.ESCALATION_RULED: ' (closable)',
+    NeedsHumanReason.ESCALATION_MISSING: ' (orphaned)',
+    NeedsHumanReason.ESCALATION_UNKNOWN: ' (escalation status unknown)',
+}
+_UNREAD_REFERENT_VERDICTS: Final = frozenset(
+    {NeedsHumanReason.LIVENESS_UNKNOWN, NeedsHumanReason.ESCALATION_UNKNOWN}
+)
 _LIVENESS_WORDS: Final[Mapping[Liveness | None, str]] = {
     Liveness.ALIVE: 'live',
     Liveness.DEAD: 'lost, releasing',
@@ -121,17 +145,20 @@ _CARRIER_NOT_READ: Final = _NotRead.NOT_READ
 
 @dataclass(frozen=True)
 class _Referents:
-    """``needs_human``'s two referent arguments for one hold; each kind ignores the other one.
+    """``needs_human``'s referent arguments for one hold; each kind ignores the others.
 
     Attributes:
         carrier_status: ``None`` when the carrier is absent from measured
             carrier statuses; ``_CARRIER_NOT_READ`` when they were not measured.
         liveness: ``None`` when the holder was not read, as the shared model
             spells it.
+        escalation: ``None`` when the escalation was not read, as the shared
+            model spells it.
     """
 
     carrier_status: TaskStatus | _NotRead | None = None
     liveness: Liveness | None = None
+    escalation: EscalationState | None = None
 
 
 def _is_deferred(task: Mapping[str, Any]) -> bool:
@@ -149,6 +176,44 @@ def carrier_ids(rows: Iterable[Mapping[str, Any]]) -> frozenset[int]:
         for record in (_record_of(row) for row in rows if _is_deferred(row))
         if isinstance(record, CarriedByDeferral)
     )
+
+
+def escalation_holds(rows: Iterable[Mapping[str, Any]]) -> dict[str, datetime]:
+    """Each escalation a DEFERRED row is held on, with the latest ``stamped_at`` among those rows."""
+    holds: dict[str, datetime] = {}
+    for record in (_record_of(row) for row in rows if _is_deferred(row)):
+        if isinstance(record, UntilEscalationDeferral):
+            previous = holds.get(record.escalation_id)
+            if previous is None or record.stamped_at > previous:
+                holds[record.escalation_id] = record.stamped_at
+    return holds
+
+
+def _escalation_state(
+    escalation_id: str, held_since: datetime, lookup: StatusLookup
+) -> EscalationState | None:
+    status = lookup.found.get(escalation_id)
+    if status is not None:
+        return escalation_state_of(status)
+    if lookup.proves_absent(escalation_id, existed_by=held_since):
+        return EscalationState.NOT_FOUND
+    return None
+
+
+def escalation_states(
+    holds: Mapping[str, datetime], lookup: StatusLookup | None
+) -> dict[str, EscalationState | None]:
+    """Each held escalation as its hold reads it; ``None`` where *lookup* cannot say.
+
+    *holds* maps each escalation to its latest hold stamp: a walk older than
+    that stamp cannot prove the escalation absent.
+    """
+    if lookup is None:
+        return dict.fromkeys(holds)
+    return {
+        escalation_id: _escalation_state(escalation_id, held_since, lookup)
+        for escalation_id, held_since in holds.items()
+    }
 
 
 def session_holders(rows: Iterable[Mapping[str, Any]]) -> dict[int, ProcessIdentity]:
@@ -187,6 +252,8 @@ def _referents(task_id: int, record: Deferral | InvalidRecord, reads: HoldReads)
         return _carrier_referents(record, reads)
     if isinstance(record, HeldBySessionDeferral):
         return _Referents(liveness=reads.holder_liveness.get(task_id))
+    if isinstance(record, UntilEscalationDeferral):
+        return _Referents(escalation=reads.escalation_states.get(record.escalation_id))
     return _Referents()
 
 
@@ -195,12 +262,14 @@ def _verdict(
 ) -> NeedsHumanReason | None:
     if referents.carrier_status is _CARRIER_NOT_READ:
         return None
-    return needs_human(record, now, referents.carrier_status, referents.liveness)
+    return needs_human(
+        record, now, referents.carrier_status, referents.liveness, escalation=referents.escalation
+    )
 
 
 def _state(verdict: NeedsHumanReason | None, referents: _Referents) -> HoldState:
-    holder_unread = verdict is NeedsHumanReason.LIVENESS_UNKNOWN
-    if referents.carrier_status is _CARRIER_NOT_READ or holder_unread:
+    referent_unread = verdict in _UNREAD_REFERENT_VERDICTS
+    if referents.carrier_status is _CARRIER_NOT_READ or referent_unread:
         return HoldState.UNKNOWN
     return HoldState.HELD if verdict is None else HoldState.NEEDS_HUMAN
 
@@ -230,6 +299,8 @@ def _label(
             return f'parked until {record.condition}{_lapse_clause(record)}'
         case HeldBySessionDeferral():
             return f'held by session {record.holder.pid} ({_LIVENESS_WORDS[referents.liveness]})'
+        case UntilEscalationDeferral():
+            return f'parked until {record.escalation_id} is ruled{_ESCALATION_QUALIFIERS[verdict]}'
         case PlanningDeferral():
             return 'planning batch'
         case LegacyUnknownDeferral():

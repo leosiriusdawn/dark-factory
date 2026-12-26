@@ -659,6 +659,7 @@ def _unit_rows(
     hold_reads = HoldReads(
         carrier_statuses=known_statuses_if_referenced_read(snapshot),
         holder_liveness=snapshot.holder_liveness,
+        escalation_states=snapshot.hold_escalations,
     )
     unit_rows: list[UnitRow] = []
     for task in tasks:

@@ -64,6 +64,7 @@ class Source(StrEnum):
     X_COALESCED_INTO = 'x_coalesced_into'
     TRIGGER = 'trigger'
     X_ARMED_BY = 'x_armed_by'
+    X_DEFERRAL = 'x_deferral'
 
 
 class _Mapped(NamedTuple):
@@ -81,6 +82,14 @@ def _watch_trigger(metadata: Mapping[str, Any]) -> _Mapped | None:
     if metadata.get(DEFERRED_WATCH) is None or value is None:
         return None
     return _Mapped(value, {'kind': DeferralKind.UNTIL_CONDITION, 'condition': value})
+
+
+def _deferral_escalation(metadata: Mapping[str, Any]) -> _Mapped | None:
+    hold = metadata.get(Source.X_DEFERRAL)
+    if not isinstance(hold, Mapping) or hold.get('escalation_id') is None:
+        return None
+    escalation_id = hold['escalation_id']
+    return _Mapped(escalation_id, {'kind': DeferralKind.UNTIL_ESCALATION, 'escalation_id': escalation_id})
 
 
 def _armed_by(metadata: Mapping[str, Any]) -> _Mapped | None:
@@ -101,6 +110,7 @@ _MAPPINGS: Final = (
     _LegacyMapping(Source.X_COALESCED_INTO, Source.X_COALESCED_INTO, _coalesced_into),
     _LegacyMapping(Source.TRIGGER, f'{DEFERRED_WATCH} with {Source.TRIGGER}', _watch_trigger),
     _LegacyMapping(Source.X_ARMED_BY, Source.X_ARMED_BY, _armed_by),
+    _LegacyMapping(Source.X_DEFERRAL, f'{Source.X_DEFERRAL} with escalation_id', _deferral_escalation),
 )
 _NO_MAPPING_REASON: Final = f'migrated: no mapped legacy key ({", ".join(mapping.needs for mapping in _MAPPINGS)})'
 
@@ -206,7 +216,9 @@ def carrier_reason(plan: RowPlan, carrier_statuses: Mapping[int, TaskStatus], *,
     if not isinstance(request, CarriedByRequest):
         return None
     record = stamp(request, stamped_at=now, stamped_by=MIGRATION_AGENT_ID, deferred_at=None)
-    return needs_human(record, now, carrier_statuses.get(request.carrier_task_id), None)
+    return needs_human(
+        record, now, carrier_statuses.get(request.carrier_task_id), None, escalation=None
+    )
 
 
 class MigrationExit(IntEnum):

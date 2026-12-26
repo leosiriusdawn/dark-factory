@@ -399,6 +399,66 @@ def pending_escalation_ids(
     return PendingEscalations(_pending_ids_by(scan, lambda escalation: escalation.task_id))
 
 
+@dataclass(frozen=True, slots=True)
+class StatusLookup:
+    """The statuses of named escalations in one queue, and whether an absent id is truly absent.
+
+    Attributes:
+        found: Each named escalation the walk found, by id, with its status.
+        complete: Every file at that queue's root and archive was read, so an
+            id absent from ``found`` is in neither tier.
+        as_of: The instant the corpus walk was stamped.
+    """
+
+    found: Mapping[str, str]
+    complete: bool
+    as_of: datetime
+
+    def proves_absent(self, escalation_id: str, *, existed_by: datetime) -> bool:
+        """Whether the walk shows *escalation_id* absent, given it is known to exist by *existed_by*.
+
+        A partial walk, or one older than *existed_by*, proves nothing.
+        """
+        return (
+            self.complete
+            and escalation_id not in self.found
+            and self.as_of >= existed_by
+        )
+
+
+def _statuses_by_id(scan: QueueScan, ids: frozenset[str]) -> dict[str, str]:
+    """Each id's status in *scan*.
+
+    A walk carries at most one copy of an id: the root-wins rule lives in
+    ``escalation/src/escalation/scan.py::iter_all_escalation_paths``.
+    """
+    return {
+        record.escalation.id: record.escalation.status
+        for record in scan.records
+        if record.escalation.id in ids
+    }
+
+
+def escalation_statuses(
+    corpus_datum: Datum[EscalationCorpus], queue_id: str, ids: Iterable[str],
+) -> StatusLookup | None:
+    """The statuses of *ids* in the queue *queue_id*; None when the corpus or queue was not read."""
+    corpus = corpus_datum.value
+    if corpus is None:
+        return None
+    try:
+        scan = corpus.scan(queue_id)
+    except KeyError:
+        return None
+    if corpus_datum.as_of is None:
+        raise ValueError(f'the escalation corpus walk over {queue_id} carries no as_of')
+    return StatusLookup(
+        found=MappingProxyType(_statuses_by_id(scan, frozenset(ids))),
+        complete=scan.reached and not scan.unreadable,
+        as_of=corpus_datum.as_of,
+    )
+
+
 class MissKind(enum.StrEnum):
     """Why no escalation record was served: the record is not there, or the queue was not read."""
 

@@ -7,9 +7,10 @@ Run it as ``uv run --project shared python scripts/deferral_census.py``.
 from __future__ import annotations
 
 import argparse
+import functools
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
@@ -22,7 +23,7 @@ import deferral_store
 import mcp_servers
 import orchestrator_projects
 import project_report
-from deferral_store import DeferralStore, RecordHit, StoreUnreachable, TaskRow
+from deferral_store import DeferralStore, EscalationReader, RecordHit, StoreUnreachable, TaskRow
 from orchestrator_projects import ProjectTarget
 from project_report import UnreadableProject
 from shared.process_identity import (
@@ -36,9 +37,11 @@ from shared.task_deferral import (
     CarriedByDeferral,
     Deferral,
     DeferralKind,
+    EscalationState,
     HeldBySessionDeferral,
     InvalidRecord,
     NeedsHumanReason,
+    UntilEscalationDeferral,
     needs_human,
 )
 from shared.task_statuses import TaskStatus
@@ -76,10 +79,11 @@ class RowVerdict:
 
 @dataclass(frozen=True)
 class Referents:
-    """What the recorded holds point at: carrier task ids, and each held row's holder."""
+    """What the recorded holds point at: carrier task ids, each held row's holder, escalation ids."""
 
     carrier_ids: frozenset[int]
     holders: Mapping[int, ProcessIdentity]
+    escalation_ids: frozenset[str]
 
 
 def _held(record: Deferral | InvalidRecord | None) -> DeferralKind | NoValidRecord:
@@ -99,13 +103,20 @@ def _is_deflake_owner(row: TaskRow) -> bool:
 def referents(rows: Iterable[TaskRow]) -> Referents:
     carrier_ids: set[int] = set()
     holders: dict[int, ProcessIdentity] = {}
+    escalation_ids: set[str] = set()
     for row in rows:
         record = row.deferral
         if isinstance(record, CarriedByDeferral):
             carrier_ids.add(record.carrier_task_id)
         elif isinstance(record, HeldBySessionDeferral):
             holders[row.task_id] = record.holder
-    return Referents(carrier_ids=frozenset(carrier_ids), holders=MappingProxyType(holders))
+        elif isinstance(record, UntilEscalationDeferral):
+            escalation_ids.add(record.escalation_id)
+    return Referents(
+        carrier_ids=frozenset(carrier_ids),
+        holders=MappingProxyType(holders),
+        escalation_ids=frozenset(escalation_ids),
+    )
 
 
 def _verdict(
@@ -113,17 +124,21 @@ def _verdict(
     now: datetime,
     carrier_statuses: Mapping[int, TaskStatus],
     holder_liveness: Mapping[int, Liveness | None],
+    escalation_states: Mapping[str, EscalationState | None],
 ) -> RowVerdict:
     record = row.deferral
     carrier_status = (
         carrier_statuses.get(record.carrier_task_id) if isinstance(record, CarriedByDeferral) else None
     )
     holder = holder_liveness.get(row.task_id) if isinstance(record, HeldBySessionDeferral) else None
+    escalation = (
+        escalation_states.get(record.escalation_id) if isinstance(record, UntilEscalationDeferral) else None
+    )
     return RowVerdict(
         task_id=row.task_id,
         title=row.title,
         held=_held(record),
-        needs_human=needs_human(record, now, carrier_status, holder),
+        needs_human=needs_human(record, now, carrier_status, holder, escalation=escalation),
         deflake_owner=_is_deflake_owner(row),
         invalid_detail=record.detail if isinstance(record, InvalidRecord) else None,
     )
@@ -135,10 +150,11 @@ def classify_deferred(
     now: datetime,
     carrier_statuses: Mapping[int, TaskStatus],
     holder_liveness: Mapping[int, Liveness | None],
+    escalation_states: Mapping[str, EscalationState | None],
 ) -> tuple[RowVerdict, ...]:
     """One verdict per row; a carrier absent from *carrier_statuses* is missing, a holder absent from
-    *holder_liveness* is unread."""
-    return tuple(_verdict(row, now, carrier_statuses, holder_liveness) for row in rows)
+    *holder_liveness* or an escalation absent from *escalation_states* is unread."""
+    return tuple(_verdict(row, now, carrier_statuses, holder_liveness, escalation_states) for row in rows)
 
 
 def fails_check(verdict: RowVerdict) -> bool:
@@ -180,7 +196,29 @@ class ProjectCensus:
         return bool(self.verdicts) and self.record_count == 0
 
 
-def census_project(store: DeferralStore, target: ProjectTarget, *, now: datetime) -> ProjectCensus | UnreadableProject:
+def _escalation_states(
+    resolve: Callable[[Path], EscalationReader | None], root: Path, ids: frozenset[str]
+) -> Mapping[str, EscalationState | None]:
+    if not ids:
+        return {}
+    reader = resolve(root)
+    if reader is None:
+        return {}
+    return reader.states(root, sorted(ids))
+
+
+def census_project(
+    store: DeferralStore,
+    target: ProjectTarget,
+    *,
+    now: datetime,
+    escalations: Callable[[Path], EscalationReader | None],
+) -> ProjectCensus | UnreadableProject:
+    """One project's census.
+
+    *escalations* resolves the root's escalation reader, None when the root
+    configures no escalation server. It is called only when a hold needs it.
+    """
     if (unknown := project_report.unknown_project(target)) is not None:
         return unknown
     try:
@@ -191,9 +229,16 @@ def census_project(store: DeferralStore, target: ProjectTarget, *, now: datetime
     except StoreUnreachable as exc:
         return UnreadableProject(target, str(exc))
     holder_states = {task_id: read_holder_liveness(holder) for task_id, holder in found.holders.items()}
+    escalation_states = _escalation_states(escalations, target.root, found.escalation_ids)
     return ProjectCensus(
         target=target,
-        verdicts=classify_deferred(rows, now=now, carrier_statuses=carrier_statuses, holder_liveness=holder_states),
+        verdicts=classify_deferred(
+            rows,
+            now=now,
+            carrier_statuses=carrier_statuses,
+            holder_liveness=holder_states,
+            escalation_states=escalation_states,
+        ),
         strays=tuple(hit for hit in hits if hit.status is not TaskStatus.DEFERRED),
         record_count=len(hits),
     )
@@ -273,6 +318,15 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _escalation_reader(store: DeferralStore, root: Path) -> EscalationReader | None:
+    """*root*'s escalation server, posting as *store* posts; None when the root configures none."""
+    try:
+        url = mcp_servers.escalation_url(root)
+    except mcp_servers.EscalationUnconfigured:
+        return None
+    return EscalationReader(url=url, post=store.post)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     targets = project_report.targets_with_problems_reported(args, tool=_TOOL, verb='census')
@@ -280,7 +334,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return CensusExit.UNREADABLE
     store = deferral_store.store_from_args(args)
     now = datetime.now(UTC)
-    results = [census_project(store, target, now=now) for target in targets]
+    results = [
+        census_project(store, target, now=now, escalations=functools.partial(_escalation_reader, store))
+        for target in targets
+    ]
     project_report.render(results, _census_lines, out=sys.stdout)
     return exit_code(results, check=args.check)
 

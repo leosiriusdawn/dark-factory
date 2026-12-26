@@ -20,19 +20,40 @@ from unittest.mock import patch
 import httpx
 import pytest
 from _canned_mcp import CannedMCP, _raw_row, is_metadata_projection
+from _deferral_fixture import (
+    ESCALATION_MISSING,
+    ESCALATION_PENDING,
+    ESCALATION_RULED,
+    deferral_fixture,
+    fixture_escalation_states,
+    raw_rows,
+    status_map,
+    write_fixture_escalations,
+)
+from _deferral_fixture import NOW as DEFERRAL_NOW
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.process_identity import Liveness, ProcessIdentity, capture
+from shared.project_layout import escalation_queue_dir
 from shared.task_deferral import (
     CarriedByDeferral,
+    EscalationState,
     HeldBySessionDeferral,
     PlanningDeferral,
+    UntilEscalationDeferral,
     record_to_json,
 )
 from shared.testing_fake_clock import FakeClock
 
+from dashboard.config import DashboardConfig
+from dashboard.data.deferral_summary import HoldReads, deferral_row_fields
+from dashboard.data.escalation_corpus import corpus_queues, serve_corpus
 from dashboard.data.ttl_cache import (
     TASK_SNAPSHOT_POLICY,
     CachePolicy,
     CacheRegistry,
+    SlotPhase,
+    caches,
     install_caches,
 )
 
@@ -1116,6 +1137,133 @@ class TestHoldReads:
 
         assert liveness_reads == []
         assert snapshot.holder_liveness == {}
+
+
+class TestHoldEscalations:
+    """Each until_escalation hold's escalation, read once per unit from the corpus (task 6579)."""
+
+    @staticmethod
+    async def _acquire(rows, project_root, client):
+        """Acquire the unit over a corpus walked beforehand, so no wait deadline decides it."""
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        canned = CannedMCP(rows=raw_rows(rows), status_map=status_map(rows))
+        config = DashboardConfig(project_root=project_root)
+        await serve_corpus(corpus_queues(config), now=DEFERRAL_NOW, wait_seconds=None)
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            return await acquire_snapshot(client, config, config.project_root, now=DEFERRAL_NOW)
+
+    @pytest.fixture()
+    def fixture_rows(self):
+        live_holder = capture(os.getpid())
+        assert live_holder is not None
+        return deferral_fixture(now=DEFERRAL_NOW, live_holder=live_holder)
+
+    async def test_the_units_escalation_holds_are_read_from_its_queue(
+        self, project_root, dummy_client, fixture_rows
+    ):
+        write_fixture_escalations(project_root)
+
+        snapshot = await self._acquire(fixture_rows, project_root, dummy_client)
+
+        assert snapshot.hold_escalations == fixture_escalation_states()
+        assert set(snapshot.hold_escalations) == {
+            ESCALATION_PENDING, ESCALATION_RULED, ESCALATION_MISSING,
+        }
+
+    async def test_an_unreached_queue_reads_every_escalation_as_unread(
+        self, project_root, dummy_client, fixture_rows
+    ):
+        snapshot = await self._acquire(fixture_rows, project_root, dummy_client)
+
+        assert snapshot.hold_escalations == dict.fromkeys(
+            (ESCALATION_PENDING, ESCALATION_RULED, ESCALATION_MISSING), None,
+        )
+
+    async def test_a_unit_with_no_escalation_hold_reads_no_corpus(
+        self, project_root, dummy_client
+    ):
+        planning = record_to_json(PlanningDeferral(deferred_at=NOW, stamped_at=NOW))
+        rows = [_raw_row(PLANNING_ROW, 'deferred', metadata={'deferral': planning})]
+        canned = CannedMCP(rows=rows, status_map={PLANNING_ROW: 'deferred'})
+        config = DashboardConfig(project_root=project_root)
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            snapshot = await acquire_snapshot(dummy_client, config, project_root, now=NOW)
+
+        assert snapshot.hold_escalations == {}
+        corpus_key = tuple(corpus_queues(config))
+        assert caches().escalation_corpus.key_state(corpus_key).phase is SlotPhase.COLD
+
+    @pytest.mark.defect('review:6579:ca6d773f8d6d')
+    async def test_a_corpus_walk_older_than_the_hold_never_reads_it_orphaned(
+        self, project_root, dummy_client, fake_clock
+    ):
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        corpus_ttl = 60.0
+        install_caches(CacheRegistry.build({
+            'task_snapshot': CachePolicy(ttl_seconds=UNIT_TTL, clock=fake_clock),
+            'escalation_corpus': CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock),
+        }))
+        config = DashboardConfig(project_root=project_root)
+        queue = EscalationQueue(escalation_queue_dir(project_root))
+        walk_at = NOW
+        hold_at = walk_at + timedelta(seconds=10)
+        escalation_id = 'esc-4690-1'
+
+        walk = await serve_corpus(corpus_queues(config), now=walk_at, wait_seconds=None)
+        assert walk.as_of == walk_at
+
+        queue.submit(Escalation(
+            id=escalation_id, task_id='4690', agent_role='escalation-watcher',
+            severity='info', category='design_concern', summary='a question for a human',
+        ))
+        hold = UntilEscalationDeferral(
+            escalation_id=escalation_id, deferred_at=hold_at, stamped_at=hold_at,
+        )
+        row_id = 4691
+        canned = CannedMCP(
+            rows=[_raw_row(row_id, 'deferred', metadata={'deferral': record_to_json(hold)})],
+            status_map={row_id: 'deferred'},
+        )
+
+        async def _acquire(now):
+            with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+                return await acquire_snapshot(dummy_client, config, project_root, now=now)
+
+        def _hold(snapshot, now):
+            assert snapshot.rows.value is not None
+            [row] = snapshot.rows.value
+            reads = HoldReads(
+                carrier_statuses={}, holder_liveness={},
+                escalation_states=snapshot.hold_escalations,
+            )
+            fields = deferral_row_fields(row, now=now, reads=reads)
+            assert fields['deferral'] is not None
+            return fields['deferral']
+
+        fake_clock.advance(UNIT_TTL + 1)
+        early = hold_at + timedelta(seconds=20)
+        snapshot = await _acquire(early)
+
+        assert snapshot.hold_escalations == {escalation_id: None}
+        hold_summary = _hold(snapshot, early)
+        assert hold_summary['label'] == (
+            f'parked until {escalation_id} is ruled (escalation status unknown)'
+        )
+        assert hold_summary['needs_human'] == 'escalation_unknown'
+
+        fake_clock.advance(corpus_ttl)
+        later = early + timedelta(seconds=corpus_ttl)
+        await serve_corpus(corpus_queues(config), now=later, wait_seconds=None)
+        snapshot = await _acquire(later)
+
+        assert snapshot.hold_escalations == {escalation_id: EscalationState.PENDING}
+        hold_summary = _hold(snapshot, later)
+        assert hold_summary['label'] == f'parked until {escalation_id} is ruled'
+        assert hold_summary['needs_human'] is None
 
 
 # ---------------------------------------------------------------------------

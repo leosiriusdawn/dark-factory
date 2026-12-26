@@ -8,16 +8,20 @@ stands in only where the reply itself must be malformed.
 from __future__ import annotations
 
 import argparse
+import functools
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import deferral_store
+import mcp_servers
 import pytest
+from deferral_fake_escalation import FakeEscalation
 from deferral_fake_fused_memory import FakeFusedMemory, FakeFusedMemoryServer
 from deferral_store import (
     Changed,
     DeferralStore,
+    EscalationReader,
     RecordHit,
     Refused,
     Stamped,
@@ -30,9 +34,11 @@ from shared.task_deferral import (
     CarriedByRequest,
     DeferralInvalidReason,
     DeferralRefusalCode,
+    EscalationState,
     record_to_json,
 )
 from shared.task_statuses import TaskStatus
+from shared.testing_mcp_stub import StubMcpServer
 
 pytestmark = pytest.mark.medium
 
@@ -276,3 +282,92 @@ class TestRestamp:
 
         with pytest.raises(StoreUnreachable, match='set_task_status'):
             DeferralStore(url=URL, post=post).restamp(root, 1, self.CARRIED_BY, agent_id=self.AGENT)
+
+
+@pytest.fixture
+def escalation_fake() -> FakeEscalation:
+    return FakeEscalation({'esc-1-1': 'pending', 'esc-1-2': 'resolved', 'esc-1-3': 'dismissed'})
+
+
+@pytest.fixture
+def reader(escalation_fake: FakeEscalation) -> Iterator[EscalationReader]:
+    with StubMcpServer(stateful=False, tools=escalation_fake.answer) as server:
+        post = functools.partial(mcp_servers.call_tool, client_name='deferral-census-test')
+        yield EscalationReader(url=server.url, post=post)
+
+
+def _escalation_replying(reply: Any) -> EscalationReader:
+    def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+        return reply
+
+    return EscalationReader(url=URL, post=post)
+
+
+class TestEscalationReader:
+    def test_a_pending_escalation_reads_pending_and_a_terminal_one_ruled(
+        self, root: Path, reader: EscalationReader
+    ) -> None:
+        states = reader.states(root, ['esc-1-1', 'esc-1-2', 'esc-1-3'])
+
+        assert states == {
+            'esc-1-1': EscalationState.PENDING,
+            'esc-1-2': EscalationState.RULED,
+            'esc-1-3': EscalationState.RULED,
+        }
+
+    def test_the_servers_not_found_answer_reads_not_found(
+        self, root: Path, reader: EscalationReader
+    ) -> None:
+        assert reader.states(root, ['esc-1-9']) == {'esc-1-9': EscalationState.NOT_FOUND}
+
+    def test_each_call_names_the_escalation_and_the_absolute_root(
+        self, root: Path, reader: EscalationReader, escalation_fake: FakeEscalation
+    ) -> None:
+        reader.states(root, ['esc-1-1'])
+
+        assert escalation_fake.calls == [
+            ('get_escalation', {'escalation_id': 'esc-1-1', 'project_root': str(root)}),
+        ]
+
+    def test_another_error_answer_is_unread_never_not_found(
+        self, root: Path, reader: EscalationReader, escalation_fake: FakeEscalation
+    ) -> None:
+        escalation_fake.unreadable = True
+
+        assert reader.states(root, ['esc-1-1', 'esc-1-9']) == {'esc-1-1': None, 'esc-1-9': None}
+
+    @pytest.mark.parametrize(
+        'reply',
+        [['esc-1-1'], {'id': 'esc-1-1'}, {'status': 7}, {'error': 'Escalation esc-1-2 not found'}],
+        ids=['list', 'no-status', 'status-not-text', 'another-ids-not-found'],
+    )
+    def test_an_unusable_reply_is_unread(self, root: Path, reply: Any) -> None:
+        assert _escalation_replying(reply).states(root, ['esc-1-1']) == {'esc-1-1': None}
+
+    def test_a_transport_failure_is_unread(self, root: Path) -> None:
+        def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+            raise ConnectionError('refused')
+
+        assert EscalationReader(url=URL, post=post).states(root, ['esc-1-1']) == {'esc-1-1': None}
+
+    def test_the_first_raise_reads_the_rest_unread_without_asking(self, root: Path) -> None:
+        asked: list[str] = []
+
+        def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+            asked.append(arguments['escalation_id'])
+            raise TimeoutError('hung')
+
+        states = EscalationReader(url=URL, post=post).states(root, ['esc-1-1', 'esc-1-2', 'esc-1-3'])
+
+        assert states == {'esc-1-1': None, 'esc-1-2': None, 'esc-1-3': None}
+        assert asked == ['esc-1-1']
+
+    def test_a_tool_error_from_the_server_is_unread(self, root: Path) -> None:
+        def raising(tool: str, arguments: Any) -> dict[str, Any]:
+            raise RuntimeError('boom')
+
+        with StubMcpServer(stateful=False, tools=raising) as server:
+            post = functools.partial(mcp_servers.call_tool, client_name='deferral-census-test')
+            states = EscalationReader(url=server.url, post=post).states(root, ['esc-1-1'])
+
+        assert states == {'esc-1-1': None}

@@ -1,14 +1,19 @@
-"""The deferral scripts' typed boundary over fused-memory's task tools.
+"""The deferral scripts' typed boundaries: fused-memory's task tools, and a project's escalation server.
 
-Each reply is parsed here into a frozen value, and anything that is not a
-usable answer raises StoreUnreachable, which never means "none" (INV-11).
-Contract: plans/deferral-flip-condition-prd.md §9 ε.
+Each reply is parsed here into a frozen value. On the task boundary
+(:class:`DeferralStore`) anything that is not a usable answer raises
+StoreUnreachable, which never means "none" (INV-11). On the escalation
+boundary (:class:`EscalationReader`) an unusable answer reads as unread
+(None) instead, so an escalation outage leaves a hold unknown and never makes
+the project unreadable. Contract: plans/deferral-flip-condition-prd.md §9 ε
+and §13 η.
 """
 
 from __future__ import annotations
 
 import argparse
 import functools
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +29,9 @@ from shared.task_deferral import (
     DeferralInvalidReason,
     DeferralRefusalCode,
     DeferralRequest,
+    EscalationState,
     InvalidRecord,
+    escalation_state_of,
     parse_record,
 )
 from shared.task_metadata_wire import coerce_task_metadata
@@ -35,6 +42,7 @@ __all__ = [
     'ECHO_UNPARSEABLE',
     'Changed',
     'DeferralStore',
+    'EscalationReader',
     'RecordHit',
     'Refused',
     'RestampOutcome',
@@ -53,6 +61,11 @@ ECHO_UNPARSEABLE: Final = 'echo_unparseable'
 _SHOWN_CHARS: Final = 200
 
 _Parsed = TypeVar('_Parsed')
+logger = logging.getLogger(__name__)
+
+# The escalation server's not-found answer, word for word:
+# escalation/src/escalation/server.py::get_escalation
+ESCALATION_NOT_FOUND_TEXT: Final = 'Escalation {escalation_id} not found'
 
 
 def _shown(value: object) -> str:
@@ -291,6 +304,55 @@ class DeferralStore:
             'agent_id': agent_id,
         }
         return self._post('set_task_status', arguments, lambda reply: _restamp_outcome(_mapping(reply, 'reply')))
+
+
+def _escalation_state(escalation_id: str, reply: object) -> EscalationState | None:
+    if not isinstance(reply, Mapping):
+        return None
+    status = reply.get('status')
+    if isinstance(status, str):
+        return escalation_state_of(status)
+    if reply.get('error') == ESCALATION_NOT_FOUND_TEXT.format(escalation_id=escalation_id):
+        return EscalationState.NOT_FOUND
+    return None
+
+
+@dataclass(frozen=True)
+class EscalationReader:
+    """The until_escalation holds' escalations, read from one project's escalation MCP server.
+
+    Nothing here is a store failure: any reply that is not a status or the exact
+    not-found answer reads as unread (None), so an escalation outage never makes
+    a project unreadable. The first call that raises ends the read: the ids
+    after it read unread without being asked, so a hung server costs one
+    timeout per project, not one per hold.
+    """
+
+    url: str
+    post: mcp_servers.Post
+    call_timeout_secs: float = 30.0
+
+    def states(self, root: Path, ids: Iterable[str]) -> Mapping[str, EscalationState | None]:
+        """Each escalation in *ids* as a hold reads it; None where the server gave no usable answer."""
+        project_root = _root_argument(root)
+        asked = list(ids)
+        states: dict[str, EscalationState | None] = dict.fromkeys(asked)
+        for position, escalation_id in enumerate(asked):
+            arguments = {'escalation_id': escalation_id, 'project_root': project_root}
+            try:
+                reply = self.post(self.url, 'get_escalation', arguments, timeout=self.call_timeout_secs)
+            except Exception as exc:
+                logger.warning(
+                    'get_escalation %s for %s raised %s: %s; %d later escalation(s) read unread unasked',
+                    escalation_id, project_root, type(exc).__name__, exc, len(asked) - position - 1,
+                )
+                break
+            states[escalation_id] = _escalation_state(escalation_id, reply)
+            if states[escalation_id] is None:
+                logger.warning(
+                    'get_escalation %s for %s answered no status: %s', escalation_id, project_root, _shown(reply)
+                )
+        return MappingProxyType(states)
 
 
 def known_project(root: Path) -> bool:

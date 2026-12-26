@@ -17,9 +17,14 @@ A third read follows the rows: the REFERENCED read, one ids-filtered
 ``get_statuses`` for the tasks the rows name but do not hold (their outside
 dependencies and the carriers of their carried_by holds). It is raw material
 for row shaping, not a half: it has no ``Datum``, no last good, and never
-reaches the wire. Nothing on this path walks the whole population.
+reaches the wire. Nothing on this path walks the whole task population.
 
-WHAT LIVES HERE AND WHY. This module owns the three reads, the budgets that
+Two more raw-material reads run beside it, only when the rows hold a deferred
+record that needs one: each held_by_session holder's liveness, read from /proc,
+and each until_escalation hold's escalation, read from the escalation corpus
+walk that ``escalation_corpus`` caches and shares with the Escalations tab.
+
+WHAT LIVES HERE AND WHY. This module owns these reads, the budgets that
 bound them, and the state machine that turns a read outcome into a ``Datum``.
 It does NOT shape task rows: ``active_tasks`` does that, consuming
 ``snapshot.rows.value`` and ``snapshot.referenced_statuses``. The split is the
@@ -52,13 +57,14 @@ from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Generic, TypeVar
+from typing import Any, Final, Generic, TypeVar
 
 import httpx
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.gate_declaration import GATE_DECLARATION_METADATA_KEYS
 from shared.process_identity import Liveness
 from shared.streak import KeyedStreaks
+from shared.task_deferral import EscalationState
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from dashboard.config import DashboardConfig
@@ -69,7 +75,14 @@ from dashboard.data.census import (
     census_from_counts,
 )
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
-from dashboard.data.deferral_summary import carrier_ids, read_liveness, session_holders
+from dashboard.data.deferral_summary import (
+    carrier_ids,
+    escalation_holds,
+    escalation_states,
+    read_liveness,
+    session_holders,
+)
+from dashboard.data.escalation_corpus import corpus_queues, escalation_statuses, serve_corpus
 from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS
 from dashboard.data.tasks import (
     SHAPED_ROW_FIELDS,
@@ -336,6 +349,10 @@ class TaskSnapshot:
             ``referenced_statuses``, not part of the wire shape. Empty when
             the unit read none, which every reader takes as "not read", never
             as "live".
+        hold_escalations: Each deferred until_escalation hold's escalation,
+            by escalation id, read once per unit from the escalation corpus.
+            RAW MATERIAL like ``holder_liveness``, not part of the wire shape.
+            An absent id or ``None`` means the escalation was not read.
     """
 
     census: Datum[TaskCensus]
@@ -346,6 +363,7 @@ class TaskSnapshot:
     referenced_statuses: Mapping[int, str] | None
     failure: SnapshotFailure
     holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({})
+    hold_escalations: Mapping[str, EscalationState | None] = MappingProxyType({})
 
     def to_wire(self) -> dict[str, object]:
         """Render the five contract keys; the raw material stops here."""
@@ -552,7 +570,8 @@ def _assemble(
     failure: SnapshotFailure,
     now: datetime,
     project_root: str,
-    holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({}),
+    holder_liveness: Mapping[int, Liveness | None],
+    hold_escalations: Mapping[str, EscalationState | None],
 ) -> TaskSnapshot:
     """Turn a rows ``Datum`` and a count outcome into one stamped, contract-checked unit.
 
@@ -584,6 +603,7 @@ def _assemble(
         ),
         failure=failure,
         holder_liveness=MappingProxyType(dict(holder_liveness)),
+        hold_escalations=MappingProxyType(dict(hold_escalations)),
     )
     # Check the contract HERE, where the producer still has the context to
     # name what it built, rather than letting a break surface as a shaping
@@ -629,14 +649,15 @@ async def _read_unit(
     )
     root = str(project_root)
     rows = _datum(rows_half, now=now, project_root=root, name='rows')
-    referenced_statuses, holder_liveness = await asyncio.gather(
+    referenced_statuses, holder_liveness, hold_escalations = await asyncio.gather(
         _read_referenced(client, config, project_root, rows_half),
         _read_holder_liveness(rows),
+        _read_hold_escalations(config, root, rows, now=now),
     )
     return _assemble(
         rows, counts_half, referenced_statuses=referenced_statuses,
         failure=rows_half.failure, now=now, project_root=root,
-        holder_liveness=holder_liveness,
+        holder_liveness=holder_liveness, hold_escalations=hold_escalations,
     )
 
 
@@ -708,6 +729,26 @@ async def _read_holder_liveness(rows: Datum[list[dict]]) -> Mapping[int, Livenes
     return await asyncio.to_thread(read_liveness, holders)
 
 
+HOLD_ESCALATIONS_WAIT_SECONDS: Final = 2.0
+"""How long a unit waits on the escalation corpus; ``api/prds.py``'s REQUEST_READS_WAIT_SECONDS."""
+
+
+async def _read_hold_escalations(
+    config: DashboardConfig, project_root: str, rows: Datum[list[dict]], *, now: datetime,
+) -> Mapping[str, EscalationState | None]:
+    """Each deferred until_escalation hold's escalation in *project_root*'s queue.
+
+    A unit with no such hold reads no corpus. A walk older than a hold leaves that hold's escalation unread.
+    """
+    holds = escalation_holds(rows.value or [])
+    if not holds:
+        return {}
+    corpus = await serve_corpus(
+        corpus_queues(config), now=now, wait_seconds=HOLD_ESCALATIONS_WAIT_SECONDS,
+    )
+    return escalation_states(holds, escalation_statuses(corpus, project_root, holds))
+
+
 def unmeasured_snapshot(
     project_root: str | bytes | os.PathLike[str],
     *,
@@ -744,6 +785,7 @@ def unmeasured_snapshot(
         _HalfRead(None, failure, reason),
         referenced_statuses=None,
         failure=failure, now=now, project_root=str(project_root),
+        holder_liveness={}, hold_escalations={},
     )
 
 

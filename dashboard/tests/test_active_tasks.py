@@ -33,6 +33,7 @@ from _deferral_fixture import (
     expected_needs_human,
     raw_rows,
     status_map,
+    write_fixture_escalations,
 )
 from _deferral_fixture import NOW as DEFERRAL_NOW
 from _task_units import measured_unit, rows_in_root_order
@@ -58,6 +59,7 @@ from dashboard.data.active_tasks import (
 )
 from dashboard.data.census import TaskCensus
 from dashboard.data.datum import DatumState
+from dashboard.data.escalation_corpus import corpus_queues, serve_corpus
 from dashboard.data.task_snapshot import SnapshotHealth, TaskSnapshot, classify
 from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
@@ -3444,8 +3446,11 @@ class TestDeferredRowsCarryTheirHold:
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', canned)
         root = tmp_path / 'dark-factory'
         root.mkdir(parents=True, exist_ok=True)
+        write_fixture_escalations(root)
+        config = DashboardConfig(project_root=root)
+        await serve_corpus(corpus_queues(config), now=DEFERRAL_NOW, wait_seconds=None)
         active = rows_in_root_order(await collect_tasks_with_counts(
-            client, DashboardConfig(project_root=root), now=DEFERRAL_NOW,
+            client, config, now=DEFERRAL_NOW,
         ))
         return {int(row['id'].rsplit('T-', 1)[-1]): row for row in active}
 
