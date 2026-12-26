@@ -1,0 +1,257 @@
+"""One decision per unit (A8.4 Which process does this, R5, R10), and the directory the client reads
+it from. Observations are asked through a fake ask; no client runs."""
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
+
+import pytest
+from _verify_cache_test_units import NOW, PROGRAM, run, rust_unit, session
+from df_access_classes import TrackedTree
+
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal, tagged_fields
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.documents import (
+    ClassState,
+    DecisionReason,
+    ObservationKind,
+    TestUnitClass,
+    TestUnitDecision,
+)
+from orchestrator.verify_cache.units.observations import Asked, Asker, NotAskable
+
+_UNIT = rust_unit('beam::cantilever')
+_INFRA = 'scripts/probe.sh'
+_OBSERVATION = docs.Observation(ObservationKind.TRACKED, 'data/beam.json', 'answer-1')
+
+
+def _cited(recording_id: int, *, hours_ago: int = 0, test_unit: str = _UNIT,
+           unit_class: TestUnitClass = TestUnitClass.RUST, code: tuple[str, ...] = ('identity-1',)) -> docs.CitedRun:
+    recorded = run(test_unit, unit_class=unit_class, ran_at=NOW - timedelta(hours=hours_ago),
+                   observations=(_OBSERVATION,), code=code)
+    return docs.CitedRun(docs.Citation(recording_id, 7), recorded)
+
+
+def _holding(*recording_ids: int):
+    return lambda recorded: any(recorded is candidate.run for candidate in _CANDIDATES if
+                                candidate.cites.recording_id in recording_ids)
+
+
+_CANDIDATES = tuple(_cited(recording_id, hours_ago=recording_id) for recording_id in range(1, 7))
+
+
+def _decide(candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds=lambda _run: True, **given) -> decide.Decided:
+    return decide.decide(TestUnitClass.RUST, _UNIT, session(**given), candidates, holds)
+
+
+class TestDecide:
+    def test_a_retry_session_runs_every_unit(self) -> None:
+        decided = _decide(retry=True)
+
+        assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.RETRY, None)
+
+    @pytest.mark.parametrize('given', [{'pinned_units': frozenset({_UNIT})}, {'pinned_programs': frozenset({PROGRAM})}])
+    def test_a_pinned_unit_or_a_unit_of_a_pinned_program_runs(self, given: Mapping[str, frozenset[str]]) -> None:
+        assert _decide(**given).reason is DecisionReason.PINNED
+
+    def test_unreadable_flake_debt_runs_every_unit(self) -> None:
+        decided = _decide(flake_debt=docs.FlakeDebt(False, frozenset()))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.FLAKE_DEBT_UNREADABLE)
+
+    def test_a_unit_in_flake_debt_runs(self) -> None:
+        assert _decide(flake_debt=docs.FlakeDebt(True, frozenset({_UNIT}))).reason is DecisionReason.FLAKE_DEBT
+
+    def test_retry_comes_before_a_pin_and_a_pin_before_flake_debt(self) -> None:
+        assert _decide(retry=True, pinned_units=frozenset({_UNIT})).reason is DecisionReason.RETRY
+        assert _decide(pinned_units=frozenset({_UNIT}), flake_debt=docs.FlakeDebt(False, frozenset())).reason \
+            is DecisionReason.PINNED
+
+    def test_no_candidate_runs_for_want_of_a_recording(self) -> None:
+        assert _decide(()).reason is DecisionReason.NO_RECORDING
+
+    def test_candidates_none_of_which_holds_run_as_not_held(self) -> None:
+        decided = _decide(holds=lambda _run: False)
+
+        assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
+
+    def test_a_holding_candidate_replays_when_the_class_is_on_and_would_in_log(self) -> None:
+        on = _decide(holds=_holding(3), classes={TestUnitClass.RUST: ClassState.ON})
+        log = _decide(holds=_holding(3), classes={TestUnitClass.RUST: ClassState.LOG})
+
+        assert (on.decision, on.reason) == (TestUnitDecision.REPLAY, DecisionReason.HELD)
+        assert (log.decision, log.reason) == (TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
+        assert on.held is not None and on.held.cites.recording_id == 3
+
+    def test_the_most_recent_holding_candidate_is_held_whatever_the_order_given(self) -> None:
+        decided = _decide(tuple(reversed(_CANDIDATES)), holds=_holding(2, 3))
+
+        assert decided.held is not None and decided.held.cites.recording_id == 2
+
+    def test_at_most_the_most_recent_recordings_per_unit_are_tried(self) -> None:
+        tried: list[int] = []
+
+        def holds(recorded: docs.RecordedRun) -> bool:
+            tried.append(next(c.cites.recording_id for c in _CANDIDATES if c.run is recorded))
+            return False
+
+        _decide(holds=holds)
+
+        assert tried == [1, 2, 3, 4]
+        assert _decide(holds=_holding(5, 6)).reason is DecisionReason.NOT_HELD
+
+
+def _ask(answers: Mapping[tuple[ObservationKind, str], Asked | NotAskable]):
+    return lambda kind, path: answers[(kind, path)]
+
+
+class TestHolds:
+    def test_equal_code_and_equal_answers_hold(self) -> None:
+        recorded = _cited(1).run
+
+        assert decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-1', 1)}))
+
+    def test_other_code_does_not_hold(self) -> None:
+        recorded = _cited(1).run
+
+        assert not decide.holds(recorded, ('identity-2',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-1', 1)}))
+
+    def test_another_answer_does_not_hold(self) -> None:
+        recorded = _cited(1).run
+
+        assert not decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-2', 1)}))
+
+    def test_a_question_with_no_answer_does_not_hold(self) -> None:
+        recorded = _cited(1).run
+        not_askable = NotAskable(docs.NotRecordedReason.UNRESOLVED_PATH, 'gone')
+
+        assert not decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): not_askable}))
+
+
+def _decided(decision: TestUnitDecision, cited: docs.CitedRun | None = None) -> decide.Decided:
+    reason = DecisionReason.NOT_HELD if decision is TestUnitDecision.RUN else DecisionReason.HELD
+    held = None if decision is TestUnitDecision.RUN else (cited or _cited(1))
+    return decide.Decided(_UNIT, TestUnitClass.RUST, decision, reason, held)
+
+
+_HELD_ARITY = {'unit': 1, 'decision': 1, 'output': 1}
+
+
+class TestDecisionDirectory:
+    def test_the_decision_reads_back_as_written(self, tmp_path: Path) -> None:
+        for decision in TestUnitDecision:
+            session_dir = tmp_path / decision.value
+            decided = _decided(decision)
+
+            decide.write_decision(session_dir, decided)
+
+            assert decide.read_decision(session_dir, _UNIT) == decided
+
+    def test_a_replay_holds_its_descriptor_its_command_and_its_outputs(self, tmp_path: Path) -> None:
+        cited = _cited(1)
+
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.REPLAY, cited))
+
+        directory = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT)
+        held = tagged_fields.decode((directory / journal.HELD).read_bytes(), decide.HELD_VERSION, _HELD_ARITY, 'held')
+        assert held == (('unit', (_UNIT.encode(),)), ('decision', (b'replay',)), ('output', (b'1',)))
+        assert (directory / journal.HELD_COMMAND).read_bytes() == collector.render_command(cited.run.command)
+        assert (directory / journal.OUTPUTS_DIR / '1').read_bytes() == cited.run.outputs[0].content
+
+    def test_a_would_be_replay_has_no_outputs(self, tmp_path: Path) -> None:
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.WOULD_REPLAY))
+
+        directory = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT)
+        assert (directory / journal.HELD).is_file() and (directory / journal.HELD_COMMAND).is_file()
+        assert not (directory / journal.OUTPUTS_DIR).exists()
+
+    def test_a_run_has_its_decision_alone(self, tmp_path: Path) -> None:
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.RUN))
+
+        directory = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT)
+        assert sorted(path.name for path in directory.iterdir()) == [journal.DECISION]
+
+    def test_the_directory_appears_whole_under_its_key_alone(self, tmp_path: Path) -> None:
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.REPLAY))
+
+        assert [path.name for path in (tmp_path / journal.DECIDED_DIR).iterdir()] == [decide.decision_key(_UNIT)]
+
+    def test_the_key_is_the_fnv1a_hash_the_client_computes(self) -> None:
+        assert decide.decision_key(_UNIT) == client_setup.fnv1a_hex(_UNIT.encode())
+        assert client_setup.fnv1a_hex(b'') == 'cbf29ce484222325'
+
+    def test_a_second_unit_whose_key_is_taken_is_refused_naming_both(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(decide, 'decision_key', lambda _unit: '0000000000000000')
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.RUN))
+        other = decide.Decided(rust_unit('beam::plate'), TestUnitClass.RUST, TestUnitDecision.RUN,
+                               DecisionReason.NO_RECORDING, None)
+
+        with pytest.raises(ValueError) as refused:
+            decide.write_decision(tmp_path, other)
+
+        assert _UNIT in str(refused.value) and other.test_unit in str(refused.value)
+
+
+def _session_dir(tmp_path: Path, recordings: docs.SessionRecordings | None) -> Path:
+    session_dir = tmp_path / 'session'
+    session_dir.mkdir()
+    path = session_dir / 'recordings'
+    if recordings is not None:
+        path.write_text(docs.dump_recordings(recordings))
+    given = session(classes={TestUnitClass.INFRA: ClassState.ON}, recordings=str(path))
+    (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(given))
+    return session_dir
+
+
+def _checkout(root: Path) -> collector.Checkout:
+    return collector.Checkout(
+        root=PurePosixPath(root), git_common_dir=PurePosixPath(root / '.git'),
+        tree=TrackedTree(frozenset({PurePosixPath('data/beam.json')}), frozenset()),
+        object_format='sha1', ignore=(), second_roots=(),
+    )
+
+
+class TestDecideAtRun:
+    def _recordings(self, root: Path) -> docs.SessionRecordings:
+        answer = Asker(object_format='sha1').ask(ObservationKind.TRACKED, str(root / 'data/beam.json'),
+                                                 _checkout(root).roots)
+        assert isinstance(answer, Asked)
+        cited = _cited(1, test_unit=_INFRA, unit_class=TestUnitClass.INFRA, code=())
+        observed = replace(cited.run, observations=(replace(_OBSERVATION, answer=answer.answer),))
+        return docs.SessionRecordings((replace(cited, run=observed),), ())
+
+    @pytest.fixture
+    def root(self, tmp_path: Path) -> Path:
+        root = tmp_path / 'checkout'
+        (root / 'data').mkdir(parents=True)
+        (root / 'data/beam.json').write_text('{"span": 3}\n')
+        return root
+
+    def test_a_holding_recording_is_decided_and_written(self, tmp_path: Path, root: Path) -> None:
+        session_dir = _session_dir(tmp_path, self._recordings(root))
+
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.REPLAY, DecisionReason.HELD)
+        assert decide.read_decision(session_dir, _INFRA) == decided
+
+    def test_a_changed_input_runs_as_not_held(self, tmp_path: Path, root: Path) -> None:
+        session_dir = _session_dir(tmp_path, self._recordings(root))
+        (root / 'data/beam.json').write_text('{"span": 4}\n')
+
+        assert decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root)).reason \
+            is DecisionReason.NOT_HELD
+
+    def test_an_unreadable_recordings_file_runs_as_a_fault(self, tmp_path: Path, root: Path) -> None:
+        session_dir = _session_dir(tmp_path, None)
+        (session_dir / 'recordings').write_text(json.dumps({'schema': 'nope'}))
+
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.FAULT)
+        assert decide.read_decision(session_dir, _INFRA) == decided
