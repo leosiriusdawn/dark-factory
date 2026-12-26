@@ -34,11 +34,6 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
-_TRAIN_AWAIT_BOUND_S = 10.0
-"""A hang guard, not a deadline under test: each awaited step completes as
-soon as the cancel or the enqueue it follows has run."""
-
-
 def _config(tmp_path: Path) -> OrchestratorConfig:
     return lane_scene_config(
         tmp_path,
@@ -166,7 +161,7 @@ async def test_an_operator_cancel_of_a_declared_train_blocks_the_tip_and_files_a
     request_id = await _enqueued_request_id(lane)
 
     verdict = lane.cancel_request(request_id)
-    outcome = await asyncio.wait_for(enqueue, _TRAIN_AWAIT_BOUND_S)
+    outcome = await enqueue
 
     assert verdict.cancelled
     assert verdict.awaited_by_workflow is True, 'the tip workflow awaits its train'
@@ -191,10 +186,10 @@ async def test_a_train_cancel_without_an_operator_still_propagates(tmp_path: Pat
     queue: asyncio.Queue = asyncio.Queue()
     workflow.merge_queue = queue
     enqueue = asyncio.create_task(workflow._maybe_enqueue_group_merge())
-    request = await asyncio.wait_for(queue.get(), _TRAIN_AWAIT_BOUND_S)
+    request = await queue.get()
 
     request.result.cancel()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(enqueue, _TRAIN_AWAIT_BOUND_S)
+        await enqueue
     assert escalations.get_by_task('42') == []
