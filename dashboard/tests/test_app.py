@@ -2378,7 +2378,7 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'] == snapshot_entry('p0', offline)['rows']['value']
+    assert body['TASKS_SNAPSHOT']['p0']['rows'] == snapshot_entry('p0', offline)['rows']
     assert body['TASKS_SNAPSHOT']['p0']['rows']['value'][0]['status'] == 'in-progress'
     assert body['TASKS_SNAPSHOT']['p0']['rows']['state'] == 'stale'
     assert body['TASKS_OFFLINE_PROJECTS'] == ['p0']

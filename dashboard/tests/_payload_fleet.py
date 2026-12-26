@@ -149,7 +149,7 @@ class FleetCensus:
     solar-challenge-platform 1,155), 12,502 of them pending. Each root seeds
     its live pending count. The in-progress, blocked and deferred counts stay
     at 2026-11-15's, because only in-progress rows carry non-default runtime
-    fields, and that day's 10 in-progress rows were a trough. workshop-rig's
+    fields, and live's 10 in-progress rows on 2026-12-26 were a trough. workshop-rig's
     47 rows and simple-algo's none are not seeded. The fleet
     titles 11 dependencies in 12, so the densities seed 9,883 dependencies to
     match live's titled ones (9,043 of 11,623); the rest are id-only
