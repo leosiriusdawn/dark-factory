@@ -1332,6 +1332,10 @@ switches on and off. Three behavioural shifts:
           recorded; read its `reason_code`:
           - `escalation_not_pending`: the escalation was ruled meanwhile. Carry out the ruling
             instead of holding.
+          - `escalation_not_found`: the escalation is not in this task's own project queue (a
+            reconciliation-queue record, or one filed against another project). Hold with
+            `deferral={'kind': 'until_condition', 'condition': 'Leo rules <esc-id>', 'reason':
+            '<one line>'}` instead.
           - `unknown_kind`: the fused-memory server predates task 6579. Hold with
             `deferral={'kind': 'until_condition', 'condition': 'Leo rules <esc-id>', 'reason':
             '<one line>'}` and re-stamp with `until_escalation` after fused-memory restarts.
