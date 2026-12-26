@@ -233,8 +233,8 @@ class Asker:
                 return self._bytecode(path, roots)
             case ObservationKind.DEVICE:
                 return self._device(path)
-            case ObservationKind.PROGRAM:
-                raise ValueError("a test program is asked by its content identity, which is leaf C2's")
+            case ObservationKind.PROGRAM | ObservationKind.TREE:
+                raise ValueError(f'{kind} observations are not asked yet')
 
     def _tracked(self, path: str) -> Asked:
         """What git would store for the file: its blob id, and its mode as git records it."""

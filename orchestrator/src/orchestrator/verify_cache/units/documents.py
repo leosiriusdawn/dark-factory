@@ -2,10 +2,11 @@
 
 One loader per document of plans/verify-result-cache-prd-a8-recorded-runs.md A8.4: the session
 (``df.verify-session/1``), the programs a pass builds (``df.verify-programs/1``), the build answer
-(``df.verify-build/1``), the project's policy file (``df.verify-policy/1``, TOML) and the session
-report (``df.verify-report/1``). Each refuses a key it does not know, or a value it cannot type,
-with a DocumentError naming the document and the field. The documents dark-factory writes (session,
-build answer, report) also have a dumper, so writer and reader share one definition.
+(``df.verify-build/1``), the project's policy file (``df.verify-policy/1``, TOML), the session
+report (``df.verify-report/1``) and the recordings a session may replay from
+(``df.verify-recordings/1``). Each refuses a key it does not know, or a value it cannot type, with a
+DocumentError naming the document and the field. The documents dark-factory writes (session, build
+answer, report, recordings) also have a dumper, so writer and reader share one definition.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import binascii
 import json
 import math
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,6 +33,7 @@ PROGRAMS_SCHEMA: Final = 'df.verify-programs/1'
 BUILD_SCHEMA: Final = 'df.verify-build/1'
 POLICY_SCHEMA: Final = 'df.verify-policy/1'
 REPORT_SCHEMA: Final = 'df.verify-report/1'
+RECORDINGS_SCHEMA: Final = 'df.verify-recordings/1'
 
 #: The variables that hand a command its session (A8.4); never compared, so no policy row names them.
 SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
@@ -71,6 +74,8 @@ class ObservationKind(StrEnum):
     DIRECTORY = 'directory'
     BYTECODE = 'bytecode'
     DEVICE = 'device'
+    TREE = 'tree'
+    """The names and types of every entry beneath a directory: a build input directory."""
 
 
 class DivergenceKind(StrEnum):
@@ -109,6 +114,19 @@ class DecisionReason(StrEnum):
     LATER_ATTEMPT = 'later_attempt'
     CANARY_FAILED = 'canary_failed'
     FAULT = 'fault'
+    UNDECIDED = 'undecided'
+    """No call decided it: open was not called for its pass, or the decide call failed."""
+
+
+class CommandPart(StrEnum):
+    """A part of a unit's command that can differ from its recording's."""
+
+    ARGV = 'argv'
+    CWD = 'cwd'
+    ENV = 'env'
+    PROCESSORS = 'processors'
+    AFFINITY = 'affinity'
+    LIMITS = 'limits'
 
 
 class TestUnitEnding(StrEnum):
@@ -120,6 +138,8 @@ class TestUnitEnding(StrEnum):
     FAILED = 'failed'
     STOPPED = 'stopped'
     REPLAYED = 'replayed'
+    UNENDED = 'unended'
+    """Entered and never ended: what a killed run leaves (R1)."""
 
 
 class NotRecordedReason(StrEnum):
@@ -958,13 +978,16 @@ class Citation:
 
 
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
+#: The endings of a unit whose run gave its recording a verdict.
+_CHECKING_ENDINGS: Final = frozenset({TestUnitEnding.PASSED, TestUnitEnding.FAILED})
 
 
 @dataclass(frozen=True)
 class TestUnitReport:
     """One unit of a session: what was decided and why, how it ended, its CPU and the tracer's,
     the recording that held (required for a replay or would-be replay; a unit that ran anyway,
-    such as a drawn one, may cite it too), and the variables that differed from its recording's."""
+    such as a drawn one, may cite it too) and the CPU of that recording's run, the parts of the
+    command that differed from the recording's, and the variables among them."""
 
     __test__ = False
 
@@ -976,6 +999,8 @@ class TestUnitReport:
     cpu_seconds: float | None
     tracer_cpu_seconds: float | None
     cites: Citation | None
+    cited_cpu_seconds: float | None
+    differing: tuple[CommandPart, ...]
     differed: tuple[str, ...]
 
     def __post_init__(self) -> None:
@@ -988,25 +1013,43 @@ class TestUnitReport:
                              'a replay or a would-be replay alone')
         if self.decision in _HOLDING and self.cites is None:
             raise ValueError(f'{where}: decision {self.decision} cites no recording')
+        if (self.cites is None) != (self.cited_cpu_seconds is None):
+            raise ValueError(f'{where}: cited_cpu_seconds is the CPU of the cited recording\'s run, so it is given '
+                             'exactly when cites is')
         if self.ended is TestUnitEnding.REPLAYED and (self.cpu_seconds, self.tracer_cpu_seconds) != (None, None):
             raise ValueError(f'{where}: a replayed unit ran nothing, yet has cpu_seconds or tracer_cpu_seconds')
+        if self.ended is TestUnitEnding.UNENDED and self.cpu_seconds is not None:
+            raise ValueError(f'{where}: an unended unit has no cpu_seconds')
+        if self.reason is DecisionReason.COMMAND_DIFFERS and (not self.differing or self.cites is None):
+            raise ValueError(f'{where}: reason {self.reason} names the differing parts and cites the recording')
+        if self.differed and CommandPart.ENV not in self.differing:
+            raise ValueError(f'{where}: differed names variables, yet differing does not name {CommandPart.ENV}')
         _require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
         _require_seconds(f'{where} tracer_cpu_seconds', self.tracer_cpu_seconds)
+        _require_seconds(f'{where} cited_cpu_seconds', self.cited_cpu_seconds)
+        _distinct((part.value for part in self.differing), f'{where} differing')
         _distinct(self.differed, f'{where} differed')
+
+    @property
+    def ran(self) -> bool:
+        """Whether a test process was started for it, rather than replayed."""
+        return self.ended is not TestUnitEnding.REPLAYED
 
     def to_wire(self) -> dict[str, Any]:
         return {
             'test_unit': self.test_unit, 'class': self.unit_class.value, 'decision': self.decision.value,
             'reason': self.reason.value, 'ended': self.ended.value, 'cpu_seconds': self.cpu_seconds,
             'tracer_cpu_seconds': self.tracer_cpu_seconds,
-            'cites': None if self.cites is None else self.cites.to_wire(), 'differed': list(self.differed),
+            'cites': None if self.cites is None else self.cites.to_wire(),
+            'cited_cpu_seconds': self.cited_cpu_seconds, 'differing': [part.value for part in self.differing],
+            'differed': list(self.differed),
         }
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'unit') -> TestUnitReport:
         fields = _Fields(raw, where, (
             'test_unit', 'class', 'decision', 'reason', 'ended', 'cpu_seconds', 'tracer_cpu_seconds',
-            'cites', 'differed',
+            'cites', 'cited_cpu_seconds', 'differing', 'differed',
         ))
         cites = None if fields.is_null('cites') else fields.mapping('cites')
         return cls(
@@ -1018,6 +1061,8 @@ class TestUnitReport:
             cpu_seconds=fields.optional_number('cpu_seconds'),
             tracer_cpu_seconds=fields.optional_number('tracer_cpu_seconds'),
             cites=None if cites is None else Citation.from_wire(cites, fields.at('cites')),
+            cited_cpu_seconds=fields.optional_number('cited_cpu_seconds'),
+            differing=tuple(_member(CommandPart, part, fields.at('differing')) for part in fields.texts('differing')),
             differed=fields.texts('differed'),
         )
 
@@ -1089,6 +1134,38 @@ class SessionReport:
         """R1: a shared-path divergence voids the session, since a real run might have seen the change."""
         return any(divergence.kind is DivergenceKind.SHARED_PATH for divergence in self.divergences)
 
+    @property
+    def checked(self) -> int:
+        """How many units' recordings held and had their first attempt checked by a real run."""
+        return sum(1 for unit in self.units
+                   if unit.decision is TestUnitDecision.WOULD_REPLAY and unit.ended in _CHECKING_ENDINGS)
+
+    @property
+    def decided(self) -> Mapping[DecisionReason, int]:
+        """How many units were decided for each reason."""
+        return MappingProxyType(dict(Counter(unit.reason for unit in self.units)))
+
+    @property
+    def cpu_seconds(self) -> float:
+        """The CPU of every unit that ran, where it is known."""
+        return math.fsum(unit.cpu_seconds for unit in self.units if unit.cpu_seconds is not None)
+
+    @property
+    def tracer_cpu_seconds(self) -> float:
+        """The tracer's CPU over every unit that ran, where it is known."""
+        return math.fsum(unit.tracer_cpu_seconds for unit in self.units if unit.tracer_cpu_seconds is not None)
+
+    @property
+    def tracer_cpu_unknown(self) -> int:
+        """How many units ran with no tracer CPU known."""
+        return sum(1 for unit in self.units if unit.ran and unit.tracer_cpu_seconds is None)
+
+    @property
+    def saved_cpu_seconds(self) -> float:
+        """The CPU of the cited recordings of every unit whose recording held: what replaying saves."""
+        return math.fsum(unit.cited_cpu_seconds for unit in self.units
+                         if unit.decision in _HOLDING and unit.cited_cpu_seconds is not None)
+
     def to_wire(self) -> dict[str, Any]:
         return {
             'schema': REPORT_SCHEMA, 'host': self.host, 'ending': self.ending.value,
@@ -1134,6 +1211,75 @@ class SessionReport:
         )
 
 
+# --- df.verify-recordings/1 ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CitedRun:
+    """A live recording of the store, and the citation a decision resting on it gives."""
+
+    cites: Citation
+    run: RecordedRun
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire()}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'run') -> CitedRun:
+        fields = _Fields(raw, where, ('cites', 'run'))
+        return cls(Citation.from_wire(fields.mapping('cites'), fields.at('cites')),
+                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')))
+
+
+@dataclass(frozen=True)
+class CitedBuild:
+    """A live build recording of the store, its id and the verify event that built it."""
+
+    build_id: int
+    evidence_event_id: int
+    build: RecordedBuild
+
+    def __post_init__(self) -> None:
+        if self.build_id < 1 or self.evidence_event_id < 1:
+            raise ValueError(f'a cited build names ids >= 1, got {self.build_id} and {self.evidence_event_id}')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'build_id': self.build_id, 'evidence_event_id': self.evidence_event_id, 'build': self.build.to_wire()}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'build') -> CitedBuild:
+        fields = _Fields(raw, where, ('build_id', 'evidence_event_id', 'build'))
+        return cls(fields.integer('build_id'), fields.integer('evidence_event_id'),
+                   RecordedBuild.from_wire(fields.mapping('build'), fields.at('build')))
+
+
+@dataclass(frozen=True)
+class SessionRecordings:
+    """The recordings a session may replay from: the store's live runs and builds when it began."""
+
+    runs: tuple[CitedRun, ...]
+    builds: tuple[CitedBuild, ...]
+
+    def __post_init__(self) -> None:
+        _distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
+        _distinct((str(build.build_id) for build in self.builds), 'recordings.builds build_id')
+
+    def runs_of(self, test_unit: str) -> tuple[CitedRun, ...]:
+        """*test_unit*'s recordings, the most recent first."""
+        own = (run for run in self.runs if run.run.test_unit == test_unit)
+        return tuple(sorted(own, key=lambda run: run.run.ran_at, reverse=True))
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'schema': RECORDINGS_SCHEMA, 'runs': [run.to_wire() for run in self.runs],
+                'builds': [build.to_wire() for build in self.builds]}
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'recordings') -> SessionRecordings:
+        fields = _Fields(raw, where, ('schema', 'runs', 'builds'))
+        _require_schema(fields, RECORDINGS_SCHEMA)
+        return cls(fields.objects('runs', CitedRun.from_wire), fields.objects('builds', CitedBuild.from_wire))
+
+
 # --- loading and dumping -------------------------------------------------------------------------
 
 
@@ -1164,6 +1310,10 @@ def load_report(text: str | bytes) -> SessionReport:
     return _loaded('report', lambda: SessionReport.from_wire(json.loads(text)))
 
 
+def load_recordings(text: str | bytes) -> SessionRecordings:
+    return _loaded('recordings', lambda: SessionRecordings.from_wire(json.loads(text)))
+
+
 def dump_session(session: Session) -> str:
     return json.dumps(session.to_wire())
 
@@ -1174,3 +1324,7 @@ def dump_build_answer(answer: BuildAnswer) -> str:
 
 def dump_report(report: SessionReport) -> str:
     return json.dumps(report.to_wire())
+
+
+def dump_recordings(recordings: SessionRecordings) -> str:
+    return json.dumps(recordings.to_wire())
