@@ -14,8 +14,10 @@ when the narrow gate decides that real merge is docs-only; any other decision
 returns it to the normal lane. When main moves under it, the docs
 gate is decided again on the rebased tree against the new main tip, as a
 fresh docs-lane merge onto that tip would be. Only a miss in the request's own
-change returns it. An operator or admission halt holds the landing before main
-advances. A landing that raises or is cancelled after its merge still discards
+change returns it. Each lost CAS or rebase spends a retry, reported through the
+ports, and a landing resumes from the count it is given, so a restart does not
+refund what a killed landing spent. An operator or admission halt holds the
+landing before main advances. A landing that raises or is cancelled after its merge still discards
 the merge worktree. Rationale: docs/narrow-merge-gate.md.
 """
 from __future__ import annotations
@@ -154,6 +156,10 @@ class DocsLandingPorts(Protocol):
         """An operator halt or an admission halt is in force, from ``worker.py::SpeculativeMergeWorker`` halt predicates."""
         ...
 
+    def retry_spent(self, req: MergeRequest, total: int) -> None:
+        """A lost CAS or a rebase spent a retry; *total* is the landing's new count, kept across a restart."""
+        ...
+
 
 class _LandingHost:
     """The host one landing holds: the lease it took, swapped for local once if that remote gives no verdict.
@@ -189,9 +195,12 @@ class _LandingHost:
 
 
 async def land_docs_request(
-    ports: DocsLandingPorts, req: MergeRequest, *, max_cas_retries: int,
+    ports: DocsLandingPorts, req: MergeRequest, *, max_cas_retries: int, retries_already_spent: int = 0,
 ) -> DocsLandingResult:
-    """Land *req* alone on the main tip, holding the host it leased until the landing ends."""
+    """Land *req* alone on the main tip, holding the host it leased until the landing ends.
+
+    Its CAS loop starts from *retries_already_spent* of the *max_cas_retries* budget.
+    """
     host = _LandingHost(ports, await ports.lease_host())
     try:
         if ports.halted():
@@ -199,13 +208,14 @@ async def land_docs_request(
         merge = await ports.merge_onto(req, await ports.main_sha())
         if isinstance(merge, Decided):
             return DocsSettled(merge.outcome)
-        return await _land_merge(ports, req, host, merge, max_cas_retries)
+        return await _land_merge(ports, req, host, merge, max_cas_retries, retries_already_spent)
     finally:
         await host.release()
 
 
 async def _land_merge(
-    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge, max_cas_retries: int,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge,
+    max_cas_retries: int, retries_already_spent: int,
 ) -> DocsLandingResult:
     """Verify and advance *merge*; a raise or cancel discards its worktree, which every rebased candidate shares."""
     try:
@@ -215,7 +225,7 @@ async def _land_merge(
         ending = await _docs_verify(ports, req, host, merge, gate, base_sha=merge.base_sha)
         if ending is not None:
             return await _discarded(ports, merge, ending)
-        return await _advance_until_settled(ports, req, host, merge, max_cas_retries)
+        return await _advance_until_settled(ports, req, host, merge, max_cas_retries, retries_already_spent)
     except BaseException:
         with contextlib.suppress(Exception):
             await ports.discard(merge)
@@ -236,10 +246,11 @@ async def _docs_verify(
 
 
 async def _advance_until_settled(
-    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge, max_cas_retries: int,
+    ports: DocsLandingPorts, req: MergeRequest, host: _LandingHost, merge: DocsMerge,
+    max_cas_retries: int, retries_already_spent: int,
 ) -> DocsLandingResult:
     """CAS main to the verified candidate; a lost CAS retries it, a rebase re-decides its docs gate."""
-    candidate, expected_main, retries = merge, merge.base_sha, 0
+    candidate, expected_main, retries = merge, merge.base_sha, retries_already_spent
     while True:
         stopped = _stopped(ports, req)
         if stopped is not None:
@@ -250,6 +261,7 @@ async def _advance_until_settled(
         if retries >= max_cas_retries:
             return await _discarded(ports, candidate, _retries_exhausted(advance, retries))
         retries += 1
+        ports.retry_spent(req, retries)
         if advance.result == 'cas_failed':
             expected_main = await ports.main_sha()
             continue

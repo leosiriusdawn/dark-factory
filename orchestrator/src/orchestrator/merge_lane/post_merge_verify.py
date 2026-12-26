@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import logging
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -198,13 +198,13 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
     max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
+    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -238,13 +238,13 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
     max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
+    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -277,13 +277,13 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
     max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
+    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -496,13 +496,13 @@ class _PostMergeVerify:
     req: MergeRequest
     merge_wt: Path
     effective_module_configs: list[ModuleConfig]
-    timeouts: dict[str, int]
-    enospc_retries: dict[str, int]
+    timeouts: MutableMapping[str, int]
+    enospc_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
     verifier: VerifyPort
     max_narrowed: int
-    narrowed_retries: dict[str, int]
+    narrowed_retries: MutableMapping[str, int]
     event_store: EventStore | None
     merge_sha: str
     on_result: Callable[[VerifyResult], None] | None

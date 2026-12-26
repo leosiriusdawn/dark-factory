@@ -34,7 +34,8 @@ from shared.testing_fake_clock import FakeClock
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
-from orchestrator.merge_lane.halt import HaltKind, HaltState, OperatorHalt
+from orchestrator.merge_lane.durable_state import LaneDurableState
+from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltKind, HaltState, OperatorHalt
 
 pytestmark = pytest.mark.medium
 
@@ -291,6 +292,152 @@ def test_the_operator_halt_record_is_frozen_and_wires_its_three_fields() -> None
 
     pytest.raises(dataclasses.FrozenInstanceError, setattr, record, 'reason', 'other')
     assert record.to_wire() == {'reason': 'why', 'holder': 'halt_merge_queue', 'since_ts': 12.5}
+
+
+# ---------------------------------------------------------------------------
+# Task 11061 (PRD plans/merge-pool-batches-prd.md L12): the operator halt is
+# kept in an OperatorHaltStore, so a restarted lane starts operator-halted.
+# ---------------------------------------------------------------------------
+
+
+class RecordingHaltStore:
+    """An ``OperatorHaltStore`` that starts out holding *kept* and records every save."""
+
+    def __init__(self, kept: OperatorHalt | None = None) -> None:
+        self.kept = kept
+        self.saves: list[OperatorHalt | None] = []
+
+    def load(self) -> OperatorHalt | None:
+        return self.kept
+
+    def save(self, halt: OperatorHalt | None) -> None:
+        self.saves.append(halt)
+        self.kept = halt
+
+
+class TestOperatorHaltIsKept:
+    KEPT = OperatorHalt('maint', OPERATOR_TOOL_HOLDER, 123.0)
+
+    def test_a_kept_halt_is_in_force_from_the_start(
+        self, resumes: ResumeRecorder, clock: FakeClock, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = RecordingHaltStore(self.KEPT)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            halt = HaltState(LANES, on_resume=resumes, now=clock, operator_halt_store=store)
+
+        assert halt.is_operator_halted is True
+        assert halt.lane_halt_kind is HaltKind.OPERATOR
+        assert halted_lanes(halt) == list(LANES)
+        assert halt.halt_owner_esc_id is None
+        assert halt.operator_halt_record == self.KEPT
+        assert store.saves == []
+        assert resumes.calls == 0
+        assert any('restored' in r.getMessage() and 'maint' in r.getMessage()
+                   for r in caplog.records)
+
+    def test_raising_the_halt_keeps_it_and_a_re_raise_keeps_its_start(
+        self, resumes: ResumeRecorder, clock: FakeClock,
+    ) -> None:
+        store = RecordingHaltStore()
+        halt = HaltState(LANES, on_resume=resumes, now=clock, operator_halt_store=store)
+
+        halt.operator_halt('first', holder=OPERATOR_TOOL_HOLDER)
+        started = clock.now
+        clock.advance(60.0)
+        halt.operator_halt('second')
+
+        assert store.saves == [
+            OperatorHalt('first', OPERATOR_TOOL_HOLDER, started),
+            OperatorHalt('second', None, started),
+        ]
+
+    def test_resume_all_clears_the_kept_halt(
+        self, resumes: ResumeRecorder, clock: FakeClock,
+    ) -> None:
+        store = RecordingHaltStore(self.KEPT)
+        halt = HaltState(LANES, on_resume=resumes, now=clock, operator_halt_store=store)
+
+        halt.unhalt_all_lanes('lifted')
+
+        assert store.saves == [None]
+        assert halt.lane_halt_kind is None
+
+    def test_shutdown_release_leaves_the_kept_halt_alone(
+        self, resumes: ResumeRecorder, clock: FakeClock,
+    ) -> None:
+        store = RecordingHaltStore(self.KEPT)
+        halt = HaltState(LANES, on_resume=resumes, now=clock, operator_halt_store=store)
+
+        halt.release_lanes_for_shutdown()
+
+        assert store.saves == []
+        assert store.kept == self.KEPT
+
+    def test_rehydrating_an_owner_over_a_kept_halt_reads_escalation(
+        self, resumes: ResumeRecorder, clock: FakeClock,
+    ) -> None:
+        store = RecordingHaltStore(self.KEPT)
+        halt = HaltState(LANES, on_resume=resumes, now=clock, operator_halt_store=store)
+
+        halt.halt_for_wip('wip conflict')
+        halt.set_halt_owner('esc-1')
+        assert halt.lane_halt_kind is HaltKind.ESCALATION
+
+        halt.unhalt_all_lanes('owner resolved')
+        assert halt.lane_halt_kind is None
+        assert halt.is_operator_halted is False
+        assert store.kept is None
+
+    def test_without_a_store_a_new_state_starts_unhalted(self, resumes: ResumeRecorder) -> None:
+        HaltState(LANES, on_resume=resumes).operator_halt('maint', holder=OPERATOR_TOOL_HOLDER)
+
+        fresh = HaltState(LANES, on_resume=resumes)
+
+        assert halted_lanes(fresh) == []
+        assert fresh.is_operator_halted is False
+
+    def test_the_record_round_trips_its_wire_form(self) -> None:
+        assert OperatorHalt.from_wire(self.KEPT.to_wire()) == self.KEPT
+        assert OperatorHalt.from_wire({'reason': 'r', 'holder': None, 'since_ts': 2}) == (
+            OperatorHalt('r', None, 2.0)
+        )
+
+    @pytest.mark.parametrize(
+        ('field', 'row'),
+        [
+            ('reason', {'reason': 7, 'holder': None, 'since_ts': 1.0}),
+            ('holder', {'reason': 'r', 'holder': ['x'], 'since_ts': 1.0}),
+            ('since_ts', {'reason': 'r', 'holder': None, 'since_ts': 'noon'}),
+            ('since_ts', {'reason': 'r', 'holder': None}),
+        ],
+    )
+    def test_a_wrong_field_is_named(self, field: str, row: dict[str, object]) -> None:
+        with pytest.raises(ValueError, match=field):
+            OperatorHalt.from_wire(row)
+
+    def test_a_restarted_state_over_the_lane_sidecar_is_still_halted(
+        self, resumes: ResumeRecorder, clock: FakeClock, tmp_path: Path,
+    ) -> None:
+        first = HaltState(
+            LANES, on_resume=resumes, now=clock,
+            operator_halt_store=LaneDurableState(tmp_path).operator_halt,
+        )
+        first.operator_halt('maintenance window', holder=OPERATOR_TOOL_HOLDER)
+
+        restarted = HaltState(
+            LANES, on_resume=resumes, now=clock,
+            operator_halt_store=LaneDurableState(tmp_path).operator_halt,
+        )
+        assert restarted.operator_halt_record == first.operator_halt_record
+        assert restarted.lane_halt_kind is HaltKind.OPERATOR
+        restarted.unhalt_all_lanes('lifted')
+
+        again = HaltState(
+            LANES, on_resume=resumes, now=clock,
+            operator_halt_store=LaneDurableState(tmp_path).operator_halt,
+        )
+        assert again.lane_halt_kind is None
 
 
 # ---------------------------------------------------------------------------

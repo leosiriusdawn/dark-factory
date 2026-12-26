@@ -16,7 +16,7 @@ import functools
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -112,12 +112,17 @@ class MergeBounceRegistry:
     as the 1688 thrash signature (which is sha-independent), realized here by
     mirroring :class:`MainHealthAutoHealRegistry`.
 
+    The counts live in *counts*, so the counter is restart-durable when that
+    mapping is (the worker hands it
+    ``durable_state.py::LaneDurableState.counters(BudgetKind.CONFLICT_BOUNCE)``,
+    task 11061); without one it counts in memory.
+
     Thread safety: no synchronisation needed — the registry is owned by the
     merge worker and accessed only from asyncio tasks in the same event loop.
     """
 
-    def __init__(self) -> None:
-        self._bounces: dict[str, int] = {}
+    def __init__(self, counts: MutableMapping[str, int] | None = None) -> None:
+        self._bounces: MutableMapping[str, int] = {} if counts is None else counts
 
     def count(self, branch: str) -> int:
         """Return the number of bounces recorded for *branch* (0 if none)."""

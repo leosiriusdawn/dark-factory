@@ -250,6 +250,7 @@ from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
 from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
+from orchestrator.merge_lane.durable_state import LaneDurableState
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
 from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
@@ -13593,6 +13594,7 @@ class Harness:
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
             unawaited_landing_sink=carrier_closer,
+            durable_state=LaneDurableState.for_project(self.config.project_root),
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
@@ -20896,10 +20898,13 @@ class Harness:
         ``{reason, holder, since_ts}`` and holder ``'halt_merge_queue'``, so a
         caller tells it from an orphaned ``'unowned'`` halt.
 
-        In-memory and transient: unlike the scheduler pause (runs.db), the merge
-        WIP halt is rehydrated only from preserved WIP L1 escalations.  An operator
-        halt has no owning escalation, so a process restart clears it — acceptable
-        and arguably desirable (a fresh process starts un-halted).
+        Kept across a restart: the operator halt is saved in
+        ``data/orchestrator/guards/merge_lane/operator_halt.json`` and restored
+        at the next start with its reason, holder and ``since_ts``, so it still
+        reads as ``lane_halt_kind='operator'``.  It has no age bound (task
+        11061).  It is lifted by ``unhalt_merge_queue``, or by resolving an
+        escalation halt raised on top of it, whose ``unhalt_wip`` clears every
+        halt (``merge_lane/halt.py::HaltState.lane_halt_kind``).
         """
         if self._merge_worker is None:
             return {'halted': False, 'error': 'merge worker not initialised'}

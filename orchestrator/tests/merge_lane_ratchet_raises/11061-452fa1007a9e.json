@@ -1,0 +1,54 @@
+{
+  "task_id": "11061",
+  "reason": "Net-additive restart durability for the merge lane, PRD plans/merge-pool-batches-prd.md ruling L12 / row kappa: the new merge_lane/durable_state.py module (budget counters, probe history and the operator-halt store over guard_state.PersistentMap, cognitive 37, every function <= 5); halt.py's OperatorHalt.from_wire wire-row validation and the HaltState restore branch at construction (+10); cas_loop.py's CasLoopPorts.spent hook in _spend_or_exhaust (+1); MergeBounceRegistry's optional backing mapping in types.py (+1); the durable_state default in SpeculativeMergeWorker.__init__ (+1), offset by the deque/round-counter code the worker no longer holds; the docs-lane retry_spent hook and its row pop add no measured cognitive; the new test file test_merge_lane_budgets_survive_restart.py carries one private read, the harness wiring test's _start_merge_worker call.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/cas_loop.py",
+      "baseline": 7,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/cas_loop.py::_spend_or_exhaust",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/halt.py",
+      "baseline": 37,
+      "current": 47
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/halt.py::HaltState::__init__",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 121,
+      "current": 122
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::MergeBounceRegistry::__init__",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::__init__",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7314,
+      "current": 7361
+    }
+  ]
+}

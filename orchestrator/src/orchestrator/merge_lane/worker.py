@@ -34,10 +34,11 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    MutableMapping,
     MutableSet,
     Sequence,
 )
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -133,6 +134,11 @@ from orchestrator.merge_lane.docs_landing import (
 )
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftStateStore
+from orchestrator.merge_lane.durable_state import (
+    MERGE_QUEUE_RESIDENCY_BOUND,
+    BudgetKind,
+    LaneDurableState,
+)
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
     PhantomHeadMonitor,
@@ -311,6 +317,7 @@ from orchestrator.merge_lane.types import (
     LeaseActivity,
     LeaseRow,
     MainHealthAutoHealRegistry,
+    MergeBounceRegistry,
     MergeCancelRefusal,
     MergeCancelVerdict,
     MergedOk,
@@ -918,7 +925,7 @@ async def _maybe_auto_chain_generation(
     event_store: EventStore | None,
     *,
     merged_branch_tip: str | None,
-    counts: dict[str, int],
+    counts: MutableMapping[str, int],
     queue: asyncio.Queue,
     max_auto_generations: int,
     task_priority: TaskPriorityLookup | None = None,
@@ -1344,19 +1351,13 @@ COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW = 'no_awaiting_workflow'
 # full gate it was routed away from.
 COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
 
-# How long a per-task marker (task 5352's one-strike derail) is remembered:
-# a generous outer bound on a task's merge-queue
-# residency, not a tuning dial, since no marker may outlive its task.
-_MERGE_QUEUE_RESIDENCY_BOUND = timedelta(days=7)
-
-
 class _GateHost(Protocol):
     """The worker handles a rebased tip's re-verify gate runs on (:func:`_gate_rebased_tip`)."""
 
     _git_ops: GitOps
     _event_store: EventStore | None
-    _post_merge_verify_timeouts: dict[str, int]
-    _post_merge_verify_enospc_retries: dict[str, int]
+    _post_merge_verify_timeouts: MutableMapping[str, int]
+    _post_merge_verify_enospc_retries: MutableMapping[str, int]
     MAX_POST_MERGE_VERIFY_TIMEOUTS: int
     MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int
 
@@ -1386,7 +1387,7 @@ class _TrainMergeHost(_GateHost, Protocol):
     # counter (task 2835) — decoupled from _post_merge_verify_enospc_retries
     # above so an unrelated prior ENOSPC event never starves a narrowed
     # retry's separate, larger budget.
-    _post_merge_verify_narrowed_retries: dict[str, int]
+    _post_merge_verify_narrowed_retries: MutableMapping[str, int]
     _cas_retries: dict[str, int]
 
     # ── Class-level thresholds ────────────────────────────────────────────
@@ -3110,6 +3111,10 @@ class _TrainCasPorts:
             gate_clearance=gate_clearance,
         )
 
+    def retry_spent(self, cursor: CasCursor) -> None:
+        """Nothing to keep: a train lands inline in one call, and after a
+        restart its members recover as separate requests."""
+
 
 @dataclasses.dataclass(frozen=True)
 class _LandingCasPorts:
@@ -3165,6 +3170,9 @@ class _LandingCasPorts:
             attempt=attempt, duration_ms=_elapsed_ms(self.started_monotonic),
             gate_clearance=gate_clearance,
         )
+
+    def retry_spent(self, cursor: CasCursor) -> None:
+        self.worker._landing_retries_spent[self.req.request_id] = cursor.spent
 
 
 async def _settle_train_round(
@@ -3961,6 +3969,10 @@ class _WorkerDocsLandingPorts:
 
     def halted(self) -> bool:
         return self._worker._new_work_halted()
+
+    def retry_spent(self, req: MergeRequest, total: int) -> None:
+        """The same per-request LANDING_RETRY count the CAS loop keeps, under one MAX_CAS_RETRIES budget."""
+        self._worker._landing_retries_spent[req.request_id] = total
 
 
 class MergeMetrics:
@@ -5225,6 +5237,7 @@ class SpeculativeMergeWorker:
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
+        durable_state: LaneDurableState | None = None,
     ):
         self._git_ops = git_ops
         # The lane timing budgets (task 9140, INV-16): production derives them
@@ -5387,27 +5400,45 @@ class SpeculativeMergeWorker:
         # which pop it; nothing writes it since a landing's CAS retries travel
         # on its cas_cursor.py::CasCursor (task 6269).
         self._cas_retries: dict[str, int] = {}
+        # The lane's restart-durable state (task 11061, PRD L12): the budget
+        # counters below survive a restart, each keeping its clear points; a
+        # bare worker keeps them in memory.
+        durable = LaneDurableState(None) if durable_state is None else durable_state
+        # Retries a single-branch landing has spent (lost CASes and gate
+        # rebases, CasCursor.spent), per request id: _LandingCasPorts.retry_spent
+        # writes each new total, and a restarted landing resumes from it.
+        self._landing_retries_spent: MutableMapping[str, int] = durable.counters(
+            BudgetKind.LANDING_RETRY,
+        )
         # Per-task consecutive post-merge-verify-timeout counter.  Bumped by
         # the Verifier when a post-merge verify finishes with timed_out=True,
         # cleared on a successful CAS advance.  Keyed by task_id; lives
-        # across submissions so an orchestrator re-queue of the same task
-        # continues to feed the same counter.
-        self._post_merge_verify_timeouts: dict[str, int] = {}
+        # across submissions, and restarts, so an orchestrator re-queue of
+        # the same task continues to feed the same counter.
+        self._post_merge_verify_timeouts: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_TIMEOUT,
+        )
         # Per-task ENOSPC prune-and-retry counter; every _TrainMergeHost
         # implementer defines a matching MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES
         # class constant (see the Protocol above).  Persists across
-        # submissions, reset on a successful CAS advance.
-        self._post_merge_verify_enospc_retries: dict[str, int] = {}
+        # submissions and restarts, reset on a successful CAS advance.
+        self._post_merge_verify_enospc_retries: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_FULL_DISK,
+        )
         # Per-task NARROWED (failed-only) classified-infra-transient retry
         # counter (task 2835) — separate budget from the ENOSPC counter
         # above, decoupled so an earlier unrelated ENOSPC event never
-        # starves it; see MAX_POST_MERGE_VERIFY_NARROWED_RETRIES.
-        self._post_merge_verify_narrowed_retries: dict[str, int] = {}
+        # starves it; see MAX_POST_MERGE_VERIFY_NARROWED_RETRIES.  Restart-durable.
+        self._post_merge_verify_narrowed_retries: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_NARROWED_RETRY,
+        )
         # γ2 per-branch generation auto-chain counter, bounded by the
         # module-level MAX_AUTO_CHAINED_GENERATIONS.  Incremented on each
         # consecutive tip-advance equivalence failure; popped on a clean
-        # 'done' landing or bound-exceeded escalation.
-        self._generation_chain_counts: dict[str, int] = {}
+        # 'done' landing or bound-exceeded escalation.  Restart-durable.
+        self._generation_chain_counts: MutableMapping[str, int] = durable.counters(
+            BudgetKind.CHAIN_GENERATION,
+        )
         # task 2828 amend (reviewer_comprehensive, robustness): per-task
         # consecutive contended-lease requeue counter.  Incremented each time
         # merge_verify_lease raises MergeVerifyLeaseContended and the item is
@@ -5670,6 +5701,7 @@ class SpeculativeMergeWorker:
         self._resume_signal = asyncio.Event()
         self._halt_state = HaltState(
             MERGE_LANES, on_resume=self._resume_signal.set, now=self._clock.now,
+            operator_halt_store=durable.operator_halt,
         )
         self._verify_dispatch = self._compose_verify_dispatch()
         # The lane-buffered requests each deep chain holds for its tip verify
@@ -5718,6 +5750,7 @@ class SpeculativeMergeWorker:
             merge_pool=merge_pool,
             now=self._clock.now,
             note_pick=note_pick,
+            bounce_registry=MergeBounceRegistry(durable.counters(BudgetKind.CONFLICT_BOUNCE)),
         )
         # Persistent queue.get() future — kept alive across iterations to
         # avoid the lost-item hazard of cancelling an in-flight get().
@@ -5758,14 +5791,14 @@ class SpeculativeMergeWorker:
         # survives re-dispatch as a new MergeRequest with the same task_id —
         # and, since task 5352, a worker restart too: the marker is persisted
         # under project_root/data/orchestrator/guards/ and decays only via
-        # _MERGE_QUEUE_RESIDENCY_BOUND, which IS the decay policy this comment
+        # MERGE_QUEUE_RESIDENCY_BOUND, which IS the decay policy this comment
         # used to defer to a richer injectable predicate.  Unlike the sibling
         # _..._state_path attributes above there is no Path|None to thread and
         # no is-None branch at the call site: guard_path returns None for an
         # absent project_root and PersistentSet absorbs it as the in-memory mode.
         self._coalesce_derailed_task_ids: MutableSet[str] = PersistentSet(
             guard_path(_root, 'coalesce_derailed_task_ids.json'),
-            ttl=_MERGE_QUEUE_RESIDENCY_BOUND,
+            ttl=MERGE_QUEUE_RESIDENCY_BOUND,
         )
         # α liveness ledger: ephemeral _merge-<uuid> worktrees owned by THIS
         # SpeculativeMergeWorker instance.  Touched every _heartbeat_loop tick
@@ -5868,23 +5901,18 @@ class SpeculativeMergeWorker:
         self._resource_audit_log_gate = ExponentialLogCoalescer(
             cap_polls=self.RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS,
         )
-        # task 2359: bounded rolling window of per-verify pass/fail outcomes.
-        # Fed by _record_verify_outcome() (called from the verify-finalize
-        # path); read by _recent_verify_fail_rate() to suppress variable-
-        # depth speculative probing while the pipeline is already thrashing.
-        # Empty at construction -> _recent_verify_fail_rate() returns None
-        # (no data yet), which select_probe_depth() treats as "do not
-        # suppress" -- a freshly-started/restarted worker never suppresses
-        # on phantom flakiness.
-        self._recent_verify_outcomes: collections.deque[bool] = collections.deque(
-            maxlen=self.RECENT_VERIFY_OUTCOME_WINDOW,
-        )
-        # task 2359: monotonically increasing SECOND-SLOT dispatch round
-        # counter -- the round_index select_probe_depth() cycles its
-        # deterministic frequency/depth-cycling on. Incremented only for
-        # speculative items (see _probe_verify_placement); a non-speculative
-        # (head trust-anchor) dispatch never consumes a probe round.
-        self._probe_round_counter: int = 0
+        # task 2359: bounded rolling window of per-verify pass/fail outcomes,
+        # and the SECOND-SLOT dispatch round counter select_probe_depth()
+        # cycles on (taken only for speculative items, see
+        # _probe_verify_placement).  The window is fed by
+        # _record_verify_outcome() (called from the verify-finalize path) and
+        # read by _recent_verify_fail_rate() to suppress variable-depth
+        # speculative probing while the pipeline is already thrashing.  Both
+        # are restored at start (task 11061), minus any outcome older than
+        # durable_state.py::RECENT_VERIFY_MAX_AGE, so a restart never acts
+        # on stale flakiness; an empty window reads None, which
+        # select_probe_depth() treats as "do not suppress".
+        self._probe_history = durable.probe_history(window=self.RECENT_VERIFY_OUTCOME_WINDOW)
 
     # ── MQ-reliability kappa (task 2169): ItemLifecycle chokepoint helpers ──
     # register/transition/retire an item's lifecycle state + the lockstep
@@ -6117,7 +6145,7 @@ class SpeculativeMergeWorker:
         prefix — queued AND landed is exactly what this recipe's three effects
         exist to make impossible.
 
-        Three effects, and all three are load-bearing:
+        Four effects, and all four are load-bearing:
 
         - **queue** — the request re-enters the pipeline through the normal
           drain. Its Future is deliberately left PENDING: a requeue is a DEFER
@@ -6141,16 +6169,20 @@ class SpeculativeMergeWorker:
                treat the re-queued original as a re-entrant twin and hand it to
                the intake's re-entrant coalesce, which DROPS it — so the request
                never re-enters the pipeline at all.
+        - **landing budget** (task 11061) — the request's kept landing-retry
+          row is dropped, so its next landing starts afresh, as its re-merged
+          item's ``cas_retries`` do. Only a process death mid-landing keeps the
+          count for the next process.
 
         ATOMICITY. This method is deliberately a plain ``def`` containing no
-        ``await``, so the three effects cannot be interleaved with anything:
+        ``await``, so the four effects cannot be interleaved with anything:
         the merger loop's drain can never observe the request on ``_queue``
         while the registry still reads VERIFYING. Keeping it synchronous makes
         that guarantee structural rather than conventional — an ``async``
         helper that also owned the worktree teardown would re-introduce an
         await boundary inside the exact sequence task 3082 closed. The
-        ``TestRequeueRequestHelperContract`` unit tests pin both the sync-ness
-        and the three effects.
+        ``TestRequeueRequestHelperContract`` unit tests pin the sync-ness and
+        the queue, ledger and registry effects.
 
         Deliberately NOT owned here, and left at each call site:
 
@@ -6167,6 +6199,7 @@ class SpeculativeMergeWorker:
         self._queue.put_nowait(req)
         self._request_ledger.on_requeued(req.request_id)
         self._note_requeue(req.request_id, live_obj=req)
+        self._landing_retries_spent.pop(req.request_id, None)
 
     async def _vacate_inflight_entry(
         self, entry_slot: InflightEntrySlot | None, status: InflightStatus,
@@ -7754,9 +7787,9 @@ class SpeculativeMergeWorker:
         (oldest evicted first) so the rate always reflects only the most
         recent verifies, not a lifetime average.
 
-        Pure/synchronous.
+        Synchronous; the window is kept across a restart.
         """
-        self._recent_verify_outcomes.append(passed)
+        self._probe_history.record(passed)
 
     def _recent_verify_fail_rate(self) -> float | None:
         """Return the rolling per-verify FAIL rate, or ``None`` if no
@@ -7773,10 +7806,7 @@ class SpeculativeMergeWorker:
 
         Pure/synchronous.
         """
-        if not self._recent_verify_outcomes:
-            return None
-        n_failed = sum(1 for passed in self._recent_verify_outcomes if not passed)
-        return n_failed / len(self._recent_verify_outcomes)
+        return self._probe_history.fail_rate()
 
     @property
     def batch_state(self) -> BatchState:
@@ -7899,7 +7929,7 @@ class SpeculativeMergeWorker:
         (never cached at worker-construction time), so a hot-reloaded config
         change takes effect on the very next dispatch.
 
-        Increments ``self._probe_round_counter`` on every call for a
+        Takes a round from ``self._probe_history`` on every call for a
         SPECULATIVE item WHILE PROBING IS ENABLED -- matching the counter's
         role as the second-slot round index ``select_probe_depth()`` cycles
         on. A non-speculative item's dispatch, and a disabled-probe dispatch
@@ -7919,8 +7949,7 @@ class SpeculativeMergeWorker:
             # guard. Restores the "no cost, not just no effect" half of the
             # byte-identical guarantee.
             return None
-        round_index = self._probe_round_counter
-        self._probe_round_counter += 1
+        round_index = self._probe_history.take_round()
         d = select_probe_depth(
             cfg.probe_fraction,
             cfg.probe_depths,
@@ -9452,6 +9481,7 @@ class SpeculativeMergeWorker:
             'cleared_at': self._batch_state.cleared_at(req.request_id),
             'alone': self._batch_state.alone(req.request_id),
             'in_scan': self._batch_state.in_scan(req.request_id),
+            'bounces': self._intake.bounce_registry.count(req.branch.bare_id),
         }
 
     def _infl_census_entry(self, now: float, infl: InflightEntry, position: int) -> dict:
@@ -9755,7 +9785,11 @@ class SpeculativeMergeWorker:
           lane_halt_kind: 'escalation' | 'operator' | 'unowned', or None when
             no lane is halted (task 4838; see :class:`HaltKind`).
           operator_halt: {reason, holder, since_ts} of the operator halt in
-            force (:class:`OperatorHalt`), or None.
+            force (:class:`OperatorHalt`), or None; it survives a restart.
+          speculation: the speculation controller's counters, plus
+            inflight_speculative and recent_verify — {outcomes, fail_rate,
+            probe_round}, the recent-verify window as restored across a
+            restart (task 11061; durable_state.py::ProbeHistory).
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
@@ -9782,6 +9816,8 @@ class SpeculativeMergeWorker:
           cleared_at, alone, in_scan — the request's batch state (§6.4):
             cleared_at is the branch tip it was cleared at, or None; a request
             whose tip has moved since is new again, so compare tips.
+          bounces — the conflict bounces its branch has spent against
+            merge_pool.bounce_cap, kept across a restart (task 11061).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           awaiting_host also marks a docs-lane request whose landing waits
@@ -9897,6 +9933,7 @@ class SpeculativeMergeWorker:
             'speculation': {
                 **self._speculation_controller.snapshot(),
                 'inflight_speculative': self._inflight_speculative_count(),
+                'recent_verify': self._probe_history.to_wire(),
             },
             # ι=1994 additive key: resource-conservation audits (I4 permits/
             # caps + I6 worktree ledger). Each sub-key is the direct list[str]
@@ -11516,6 +11553,7 @@ class SpeculativeMergeWorker:
             return
         result = await land_docs_request(
             _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
+            retries_already_spent=self._landing_retries_spent.get(req.request_id, 0),
         )
         if isinstance(result, DocsReturned):
             self._return_docs_request(req, result.miss)
@@ -15975,7 +16013,8 @@ class SpeculativeMergeWorker:
                 candidate = LandingCandidate(
                     item=item,
                     cursor=CasCursor.start(
-                        merge_commit, verified_on=item.base_sha, spent=item.cas_retries,
+                        merge_commit, verified_on=item.base_sha,
+                        spent=max(item.cas_retries, self._landing_retries_spent.get(req.request_id, 0)),
                     ),
                     merge_wt=landing.merge_wt,
                     spec_warm=landing.spec_warm, warm_results=_warm_results,

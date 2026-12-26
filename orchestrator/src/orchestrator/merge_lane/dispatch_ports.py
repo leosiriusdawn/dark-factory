@@ -14,7 +14,7 @@ later extraction replaces one port with its module object.
 """
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -213,9 +213,9 @@ class VerifyRetryBudgets:
     """The per-task post-merge verify retry ledgers and their caps, shared by
     reference with the train path and finalize."""
 
-    timeouts: dict[str, int]
-    enospc_retries: dict[str, int]
-    narrowed_retries: dict[str, int]
+    timeouts: MutableMapping[str, int]
+    enospc_retries: MutableMapping[str, int]
+    narrowed_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
     max_narrowed: int

@@ -369,6 +369,7 @@ class MergeIntake:
         merge_pool: MergePoolConfig | None = None,
         now: Callable[[], float] = time.time,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
+        bounce_registry: MergeBounceRegistry | None = None,
     ) -> None:
         self._queue = queue
         # Task 9935: the held merge_pool config (read at each pick, so a reload
@@ -427,6 +428,7 @@ class MergeIntake:
             is_hidden=self.is_hidden,
             waiting=lambda: (entry.request for entry in self.pool_order()),
             settings=self._merge_pool,
+            bounce_registry=bounce_registry,
         )
         self._pick_records = PickRecords(
             lanes=lanes, is_chain_reserved=is_chain_reserved, is_in_scan=is_in_scan,

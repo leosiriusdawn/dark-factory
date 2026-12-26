@@ -25,7 +25,7 @@ import posixpath
 import re
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -815,7 +815,7 @@ class _GenerationChainContext:
     """
 
     queue: asyncio.Queue
-    counts: dict  # dict[str, int] — per-branch chain counter
+    counts: MutableMapping[str, int]  # per-branch chain counter
     max_auto_generations: int
     maybe_auto_chain_generation: Callable[..., Awaitable[MergeOutcome | None]]
     task_priority: TaskPriorityLookup | None = None
@@ -1100,9 +1100,9 @@ async def _finalize_advanced_merge(
     merge_commit_fallback: str,
     base_sha: str,
     started_monotonic: float | None,
-    cas_retries: dict[str, int],
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    cas_retries: MutableMapping[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     log_label: str = '',
     train_id: str | None = None,
     member_task_ids: list[str] | None = None,
@@ -1320,7 +1320,7 @@ async def _map_advance_failure(
     merge_commit_fallback: str,
     halt: Callable[[str], None],
     unhalt: Callable[[str], None],
-    cas_retries: dict[str, int],
+    cas_retries: MutableMapping[str, int],
     advanced_sha: str | None = None,
 ) -> MergeOutcome:
     """Advance-failure result → MergeOutcome mapping shared by both workers.
@@ -4093,8 +4093,8 @@ async def _reverify_rebased_tree(
     verified_merge_sha: str,
     rebased_from: str,
     rebased_onto: str,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     merge_sha: str = '',

@@ -32,6 +32,7 @@ class _ScriptedPorts:
         self.advanced: list[CasCursor] = []
         self.main_reads = 0
         self.rows: list[Row] = []
+        self.spends: list[int] = []
 
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
         self.advanced.append(cursor)
@@ -45,6 +46,9 @@ class _ScriptedPorts:
         self, kind: OutcomeKind, *, attempt: int, gate_clearance: GateClearance | None = None,
     ) -> None:
         self.rows.append((kind, attempt, gate_clearance))
+
+    def retry_spent(self, cursor: CasCursor) -> None:
+        self.spends.append(cursor.spent)
 
 
 def _lost() -> AdvanceOutcome:
@@ -130,3 +134,34 @@ def test_a_cleared_gate_advances_the_cursor_and_records_its_clearance() -> None:
 
 def test_the_exhaustion_reason_names_the_budget_and_the_task() -> None:
     assert cas_exhausted_reason('t-1', 5) == 'CAS retry limit exhausted after 5 attempts for task t-1'
+
+
+class TestEachSpentRetryIsReported:
+    """Every retry the loop spends reaches ``CasLoopPorts.retry_spent`` with the new
+    total, so a landing can keep its budget across a restart (task 11061)."""
+
+    @pytest.mark.asyncio
+    async def test_each_lost_cas_reports_the_new_total(self) -> None:
+        advanced = AdvanceOutcome('advanced', advanced_sha=_SHA)
+        ports = _ScriptedPorts([_lost(), _lost(), advanced], mains=['main-1', 'main-2'])
+
+        await advance_past_lost_cas(ports, CasCursor.start(_SHA, verified_on=_BASE), budget=5)
+
+        assert ports.spends == [1, 2]
+
+    def test_a_rebase_reports_its_spend(self) -> None:
+        ports = _ScriptedPorts([])
+
+        open_gate(ports, CasCursor.start(_SHA, verified_on=_BASE, spent=1), _TIP, budget=5)
+
+        assert ports.spends == [2]
+
+    def test_an_exhausting_spend_reports_nothing(self) -> None:
+        ports = _ScriptedPorts([])
+
+        opened = open_gate(
+            ports, CasCursor.start(_SHA, verified_on=_BASE, spent=5), _TIP, budget=5,
+        )
+
+        assert isinstance(opened, CasExhausted)
+        assert ports.spends == []

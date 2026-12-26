@@ -21,7 +21,7 @@ import asyncio
 import dataclasses
 import functools
 import logging
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from enum import StrEnum
 from typing import Any
 
@@ -518,7 +518,7 @@ class RedVerifyContext:
     git_ops: GitOps
     req: MergeRequest
     verifier: VerifyPort
-    timeouts: dict[str, int]
+    timeouts: MutableMapping[str, int]
     max_timeouts: int
     event_store: EventStore | None
     escalation_queue: Any

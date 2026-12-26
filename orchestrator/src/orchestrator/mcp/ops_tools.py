@@ -435,9 +435,10 @@ def register_ops_tools(
         re-verifies once the queue is un-halted.  Reversed by unhalt_merge_queue.
 
         Operator-only: this tool appears in no agent role's allow-list, so
-        autonomous orchestrator agents cannot call it.  The halt is in-memory and
-        transient — a process restart clears it (a fresh process starts
-        un-halted).  ``reason`` is required for audit.
+        autonomous orchestrator agents cannot call it.  The halt survives a process
+        restart, with its reason, holder and since_ts (task 11061), until
+        unhalt_merge_queue lifts it or an escalation halt raised on top of it
+        is resolved, which clears every halt.  ``reason`` is required for audit.
         """
         if not reason or not reason.strip():
             return {'halted': False, 'error': 'reason is required for audit'}

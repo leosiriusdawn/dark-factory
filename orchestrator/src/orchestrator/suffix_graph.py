@@ -228,7 +228,8 @@ class SuffixConflictTracker:
             invalidation by a bounce).
         last_known_main_sha: The real main SHA cached at the last successful
             :meth:`recompute` call.
-        bounce_registry: Per-branch bounce counter for the needs-rebase cap.
+        bounce_registry: Per-branch bounce counter for the needs-rebase cap;
+            the one passed in, else a fresh in-memory one.
     """
 
     def __init__(
@@ -242,6 +243,7 @@ class SuffixConflictTracker:
         is_hidden: Callable[[str], bool],
         waiting: Callable[[], Iterable[MergeRequest]],
         settings: MergePoolConfig,
+        bounce_registry: MergeBounceRegistry | None = None,
     ) -> None:
         self._git_ops = git_ops
         self._waiting = waiting
@@ -254,7 +256,9 @@ class SuffixConflictTracker:
         self.graph: SuffixConflictGraph = EMPTY_SUFFIX_CONFLICT_GRAPH
         self.signature: SuffixSignature | None = None
         self.last_known_main_sha: str | None = None
-        self.bounce_registry: MergeBounceRegistry = MergeBounceRegistry()
+        self.bounce_registry: MergeBounceRegistry = (
+            MergeBounceRegistry() if bounce_registry is None else bounce_registry
+        )
         self._escalations_issued: int = 0
         self._incarnation: str = secrets.token_hex(4)
 
