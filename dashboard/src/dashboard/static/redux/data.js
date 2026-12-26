@@ -33,6 +33,10 @@ const {
 // bare name.
 const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE;
 
+// tasks_wire.js's inverse of the compact /tasks TASKS_SNAPSHOT entries. RENAMED
+// for the same reason: tasks_wire.js owns the bare name.
+const { expandTasksSnapshot: expandTasksPayload } = window.DF_TASKS_WIRE;
+
 // How the wire delivers a key: 'plain' is a bare value, 'datum' is the
 // five-key envelope data/datum.py::Datum.to_wire() emits. Two shared frozen
 // objects rather than a fresh literal per row — a spec is a declaration, not
@@ -48,11 +52,12 @@ const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE
 // Consumers of those nested Datums stamp them with the /tasks receipt
 // (withReceipt). This registry is the ONE place a later leaf flips a row.
 //
-// A spec may also carry `decode`, which applyKey runs over the value before
-// storing it. A throw reaches refreshOne's catch, which keeps this key's prior
-// value and records the response as failed. Only this key is kept: a key the
-// same response applied before it stays applied, without the new receipt. So
-// a decoded key must be its endpoint's only key, as SCHEDULER is.
+// A spec may also carry `decode`, which heldValue runs over the value before
+// it is stored. refreshOne decodes every key of a response before storing any,
+// so a throw refuses the WHOLE response: it reaches refreshOne's catch, every
+// key keeps its prior value, and the response is recorded as failed. A decoded
+// key may therefore share its endpoint with plain ones, as TASKS_SNAPSHOT
+// shares /tasks with the banner keys.
 const PLAIN = Object.freeze({ kind: 'plain' });
 const DATUM = Object.freeze({ kind: 'datum' });
 
@@ -83,7 +88,7 @@ function endpointsFor(win) {
     '/api/v2/dashboard/tasks':                        { 'TASKS_OFFLINE': PLAIN, 'TASKS_OFFLINE_PROJECTS': PLAIN,
                                                         'TASKS_DEGRADED_PROJECTS': PLAIN, 'TASKS_COUNT_UNKNOWN_PROJECTS': PLAIN,
                                                         'TASKS_COUNT_STALE_PROJECTS': PLAIN, 'TASKS_PROJECT_COUNT': PLAIN,
-                                                        'TASKS_SNAPSHOT': PLAIN },
+                                                        'TASKS_SNAPSHOT': decodedBy(expandTasksPayload) },
     '/api/v2/dashboard/invariants':                   { 'INVARIANTS': PLAIN },
     '/api/v2/dashboard/memory':                       { 'MEMORY_STATUS': PLAIN },
     '/api/v2/dashboard/memory-graphs':                { 'MEMORY_OPS': PLAIN },
@@ -259,6 +264,10 @@ window.DF_DATA = {
   //   Seeded EMPTY, so a read before the first fetch finds no entry, which
   //   task_snapshot.js::projectCensus answers as an unknown Datum rather
   //   than a zero.
+  //   The wire's entries are compact: a row omits every key equal to its
+  //   entry's row_defaults (dashboard/src/dashboard/data/tasks_wire.py::
+  //   snapshot_entry). tasks_wire.js expands them on arrival, so DF_DATA
+  //   always holds the full row shape below and no entry holds row_defaults.
   //   Each rows Datum's value is a list of rows shaped {id, project, title,
   //   status, agent, started, loops, attempts, lane, phase, lane_state,
   //   runtime_offline, queued_work, deps, train, external_deps, prd,
@@ -492,7 +501,9 @@ window.DF_DATA = {
   __receipt: {},
 };
 
-// Apply one key of a response body to DF_DATA.
+// The value DF_DATA holds for one key of a response body, or undefined when
+// the key is not to be stored. Stores nothing, so refreshOne can hold every
+// key of a response before storing any. A decode throw propagates.
 //
 // `spec` declares how the wire delivers this key and defaults to PLAIN, so
 // every existing two-argument caller is unaffected. On a datum-kinded row the
@@ -503,8 +514,8 @@ window.DF_DATA = {
 // number where a Datum was declared would otherwise replace a provenanced
 // value with an unprovenanced one that renders as though freshly measured,
 // which is the single failure this envelope exists to remove.
-function applyKey(key, value, spec, receipt) {
-  if (value === undefined || value === null) return;
+function heldValue(key, value, spec, receipt) {
+  if (value === undefined || value === null) return undefined;
   // `__`-prefixed names are DF_DATA's internal namespace (__loaded, __stale)
   // — never endpoint keys, and never anything a server payload may write.
   // The invariant was previously structural only (no endpointsFor() key list
@@ -512,7 +523,7 @@ function applyKey(key, value, spec, receipt) {
   // being silently overwritten: a payload key literally named `__loaded`
   // would flip every marker, and one named `__stale` would erase the very
   // record that reports the server is failing. Enforce it here instead.
-  if (typeof key === 'string' && key.startsWith('__')) return;
+  if (typeof key === 'string' && key.startsWith('__')) return undefined;
   let applied = value;
   if ((spec || PLAIN).kind === 'datum') {
     if (!isDatumPayload(value)) {
@@ -523,21 +534,33 @@ function applyKey(key, value, spec, receipt) {
       // catch arm already warns on a fetch failure; this is the same
       // loud-over-silent rule applied to the one failure the UI cannot show.
       console.warn('DF_DATA: refused a non-Datum payload for datum-kinded key', key, value);
-      return;
+      return undefined;
     }
     applied = stampWithReceipt(value, receipt);
   }
   if (spec && spec.decode) applied = spec.decode(applied);
-  if (STABLE_ARRAY_KEYS.has(key) && Array.isArray(window.DF_DATA[key]) && Array.isArray(applied)) {
+  return applied;
+}
+
+// Store a value heldValue produced. A value of undefined is a refusal and
+// stores nothing.
+function storeKey(key, held) {
+  if (held === undefined) return;
+  if (STABLE_ARRAY_KEYS.has(key) && Array.isArray(window.DF_DATA[key]) && Array.isArray(held)) {
     window.DF_DATA[key].length = 0;
-    window.DF_DATA[key].push(...applied);
+    window.DF_DATA[key].push(...held);
   } else {
-    window.DF_DATA[key] = applied;
+    window.DF_DATA[key] = held;
   }
-  // Marked AFTER the apply, and only past the null/undefined guard above, so
+  // Marked AFTER the store, and only for a value heldValue did not refuse, so
   // the marker means "a real server value for this key has LANDED" — never
   // "a fetch was attempted" and never "the response omitted this key".
   window.DF_DATA.__loaded[key] = true;
+}
+
+// Apply one key of a response body to DF_DATA.
+function applyKey(key, value, spec, receipt) {
+  storeKey(key, heldValue(key, value, spec, receipt));
 }
 
 // The Datum now sitting under *key*, or an unknown one saying nothing has
@@ -821,8 +844,8 @@ function createOnDemandHook({ useState, useEffect }) {
 // its own key instead; see requestOnDemand for why it must.
 //
 // RETURNS A REFRESH_OUTCOMES VALUE on every path, including the two skips.
-// `applied` means the response landed and its keys were offered to applyKey —
-// a datum-kinded key applyKey then REFUSED is reported by its own console.warn
+// `applied` means the response landed and its keys were offered to heldValue —
+// a datum-kinded key heldValue then REFUSED is reported by its own console.warn
 // above, because that is a server schema break rather than an outcome this
 // request can act on.
 //
@@ -893,7 +916,8 @@ async function refreshOne(url, keySpecs, state, deps, stateKey = pollKey(url)) {
       pacingHoldMs,
       assetBuild: assetBuildOfResponse(resp),
     };
-    Object.entries(keySpecs).forEach(([k, spec]) => applyKey(k, body[(spec && spec.bodyKey) || k], spec, receipt));
+    const held = Object.entries(keySpecs).map(([k, spec]) => [k, heldValue(k, body[(spec && spec.bodyKey) || k], spec, receipt)]);
+    held.forEach(([k, value]) => storeKey(k, value));
     recordSuccess(st, startedAt, receivedAt, pacingHoldMs);
     publishReceipt(stateKey, receipt);
     return REFRESH_OUTCOMES.applied;

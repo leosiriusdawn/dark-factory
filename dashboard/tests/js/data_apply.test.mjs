@@ -389,8 +389,8 @@ function compactTasksBody({ rowDefaults = { ...structuredClone(TASKS_ROW_DEFAULT
       { id: 'alpha/2', title: 'two', created_at: null, deps: [{ id: 'alpha/1', done: false }], status: 'in-progress', loops: 2 },
     ]),
     in_progress_live: 1, in_progress_stranded: 0, skew_seconds: 0,
+    row_defaults: rowDefaults,
   };
-  if (rowDefaults !== undefined) alpha.row_defaults = rowDefaults;
   return {
     TASKS_SNAPSHOT: { alpha },
     TASKS_OFFLINE: false,
@@ -437,7 +437,8 @@ test('registry: a /tasks body whose snapshot cannot be expanded applies none of 
     TASKS_OFFLINE_PROJECTS: win.DF_DATA.TASKS_OFFLINE_PROJECTS,
     TASKS_PROJECT_COUNT: win.DF_DATA.TASKS_PROJECT_COUNT,
   };
-  const broken = compactTasksBody({ rowDefaults: undefined, offline: ['alpha', 'beta'] });
+  const broken = compactTasksBody({ offline: ['alpha', 'beta'] });
+  delete broken.TASKS_SNAPSHOT.alpha.row_defaults;
   broken.TASKS_OFFLINE = true;
   broken.TASKS_PROJECT_COUNT = 9;
 

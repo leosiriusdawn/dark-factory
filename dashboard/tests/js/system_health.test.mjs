@@ -20,6 +20,7 @@ import { createRequire } from 'node:module';
 import staleness from '../../src/dashboard/static/redux/endpoint_staleness.js';
 import pollScope from '../../src/dashboard/static/redux/poll_scope.js';
 import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
+import tasksWire from '../../src/dashboard/static/redux/tasks_wire.js';
 
 const REDUX = '../../src/dashboard/static/redux/';
 const LOAD_CHAIN = [
@@ -29,6 +30,7 @@ const LOAD_CHAIN = [
 function loadSystemHealth() {
   globalThis.window = {
     DF_ENDPOINT_STALENESS: staleness, DF_POLL_SCOPE: pollScope, DF_SCHEDULER_WIRE: schedulerWire,
+    DF_TASKS_WIRE: tasksWire,
     dispatchEvent() {},
   };
   const require = createRequire(import.meta.url);

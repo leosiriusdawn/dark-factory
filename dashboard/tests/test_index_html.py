@@ -1825,6 +1825,7 @@ _MODULE_EDGES = {
     'provider_health.js': _ModuleEdges(consumers=('tab_overview.jsx',)),
     'poll_scope.js': _ModuleEdges(consumers=('data.js', 'app.jsx')),
     'scheduler_wire.js': _ModuleEdges(consumers=('data.js',)),
+    'tasks_wire.js': _ModuleEdges(consumers=('data.js',)),
     'chart_marks.js': _ModuleEdges(consumers=('charts.jsx', 'tab_escalation_analytics.jsx')),
     'quality_view.js': _ModuleEdges(reads=('chart_marks.js',)),
     'tab_quality.jsx': _ModuleEdges(
