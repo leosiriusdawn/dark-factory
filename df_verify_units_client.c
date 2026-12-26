@@ -666,7 +666,8 @@ static int decide_unit(const Unit *unit, const char *policy) {
 }
 
 /* The unit's decision directory, after deciding the unit when its class is decided at run and it
-   has none; NULL when no decision applies (a later attempt, or a retry session). */
+   has none; NULL when no decision applies (a later attempt, or a retry session; the report gives
+   such a unit the reason from decide.py::undecided). */
 static char *decision_directory(const Unit *unit, const char *policy) {
     if (unit->options.attempt != 1 || strcmp(unit->conf->retry, "1") == 0) return NULL;
     char key[17];

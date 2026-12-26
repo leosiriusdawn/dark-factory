@@ -49,6 +49,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitEnding,
     TestUnitReport,
     dump_report,
+    load_session,
     rust_unit_program,
 )
 from orchestrator.verify_cache.units.observations import Asker
@@ -99,6 +100,7 @@ class _Tally:
 
 def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     """The report of the session in *session_dir*, as far as it is collected now."""
+    session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     records = tuple(line.record for line in journal.read_lines(session_dir)[0]
                     if not isinstance(line.record, journal.JournalError))
     passes = _passes(session_dir, records)
@@ -117,7 +119,8 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
         unit = collected.get(first.unit_dir)
         if unit is None and first.unit_dir in ended:
             tally.complete = False
-        units.append(_ran_unit(first, decided, unit))
+        ran_as = decided or decide.undecided(first.unit_class, first.test_unit, session)
+        units.append(_ran_unit(first, ran_as, unit))
         if unit is not None and unit.recorded:
             _record(first, unit, passes, asks.of(first.policy_key), records, tally)
     return SessionReport(
@@ -192,12 +195,12 @@ def _replayed_unit(replayed: journal.Replayed, decided: Decided | None) -> TestU
     )
 
 
-def _ran_unit(entered: journal.Entered, decided: Decided | None, unit: CollectedUnit | None) -> TestUnitReport:
+def _ran_unit(entered: journal.Entered, decided: Decided, unit: CollectedUnit | None) -> TestUnitReport:
     ending = TestUnitEnding.UNENDED if unit is None else unit.ended
     cpu = None if unit is None else unit.cpu_seconds
     tracer = None if unit is None else unit.tracer_cpu_seconds
     decision, reason, differing, differed = _ran_decision(entered, decided, unit)
-    held = None if decided is None else decided.held
+    held = decided.held
     return TestUnitReport(
         entered.test_unit, entered.unit_class, decision, reason, ending, cpu, tracer,
         None if held is None else held.cites, None if held is None else held.run.cpu_seconds, differing, differed,
@@ -205,13 +208,11 @@ def _ran_unit(entered: journal.Entered, decided: Decided | None, unit: Collected
 
 
 def _ran_decision(
-    entered: journal.Entered, decided: Decided | None, unit: CollectedUnit | None,
+    entered: journal.Entered, decided: Decided, unit: CollectedUnit | None,
 ) -> tuple[TestUnitDecision, DecisionReason, tuple[CommandPart, ...], tuple[str, ...]]:
     """What a unit that was started reports as decided: a held recording it did not replay ran it
     as a would-be replay when the command matched, for a differing command when it did not, and as a
     fault when the client could not compare or could not replay."""
-    if decided is None:
-        return TestUnitDecision.RUN, DecisionReason.UNDECIDED, (), ()
     if decided.held is None:
         return TestUnitDecision.RUN, decided.reason, (), ()
     if entered.command_matched and decided.decision is TestUnitDecision.WOULD_REPLAY:

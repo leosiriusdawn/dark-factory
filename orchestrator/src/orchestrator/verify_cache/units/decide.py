@@ -17,7 +17,8 @@ reader sees a whole decision or none:
 
 df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
-any other class before its first attempt.
+any other class before its first attempt in a session that is not a retry. undecided names what a
+unit no call decided ran as.
 """
 from __future__ import annotations
 
@@ -128,6 +129,14 @@ def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Deci
     """The decision of a unit whose recordings or code could not be read: it runs, for the first
     reason that runs it whatever its recordings, or else as a fault."""
     reason = _ran_because(unit_class, test_unit, session) or DecisionReason.FAULT
+    return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
+
+
+def undecided(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
+    """The decision of a unit no call decided: it runs for the first reason that runs it whatever its
+    recordings, or else as undecided. The client asks no decision in a retry session, so every such
+    unit there ran for RETRY."""
+    reason = _ran_because(unit_class, test_unit, session) or DecisionReason.UNDECIDED
     return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
 
 

@@ -115,7 +115,8 @@ class DecisionReason(StrEnum):
     CANARY_FAILED = 'canary_failed'
     FAULT = 'fault'
     UNDECIDED = 'undecided'
-    """No call decided it: open was not called for its pass, or the decide call failed."""
+    """No call decided it, and nothing in the session runs it anyway (decide.undecided): open was not
+    called for its pass, or the decide call failed."""
 
 
 class CommandPart(StrEnum):
