@@ -62,6 +62,7 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.observations import (
     Asker,
+    CheckoutRoots,
     Live,
     UnitContext,
     UnitWrite,
@@ -107,6 +108,10 @@ class Checkout:
     object_format: str
     ignore: tuple[str, ...]
     second_roots: tuple[PurePosixPath, ...]
+
+    @property
+    def roots(self) -> CheckoutRoots:
+        return CheckoutRoots(self.root, self.second_roots)
 
 
 @dataclass(frozen=True)

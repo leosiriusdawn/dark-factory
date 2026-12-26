@@ -25,8 +25,12 @@ from orchestrator.verify_cache.units.documents import (
     Owner,
     Policy,
     ProgramEntry,
+    RecordedBuild,
+    TestUnitClass,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+
+pytestmark = pytest.mark.medium
 
 _PROGRAM = 'fixture::units@debug'
 _PROGRAM_PATH = 'target/debug/deps/units-0123'
@@ -72,10 +76,12 @@ def _entry(inputs: BuildInputs | None = None, program: str = _PROGRAM) -> Progra
     )
 
 
-def _record(root: Path, entry: ProgramEntry | None = None, *, retry: bool = False, policy: Policy = Policy()):
+def _record(
+    root: Path, entry: ProgramEntry | None = None, *, retry: bool = False, policy: Policy | None = None,
+) -> RecordedBuild | None:
     return build_recording.record_build(
         entry if entry is not None else _entry(), _checkout(root), Asker(object_format='sha1'),
-        session(retry=retry), policy, NOW,
+        session(retry=retry), policy if policy is not None else Policy(), NOW, unit_class=TestUnitClass.RUST,
     )
 
 
@@ -91,6 +97,7 @@ class TestRecordBuild:
 
         assert recorded is not None
         assert recorded.program == _PROGRAM
+        assert recorded.unit_class is TestUnitClass.RUST
         assert recorded.selection == 'sel-1'
         assert recorded.identity == content_identity(root / _PROGRAM_PATH).digest
         assert recorded.tests == ('tests::one', 'tests::two')

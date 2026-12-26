@@ -42,6 +42,7 @@ from df_access_classes import (
     ProcessTree,
     Row,
     TrackedTree,
+    TreeEntry,
     UnixSocket,
     classify,
 )
@@ -423,6 +424,32 @@ class Asker:
 
     def _read_link(self, path: str) -> _Read[str]:
         return _bracketed(path, lambda _found: self._reads.read_link(path))
+
+
+def input_file(path: str, roots: CheckoutRoots, tree: TrackedTree, asker: Asker) -> Observation:
+    """A file a session names rather than one a trace saw (a launch file, a build input): TRACKED
+    when the checkout tracks it, FILE otherwise. *path* is absolute or relative to the root, and is
+    stored as observe stores paths."""
+    stored = roots.stored(_resolved(path, roots))
+    tracked = not stored.startswith('/') and tree.entry(PurePosixPath(stored)) is TreeEntry.FILE
+    return _named_input(ObservationKind.TRACKED if tracked else ObservationKind.FILE, path, roots, asker)
+
+
+def input_tree(path: str, roots: CheckoutRoots, asker: Asker) -> Observation:
+    """A directory a session names as a build input, as TREE: every entry beneath it."""
+    return _named_input(ObservationKind.TREE, path, roots, asker)
+
+
+def _resolved(path: str, roots: CheckoutRoots) -> str:
+    return posixpath.normpath(roots.asked(path))
+
+
+def _named_input(kind: ObservationKind, path: str, roots: CheckoutRoots, asker: Asker) -> Observation:
+    absolute = _resolved(path, roots)
+    asked = asker.ask(kind, roots.onto_root(absolute), roots)
+    if isinstance(asked, NotAskable):
+        raise ValueError(f'{kind} of {path!r} has no answer to store: {asked.detail}')
+    return Observation(kind, roots.stored(absolute), asked.answer)
 
 
 def _digest_key(found: os.stat_result, what: str) -> tuple[int, int, int, int, str]:
