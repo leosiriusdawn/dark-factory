@@ -580,9 +580,15 @@ def import_reach(graph: DefinitionGraph, roots: Iterable[str]) -> frozenset[str]
 
 
 def _loaded_files(graph: DefinitionGraph, path: str) -> Iterator[str]:
-    """The graph files the runtime imports of the file at *path* load: each package on the way, the module, and a
+    return files_loaded_by(graph, path, runtime_imports(graph.files[path].model))
+
+
+def files_loaded_by(
+    graph: DefinitionGraph, path: str, imports: Iterable[ImportBinding | StarImport],
+) -> Iterator[str]:
+    """The graph files *imports*, written in the file at *path*, load: each package on the way, the module, and a
     from-imported submodule."""
-    for found in runtime_imports(graph.files[path].model):
+    for found in imports:
         parts = _parts(found.module)
         modules = ['.'.join(parts[:depth]) for depth in range(0 if found.level else 1, len(parts) + 1)]
         if isinstance(found, ImportBinding) and found.imported is not None:

@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from typing import Any, Literal
 
+from shared.pytest_collection import is_collectable_test_file, is_conftest_file
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -134,12 +135,10 @@ def classify_file(path: str, content: str | None) -> FileKind:
     if not path.endswith('.py'):
         return FileKind.INERT
 
-    name = path.rsplit('/', 1)[-1]
-
-    if name == 'conftest.py':
+    if is_conftest_file(path):
         return FileKind.CONFTEST
 
-    if name.startswith('test_') or name.endswith('_test.py'):
+    if is_collectable_test_file(path):
         return FileKind.COLLECTABLE_TEST
 
     if '/tests/' in path or path.startswith('tests/'):
@@ -154,17 +153,6 @@ def classify_file(path: str, content: str | None) -> FileKind:
 def _is_conftest(path: str) -> bool:
     """Return True when *path* is a ``conftest.py`` file."""
     return classify_file(path, None) is FileKind.CONFTEST
-
-
-def is_collectable_test_file(path: str) -> bool:
-    """Return True for files pytest will actually collect when passed as a target.
-
-    NARROW predicate: ``COLLECTABLE_TEST`` only. A data module under ``tests/``
-    (e.g. ``shared/tests/silent_fallthrough_allowlist.py``) is test-tree
-    membership (``_is_test_file``) but not this — passing it to pytest
-    produces rc=5 ("no tests ran").
-    """
-    return classify_file(path, None) is FileKind.COLLECTABLE_TEST
 
 
 def _is_test_file(path: str) -> bool:
