@@ -293,7 +293,8 @@ class TaskSnapshot:
               the raw MCP rows;
             * SHAPED — the unit ``active_tasks.collect_tasks_with_counts``
               returns holds the shaped ``TaskRow`` list, and its rows cross
-              the wire on the full render through ``active_tasks.wire_rows``;
+              the wire on the full render through
+              ``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``;
             * WITHHELD — the unit ``active_tasks.collect_census_snapshots``
               returns holds no rows at all: :func:`withhold_rows` replaced a
               measured half with an ``unknown`` ``Datum`` naming the census

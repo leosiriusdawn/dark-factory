@@ -13,6 +13,7 @@ import pytest
 from _boundary_payloads import CANNED_SCHEDULER_STATE, T0, canned_prd_roots
 from _canned_mcp import CannedMCP, _raw_row
 from _dt_helpers import fixed_clock, installed_clock
+from _tasks_wire_node import expand_tasks_snapshot
 from fastapi.testclient import TestClient
 
 from dashboard.app import app
@@ -71,6 +72,11 @@ def _rows_by_uid(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {row['id']: row for row in rows}
 
 
+def _held_rows(body: dict[str, Any]) -> dict[str, Any]:
+    """ROOT's rows Datum as the client holds it, once ``static/redux/tasks_wire.js`` has expanded the served entry."""
+    return expand_tasks_snapshot(body['TASKS_SNAPSHOT'])[ROOT]['rows']
+
+
 def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
     assert 'created_at' in row
     assert 'created_at_source' in row
@@ -79,11 +85,12 @@ def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
 
 
 class TestTheTasksRouteServesFilingTime:
+    @pytest.mark.large
     def test_the_tasks_rows_carry_the_served_pair(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
+        rows = _held_rows(body)
         assert rows['state'] == 'fresh', rows['reason']
         served = _pairs_by_uid(rows['value'])
         for task_id in (IN_PROGRESS, PENDING, UNBACKFILLED):
@@ -97,11 +104,12 @@ class TestTheTasksRouteServesFilingTime:
         assert window['value'], window['reason']
         assert _pairs_by_uid(window['value'])[task_uid(ROOT, DONE)] == SERVED_PAIRS[DONE]
 
+    @pytest.mark.large
     def test_a_tasks_row_without_the_pair_serves_none_with_the_keys_present(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
+        rows = _held_rows(body)
         assert rows['state'] == 'fresh', rows['reason']
         _assert_pair_absent_as_none(_rows_by_uid(rows['value'])[task_uid(ROOT, UNFILED_ACTIVE)])
 

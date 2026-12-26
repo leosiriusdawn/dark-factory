@@ -707,6 +707,24 @@ def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
     assert body['TASKS_OFFLINE_PROJECTS'] == ['dark-factory']
 
 
+def _complete_row(uid: str, project: str, **overrides: object) -> dict:
+    """An active row carrying every key ``active_tasks._build_task_row`` gives one, plus ``started`` and ``deps``.
+
+    ``tasks_wire.snapshot_entry`` refuses a row lacking a defaulted key, so a
+    canned row the route serves must be complete.
+    """
+    row: dict = {
+        'id': uid, 'project': project, 'title': '', 'status': 'pending', 'agent': None,
+        'loops': 0, 'attempts': 0, 'lane': None, 'phase': None, 'lane_state': None,
+        'runtime_offline': False, 'runtime_status': 'ok', 'queued_work': None,
+        'claimant_run_id': None, 'heartbeat_at': None, 'stranded': False,
+        'created_at': None, 'created_at_source': 'stamped', 'meta_files': [],
+        'train': None, 'external_deps': [], 'prd': None, 'started': 0, 'deps': [],
+    }
+    row.update(overrides)
+    return row
+
+
 def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(client):
     """api_tasks must call collect_tasks_with_counts with resolve_external=True
     and forward the external_deps field in the snapshot rows unchanged.
@@ -724,13 +742,11 @@ def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
     label = 'dark-factory'
-    mock_row = {
-        'id': 'dark-factory/T-5',
-        'project': label,
-        'title': 'waits on upstream',
-        'status': 'pending',
-        'external_deps': [{'id': 'dark_factory:13', 'status': 'done'}],
-    }
+    mock_row = _complete_row(
+        'dark-factory/T-5', label,
+        title='waits on upstream',
+        external_deps=[{'id': 'dark_factory:13', 'status': 'done'}],
+    )
     rows = Datum([mock_row], datetime.now(UTC), DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
     mock = AsyncMock(return_value={label: replace(_snapshot(), rows=rows)})
 
@@ -2345,8 +2361,9 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
+    from dashboard.data.tasks_wire import snapshot_entry
 
-    row = {'id': 'p0/T-1', 'project': 'p0', 'status': 'in-progress'}
+    row = _complete_row('p0/T-1', 'p0', status='in-progress')
     last_good = Datum(
         [row], datetime.now(UTC) - timedelta(minutes=5), DatumState.STALE,
         'canned offline root', FRESHNESS_BOUND_SECONDS,
@@ -2361,7 +2378,8 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'] == [row]
+    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'] == snapshot_entry('p0', offline)['rows']['value']
+    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'][0]['status'] == 'in-progress'
     assert body['TASKS_SNAPSHOT']['p0']['rows']['state'] == 'stale'
     assert body['TASKS_OFFLINE_PROJECTS'] == ['p0']
     assert body['TASKS_OFFLINE'] is True

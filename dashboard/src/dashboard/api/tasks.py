@@ -45,6 +45,7 @@ from dashboard.data.task_snapshot import (
     classify,
     measured_terminal_total,
 )
+from dashboard.data.tasks_wire import snapshot_entry
 
 logger = logging.getLogger(__name__)
 
@@ -174,13 +175,6 @@ async def _terminal_window(
     )
 
 
-def _with_wire_rows(snapshot: TaskSnapshot) -> TaskSnapshot:
-    """*snapshot* with its rows as served (``active_tasks.wire_rows``); unchanged when it holds none."""
-    if snapshot.rows.value is None:
-        return snapshot
-    return replace(snapshot, rows=replace(snapshot.rows, value=wire_rows(snapshot.rows.value)))
-
-
 async def _terminal_answer(
     client: httpx.AsyncClient, config: DashboardConfig, label: str, clock: Clock,
 ) -> dict[str, object]:
@@ -250,10 +244,14 @@ async def api_tasks(
     """TASKS_SNAPSHOT per project root (lock state surfaced via the scheduler endpoint — see /api/v2/dashboard/scheduler).
 
     The rows travel only as ``TASKS_SNAPSHOT[p].rows``, a ``Datum`` per root;
-    there is no flat row list on the wire. Each row crosses it through
-    ``active_tasks.wire_rows``, so the in-process-only ``meta_files`` (the
-    scheduler's lock set source) is not served — lock display routes through
-    D.SCHEDULER.
+    there is no flat row list on the wire. Each entry crosses it through
+    ``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``: a row
+    leaves out every key equal to the entry's ``row_defaults``, ``project``
+    included, and ``static/redux/tasks_wire.js::expandTasksSnapshot`` is its
+    one inverse. The in-process-only ``meta_files`` (the scheduler's lock set
+    source) is not served either — lock display routes through D.SCHEDULER.
+    The ``?terminal=`` window's rows cross in full, through
+    ``active_tasks.wire_rows``.
 
     **Five distinct failure facts (plus a denominator), deliberately not
     collapsed:**
@@ -416,7 +414,7 @@ async def api_tasks(
     }
     for label, acquired in snapshots.items():
         snapshot = _validated(label, as_served(acquired, served_at), served_at)
-        wire_snapshots[label] = _with_wire_rows(snapshot).to_wire()
+        wire_snapshots[label] = snapshot_entry(label, snapshot)
         # SnapshotHealth.OK routes nowhere, which is the whole point: a healthy
         # root is named in no banner list.
         banner = banners.get(classify(snapshot))
