@@ -10291,9 +10291,12 @@ def create_mcp_server(
             deferral: What ends the hold. REQUIRED to enter ``deferred``, refused
                 with any other status. One of
                 ``{'kind': 'carried_by', 'carrier_task_id': <id>}``,
-                ``{'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>}``
-                or ``{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>,
-                'grace_secs': <600..86400, optional>}``; each may add ``reason``.
+                ``{'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>}``,
+                ``{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>,
+                'grace_secs': <600..86400, optional>}`` or
+                ``{'kind': 'until_escalation', 'escalation_id': <esc-id>}`` (held until that
+                escalation is ruled; it must be pending in this project's queue, else
+                ``escalation_not_found`` / ``escalation_not_pending``); each may add ``reason``.
                 On a row already ``deferred`` it re-stamps (replaces) the record
                 without a status change. Every successful write echoes the
                 stored record as ``deferral`` (entry, re-stamp) or the removed

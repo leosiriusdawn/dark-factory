@@ -50,6 +50,7 @@ from shared.gate_declaration import gate_declaration
 from shared.git_async import run_git
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
+from shared.project_layout import escalation_queue_dir
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import (
@@ -1685,6 +1686,7 @@ class TaskInterceptor:
             scope=scope,
             read_task=lambda carrier_id: tm.get_task(carrier_id, project_root, tag),
             proc_root=self._proc_root,
+            escalation_queue=escalation_queue_dir(project_root),
             now=datetime.now(UTC),
         )
         if isinstance(deferral_call, deferral_gate.DeferralInvalidRefusal):

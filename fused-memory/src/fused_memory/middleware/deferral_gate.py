@@ -14,6 +14,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, get_args
 
+from escalation.queue import EscalationQueue
 from shared import process_identity
 from shared.process_identity import ProcessIdentity, ProcessIdentityUnreadable
 from shared.task_deferral import (
@@ -24,10 +25,13 @@ from shared.task_deferral import (
     DeferralInvalidReason,
     DeferralRefusalCode,
     DeferralRequest,
+    EscalationState,
     HeldBySessionRequest,
     InvalidRecord,
     LegacyUnknownRequest,
     PlanningDeferral,
+    UntilEscalationRequest,
+    escalation_state_of,
     parse_record,
     parse_request,
     parse_utc_timestamp,
@@ -342,6 +346,19 @@ def _read_holder(pid: int, proc_root: Path) -> ProcessIdentity:
     return identity
 
 
+def _read_escalation(escalation_id: str, queue_dir: Path) -> None:
+    """Refuse unless *escalation_id* is pending in the queue at *queue_dir*; creates nothing."""
+    escalation = EscalationQueue(queue_dir).get(escalation_id) if queue_dir.is_dir() else None
+    if escalation is None:
+        raise DeferralInvalid(
+            DeferralInvalidReason.ESCALATION_NOT_FOUND, 'escalation_id', escalation_id,
+        )
+    if escalation_state_of(escalation.status) is EscalationState.RULED:
+        raise DeferralInvalid(
+            DeferralInvalidReason.ESCALATION_NOT_PENDING, 'escalation_id', escalation_id,
+        )
+
+
 def _check_request_shape(
     *,
     task_id: str,
@@ -374,9 +391,12 @@ async def _corroborate_request(
     *,
     read_task: Callable[[str], Awaitable[object]],
     proc_root: Path,
+    escalation_queue: Path,
 ) -> ProcessIdentity | None:
     if isinstance(request, HeldBySessionRequest):
         return await asyncio.to_thread(_read_holder, request.holder_pid, proc_root)
+    if isinstance(request, UntilEscalationRequest):
+        await asyncio.to_thread(_read_escalation, request.escalation_id, escalation_queue)
     if isinstance(request, CarriedByRequest):
         try:
             await read_task(str(request.carrier_task_id))
@@ -397,12 +417,15 @@ async def corroborate(
     scope: StatusWriteScope,
     read_task: Callable[[str], Awaitable[object]],
     proc_root: Path,
+    escalation_queue: Path,
     now: datetime,
 ) -> DeferralCall | DeferralInvalidRefusal:
     """The row-independent checks, run once per call before the write lock.
 
     *task_id* is the caller's raw id argument (a CSV for a batch); *read_task* reads a
-    carrier row and raises TaskNotFoundError when it does not exist.
+    carrier row and raises TaskNotFoundError when it does not exist; *escalation_queue*
+    is the task's own project queue, where an until_escalation hold's escalation must be
+    pending. An OSError reading that queue propagates rather than becoming a refusal.
     """
     try:
         _check_request_shape(
@@ -414,7 +437,9 @@ async def corroborate(
         )
         expected = _parse_expected(expected_stamped_at)
         request = None if raw_deferral is None else parse_request(raw_deferral, now=now)
-        holder = await _corroborate_request(request, read_task=read_task, proc_root=proc_root)
+        holder = await _corroborate_request(
+            request, read_task=read_task, proc_root=proc_root, escalation_queue=escalation_queue,
+        )
     except DeferralInvalid as exc:
         return DeferralInvalidRefusal.from_exception(task_id, exc)
     return DeferralCall(

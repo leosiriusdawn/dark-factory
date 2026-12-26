@@ -93,7 +93,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'set_entity_summary': 1500,
         'set_task_claimant': 1000,
         'set_task_priority_override': 750,
-        'set_task_status': 3750,
+        'set_task_status': 3878,
         'split_entity': 1750,
         'stamp_legacy_cancel_reason': 1000,
         'submit_task': 3250,
