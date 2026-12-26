@@ -84,12 +84,6 @@ def _left_out(*programs: str) -> tuple[ProgramTests, ...]:
     return tuple(ProgramTests(program, _PROGRAMS[program][0]) for program in programs)
 
 
-def _cited(citation: docs.Citation, recorded: docs.RecordedRun, of_no_use_to_begin: bool) -> docs.CitedRun:
-    if of_no_use_to_begin:
-        return docs.CitedRun(citation, recorded, of_no_use_to_begin=True)
-    return docs.CitedRun(citation, recorded)
-
-
 class _Scene:
     """A git checkout with two programs' build inputs, a launch file and a file one unit reads at
     run time; a policy that fixes TZ; the environment begin is given; and a session directory."""
@@ -170,7 +164,7 @@ class _Scene:
         """A session whose recordings are *runs*, each cited by its 1-based position, and *builds*; the
         runs at the positions *of_no_use_to_begin* names are marked of no use to begin."""
         recordings = docs.SessionRecordings(
-            tuple(_cited(docs.Citation(index, 7), recorded, index in of_no_use_to_begin)
+            tuple(docs.CitedRun(docs.Citation(index, 7), recorded, index in of_no_use_to_begin)
                   for index, recorded in enumerate(runs, 1)),
             tuple(docs.CitedBuild(index, 7, built) for index, built in enumerate(builds, 1)),
         )

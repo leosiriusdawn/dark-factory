@@ -91,15 +91,16 @@ class _Passes:
     def builds(self) -> tuple[RecordedBuild, ...]:
         return tuple(program.build for program, _ in self.programs.values() if program.build is not None)
 
-    def program_of(self, unit_class: TestUnitClass, test_unit: str) -> tuple[SavedProgram, RecordedLaunch] | None:
-        """*test_unit*'s program and the launch of its pass; None for a class decided at run, or a
-        program no pass saved."""
-        if unit_class is not decide.DECIDED_AT_OPEN:
-            return None
+    def program_of(self, test_unit: str) -> tuple[SavedProgram, RecordedLaunch] | None:
+        """*test_unit*'s program and the launch of its pass; None for a program no pass saved."""
         return self.programs.get(rust_unit_program(test_unit))
 
     def launch_of(self, unit_class: TestUnitClass, test_unit: str) -> RecordedLaunch | None:
-        found = self.program_of(unit_class, test_unit)
+        """The launch of the pass *test_unit*'s program came from; None for a class decided at run,
+        or a program no pass saved."""
+        if unit_class is not decide.DECIDED_AT_OPEN:
+            return None
+        found = self.program_of(test_unit)
         return None if found is None else found[1]
 
 
@@ -298,7 +299,7 @@ def _code_and_launch(unit: CollectedUnit, passes: _Passes) -> tuple[tuple[str, .
         return None
     if unit.unit_class is not decide.DECIDED_AT_OPEN:
         return (), RecordedLaunch(unit.command.start, files={}, facts={})
-    found = passes.program_of(unit.unit_class, unit.test_unit)
+    found = passes.program_of(unit.test_unit)
     if found is None:
         return None
     program, launch = found
