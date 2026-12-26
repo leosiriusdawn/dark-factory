@@ -11,8 +11,11 @@ submitted name's candidate refs are probed
 so only the live refs can say. Relocated out of orchestrator/git_ops.py so
 escalation's server.py — which cannot import orchestrator — can consume
 them statically (escalation already imports ``shared`` directly, e.g.
-``shared.timestamps``). The sha reader is injected, so this module does no
-I/O of its own.
+``shared.timestamps``). It also holds :class:`QueuedBranch`, the parsed
+bare-id/full-name pair, moved here from the merge lane's types so git_ops can
+accept one without importing ``orchestrator.merge_lane.types``
+(``plans/review-all-s5-gitops-ports-query-contract-and-the-git-runner-prd.md``
+D11). The sha reader is injected, so this module does no I/O of its own.
 """
 
 from __future__ import annotations
@@ -85,7 +88,8 @@ class QueuedBranch:
     input arrived in.
 
     Consumed in production as of task ν (``plans/merge-queue-reliability-prd.md``
-    scope 5): :attr:`MergeRequest.branch` and :attr:`GroupMergeRequest.tip_branch`
+    scope 5): ``orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.branch``
+    and ``orchestrator/src/orchestrator/merge_lane/types.py::GroupMergeRequest.tip_branch``
     are typed ``QueuedBranch``, parsed at every construction boundary; consumers
     build git refs from ``.full_name`` and bookkeeping keys from ``.bare_id``.
     ν narrowed the original spec — ``canonical_queued_branch_name`` (this type's
