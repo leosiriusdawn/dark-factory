@@ -14,6 +14,7 @@ import enum
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
@@ -37,10 +38,11 @@ from _merge_worker_drive import make_merge_request
 
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.harness import Harness
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.cas_loop import cas_exhausted_reason
 from orchestrator.merge_lane.durable_state import BudgetKind, LaneDurableState
-from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltState
+from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltState, OperatorHalt
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.types import MergeBounceRegistry, MergeOutcome, MergeRequest
@@ -364,3 +366,37 @@ class TestBounceCountIsShownAfterARestart:
             }
 
         assert shown == {'bounced': 2, 'fresh': 0}
+
+
+def _harness(mock_orch_config: Any) -> Harness:
+    """A Harness over *mock_orch_config* with its heavy collaborators patched out."""
+    mock_orch_config.max_concurrent_tasks = 2
+    mock_orch_config.fused_memory.project_id = 'test'
+    mock_orch_config.enabled_verify_runners = []
+    with patch('orchestrator.harness.McpLifecycle'), \
+         patch('orchestrator.harness.Scheduler'), \
+         patch('orchestrator.harness.BriefingAssembler'):
+        harness = Harness(mock_orch_config)
+    harness.event_store = None
+    harness.scheduler = MagicMock()
+    return harness
+
+
+class TestTheHarnessKeepsTheLaneStateUnderItsProjectRoot:
+    async def test_the_worker_is_built_over_the_projects_store(
+        self, mock_orch_config: Any, tmp_path: Path,
+    ) -> None:
+        harness = _harness(mock_orch_config)
+        worker = MagicMock()
+        worker.run = AsyncMock(return_value=None)
+        with patch('orchestrator.harness.SpeculativeMergeWorker', return_value=worker) as worker_class, \
+             patch('orchestrator.harness.enforce_merge_liveness_margin'), \
+             patch('orchestrator.harness.enforce_persistent_worktree_serial_lane'), \
+             patch('orchestrator.harness.StaleServiceRestartCoordinator'), \
+             patch('orchestrator.harness.build_train_callback_factory', return_value=MagicMock()):
+            await harness._start_merge_worker()
+
+        halt = OperatorHalt('maintenance window', OPERATOR_TOOL_HOLDER, 123.0)
+        worker_class.call_args.kwargs['durable_state'].operator_halt.save(halt)
+
+        assert LaneDurableState.for_project(tmp_path).operator_halt.load() == halt
