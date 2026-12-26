@@ -1612,7 +1612,7 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
-def _declared_file_set(files: Iterable[str]) -> frozenset[str]:
+def _declared_file_set(files: list[str] | tuple[str, ...]) -> frozenset[str]:
     """*files* as the set ``metadata.files`` would record: its file-level entries."""
     return frozenset(strip_directory_locks(files))
 

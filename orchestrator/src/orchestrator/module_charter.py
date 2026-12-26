@@ -39,7 +39,7 @@ file-level ``metadata.files`` — deliberately left as-is.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 
 from shared.locking import directory_locks, files_to_modules, strip_directory_locks
 
@@ -48,7 +48,7 @@ from orchestrator.pin_reservation import Blocker
 logger = logging.getLogger(__name__)
 
 
-def derive_modules(files: Sequence[str], depth: int, *, task_id: str = '') -> list[str]:
+def derive_modules(files: list[str] | tuple[str, ...], depth: int, *, task_id: str = '') -> list[str]:
     """Derive depth-coarsened module lock keys from *files*.
 
     α strip: remove entries the α predicate (``shared.locking.is_file_path``)
