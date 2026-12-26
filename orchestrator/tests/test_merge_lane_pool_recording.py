@@ -112,14 +112,15 @@ class _Scene:
     ) -> MergeRequest:
         worktree = (await self.git_ops.create_worktree(task_id)).path
         (worktree / (filename or f'{task_id}.py')).write_text(content or f'v_{task_id} = 1\n')
-        await self.git_ops.commit(worktree, f'{task_id}: own work')
-        head = await _head_of(worktree)
+        head = await self.git_ops.commit(worktree, f'{task_id}: own work')
         return self._queued(task_id, worktree, snapshot_tip=head if snapshot_tip else None)
 
     async def request_at_tip_of(self, task_id: str, other: MergeRequest) -> MergeRequest:
         """A request whose branch sits at *other*'s branch tip, adding no commit of its own."""
         worktree = (await self.git_ops.create_worktree(task_id)).path
-        await _run(['git', 'reset', '--hard', await _head_of(other.worktree)], cwd=worktree)
+        tip = await self.git_ops.resolve_branch_sha(other.branch.full_name)
+        assert tip is not None, f"{other.branch.full_name} has no tip"
+        await _run(['git', 'reset', '--hard', tip], cwd=worktree)
         return self._queued(task_id, worktree, snapshot_tip=None)
 
     def _queued(self, task_id: str, worktree: Path, *, snapshot_tip: str | None) -> MergeRequest:
@@ -151,11 +152,6 @@ class _Scene:
 
     def data_of(self, event_type: str, task_id: str) -> list[dict[str, Any]]:
         return [data for tid, data in self.rows(event_type) if tid == task_id]
-
-
-async def _head_of(worktree: Path) -> str:
-    _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
-    return head.strip()
 
 
 def _raising(task_id: str) -> TaskPriority:
@@ -501,9 +497,9 @@ class TestChainTruncationOnMergeVerify:
 
         outcomes = await _held_head_burst(scene, head, followers)
 
-        statuses = _statuses(outcomes)
-        assert 'b3' in statuses
-        assert {t: statuses[t] for t in ('bh', 'b1', 'b2')} == dict.fromkeys(('bh', 'b1', 'b2'), 'done')
+        assert _statuses(outcomes) == {
+            **dict.fromkeys(('bh', 'b1', 'b2'), 'done'), 'b3': 'already_merged',
+        }, 'b3 adds nothing once b2 has landed'
         self._assert_truncated_at_b3(scene, 'already_merged')
 
 

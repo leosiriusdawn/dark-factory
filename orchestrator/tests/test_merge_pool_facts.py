@@ -295,6 +295,17 @@ class TestWithChainAsBuilt:
         assert len(warnings) == 1
         assert 'mr-1' in warnings[0].getMessage()
 
+    def test_unnameable_members_still_leave_the_truncation_recorded(self) -> None:
+        chain = ChainResult(
+            links=[('2', 'merge-2'), ('3', 'merge-3')], tip='t' * 40,
+            truncated_reason='conflict', truncated_at='4', link_request_ids=('mr-2',),
+        )
+
+        facts = with_chain_as_built(None, _req(1), chain)
+
+        assert facts.members is None
+        assert facts.truncation == ChainTruncation('conflict', '4')
+
     def test_the_given_facts_are_kept(self) -> None:
         given = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
 
