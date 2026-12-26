@@ -135,9 +135,14 @@ def write_index(project_root: Path, index: ReachIndex) -> Path:
 
 def latest_index(project_root: Path) -> ReachIndex | None:
     """The most recently built stored index; None when there is none or it cannot be read."""
-    _refuse_on_loop_thread('latest_index')
-    newest = max(_index_files(project_root), default=None)
+    newest = newest_index_file(project_root)
     return None if newest is None else read_index(newest)
+
+
+def newest_index_file(project_root: Path) -> Path | None:
+    """The file of the most recently built stored index, unread; a new build is a new file."""
+    _refuse_on_loop_thread('newest_index_file')
+    return max(_index_files(project_root), default=None)
 
 
 def read_index(path: Path) -> ReachIndex | None:
