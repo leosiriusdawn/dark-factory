@@ -42,6 +42,7 @@ from shared.cancel_dispositions import (
 )
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
+from shared.declared_files import declared_files
 from shared.locking import (
     files_to_modules,
     normalize_lock,
@@ -1611,21 +1612,14 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
-def _row_files(task: Mapping[str, Any]) -> list[Any]:
-    """*task*'s row ``metadata.files`` as written; empty unless a list."""
-    metadata = task.get('metadata') or {}
-    files = metadata.get('files', []) if isinstance(metadata, dict) else []
-    return files if isinstance(files, list) else []
-
-
-def _declared_file_set(files: list[Any]) -> frozenset[str]:
+def _declared_file_set(files: Iterable[str]) -> frozenset[str]:
     """*files* as the set ``metadata.files`` would record: its file-level entries."""
     return frozenset(strip_directory_locks(files))
 
 
 def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
     """The declared file set of *task*'s row ``metadata.files``."""
-    return _declared_file_set(_row_files(task))
+    return _declared_file_set(declared_files(task.get('metadata')))
 
 
 def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -11370,7 +11364,7 @@ class Scheduler:
 
     def _modules_from_files(self, task: dict) -> list[str]:
         """*task*'s lock keys derived from ``metadata.files``; empty when it lists none that derive."""
-        files = _row_files(task)
+        files = declared_files(task.get('metadata'))
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
