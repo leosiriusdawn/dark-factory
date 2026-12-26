@@ -2869,8 +2869,14 @@ but it no longer appears as `owner_esc_id` in `get_merge_halt_status`.
 `halt_merge_queue` is kept in
 `data/orchestrator/guards/merge_lane/operator_halt.json` and restored at the
 next start with its reason, holder and `since_ts`: it still reads as
-`lane_halt_kind: operator`, has no age bound, and lifts only through
-`unhalt_merge_queue`. The lane's budgets sit in
+`lane_halt_kind: operator` and has no age bound. It is lifted by
+`unhalt_merge_queue`, or by resolving an escalation halt raised on top of it,
+since that resolution's `unhalt_wip` clears every halt
+(`orchestrator/src/orchestrator/merge_lane/halt.py::HaltState.lane_halt_kind`).
+The cross-check divergence halt ("suspected red main",
+`orchestrator/src/orchestrator/merge_lane/verify_cross_check.py`) is the same
+record with holder null: it is also kept, reads as `operator` after a restart,
+and lifts the same way. The lane's budgets sit in
 `data/orchestrator/guards/merge_lane/lane_state.json`: the per-task verify
 timeout, full-disk and narrowed-retry counters, the per-request landing
 retries (lost CASes and gate re-verifies, docs-lane landings included), and
@@ -2881,6 +2887,17 @@ recent-verify window comes back with its probe round, minus any outcome older
 than 8 hours, so a restarted lane does not act on stale flakiness.
 `get_merge_queue` shows a waiting entry's `bounces` and the window as
 `speculation.recent_verify`.
+
+Nothing but a clear point or the 7-day bound resets a budget now. A task abandoned at
+dequeue after `MAX_POST_MERGE_VERIFY_TIMEOUTS` stays abandoned at every later
+submission until its `verify_timeout` row is 7 days untouched, and the abandon
+itself does not touch the row. Once its hang is fixed, give it a fresh budget
+by hand: stop the orchestrator, delete from `lane_state.json` the entry whose
+`value` reads `"kind": "verify_timeout", "subject": "<task id>"` (the entry's
+key is opaque; deleting the whole file refunds every budget and empties the
+recent-verify window), then start it. The other budgets reset the same way.
+Edit the file only while the orchestrator is stopped: a running process merges
+its own cached rows back over the file at its next write.
 
 #### `park_lock_contended` — a blocked merge, **not** a halt
 

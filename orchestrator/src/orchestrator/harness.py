@@ -20901,8 +20901,10 @@ class Harness:
         Kept across a restart: the operator halt is saved in
         ``data/orchestrator/guards/merge_lane/operator_halt.json`` and restored
         at the next start with its reason, holder and ``since_ts``, so it still
-        reads as ``lane_halt_kind='operator'``.  It has no age bound and is
-        lifted only by ``unhalt_merge_queue`` (task 11061).
+        reads as ``lane_halt_kind='operator'``.  It has no age bound (task
+        11061).  It is lifted by ``unhalt_merge_queue``, or by resolving an
+        escalation halt raised on top of it, whose ``unhalt_wip`` clears every
+        halt (``merge_lane/halt.py::HaltState.lane_halt_kind``).
         """
         if self._merge_worker is None:
             return {'halted': False, 'error': 'merge worker not initialised'}

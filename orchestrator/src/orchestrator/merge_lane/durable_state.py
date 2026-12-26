@@ -15,8 +15,9 @@ the project's guards directory
   :data:`MERGE_QUEUE_RESIDENCY_BOUND` drops on its own; each counter's clear
   points stay with the code that owns its budget.
 * ``operator_halt.json`` holds the operator halt
-  (:class:`PersistedOperatorHalt`) with no age bound: only
-  ``unhalt_merge_queue`` lifts it.
+  (:class:`PersistedOperatorHalt`) with no age bound, until the halt is
+  lifted (``orchestrator/src/orchestrator/merge_lane/halt.py::HaltState.lane_halt_kind``
+  says what lifts it).
 
 A directory of ``None`` keeps everything in memory, which is what a bare
 worker gets.
