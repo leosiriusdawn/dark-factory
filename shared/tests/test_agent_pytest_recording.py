@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.metadata
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,10 +17,15 @@ from shared.agent_pytest_recording import (
     without_agent_pytest_recording,
     write_recorder_dist_info,
 )
+from shared.testing_own_time import run_on_own_time
 
 _RECORD_DIR = Path('/tmp/agent-pytest/abc')
 
 _OLDEST_SUPPORTED_PYTHON = '>=3.9,<3.11'
+
+# A child's own CPU time to find or start an interpreter; a loaded host
+# stretches only the wall clock, which run_on_own_time does not count.
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 _LOAD_PYTEST11_ENTRY_POINTS = '''
 import importlib.metadata
@@ -124,12 +128,9 @@ class TestRecorderDistInfo:
 def _old_python() -> str:
     if shutil.which('uv') is None:
         pytest.skip(f'uv is not on PATH to find a Python {_OLDEST_SUPPORTED_PYTHON}')
-    found = subprocess.run(
+    found = run_on_own_time(
         ['uv', 'python', 'find', '--no-project', '--no-python-downloads', _OLDEST_SUPPORTED_PYTHON],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+        budget=_CHILD_OWN_TIME_BUDGET_SECS,
     )
     if found.returncode != 0:
         pytest.skip(f'uv found no Python {_OLDEST_SUPPORTED_PYTHON}: {found.stderr.strip()}')
@@ -142,13 +143,10 @@ class TestRecorderInterpreterFloor:
     def test_its_entry_point_loads_under_python_3_9(self, tmp_path: Path) -> None:
         python = _old_python()
         write_recorder_dist_info(tmp_path)
-        loaded = subprocess.run(
+        loaded = run_on_own_time(
             [python, '-I', '-c', _LOAD_PYTEST11_ENTRY_POINTS, str(tmp_path), str(RECORDER_DIR)],
+            budget=_CHILD_OWN_TIME_BUDGET_SECS,
             env={},
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
         )
         assert loaded.returncode == 0, loaded.stderr
         assert loaded.stdout.strip() == '1', loaded.stderr
