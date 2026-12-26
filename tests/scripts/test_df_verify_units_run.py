@@ -183,8 +183,10 @@ def test_a_script_run_by_hand_prints_its_observations_its_writes_and_why_it_was_
                        ('absent', 'absent.txt')):
         assert any(line.startswith(f'  observation {kind} {path} ') for line in shown), (kind, path, shown)
     assert any(line.startswith('  write rename') and line.endswith(' moved.txt') for line in shown), shown
+    assert _collected(session)['scripts/reads.sh'].recorded
     reads = _unit_block(closed.stdout, 'scripts/reads.sh')
-    assert reads[0].endswith(', recorded'), reads
+    assert reads[0].endswith(', not recorded at close'), reads
+    assert _report(session).not_recorded[R.SHARED_PATH] == 1, 'reads.sh listed the checkout after probe.sh wrote it'
 
 
 def test_the_exit_status_is_the_tests_and_the_tracers_cpu_is_reported_apart(scene: Scene) -> None:

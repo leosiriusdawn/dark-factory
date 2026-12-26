@@ -287,6 +287,21 @@ class TestClose:
             'scripts/reads.sh would_replay held, passed, cpu 0.500s, tracer cpu 0.030s, recorded',
         ]
 
+    def test_a_unit_only_the_reports_checks_refuse_is_printed_not_recorded_at_close(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        shared = docs.Observation(docs.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
+        session_dir = _session_dir(tmp_path, capsys)
+        _with_collected(session_dir, _collected('u-000003', 'scripts/shared.sh', observations=(shared,)))
+        ANSWERS_NOW['out/shared.txt'] = 'sha256:after'
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert capsys.readouterr().out.splitlines() == [
+            'scripts/shared.sh run undecided, passed, cpu 0.500s, tracer cpu 0.030s, not recorded at close',
+        ]
+        assert docs.load_report((session_dir / journal.REPORT).read_bytes()).not_recorded[R.SHARED_PATH] == 1
+
     def test_close_writes_the_sessions_report(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         session_dir = _session_dir(tmp_path, capsys)
         _with_collected(session_dir, RECORDED, NOT_RECORDED)

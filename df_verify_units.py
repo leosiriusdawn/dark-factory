@@ -11,9 +11,14 @@ builds and runs everything. ``decide`` decides one unit of a class decided at ru
 decision (units/decide.py::decide_at_run); the client calls it once before such a unit's first
 attempt, and runs the unit when it fails. ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture; new_session is that call for a caller in Python.
-``close`` stops the collector and prints each collected unit, and with ``--show`` everything it
-observed and wrote; it names on stderr each journal Fault, and each journal line that is no record,
-for which it exits 1. ``run`` given to this file execs the client, so both answer the same calls.
+``close`` stops the collector, builds the session's report and writes it as report.json
+(units/session.py), and prints one line per unit from it, with ``--show`` everything each of its
+collected attempts observed and wrote. It names on stderr each journal Fault, and each journal line
+that is no record, for which it exits 1, as it does for a late collector or a report it cannot build.
+A session ``session --store`` prepared carries the PRIVATE_STORE mark naming its store, and its
+recordings file is that store's snapshot; close of such a session admits the report's recordings
+and builds into the store and evicts the units its shared-path divergences name. ``run`` given to
+this file execs the client, so both answer the same calls.
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import asyncio
 import os
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -42,16 +48,22 @@ from orchestrator.verify_cache.units import (
     open_pass,
     tagged_fields,
 )
+from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.documents import (
     SESSION_VARIABLE_PREFIX,
     ClassState,
+    DivergenceKind,
     DocumentError,
     FlakeDebt,
     Session,
+    SessionReport,
     SpotCheck,
     TestUnitClass,
     TestUnitDecision,
+    TestUnitEnding,
+    TestUnitReport,
     dump_build_answer,
+    dump_recordings,
     dump_session,
 )
 from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
@@ -86,6 +98,9 @@ RECORDINGS_FILE: Final = 'recordings'
 SESSION_LIFETIME: Final = timedelta(hours=24)
 #: How long close waits for the collector to stop and every ended unit's trace to be final.
 CLOSE_WAIT_SECONDS: Final = 60.0
+#: The verify event a private store's admissions cite: a private store records no verify events,
+#: yet every admission must cite one (R2), so each cites this one.
+PRIVATE_STORE_EVENT_ID: Final = 1
 CLIENT_SOURCE: Final = Path(__file__).with_name('df_verify_units_client.c')
 #: This file, as the client is built to exec it and prepare starts the collector through it.
 ENTRY: Final = Path(__file__).absolute()
@@ -101,7 +116,8 @@ def spawn_collector(session_dir: Path) -> None:
 @dataclass(frozen=True)
 class Seams:
     """What the calls ask of the world: the wall clock, the host's name, the tracer probe, the
-    collector's spawn, a directory's git top level, the collector's own seams and exec."""
+    collector's spawn, a directory's git top level, the collector's and the report's own seams and
+    exec."""
 
     clock: Callable[[], datetime] = utc_now
     host: Callable[[], str] = socket.gethostname
@@ -109,6 +125,7 @@ class Seams:
     spawn_collector: Callable[[Path], None] = spawn_collector
     top_level: Callable[[Path], Path] = client_setup.git_top_level
     collector: collector.Seams = collector.REAL_SEAMS
+    report: session_report.Seams = session_report.REAL_SEAMS
     execv: Callable[[str, list[str]], NoReturn] = os.execv
 
 
@@ -244,8 +261,11 @@ def new_session(
 ) -> PreparedSession:
     """A new session directory under *store*, its session.json written: the classes in *on* are on and
     every other in log, the store's pins pinned, nothing else known (no retry, no warm base, no flake
-    debt, no spot check, no canary), lasting SESSION_LIFETIME. *client* is the built client it names."""
-    pins = asyncio.run(TestUnitStore(store / STORE_FILE).pins())
+    debt, no spot check, no canary), lasting SESSION_LIFETIME. *client* is the built client it names.
+    Its recordings file is the store's snapshot, and its PRIVATE_STORE mark names *store*."""
+    registry = TestUnitStore(store / STORE_FILE)
+    pins = asyncio.run(registry.pins())
+    recordings = asyncio.run(registry.snapshot())
     now = seams.clock()
     sessions = store / SESSIONS_DIR
     sessions.mkdir(parents=True, exist_ok=True)
@@ -260,6 +280,8 @@ def new_session(
         flake_debt=FlakeDebt(readable=True, units=frozenset()), spot_check=SpotCheck(0.0, session_dir.name),
         canary_due=False, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
     )
+    (session_dir / RECORDINGS_FILE).write_text(dump_recordings(recordings))
+    (session_dir / journal.PRIVATE_STORE).write_text(str(store.absolute()))
     (session_dir / journal.SESSION_FILE).write_text(dump_session(session))
     return PreparedSession(session_dir, MappingProxyType({
         CLIENT_VARIABLE: client, SESSION_VARIABLE: str(session_dir),
@@ -334,13 +356,9 @@ def _close(arguments: argparse.Namespace, seams: Seams) -> int:
         return 2
     session_dir = Path(named)
     stopped = collector.stop(session_dir, seams.collector.clock() + CLOSE_WAIT_SECONDS, seams.collector)
-    for unit in collector.load_collected(session_dir):
-        print(_unit_line(unit))
-        if unit.fault is not None:
-            print(f'  fault {unit.fault}')
-        if arguments.show:
-            for line in _shown(unit):
-                print(f'  {line}')
+    reported = _report(session_dir, seams)
+    if reported is not None:
+        _print_units(reported, collector.load_collected(session_dir), show=arguments.show)
     records = [line.record for line in journal.read_lines(session_dir)[0]]
     for fault in (record for record in records if isinstance(record, journal.Fault)):
         print(f'close: fault for {fault.test_unit or "the session"}: {fault.reason}', file=sys.stderr)
@@ -349,19 +367,74 @@ def _close(arguments: argparse.Namespace, seams: Seams) -> int:
         print(f'close: skipped a journal line that is no record: {error}', file=sys.stderr)
     if isinstance(stopped, collector.Late):
         print(f'close: {stopped.reason}', file=sys.stderr)
-    return 1 if unreadable or isinstance(stopped, collector.Late) else 0
+    return 1 if reported is None or unreadable or isinstance(stopped, collector.Late) else 0
 
 
-def _unit_line(unit: collector.CollectedUnit) -> str:
+def _report(session_dir: Path, seams: Seams) -> SessionReport | None:
+    """The session's report, written as report.json and admitted into its private store if it has
+    one; None, named on stderr, when it cannot be built, written or admitted."""
+    try:
+        report = session_report.build_report(session_dir, seams.report)
+        session_report.write_report(session_dir, report)
+        mark = session_dir / journal.PRIVATE_STORE
+        if mark.exists():
+            asyncio.run(_admit(TestUnitStore(Path(mark.read_text()) / STORE_FILE), report, session_dir.name))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f'close: no report for {session_dir}: {exc}', file=sys.stderr)
+        return None
+    return report
+
+
+async def _admit(store: TestUnitStore, report: SessionReport, run_id: str) -> None:
+    """Evicts the units *report*'s shared-path divergences name, then admits its recordings and builds."""
+    voided = [divergence.subject for divergence in report.divergences if divergence.kind is DivergenceKind.SHARED_PATH]
+    if voided:
+        await store.evict_test_units(voided, DivergenceKind.SHARED_PATH)
+    provenance = {'host': report.host, 'evidence_event_id': PRIVATE_STORE_EVENT_ID, 'run_id': run_id}
+    await store.record_runs(report.recordings, **provenance)
+    await store.record_builds(report.builds, **provenance)
+
+
+def _print_units(report: SessionReport, collected: Sequence[collector.CollectedUnit], *, show: bool) -> None:
+    recorded = {run.test_unit for run in report.recordings}
+    for unit in report.units:
+        attempts = [attempt for attempt in collected if attempt.test_unit == unit.test_unit]
+        first = next((attempt for attempt in attempts if attempt.attempt == 1), attempts[0] if attempts else None)
+        print(_unit_line(unit, first, recorded=unit.test_unit in recorded))
+        for attempt in attempts:
+            if attempt.fault is not None:
+                print(f'  fault {attempt.fault}')
+            if show:
+                for line in _shown(attempt):
+                    print(f'  {line}')
+
+
+def _unit_line(unit: TestUnitReport, first: collector.CollectedUnit | None, *, recorded: bool) -> str:
+    """*unit*'s decision and reason, its ending, its CPU and the tracer's, and for a unit that ran
+    whether it was recorded: the collector's reasons against it, or "at close" when only the
+    report's checks refused it (report.json's not_recorded counts them)."""
     how = unit.ended.value
-    if unit.signal is not None:
-        how += f' (signal {unit.signal})'
-    elif unit.exit_code not in (None, 0):
-        how += f' (exit {unit.exit_code})'
-    tracer = '-' if unit.tracer_cpu_seconds is None else f'{unit.tracer_cpu_seconds:.3f}s'
-    verdict = 'recorded' if unit.recorded else 'not recorded: ' + ', '.join(sorted(reason.value for reason in unit.reasons))
-    return (f'{unit.test_unit} attempt {unit.attempt}: {how}, cpu {unit.cpu_seconds:.3f}s, tracer cpu {tracer}, '
-            f'{verdict}')
+    if first is not None and first.signal is not None:
+        how += f' (signal {first.signal})'
+    elif first is not None and first.exit_code not in (None, 0):
+        how += f' (exit {first.exit_code})'
+    line = (f'{unit.test_unit} {unit.decision.value} {unit.reason.value}, {how}, cpu {_seconds(unit.cpu_seconds)}, '
+            f'tracer cpu {_seconds(unit.tracer_cpu_seconds)}')
+    if unit.differed:
+        line += ', differed ' + ' '.join(unit.differed)
+    if unit.ended is TestUnitEnding.REPLAYED:
+        return line
+    if recorded:
+        return f'{line}, recorded'
+    if first is None:
+        return f'{line}, not recorded'
+    if not first.reasons:
+        return f'{line}, not recorded at close'
+    return f'{line}, not recorded: ' + ', '.join(sorted(reason.value for reason in first.reasons))
+
+
+def _seconds(seconds: float | None) -> str:
+    return '-' if seconds is None else f'{seconds:.3f}s'
 
 
 def _shown(unit: collector.CollectedUnit) -> list[str]:
