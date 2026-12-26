@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -93,7 +92,9 @@ class _Scene(RejoinWorkflowRig):
         metadata = {'files': list(self.row_files), **self.entry}
         self.wf.task['metadata'] = dict(metadata)
         self.backend = FakeMetadataBackend(lock_depth=LOCK_DEPTH)
-        wire_metadata_backend(cast(MagicMock, self.wf.scheduler), self.backend, seed=metadata, grants=grants)
+        scheduler = self.wf.scheduler
+        assert isinstance(scheduler, MagicMock)
+        wire_metadata_backend(scheduler, self.backend, seed=metadata, grants=grants)
 
     def escalation_summaries(self) -> list[str]:
         return [esc.summary for esc in self.escalations.get_by_task(self.wf.task_id)]
