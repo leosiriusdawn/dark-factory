@@ -118,6 +118,13 @@ def selector_context(
     )
 
 
+def full_run_cause(selector_input: TaskSelectorInput, module: str, reason: WouldFullReason) -> str:
+    """Why the selector runs *module*'s leg whole, naming the trigger path of a blanket."""
+    if reason is WouldFullReason.BLANKET:
+        return f'blanket trigger {selector_input.blanket[module]} touched'
+    return str(reason)
+
+
 def _full_reason(selector_input: TaskSelectorInput, facts: LegFacts) -> WouldFullReason | None:
     fresh = selector_input.fresh_modules
     checks = (

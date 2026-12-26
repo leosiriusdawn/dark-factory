@@ -710,6 +710,7 @@ class TestOnModeSelector:
         assert plan.runs == SCENARIOS['conftest'].runs
 
     def test_a_would_be_selection_the_modules_marker_deselects_falls_back_to_the_full_suite(self):
+        # The screen merges its targets unprobed, and the probe proves only whole files deselected.
         gate = 'scripts/tests/test_gate.py'
         contents = {
             **CONTENTS,
@@ -720,7 +721,7 @@ class TestOnModeSelector:
             [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC],
             merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
         )
-        screen = TaskScreen(checks=(ScreenCheck('inline_suppressions', 'scripts', (SCRIPTS_SCREEN_ID,)),), notes=())
+        screen = TaskScreen(checks=(ScreenCheck('gate_module', 'scripts', (gate,)),), notes=())
 
         def plan_of(**kwargs: Any) -> VerifyPlan:
             return derive_verify_plan(
@@ -735,3 +736,25 @@ class TestOnModeSelector:
         assert run.scope_kind is ScopeKind.FULL_SUITE
         assert "'not gate'" in run.reason
         assert run.cmd == parse_config_command(ARTIFACT_SCRIPTS_MC.test_command or '')
+
+
+class TestRestrictedPlanSelector:
+    def _plan(self) -> VerifyPlan:
+        return task_plan([SOURCE], [ARTIFACT_ORCH_MC, NEVER_CACHED_MC], task_selector=selector_input())
+
+    def test_a_plan_restricted_to_modules_keeps_only_their_would_be_legs(self):
+        restricted = recorded_selector(self._plan().restricted_to(frozenset({'shared'})))
+
+        assert restricted.would_select == (LegSelection('shared', LegDisposition.RAN_FULL),)
+        assert restricted.full_reasons == {'shared': WouldFullReason.PLAN_FULL}
+
+    def test_a_plan_restricted_to_units_keeps_only_the_would_be_legs_of_their_test_legs(self):
+        plan = self._plan()
+
+        restricted = recorded_selector(plan.restricted_to_units(frozenset({module_leg_name('orchestrator', Leg.TEST)})))
+
+        assert restricted.would_select == (would_leg(plan),)
+        assert restricted.full_reasons == {}
+
+    def test_a_plan_with_no_selector_stays_without_one(self):
+        assert SCENARIOS['production_with_guard_family'].restricted_to(frozenset({'orchestrator'})).selector is None

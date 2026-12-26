@@ -262,7 +262,7 @@ from orchestrator.verify_scope_systemd import (
     ScopeLiveness,
     classify_is_active,
 )
-from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
+from orchestrator.verify_selection import TaskSelectionRecord
 from orchestrator.verify_worker_pin import pin_ini_literal_worker_count
 from orchestrator.xdist_mode import resolve_xdist_mode
 
@@ -6225,7 +6225,7 @@ class VerifyResult:
     @property
     def task_selection(self) -> TaskSelectionRecord | None:
         """What this verdict's plan selected per test file (verify_plan.py::task_selection_record)."""
-        return verify_plan.task_selection_record(self.plan, self.units, FLOOR_SELECTOR)
+        return verify_plan.task_selection_record(self.plan, self.units)
 
     @property
     def slot_wait_secs(self) -> float | None:
