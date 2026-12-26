@@ -153,10 +153,12 @@ class WeeklyMetrics:
 
 
 class WindowReading(NamedTuple):
-    """One window of one project: its metrics, and every merge-gate red attributed (unconfirmable ones unlabelled)."""
+    """One window of one project: its metrics, every merge-gate red attributed (unconfirmable ones
+    unlabelled), and the selection record of every task-role verify in it, oldest first."""
 
     metrics: WeeklyMetrics
     attributions: list[RedNodeAttribution]
+    records: list[TaskSelectionRecord]
 
 
 def cause_facts(
@@ -248,18 +250,19 @@ def window_metrics(
     guard_member = functools.cache(
         lambda sha, path: is_whole_tree_guard_module(_git_blob(root, sha, path)),
     )
+    records = [
+        TaskSelectionRecord.from_dict(event.data['selection'])
+        for event in verify_rows if event.data.get('selection') is not None
+    ]
     metrics = weekly_metrics(
-        verifies=[
-            TaskSelectionRecord.from_dict(event.data['selection'])
-            for event in verify_rows if event.data.get('selection') is not None
-        ],
+        verifies=records,
         runtimes=runtimes,
         attributions=attributions,
         landings=landings,
         task_role_reds=_task_role_reds(root, since=since, until=until),
         guard_member=guard_member,
     )
-    return WindowReading(metrics, attributions)
+    return WindowReading(metrics, attributions, records)
 
 
 def _skipped_runtime(

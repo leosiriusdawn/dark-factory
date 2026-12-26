@@ -1,8 +1,11 @@
-"""``orchestrator task-selector index``: the task-role selector's reverse-import index, built at one commit.
+"""``orchestrator task-selector``: the task-role selector's reverse-import index, and the resume after a demotion.
 
-The harness's ``task-selector-index`` service runs this command as a subprocess
+``index`` builds the index at one commit. The harness's ``task-selector-index``
+service runs it as a subprocess
 (orchestrator/src/orchestrator/task_selector_reach.py::build_index_in_subprocess); an operator may
-run it by hand. Contract: docs/task-role-pytest-floor.md.
+run it by hand. ``resume`` clears the governor's demotion
+(orchestrator/src/orchestrator/task_selector_governor.py::DemotionStore.resume).
+Contract: docs/task-role-pytest-floor.md.
 """
 from __future__ import annotations
 
@@ -18,7 +21,7 @@ INDEX_NICENESS = 10
 
 @click.group('task-selector')
 def task_selector_group() -> None:
-    """The task-role test selector (task 8396): its reverse-import index."""
+    """The task-role test selector (task 8396): its reverse-import index and its governor's demotion."""
 
 
 @task_selector_group.command('index')
@@ -53,6 +56,36 @@ def task_selector_index_cmd(project_root: Path, commit: str) -> None:
     written = write_index(root, index)
     pruned = prune(root, keep=INDEX_KEEP)
     click.echo(f'{written}: {len(index.files)} files, {len(index.tests)} tests; pruned {pruned}')
+
+
+@task_selector_group.command('resume')
+@click.option('--project-root', type=click.Path(file_okay=False, path_type=Path), default=Path('.'),
+              help='The project checkout whose selector is resumed; the current directory when omitted.')
+@click.option('--config', 'config_path', type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="The project's orchestrator config; <project-root>/dark-factory-orchestrator.yaml when omitted.")
+def task_selector_resume_cmd(project_root: Path, config_path: Path | None) -> None:
+    """Clear the governor's demotion, so a selector configured on runs on again.
+
+    It is refused until the demotion is task_test_selector.governor.resume_after_days old.
+    """
+    from shared.project_layout import runs_db
+
+    from orchestrator.config import PROJECT_CONFIG_FILENAME, ConfigRequiredError, load_config
+    from orchestrator.task_selector_governor import DemotionStore, ResumeRefused
+
+    root = project_root.resolve()
+    try:
+        config = load_config(config_path or root / PROJECT_CONFIG_FILENAME)
+    except ConfigRequiredError as exc:
+        raise click.ClickException(str(exc)) from exc
+    resumed = DemotionStore(runs_db(root)).resume(
+        datetime.now(UTC), config.task_test_selector.governor.resume_after_days,
+    )
+    if isinstance(resumed, ResumeRefused):
+        raise click.ClickException(str(resumed))
+    if not resumed:
+        raise click.ClickException(f'the demotion in {runs_db(root)} could not be cleared; see the log')
+    click.echo(f'the task selector of {root} is not demoted')
 
 
 def _lower_priority_to(niceness: int) -> None:

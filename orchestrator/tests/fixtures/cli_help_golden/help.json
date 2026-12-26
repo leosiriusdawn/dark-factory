@@ -788,6 +788,23 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "task-selector resume": {
+    "options": [
+      [
+        "--project-root DIRECTORY",
+        "The project checkout whose selector is resumed; the current directory when omitted."
+      ],
+      [
+        "--config FILE",
+        "The project's orchestrator config; <project-root>/dark-factory-orchestrator.yaml when omitted."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache": {
     "options": [
       [
