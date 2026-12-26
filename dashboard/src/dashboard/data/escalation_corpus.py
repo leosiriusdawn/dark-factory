@@ -427,12 +427,16 @@ class StatusLookup:
 
 
 def _statuses_by_id(scan: QueueScan, ids: frozenset[str]) -> dict[str, str]:
-    """Each id's status in *scan*: a root record's wins over any archive copy."""
-    found: dict[str, str] = {}
-    for record in sorted(scan.records, key=lambda record: record.location is Location.ROOT):
-        if record.escalation.id in ids:
-            found[record.escalation.id] = record.escalation.status
-    return found
+    """Each id's status in *scan*.
+
+    A walk carries at most one copy of an id: the root-wins rule lives in
+    ``escalation/src/escalation/scan.py::iter_all_escalation_paths``.
+    """
+    return {
+        record.escalation.id: record.escalation.status
+        for record in scan.records
+        if record.escalation.id in ids
+    }
 
 
 def escalation_statuses(

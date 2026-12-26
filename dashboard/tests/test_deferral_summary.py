@@ -344,7 +344,7 @@ class TestUnreadReferents:
         self, fixture_rows, rows, live_holder, holder_liveness
     ):
         reads = HoldReads(carrier_statuses=status_map(fixture_rows),
-                          holder_liveness=holder_liveness)
+                          holder_liveness=holder_liveness, escalation_states={})
         summary = _summary(rows[HELD_LIVE], reads)
         assert summary['label'] == f'held by session {live_holder.pid} (liveness unknown)'
         assert summary['state'] == HoldState.UNKNOWN

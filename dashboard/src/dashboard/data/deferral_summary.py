@@ -84,7 +84,7 @@ class HoldReads:
 
     carrier_statuses: Mapping[int, str] | None
     holder_liveness: Mapping[int, Liveness | None]
-    escalation_states: Mapping[str, EscalationState | None] = MappingProxyType({})
+    escalation_states: Mapping[str, EscalationState | None]
 
 
 UNREAD: Final = HoldReads(

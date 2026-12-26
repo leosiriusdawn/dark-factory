@@ -247,7 +247,7 @@ _NEEDING_A_HUMAN: Mapping[str, tuple[int, NeedsHumanReason]] = MappingProxyType(
     'invalid_record': (317, NeedsHumanReason.INVALID_RECORD),
     'legacy_record': (318, NeedsHumanReason.LEGACY_UNKNOWN),
     'escalation_ruled': (392, NeedsHumanReason.ESCALATION_RULED),
-    'escalation_unread': (393, NeedsHumanReason.ESCALATION_UNKNOWN),
+    'escalation_unfiled': (393, NeedsHumanReason.ESCALATION_UNKNOWN),
 })
 """Each scenario whose one deferral needs a human: that member and why."""
 
@@ -305,7 +305,7 @@ def test_a_hold_on_a_ruled_escalation_names_its_ruling(wire, tree):
 
 
 def test_a_hold_whose_escalation_was_not_read_needs_a_human(wire, tree):
-    unread = row(wire, tree, 'escalation_unread')
+    unread = row(wire, tree, 'escalation_unfiled')
 
     assert unread['detail']['needs_human_refs'] == [
         {'task_id': 393, 'reason': 'escalation_unknown'},

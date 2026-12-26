@@ -547,7 +547,7 @@ def test_a_hold_on_a_pending_escalation_is_served_parked(bodies):
 
 
 def test_a_hold_on_an_escalation_the_full_queue_lacks_is_served_missing(bodies):
-    missing = _lanes_row(bodies['prd_lanes'], 'escalation_unread')
+    missing = _lanes_row(bodies['prd_lanes'], 'escalation_unfiled')
     assert missing['detail']['needs_human_refs'] == [
         {'task_id': 393, 'reason': 'escalation_missing'},
     ]

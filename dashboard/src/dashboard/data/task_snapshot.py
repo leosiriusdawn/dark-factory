@@ -17,9 +17,14 @@ A third read follows the rows: the REFERENCED read, one ids-filtered
 ``get_statuses`` for the tasks the rows name but do not hold (their outside
 dependencies and the carriers of their carried_by holds). It is raw material
 for row shaping, not a half: it has no ``Datum``, no last good, and never
-reaches the wire. Nothing on this path walks the whole population.
+reaches the wire. Nothing on this path walks the whole task population.
 
-WHAT LIVES HERE AND WHY. This module owns the three reads, the budgets that
+Two more raw-material reads run beside it, only when the rows hold a deferred
+record that needs one: each held_by_session holder's liveness, read from /proc,
+and each until_escalation hold's escalation, read from the escalation corpus
+walk that ``escalation_corpus`` caches and shares with the Escalations tab.
+
+WHAT LIVES HERE AND WHY. This module owns these reads, the budgets that
 bound them, and the state machine that turns a read outcome into a ``Datum``.
 It does NOT shape task rows: ``active_tasks`` does that, consuming
 ``snapshot.rows.value`` and ``snapshot.referenced_statuses``. The split is the
@@ -565,8 +570,8 @@ def _assemble(
     failure: SnapshotFailure,
     now: datetime,
     project_root: str,
-    holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({}),
-    hold_escalations: Mapping[str, EscalationState | None] = MappingProxyType({}),
+    holder_liveness: Mapping[int, Liveness | None],
+    hold_escalations: Mapping[str, EscalationState | None],
 ) -> TaskSnapshot:
     """Turn a rows ``Datum`` and a count outcome into one stamped, contract-checked unit.
 
@@ -780,6 +785,7 @@ def unmeasured_snapshot(
         _HalfRead(None, failure, reason),
         referenced_statuses=None,
         failure=failure, now=now, project_root=str(project_root),
+        holder_liveness={}, hold_escalations={},
     )
 
 

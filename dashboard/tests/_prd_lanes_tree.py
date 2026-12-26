@@ -49,8 +49,8 @@ MISSING_CARRIER = 999
 STAMPED_BY = 'claude-task-6584-fixture'
 ESCALATION_PENDING = 'esc-391-1'
 ESCALATION_RULED = 'esc-392-1'
-ESCALATION_UNREAD = 'esc-393-1'
-"""Named by an until_escalation hold and filed in no queue."""
+ESCALATION_UNFILED = 'esc-393-1'
+"""Named by an until_escalation hold and filed in no queue; each harness asserts its own reading."""
 CONDITION = 'the upstream 2.0 release ships'
 _NO_EVENTS: Mapping[int, datetime] = MappingProxyType({})
 
@@ -266,8 +266,8 @@ def lanes_tree(
             {392: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_RULED, **stamped(2)))},
             escalations=(FiledEscalation(ESCALATION_RULED, 392, level=0, status='resolved'),),
         ),
-        'escalation_unread': Scenario(
-            {393: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_UNREAD, **stamped(2)))},
+        'escalation_unfiled': Scenario(
+            {393: deferred(UntilEscalationDeferral(escalation_id=ESCALATION_UNFILED, **stamped(2)))},
         ),
         'milestone_unfired': Scenario({321: task('pending', milestone=future)}),
         'milestone_fired': Scenario({331: task('pending', milestone=past)}),
