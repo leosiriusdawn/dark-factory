@@ -15,7 +15,9 @@ Each answer comes with the newest change time of every inode it was read from: t
 each symlink met on the way, so a caller can tell whether anything changed after a unit started.
 Every read is made between two lstats of what it reads, and an answer whose stats disagree has no
 change time, so a change made while it was read is caught whatever the clock's granularity.
-PROGRAM is leaf C2's, with a test program's content identity.
+A test program, one a pass the unit ran under built, is observed as PROGRAM and answers by its
+content identity (content_identity.py), so a program rebuilt with equal content answers alike. A
+build input directory is observed as TREE: every entry beneath it, by name and type.
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final, Generic, Protocol, TypeVar
 
 from df_access_classes import (
@@ -46,6 +48,7 @@ from df_access_classes import (
 from df_child_trace import GivenAccess, GivenConnection
 from df_child_trace_writes import UnitTrace, Write
 
+from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
 from orchestrator.verify_cache.units.documents import (
     NotRecordedReason,
     Observation,
@@ -99,6 +102,12 @@ class CheckoutRoots:
         on_root = self.onto_root(path)
         beneath = _beneath(on_root, str(self.root))
         return on_root if beneath is None else beneath
+
+    def asked(self, stored: str) -> str:
+        """The absolute path a *stored* path is asked at: the inverse of stored."""
+        if stored.startswith('/'):
+            return stored
+        return str(self.root) if stored == '.' else str(self.root / stored)
 
 
 def _beneath(path: str, top: str) -> str | None:
@@ -207,8 +216,8 @@ class _Content:
 
 
 class Asker:
-    """Asks the questions of every stored kind but PROGRAM, each read between two lstats of what it
-    reads. Content digests are kept for this instance's life, by the inode, change time and size a
+    """Asks the question of every stored kind, each read between two lstats of what it reads.
+    Content digests and program identities are kept for this instance's life, by the inode, change time and size a
     settled read began at: a changed file changes its change time, so a kept digest is never stale."""
 
     def __init__(self, *, object_format: str, reads: Reads = REAL_READS) -> None:
@@ -233,8 +242,10 @@ class Asker:
                 return self._bytecode(path, roots)
             case ObservationKind.DEVICE:
                 return self._device(path)
-            case ObservationKind.PROGRAM | ObservationKind.TREE:
-                raise ValueError(f'{kind} observations are not asked yet')
+            case ObservationKind.PROGRAM:
+                return self._program(path)
+            case ObservationKind.TREE:
+                return self._tree(path)
 
     def _tracked(self, path: str) -> Asked:
         """What git would store for the file: its blob id, and its mode as git records it."""
@@ -277,6 +288,41 @@ class Asker:
             return kept
         with self._reads.open_bytes(real) as handle:
             return digest(handle, found)
+
+    def _program(self, path: str) -> Asked:
+        """The program's content identity, and its type, so a file that is no regular file is never opened."""
+        try:
+            read = self._content(path, _IDENTITY, _identity_digest)
+        except OSError as exc:
+            return _error_answer(exc)
+        except ElfError:
+            return Asked(_canonical({'error': _NOT_A_PROGRAM}), None)
+        return Asked(_canonical({'identity': read.digest, 'type': _type(read.found)}), read.changed_at_ns)
+
+    def _tree(self, path: str) -> Asked:
+        """Every entry beneath the directory, by its name relative to it and its type, sorted; a
+        symlink beneath it is an entry, never followed."""
+        try:
+            walked = self._walk(path)
+            entries: list[tuple[str, str]] = []
+            ctimes, settled = list(walked.link_ctimes), walked.settled
+            pending = ['']
+            while pending:
+                relative = pending.pop()
+                listed = self._listed(posixpath.join(walked.real, relative) if relative else walked.real)
+                ctimes.append(listed.found.st_ctime_ns)
+                settled = settled and listed.settled
+                for name, kind in listed.value:
+                    entry = posixpath.join(relative, name) if relative else name
+                    entries.append((entry, kind))
+                    if kind == 'directory':
+                        pending.append(entry)
+        except OSError as exc:
+            return _error_answer(exc)
+        return Asked(_canonical({'tree': sorted(entries)}), _newest(ctimes, settled=settled))
+
+    def _listed(self, directory: str) -> _Read[list[tuple[str, str]]]:
+        return _bracketed(directory, lambda _found: self._reads.list_entries(directory))
 
     def _blob_id(self, handle: BinaryIO, found: os.stat_result) -> str:
         """The id git gives the file's bytes as a blob, in this repository's object format; the
@@ -381,6 +427,14 @@ class Asker:
 
 def _digest_key(found: os.stat_result, what: str) -> tuple[int, int, int, int, str]:
     return found.st_dev, found.st_ino, found.st_ctime_ns, found.st_size, what
+
+
+_IDENTITY: Final = 'content-identity'
+_NOT_A_PROGRAM: Final = 'not_an_elf64_program'
+
+
+def _identity_digest(handle: BinaryIO, _found: os.stat_result) -> str:
+    return content_identity(Path(handle.name)).digest
 
 
 def _sha256(handle: BinaryIO, _found: os.stat_result) -> str:
@@ -489,8 +543,8 @@ class UnitWrite:
 class UnitContext:
     """Where one unit ran: the checkout and the git store it shares, what the checkout tracks, the
     unit's own temporary directory, the instant it started (CLOCK_REALTIME_COARSE, ns), the paths
-    its --output options name, the policy's ignore rows (a relative row is anchored at the root) and
-    the checkout's second roots."""
+    its --output options name, the policy's ignore rows (a relative row is anchored at the root),
+    the checkout's second roots, and the programs the session's passes built (absolute)."""
 
     root: PurePosixPath
     git_common_dir: PurePosixPath
@@ -500,6 +554,7 @@ class UnitContext:
     outputs: frozenset[PurePosixPath]
     ignore: tuple[str, ...]
     second_roots: tuple[PurePosixPath, ...]
+    programs: frozenset[PurePosixPath] = frozenset()
 
     @property
     def roots(self) -> CheckoutRoots:
@@ -555,6 +610,7 @@ class _Observing:
         )
         self._process_tree = ProcessTree(trace.bound_ports, None)
         self._ignored = (*DEFAULT_IGNORED, *(context.root / row for row in context.ignore))
+        self._programs = frozenset(PurePosixPath(self._roots.onto_root(str(path))) for path in context.programs)
         self._wanted: dict[tuple[ObservationKind, str, str], None] = {}
         self._writes: set[UnitWrite] = set()
         self._live: set[Live] = set()
@@ -569,6 +625,9 @@ class _Observing:
             return
         if row is Row.GIT_STORE:
             self._live.add(Live(LiveCause.GIT_STORE, placed.stored))
+            return
+        if access.found and access.kind is PathAccessKind.READ and placed.plain in self._programs:
+            self._want(ObservationKind.PROGRAM, placed)
             return
         self._want(_access_kind(access, row, placed.asked), placed)
 

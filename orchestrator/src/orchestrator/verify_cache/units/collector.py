@@ -191,19 +191,20 @@ _COLLECTED_KEYS: Final = frozenset({
 
 def collect_unit(
     session_dir: Path, entered: journal.Entered, ended: journal.Ended, session: Session, checkout: Checkout,
-    asker: Asker,
+    asker: Asker, programs: frozenset[PurePosixPath] = frozenset(),
 ) -> CollectedUnit:
     """The unit *entered* and *ended* journal, read from its directory now. Its trace counts only
-    when final: its lock released and every pid in it ended. Any fault reading the unit's own files
-    gives FAULT, and nothing else is read; what observing the files read raises is not a fault of
-    the unit's, and is raised."""
+    when final: its lock released and every pid in it ended. A read or execution of one of
+    *programs*, those the session's passes built, is observed as a test program. Any fault reading
+    the unit's own files gives FAULT, and nothing else is read; what observing the files read
+    raises is not a fault of the unit's, and is raised."""
     directory = journal.unit_directory(session_dir, entered.unit_dir)
     run = _run_reasons(entered, ended, session)
     try:
         files = _read_unit_files(directory, entered)
     except _UNIT_FAULTS as exc:
         return _faulted(entered, ended, session, f'{type(exc).__name__}: {exc}')
-    traced = _traced(files.trace, entered, checkout, asker)
+    traced = _traced(files.trace, entered, checkout, asker, programs)
     return _collected(entered, ended, files.command, files.outputs, replace(traced, reasons=traced.reasons | run), None)
 
 
@@ -323,7 +324,10 @@ def _read_trace(directory: Path, entered: journal.Entered) -> _Untraced | _Final
     return _FinalTrace(tracer_cpu, (directory / journal.TRACE).read_bytes())
 
 
-def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker) -> _Traced:
+def _traced(
+    read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker,
+    programs: frozenset[PurePosixPath],
+) -> _Traced:
     if isinstance(read, _Untraced):
         return _Traced(read.tracer_cpu_seconds, (), (), (), frozenset({read.reason}))
     tracer_cpu = read.tracer_cpu_seconds
@@ -332,7 +336,7 @@ def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: C
         root=checkout.root, git_common_dir=checkout.git_common_dir, tree=checkout.tree,
         unit_temp=PurePosixPath(entered.unit_temp), started_ns=entered.started_ns,
         outputs=frozenset(PurePosixPath(output) for output in entered.outputs), ignore=checkout.ignore,
-        second_roots=checkout.second_roots,
+        second_roots=checkout.second_roots, programs=programs,
     )
     observed = observe(trace, context, asker)
     final = bool(trace.pids) and trace.pids <= trace.ended
@@ -515,6 +519,7 @@ class Collector:
         self._ended: dict[str, journal.Ended] = {}
         self._ended_at: dict[str, int] = {}
         self._first_use: journal.FirstUse | None = None
+        self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
         self._done: set[str] = set()
@@ -599,6 +604,8 @@ class Collector:
                 self._ended_at.setdefault(record.unit_dir, line.offset)
             elif isinstance(record, journal.FirstUse) and self._first_use is None:
                 self._first_use = record
+            elif isinstance(record, journal.Opened):
+                self._programs |= {PurePosixPath(program) for program in record.programs}
 
     def _answer_drain(self) -> None:
         """Answers the drain request once this collector has drained the journal to its offset."""
@@ -626,7 +633,7 @@ class Collector:
         if isinstance(checkout, str):
             return _faulted(entered, ended, self._session, checkout)
         asker = self._askers.setdefault(checkout.object_format, Asker(object_format=checkout.object_format))
-        return collect_unit(self._session_dir, entered, ended, self._session, checkout, asker)
+        return collect_unit(self._session_dir, entered, ended, self._session, checkout, asker, self._programs)
 
     def _lock(self, descriptor: int) -> bool:
         """Takes the lock, retrying briefly, since a drain or prepare may probe it for a moment."""
