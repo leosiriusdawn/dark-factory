@@ -24,6 +24,7 @@ from orchestrator.red_node_attribution import (
     diff_cause,
     read_attributions,
     record_attributions,
+    resolve_test_file,
 )
 from orchestrator.verify_selection import (
     FLOOR_SELECTOR,
@@ -69,6 +70,31 @@ def db(tmp_path: Path) -> Path:
     path = tmp_path / 'data' / 'orchestrator' / 'runs.db'
     ensure_schema(path)
     return path
+
+
+class TestResolveTestFile:
+    def test_a_module_relative_id_resolves_under_its_module(self):
+        exists = {'orchestrator/tests/test_x.py'}.__contains__
+
+        assert resolve_test_file('tests/test_x.py::t', ('orchestrator', 'shared'), exists) == 'orchestrator/tests/test_x.py'
+
+    def test_a_repo_relative_id_resolves_as_is(self):
+        exists = {'scripts/tests/test_y.py'}.__contains__
+
+        assert resolve_test_file('scripts/tests/test_y.py::C::t[p]', ('orchestrator',), exists) == 'scripts/tests/test_y.py'
+
+    def test_no_existing_candidate_is_unresolved(self):
+        assert resolve_test_file('tests/test_x.py::t', ('orchestrator',), lambda _path: False) is None
+
+    def test_an_ambiguous_id_is_unresolved(self):
+        exists = {'orchestrator/tests/test_x.py', 'shared/tests/test_x.py'}.__contains__
+
+        assert resolve_test_file('tests/test_x.py::t', ('orchestrator', 'shared'), exists) is None
+
+    def test_the_root_module_adds_no_second_candidate(self):
+        exists = {'tests/test_x.py'}.__contains__
+
+        assert resolve_test_file('tests/test_x.py::t', ('', 'orchestrator'), exists) == 'tests/test_x.py'
 
 
 class TestDiffCause:
