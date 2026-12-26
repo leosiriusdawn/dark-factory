@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -19,12 +20,14 @@ from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.task_selector_reach import (
     INDEX_CHECK_INTERVAL_SECS,
+    INDEX_NICENESS,
     INDEX_SERVICE_NAME,
     IndexTickStatus,
     ReachIndex,
     ReachIndexError,
     TaskSelectorIndexer,
     build_reach_index,
+    index_command,
     index_dir,
     latest_index,
     prune,
@@ -373,6 +376,13 @@ class TestDefaultPorts:
         assert status is IndexTickStatus.FAILED
         assert missing in caplog.text
         assert not index_dir(repo).exists()
+
+
+def test_the_index_build_is_launched_niced(tmp_path):
+    assert index_command(tmp_path, 'abc123') == [
+        'nice', '-n', str(INDEX_NICENESS), sys.executable, '-m', 'orchestrator.cli', 'task-selector', 'index',
+        '--project-root', str(tmp_path), '--commit', 'abc123',
+    ]
 
 
 class TestIndexService:
