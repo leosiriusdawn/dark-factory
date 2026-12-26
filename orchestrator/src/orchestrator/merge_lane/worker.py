@@ -37,7 +37,7 @@ from collections.abc import (
     MutableSet,
     Sequence,
 )
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -133,6 +133,7 @@ from orchestrator.merge_lane.docs_landing import (
 )
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftStateStore
+from orchestrator.merge_lane.durable_state import MERGE_QUEUE_RESIDENCY_BOUND
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
     PhantomHeadMonitor,
@@ -1343,12 +1344,6 @@ COALESCE_EXCLUDED_NO_AWAITING_WORKFLOW = 'no_awaiting_workflow'
 # narrowly (task 5411, docs/narrow-merge-gate.md): a train would make it pay the
 # full gate it was routed away from.
 COALESCE_EXCLUDED_NARROW_MERGE_GATE = 'narrow_merge_gate'
-
-# How long a per-task marker (task 5352's one-strike derail) is remembered:
-# a generous outer bound on a task's merge-queue
-# residency, not a tuning dial, since no marker may outlive its task.
-_MERGE_QUEUE_RESIDENCY_BOUND = timedelta(days=7)
-
 
 class _GateHost(Protocol):
     """The worker handles a rebased tip's re-verify gate runs on (:func:`_gate_rebased_tip`)."""
@@ -5758,14 +5753,14 @@ class SpeculativeMergeWorker:
         # survives re-dispatch as a new MergeRequest with the same task_id —
         # and, since task 5352, a worker restart too: the marker is persisted
         # under project_root/data/orchestrator/guards/ and decays only via
-        # _MERGE_QUEUE_RESIDENCY_BOUND, which IS the decay policy this comment
+        # MERGE_QUEUE_RESIDENCY_BOUND, which IS the decay policy this comment
         # used to defer to a richer injectable predicate.  Unlike the sibling
         # _..._state_path attributes above there is no Path|None to thread and
         # no is-None branch at the call site: guard_path returns None for an
         # absent project_root and PersistentSet absorbs it as the in-memory mode.
         self._coalesce_derailed_task_ids: MutableSet[str] = PersistentSet(
             guard_path(_root, 'coalesce_derailed_task_ids.json'),
-            ttl=_MERGE_QUEUE_RESIDENCY_BOUND,
+            ttl=MERGE_QUEUE_RESIDENCY_BOUND,
         )
         # α liveness ledger: ephemeral _merge-<uuid> worktrees owned by THIS
         # SpeculativeMergeWorker instance.  Touched every _heartbeat_loop tick

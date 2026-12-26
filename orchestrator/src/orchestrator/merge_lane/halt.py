@@ -12,7 +12,7 @@ import dataclasses
 import enum
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -66,6 +66,25 @@ class OperatorHalt:
 
     def to_wire(self) -> dict[str, str | float | None]:
         return {'reason': self.reason, 'holder': self.holder, 'since_ts': self.since_ts}
+
+    @classmethod
+    def from_wire(cls, row: Mapping[str, object]) -> OperatorHalt:
+        """The inverse of :meth:`to_wire`.
+
+        Raises ValueError naming the first field that is missing or of the
+        wrong type.
+        """
+        for field in ('reason', 'holder', 'since_ts'):
+            if field not in row:
+                raise ValueError(f'operator halt record has no {field!r} field')
+        reason, holder, since_ts = row['reason'], row['holder'], row['since_ts']
+        if not isinstance(reason, str):
+            raise ValueError(f'operator halt field reason={reason!r} is not a str')
+        if holder is not None and not isinstance(holder, str):
+            raise ValueError(f'operator halt field holder={holder!r} is not a str or None')
+        if isinstance(since_ts, bool) or not isinstance(since_ts, int | float):
+            raise ValueError(f'operator halt field since_ts={since_ts!r} is not a number')
+        return cls(reason, holder, float(since_ts))
 
 
 class HaltState:
