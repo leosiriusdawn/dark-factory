@@ -5,7 +5,9 @@ It holds unit recordings and build recordings, pins, and the loop's record of ea
 host. A recording's command, launch and observation set, and a build's inputs, are kept once each
 under the sha256 of their canonical JSON, since the units of one session share most of them. A
 recording expires RECORDING_MAX_AGE after its run (R6): no read returns it, and every admitting
-write deletes what has expired, as eviction deletes what it evicts.
+write deletes what has expired, as eviction deletes what it evicts. A unit keeps only its
+RECORDINGS_PER_UNIT most recent recordings: admitting one deletes the rest in the same transaction.
+snapshot hands a session every live recording as one df.verify-recordings/1 document.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
 from orchestrator.verify_cache.units.documents import (
     Citation,
+    CitedBuild,
+    CitedRun,
     ClassState,
     DivergenceKind,
     Observation,
@@ -35,6 +39,7 @@ from orchestrator.verify_cache.units.documents import (
     RecordedLaunch,
     RecordedOutput,
     RecordedRun,
+    SessionRecordings,
     TestUnitClass,
     TestUnitCommand,
     require_program_name,
@@ -47,6 +52,9 @@ _T = TypeVar('_T')
 
 #: How many names one IN (...) list carries, well under SQLite's variable limit.
 _CHUNK = 500
+#: How many recordings one unit keeps, the most recent by run (A8.12 item 2): enough for a few
+#: hosts with different libraries to keep theirs side by side.
+RECORDINGS_PER_UNIT = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS test_unit_contents (
@@ -362,7 +370,8 @@ class TestUnitStore:
         self, runs: Iterable[RecordedRun], *, host: str, evidence_event_id: int, run_id: str,
     ) -> tuple[TestUnitRecording, ...]:
         """Admit *runs*, made on *host* by the verify event *evidence_event_id*, in one transaction
-        that first deletes every expired recording; their recordings in input order. No runs opens no store."""
+        that first deletes every expired recording and last keeps only each admitted unit's
+        RECORDINGS_PER_UNIT most recent; their recordings in input order. No runs opens no store."""
         batch = tuple(runs)
         if not batch:
             return ()
@@ -442,6 +451,12 @@ class TestUnitStore:
     async def host_records(self) -> tuple[HostRecord, ...]:
         return await self._call(_host_records)
 
+    async def snapshot(self) -> SessionRecordings:
+        """Every live recording and build recording, with what a decision on it cites, in one read;
+        reads only, and a missing file or table has none."""
+        cutoff = self._clock() - RECORDING_MAX_AGE
+        return await asyncio.to_thread(self._snapshot, cutoff)
+
     async def summary(self) -> TestUnitSummary:
         """Per class, for an operator; reads only, and never creates a missing file or a table."""
         cutoff = self._clock() - RECORDING_MAX_AGE
@@ -449,6 +464,11 @@ class TestUnitStore:
 
     async def _call(self, operation: Callable[[sqlite3.Connection], _T]) -> _T:
         return await asyncio.to_thread(in_transaction, self._db_path, self._busy_timeout_ms, _SCHEMA, operation)
+
+    def _snapshot(self, cutoff: datetime) -> SessionRecordings:
+        if not self._db_path.exists():
+            return SessionRecordings((), ())
+        return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _snapshot(conn, cutoff))
 
     def _summary(self, cutoff: datetime) -> TestUnitSummary:
         if not self._db_path.exists():
@@ -527,6 +547,14 @@ def _record_runs(
             ),
         )
         recorded.append(TestUnitRecording(_inserted_id(cursor), run, host, evidence_event_id, run_id, now))
+    for test_unit in dict.fromkeys(run.test_unit for run in runs):
+        conn.execute(
+            'DELETE FROM test_unit_recordings WHERE test_unit = ? AND recording_id NOT IN ('
+            'SELECT recording_id FROM test_unit_recordings WHERE test_unit = ? '
+            'ORDER BY julianday(ran_at) DESC, recording_id DESC LIMIT ?)',
+            (test_unit, test_unit, RECORDINGS_PER_UNIT),
+        )
+    _drop_unreferenced_contents(conn)
     return tuple(recorded)
 
 
@@ -604,16 +632,20 @@ def _record_builds(
     return tuple(recorded)
 
 
+_BUILD_SELECT = (
+    'SELECT b.build_id, b.program, b.unit_class, b.selection, b.identity, b.tests, inputs.body, '
+    'b.input_env, b.facts, b.built_at, b.host, b.evidence_event_id, b.run_id, b.recorded_at '
+    'FROM test_unit_builds AS b LEFT JOIN test_unit_contents AS inputs ON inputs.digest = b.inputs '
+)
+
+
 def _build_recordings(
     conn: sqlite3.Connection, programs: tuple[str, ...], cutoff: datetime,
 ) -> Mapping[str, tuple[BuildRecording, ...]]:
     found: dict[str, list[BuildRecording]] = {}
     for chunk in _chunks(programs):
         rows = conn.execute(
-            'SELECT b.build_id, b.program, b.unit_class, b.selection, b.identity, b.tests, inputs.body, '
-            'b.input_env, b.facts, b.built_at, b.host, b.evidence_event_id, b.run_id, b.recorded_at '
-            'FROM test_unit_builds AS b LEFT JOIN test_unit_contents AS inputs ON inputs.digest = b.inputs '
-            f'WHERE b.program IN ({_placeholders(chunk)}) AND julianday(b.built_at) >= julianday(?) '
+            f'{_BUILD_SELECT} WHERE b.program IN ({_placeholders(chunk)}) AND julianday(b.built_at) >= julianday(?) '
             'ORDER BY julianday(b.built_at) DESC, b.build_id DESC',
             (*chunk, cutoff.isoformat()),
         )
@@ -621,6 +653,27 @@ def _build_recordings(
             recording = _build_recording(row)
             found.setdefault(recording.build.program, []).append(recording)
     return MappingProxyType({program: tuple(found[program]) for program in programs if program in found})
+
+
+def _snapshot(conn: sqlite3.Connection, cutoff: datetime) -> SessionRecordings:
+    tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if not {'test_unit_recordings', 'test_unit_builds', 'test_unit_contents'} <= tables:
+        return SessionRecordings((), ())
+    since = cutoff.isoformat()
+    runs = (
+        _test_unit_recording(row) for row in conn.execute(
+            f'{_RECORDING_SELECT} WHERE julianday(r.ran_at) >= julianday(?) ORDER BY r.recording_id', (since,),
+        )
+    )
+    builds = (
+        _build_recording(row) for row in conn.execute(
+            f'{_BUILD_SELECT} WHERE julianday(b.built_at) >= julianday(?) ORDER BY b.build_id', (since,),
+        )
+    )
+    return SessionRecordings(
+        tuple(CitedRun(recording.citation, recording.run) for recording in runs),
+        tuple(CitedBuild(recording.build_id, recording.evidence_event_id, recording.build) for recording in builds),
+    )
 
 
 def _build_recording(row: tuple[Any, ...]) -> BuildRecording:
