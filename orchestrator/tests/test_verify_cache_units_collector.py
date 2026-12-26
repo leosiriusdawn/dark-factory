@@ -11,6 +11,7 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -292,14 +293,19 @@ class TestSweep:
         assert not (unit / journal.TRACE).exists() and not Path(entered.unit_temp).exists()
         assert (unit / journal.COLLECTED).exists() and (unit / journal.OUTPUTS_DIR / '1').read_bytes() == b'3'
 
-    @pytest.mark.parametrize('unprinted', [b'', _EXITED], ids=['exit-printed', 'exit-not-yet-printed'])
+    @pytest.mark.parametrize(('unprinted', 'running'), [
+        (b'', lambda pid: pid == 200),
+        (_EXITED, lambda pid: False),
+    ], ids=['exit-printed-its-pid-reused', 'exit-not-yet-printed'])
     def test_a_held_trace_lock_over_no_process_still_running_is_waited_for_past_final_wait_until_released(
-        self, scene: _Scene, unprinted: bytes,
+        self, scene: _Scene, unprinted: bytes, running: Callable[[int], bool],
     ) -> None:
-        entered = _ended_unit_with(scene, _read_data(scene).removesuffix(unprinted))
+        data = _read_data(scene)
+        assert data.endswith(_EXITED), data
+        entered = _ended_unit_with(scene, data.removesuffix(unprinted))
         unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
         clock = _Clock()
-        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=lambda pid: False))
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=running))
 
         with held(unit / journal.TRACE_LOCK):
             waiting = sweeping.sweep()
@@ -332,6 +338,25 @@ class TestSweep:
         assert late == collector.Swept(collected=1, pending=0)
         [unit] = collector.load_collected(scene.session_dir)
         assert docs.NotRecordedReason.INCOMPLETE in unit.reasons
+
+    def test_a_held_trace_lock_over_a_trace_that_cannot_be_read_waits_final_wait_after_the_end_then_is_incomplete(
+        self, scene: _Scene,
+    ) -> None:
+        entered = _ended_unit(scene)
+        unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
+        (unit / journal.TRACE).unlink()
+        clock = _Clock()
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=lambda pid: False))
+
+        with held(unit / journal.TRACE_LOCK):
+            waiting = sweeping.sweep()
+            clock.now += collector.FINAL_WAIT_SECONDS
+            late = sweeping.sweep()
+
+        assert waiting == collector.Swept(collected=0, pending=1)
+        assert late == collector.Swept(collected=1, pending=0)
+        [collected] = collector.load_collected(scene.session_dir)
+        assert docs.NotRecordedReason.INCOMPLETE in collected.reasons
 
     def test_a_trace_that_grows_past_final_wait_to_name_a_process_still_running_is_then_incomplete(
         self, scene: _Scene,
@@ -565,6 +590,21 @@ class TestStop:
 
         assert isinstance(stopped, collector.Late)
         assert (scene.session_dir / journal.COLLECTOR_STOP).exists()
+
+    def test_stop_while_a_tracer_never_lets_go_of_a_tree_with_nothing_running_is_late_at_its_deadline(
+        self, scene: _Scene,
+    ) -> None:
+        entered = _ended_unit(scene)
+        _, offset = journal.read_lines(scene.session_dir)
+        seams = _seams(scene, running=lambda pid: False)
+        deadline = seams.clock() + 2 * collector.FINAL_WAIT_SECONDS
+
+        with held(journal.unit_directory(scene.session_dir, entered.unit_dir) / journal.TRACE_LOCK):
+            stopped = collector.stop(scene.session_dir, deadline, seams)
+
+        assert stopped == collector.Late(f'1 units that ended before byte {offset} still had no final trace')
+        assert seams.clock() >= deadline
+        assert _collected_dirs(scene) == []
 
 
 def _process(proc: Path, pid: int, sid: int, *, state: str = 'S') -> None:
