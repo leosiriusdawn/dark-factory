@@ -2,18 +2,28 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _selection_recall_scene import OTHER, SCENE_MODULE, SCENE_TREE, SOURCE, TOUCHED, git_tree
 from shared.project_layout import runs_db
 
 from orchestrator.background_service import BackoffPolicy
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.flake_ledger import (
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+    record_flake_occurrence,
+)
 from orchestrator.red_node_attribution import DiffCause
 from orchestrator.selection_recall import WeeklyMetrics, WindowReading, weekly_metrics
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.task_selector_config import TaskSelectorGovernorConfig, TaskTestSelectorConfig
 from orchestrator.task_selector_governor import (
     GOVERNOR_SERVICE_NAME,
@@ -29,6 +39,9 @@ from orchestrator.task_selector_governor import (
     stop_verdict,
     task_selector_governor_service,
 )
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_evidence import VerifySite, workflow_verify_event_data
+from orchestrator.verify_plan import derive_verify_plan
 from orchestrator.verify_selection import SelectorContext, SelectorMode, TaskSelectionRecord
 
 _NOW = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
@@ -326,6 +339,83 @@ class TestGovernorSweep:
         assert status is GovernorTickStatus.FAILED
         assert 'runs.db is locked' in caplog.text
         assert DemotionStore(runs_db(project)).active() is None
+
+
+def _escaping_project(root: Path, monkeypatch: pytest.MonkeyPatch, recorded: SelectorMode) -> OrchestratorConfig:
+    """A project whose one task verify, recorded under a *recorded* selector, skipped the test that then failed at
+    its merge gate; its loaded config runs the selector on, demoting after one escaping window."""
+    config_path = root / 'dark-factory-orchestrator.yaml'
+    git_tree(root, {
+        **SCENE_TREE,
+        'orchestrator/orchestrator.yaml': f'test_command: "{SCENE_MODULE.test_command}"\n',
+        config_path.name: (
+            f'project_root: {root}\n'
+            "task_test_selector:\n  mode: 'on'\n  governor:\n    escape_weeks: 1\n"
+        ),
+    })
+    merge_sha = subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=root, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    plan = derive_verify_plan(
+        [SOURCE, TOUCHED], [SCENE_MODULE], None, SCENE_TREE.get, role='task',
+        list_py_under=lambda path: sorted(p for p in SCENE_TREE if p.startswith(f'{path}/')),
+        task_selector=TaskSelectorInput(
+            mode=recorded, graph_sha=merge_sha, registry_sha='r' * 64, wf_days=28, new_files=frozenset(),
+            hot=frozenset(), fresh_modules=frozenset({'orchestrator'}), reachable=frozenset(), blanket={},
+        ),
+    )
+    result = VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='', plan=plan.to_dict(), duration_secs=4.0,
+    )
+    store = EventStore(runs_db(root), run_id='governor-fixture')
+    store.emit(EventType.workflow_verify, task_id='A', data=workflow_verify_event_data(
+        True, tip_sha='t' * 40, base_sha='b' * 40, branch='task/A', result=result, site=VerifySite.IMPLEMENT,
+        runner='local',
+    ))
+    store.emit(EventType.merge_attempt, task_id='A', data={'outcome': 'done'})
+    record_flake_occurrence(
+        runs_db(root), 'fixture',
+        FlakeSuppression(
+            verdict=FlakeVerdict.fails_in_isolation, test_ids=(f'tests/{Path(OTHER).name}::test_other',),
+            observed_at=(datetime.now(UTC) + timedelta(minutes=1)).isoformat(), call_site=FlakeCallSite.merge_gate,
+            runner='local', psi_cpu_some10=None, unconfirmable_reason=None,
+        ),
+        merge_sha=merge_sha, task_id='A',
+    )
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(root))
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+    config = load_config(config_path)
+    assert tuple(config.module_configs_or_empty) == ('orchestrator',)
+    return config
+
+
+@pytest.mark.medium
+class TestGovernorSweepOverARealRunsDb:
+    """The default window port over a real runs.db: the configured module prefixes resolve the red, and all_on comes
+    from the recorded workflow_verify selections."""
+
+    @pytest.mark.asyncio
+    async def test_an_escape_in_a_window_every_verify_ran_on_demotes(self, tmp_path, monkeypatch):
+        config = _escaping_project(tmp_path / 'project', monkeypatch, SelectorMode.ON)
+        tick = datetime.now(UTC) + timedelta(hours=1)
+
+        status = await GovernorSweep(clock=lambda: tick).run_tick(config.project_root, config)
+
+        assert status is GovernorTickStatus.DEMOTED
+        demotion = DemotionStore(runs_db(config.project_root)).active()
+        assert demotion is not None
+        assert demotion.reason == 'escapes'
+        assert demotion.metrics['values'] == [100.0]
+
+    @pytest.mark.asyncio
+    async def test_the_same_escape_under_a_logging_verify_does_not_demote(self, tmp_path, monkeypatch):
+        config = _escaping_project(tmp_path / 'project', monkeypatch, SelectorMode.LOG)
+        tick = datetime.now(UTC) + timedelta(hours=1)
+
+        status = await GovernorSweep(clock=lambda: tick).run_tick(config.project_root, config)
+
+        assert status is GovernorTickStatus.HEALTHY
+        assert DemotionStore(runs_db(config.project_root)).active() is None
 
 
 class TestGovernorService:
