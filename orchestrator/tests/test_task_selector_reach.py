@@ -225,6 +225,7 @@ def _indexer(builds: _Builds, heads: _Heads | None = None, now: datetime = _NOW)
     return TaskSelectorIndexer(head=heads or _Heads(), build=builds, clock=lambda: now)
 
 
+@pytest.mark.asyncio
 class TestIndexerTick:
     async def test_mode_off_reads_nothing_and_builds_nothing(self, tmp_path):
         builds, heads = _Builds(), _Heads()
@@ -324,6 +325,7 @@ class TestIndexerTick:
         assert await indexer.run_tick(tmp_path, _REFRESH, 'main') is IndexTickStatus.FAILED
 
 
+@pytest.mark.asyncio
 class TestDefaultPorts:
     async def test_the_default_ports_build_the_index_of_mains_head_in_a_subprocess(self, tmp_path):
         repo = seed_repo(tmp_path / 'project', RepoSeed(files=tuple(_FILES.items()), message='seed'))
@@ -364,6 +366,7 @@ class TestIndexService:
         assert (service.name, service.interval_secs) == (INDEX_SERVICE_NAME, INDEX_CHECK_INTERVAL_SECS)
         assert INDEX_SERVICE_NAME == 'task-selector-index'
 
+    @pytest.mark.asyncio
     async def test_a_pass_ticks_the_configured_project_on_its_main_branch(self, tmp_path):
         config = OrchestratorConfig(project_root=tmp_path, task_test_selector=_REFRESH)
         builds, heads = _Builds(), _Heads()
@@ -373,6 +376,7 @@ class TestIndexService:
         assert builds.calls == [(tmp_path, _HEAD)]
         assert [(root, ref) for root, ref, _thread in heads.reads] == [(tmp_path, config.git.main_branch)]
 
+    @pytest.mark.asyncio
     async def test_a_pass_reads_the_config_per_pass(self, tmp_path):
         current = [OrchestratorConfig(project_root=tmp_path, task_test_selector=_REFRESH)]
         builds = _Builds()

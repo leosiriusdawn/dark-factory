@@ -35,6 +35,7 @@ def _index(project: Path, commit: str):
 class TestIndex:
     def test_the_index_of_the_named_commit_becomes_the_latest(self, project):
         head = GitCli(project).main_head()
+        assert head is not None
 
         result = _index(project, head)
 

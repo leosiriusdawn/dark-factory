@@ -5,24 +5,35 @@ A reverse-import index is built at one commit and stored as compact JSON under
 top-level import or a function-local import, either outside a TYPE_CHECKING
 guard. A reached ``conftest.py`` reaches every collectable test beneath its
 directory. Building and reading are synchronous and refuse an event-loop thread.
+
+The harness's ``task-selector-index`` service keeps the newest index near main's
+head: :class:`TaskSelectorIndexer` builds a new one, in a niced
+``orchestrator task-selector index`` subprocess, once main has moved and
+``index_refresh_secs`` have passed since the newest was built.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import posixpath
-from collections.abc import Iterable, Iterator, Mapping
+import sys
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.project_layout import orchestrator_data_dir
 from shared.pytest_collection import is_collectable_test_file, is_conftest_file
 from shared.safe_io import atomic_write_text
 
+from orchestrator.background_service import BackgroundService, BackoffPolicy, FailureStreakPort
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.verify_cache.definition_graph import (
     TreeReader,
     build_graph,
@@ -31,16 +42,42 @@ from orchestrator.verify_cache.definition_graph import (
 )
 from orchestrator.verify_cache.graph_parts import PartCache
 from orchestrator.verify_cache.source_model import ImportBinding, SourceModel, StarImport
+from orchestrator.verify_selection import SelectorMode
+
+if TYPE_CHECKING:
+    from orchestrator.config import OrchestratorConfig
 
 logger = logging.getLogger(__name__)
 
 INDEX_FORMAT = 1
+#: How many stored indexes a build leaves behind: the newest, and a few for a reader mid-read.
+INDEX_KEEP = 3
+INDEX_SERVICE_NAME = 'task-selector-index'
+#: How often the service checks whether a build is due; index_refresh_secs bounds how often one runs.
+INDEX_CHECK_INTERVAL_SECS = 300.0
+#: How long one build subprocess may run before it is killed (a cold build measured 279.5 s at load ~90).
+INDEX_BUILD_TIMEOUT_SECS = 1800.0
 _INDEX_DIR_NAME = 'task_selector_index'
 _INDEX_SUFFIX = '.json'
+_STDERR_TAIL_CHARS = 2000
 
 
 class ReachIndexError(RuntimeError):
     """The index was asked for on an event-loop thread, or holds edges outside its own files."""
+
+
+class IndexBuildError(RuntimeError):
+    """The index build subprocess failed or outran its timeout; the message names the commit."""
+
+
+class IndexTickStatus(StrEnum):
+    MODE_OFF = 'mode_off'
+    BUSY = 'busy'
+    NO_HEAD = 'no_head'
+    CURRENT = 'current'
+    NOT_DUE = 'not_due'
+    BUILT = 'built'
+    FAILED = 'failed'
 
 
 @dataclass(frozen=True)
@@ -121,6 +158,123 @@ def prune(project_root: Path, *, keep: int) -> int:
     for path in stale:
         path.unlink(missing_ok=True)
     return len(stale)
+
+
+def main_head_of(project_root: Path, main_ref: str) -> str | None:
+    return GitCli(project_root, main_ref=main_ref).main_head()
+
+
+def index_command(project_root: Path, commit: str) -> list[str]:
+    """The argv building the index of *commit* for *project_root*, run by this interpreter."""
+    return [
+        sys.executable, '-m', 'orchestrator.cli', 'task-selector', 'index',
+        '--project-root', str(project_root), '--commit', commit,
+    ]
+
+
+async def build_index_in_subprocess(
+    project_root: Path, commit: str, *, timeout_secs: float = INDEX_BUILD_TIMEOUT_SECS,
+) -> None:
+    """Build and store the index of *commit* in a subprocess; IndexBuildError when it fails."""
+    proc = await asyncio.create_subprocess_exec(
+        *index_command(project_root, commit),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout_secs)
+    except BaseException as exc:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        if isinstance(exc, TimeoutError):
+            raise IndexBuildError(f'the index build of {commit} ran past {timeout_secs:g}s and was killed') from exc
+        raise
+    if proc.returncode != 0:
+        tail = stderr.decode(errors='replace').strip()[-_STDERR_TAIL_CHARS:]
+        raise IndexBuildError(f'the index build of {commit} exited {proc.returncode}: {tail}')
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class TaskSelectorIndexer:
+    """Builds a new index once main has moved past the newest and its refresh interval has passed.
+
+    One indexer starts at most one build at a time: a tick while one runs is BUSY.
+    """
+
+    def __init__(
+        self,
+        *,
+        head: Callable[[Path, str], str | None] = main_head_of,
+        build: Callable[[Path, str], Awaitable[None]] = build_index_in_subprocess,
+        clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
+        self._head = head
+        self._build = build
+        self._clock = clock
+        self._running = False
+
+    async def run_tick(self, project_root: Path, settings: TaskTestSelectorConfig, main_ref: str) -> IndexTickStatus:
+        if settings.mode is SelectorMode.OFF:
+            return IndexTickStatus.MODE_OFF
+        if self._running:
+            return IndexTickStatus.BUSY
+        self._running = True
+        try:
+            return await self._tick(project_root, settings, main_ref)
+        finally:
+            self._running = False
+
+    async def _tick(self, project_root: Path, settings: TaskTestSelectorConfig, main_ref: str) -> IndexTickStatus:
+        head = await asyncio.to_thread(self._head, project_root, main_ref)
+        if head is None:
+            logger.warning('task selector: no index built: %s names no commit in %s', main_ref, project_root)
+            return IndexTickStatus.NO_HEAD
+        newest = await asyncio.to_thread(latest_index, project_root)
+        if newest is not None and newest.commit == head:
+            return IndexTickStatus.CURRENT
+        refresh = timedelta(seconds=settings.index_refresh_secs)
+        if newest is not None and self._clock() - newest.built_at < refresh:
+            return IndexTickStatus.NOT_DUE
+        try:
+            await self._build(project_root, head)
+        except Exception as exc:
+            logger.warning(
+                'task selector: the index of %s at %s was not built: %s: %s; %s stays the newest',
+                project_root, head, type(exc).__name__, exc, 'none' if newest is None else newest.commit,
+            )
+            return IndexTickStatus.FAILED
+        logger.info('task selector: built the index of %s at %s', project_root, head)
+        return IndexTickStatus.BUILT
+
+
+def task_selector_index_service(
+    config: Callable[[], OrchestratorConfig],
+    *,
+    backoff: BackoffPolicy,
+    stop_timeout_secs: float,
+    max_failure_logs: int,
+    streak_port: FailureStreakPort | None,
+    indexer: TaskSelectorIndexer | None = None,
+) -> BackgroundService:
+    """The harness's index refresh service; nothing reads *config* until a pass runs."""
+    ticking = indexer if indexer is not None else TaskSelectorIndexer()
+
+    async def pass_fn() -> None:
+        current = config()
+        await ticking.run_tick(Path(current.project_root), current.task_test_selector, current.git.main_branch)
+
+    return BackgroundService(
+        name=INDEX_SERVICE_NAME,
+        pass_fn=pass_fn,
+        interval_secs=INDEX_CHECK_INTERVAL_SECS,
+        backoff=backoff,
+        stop_timeout_secs=stop_timeout_secs,
+        max_failure_logs=max_failure_logs,
+        streak_port=streak_port,
+    )
 
 
 def _reach_imports(source: SourceModel) -> Iterator[ImportBinding | StarImport]:
