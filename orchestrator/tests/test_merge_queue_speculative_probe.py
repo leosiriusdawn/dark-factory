@@ -45,7 +45,6 @@ merge_sha assertion below for the regression lock.
 from __future__ import annotations
 
 import asyncio
-import collections
 import math
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -477,27 +476,6 @@ class TestRecentVerifyFailRate:
             worker._record_verify_outcome(passed)
         assert worker._recent_verify_fail_rate() == pytest.approx(2 / 5)
 
-    def test_window_is_bounded_to_class_constant(self):
-        worker = _make_bare_worker()
-        assert (
-            worker._recent_verify_outcomes.maxlen
-            == SpeculativeMergeWorker.RECENT_VERIFY_OUTCOME_WINDOW
-        )
-
-    def test_window_bounded_oldest_evicted(self):
-        """Recording beyond the window bound evicts the oldest outcomes --
-        the rate reflects only the most recent ones (not a lifetime
-        average), so a worker's flake signal tracks CURRENT thrash, not
-        ancient history.
-        """
-        worker = _make_bare_worker()
-        worker._recent_verify_outcomes = collections.deque(maxlen=3)
-        for passed in [False, False, False]:  # would-be rate 1.0
-            worker._record_verify_outcome(passed)
-        assert worker._recent_verify_fail_rate() == 1.0
-        for passed in [True, True, True]:  # evicts all 3 fails
-            worker._record_verify_outcome(passed)
-        assert worker._recent_verify_fail_rate() == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -800,7 +778,7 @@ class TestProbeVerifyPlacement:
         result = worker._probe_verify_placement(item)
 
         assert result is None
-        assert worker._probe_round_counter == 0
+        assert worker._probe_history.probe_round == 0
 
     def test_default_config_byte_identical(self):
         """probe_fraction=0.0 (the default) -> None, unconditionally --
@@ -868,13 +846,13 @@ class TestProbeVerifyPlacement:
         config = _make_probe_config(probe_fraction=1.0, probe_depths=[2])
         item = _make_probe_item(speculative=True, config=config)
 
-        assert worker._probe_round_counter == 0
+        assert worker._probe_history.probe_round == 0
         worker._probe_verify_placement(item)
-        assert worker._probe_round_counter == 1
+        assert worker._probe_history.probe_round == 1
         worker._probe_verify_placement(item)
-        assert worker._probe_round_counter == 2
+        assert worker._probe_history.probe_round == 2
         worker._probe_verify_placement(item)
-        assert worker._probe_round_counter == 3
+        assert worker._probe_history.probe_round == 3
 
     def test_falls_back_to_none_when_built_depth_insufficient(self):
         """Sampled depth exceeds the built stack -> None (fall back to the

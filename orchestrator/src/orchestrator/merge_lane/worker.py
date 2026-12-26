@@ -5894,23 +5894,18 @@ class SpeculativeMergeWorker:
         self._resource_audit_log_gate = ExponentialLogCoalescer(
             cap_polls=self.RESOURCE_AUDIT_LOG_COALESCE_CAP_POLLS,
         )
-        # task 2359: bounded rolling window of per-verify pass/fail outcomes.
-        # Fed by _record_verify_outcome() (called from the verify-finalize
-        # path); read by _recent_verify_fail_rate() to suppress variable-
-        # depth speculative probing while the pipeline is already thrashing.
-        # Empty at construction -> _recent_verify_fail_rate() returns None
-        # (no data yet), which select_probe_depth() treats as "do not
-        # suppress" -- a freshly-started/restarted worker never suppresses
-        # on phantom flakiness.
-        self._recent_verify_outcomes: collections.deque[bool] = collections.deque(
-            maxlen=self.RECENT_VERIFY_OUTCOME_WINDOW,
-        )
-        # task 2359: monotonically increasing SECOND-SLOT dispatch round
-        # counter -- the round_index select_probe_depth() cycles its
-        # deterministic frequency/depth-cycling on. Incremented only for
-        # speculative items (see _probe_verify_placement); a non-speculative
-        # (head trust-anchor) dispatch never consumes a probe round.
-        self._probe_round_counter: int = 0
+        # task 2359: bounded rolling window of per-verify pass/fail outcomes,
+        # and the SECOND-SLOT dispatch round counter select_probe_depth()
+        # cycles on (taken only for speculative items, see
+        # _probe_verify_placement).  The window is fed by
+        # _record_verify_outcome() (called from the verify-finalize path) and
+        # read by _recent_verify_fail_rate() to suppress variable-depth
+        # speculative probing while the pipeline is already thrashing.  Both
+        # are restored at start (task 11061), minus any outcome older than
+        # durable_state.py::RECENT_VERIFY_MAX_AGE, so a restart never acts
+        # on stale flakiness; an empty window reads None, which
+        # select_probe_depth() treats as "do not suppress".
+        self._probe_history = durable.probe_history(window=self.RECENT_VERIFY_OUTCOME_WINDOW)
 
     # ── MQ-reliability kappa (task 2169): ItemLifecycle chokepoint helpers ──
     # register/transition/retire an item's lifecycle state + the lockstep
@@ -7780,9 +7775,9 @@ class SpeculativeMergeWorker:
         (oldest evicted first) so the rate always reflects only the most
         recent verifies, not a lifetime average.
 
-        Pure/synchronous.
+        Synchronous; the window is kept across a restart.
         """
-        self._recent_verify_outcomes.append(passed)
+        self._probe_history.record(passed)
 
     def _recent_verify_fail_rate(self) -> float | None:
         """Return the rolling per-verify FAIL rate, or ``None`` if no
@@ -7799,10 +7794,7 @@ class SpeculativeMergeWorker:
 
         Pure/synchronous.
         """
-        if not self._recent_verify_outcomes:
-            return None
-        n_failed = sum(1 for passed in self._recent_verify_outcomes if not passed)
-        return n_failed / len(self._recent_verify_outcomes)
+        return self._probe_history.fail_rate()
 
     @property
     def batch_state(self) -> BatchState:
@@ -7925,7 +7917,7 @@ class SpeculativeMergeWorker:
         (never cached at worker-construction time), so a hot-reloaded config
         change takes effect on the very next dispatch.
 
-        Increments ``self._probe_round_counter`` on every call for a
+        Takes a round from ``self._probe_history`` on every call for a
         SPECULATIVE item WHILE PROBING IS ENABLED -- matching the counter's
         role as the second-slot round index ``select_probe_depth()`` cycles
         on. A non-speculative item's dispatch, and a disabled-probe dispatch
@@ -7945,8 +7937,7 @@ class SpeculativeMergeWorker:
             # guard. Restores the "no cost, not just no effect" half of the
             # byte-identical guarantee.
             return None
-        round_index = self._probe_round_counter
-        self._probe_round_counter += 1
+        round_index = self._probe_history.take_round()
         d = select_probe_depth(
             cfg.probe_fraction,
             cfg.probe_depths,
@@ -9923,6 +9914,7 @@ class SpeculativeMergeWorker:
             'speculation': {
                 **self._speculation_controller.snapshot(),
                 'inflight_speculative': self._inflight_speculative_count(),
+                'recent_verify': self._probe_history.to_wire(),
             },
             # ι=1994 additive key: resource-conservation audits (I4 permits/
             # caps + I6 worktree ledger). Each sub-key is the direct list[str]
