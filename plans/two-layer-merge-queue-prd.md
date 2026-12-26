@@ -8,6 +8,16 @@
 
 ---
 
+## Erratum 2026-12-26 — the per-project footprint-detector registry (task 6944)
+
+This section corrects §4 decision 8, §5.1, the §7 reify row, §8 γ, κ and ν, and the §9 reify-detector row. Their decompose-time text is left as written, each with a pointer here.
+
+1. **The registry was never wired.** No orchestrator registered a project detector: no commit in dark-factory's history calls `register_overlap_detector`, and dark-factory loads no project Python. The only consumer, `orchestrator/src/orchestrator/suffix_graph.py::SuffixConflictTracker.recompute`, asked for the detector of project `None`, so path intersection was the only footprint relation ever live. reify's crate-graph detector (κ, reify 4750) and its activation capstone (ξ, reify 4751) never ran in a merge queue.
+2. **It was retired by Leo's decision of 2026-10-12.** reify task 8886 deleted the crate-graph detector. dark-factory task 6944 deleted `orchestrator/src/orchestrator/overlap_footprint.py` and inlined path intersection into `SuffixConflictTracker.recompute`.
+3. **The footprint relation drives only the pick order and the choice of pairs for the merge-tree probe.** For both, path intersection is exact, because a textual conflict needs a path both branches changed. A project-supplied independence relation is planned for the rebase re-verify gate instead, under task 6943. That task is still pending as this is written, so no project-supplied relation is live there.
+
+---
+
 ## 1. Goal
 
 Reduce the **loop gain** of the merge-churn feedback spiral so it stays self-damping (G < 1), making the conditions that trigger emergency containment (warm-lanes ENOSPC, 0 clean landings) rare rather than recurrent.
@@ -64,6 +74,7 @@ Reordering only ever touches the **unfrozen suffix above the verify frontier**; 
 6. **Bounce resolution = mechanical-rebase-first** (decision: in scope). On bounce, auto-rebase the branch onto the frozen tip; clean → re-queue (work preserved, no agent); real conflict → escalate to agent/steward. Bounce-count cap → escalate, reusing the 1688 thrash signature, so a flapping A↔B conflict cannot become an agent-$ fire.
 7. **Circuit-breaker A in scope** (decision). Detect landing-rate ≈ 0 over a window AND warm-lane disk-pressure rising → auto-halt new dispatch + L2-info escalation; auto-resume on a clean landing or disk recovery. Thresholds are **provisional**, set from the instrumentation leaf (§7 boundary tests cover fire/escalate/resume; calibration is a tactical follow-up, not a blocker).
 8. **Per-project pluggable footprint detector.** dark-factory owns the interface + a default path/changed-file-set detector; reify supplies a crate-graph-aware detector. One-directional cross-project dependency (reify → dark-factory), matching the external-dep gate model.
+   - Erratum 2026-12-26 (task 6944): the pluggable detector was never wired and is retired; see "Erratum 2026-12-26" at the top.
 
 ## 5. Contract section (B+H)
 
@@ -78,6 +89,7 @@ class OverlapFootprintDetector(Protocol):
 - **Default (dark-factory):** footprint = set of changed file paths; `overlaps` = non-empty path intersection (mirrors the 1595 disjoint-delta relation).
 - **reify override:** footprint = the transitive crate set reachable from changed paths via the Cargo dep graph; `overlaps` = non-empty crate-set intersection (catches "different files, same crate's test target" semantic interactions the path default misses).
 - **Registration:** the orchestrator selects the detector by `project_id`; absence → default. Fail-open: a detector raising is treated as `overlaps=True` (conservative — never skip a re-verify on detector error).
+- **Erratum 2026-12-26 (task 6944):** the reify override and the registration were never wired, and the detector seam is retired; see "Erratum 2026-12-26" at the top.
 
 ### 5.2 merge-tree conflict probe
 - `git_ops.merge_tree_conflicts(base_tip: str, branch_head: str) -> ConflictProbe` where `ConflictProbe = (clean: bool, conflicted_paths: list[str])`.
@@ -127,7 +139,7 @@ class OverlapFootprintDetector(Protocol):
 
 | Other PRD / work | Direction | Seam mechanism | Owner | Status |
 |---|---|---|---|---|
-| reify repo (this PRD's κ) | this produces interface, reify consumes | `OverlapFootprintDetector` (§5.1) | **this PRD owns interface + default**; reify owns the crate-graph impl + its registration | queued (α/γ upstream of reify κ via external dep `dark_factory:<γ>`) |
+| reify repo (this PRD's κ) | this produces interface, reify consumes | `OverlapFootprintDetector` (§5.1) | **this PRD owns interface + default**; reify owns the crate-graph impl + its registration | queued (α/γ upstream of reify κ via external dep `dark_factory:<γ>`) · Erratum 2026-12-26 (task 6944): never wired, and retired; see "Erratum 2026-12-26" at the top |
 | Warm-lane space-safety batch (1859–1861 / reify 4716–4719) | complementary (Δp) | warm-lane GC + requeue-exit-75 | that batch | landed; this PRD references, no seam |
 | Merge-verify ENOSPC fail-soft (symptom task) | complementary | `workflow.py:5089` transient-infra `_mark_blocked` → re-queue | **separate task (not filed here)** | referenced — out of scope §9 |
 | Verifier-loop supervision (1856–1858) | complementary | merge-worker loop liveness | that batch | landed; orthogonal |
@@ -140,6 +152,7 @@ Greek labels; actual IDs assigned at decompose. DF = dark-factory repo, RF = rei
 - **α (DF)** — Persist first-submission timestamp. Stamp `metadata.merge_first_enqueued_at` write-once at the workflow submit chokepoint (workflow.py:~4888), guarded against overwrite on resubmit; survives restart. *Signal:* a resubmitted task's metadata retains its original timestamp across a block→re-dispatch cycle (observable via the task metadata read path). *Prereq:* none.
 - **β (DF)** — `merge-tree` conflict-probe primitive in git_ops (§5.2). *Signal:* a CLI/log probe reports `clean`/`conflicted_paths` for two branches with zero worktree creation (assert no `_merge-*`/lane dir touched). *Prereq:* none.
 - **γ (DF)** — `OverlapFootprintDetector` interface + default path-overlap detector + registration (§5.1). *Signal:* the default detector reports overlap for two changesets sharing a path and disjoint otherwise; textual-conflict⇒overlap property holds. *Prereq:* none.
+  - Erratum 2026-12-26 (task 6944): the registration was never wired, and γ's module is retired; see "Erratum 2026-12-26" at the top.
 
 **Phase 1 — vertical slice (the two-layer pipeline)**
 - **δ (DF)** — Conflict-graph over the unfrozen suffix, built from β (textual) + γ (footprint); incremental recompute on submit/resubmit/reorder/landing. *Signal:* heartbeat/snapshot exposes the per-suffix conflict relation; a new submission that conflicts with main is marked in the graph. *Prereq:* β, γ.
@@ -152,12 +165,14 @@ Greek labels; actual IDs assigned at decompose. DF = dark-factory repo, RF = rei
 
 **Phase 3 — reify piece**
 - **κ (RF)** — Crate-graph-aware `OverlapFootprintDetector` implementing γ, registered for reify, with a reify-side two-way boundary test proving it satisfies the contract (incl. textual-conflict⇒overlap). *Signal:* two reify changesets touching different files in the same crate's test target are reported as overlapping (path default would miss it). *Prereq:* external `dark_factory:<γ>`.
+  - Erratum 2026-12-26 (task 6944): κ's detector never ran in a merge queue and was deleted by reify task 8886; see "Erratum 2026-12-26" at the top.
 
 **Phase 4 — instrumentation + integration gate**
 - **ι (DF)** — Instrumentation: retries-per-landing + drift-at-detection metrics on the heartbeat/dashboard (the measure-to-tune leaf; θ and ζ-tuning consume it). *Signal:* the dashboard shows both metrics; drift-at-detection drops measurably once β/δ bounce early. *Prereq:* β.
 - **λ (DF)** — B+H integration gate: drive the full pipeline (conflict-graph + frontier + aging + bounce + breaker) with the **default** detector and assert all §5.3 invariants + §7 boundary scenarios in one run. *Signal:* the integration test (the G2 leaf) is green. *Prereq:* δ, ε, ζ, η, θ, ι.
 - **μ (DF)** — Companion correction tasks: update `skills/merge-queue/SKILL.md` + merge-queue docs for the two-layer model; cross-ref the warm-lane Δp batch + the merge-verify fail-soft task. *Signal:* docs describe the bounce outcome + aging order. *Prereq:* λ.
 - **ν (DF)** — DEPLOY: restart orchestrator-reify to load the pipeline (merged ≠ deployed; long-lived process). *Signal:* post-restart heartbeat shows aging order + bounce outcomes live. *Prereq:* λ on main (+ κ on reify main).
+  - Erratum 2026-12-26 (task 6944): κ was never wired into the merge queue, so ν ran with path intersection only; see "Erratum 2026-12-26" at the top.
 
 ## 9. Boundary-test sketch (B+H)
 
@@ -169,7 +184,7 @@ Greek labels; actual IDs assigned at decompose. DF = dark-factory repo, RF = rei
 | Aging beats FIFO within a clique | older-first-submission item B and younger A both conflict, A enqueued later | B picked before A despite A's later FIFO position |
 | Disjoint throughput bypass | small disjoint item C, contested clique ahead | C lands out-of-order; frozen-prefix invariant holds |
 | Verify frontier immutable under reorder | item D verifying; a resubmission reorders the suffix | D's verify base unchanged; only unfrozen suffix recomputed |
-| reify detector catches same-crate, different-file | two reify changesets, different files, same crate test target | `overlaps=True` (default path detector returns False — proves the override earns its place) |
+| reify detector catches same-crate, different-file | two reify changesets, different files, same crate test target | `overlaps=True` (default path detector returns False — proves the override earns its place) · Erratum 2026-12-26 (task 6944): the reify detector never ran in a merge queue and is retired; see "Erratum 2026-12-26" at the top |
 | Contract: textual⇒overlap | any detector, two textually-conflicting changesets | `overlaps=True` (violation = contract failure) |
 | Circuit-breaker fires + escalates + resumes | forced landing-rate 0 + falling free-bytes | dispatch halts; L2-info filed; clean landing resumes dispatch |
 
