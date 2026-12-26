@@ -369,35 +369,17 @@ class TestInvokeForwardsDeclaredFiles:
         )
         assert seen == [['docs/a.md']]
 
+    @pytest.mark.parametrize(
+        'metadata_files', [['docs/a.md'], 'docs/a.md'], ids=['list', 'plain-string'],
+    )
     async def test_simple_task_without_plan_falls_back_to_metadata_files(
-        self, tmp_path, monkeypatch, caplog,
+        self, tmp_path, monkeypatch, caplog, metadata_files,
     ):
         granted = _docs_grant_write_set(tmp_path)
         with caplog.at_level(logging.INFO, logger='orchestrator.workflow'):
             seen = await _declared_files_seen(
                 tmp_path, monkeypatch, role=SIMPLE_TASK,
-                plan={}, metadata_files=['docs/a.md'], write_set=granted,
-            )
-
-        assert seen == [['docs/a.md']]
-        grant_logs = [
-            r.getMessage() for r in caplog.records
-            if r.levelno == logging.INFO and '/main/docs/a.md' in r.getMessage()
-        ]
-        assert grant_logs, [r.getMessage() for r in caplog.records]
-        assert '42' in grant_logs[0]
-        assert SIMPLE_TASK.name in grant_logs[0]
-
-    async def test_a_plain_string_metadata_files_falls_back_as_one_path(
-        self, tmp_path, monkeypatch, caplog,
-    ):
-        # A str metadata.files is one declared path (PRD review-all-s10 C4),
-        # so a docs-only SIMPLE_TASK still gets its main-docs grant.
-        granted = _docs_grant_write_set(tmp_path)
-        with caplog.at_level(logging.INFO, logger='orchestrator.workflow'):
-            seen = await _declared_files_seen(
-                tmp_path, monkeypatch, role=SIMPLE_TASK,
-                plan={}, metadata_files='docs/a.md', write_set=granted,
+                plan={}, metadata_files=metadata_files, write_set=granted,
             )
 
         assert seen == [['docs/a.md']]
