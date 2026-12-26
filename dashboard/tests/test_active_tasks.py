@@ -33,6 +33,7 @@ from _deferral_fixture import (
     expected_needs_human,
     raw_rows,
     status_map,
+    write_fixture_escalations,
 )
 from _deferral_fixture import NOW as DEFERRAL_NOW
 from _task_units import measured_unit, rows_in_root_order
@@ -3444,6 +3445,7 @@ class TestDeferredRowsCarryTheirHold:
         monkeypatch.setattr('dashboard.data.tasks.mcp_tool_call', canned)
         root = tmp_path / 'dark-factory'
         root.mkdir(parents=True, exist_ok=True)
+        write_fixture_escalations(root)
         active = rows_in_root_order(await collect_tasks_with_counts(
             client, DashboardConfig(project_root=root), now=DEFERRAL_NOW,
         ))

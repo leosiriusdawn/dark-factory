@@ -34,6 +34,7 @@ from _deferral_fixture import (
     raw_rows,
     second_project_fixture,
     status_map,
+    write_fixture_escalations,
 )
 from _jsx_source_helpers import ScriptTagCollector, assert_script_loads_before
 from shared.process_identity import capture
@@ -115,6 +116,7 @@ async def render_payload(tmp_path, dummy_client, monkeypatch) -> dict[str, Any]:
     assert live_holder is not None
     first = deferral_fixture(now=NOW, live_holder=live_holder)
     second = second_project_fixture(now=NOW)
+    write_fixture_escalations(tmp_path / 'alpha')
     first_label, first_entry = await _collected_entry(first, tmp_path / 'alpha', dummy_client)
     second_label, second_entry = await _collected_entry(second, tmp_path / 'beta', dummy_client)
     return {

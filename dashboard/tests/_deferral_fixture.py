@@ -5,6 +5,11 @@ The rows are plain data and carry no assertions. ``test_deferral_summary.py``,
 all read this one population. :func:`expected_needs_human` computes each
 deferred row's verdict with ``shared.task_deferral.needs_human``. That is the
 one shared definition, applied to the population the census counts.
+
+The until_escalation rows name escalations: :func:`write_fixture_escalations`
+files the ones the first project's queue holds (one pending, one ruled), the
+missing one is never filed, and the unread row lives in the second project,
+whose queue directory a test leaves unmade.
 """
 
 from __future__ import annotations
@@ -13,18 +18,25 @@ import dataclasses
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final
 
 from _canned_mcp import _raw_row
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.process_identity import Liveness, ProcessIdentity, ProcessIdentityUnreadable, liveness
+from shared.project_layout import escalation_queue_dir
 from shared.task_deferral import (
     CarriedByDeferral,
     Deferral,
+    EscalationState,
     HeldBySessionDeferral,
     LegacyUnknownDeferral,
     NeedsHumanReason,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
+    escalation_state_of,
     needs_human,
     parse_record,
     record_to_json,
@@ -61,6 +73,22 @@ STRAY: Final = 171
 PLAIN: Final = 181
 SECOND_CLOSABLE: Final = 201
 SECOND_PLAIN: Final = 202
+ESCALATION_PENDING_ROW: Final = 211
+ESCALATION_RULED_ROW: Final = 212
+ESCALATION_MISSING_ROW: Final = 213
+ESCALATION_UNREAD_ROW: Final = 214
+
+ESCALATION_PENDING: Final = 'esc-4681-1'
+ESCALATION_RULED: Final = 'esc-4681-2'
+ESCALATION_MISSING: Final = 'esc-4681-3'
+ESCALATION_UNREAD: Final = 'esc-4682-1'
+ESCALATION_STATUSES: Final[Mapping[str, str]] = {
+    ESCALATION_PENDING: 'pending',
+    ESCALATION_RULED: 'resolved',
+}
+"""The status of each escalation the first project's queue holds, by id."""
+MISSING_ESCALATIONS: Final = frozenset({ESCALATION_MISSING})
+"""Escalations no queue holds, though the queue that would was read in full."""
 
 OTHER_HOST: Final = 'elsewhere.invalid'
 FORGED_BOOT_ID: Final = 'forged-boot-id-a-reboot-ago'
@@ -96,6 +124,55 @@ def _carried(task_id: int, title: str, carrier: int, now: datetime) -> FixtureRo
 def _held(task_id: int, title: str, holder: ProcessIdentity, now: datetime) -> FixtureRow:
     record = HeldBySessionDeferral(holder=holder, **_stamp(now - timedelta(minutes=10)))
     return _deferred(task_id, title, record)
+
+
+def _until_escalation(task_id: int, title: str, escalation_id: str, now: datetime) -> FixtureRow:
+    record = UntilEscalationDeferral(
+        escalation_id=escalation_id, reason='a human rules it', **_stamp(now - timedelta(days=2))
+    )
+    return _deferred(task_id, title, record)
+
+
+def _until_escalation_rows(now: datetime) -> tuple[FixtureRow, ...]:
+    return (
+        _until_escalation(
+            ESCALATION_PENDING_ROW, 'hold: escalation pending', ESCALATION_PENDING, now
+        ),
+        _until_escalation(ESCALATION_RULED_ROW, 'hold: escalation ruled', ESCALATION_RULED, now),
+        _until_escalation(
+            ESCALATION_MISSING_ROW, 'hold: escalation missing', ESCALATION_MISSING, now
+        ),
+    )
+
+
+def escalation_unread_row(now: datetime) -> FixtureRow:
+    """An until_escalation hold on an escalation whose queue was not read."""
+    return _until_escalation(
+        ESCALATION_UNREAD_ROW, 'hold: escalation unread', ESCALATION_UNREAD, now
+    )
+
+
+def fixture_escalation_states() -> dict[str, EscalationState]:
+    """What each escalation the first project names reads as when its queue is read in full."""
+    return {
+        **{
+            escalation_id: escalation_state_of(status)
+            for escalation_id, status in ESCALATION_STATUSES.items()
+        },
+        **dict.fromkeys(MISSING_ESCALATIONS, EscalationState.NOT_FOUND),
+    }
+
+
+def write_fixture_escalations(project_root: Path) -> None:
+    """File the first project's escalations, through the real queue, in *project_root*'s queue."""
+    queue = EscalationQueue(escalation_queue_dir(project_root))
+    for escalation_id, status in ESCALATION_STATUSES.items():
+        queue.submit(Escalation(
+            id=escalation_id, task_id='4681', agent_role='escalation-watcher',
+            severity='info', category='design_concern', summary=f'question {escalation_id}',
+        ))
+        if status != 'pending':
+            queue.resolve(escalation_id, 'ruled', resolved_by='interactive')
 
 
 def _carried_by_rows(now: datetime) -> tuple[FixtureRow, ...]:
@@ -166,15 +243,17 @@ def deferral_fixture(*, now: datetime, live_holder: ProcessIdentity) -> tuple[Fi
         *_carried_by_rows(now),
         *_until_condition_rows(now),
         *_held_by_session_rows(now, live_holder),
+        *_until_escalation_rows(now),
         *_unattended_rows(now),
         *_not_deferred_rows(now),
     )
 
 
 def second_project_fixture(*, now: datetime) -> tuple[FixtureRow, ...]:
-    """A second project's rows: one closable carried_by hold and one plain pending row."""
+    """A second project's rows: a closable carried_by hold, an unread escalation hold, plain."""
     return (
         _carried(SECOND_CLOSABLE, 'second project: carrier done', CARRIER_DONE, now),
+        escalation_unread_row(now),
         FixtureRow(SECOND_PLAIN, TaskStatus.PENDING, 'second project: plain pending', None),
     )
 
@@ -213,6 +292,12 @@ def _holder_liveness(record: object) -> Liveness | None:
         return None
 
 
+def _escalation_state(record: object) -> EscalationState | None:
+    if not isinstance(record, UntilEscalationDeferral):
+        return None
+    return fixture_escalation_states().get(record.escalation_id)
+
+
 def expected_needs_human(
     fixture: Iterable[FixtureRow], *, now: datetime
 ) -> dict[int, NeedsHumanReason | None]:
@@ -229,6 +314,6 @@ def expected_needs_human(
             now,
             _carrier_status(record, statuses),
             _holder_liveness(record),
-            escalation=None,
+            escalation=_escalation_state(record),
         )
     return verdicts

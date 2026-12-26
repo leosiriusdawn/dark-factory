@@ -40,8 +40,10 @@ from dashboard.data.escalation_corpus import (
     QueueKind,
     QueueRef,
     RecordMiss,
+    StatusLookup,
     acquire_corpus,
     corpus_queues,
+    escalation_statuses,
     live_record,
     measure_corpus,
     pending_escalation_ids,
@@ -899,3 +901,94 @@ class TestPendingLevel2ByTask:
         assert datum.state is DatumState.UNKNOWN
         assert datum.value is None
         assert str(tmp_path / 'elsewhere') in _reason(datum)
+
+
+class TestEscalationStatuses:
+    """An until_escalation hold's referents: each named escalation's status in one queue (task 6579).
+
+    ``complete`` says whether every file at the queue's root and archive was
+    read, so that an id absent from ``found`` is truly absent.
+    """
+
+    @pytest.fixture
+    def config(self, tmp_path) -> DashboardConfig:
+        root = tmp_path / 'proj'
+        root.mkdir()
+        config = DashboardConfig(project_root=root)
+        config.escalations_dir.mkdir(parents=True)
+        config.reconciliation_escalations_dir.mkdir(parents=True)
+        return config
+
+    @staticmethod
+    def _lookup(config: DashboardConfig, *ids: str) -> StatusLookup | None:
+        return escalation_statuses(
+            measure_corpus(corpus_queues(config), now=NOW), str(config.project_root), ids,
+        )
+
+    def test_a_pending_root_record_is_found_pending(self, config):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-3')
+
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True)
+
+    def test_a_resolved_archived_record_is_found_resolved(self, config):
+        queue = EscalationQueue(config.escalations_dir)
+        _file(queue, 'esc-4681-4', '4681')
+        queue.resolve('esc-4681-4', 'ruled', resolution_class='actionable')
+        assert not (config.escalations_dir / 'esc-4681-4.json').exists()
+
+        lookup = self._lookup(config, 'esc-4681-4')
+
+        assert lookup == StatusLookup(found={'esc-4681-4': 'resolved'}, complete=True)
+
+    def test_the_root_record_wins_over_an_archived_copy(self, config):
+        _write(config.escalations_dir, _record('esc-4681-5', status='resolved'), archived=True)
+        _write(config.escalations_dir, _record('esc-4681-5'))
+
+        lookup = self._lookup(config, 'esc-4681-5')
+
+        assert lookup == StatusLookup(found={'esc-4681-5': 'pending'}, complete=True)
+
+    def test_an_absent_id_on_a_fully_read_queue_is_not_found_and_complete(self, config):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-99')
+
+        assert lookup == StatusLookup(found={}, complete=True)
+
+    def test_only_the_named_ids_are_answered(self, config):
+        queue = EscalationQueue(config.escalations_dir)
+        _file(queue, 'esc-4681-3', '4681')
+        _file(queue, 'esc-4681-6', '4681')
+
+        lookup = self._lookup(config, 'esc-4681-3')
+
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=True)
+
+    @pytest.mark.parametrize('archived', [False, True], ids=['root', 'archive'])
+    def test_an_unreadable_file_leaves_the_lookup_incomplete(self, config, archived):
+        _file(EscalationQueue(config.escalations_dir), 'esc-4681-3', '4681')
+        corrupt = _write(config.escalations_dir, _record('esc-4681-7'), archived=archived)
+        corrupt.write_text('{not json')
+
+        lookup = self._lookup(config, 'esc-4681-3', 'esc-4681-7')
+
+        assert lookup == StatusLookup(found={'esc-4681-3': 'pending'}, complete=False)
+
+    def test_an_unreached_queue_leaves_the_lookup_incomplete(self, config):
+        config.escalations_dir.rmdir()
+
+        lookup = self._lookup(config, 'esc-4681-3')
+
+        assert lookup == StatusLookup(found={}, complete=False)
+
+    def test_an_unread_corpus_is_no_lookup(self, config):
+        unread = unknown_datum('corpus walk timed out', CORPUS_FRESHNESS_BOUND_SECONDS)
+
+        assert escalation_statuses(unread, str(config.project_root), ['esc-4681-3']) is None
+
+    def test_a_queue_the_corpus_does_not_carry_is_no_lookup(self, config, tmp_path):
+        corpus_datum = measure_corpus(corpus_queues(config), now=NOW)
+
+        assert escalation_statuses(corpus_datum, str(tmp_path / 'elsewhere'), ['esc-1-1']) is None
