@@ -116,6 +116,7 @@ async def test_every_spawn_carries_the_recording_env(variant: str, worktree: Pat
     for call in runner.calls:
         assert call.env[RECORD_DIR_ENV] == str(record_dir)
         assert str(RECORDER_DIR) in _pythonpath_entries(call.env)
+        assert str(record_dir) in _pythonpath_entries(call.env)
 
 
 @pytest.mark.parametrize('variant', _VARIANTS)

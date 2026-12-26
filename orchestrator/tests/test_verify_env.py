@@ -14,7 +14,12 @@ import sys
 from pathlib import Path
 
 import pytest
-from shared.agent_pytest_recording import RECORD_DIR_ENV, RECORDER_DIR, with_agent_pytest_recording
+from shared.agent_pytest_recording import (
+    RECORD_DIR_ENV,
+    RECORDER_DIR,
+    with_agent_pytest_recording,
+    write_recorder_dist_info,
+)
 from shared.secret_env import is_secret_env_name
 
 from orchestrator import verify
@@ -110,6 +115,7 @@ class TestTargetSubprocessEnvScrub:
 
         assert RECORD_DIR_ENV not in env
         assert str(RECORDER_DIR) not in env.get("PYTHONPATH", "").split(os.pathsep)
+        assert "/tmp/agent-pytest/k" not in env.get("PYTHONPATH", "").split(os.pathsep)
         assert "/ambient/entry" in env["PYTHONPATH"].split(os.pathsep)
 
     def test_noop_when_no_virtual_env_active(self, monkeypatch):
@@ -356,6 +362,7 @@ class TestSecretEnvScrub:
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         record_dir = tmp_path / "record"
         record_dir.mkdir()
+        write_recorder_dist_info(record_dir)
         for name in ("PYTEST_CURRENT_TEST", "PYTEST_XDIST_WORKER", "PYTEST_ADDOPTS"):
             monkeypatch.delenv(name, raising=False)
         for name, value in with_agent_pytest_recording(os.environ, record_dir).items():

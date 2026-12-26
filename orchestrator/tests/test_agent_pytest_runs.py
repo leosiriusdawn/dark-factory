@@ -8,6 +8,7 @@ public readers.
 from __future__ import annotations
 
 import difflib
+import importlib.metadata
 import json
 import logging
 import os
@@ -93,6 +94,11 @@ def _non_passing(db: Path) -> list[NonPassingExecution]:
     rows = non_passing(db, since=_SINCE, until=datetime.now(UTC) + timedelta(days=1))
     assert rows is not None
     return rows
+
+
+def test_an_opened_record_dir_holds_the_recorder_distribution_and_no_records(record_dir: Path) -> None:
+    assert len(list(importlib.metadata.distributions(path=[str(record_dir)]))) == 1
+    assert list(record_dir.glob('*.jsonl')) == []
 
 
 @pytest.mark.large
