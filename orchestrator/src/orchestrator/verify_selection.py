@@ -3,16 +3,19 @@
 A record is leg-level: each module's test leg ran in full, ran narrowed to a
 listed set of files, was replayed from the verify cache, or did not run. Only a
 narrowed leg lists files, each with the reason it was kept, so every other
-file's selection follows from its leg. :func:`selection_of` is the one decoder
-of a file, and :func:`node_selection_of` of one test.
+file's selection follows from its leg. A selector that is not off also records
+what it would have selected, in the same leg shape. :func:`selection_of` is the
+one decoder of a file, and :func:`node_selection_of` of one test; both decode
+the real and the would-be legs through the same owning-leg rule.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from types import MappingProxyType
+from typing import Any, NamedTuple
 
 
 class SelectorMode(StrEnum):
@@ -43,10 +46,28 @@ class LegDisposition(StrEnum):
     NOT_RUN = 'not_run'
 
 
+class WouldFullReason(StrEnum):
+    """Why the selector would run a whole leg rather than narrow it."""
+
+    PLAN_FULL = 'plan_full'
+    BLANKET = 'blanket'
+    STALE = 'stale'
+    HISTORY_UNAVAILABLE = 'history_unavailable'
+    GRAPH_UNAVAILABLE = 'graph_unavailable'
+
+
 def _require(holds: bool, invariant: str, **values: object) -> None:
     if not holds:
         rendered = ', '.join(f'{name}={value!r}' for name, value in values.items())
         raise ValueError(f'{invariant}: {rendered}')
+
+
+def _require_one_leg_per_module(legs: Iterable[LegSelection], holder: str) -> None:
+    modules = [leg.module for leg in legs]
+    _require(
+        len(set(modules)) == len(modules), f'{holder} holds one leg per module',
+        repeated=sorted({module for module in modules if modules.count(module) > 1}),
+    )
 
 
 @dataclass(frozen=True)
@@ -119,21 +140,36 @@ class LegSelection:
 
 @dataclass(frozen=True)
 class SelectorContext:
-    """The selector that decided a verify's selection; would_skip is what a log-mode
-    selector would have skipped, and None exactly when the selector is off."""
+    """The selector that decided a verify's selection.
+
+    ``would_select`` is what the selector would have selected, as legs that ran
+    whole or narrowed, and is None exactly when the selector is off. Each
+    whole would-be leg names in ``full_reasons`` why it would not narrow.
+    """
 
     selector_version: str
     mode: SelectorMode
     graph_sha: str | None
     registry_sha: str | None
     wf_days: int | None
-    would_skip: frozenset[str] | None
+    would_select: tuple[LegSelection, ...] | None
+    full_reasons: Mapping[str, WouldFullReason] = field(hash=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, 'full_reasons', MappingProxyType(dict(self.full_reasons)))
         _require(
-            (self.would_skip is None) == (self.mode is SelectorMode.OFF),
-            'a selector records would_skip iff its mode is not off',
-            mode=str(self.mode), would_skip=None if self.would_skip is None else sorted(self.would_skip),
+            (self.would_select is None) == (self.mode is SelectorMode.OFF),
+            'a selector records would_select iff its mode is not off',
+            mode=str(self.mode), would_select=self.would_select,
+        )
+        legs = self.would_select or ()
+        unrun = [(leg.module, str(leg.disposition)) for leg in legs if leg.disposition not in _WOULD_BE_DISPOSITIONS]
+        _require(not unrun, 'every would-be leg is ran_full or ran_narrowed', legs=unrun)
+        _require_one_leg_per_module(legs, 'a would-be selection')
+        full_legs = sorted(leg.module for leg in legs if leg.disposition is LegDisposition.RAN_FULL)
+        _require(
+            sorted(self.full_reasons) == full_legs, 'full_reasons name exactly the ran_full would-be legs',
+            full_reasons=sorted(self.full_reasons), full_legs=full_legs,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -143,24 +179,31 @@ class SelectorContext:
             'graph_sha': self.graph_sha,
             'registry_sha': self.registry_sha,
             'wf_days': self.wf_days,
-            'would_skip': None if self.would_skip is None else sorted(self.would_skip),
+            'would_select': None if self.would_select is None else [leg.to_dict() for leg in self.would_select],
+            'full_reasons': {module: str(reason) for module, reason in sorted(self.full_reasons.items())},
         }
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> SelectorContext:
-        would_skip = d['would_skip']
+        """Decode a record, including a legacy one whose ``would_skip`` is null."""
+        legacy_would_skip = d.get('would_skip')
+        _require(legacy_would_skip is None, 'a legacy would_skip is null', would_skip=legacy_would_skip)
+        would_select = d.get('would_select')
         return cls(
             selector_version=d['selector_version'],
             mode=SelectorMode(d['mode']),
             graph_sha=d['graph_sha'],
             registry_sha=d['registry_sha'],
             wf_days=d['wf_days'],
-            would_skip=None if would_skip is None else frozenset(would_skip),
+            would_select=None if would_select is None else tuple(LegSelection.from_dict(leg) for leg in would_select),
+            full_reasons={module: WouldFullReason(reason) for module, reason in d.get('full_reasons', {}).items()},
         )
 
 
+_WOULD_BE_DISPOSITIONS = frozenset({LegDisposition.RAN_FULL, LegDisposition.RAN_NARROWED})
+
 #: Today's task-role selector: the plan's floor is the selection, with no history behind it.
-FLOOR_SELECTOR = SelectorContext('task-floor-v1', SelectorMode.OFF, None, None, None, None)
+FLOOR_SELECTOR = SelectorContext('task-floor-v1', SelectorMode.OFF, None, None, None, None, {})
 
 
 @dataclass(frozen=True)
@@ -169,11 +212,7 @@ class TaskSelectionRecord:
     legs: tuple[LegSelection, ...]
 
     def __post_init__(self) -> None:
-        modules = [leg.module for leg in self.legs]
-        _require(
-            len(set(modules)) == len(modules), 'a selection record holds one leg per module',
-            repeated=sorted({module for module in modules if modules.count(module) > 1}),
-        )
+        _require_one_leg_per_module(self.legs, 'a selection record')
 
     def to_dict(self) -> dict[str, Any]:
         return {'selector': self.selector.to_dict(), 'legs': [leg.to_dict() for leg in self.legs]}
@@ -188,8 +227,9 @@ class TaskSelectionRecord:
 
 @dataclass(frozen=True)
 class FileSelection:
-    """How one verify treated one test file; would_skip is None when the selector was off.
+    """How one verify treated one test file, and how its selector would have.
 
+    ``would_skip`` and ``would_reason`` are None when the selector was off.
     A partial file was selected, but only the tests its leg listed ran:
     whether any other test of it ran is :func:`node_selection_of`'s question.
     """
@@ -197,10 +237,15 @@ class FileSelection:
     selected: bool
     reason: SelectionReason | None
     would_skip: bool | None
+    would_reason: SelectionReason | None = None
     partial: bool = False
 
     def __post_init__(self) -> None:
         _require(self.selected or not self.partial, 'only a selected file is partial', reason=self.reason)
+        _require(
+            self.would_skip is not None or self.would_reason is None,
+            'only a file a selector decided has a would_reason', would_reason=self.would_reason,
+        )
 
 
 def selection_of(record: TaskSelectionRecord, path: str) -> FileSelection:
@@ -219,22 +264,43 @@ def node_selection_of(record: TaskSelectionRecord, node_id: str) -> FileSelectio
         return selection
     if any(node_id == ran or node_id.startswith((f'{ran}::', f'{ran}[')) for ran in listed.node_ids):
         return selection
-    return FileSelection(False, SelectionReason.NARROWED_OUT, selection.would_skip)
+    return replace(selection, selected=False, reason=SelectionReason.NARROWED_OUT, partial=False)
+
+
+class _LegDecode(NamedTuple):
+    selected: bool
+    reason: SelectionReason | None
+    listed: SelectedFile | None
 
 
 def _decoded(record: TaskSelectionRecord, path: str) -> tuple[FileSelection, SelectedFile | None]:
-    would_skip = None if record.selector.would_skip is None else path in record.selector.would_skip
-    leg = _owning_leg(record.legs, path)
+    real = _decode_in(record.legs, path, unlisted=SelectionReason.NARROWED_OUT)
+    would_select = record.selector.would_select
+    would = None if would_select is None else _decode_in(would_select, path, unlisted=SelectionReason.UNREACHABLE)
+    selection = FileSelection(
+        real.selected,
+        real.reason,
+        would_skip=None if would is None else not would.selected,
+        would_reason=None if would is None else would.reason,
+        partial=real.listed is not None and bool(real.listed.node_ids),
+    )
+    return selection, real.listed
+
+
+def _decode_in(legs: Iterable[LegSelection], path: str, unlisted: SelectionReason) -> _LegDecode:
+    """*path*'s selection under its owning leg among *legs*; a narrowed leg that
+    does not list it skipped it for the *unlisted* reason."""
+    leg = _owning_leg(legs, path)
     if leg is None or leg.disposition is LegDisposition.NOT_RUN:
-        return FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, would_skip), None
+        return _LegDecode(False, SelectionReason.POLICY_LEG_NOT_RUN, None)
     if leg.disposition is LegDisposition.CACHED:
-        return FileSelection(False, SelectionReason.CACHED, would_skip), None
+        return _LegDecode(False, SelectionReason.CACHED, None)
     if leg.disposition is LegDisposition.RAN_FULL:
-        return FileSelection(True, None, would_skip), None
+        return _LegDecode(True, None, None)
     listed = next((file for file in leg.files if file.path == path), None)
     if listed is None:
-        return FileSelection(False, SelectionReason.NARROWED_OUT, would_skip), None
-    return FileSelection(True, listed.reason, would_skip, partial=bool(listed.node_ids)), listed
+        return _LegDecode(False, unlisted, None)
+    return _LegDecode(True, listed.reason, listed)
 
 
 def _owning_leg(legs: Iterable[LegSelection], path: str) -> LegSelection | None:

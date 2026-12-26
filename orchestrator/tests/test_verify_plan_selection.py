@@ -53,6 +53,7 @@ from orchestrator.verify_selection import (
     SelectorContext,
     SelectorMode,
     TaskSelectionRecord,
+    WouldFullReason,
     selection_of,
 )
 
@@ -467,7 +468,10 @@ class TestTaskSelectionRecord:
         assert task_selection_record(None, None, FLOOR_SELECTOR) is None
 
     def test_the_selector_is_carried_unchanged(self):
-        selector = SelectorContext('task-hot-v1', SelectorMode.LOG, 'g', 'r', 14, frozenset({BYSTANDER}))
+        selector = SelectorContext(
+            'task-hot-v1', SelectorMode.LOG, 'g', 'r', 28,
+            (LegSelection('a', LegDisposition.RAN_FULL),), {'a': WouldFullReason.STALE},
+        )
 
         record = task_selection_record(SCENARIOS['test_only'].to_dict(), None, selector)
 
