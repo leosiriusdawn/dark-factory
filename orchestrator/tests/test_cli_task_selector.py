@@ -1,14 +1,17 @@
-"""``orchestrator task-selector index``: the reverse-import index built at one commit (task 8396)."""
+"""``orchestrator task-selector``: the reverse-import index built at one commit, and the resume after a demotion (task 8396)."""
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from click.testing import CliRunner
+from shared.project_layout import runs_db
 
 from orchestrator.cli import main
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.task_selector_governor import DemotionStore
 from orchestrator.task_selector_reach import index_dir, latest_index
 
 pytestmark = pytest.mark.medium
@@ -59,3 +62,44 @@ class TestIndex:
         assert result.exit_code != 0
         assert 'no-such-ref' in result.output
         assert not index_dir(project).exists()
+
+
+_RESUME_AFTER_DAYS = 3
+
+
+@pytest.fixture
+def demoted_project(tmp_path: Path) -> Path:
+    """A project whose config sets resume_after_days and whose runs.db can hold a demotion."""
+    root = tmp_path / 'demoted'
+    runs_db(root).parent.mkdir(parents=True)
+    (root / 'dark-factory-orchestrator.yaml').write_text(
+        f'project_root: {root}\n'
+        f'task_test_selector:\n  governor:\n    resume_after_days: {_RESUME_AFTER_DAYS}\n',
+    )
+    return root
+
+
+def _resume(project: Path):
+    return CliRunner().invoke(main, ['task-selector', 'resume', '--project-root', str(project)])
+
+
+class TestResume:
+    def test_an_old_demotion_is_cleared(self, demoted_project):
+        store = DemotionStore(runs_db(demoted_project))
+        store.demote('escapes', {}, datetime.now(UTC) - timedelta(days=_RESUME_AFTER_DAYS + 1))
+
+        result = _resume(demoted_project)
+
+        assert result.exit_code == 0, result.output
+        assert store.active() is None
+
+    def test_a_young_demotion_is_refused_naming_the_earliest_resume(self, demoted_project):
+        store = DemotionStore(runs_db(demoted_project))
+        demoted_at = datetime.now(UTC) - timedelta(days=1)
+        store.demote('escapes', {}, demoted_at)
+
+        result = _resume(demoted_project)
+
+        assert result.exit_code != 0
+        assert (demoted_at + timedelta(days=_RESUME_AFTER_DAYS)).isoformat() in result.output
+        assert store.active() is not None

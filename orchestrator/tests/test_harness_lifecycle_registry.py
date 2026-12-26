@@ -103,7 +103,8 @@ pytestmark = pytest.mark.medium
 # idle-workflow-reaper, registered unconditionally with its kill switch also
 # read per pass, follows it (task 5153). merge-test-schedule-fit, always
 # registered with its mode read per pass, follows it (task 12429), and
-# task-selector-index, registered the same way, follows that (task 8396).
+# task-selector-index, registered the same way, follows that, and
+# task-selector-governor, registered the same way, follows it (task 8396).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216).
@@ -139,6 +140,7 @@ _CANONICAL_ORDER = [
     'idle-workflow-reaper',
     'merge-test-schedule-fit',
     'task-selector-index',
+    'task-selector-governor',
     'known-red-tick',
     'known-red-search',
     'agent-cgroup-sweep',
