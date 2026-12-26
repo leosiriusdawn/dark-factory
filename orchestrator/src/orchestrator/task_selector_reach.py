@@ -58,6 +58,8 @@ INDEX_SERVICE_NAME = 'task-selector-index'
 INDEX_CHECK_INTERVAL_SECS = 300.0
 #: How long one build subprocess may run before it is killed (a cold build measured 279.5 s at load ~90).
 INDEX_BUILD_TIMEOUT_SECS = 1800.0
+#: How far below the harness the index build runs: it parses the whole tree, so it yields to verifies and agents.
+INDEX_NICENESS = 10
 _INDEX_DIR_NAME = 'task_selector_index'
 _INDEX_SUFFIX = '.json'
 _STDERR_TAIL_CHARS = 2000
@@ -171,9 +173,9 @@ def main_head_of(project_root: Path, main_ref: str) -> str | None:
 
 
 def index_command(project_root: Path, commit: str) -> list[str]:
-    """The argv building the index of *commit* for *project_root*, run by this interpreter."""
+    """The argv building the index of *commit* for *project_root*, run niced by this interpreter."""
     return [
-        sys.executable, '-m', 'orchestrator.cli', 'task-selector', 'index',
+        'nice', '-n', str(INDEX_NICENESS), sys.executable, '-m', 'orchestrator.cli', 'task-selector', 'index',
         '--project-root', str(project_root), '--commit', commit,
     ]
 
