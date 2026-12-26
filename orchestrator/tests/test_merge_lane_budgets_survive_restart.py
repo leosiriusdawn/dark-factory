@@ -343,7 +343,7 @@ class TestDocsLandingRetriesSurviveARestart:
             exhausted = await run_two.outcome(recovered[0])
         second_calls = git_ops.calls
 
-        git_ops.next_process(Advance.LOSE, then=Advance.REAL)
+        git_ops.next_process(Advance.LOSE, Advance.LOSE, then=Advance.REAL)
         third, third_queue, left_over = await scene.restarted(run_id='third')
         third.MAX_CAS_RETRIES = 2
         control = await branch_merge_request(git_ops, scene.config, 'control', filename='control.md')
@@ -360,7 +360,7 @@ class TestDocsLandingRetriesSurviveARestart:
         assert left_over == []
         assert control.lane == 'docs'
         assert landed.status == 'done'
-        assert git_ops.calls == 2
+        assert git_ops.calls == 3
 
 
 T0 = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
