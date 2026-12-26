@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 
 from orchestrator.verify_cache.units import documents as docs
 
@@ -54,4 +55,18 @@ def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetim
         input_env={'RUSTFLAGS': None},
         facts={'rustc': '1.92.0', 'packages': 'workspace'},
         built_at=built_at,
+    )
+
+
+def session(
+    *, retry: bool = False, classes: Mapping[docs.TestUnitClass, docs.ClassState] | None = None,
+    recordings: str = 'recordings.json',
+) -> docs.Session:
+    """A session of the task role with no pins and no flake debt, every class in *classes* (default: rust in log)."""
+    return docs.Session(
+        role='task', retry=retry, warm_base=False,
+        classes=classes if classes is not None else {docs.TestUnitClass.RUST: docs.ClassState.LOG},
+        pinned_units=frozenset(), pinned_programs=frozenset(), flake_debt=docs.FlakeDebt(True, frozenset()),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        recordings=recordings,
     )
