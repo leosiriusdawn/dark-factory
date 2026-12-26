@@ -3970,6 +3970,10 @@ class _WorkerDocsLandingPorts:
     def halted(self) -> bool:
         return self._worker._new_work_halted()
 
+    def retry_spent(self, req: MergeRequest, total: int) -> None:
+        """The same per-request LANDING_RETRY count the CAS loop keeps, under one MAX_CAS_RETRIES budget."""
+        self._worker._landing_retries_spent[req.request_id] = total
+
 
 class MergeMetrics:
     """Pure in-memory accumulator for ι=1894 operator metrics.
@@ -11544,7 +11548,11 @@ class SpeculativeMergeWorker:
             return
         result = await land_docs_request(
             _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
+            retries_already_spent=self._landing_retries_spent.get(req.request_id, 0),
         )
+        # One landing call's lifetime: a stop or a kill mid-landing raises past
+        # this pop and leaves the count for the next process (task 11061).
+        self._landing_retries_spent.pop(req.request_id, None)
         if isinstance(result, DocsReturned):
             self._return_docs_request(req, result.miss)
         elif isinstance(result, DocsHeld):
