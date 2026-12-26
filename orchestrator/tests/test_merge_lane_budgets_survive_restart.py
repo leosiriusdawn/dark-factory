@@ -26,7 +26,9 @@ from _merge_lane_fakes import (
     branch_merge_request,
     fails,
     killed,
+    lane_entry,
     lane_scene_config,
+    lane_state,
     running_lane,
     stopped,
     times_out,
@@ -38,11 +40,12 @@ from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.cas_loop import cas_exhausted_reason
 from orchestrator.merge_lane.durable_state import BudgetKind, LaneDurableState
-from orchestrator.merge_lane.halt import HaltState
+from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.types import MergeBounceRegistry, MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import ABANDONED_REASON_PREFIX
+from orchestrator.merge_pool_config import MergePoolConfig
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -289,3 +292,75 @@ class TestRecentVerifyWindowSurvivesARestart:
             [True, False], 0.5,
         )
         assert (_recent_verify(third)['outcomes'], _recent_verify(third)['fail_rate']) == ([], None)
+
+
+def _waits_in_its_buffer(lane: MergeLane, queue: asyncio.Queue[Any], request: MergeRequest) -> bool:
+    return queue.empty() and lane_state(lane, request.request_id) == 'queued'
+
+
+class TestOperatorHaltSurvivesARestart:
+    @pytest.mark.parametrize('end', PROCESS_ENDS)
+    async def test_the_halt_holds_until_it_is_lifted(self, tmp_path: Path, end: ProcessEnd) -> None:
+        scene = _scene(tmp_path)
+        first = scene.lane(asyncio.Queue(), run_id='first')
+        run = asyncio.create_task(first.run())
+        try:
+            first.operator_halt('maintenance window', holder=OPERATOR_TOOL_HOLDER)
+            since_ts = first.snapshot()['operator_halt']['since_ts']
+        finally:
+            await end(first, run)
+
+        verifier = FakeVerifier()
+        second, queue, _ = await scene.restarted(run_id='second', verifier=verifier)
+        kept = second.snapshot()
+        request = await branch_merge_request(scene.git_ops, scene.config, 'held', filename='held.txt')
+        async with running_lane(second) as running:
+            queue.put_nowait(request)
+            await running.until(
+                lambda: _waits_in_its_buffer(second, queue, request),
+                label='the request waits behind the kept halt', unresolved=[request],
+            )
+            verified_while_halted = list(verifier.verified)
+            second.unhalt_wip('operator lifted')
+            outcome = await running.outcome(request)
+
+        third, _, _ = await scene.restarted(run_id='third')
+
+        assert kept['lane_halt_kind'] == 'operator'
+        assert kept['operator_halt'] == {
+            'reason': 'maintenance window', 'holder': OPERATOR_TOOL_HOLDER, 'since_ts': since_ts,
+        }
+        assert kept['halt_owner_esc_id'] is None
+        assert verified_while_halted == []
+        assert outcome.status == 'done'
+        assert third.snapshot()['lane_halt_kind'] is None
+        assert third.is_operator_halted is False
+
+
+class TestBounceCountIsShownAfterARestart:
+    async def test_a_waiting_request_shows_the_bounces_it_already_spent(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _scene(tmp_path)
+        bounced = await branch_merge_request(scene.git_ops, scene.config, 'bounced', filename='b.txt')
+        fresh = await branch_merge_request(scene.git_ops, scene.config, 'fresh', filename='f.txt')
+        earlier = LaneDurableState.for_project(scene.git_ops.project_root)
+        earlier.counters(BudgetKind.CONFLICT_BOUNCE)[bounced.branch.bare_id] = 2
+
+        lane, queue, _ = await scene.restarted(
+            run_id='second', merge_pool=MergePoolConfig(bounce_cap=3),
+        )
+        lane.operator_halt('hold the buffer', holder=OPERATOR_TOOL_HOLDER)
+        async with running_lane(lane) as run:
+            queue.put_nowait(bounced)
+            queue.put_nowait(fresh)
+            await run.until(
+                lambda: all(_waits_in_its_buffer(lane, queue, r) for r in (bounced, fresh)),
+                label='both requests wait in the buffer', unresolved=[bounced, fresh],
+            )
+            shown = {
+                r.task_id: (lane_entry(lane, r.request_id) or {}).get('bounces')
+                for r in (bounced, fresh)
+            }
+
+        assert shown == {'bounced': 2, 'fresh': 0}
