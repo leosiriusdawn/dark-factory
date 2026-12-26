@@ -6,8 +6,10 @@ Rationale: ``plans/merge-lane-policy-prd.md`` D10.
 from __future__ import annotations
 
 import dataclasses
+import typing
 from collections.abc import Collection
 from enum import StrEnum
+from typing import Literal, TypeAlias
 
 
 class RunnerReason(StrEnum):
@@ -115,6 +117,30 @@ class ChainMembers:
         }
 
 
+ChainTruncationReason: TypeAlias = Literal[
+    'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
+    'merge_error', 'lane_base_mismatch',
+]
+CHAIN_TRUNCATION_REASONS: frozenset[str] = frozenset(typing.get_args(ChainTruncationReason))
+CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(
+    {'merge_error', 'lane_base_mismatch'},
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ChainTruncation:
+    """Where a chain build stopped short of the links it was handed, and why."""
+
+    reason: ChainTruncationReason
+    at_task_id: str
+
+    def event_fields(self) -> dict[str, str]:
+        return {'chain_truncated_reason': self.reason, 'chain_truncated_at': self.at_task_id}
+
+
+_NO_TRUNCATION_FIELDS: dict[str, None] = {'chain_truncated_reason': None, 'chain_truncated_at': None}
+
+
 @dataclasses.dataclass(frozen=True)
 class MergeVerifyDispatchFacts:
     """The allocation decision and base a single verify dispatch ran under,
@@ -124,6 +150,8 @@ class MergeVerifyDispatchFacts:
     The two ``chain_*`` member keys are written only when *members* is known.
     ``chain_depth_reason`` and ``anchor_reason`` are always written, null when
     the dispatch never consulted the deep policy or the base policy.
+    ``chain_truncated_reason`` and ``chain_truncated_at`` are always written,
+    null unless the verify ran on a built chain that stopped short.
     """
 
     runner_reason: RunnerReason | None = None
@@ -131,6 +159,7 @@ class MergeVerifyDispatchFacts:
     members: ChainMembers | None = None
     chain_depth_reason: ChainDepthReason | None = None
     anchor_reason: RemergeReason | None = None
+    truncation: ChainTruncation | None = None
 
     def event_fields(self) -> dict[str, object]:
         return {
@@ -140,6 +169,7 @@ class MergeVerifyDispatchFacts:
                 None if self.chain_depth_reason is None else self.chain_depth_reason.wire()
             ),
             'anchor_reason': _wire(self.anchor_reason),
+            **(_NO_TRUNCATION_FIELDS if self.truncation is None else self.truncation.event_fields()),
             **_member_fields(self.members),
         }
 
@@ -151,6 +181,9 @@ class MergeVerifyDispatchFacts:
 
     def with_anchor_reason(self, reason: RemergeReason | None) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, anchor_reason=reason)
+
+    def truncated_by(self, truncation: ChainTruncation | None) -> MergeVerifyDispatchFacts:
+        return dataclasses.replace(self, truncation=truncation)
 
     def as_retry(self) -> MergeVerifyDispatchFacts:
         return dataclasses.replace(self, runner_reason=RunnerReason.RETRY_HELD_HOST)

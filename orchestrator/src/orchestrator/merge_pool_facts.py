@@ -3,7 +3,8 @@
 Each is an additive key on an existing event: who was queued at which tier
 (``merge_queued``), what was waiting at each pick and which of those pairs the
 suffix conflict graph held as conflicting (``merge_dequeued``), and which
-requests one verify covered (``merge_verify``). Each request at a pick also
+requests one verify covered and where its chain build stopped short
+(``merge_verify``). Each request at a pick also
 carries its standing in the pool (``rank``, ``age_secs`` and, when promotion
 moved it, ``base_rank``), from the ranker the pick itself used (task 9935).
 The graph may predate the pick,
@@ -20,7 +21,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts
+from orchestrator.merge_verify_facts import ChainMembers, ChainTruncation, MergeVerifyDispatchFacts
 from orchestrator.task_priority import (
     TaskPriority,
     TaskPriorityLookup,
@@ -189,13 +190,16 @@ def _pairs_within(edges: frozenset[frozenset[str]], members: frozenset[str]) -> 
     return sorted(sorted(pair) for pair in edges if pair <= members)
 
 
-def with_chain_members(
+def with_chain_as_built(
     facts: MergeVerifyDispatchFacts | None, req: MergeRequest, chain: ChainResult | None,
 ) -> MergeVerifyDispatchFacts:
-    """*facts* also naming the requests a verify of *req* covers, as built.
+    """*facts* also recording what the chain a verify of *req* runs on built.
 
-    *req* alone when nothing chained; *req* then each link when *chain* did.
-    Left without members when the chain's links cannot be named, and never raises.
+    Its members: *req* alone when nothing chained; *req* then each link when
+    *chain* did. Its truncation: where *chain* stopped short of the links it
+    was handed, and why; none when it did not. Both are read off the one
+    *chain*. Left without members when the chain's links cannot be named,
+    and never raises.
     """
     base = facts if facts is not None else MergeVerifyDispatchFacts()
     try:
@@ -203,7 +207,14 @@ def with_chain_members(
     except Exception:
         logger.warning('merge pool facts: no chain members for %s', req.request_id, exc_info=True)
         return base
-    return base if members is None else base.covering(members)
+    covered = base if members is None else base.covering(members)
+    return covered.truncated_by(_chain_truncation(chain))
+
+
+def _chain_truncation(chain: ChainResult | None) -> ChainTruncation | None:
+    if chain is None or chain.truncated_reason is None or chain.truncated_at is None:
+        return None
+    return ChainTruncation(chain.truncated_reason, chain.truncated_at)
 
 
 def _chain_members(req: MergeRequest, chain: ChainResult | None) -> ChainMembers | None:

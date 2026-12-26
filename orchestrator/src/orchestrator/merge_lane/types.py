@@ -64,7 +64,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     VouchingVerdict,
     finalized_fields,
 )
-from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
+from orchestrator.merge_verify_facts import ChainDepthReason, ChainTruncationReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
@@ -1596,15 +1596,6 @@ class Decided:
 
     outcome: MergeOutcome
     merge_result: MergeResult | None = None
-
-
-ChainTruncationReason: TypeAlias = Literal[
-    'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
-    'merge_error', 'lane_base_mismatch',
-]
-CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(
-    {'merge_error', 'lane_base_mismatch'},
-)
 
 
 @dataclass

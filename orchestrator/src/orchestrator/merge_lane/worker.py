@@ -289,13 +289,11 @@ from orchestrator.merge_lane.tip_relation import (
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
-    CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
     AnchorPending,
     CapPermit,
     ChainPlan,
     ChainResult,
-    ChainTruncationReason,
     Decided,
     DecidedItem,
     DeepPlacement,
@@ -374,8 +372,10 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_verify_facts import (
+    CHAIN_FAULT_REASONS,
     BaseRelation,
     ChainDepthReason,
+    ChainTruncationReason,
     classify_base_relation,
 )
 from orchestrator.narrow_gate_class import GateMiss

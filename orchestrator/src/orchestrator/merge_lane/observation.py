@@ -12,7 +12,6 @@ its one reader.
 
 from __future__ import annotations
 
-import typing
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -39,10 +38,10 @@ from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.types import (
     ChainPlan,
     ChainResult,
-    ChainTruncationReason,
     MergeOutcome,
 )
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
+from orchestrator.merge_verify_facts import CHAIN_TRUNCATION_REASONS, ChainTruncationReason
 from orchestrator.verify import VerifyResult, failing_ids_not_passed_over
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
@@ -217,9 +216,6 @@ class ChainBuildViolation(ValueError):
     """A chain build that merged none, or more than were reserved; the message names the counts."""
 
 
-_TRUNCATION_REASONS: frozenset[str] = frozenset(typing.get_args(ChainTruncationReason))
-
-
 @dataclass(frozen=True)
 class ChainBuild:
     """How many requests a dispatch reserved for its batch, how many its build merged, and why it stopped short.
@@ -261,7 +257,7 @@ class ChainBuild:
         """The build ``to_wire`` wrote, read at *at*; ``MergeEvidenceDecodeError`` names a bad field."""
         row = wire.mapping(data, at)
         reason = wire.field(row, at, 'truncated_reason', str, optional=True)
-        if reason is not None and reason not in _TRUNCATION_REASONS:
+        if reason is not None and reason not in CHAIN_TRUNCATION_REASONS:
             raise MergeEvidenceDecodeError(wire.path(at, 'truncated_reason'), reason, 'not a chain truncation reason')
         reserved, built = wire.field(row, at, 'reserved', int), wire.field(row, at, 'built', int)
         try:

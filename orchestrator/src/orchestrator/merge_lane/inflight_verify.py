@@ -73,7 +73,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
-from orchestrator.merge_pool_facts import with_chain_members
+from orchestrator.merge_pool_facts import with_chain_as_built
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, ScheduleTree
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
@@ -289,7 +289,7 @@ class InflightVerifyRun:
         self._lease = call.lease
         self._chain = call.chain
         self._slot = call.entry_slot
-        self._dispatch_facts = with_chain_members(call.dispatch_facts, self._req, call.chain)
+        self._dispatch_facts = with_chain_as_built(call.dispatch_facts, self._req, call.chain)
         self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._final_result: VerifyResult | None = None
@@ -400,7 +400,7 @@ class InflightVerifyRun:
                 self._item, planned.plan,
             )
             planned.publish(self._chain)
-        self._dispatch_facts = with_chain_members(self._call.dispatch_facts, self._req, self._chain)
+        self._dispatch_facts = with_chain_as_built(self._call.dispatch_facts, self._req, self._chain)
         self._apply_target(self._resolve_target())
 
     async def _swap_to_warm_lane(self) -> None:
