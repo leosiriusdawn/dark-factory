@@ -33,9 +33,10 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_moot import MootClass, moot_class
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
 from orchestrator.task_write import MetadataWriteFailed
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
 pytestmark = pytest.mark.medium
 
@@ -313,8 +314,11 @@ class TestAnAdoptedRecoveredPlanReconcilesItsScope:
         run = _RecoveredPlanRun(tmp_path, monkeypatch, held=_FALLBACK_LOCK)
         run.scheduler.blast_radius_result = BlastRadiusResult(applied=False)
 
-        outcome = await run.run()
+        report = await run.workflow.run()
 
-        assert outcome == WorkflowOutcome.REQUEUED
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.reason == 'plan_blast_radius_lock_conflict'
+        assert report.phase == WorkflowState.PLAN
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert run.stub.implementer_scopes == []
         assert 'pending' in run.scheduler.statuses[_RUN_TASK_ID]
