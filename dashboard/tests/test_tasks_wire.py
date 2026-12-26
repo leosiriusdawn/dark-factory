@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 from _task_units import measured_unit
+from _tasks_wire_node import expand_tasks_snapshot
 
-from dashboard.data.active_tasks import IN_PROCESS_ROW_FIELDS
+from dashboard.data.active_tasks import IN_PROCESS_ROW_FIELDS, shape_terminal_rows, wire_rows
 from dashboard.data.task_snapshot import (
     SnapshotFailure,
     TaskSnapshot,
@@ -250,3 +251,65 @@ class TestPreservation:
             assert served_datum[key] == wire_datum[key]
         for served, row in zip(_served_rows(entry), rows, strict=True):
             assert (served['id'], served['title'], served['deps']) == (row['id'], row['title'], row['deps'])
+
+
+class TestRoundTrip:
+    """The lossless property: the client's inverse restores exactly what was omitted."""
+
+    @staticmethod
+    def _units() -> dict[str, TaskSnapshot]:
+        terminal = shape_terminal_rows(
+            'gamma',
+            [{'id': 4, 'title': 'finished', 'status': 'done', 'updated_at': '2026-01-01T00:00:00+00:00'}],
+            now=_NOW,
+        )
+        return {
+            'alpha': measured_unit(
+                [
+                    _row(1),
+                    _busy_row(),
+                    _row(2, status='deferred', deferral={'kind': 'held_by_session', 'holder': 'sess-1'}),
+                    _row(3, status='deferred', deferral=None),
+                    _row(8, loops=False, stranded=0),
+                ],
+                as_of=_NOW,
+            ),
+            'beta': measured_unit(
+                [_row(1, project='beta', runtime_offline=True, runtime_status='not_configured',
+                      loops=None, attempts=None, started=None)],
+                as_of=_NOW,
+            ),
+            'gamma': measured_unit(terminal, as_of=_NOW),
+            'delta': unmeasured_snapshot('delta', now=_NOW, reason='test', failure=SnapshotFailure.BUDGET),
+            'epsilon': withhold_rows(measured_unit([_row(1, project='epsilon')], as_of=_NOW)),
+        }
+
+    @pytest.mark.large
+    def test_the_expanded_snapshot_is_the_served_rows_in_full(self):
+        units = self._units()
+        compact = {label: snapshot_entry(label, unit) for label, unit in units.items()}
+
+        expected = {}
+        for label, unit in units.items():
+            wire = unit.to_wire()
+            if unit.rows.value is not None:
+                rows = wire['rows']
+                assert isinstance(rows, dict)
+                wire['rows'] = {**rows, 'value': wire_rows(unit.rows.value)}
+            expected[label] = wire
+
+        assert expand_tasks_snapshot(compact) == expected
+
+    @pytest.mark.large
+    def test_deferral_s_absence_and_presence_both_survive(self):
+        units = self._units()
+        compact = {label: snapshot_entry(label, unit) for label, unit in units.items()}
+
+        alpha = expand_tasks_snapshot(compact)['alpha']['rows']['value']
+        assert [('deferral' in row, row.get('deferral')) for row in alpha] == [
+            (False, None),
+            (False, None),
+            (True, {'kind': 'held_by_session', 'holder': 'sess-1'}),
+            (True, None),
+            (False, None),
+        ]
