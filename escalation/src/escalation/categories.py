@@ -40,6 +40,9 @@ class EscalationCategory(StrEnum):
     CURATOR_SCHEMA_TOOL_DENIED = 'curator_schema_tool_denied'
     CURATOR_ZERO_OUTPUT_HANG = 'curator_zero_output_hang'
     CURATOR_ZOT_DUPLICATE = 'curator_zot_duplicate'
+    # The deferral sweep (task 6526): orchestrator/src/orchestrator/deferral_notices.py files each.
+    DEFERRAL_FLIP_STUCK = 'deferral_flip_stuck'
+    DEFERRAL_HOLDER_LOST = 'deferral_holder_lost'
     DELIVERED_CHECK_FLIPPED = 'delivered_check_flipped'
     DEPENDENCY_CAPABILITY = 'dependency_capability'
     DEPENDENCY_DISCOVERED = 'dependency_discovered'

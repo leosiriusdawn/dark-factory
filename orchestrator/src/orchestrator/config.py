@@ -35,6 +35,7 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from shared import task_deferral
 from shared.billing_mode import BillingMode, bills_api_key
 from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
@@ -6075,6 +6076,18 @@ class OrchestratorConfig(BaseSettings):
     # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
+
+    # The deferral sweep (orchestrator/src/orchestrator/deferral_sweep.py).
+    # Restart-only: read once at registration. The interval bound keeps an
+    # expiry from going overdue between passes (plans/deferral-flip-condition-prd.md
+    # decision 7).
+    deferral_sweep_enabled: bool = Field(default=True)
+    deferral_sweep_interval_secs: float = Field(
+        default=task_deferral.DEFAULT_SWEEP_INTERVAL_SECS,
+        gt=0,
+        le=task_deferral.LAPSE_OVERDUE_AFTER_SECS / 2,
+    )
+    deferral_flip_failure_streak: int = Field(default=5, ge=1)
 
     # Periodic full-suite + lint + typecheck sweep of the current main tip in
     # a throwaway detached worktree, completely off the merge hot-path so

@@ -83,6 +83,7 @@ from orchestrator.flake_ledger import (
     DueSummary,
     FlakeCallSite,
     FlakeLedgerTaskClient,
+    deferred_owner_is_held,
     delete_due_item,
     due_item_context,
     fix_contained,
@@ -646,10 +647,23 @@ async def _delete(db_path: Path, item: DueRow) -> DueFailure | None:
 
 
 _FAILURE_BY_LIVENESS: Final = {
-    OwnerLiveness.DEFERRED: DueFailure.OWNER_DEFERRED,
     OwnerLiveness.DONE: DueFailure.OWNER_DONE,
     OwnerLiveness.CLOSED: DueFailure.OWNER_CLOSED,
 }
+
+
+async def _settle_deferred_owner(
+    db_path: Path, item: DueRow, client: _WatchedTaskClient, owner: str,
+) -> DueFailure | None:
+    """A ``deferred`` *owner* settles *item* when its deferral holds it, the ledger's own
+    held verdict (D-13).  A half-filed owner stays due, and so does one that cannot be
+    read: the next attempt reads it again."""
+    task, error = await client.get_task(owner)
+    if error is not None or client.failed:
+        return DueFailure.TASK_CLIENT_FAILED
+    if task is None or not deferred_owner_is_held(task):
+        return DueFailure.OWNER_DEFERRED
+    return await _delete(db_path, item)
 
 
 async def _settle(
@@ -713,7 +727,10 @@ async def _settle(
     statuses, error = await client.get_statuses([owner])
     if error is not None or client.failed:
         return DueFailure.TASK_CLIENT_FAILED
-    failure = _FAILURE_BY_LIVENESS.get(owner_liveness(statuses.get(owner)))
+    liveness = owner_liveness(statuses.get(owner))
+    if liveness is OwnerLiveness.DEFERRED:
+        return await _settle_deferred_owner(db_path, item, client, owner)
+    failure = _FAILURE_BY_LIVENESS.get(liveness)
     return failure if failure is not None else await _delete(db_path, item)
 
 

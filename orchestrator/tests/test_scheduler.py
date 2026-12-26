@@ -25,8 +25,10 @@ from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
+from shared.task_deferral import DeferralInvalidReason, DeferralRefusalCode
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
+from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
@@ -40,6 +42,7 @@ from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
+from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY
 from orchestrator.module_charter import derive_modules
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
@@ -47,9 +50,11 @@ from orchestrator.pause_policy import (
 )
 from orchestrator.scheduler import (
     BlastRadiusResult,
+    DeferralRejection,
     ExternalResolverError,
     Scheduler,
     SchedulerCallbacks,
+    SetTaskStatusRejected,
     TickContext,
     files_to_modules,
     normalize_lock,
@@ -12656,3 +12661,183 @@ class TestExternalDepEscalationSurvivesTransientAbsence:
         assert call.args[0] == '10'
         assert 'EXTERNAL_DEP_RESOLVER_DEGRADED' in call.kwargs['summary']
         assert call.kwargs['category'] == 'infra_issue'
+
+
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+class TestSetTaskStatusDeferral:
+    """A deferral refusal maps to DeferralRejection; the sweep's arguments reach the wire; success returns the payload.
+
+    A real Scheduler talks to a scripted StubMcpServer, so every call crosses
+    the real MCP client stack.
+    """
+
+    _TRANSIENT = {'error': 'TimeoutError()', 'error_type': 'TimeoutError'}
+
+    @staticmethod
+    def _refusal(code: DeferralRefusalCode, **fields: object) -> dict:
+        return {'success': False, 'error': code.value, 'task_id': '42', **fields}
+
+    @staticmethod
+    def _scheduler(tmp_path, server: StubMcpServer, **kwargs) -> Scheduler:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.fused_memory.url = server.url
+        scheduler = Scheduler(config, **kwargs)
+        scheduler.finish_startup()
+        return scheduler
+
+    _REFUSALS = {
+        DeferralRefusalCode.REQUIRED: {'from_status': 'pending', 'accepted_kinds': ['carried_by']},
+        DeferralRefusalCode.INVALID: {
+            'reason_code': DeferralInvalidReason.HOLDER_NOT_LIVE.value,
+            'field': 'holder_pid',
+            'value': 4242,
+        },
+        DeferralRefusalCode.CHANGED: {
+            'current_status': 'deferred',
+            'current_stamped_at': '2026-11-02T00:00:00+00:00',
+            'expected_stamped_at': '2026-11-01T00:00:00+00:00',
+        },
+        DeferralRefusalCode.WRITE_AUTHORITY: {},
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('code', list(DeferralRefusalCode), ids=lambda c: c.value)
+    async def test_a_deferral_refusal_raises_deferral_rejection_without_retry(self, tmp_path, code):
+        payload = self._refusal(code, **self._REFUSALS[code])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+            calls = server.tool_call_arguments('set_task_status')
+
+        rejection = raised.value
+        assert isinstance(rejection, SetTaskStatusRejected)
+        assert rejection.refusal is code
+        assert rejection.error_code == code.value
+        expected_reason = (
+            DeferralInvalidReason.HOLDER_NOT_LIVE if code is DeferralRefusalCode.INVALID else None
+        )
+        assert rejection.reason_code is expected_reason
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_changed_refusal_carries_the_current_status(self, tmp_path):
+        payload = self._refusal(DeferralRefusalCode.CHANGED, **self._REFUSALS[DeferralRefusalCode.CHANGED])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert raised.value.old_status == 'deferred'
+        assert raised.value.target_status == 'pending'
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_reason_code_maps_to_none_and_raw_keeps_it(self, tmp_path):
+        payload = self._refusal(
+            DeferralRefusalCode.INVALID, reason_code='a_reason_from_the_future', field='kind', value='x',
+        )
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert raised.value.refusal is DeferralRefusalCode.INVALID
+        assert raised.value.reason_code is None
+        assert 'a_reason_from_the_future' in raised.value.raw
+
+    _SWEEP_ARGUMENTS = {
+        'agent_id': 'orchestrator-deferral-sweep',
+        'client_op_id': 'deferral-flip:p:42:t',
+        'expected_stamped_at': '2026-11-01T00:00:00+00:00',
+    }
+
+    @pytest.mark.asyncio
+    async def test_the_sweeps_arguments_reach_the_wire(self, tmp_path):
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
+            finally:
+                await scheduler.aclose()
+            [sent] = server.tool_call_arguments('set_task_status')
+
+        assert {key: sent.get(key) for key in self._SWEEP_ARGUMENTS} == self._SWEEP_ARGUMENTS
+
+    @pytest.mark.asyncio
+    async def test_a_transient_retry_resends_the_same_key_and_identity(self, tmp_path, monkeypatch):
+        monkeypatch.setattr('orchestrator.scheduler.fm_retry_backoffs', lambda *a, **kw: [0.0, 0.0])
+        replies = iter([self._TRANSIENT, {'success': True}])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: next(replies)) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
+            finally:
+                await scheduler.aclose()
+            attempts = server.tool_call_arguments('set_task_status')
+
+        assert len(attempts) == 2
+        assert {(a['agent_id'], a['client_op_id']) for a in attempts} == {
+            ('orchestrator-deferral-sweep', 'deferral-flip:p:42:t'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_omitted_arguments_keep_the_orchestrator_identity_and_a_minted_key(self, tmp_path):
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+            [sent] = server.tool_call_arguments('set_task_status')
+
+        assert sent['agent_id'] == ORCHESTRATOR_MCP_IDENTITY
+        assert sent['client_op_id']
+        assert 'expected_stamped_at' not in sent
+
+    @pytest.mark.asyncio
+    async def test_success_returns_the_parsed_payload(self, tmp_path):
+        cleared = {'kind': 'until_condition', 'stamped_at': '2026-11-01T00:00:00+00:00'}
+        reply = {'success': True, 'deferral_cleared': cleared}
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: reply) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                result = await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert isinstance(result, dict)
+        assert result['deferral_cleared'] == cleared
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_blocked_write_returns_none(self, tmp_path):
+        callbacks = SchedulerCallbacks(suppress_blocked_write=lambda task_id: True)
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server, callbacks=callbacks)
+            try:
+                result = await scheduler.set_task_status('42', TaskStatus.BLOCKED)
+            finally:
+                await scheduler.aclose()
+            calls = server.tool_call_arguments('set_task_status')
+
+        assert result is None
+        assert calls == ()

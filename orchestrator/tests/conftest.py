@@ -1383,6 +1383,11 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # an additional asyncio.Task to manage.
     config.stranded_reconcile_enabled = False
     config.stranded_reconcile_interval_secs = 900.0
+    # Deferral sweep (task 6526): disabled like the stranded reconcile, with the
+    # package defaults so a test that re-enables it gets real numbers.
+    config.deferral_sweep_enabled = False
+    config.deferral_sweep_interval_secs = 60.0
+    config.deferral_flip_failure_streak = 5
     # No-landings circuit-breaker (task 1918/θ-1893). Disabled by default, like
     # the other background sweep loops above, so its asyncio.Task doesn't spin
     # up under fixtures that don't expect it — and so its `while True` loop

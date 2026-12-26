@@ -79,6 +79,7 @@ from shared.status_paging import (
     walk_status_pages,
 )
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
+from shared.task_deferral import DeferralInvalidReason, DeferralRefusalCode
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import MetadataMode, coerce_task_metadata
@@ -571,6 +572,47 @@ class CancelChildrenRejection(SetTaskStatusRejected):
         )
 
 
+class DeferralRejection(SetTaskStatusRejected):
+    """The deferral gate refused the write (plans/deferral-flip-condition-prd.md §5.3).
+
+    refusal is the wire code; reason_code is a deferral_invalid refusal's reason, None
+    for the other codes and for a reason this client does not know (raw keeps it).
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        refusal: DeferralRefusalCode,
+        reason_code: DeferralInvalidReason | None,
+        raw: str,
+        *,
+        old_status: str | None = None,
+        target_status: str | None = None,
+    ):
+        self.refusal = refusal
+        self.reason_code = reason_code
+        super().__init__(
+            task_id=task_id, error_code=refusal.value, raw=raw,
+            old_status=old_status, target_status=target_status,
+        )
+
+
+def _deferral_rejection(
+    rejection: ToolRejection, refusal: DeferralRefusalCode, *, task_id: str, status: str,
+) -> DeferralRejection:
+    payload = rejection.payload
+    reason = payload.get('reason_code')
+    current = payload.get('current_status') or payload.get('from_status')
+    return DeferralRejection(
+        task_id,
+        refusal,
+        DeferralInvalidReason(reason) if reason in DeferralInvalidReason else None,
+        rejection.describe() + f' payload={dict(payload)!r}',
+        old_status=str(current) if current else None,
+        target_status=status,
+    )
+
+
 def _status_write_refusal(
     rejection: ToolRejection, *, task_id: str, status: str,
 ) -> SetTaskStatusRejected:
@@ -605,6 +647,10 @@ def _status_write_refusal(
         return CancelChildrenRejection(
             task_id, CancelChildrenRefusalCode(code), payload, raw, target_status=status,
         )
+    if code is not None and code in DeferralRefusalCode:
+        return _deferral_rejection(
+            rejection, DeferralRefusalCode(code), task_id=task_id, status=status,
+        )
     return SetTaskStatusRejected(
         task_id=task_id,
         error_code=code or 'unknown',
@@ -612,6 +658,14 @@ def _status_write_refusal(
         old_status=from_status,
         target_status=status,
     )
+
+
+def _landed_payload(response: Any) -> dict:
+    """A landed set_task_status write's payload; {} when the reply carries none."""
+    payload, payload_err = parse_tool_result(response, None, dict)
+    if payload_err is not None:
+        logger.warning('set_task_status landed but its reply carried no payload: %s', payload_err)
+    return payload if isinstance(payload, dict) else {}
 
 
 _SET_TASK_STATUS_TIMEOUT_SECS = 15.0
@@ -1137,7 +1191,7 @@ class SchedulerFacade(Protocol):
         reopen_reason: str | None = ...,
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
-    ) -> None: ...
+    ) -> dict | None: ...
     async def mark_done(
         self,
         task_id: str,
@@ -2765,8 +2819,11 @@ class Scheduler:
         superseded_by: Sequence[int] | None = None,
         co_cancelled: Sequence[int] | None = None,
         cancel_reason: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Update task status via fused-memory.
+        agent_id: str | None = None,
+        client_op_id: str | None = None,
+        expected_stamped_at: str | None = None,
+    ) -> dict | None:
+        """Update task status via fused-memory; a landed write returns its payload.
 
         Terminal-state enforcement lives on the server (fused-memory
         TaskInterceptor) — this method just forwards the call. Pass
@@ -2812,7 +2869,9 @@ class Scheduler:
         this value. These writes now classify as ORCHESTRATOR rather than
         HUMAN in ``shared/src/shared/agent_identity.py::AgentIdentity.actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
-        changes.
+        changes. A caller with its own identity, such as the deferral sweep,
+        overrides it with ``agent_id``, and may pin ``client_op_id`` and a
+        deferral CAS ``expected_stamped_at`` the same way.
 
         ``children`` / ``superseded_by`` / ``co_cancelled`` (task 8145) are a
         cancel's cancel-with-children arguments, sent only when given, before
@@ -2827,8 +2886,12 @@ class Scheduler:
             'id': task_id,
             'status': status,
             'project_root': self._project_root,
-            'agent_id': ORCHESTRATOR_MCP_IDENTITY,
+            'agent_id': agent_id or ORCHESTRATOR_MCP_IDENTITY,
         }
+        if client_op_id is not None:
+            arguments['client_op_id'] = client_op_id
+        if expected_stamped_at is not None:
+            arguments['expected_stamped_at'] = expected_stamped_at
         if done_provenance is not None:
             arguments['done_provenance'] = done_provenance
         if reopen_reason is not None:
@@ -2859,7 +2922,7 @@ class Scheduler:
                 'set_task_status(%s, blocked): suppressed by action-teardown — skipping write',
                 task_id,
             )
-            return
+            return None
 
         maybe_inject_client_op_id('tools/call', {'name': 'set_task_status', 'arguments': arguments})
         backoffs = fm_retry_backoffs()
@@ -2889,7 +2952,7 @@ class Scheduler:
                 if status == TaskStatus.BLOCKED:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
-                return  # success
+                return _landed_payload(response)
             if rejection.is_transient:
                 last_rejection = f'{rejection.error_type}: {rejection.describe()}'
                 logger.info(
@@ -2911,7 +2974,7 @@ class Scheduler:
                     'set_task_status(%s, %s) rejected by fused-memory: %s',
                     task_id, status, rejection.describe(),
                 )
-                return
+                return None
             raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
 
         raise RuntimeError(

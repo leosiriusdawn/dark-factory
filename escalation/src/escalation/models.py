@@ -6,6 +6,9 @@ Consumer-per-level contract (invariant):
   L2  level=2  producer: auto-watcher     consumer: human (direct, bypasses auto-watcher)
 
 Escalations are born at L2 when their severity is in BORN_AT_L2_SEVERITIES.
+The exception is an informational harness-sentinel notice, filed in-process at
+level 2 with severity 'info': the deferral sweep's deferral_holder_lost,
+orchestrator/src/orchestrator/deferral_notices.py::file_holder_notice.
 All other escalations start at L0 (level=0) and are promoted by handlers.
 
 L2 cluster fields (default-empty; L0/L1 are unaffected):

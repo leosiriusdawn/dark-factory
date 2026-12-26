@@ -31,6 +31,7 @@ from shared.task_deferral import (
     parse_record,
     parse_request,
     parse_utc_timestamp,
+    planning_commit_releases,
     record_to_json,
     stamp,
 )
@@ -468,7 +469,7 @@ def _cas_refusal(
 
 def _not_planning_refusal(stored: _StoredRecord, task_id: str) -> DeferralInvalidRefusal | None:
     """commit_planning releases only a planning hold or an unrecorded one (decision 3)."""
-    if stored.parsed is None or isinstance(stored.parsed, PlanningDeferral):
+    if stored.parsed is None or planning_commit_releases(stored.parsed):
         return None
     held_by = (
         stored.parsed.detail if isinstance(stored.parsed, InvalidRecord)

@@ -311,6 +311,17 @@ class EventType(StrEnum):
     # harness.py::Harness._run_flake_debt_resolution_pass; data:
     # flake_debt_drain.py::ResolutionPassReport.event_data.
     flake_debt_resolution_pass = 'flake_debt_resolution_pass'
+    # One row per deferral-sweep pass that flipped, would have flipped, notified
+    # or failed, or whose surfaced task-id set changed (edge-triggered, INV-4).
+    # Producer: orchestrator/src/orchestrator/deferral_sweep.py::
+    # run_deferral_sweep_pass; data {evaluated, flipped, would_flip, notified,
+    # surfaced, failed}, all counts.
+    deferral_sweep_pass = 'deferral_sweep_pass'
+    # One row per deferred task the deferral sweep released to pending.
+    # task_id-keyed; producer orchestrator/src/orchestrator/deferral_sweep.py::
+    # run_deferral_sweep_pass; data {task_id, kind, cause, record}: the record's
+    # kind, the shared.task_deferral.LapseCause value, and the stored record JSON.
+    deferral_expired = 'deferral_expired'
     # One firing of Abort trigger 3 (no in-flight verify progress for a full
     # budget) in orchestrator/src/orchestrator/merge_lane/inflight_verify.py::
     # InflightVerifyRun._abort_no_progress, requeue and cap-out alike.

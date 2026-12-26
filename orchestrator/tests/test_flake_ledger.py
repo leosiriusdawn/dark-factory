@@ -43,6 +43,12 @@ from typing import Any, cast
 import pytest
 from _flake_golden import merge_gate_deflake_description
 from _orch_helpers import mcp_tool_envelope
+from shared.task_deferral import (
+    LegacyUnknownDeferral,
+    PlanningDeferral,
+    UntilConditionDeferral,
+    record_to_json,
+)
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
 # Column order is pinned, not merely presence: run_store.py:53-58 establishes
@@ -3474,6 +3480,31 @@ class TestOpenDebtFilesTheDeflakeTask:
         assert _rows(db_path, 'SELECT COUNT(*) AS n FROM flake_debt')[0]['n'] == 0
 
 
+_DEFERRED_AT = datetime(2026, 8, 6, 11, 0, tzinfo=UTC)
+_UNTIL_CONDITION_DEFERRAL = record_to_json(
+    UntilConditionDeferral(
+        condition='the flaky fixture is rewritten upstream',
+        deferred_at=_DEFERRED_AT,
+        stamped_at=_DEFERRED_AT,
+        stamped_by='claude-interactive',
+    )
+)
+_LEGACY_UNKNOWN_DEFERRAL = record_to_json(
+    LegacyUnknownDeferral(deferred_at=None, stamped_at=_DEFERRED_AT, stamped_by=None)
+)
+_INVALID_DEFERRAL = {'kind': 'until_condition'}
+_PLANNING_DEFERRAL = record_to_json(
+    PlanningDeferral(deferred_at=_DEFERRED_AT, stamped_at=_DEFERRED_AT, stamped_by='orchestrator')
+)
+
+
+def _deferred_task(task_id: str, deferral: dict | None) -> dict:
+    """*task_id* as ``get_task`` returns it while ``deferred``, carrying *deferral* as
+    its ``metadata.deferral`` (none at all when it is ``None``)."""
+    metadata = {} if deferral is None else {'deferral': deferral}
+    return {'id': task_id, 'status': 'deferred', 'metadata': metadata}
+
+
 @pytest.mark.asyncio
 class TestOpenDebtRecorroboratesTheOwner:
     """INV-3 — boundary row B8.  ASYNC-ONLY CLASS.
@@ -3599,6 +3630,79 @@ class TestOpenDebtRecorroboratesTheOwner:
 
         assert client.submit_calls == []
         assert client.commit_calls == [['task-901']]
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+        assert row is not None and row.owner_task_id == 'task-901'
+
+    @pytest.mark.parametrize(
+        'deferral',
+        [_UNTIL_CONDITION_DEFERRAL, _LEGACY_UNKNOWN_DEFERRAL, _INVALID_DEFERRAL],
+        ids=['until_condition', 'legacy_unknown', 'invalid'],
+    )
+    async def test_an_owner_held_by_its_deferral_is_kept_and_not_committed(
+        self, tmp_path: Path, deferral: dict
+    ) -> None:
+        """A ``deferred`` owner whose ``metadata.deferral`` is a hold that a planning
+        commit does not release is HELD, not half-filed: someone parked it on purpose,
+        or nobody can tell why it is parked.  ``commit_planning`` would be refused by the
+        server's deferral gate, so the ledger does not send it.  The owner still answers
+        for the debt, so the row keeps it and is not unowned."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(tasks={'task-901': _deferred_task('task-901', deferral)})
+
+        row = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
+        )
+
+        assert client.submit_calls == []
+        assert client.commit_calls == []
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+        assert row is not None and row.owner_task_id == 'task-901'
+
+    @pytest.mark.parametrize(
+        'deferral', [_PLANNING_DEFERRAL, None], ids=['planning', 'absent']
+    )
+    async def test_an_owner_parked_by_its_own_planning_filing_is_completed(
+        self, tmp_path: Path, deferral: dict | None
+    ) -> None:
+        """A planning record, or none at all, is the parking ``planning_mode`` itself
+        leaves: the half-filed owner the ``deferred`` arm exists to finish."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(tasks={'task-901': _deferred_task('task-901', deferral)})
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER)
+
+        assert client.submit_calls == []
+        assert client.commit_calls == [['task-901']]
+        assert _owner(db_path, self.TEST_ID) == 'task-901'
+
+    async def test_a_deferred_owner_read_only_through_the_fallback_is_held(
+        self, tmp_path: Path
+    ) -> None:
+        """When the lazy close's ``get_task`` failed, the ``get_statuses`` fallback reads
+        only the word ``deferred``: no record was read, so whether a planning commit
+        would release the owner is unknown.  The fail-safe direction keeps the owner and
+        commits nothing; the next suppression reads it again."""
+        from orchestrator.flake_ledger import open_debt
+
+        db_path = tmp_path / 'runs.db'
+        await self._seed(db_path)
+        client = _FakeTaskClient(
+            statuses={'task-901': 'deferred'}, task_error=RuntimeError('get_task down')
+        )
+
+        row = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
+        )
+
+        assert client.statuses_calls == [['task-901']]
+        assert client.submit_calls == []
+        assert client.commit_calls == []
         assert _owner(db_path, self.TEST_ID) == 'task-901'
         assert row is not None and row.owner_task_id == 'task-901'
 

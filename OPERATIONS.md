@@ -292,10 +292,10 @@ and exits 0 instead. On a ledger that predates the due list or the won't-fix acc
 - `OWNER DONE, DEBT CYCLE NOT CLOSED`: the de-flake task finished, but the ledger has not closed its cycle yet. The orchestrator's `flake-debt-resolution` background service closes such cycles hourly, as does the test's next suppression. Each pass writes one `flake_debt_resolution_pass` event (`examined`, `resolved`, `owner_unreadable`, `stop`), an empty pass included, so an hour with no event means the service is not running. A pass reads at most 50 owned rows, resuming where the last pass stopped, so a larger backlog takes more than one pass. It stops at the first owner it cannot read, so `owner_unreadable` is 0 or 1, never a count, and `stop` is then `task_client_failed`; `stop` is `ledger_unreadable` when `runs.db` could not be read, which is not an empty backlog. The first pass runs an hour after the orchestrator starts, and the resume point lives in memory, so a restart starts the walk again from the first row. A marker that survives a pass that reached its row means `get_task` kept failing, and the orchestrator log's `could not read owner` warning says why.
 - `OWNER CANCELLED OR GONE`: the next suppression files a replacement. If a human cancelled the owner under a won't-fix ruling, record that ruling so the row reads `ACCEPTED` instead (see *Recording a won't-fix acceptance* below).
 - `owner=N (cancelled) ACCEPTED won't-fix: <ruling> (accepted <time>)`, or `(gone)` for an owner the read did not find: a cancelled or gone owner whose won't-fix ruling was recorded for this cycle and owner. The row is still open, but it carries no `OVER-AGE` marker and is counted as `accepted=`, not as `owner_closed=` or `over_age=`. A row reads `ACCEPTED` only from a live owner read that finds the owner still cancelled or gone; when the owners are not read, or the read fails, it renders as before.
-- `(deferred: filed, never released)` is a note, not a breach.
+- `(deferred: half-filed, or held by its deferral)` is a note, not a breach. A half-filed owner is released by the next suppression or drain attempt; a held one was parked on purpose (any `metadata.deferral` other than `planning`) and still owns the test.
 - `owner liveness: READ FAILED`: no row carries a marker because nothing could be read, not because the owners are healthy, and both counts read `n/a`.
 
-**The drain's escalation.** When any item has waited on the due list for more than 30 minutes, the drain opens one level-1 `infra_issue` escalation (task id `__flake_debt_due_stale__`, role `orchestrator-flake-debt-drain`) naming how many items are stale, the oldest, its test and its last error, amends it as that changes, and resolves it itself once no item is stale. The usual cause is fused-memory being unreachable (`last_error` reads `task_client_failed`): restore fused-memory and the drain catches up on its own; nothing needs re-filing. A `no_owner` that persists means the task store refused the filing (the orchestrator log carries its reply), which the drain cannot cure: escalate to the operator, since `orchestrator flake-ledger` is read-only and cannot set an owner. `ancestry_unreadable` means the drain could not tell whether the observation's merge sha contains the finished de-flake task's fix (`git merge-base --is-ancestor` failed, for example because the sha is gone); `owner_deferred` means a filed task has not left `deferred`. If you resolve the escalation while items are still stale, the drain does not re-open it for those items; it opens a new one only for items that become stale later.
+**The drain's escalation.** When any item has waited on the due list for more than 30 minutes, the drain opens one level-1 `infra_issue` escalation (task id `__flake_debt_due_stale__`, role `orchestrator-flake-debt-drain`) naming how many items are stale, the oldest, its test and its last error, amends it as that changes, and resolves it itself once no item is stale. The usual cause is fused-memory being unreachable (`last_error` reads `task_client_failed`): restore fused-memory and the drain catches up on its own; nothing needs re-filing. A `no_owner` that persists means the task store refused the filing (the orchestrator log carries its reply), which the drain cannot cure: escalate to the operator, since `orchestrator flake-ledger` is read-only and cannot set an owner. `ancestry_unreadable` means the drain could not tell whether the observation's merge sha contains the finished de-flake task's fix (`git merge-base --is-ancestor` failed, for example because the sha is gone); `owner_deferred` means a filed task is still parked by its own planning filing, whose `commit_planning` has not landed; an owner held by any other deferral settles its item. If you resolve the escalation while items are still stale, the drain does not re-open it for those items; it opens a new one only for items that become stale later.
 
 **The health sweep's escalations.** The report escalates nothing; the orchestrator's `flake-ledger-health` background service does, from the same counters. It wakes every minute and runs a pass once `flake_ledger.health_sweep_interval_secs` (default 900, 15 minutes) has passed since its last one. Each pass files born-at-L2 `critical` records under role `orchestrator-flake-ledger-health`, each with a task id beginning `flake-ledger-`, in exactly three categories. An individual suppression never escalates.
 
@@ -3172,6 +3172,78 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). A carrier hold covers that gap as well. Re-read the
 task after any non-landed outcome.
+
+### Deferral sweep: releasing lapsed holds (task 6526)
+
+Every running orchestrator runs a `deferral-sweep` background service
+(`orchestrator/src/orchestrator/deferral_sweep.py`). It is the only thing
+that releases a `deferred` task on its own. It keeps running while the
+scheduler is halted. Each pass reads every `deferred` row and acts on its
+`metadata.deferral` kind (kinds: `docs/task-authoring.md` §9 "Deferring a
+task"):
+
+- **`until_condition` past its `expires_at`** → released to `pending`, cause
+  `expired`.
+- **`held_by_session` whose holder process is dead** → one informational
+  notice the first time the sweep sees it dead (below). After the hold's
+  `grace_secs` of observed death the row is released to `pending`, cause
+  `holder_lost`. A live holder is never notified or released, however long it
+  waits. A holder on another host, or one whose liveness cannot be read, is
+  held and surfaced.
+- **Every other kind** is never released. A missing or invalid record is
+  surfaced.
+
+Guards on a release:
+
+- A row with a live claimant is skipped.
+- A `holder_lost` release waits while the merge lane holds the task, or while
+  the merge lane cannot be read.
+- No dead holder's row is released before its notice is on file.
+- While the scheduler is paused nothing is written. The pass counts the row
+  as `would_flip`, and the notice says the release waits for the resume.
+- Each release is a compare-and-set on the record the sweep read
+  (`expected_stamped_at`). A session that re-stamps the hold first wins.
+- A write that echoes no `deferral_cleared` means fused-memory predates the
+  deferral gate. The sweep surfaces the row and stops releasing for that pass.
+
+Death is timed from when this process first saw the holder dead, in memory,
+so an orchestrator restart starts the grace again. The notice is not filed
+twice: the sweep looks for an existing one, in any status, before filing.
+
+**Holder notices.** A notice is a level-2, severity `info` record, category
+`deferral_holder_lost`, role `orchestrator-deferral-sweep`, filed on the
+sentinel `task_id` `deferral-holder:<host>:<boot_id[:8]>:<pid>:<start_ticks>`.
+It names the held tasks with their worktrees and branches, and when they will
+be released. Nothing waits on it. The L2 watcher closes it with action
+`close_only` once read (`skills/escalation-watcher/SKILL.md`
+"`deferral_holder_lost`"), and never re-pends the tasks from it. To keep the
+hold, `/resume` the session and re-stamp the hold with the new pid within the
+grace.
+
+**A release that keeps failing.** When the write to `pending` fails on
+`deferral_flip_failure_streak` passes in a row against the same record, the
+sweep files one born-at-L2 `urgent` record, category `deferral_flip_stuck`,
+task id `deferral-flip:<task id>`. Once that record is on file, it stops
+retrying that task until the task's deferral record changes. Until then (no
+escalation queue, or a filing that failed) it keeps retrying both the release
+and the filing on every pass.
+
+**Keys** (restart-only: read once when the service registers, so a
+`reload_config` edit takes effect only after a restart):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `deferral_sweep_enabled` | `true` | register the service at all |
+| `deferral_sweep_interval_secs` | 60 | seconds between passes; at most `shared/src/shared/task_deferral.py::LAPSE_OVERDUE_AFTER_SECS` / 2, so an expiry cannot go overdue between passes |
+| `deferral_flip_failure_streak` | 5 | consecutive failed releases of one record before `deferral_flip_stuck` |
+
+**Events.** `deferral_sweep_pass` (`evaluated`, `flipped`, `would_flip`,
+`notified`, `surfaced`, `failed`) is edge-triggered. It is written only for
+a pass that released, would have released, notified or failed, or whose
+surfaced set changed. A quiet stretch with no such event is normal, not a
+stopped service. Each release also writes one `deferral_expired` event
+(`task_id`, `kind`, `cause`, `record`). A newly surfaced hold is logged at
+WARNING as `deferral sweep: newly surfaced holds`.
 
 ### Restart rejoin: a recovered merge request that failed fixably (task 10216)
 

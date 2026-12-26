@@ -22,6 +22,7 @@ do not yet exist.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -38,11 +39,14 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
 from _known_red_fakes import evidence, file_check, make_book
 from _l0_sweep_harness import pending_l0
+from _orch_helpers import mcp_tool_envelope
 from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
+from shared import process_identity
 from shared.project_layout import escalation_queue_dir
+from shared.task_deferral import HeldBySessionDeferral, record_to_json
 from shared.task_submit import SubmitOutcome, SubmittedTask
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -82,6 +86,7 @@ from orchestrator.merge_test_schedule.state import (
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
+from orchestrator.scheduler import Scheduler
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
@@ -107,7 +112,8 @@ pytestmark = pytest.mark.medium
 # task-selector-governor, registered the same way, follows it (task 8396).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
-# always on, follows stranded-reconcile on its interval (task 10216).
+# always on, follows stranded-reconcile on its interval (task 10216), with
+# deferral-sweep between them (task 6526).
 # claimant-lease follows merge-worker, so it stops before it and freezes the
 # claims of the merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
@@ -122,6 +128,7 @@ _CANONICAL_ORDER = [
     'terminal-status-watcher',
     'watcher-supervisor',
     'stranded-reconcile',
+    'deferral-sweep',
     'rejoin-wait',
     'main-tip-sweep',
     'no-landings-breaker',
@@ -190,6 +197,18 @@ class TestLifecycleRegistrationOrder:
         assert harness._lifecycle is not None
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n != 'stale-l0-surface']
+
+    def test_deferral_sweep_disabled_is_absent(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path, deferral_sweep_enabled=False))
+
+        assert _registered_names(harness) == [n for n in _CANONICAL_ORDER if n != 'deferral-sweep']
+
+    def test_the_deferral_sweep_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, deferral_sweep_interval_secs=30.0)
+
+        sweep = _sweep(Harness(config), 'deferral-sweep')
+
+        assert sweep.interval_secs == config.deferral_sweep_interval_secs == 30.0
 
     @pytest.mark.usefixtures("code_default_config")
     def test_stale_l0_surface_runs_at_its_configured_interval(self, tmp_path: Path) -> None:
@@ -718,6 +737,84 @@ class TestDeferredSuggestionRecoveryPass:
 
             assert server.tool_call_arguments('submit_task') == ()
         assert len(artifacts.read_deferred_suggestions()) == 1
+
+class _DeferredRowsSession:
+    """An in-process MCP session serving deferred rows and echoing the deferral gate's deferral_cleared."""
+
+    def __init__(self, tasks: list[dict]) -> None:
+        self._tasks = tasks
+        self.status_writes: list[dict] = []
+
+    async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        if name == 'get_tasks':
+            payload: dict = {'tasks': self._tasks}
+        elif name == 'set_task_status':
+            self.status_writes.append(dict(arguments))
+            payload = {'success': True, 'deferral_cleared': {'kind': 'until_condition'}}
+        else:
+            raise NotImplementedError(f'_DeferredRowsSession serves no {name!r}')
+        return mcp_tool_envelope(payload)
+
+
+class TestDeferralSweepPass:
+    """The registered ``deferral-sweep`` pass reads the harness's collaborators when it runs (task 6526).
+
+    The scheduler (over an in-process session serving two rows of one lost
+    holder), the escalation queue and a real InFlightMergeRegistry slot all
+    reach the harness after registration. The holder is this process with
+    another start time, so it reads DEAD; the sweep's clock is set so the
+    second pass falls after the holder's grace.
+    """
+
+    @staticmethod
+    def _lost_holder_row(task_id: str) -> dict:
+        this_process = process_identity.capture(os.getpid())
+        assert this_process is not None
+        earlier_incarnation = dataclasses.replace(
+            this_process, start_ticks=this_process.start_ticks + 1,
+        )
+        stamped_at = datetime.now(UTC) - timedelta(hours=1)
+        record = HeldBySessionDeferral(
+            holder=earlier_incarnation, grace_secs=600, deferred_at=stamped_at, stamped_at=stamped_at,
+        )
+        return {'id': task_id, 'status': 'deferred', 'metadata': {'deferral': record_to_json(record)}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.usefixtures('code_default_config')
+    async def test_pass_notices_on_the_live_queue_and_releases_the_row_outside_the_merge_lane(
+        self, tmp_path: Path,
+    ) -> None:
+        in_merge, free = self._lost_holder_row('31'), self._lost_holder_row('32')
+        session = _DeferredRowsSession([in_merge, free])
+        config = OrchestratorConfig(project_root=tmp_path)
+        h = Harness(config)
+        service = _sweep(h, 'deferral-sweep')
+        h.scheduler = Scheduler(config, mcp_session=session)
+        h.scheduler.finish_startup()
+        h._escalation_queue = queue = EscalationQueue(tmp_path / 'escalations')
+        merging = asyncio.get_running_loop().create_future()
+        assert h._merge_inflight_registry.acquire('task/31', '31', merging)
+        first_seen_dead = datetime.now(UTC)
+
+        try:
+            h.deferral_sweep_clock = lambda: first_seen_dead
+            await service.pass_fn()
+
+            [notice] = queue.get_pending()
+            assert notice.category == 'deferral_holder_lost'
+            assert session.status_writes == []
+
+            h.deferral_sweep_clock = lambda: first_seen_dead + timedelta(seconds=601)
+            await service.pass_fn()
+        finally:
+            merging.cancel()
+
+        [write] = session.status_writes
+        assert write['id'] == '32'
+        assert write['status'] == 'pending'
+        assert write['agent_id'] == 'orchestrator-deferral-sweep'
+        assert write['expected_stamped_at'] == free['metadata']['deferral']['stamped_at']
+
 
 class TestMergeTestScheduleFitPass:
     """The registered ``merge-test-schedule-fit`` pass writes the daily fit in a scheduling mode (task 12429)."""

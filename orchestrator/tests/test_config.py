@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import shared.task_deferral as task_deferral
 import shared.task_priorities as task_priorities
 import yaml
 from _packaged_defaults import load_packaged_defaults
@@ -3323,6 +3324,9 @@ class TestConfigReload:
         'git.main_branch',
         'stale_l0_surface_enabled',
         'stale_l0_surface_interval_secs',
+        'deferral_sweep_enabled',
+        'deferral_sweep_interval_secs',
+        'deferral_flip_failure_streak',
     ])
     def test_restart_only_members_absent(self, path):
         assert path not in RELOADABLE_FIELDS, (
@@ -5373,3 +5377,31 @@ class TestLandedOutboxConfig:
     def test_every_leaf_is_green_tier_reloadable(self) -> None:
         for leaf in LandedOutboxConfig.model_fields:
             assert f'landed_outbox.{leaf}' in RELOADABLE_FIELDS
+
+
+class TestDeferralSweepConfig:
+    """The deferral sweep's restart-only knobs (plans/deferral-flip-condition-prd.md decision 7)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_defaults(self):
+        config = OrchestratorConfig()
+        assert config.deferral_sweep_enabled is True
+        assert config.deferral_sweep_interval_secs == task_deferral.DEFAULT_SWEEP_INTERVAL_SECS
+        assert config.deferral_flip_failure_streak == 5
+
+    @pytest.mark.parametrize(
+        'interval',
+        [0, task_deferral.LAPSE_OVERDUE_AFTER_SECS / 2 + 1],
+        ids=['zero', 'past-half-the-overdue-bound'],
+    )
+    def test_an_interval_outside_its_bounds_is_refused(self, interval):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(deferral_sweep_interval_secs=interval)
+
+    def test_half_the_overdue_bound_is_accepted(self):
+        interval = task_deferral.LAPSE_OVERDUE_AFTER_SECS / 2
+        assert OrchestratorConfig(deferral_sweep_interval_secs=interval).deferral_sweep_interval_secs == interval
+
+    def test_a_zero_failure_streak_is_refused(self):
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(deferral_flip_failure_streak=0)

@@ -29,7 +29,7 @@ SLOT_EXCEPTION_BACKSTOP_ROLE = 'orchestrator-slot-backstop'
 
 
 class _StatusWriter(Protocol):
-    async def set_task_status(self, task_id: str, status: TaskStatus) -> None: ...
+    async def set_task_status(self, task_id: str, status: TaskStatus) -> dict | None: ...
 
 
 class SlotExceptionStreaks:

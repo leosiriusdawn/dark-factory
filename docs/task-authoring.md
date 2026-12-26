@@ -3629,10 +3629,11 @@ of observed death it releases the row to `pending`. It releases an
 `/resume`d session is a new process: re-stamp the hold with its new pid
 within the grace window.
 
-**Until the sweep lands** (task 6526), nothing releases a hold on its own:
-a dead holder's row and a lapsed `expires_at` stay `deferred` until someone
-releases them. A session that ends without landing its hold releases it
-first.
+**Where the sweep runs.** The deferral sweep runs inside each project's
+running orchestrator, once that orchestrator has restarted onto it. A
+project with no running orchestrator gets no sweep: its holds are surfaced
+by the deferral census, never released. A session that ends without landing
+its hold releases it first.
 
 ### Amending a planned task's text
 
