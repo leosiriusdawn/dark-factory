@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from _merge_lane_fakes import (
     ProcessEnd,
     RestartScene,
     branch_merge_request,
+    fails,
     killed,
     lane_scene_config,
     running_lane,
@@ -33,6 +35,7 @@ from _merge_worker_drive import make_merge_request
 
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.cas_loop import cas_exhausted_reason
 from orchestrator.merge_lane.durable_state import BudgetKind, LaneDurableState
 from orchestrator.merge_lane.halt import HaltState
@@ -244,3 +247,45 @@ class TestRetryBudgetsSurviveARestart:
         assert git_ops.calls == 2
         assert outcome.status == 'blocked'
         assert outcome.reason == cas_exhausted_reason('race', 2)
+
+
+T0 = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
+
+
+def _durable_at(scene: RestartScene, instant: datetime) -> LaneDurableState:
+    return LaneDurableState.for_project(scene.git_ops.project_root, now=lambda: instant)
+
+
+def _recent_verify(lane: MergeLane) -> dict[str, Any]:
+    return lane.snapshot()['speculation']['recent_verify']
+
+
+class TestRecentVerifyWindowSurvivesARestart:
+    async def test_the_window_comes_back_unless_it_is_stale(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path)
+        green = await branch_merge_request(scene.git_ops, scene.config, 'green', filename='green.txt')
+        red = await branch_merge_request(scene.git_ops, scene.config, 'red', filename='red.txt')
+        verifier = FakeVerifier(scripts={'red': fails(category='test_failure', summary='red is red')})
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        first = scene.lane(
+            queue, run_id='first', verifier=verifier, durable_state=_durable_at(scene, T0),
+        )
+        async with running_lane(first) as run:
+            queue.put_nowait(green)
+            assert (await run.outcome(green)).status == 'done'
+            queue.put_nowait(red)
+            assert (await run.outcome(red)).status == 'blocked'
+            before = _recent_verify(first)
+
+        second, _, _ = await scene.restarted(
+            run_id='second', durable_state=_durable_at(scene, T0 + timedelta(hours=1)),
+        )
+        third, _, _ = await scene.restarted(
+            run_id='third', durable_state=_durable_at(scene, T0 + timedelta(hours=9)),
+        )
+
+        assert (before['outcomes'], before['fail_rate']) == ([True, False], 0.5)
+        assert (_recent_verify(second)['outcomes'], _recent_verify(second)['fail_rate']) == (
+            [True, False], 0.5,
+        )
+        assert (_recent_verify(third)['outcomes'], _recent_verify(third)['fail_rate']) == ([], None)
