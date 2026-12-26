@@ -1,0 +1,242 @@
+"""``open`` for one pass (A8.4 The calls): the build answer, the pass it saves and journals, and one
+decision per unit. Git runs on a tmp checkout whose program is a byte copy of a real ELF; the
+collector's spawn and the tracer probe go through seams."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import df_verify_units
+import pytest
+from _verify_cache_test_units import NOW, run, session
+from df_child_trace import NotTracing
+
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal, open_pass
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.content_identity import content_identity
+from orchestrator.verify_cache.units.documents import (
+    ClassState,
+    DecisionReason,
+    ObservationKind,
+    TestUnitClass,
+    TestUnitDecision,
+)
+from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+
+pytestmark = pytest.mark.medium
+
+_PROGRAM = 'fixture::units@debug'
+_PROGRAM_PATH = 'target/debug/deps/units-0123'
+_TESTS = ('tests::one', 'tests::two')
+_NO_TRACER = NotTracing('no tracer in this test')
+
+
+def _git(root: Path, *arguments: str) -> str:
+    return subprocess.run(['git', '-C', str(root), *arguments], capture_output=True, text=True, check=True).stdout
+
+
+def _write(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
+def _programs_document(**overrides: Any) -> dict[str, Any]:
+    entry = {
+        'program': _PROGRAM, 'selection': 'sel-1', 'facts': {'packages': 'workspace'},
+        'path': _PROGRAM_PATH, 'tests': list(_TESTS),
+        'inputs': ['src/lib.rs'], 'input_dirs': ['data'], 'input_env': {'RUSTFLAGS': None},
+    }
+    entry.update(overrides)
+    return {
+        'schema': docs.PROGRAMS_SCHEMA, 'class': 'rust',
+        'launch': {'files': ['.config/nextest.toml'], 'facts': {'nextest': '0.9.136'}}, 'programs': [entry],
+    }
+
+
+class _Scene:
+    def __init__(self, base: Path) -> None:
+        self.root = base / 'checkout'
+        _write(self.root / 'src/lib.rs', 'pub fn one() -> u32 { 1 }\n')
+        _write(self.root / 'data/beam.json', '{"span": 3}\n')
+        _write(self.root / '.config/nextest.toml', '[profile.default]\n')
+        self.policy = _write(self.root / 'ci/policy.toml', f'schema = "{docs.POLICY_SCHEMA}"\n')
+        _git(base, 'init', '-q', str(self.root))
+        _git(self.root, 'add', '.')
+        program = self.root / _PROGRAM_PATH
+        program.parent.mkdir(parents=True)
+        shutil.copyfile(os.path.realpath(sys.executable), program)
+        self.program = program
+        self.programs = _write(base / 'programs.json', json.dumps(_programs_document()))
+        self.session_dir = base / 'session'
+        self.session_dir.mkdir()
+        self.recordings_path = self.session_dir / 'recordings'
+
+    def start(self, recordings: tuple[docs.CitedRun, ...] = (), **given: Any) -> None:
+        self.recordings_path.write_text(docs.dump_recordings(docs.SessionRecordings(recordings, ())))
+        prepared = session(recordings=str(self.recordings_path), **given)
+        (self.session_dir / journal.SESSION_FILE).write_text(docs.dump_session(prepared))
+
+    def holding(self) -> docs.CitedRun:
+        asked = Asker(object_format='sha1').ask(
+            ObservationKind.TRACKED, str(self.root / 'data/beam.json'), CheckoutRoots(PurePosixPath(self.root), ()),
+        )
+        assert isinstance(asked, Asked)
+        recorded = run(
+            docs.rust_unit_id(_PROGRAM, 'tests::one'), code=(content_identity(self.program).digest,),
+            observations=(docs.Observation(ObservationKind.TRACKED, 'data/beam.json', asked.answer),),
+        )
+        return docs.CitedRun(docs.Citation(1, 7), recorded)
+
+    def open(self) -> docs.BuildAnswer:
+        seams = open_pass.Seams(
+            shim=self.root.parent / 'shim.so', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
+            host='ws', clock=lambda: NOW, top_level=client_setup.git_top_level,
+        )
+        return open_pass.open_pass(self.session_dir, self.programs, self.policy, seams)
+
+    def decided(self, test: str) -> decide.Decided:
+        return decide.read_decision(self.session_dir, docs.rust_unit_id(_PROGRAM, test))
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> _Scene:
+    return _Scene(tmp_path)
+
+
+class TestOpen:
+    def test_the_answer_builds_every_program_and_leaves_none_out(self, scene: _Scene) -> None:
+        scene.start()
+
+        assert scene.open() == docs.BuildAnswer((_PROGRAM,), (), ())
+
+    def test_it_journals_first_use_once_and_the_pass_it_saved(self, scene: _Scene) -> None:
+        scene.start()
+
+        scene.open()
+        scene.open()
+
+        records, _ = journal.read_journal(scene.session_dir)
+        assert sum(isinstance(record, journal.FirstUse) for record in records) == 1
+        opened = [record for record in records if isinstance(record, journal.Opened)]
+        assert len(opened) == 2 and opened[0].pass_name != opened[1].pass_name
+        assert opened[0].programs == (str(scene.program),)
+        assert (scene.session_dir / journal.PASSES_DIR / opened[0].pass_name).is_file()
+
+    def test_the_pass_holds_each_programs_tests_build_recording_and_the_launch(self, scene: _Scene) -> None:
+        scene.start()
+
+        scene.open()
+
+        records, _ = journal.read_journal(scene.session_dir)
+        opened = next(record for record in records if isinstance(record, journal.Opened))
+        saved = open_pass.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
+        assert saved.unit_class is TestUnitClass.RUST
+        (program,) = saved.programs
+        assert (program.program, program.path, program.tests) == (_PROGRAM, str(scene.program), _TESTS)
+        assert program.identity == content_identity(scene.program).digest
+        assert program.build is not None and program.build.identity == program.identity
+        assert sorted(program.build.inputs, key=lambda item: item.path)[0].kind is ObservationKind.TREE
+        assert dict(saved.launch.facts) == {'nextest': '0.9.136'}
+        assert list(saved.launch.files) == ['.config/nextest.toml']
+
+    def test_with_no_recording_every_unit_runs(self, scene: _Scene) -> None:
+        scene.start()
+
+        scene.open()
+
+        for test in _TESTS:
+            decided = scene.decided(test)
+            assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.NO_RECORDING)
+
+    def test_a_holding_recording_would_replay_in_log(self, scene: _Scene) -> None:
+        scene.start((scene.holding(),))
+
+        scene.open()
+
+        decided = scene.decided('tests::one')
+        assert (decided.decision, decided.reason) == (TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
+        assert scene.decided('tests::two').reason is DecisionReason.NO_RECORDING
+
+    def test_with_the_class_on_it_replays_and_the_held_command_is_the_recorded_one(self, scene: _Scene) -> None:
+        held = scene.holding()
+        scene.start((held,), classes={TestUnitClass.RUST: ClassState.ON})
+
+        scene.open()
+
+        assert scene.decided('tests::one').decision is TestUnitDecision.REPLAY
+        directory = scene.session_dir / journal.DECIDED_DIR / decide.decision_key(held.run.test_unit)
+        assert (directory / journal.HELD_COMMAND).read_bytes() == collector.render_command(held.run.command)
+
+    def test_an_edited_tracked_file_is_not_held(self, scene: _Scene) -> None:
+        scene.start((scene.holding(),))
+        _write(scene.root / 'data/beam.json', '{"span": 4}\n')
+
+        scene.open()
+
+        assert scene.decided('tests::one').reason is DecisionReason.NOT_HELD
+
+    def test_another_program_identity_is_not_held(self, scene: _Scene) -> None:
+        held = scene.holding()
+        scene.start((replace(held, run=replace(held.run, code=('another-identity',))),))
+
+        scene.open()
+
+        assert scene.decided('tests::one').reason is DecisionReason.NOT_HELD
+
+    def test_a_retry_session_makes_no_build_recording_and_runs_every_unit(self, scene: _Scene) -> None:
+        scene.start((scene.holding(),), retry=True)
+
+        scene.open()
+
+        records, _ = journal.read_journal(scene.session_dir)
+        opened = next(record for record in records if isinstance(record, journal.Opened))
+        saved = open_pass.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
+        assert saved.programs[0].build is None
+        assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
+
+
+def _cli_seams() -> df_verify_units.Seams:
+    return df_verify_units.Seams(
+        clock=lambda: NOW, host=lambda: 'ws', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
+    )
+
+
+class TestOpenCall:
+    def test_it_prints_the_build_answer(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.start()
+        monkeypatch.setenv(df_verify_units.SESSION_VARIABLE, str(scene.session_dir))
+
+        code = df_verify_units.main(
+            ['open', '--programs', str(scene.programs), '--policy', str(scene.policy), '--shim', 'shim.so'],
+            seams=_cli_seams(),
+        )
+
+        assert code == 0
+        assert docs.load_build_answer(capsys.readouterr().out) == docs.BuildAnswer((_PROGRAM,), (), ())
+
+    def test_a_programs_document_that_does_not_load_exits_1_naming_the_field_and_decides_nothing(
+        self, scene: _Scene, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.start()
+        broken = _programs_document()
+        del broken['programs'][0]['selection']
+        scene.programs.write_text(json.dumps(broken))
+
+        code = df_verify_units.main(
+            ['open', '--session', str(scene.session_dir), '--programs', str(scene.programs),
+             '--policy', str(scene.policy), '--shim', 'shim.so'],
+            seams=_cli_seams(),
+        )
+
+        assert code == 1
+        assert 'selection' in capsys.readouterr().err
+        assert not (scene.session_dir / journal.DECIDED_DIR).exists()
