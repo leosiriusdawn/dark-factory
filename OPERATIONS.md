@@ -540,7 +540,10 @@ written a `df_agent_pytest_recorder-1.dist-info` (its content is owned by
 `shared/src/shared/_pytest_agent_recorder/`, which holds only the plugin
 module. pytest's entry-point autoload finds the dist-info's `pytest11` entry
 point in the first and imports the module from the second, under whatever
-interpreter the agent runs, a worktree without a `.venv` included. The tree
+interpreter the agent runs, a worktree without a `.venv` included, provided it
+is Python 3.9 or later with pytest 7 or later. That floor's home is the module
+docstring of `shared/src/shared/_pytest_agent_recorder/_df_agent_pytest_recorder.py`,
+and `shared/pyproject.toml`'s ruff `per-file-target-version` holds it. The tree
 tracks no dist-info. The two entries travel together: measured, a
 `PYTHONPATH` holding the record dir without the module dir makes pytest exit 1
 with `No module named '_df_agent_pytest_recorder'`. The inverse transform and
