@@ -29,9 +29,8 @@ import os
 import threading
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Self
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -40,6 +39,7 @@ from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_v
 from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
 from _known_red_fakes import evidence, file_check, make_book
 from _l0_sweep_harness import pending_l0
+from _orch_helpers import mcp_tool_envelope
 from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
 from escalation.categories import EscalationCategory
@@ -753,18 +753,7 @@ class _DeferredRowsSession:
             payload = {'success': True, 'deferral_cleared': {'kind': 'until_condition'}}
         else:
             raise NotImplementedError(f'_DeferredRowsSession serves no {name!r}')
-        return {'jsonrpc': '2.0', 'id': 1, 'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
-
-
-def _freeze_harness_clock(monkeypatch: pytest.MonkeyPatch, at: datetime) -> None:
-    """Make ``datetime.now`` inside orchestrator.harness answer *at*."""
-
-    class Frozen(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> Self:
-            return cls.fromtimestamp(at.timestamp(), tz)
-
-    monkeypatch.setattr('orchestrator.harness.datetime', Frozen)
+        return mcp_tool_envelope(payload)
 
 
 class TestDeferralSweepPass:
@@ -773,7 +762,7 @@ class TestDeferralSweepPass:
     The scheduler (over an in-process session serving two rows of one lost
     holder), the escalation queue and a real InFlightMergeRegistry slot all
     reach the harness after registration. The holder is this process with
-    another start time, so it reads DEAD; the harness clock is frozen so the
+    another start time, so it reads DEAD; the sweep's clock is set so the
     second pass falls after the holder's grace.
     """
 
@@ -793,7 +782,7 @@ class TestDeferralSweepPass:
     @pytest.mark.asyncio
     @pytest.mark.usefixtures('code_default_config')
     async def test_pass_notices_on_the_live_queue_and_releases_the_row_outside_the_merge_lane(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path,
     ) -> None:
         in_merge, free = self._lost_holder_row('31'), self._lost_holder_row('32')
         session = _DeferredRowsSession([in_merge, free])
@@ -808,14 +797,14 @@ class TestDeferralSweepPass:
         first_seen_dead = datetime.now(UTC)
 
         try:
-            _freeze_harness_clock(monkeypatch, first_seen_dead)
+            h.deferral_sweep_clock = lambda: first_seen_dead
             await service.pass_fn()
 
             [notice] = queue.get_pending()
             assert notice.category == 'deferral_holder_lost'
             assert session.status_writes == []
 
-            _freeze_harness_clock(monkeypatch, first_seen_dead + timedelta(seconds=601))
+            h.deferral_sweep_clock = lambda: first_seen_dead + timedelta(seconds=601)
             await service.pass_fn()
         finally:
             merging.cancel()

@@ -2331,6 +2331,8 @@ class Harness:
         # The wall clock that times the loop's wait for a run slot behind
         # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
         self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
+        # The wall clock each deferral-sweep pass reads its "now" from; tests set it.
+        self.deferral_sweep_clock: Callable[[], datetime] = _utc_now
         # Why this process made the gate's reserve inert at startup, or None
         # (set in run(), filed by the '1c0-reserve-tiers' startup step).
         self._reserve_tier_problem: str | None = None
@@ -3432,7 +3434,7 @@ class Harness:
             branch_prefix=self.config.git.branch_prefix,
             session_root=None,
             filing_claimant_run_id=self._filing_claimant_run_id,
-        ), now=datetime.now(UTC))
+        ), now=self.deferral_sweep_clock())
 
     async def _run_rejoin_wait_pass(self) -> None:
         """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
