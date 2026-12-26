@@ -162,6 +162,7 @@ from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.tree_removal import remove_tree
 from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
@@ -11214,6 +11215,7 @@ async def run_scoped_verification(
     only_units: frozenset[str] | None = None,
     chain_task_ids: tuple[str, ...] | None = None,
     dispatch_reason: str | None = None,
+    task_selector: TaskSelectorInput | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -11239,6 +11241,10 @@ async def run_scoped_verification(
     plan executes, each scoped as that plan scopes it. A named leg the plan does not
     execute does not run, and when none does, nothing runs and the verify passes
     with no unit (task 12046).
+
+    *task_selector* (role ``'task'`` only) is the task selector's input, which
+    the file-scoped module branch's plan records as its would-be selection
+    (verify_plan.py::derive_verify_plan); other branches and roles ignore it.
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -11330,6 +11336,7 @@ async def run_scoped_verification(
         only_modules=only_modules,
         only_units=only_units,
         outcome_run=outcome_run,
+        task_selector=task_selector if role == 'task' else None,
     )
     result = await _recorded_verify(config, event_store, admission_plan, scoped_verify, task_id=task_id)
     return replace(result, run_key=None if outcome_run is None else outcome_run.run_key)
@@ -11409,6 +11416,7 @@ async def _run_scoped_verification_body(
     only_units: frozenset[str] | None = None,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
     archive_subdir: str | None = None,
+    task_selector: TaskSelectorInput | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -11663,6 +11671,7 @@ async def _run_scoped_verification_body(
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_py_under=worktree_py_lister(worktree),
                     screen=screen,
+                    task_selector=task_selector,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}
