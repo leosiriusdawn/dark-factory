@@ -30,7 +30,12 @@ from _agent_pytest_scene import (
 from shared.agent_pytest_recording import RECORD_DIR_ENV, without_agent_pytest_recording
 from shared.project_layout import verify_outcomes_db
 
-from orchestrator.agent_pytest_runs import ingest_record_dir, open_record_dir
+from orchestrator.agent_pytest_runs import (
+    discard_record_dir,
+    ingest_record_dir,
+    open_record_dir,
+    records_exist,
+)
 from orchestrator.verify_outcome_store import (
     NodeTotals,
     NonPassingExecution,
@@ -357,3 +362,23 @@ def test_an_agent_that_drops_the_recorder_runs_exactly_as_unrecorded(
     assert _normalised(dropped.stdout) == _normalised(unrecorded.stdout)
     _ingest(record_dir, repo, db)
     assert _sessions(db) == []
+
+
+def test_a_freshly_opened_record_dir_holds_no_records(record_dir: Path) -> None:
+    assert records_exist(record_dir) is False
+
+
+def test_a_session_file_is_a_record(record_dir: Path) -> None:
+    (record_dir / f'{"0" * 32}.jsonl').write_text('{}\n')
+    assert records_exist(record_dir) is True
+
+
+def test_a_write_errors_file_alone_is_a_record(record_dir: Path) -> None:
+    (record_dir / 'write-errors.jsonl').write_text('{}\n')
+    assert records_exist(record_dir) is True
+
+
+def test_discarding_removes_the_dir_and_its_dist_info_and_tolerates_a_second_call(record_dir: Path) -> None:
+    discard_record_dir(record_dir)
+    assert not record_dir.exists()
+    discard_record_dir(record_dir)

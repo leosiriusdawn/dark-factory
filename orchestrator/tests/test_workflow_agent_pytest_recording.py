@@ -8,6 +8,7 @@ the recording env its record dir gives it.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from _workflow_helpers import _config, _make_transcript_workflow, fixed_prompt
 from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.project_layout import verify_outcomes_db
 
+from orchestrator.agent_pytest_runs import ingest_record_dir
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.verify_outcome_store import WorktreeSessionRecord, non_passing, worktree_sessions
@@ -58,11 +60,11 @@ def _agent_env(record_dir: Path) -> dict[str, str]:
     return with_agent_pytest_recording(outer_free, record_dir)
 
 
-def _agent(cwd: Path, seen: dict[str, Any], then: Callable[[], AgentResult]):
+def _agent(cwd: Path, seen: dict[str, Any], then: Callable[[], AgentResult], *, runs_pytest: bool):
     async def _side_effect(**kwargs: Any) -> AgentResult:
         seen.update(kwargs)
         record_dir = kwargs['pytest_record_dir']
-        if record_dir is not None:
+        if runs_pytest and record_dir is not None:
             subprocess.run(
                 [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', _PASSING, _FAILING],
                 cwd=cwd, env=_agent_env(record_dir), capture_output=True, timeout=180, check=False,
@@ -87,13 +89,16 @@ def _raises() -> AgentResult:
     raise _AgentFailed('agent blew up')
 
 
-async def _invoke(git_repo: Path, git_ops, task_assignment, then: Callable[[], AgentResult], **overrides: Any):
+async def _invoke(
+    git_repo: Path, git_ops, task_assignment, then: Callable[[], AgentResult], *, runs_pytest: bool = True,
+    **overrides: Any,
+):
     config = _config(git_repo, **overrides)
     workflow, cwd = await _make_transcript_workflow(config, git_ops, task_assignment)
     _commit_agent_tests(cwd)
     seen: dict[str, Any] = {}
     with patch(
-        'orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock, side_effect=_agent(cwd, seen, then),
+        'orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock, side_effect=_agent(cwd, seen, then, runs_pytest=runs_pytest),
     ):
         await workflow._invoke(IMPLEMENTER, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
     return config, cwd, seen
@@ -134,3 +139,24 @@ class TestTheInvocationRecordsItsAgentsPytestRuns:
 
         assert seen['pytest_record_dir'] is None
         assert _sessions(config.project_root) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+async def test_an_invocation_whose_agent_ran_no_pytest_removes_its_record_dir_without_a_thread_hop(
+    git_repo, git_ops, task_assignment, monkeypatch: pytest.MonkeyPatch,
+):
+    offloaded: list[Callable[..., Any]] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _spy(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        offloaded.append(fn)
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', _spy)
+
+    _, _, seen = await _invoke(git_repo, git_ops, task_assignment, _succeeds, runs_pytest=False)
+
+    assert seen['pytest_record_dir'] is not None
+    assert not seen['pytest_record_dir'].exists()
+    assert ingest_record_dir not in offloaded
