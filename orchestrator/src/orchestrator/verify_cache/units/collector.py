@@ -478,7 +478,7 @@ def session_alive(sid: int, *, proc: Path = PROC) -> bool:
 
 
 def process_running(pid: int, *, proc: Path = PROC) -> bool:
-    """Whether *pid* is listed in *proc* and is in no state but zombie (Z) or dead (X)."""
+    """Whether *pid* is listed in *proc* in a state other than zombie (Z) or dead (X)."""
     fields = _stat_after_name(proc / str(pid))
     return fields is not None and len(fields) > 0 and fields[0] not in ('Z', 'X')
 
