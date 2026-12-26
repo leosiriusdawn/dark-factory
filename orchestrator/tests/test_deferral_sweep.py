@@ -48,7 +48,8 @@ from orchestrator.deferral_sweep import (
     run_deferral_sweep_pass,
 )
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.scheduler import Scheduler
+from orchestrator.pause_policy import PauseClass
+from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
 
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 STAMPED = NOW - timedelta(hours=1)
@@ -257,6 +258,9 @@ class SweepRig:
 
     def expired_events(self) -> list[dict]:
         return self.events.fetch_events_by_type(EventType.deferral_expired)
+
+    def pass_events(self) -> list[dict]:
+        return self.events.fetch_events_by_type(EventType.deferral_sweep_pass)
 
 
 def until_condition_request(expires_at: datetime, condition: str = 'the carrier lands') -> dict[str, Any]:
@@ -664,3 +668,179 @@ class TestHolders:
         assert report.failed == 1
         assert report.flipped == 1
         assert _holder_lost_events(rig) == []
+
+
+class RefusingOneFlip(RecordingTasks):
+    """The rig's Scheduler, except that one task's status write is refused by a gate."""
+
+    def __init__(self, inner: Scheduler, refused_task_id: str) -> None:
+        super().__init__(inner)
+        self._refused = refused_task_id
+
+    async def set_task_status(
+        self, task_id: str, status: TaskStatus, *,
+        agent_id: str | None, client_op_id: str | None, expected_stamped_at: str | None,
+    ) -> dict | None:
+        if task_id != self._refused:
+            return await super().set_task_status(
+                task_id, status, agent_id=agent_id, client_op_id=client_op_id,
+                expected_stamped_at=expected_stamped_at,
+            )
+        self.writes.append({'task_id': task_id, 'status': status})
+        raise SetTaskStatusRejected(task_id, 'some_gate', 'refused by the fixture gate')
+
+    def writes_for(self, task_id: str) -> int:
+        return sum(1 for write in self.writes if write['task_id'] == task_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.spawns_agent_cli
+class TestGuards:
+    """Rows 16 and 18: a paused scheduler, and the merge lane's custody."""
+
+    async def _past_grace(self, rig: SweepRig, holder: ClaudeHolder, *titles: str) -> list[str]:
+        task_ids = [(await rig.held_by(title, holder.pid))[0] for title in titles]
+        holder.kill()
+        first_seen_dead = rig.clock()
+        await rig.sweep()
+        rig.clock.set(first_seen_dead + timedelta(seconds=GRACE_SECS + 1))
+        return task_ids
+
+    async def test_a_paused_scheduler_is_noticed_and_released_only_after_resume(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        task_id, _ = await rig.held_by('paused', claude_holder.pid)
+        claude_holder.kill()
+        rig.scheduler.pause('test', PauseClass.OPERATOR)
+        first_seen_dead = rig.clock()
+
+        await rig.sweep()
+
+        [notice] = rig.queue.get_pending()
+        assert 'will be released when the scheduler resumes' in notice.detail
+
+        rig.clock.set(first_seen_dead + timedelta(seconds=GRACE_SECS + 1))
+        report = await rig.sweep()
+
+        assert (report.would_flip, report.flipped) == (1, 0)
+        assert (await rig.task(task_id))['status'] == 'deferred'
+
+        rig.scheduler.resume(PauseClass.OPERATOR)
+        report = await rig.sweep()
+
+        assert (report.would_flip, report.flipped) == (0, 1)
+        assert (await rig.task(task_id))['status'] == 'pending'
+
+    async def test_a_row_the_merge_lane_holds_is_kept_and_its_neighbour_released(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        in_merge, free = await self._past_grace(rig, claude_holder, 'in merge', 'free')
+        rig.held = frozenset({in_merge})
+
+        report = await rig.sweep()
+
+        assert dict(report.surfaced) == {in_merge: SurfaceReason.MERGE_IN_FLIGHT}
+        assert (await rig.task(in_merge))['status'] == 'deferred'
+        assert (await rig.task(free))['status'] == 'pending'
+
+    async def test_an_unreadable_merge_lane_holds_a_lapsing_row_for_one_pass(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        [task_id] = await self._past_grace(rig, claude_holder, 'lapsing')
+        rig.merge_raises = True
+
+        report = await rig.sweep()
+
+        assert dict(report.surfaced) == {task_id: SurfaceReason.MERGE_UNREADABLE}
+        assert (await rig.task(task_id))['status'] == 'deferred'
+
+        rig.merge_raises = False
+        report = await rig.sweep()
+
+        assert report.flipped == 1
+        assert dict(report.surfaced) == {}
+        assert (await rig.task(task_id))['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+@pytest.mark.usefixtures('code_default_config')
+class TestStormAndEvents:
+    """Rows 19 and 28: the failure-streak alarm and the edge-triggered pass event."""
+
+    async def test_a_flip_refused_five_times_files_one_alarm_and_stops_until_restamped(
+        self, rig: SweepRig,
+    ):
+        task_id, record = await rig.until_condition('refused', expires_in=timedelta(hours=1))
+        rig.tasks = refusing = RefusingOneFlip(rig.scheduler, task_id)
+        rig.pass_expiry(record)
+        streak = rig.scheduler.config.deferral_flip_failure_streak
+
+        for _ in range(streak - 1):
+            report = await rig.sweep()
+            assert report.failed == 1
+            assert rig.queue.get_pending() == []
+
+        report = await rig.sweep()
+
+        [alarm] = rig.queue.get_pending()
+        assert alarm.level == 2
+        assert alarm.severity == 'urgent'
+        assert alarm.agent_role == SWEEP_AGENT
+        assert alarm.category == 'deferral_flip_stuck'
+        assert f'task {task_id}' in alarm.summary
+        assert refusing.writes_for(task_id) == streak
+
+        for _ in range(3):
+            report = await rig.sweep()
+            assert (report.evaluated, report.failed) == (1, 0)
+        assert refusing.writes_for(task_id) == streak
+        assert len(rig.queue.get_pending()) == 1
+
+        restamped = await rig.defer(
+            task_id, until_condition_request(datetime.now(UTC) + timedelta(hours=1)),
+        )
+        assert restamped['stamped_at'] != record['stamped_at']
+        rig.pass_expiry(restamped)
+
+        report = await rig.sweep()
+
+        assert refusing.writes_for(task_id) == streak + 1
+        assert report.failed == 1
+        assert len(rig.queue.get_pending()) == 1
+
+    async def test_the_pass_event_fires_only_when_something_changed(self, rig: SweepRig):
+        for n in range(5):
+            await rig.new_task(f'unrecorded {n}', status='deferred')
+
+        for _ in range(3):
+            await rig.sweep()
+
+        [event] = rig.pass_events()
+        assert event['data'] == {
+            'evaluated': 5, 'flipped': 0, 'would_flip': 0, 'notified': 0, 'surfaced': 5,
+            'failed': 0,
+        }
+
+        await rig.new_task('unrecorded 5', status='deferred')
+        await rig.sweep()
+
+        events = rig.pass_events()
+        assert len(events) == 2
+        assert (events[-1]['data']['evaluated'], events[-1]['data']['surfaced']) == (6, 6)
+
+        _, record = await rig.until_condition('expires', expires_in=timedelta(hours=1))
+        await rig.sweep()
+
+        assert len(rig.pass_events()) == 2
+
+        rig.pass_expiry(record)
+        await rig.sweep()
+
+        events = rig.pass_events()
+        assert len(events) == 3
+        assert (events[-1]['data']['flipped'], events[-1]['data']['surfaced']) == (1, 6)
