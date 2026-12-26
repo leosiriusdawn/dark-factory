@@ -28,6 +28,7 @@ from _merge_tool_calls import (
     call_merge_request,
     call_merge_status,
 )
+from shared.branch_names import QueuedBranch
 from shared.merge_state import EPISTEMIC_STATES, MergeReason
 from shared.task_read import TaskFound
 
@@ -2290,7 +2291,6 @@ class TestBoundaryTableMcpSurface:
         from orchestrator.merge_lane.worker import (
             MergeRequest,
         )
-        from shared.branch_names import QueuedBranch
 
         queued_spy: list[int] = []
         monkeypatch.setattr(
@@ -3686,7 +3686,6 @@ class TestDecidedRequestSurfacesAgree:
             MergeRequest,
             enqueue_merge_request,
         )
-        from shared.branch_names import QueuedBranch
 
         server, mq, store = _server_over_a_real_lane(tmp_path)
         req = MergeRequest(

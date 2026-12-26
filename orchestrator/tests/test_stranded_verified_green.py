@@ -37,6 +37,7 @@ from _startup_harness import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -1618,8 +1619,6 @@ class TestSubmitVerifiedGreenMergeRequest:
         pipeline_depth: Callable[[], int] | None = None,
         task_priority: TaskPriorityLookup | None = None,
     ):
-        from shared.branch_names import QueuedBranch
-
         queue = merge_queue if merge_queue is not None else asyncio.Queue()
         cfg = config
         if cfg is None:

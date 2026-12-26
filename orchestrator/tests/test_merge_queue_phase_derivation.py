@@ -37,6 +37,7 @@ from unittest.mock import MagicMock
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeClock, FakeVerifier, lane_scene_config
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -108,8 +109,6 @@ def _make_request(
     request_liveness.py (per-file duplication convention — see this file's
     module docstring).
     """
-    from shared.branch_names import QueuedBranch
-
     from orchestrator.merge_lane.types import MergeRequest
 
     return MergeRequest(

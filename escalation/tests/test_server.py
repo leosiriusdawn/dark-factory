@@ -29,6 +29,7 @@ from _pending_tool_fixtures import _get_pending
 from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
+from shared.branch_names import QueuedBranch
 from shared.merge_state import MergeReason
 
 from escalation import server as escalation_server
@@ -61,7 +62,6 @@ try:
         SpeculativeItem,
         SpeculativeMergeWorker,
     )
-    from shared.branch_names import QueuedBranch
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
@@ -73,7 +73,6 @@ except ImportError:
     EventStore: Any = None
     EventType: Any = None
     MergeRequest: Any = None
-    QueuedBranch: Any = None
     RealMergeItem: Any = None
     SpeculativeItem: Any = None
     SpeculativeMergeWorker: Any = None
