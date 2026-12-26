@@ -177,10 +177,11 @@ class TestNarrowedLegs:
 
     def test_a_root_that_names_a_file_admits_that_file(self):
         root = 'tests/scripts/test_only.py'
+        floor = (SelectedFile('tests/other/test_floor.py', None),)
 
-        leg, _ = select_leg(_input(hot=frozenset({root})), _facts(roots=(root,), floor=(SelectedFile(root, None),)))
+        leg, _ = select_leg(_input(hot=frozenset({root})), _facts(roots=(root, 'tests/other'), floor=floor))
 
-        assert leg.files == (SelectedFile(root, SelectionReason.WINDOW_KEPT),)
+        assert leg.files == (*floor, SelectedFile(root, SelectionReason.WINDOW_KEPT))
 
     @pytest.mark.parametrize('selector_input', [
         _input(),
