@@ -5382,6 +5382,7 @@ class TestLandedOutboxConfig:
 class TestDeferralSweepConfig:
     """The deferral sweep's restart-only knobs (plans/deferral-flip-condition-prd.md decision 7)."""
 
+    @pytest.mark.usefixtures('code_default_config')
     def test_defaults(self):
         config = OrchestratorConfig()
         assert config.deferral_sweep_enabled is True

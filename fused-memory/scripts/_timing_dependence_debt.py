@@ -66,6 +66,10 @@
 # virtual_clock_test, so the handler's mark hides no real-clock wait.
 # Task 9884 deleted dashboard/tests/test_charts_axis_labels.py (its one site was the
 # node subprocess timeout) and with it that entry.
+# Task 6526 moved the live fused-memory server rig, and with it its one readiness-poll
+# sleep, out of orchestrator/tests/_trigger_chain_rig.py into
+# orchestrator/tests/_live_fused_memory.py; the entry moved with the site, so the
+# debt is unchanged.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -198,13 +202,13 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_workflow_worktree_missing.py': 2,
     'orchestrator/tests/_host_health_helpers.py': 1,
     'orchestrator/tests/_info_l0_router_fixtures.py': 1,
+    'orchestrator/tests/_live_fused_memory.py': 1,
     'orchestrator/tests/_merge_lane_fakes.py': 1,
     'orchestrator/tests/_poll_responsive.py': 1,
     'orchestrator/tests/_proc_supervision_doubles.py': 1,
     'orchestrator/tests/_real_project_slice.py': 1,
     'orchestrator/tests/_reap_report_wait.py': 1,
     'orchestrator/tests/_tree_scan.py': 1,
-    'orchestrator/tests/_trigger_chain_rig.py': 1,
     'orchestrator/tests/test_agent_cli_guard.py': 1,
     'orchestrator/tests/test_aiosqlite_leak_isolation.py': 1,
     'orchestrator/tests/test_chronic_flake_imports.py': 1,

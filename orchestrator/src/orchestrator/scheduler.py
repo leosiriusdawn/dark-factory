@@ -662,7 +662,9 @@ def _status_write_refusal(
 
 def _landed_payload(response: Any) -> dict:
     """A landed set_task_status write's payload; {} when the reply carries none."""
-    payload, _ = parse_tool_result(response, None, dict)
+    payload, payload_err = parse_tool_result(response, None, dict)
+    if payload_err is not None:
+        logger.warning('set_task_status landed but its reply carried no payload: %s', payload_err)
     return payload if isinstance(payload, dict) else {}
 
 
