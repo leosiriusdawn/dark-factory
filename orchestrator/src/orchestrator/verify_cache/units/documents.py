@@ -1281,19 +1281,23 @@ class SavedPass:
 
 @dataclass(frozen=True)
 class CitedRun:
-    """A live recording of the store, and the citation a decision resting on it gives."""
+    """A live recording of the store, and the citation a decision resting on it gives. begin must not
+    use one *of_no_use_to_begin*: its unit's command differed under an equal launch (A8.4 How a test
+    is started)."""
 
     cites: Citation
     run: RecordedRun
+    of_no_use_to_begin: bool = False
 
     def to_wire(self) -> dict[str, Any]:
-        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire()}
+        return {'cites': self.cites.to_wire(), 'run': self.run.to_wire(), 'of_no_use_to_begin': self.of_no_use_to_begin}
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'run') -> CitedRun:
-        fields = _Fields(raw, where, ('cites', 'run'))
+        fields = _Fields(raw, where, ('cites', 'run', 'of_no_use_to_begin'))
         return cls(Citation.from_wire(fields.mapping('cites'), fields.at('cites')),
-                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')))
+                   RecordedRun.from_wire(fields.mapping('run'), fields.at('run')),
+                   fields.flag('of_no_use_to_begin'))
 
 
 @dataclass(frozen=True)

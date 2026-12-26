@@ -127,5 +127,5 @@ def _decided(
     ask = decide.real_ask(checkout, asker)
     code = (program.identity,)
     return decide.decide(
-        unit_class, test_unit, session, recordings.runs_of(test_unit), lambda run: decide.holds(run, code, ask),
+        unit_class, test_unit, session, recordings.runs_of(test_unit), lambda cited: decide.holds(cited.run, code, ask),
     )
