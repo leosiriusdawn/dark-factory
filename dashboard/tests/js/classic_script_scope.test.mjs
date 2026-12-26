@@ -69,6 +69,7 @@ const EXPECTED_WINDOW_GLOBALS = {
   'endpoint_staleness.js': 'DF_ENDPOINT_STALENESS',
   'poll_scope.js': 'DF_POLL_SCOPE',
   'scheduler_wire.js': 'DF_SCHEDULER_WIRE',
+  'tasks_wire.js': 'DF_TASKS_WIRE',
   'recon_status.js': 'DF_RECON_STATUS',
   'task_vocab.js': 'DF_TASK_VOCAB',
   'task_snapshot.js': 'DF_TASK_SNAPSHOT',
