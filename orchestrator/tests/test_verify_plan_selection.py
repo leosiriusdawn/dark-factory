@@ -7,9 +7,12 @@ census guard would read a glob in this module as a whole-tree scan.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from _verify_artifact_fixtures import (
@@ -20,8 +23,10 @@ from _verify_artifact_fixtures import (
     registry_config,
 )
 
+from orchestrator import verify
 from orchestrator.config import MergeScreenConfig, ModuleConfig
 from orchestrator.task_selector import SELECTOR_VERSION, TaskSelectorInput
+from orchestrator.verify import VerifyResult
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import (
     Leg,
@@ -758,3 +763,41 @@ class TestRestrictedPlanSelector:
 
     def test_a_plan_with_no_selector_stays_without_one(self):
         assert SCENARIOS['production_with_guard_family'].restricted_to(frozenset({'orchestrator'})).selector is None
+
+
+def _scoped_verify(worktree: Path, **kwargs: Any) -> VerifyResult:
+    """A task-scope run_scoped_verification of SOURCE and TOUCHED_TEST whose per-module runs pass unrun."""
+    for path, text in {SOURCE: 'X = 1\n', **CONTENTS}.items():
+        (worktree / path).parent.mkdir(parents=True, exist_ok=True)
+        (worktree / path).write_text(text)
+
+    async def ran(*_args: Any, **_kwargs: Any) -> VerifyResult:
+        return VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ran')
+
+    config = registry_config([ARTIFACT_ORCH_MC], project_root=worktree, verify_admission_enabled=False)
+    with patch.object(verify, 'run_verification', side_effect=ran):
+        return asyncio.run(verify.run_scoped_verification(
+            worktree, config, [ARTIFACT_ORCH_MC], task_files=[SOURCE, TOUCHED_TEST], max_retries=0,
+            role='task', **kwargs,
+        ))
+
+
+class TestScopedVerificationCarriesTheSelector:
+    def test_a_task_verify_records_the_selector_it_was_given(self, tmp_path: Path):
+        given = selector_input()
+
+        result = _scoped_verify(tmp_path, task_selector=given)
+
+        assert result.plan is not None
+        recorded = SelectorContext.from_dict(result.plan['selector'])
+        assert (recorded.mode, recorded.graph_sha, recorded.registry_sha, recorded.wf_days) == (
+            given.mode, given.graph_sha, given.registry_sha, given.wf_days,
+        )
+        assert recorded.would_select is not None
+        assert [leg.module for leg in recorded.would_select] == ['orchestrator']
+
+    def test_a_task_verify_given_no_selector_records_none(self, tmp_path: Path):
+        result = _scoped_verify(tmp_path)
+
+        assert result.plan is not None
+        assert 'selector' not in result.plan
