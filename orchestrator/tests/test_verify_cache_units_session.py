@@ -1,0 +1,279 @@
+"""The session's report (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4 The session, R3, R10),
+built from a hand-made session directory: its session.json, journal, decisions, collected units and
+saved pass, with every observation asked through an injected ask."""
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit, session
+
+from orchestrator.verify_cache.units import collector, decide, journal
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import session as session_report
+from orchestrator.verify_cache.units.observations import Asked, NotAskable
+from orchestrator.verify_cache.units.open_pass import SavedPass, SavedProgram
+
+D, R, E, NR = docs.TestUnitDecision, docs.DecisionReason, docs.TestUnitEnding, docs.NotRecordedReason
+K = docs.ObservationKind
+POLICY_KEY = 'ab' * 8
+UNITS_TEMP_BASE = '/scratch/units'
+IDENTITY = 'identity-2'
+PROGRAM_PATH = '/w/target/debug/deps/harness_modal-0123'
+TESTS = ('beam::cantilever', 'beam::plate', 'beam::shell', 'beam::truss', 'beam::frame', 'beam::arch')
+LAUNCH = docs.RecordedLaunch(
+    docs.ProcessStart(env={'PATH': '/bin'}, cpus=2, affinity=(0, 1), limits={}), files={}, facts={'nextest': '1'},
+)
+START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
+SHARED = docs.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
+TRACKED = docs.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
+
+
+def _command(test_unit: str, env: Mapping[str, str] | None = None) -> docs.TestUnitCommand:
+    start = START if env is None else replace(START, env=env)
+    return docs.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', start)
+
+
+@dataclass
+class Scene:
+    """A session directory being written, and the answers its observations get now."""
+
+    directory: Path
+    answers: dict[str, Asked | NotAskable] = field(default_factory=dict)
+    clock_ns: int = 1_000
+
+    def ask(self, kind: docs.ObservationKind, path: str) -> Asked | NotAskable:
+        return self.answers.get(path) or Asked(_recorded_answer(path), 0)
+
+    def seams(self) -> session_report.Seams:
+        return session_report.Seams(ask=lambda _session_dir, _key: self.ask, host=lambda: 'fallback-host')
+
+    def _tick(self) -> int:
+        self.clock_ns += 10
+        return self.clock_ns
+
+    def entered(
+        self, test_unit: str, unit_dir: str, *, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
+        attempt: int = 1, command_matched: bool | None = None,
+    ) -> journal.Entered:
+        journal.unit_directory(self.directory, unit_dir).mkdir(parents=True)
+        record = journal.Entered(
+            test_unit=test_unit, unit_class=unit_class, attempt=attempt, limit_seconds=None, unit_dir=unit_dir,
+            policy_key=POLICY_KEY, untraced_reason=None if attempt == 1 else journal.UntracedReason.LATER_ATTEMPT,
+            started_ns=self._tick(), pid=1, cwd='/w', unit_temp=f'{UNITS_TEMP_BASE}/df-unit-{unit_dir}',
+            command_matched=command_matched,
+        )
+        journal.append(self.directory, record)
+        return record
+
+    def ran(
+        self, test_unit: str, unit_dir: str, *, exit_code: int = 0, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
+        attempt: int = 1, command_matched: bool | None = None, env: Mapping[str, str] | None = None,
+        observations: tuple[docs.Observation, ...] = (TRACKED,),
+    ) -> collector.CollectedUnit:
+        self.entered(test_unit, unit_dir, unit_class=unit_class, attempt=attempt, command_matched=command_matched)
+        journal.append(self.directory, journal.Ended(unit_dir, exit_code, None, False, 0.25, 0.5))
+        reasons = {NR.FAILED} if exit_code else set()
+        if attempt > 1:
+            reasons.add(NR.LATER_ATTEMPT)
+        collected = collector.CollectedUnit(
+            test_unit=test_unit, unit_class=unit_class, unit_dir=unit_dir, attempt=attempt,
+            ended=E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
+            started_at=NOW + timedelta(seconds=self.clock_ns), wall_seconds=0.5, cpu_seconds=0.25,
+            tracer_cpu_seconds=0.125, command=_command(test_unit, env),
+            outputs=(docs.RecordedOutput(collector.output_placeholder(1), b'out\n'),), observations=observations,
+            writes=(), live=(), reasons=frozenset(reasons), fault=None,
+        )
+        collector.dump_collected(self.directory, collected)
+        return collected
+
+    def replayed(self, test_unit: str) -> None:
+        journal.append(self.directory, journal.Replayed(
+            test_unit=test_unit, unit_class=docs.TestUnitClass.RUST, attempt=1, started_ns=self._tick(), pid=1,
+            policy_key=POLICY_KEY,
+        ))
+
+    def decided(
+        self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[docs.Observation, ...] = (TRACKED,),
+        reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
+    ) -> docs.CitedRun | None:
+        held = None
+        if decision is not D.RUN:
+            recorded = replace(run(test_unit, unit_class=unit_class, observations=observations, cpu_seconds=0.75),
+                               command=_command(test_unit))
+            held = docs.CitedRun(docs.Citation(3, 7), recorded)
+        decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held))
+        return held
+
+    def report(self) -> docs.SessionReport:
+        return session_report.build_report(self.directory, self.seams())
+
+
+def _recorded_answer(path: str) -> str:
+    return {SHARED.path: SHARED.answer, TRACKED.path: TRACKED.answer}.get(path, 'answer')
+
+
+@pytest.fixture
+def scene(tmp_path: Path) -> Scene:
+    directory = tmp_path / 'session'
+    directory.mkdir()
+    classes = {docs.TestUnitClass.RUST: docs.ClassState.ON, docs.TestUnitClass.INFRA: docs.ClassState.LOG}
+    (directory / journal.SESSION_FILE).write_text(docs.dump_session(session(classes=classes)))
+    journal.append(directory, journal.FirstUse(host='ws-7', pid=1, sid=1, cwd='/w', at=NOW))
+    (directory / journal.PASSES_DIR).mkdir()
+    saved = SavedPass(docs.TestUnitClass.RUST, LAUNCH, (
+        SavedProgram(PROGRAM, PROGRAM_PATH, IDENTITY, TESTS, build()),
+    ))
+    (directory / journal.PASSES_DIR / 'pass-1').write_text(json.dumps(saved.to_wire()))
+    journal.append(directory, journal.Opened(NOW, 'pass-1', (PROGRAM_PATH,)))
+    return Scene(directory)
+
+
+def _unit(report: docs.SessionReport, test_unit: str) -> docs.TestUnitReport:
+    [unit] = [unit for unit in report.units if unit.test_unit == test_unit]
+    return unit
+
+
+def _recordings(report: docs.SessionReport, test_unit: str) -> list[docs.RecordedRun]:
+    return [recording for recording in report.recordings if recording.test_unit == test_unit]
+
+
+def test_a_replayed_unit_cites_its_recording_and_makes_no_new_one(scene: Scene) -> None:
+    unit = rust_unit(TESTS[0])
+    held = scene.decided(unit, D.REPLAY)
+    scene.replayed(unit)
+
+    report = scene.report()
+
+    assert held is not None
+    assert _unit(report, unit) == docs.TestUnitReport(
+        unit, docs.TestUnitClass.RUST, D.REPLAY, R.HELD, E.REPLAYED, None, None, held.cites, 0.75, (), (),
+    )
+    assert _recordings(report, unit) == []
+    assert report.saved_cpu_seconds == 0.75
+
+
+def test_a_would_be_replay_that_passed_is_checked_and_recorded_again_with_its_pass(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    held = scene.decided(unit, D.WOULD_REPLAY)
+    collected = scene.ran(unit, 'u-would', command_matched=True)
+
+    report = scene.report()
+
+    assert held is not None
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.ended) == (D.WOULD_REPLAY, R.HELD, E.PASSED)
+    assert (reported.cpu_seconds, reported.tracer_cpu_seconds, reported.cites) == (0.25, 0.125, held.cites)
+    assert report.checked == 1
+    [recording] = _recordings(report, unit)
+    assert recording.code == (IDENTITY,)
+    assert recording.launch == LAUNCH
+    assert (recording.observations, recording.command, recording.outputs) == (
+        collected.observations, collected.command, collected.outputs,
+    )
+    assert recording.ran_at == collected.started_at
+
+
+def test_a_held_unit_whose_command_differed_ran_naming_the_variable(scene: Scene) -> None:
+    unit = rust_unit(TESTS[2])
+    held = scene.decided(unit, D.REPLAY)
+    scene.ran(unit, 'u-differs', command_matched=False, env={**START.env, 'DF_NEW': 'x'})
+
+    report = scene.report()
+
+    assert held is not None
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.COMMAND_DIFFERS, held.cites)
+    assert (reported.differing, reported.differed) == ((docs.CommandPart.ENV,), ('DF_NEW',))
+    assert report.checked == 0
+
+
+def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:
+    scene.ran('scripts/infra.sh', 'u-infra', unit_class=docs.TestUnitClass.INFRA)
+    unended = rust_unit(TESTS[3])
+    scene.decided(unended, D.RUN, reason=R.NO_RECORDING)
+    scene.entered(unended, 'u-unended')
+
+    report = scene.report()
+
+    infra = _unit(report, 'scripts/infra.sh')
+    assert (infra.decision, infra.reason, infra.ended) == (D.RUN, R.UNDECIDED, E.PASSED)
+    [recording] = _recordings(report, 'scripts/infra.sh')
+    assert recording.code == ()
+    assert recording.launch == docs.RecordedLaunch(START, files={}, facts={})
+    stopped = _unit(report, unended)
+    assert (stopped.reason, stopped.ended, stopped.cpu_seconds) == (R.NO_RECORDING, E.UNENDED, None)
+    assert _recordings(report, unended) == []
+
+
+def test_a_failed_unit_is_not_recorded_and_its_later_attempts_change_nothing(scene: Scene) -> None:
+    unit = rust_unit(TESTS[4])
+    scene.decided(unit, D.RUN, reason=R.NO_RECORDING)
+    scene.ran(unit, 'u-failed', exit_code=1)
+    scene.ran(unit, 'u-again', attempt=2)
+
+    report = scene.report()
+
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.ended) == (D.RUN, R.NO_RECORDING, E.FAILED)
+    assert _recordings(report, unit) == []
+    assert report.not_recorded[NR.FAILED] == 1
+
+
+def test_a_replayed_unit_whose_shared_observation_changed_voids_the_session(scene: Scene) -> None:
+    unit = rust_unit(TESTS[0])
+    scene.decided(unit, D.REPLAY, observations=(TRACKED, SHARED))
+    scene.replayed(unit)
+    scene.answers[SHARED.path] = Asked('sha256:after', 0)
+
+    report = scene.report()
+
+    assert report.divergences == (
+        docs.Divergence(docs.DivergenceKind.SHARED_PATH, unit, docs.TestUnitClass.RUST, None, None),
+    )
+    assert report.void
+
+
+def test_a_unit_whose_shared_observation_an_earlier_test_wrote_is_not_recorded(scene: Scene) -> None:
+    unit = rust_unit(TESTS[5])
+    scene.decided(unit, D.RUN, reason=R.NO_RECORDING)
+    scene.ran(unit, 'u-shared', observations=(TRACKED, SHARED))
+    scene.answers[SHARED.path] = Asked(SHARED.answer, 10**12)
+
+    report = scene.report()
+
+    assert _recordings(report, unit) == []
+    assert report.not_recorded[NR.SHARED_PATH] == 1
+    assert not report.void
+
+
+def test_the_report_names_the_built_programs_their_builds_and_the_host(scene: Scene) -> None:
+    report = scene.report()
+
+    assert report.built == (docs.ProgramTests(PROGRAM, TESTS),)
+    assert report.builds == (build(),)
+    assert report.host == 'ws-7'
+    assert (report.ending, report.canary, report.drawn, report.left_out, report.complete) == (
+        docs.SessionEnding.CLOSED, docs.CanaryResult.NOT_DUE, (), (), True,
+    )
+
+
+def test_a_session_the_collector_abandoned_ends_abandoned(scene: Scene) -> None:
+    (scene.directory / journal.COLLECTOR_STATE).write_text(json.dumps({'ending': 'abandoned'}))
+
+    assert scene.report().ending is docs.SessionEnding.ABANDONED
+
+
+def test_the_report_written_reads_back_equal(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY)
+    scene.ran(unit, 'u-would', command_matched=True)
+    report = scene.report()
+
+    session_report.write_report(scene.directory, report)
+
+    assert docs.load_report((scene.directory / journal.REPORT).read_bytes()) == report
