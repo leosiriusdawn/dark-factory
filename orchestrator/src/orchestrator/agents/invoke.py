@@ -369,25 +369,8 @@ async def invoke_agent(
 
 
 def _recording_runner(runner: CliRunner, record_dir: Path) -> CliRunner:
-    async def run(
-        cmd: list[str],
-        cwd: Path,
-        env: dict[str, str],
-        *,
-        backend: str,
-        model: str,
-        timeout_seconds: float | None = None,
-        stdin_data: bytes | None = None,
-        wrap_argv: ArgvWrapper | None = None,
-        transcript: TranscriptWatch | None = None,
-        placement: CgroupPlacement | None = None,
-    ) -> SubprocessResult:
-        return await runner(
-            cmd, cwd, with_agent_pytest_recording(env, record_dir),
-            backend=backend, model=model, timeout_seconds=timeout_seconds,
-            stdin_data=stdin_data, wrap_argv=wrap_argv, transcript=transcript,
-            **placement_kwargs(placement),
-        )
+    async def run(cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any) -> SubprocessResult:
+        return await runner(cmd, cwd, with_agent_pytest_recording(env, record_dir), **kwargs)
 
     return run
 
