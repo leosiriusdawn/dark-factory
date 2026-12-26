@@ -19,6 +19,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from shared.project_layout import runs_db, verify_outcomes_db
+
 from orchestrator.config import ModuleConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_ledger import (
@@ -42,7 +44,6 @@ from orchestrator.verify_selection import (
     SelectionReason,
     TaskSelectionRecord,
 )
-from shared.project_layout import runs_db, verify_outcomes_db
 
 AT = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 TOUCHED = 'orchestrator/tests/test_touched.py'
