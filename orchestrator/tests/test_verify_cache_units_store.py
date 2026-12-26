@@ -487,3 +487,60 @@ class TestSummary:
             await (store.summary() if operation == 'summary' else _record(store, run()))
 
         assert caught.value.path == db_path
+
+
+def _observed(answer: str) -> tuple[docs.Observation, ...]:
+    return (docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', answer),)
+
+
+class TestRecordingsPerUnit:
+    @pytest.mark.asyncio
+    async def test_a_fifth_recording_of_a_unit_deletes_its_oldest_and_no_other_units(self, store, db_path):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        times = [NOW - timedelta(hours=hours) for hours in (5, 4, 3, 2)]
+        await _record(store, run(other, ran_at=NOW - timedelta(hours=9)),
+                      *(run(unit, ran_at=at, observations=_observed(f'blob:{index}')) for index, at in enumerate(times)))
+        before = _contents(db_path)
+
+        await _record(store, run(unit, ran_at=NOW - timedelta(hours=1), observations=_observed('blob:4')))
+
+        kept = (await store.recordings([unit]))[unit]
+        assert units.RECORDINGS_PER_UNIT == 4
+        assert [recording.run.ran_at for recording in kept] == [NOW - timedelta(hours=hours) for hours in (1, 2, 3, 4)]
+        assert len((await store.recordings([other]))[other]) == 1
+        assert _contents(db_path) == before
+
+    @pytest.mark.asyncio
+    async def test_admitting_older_runs_than_the_kept_four_keeps_the_four_most_recent(self, store):
+        unit = rust_unit('beam::cantilever')
+        await _record(store, *(run(unit, ran_at=NOW - timedelta(hours=hours)) for hours in (1, 2, 3, 4)))
+
+        await _record(store, run(unit, ran_at=NOW - timedelta(hours=8)))
+
+        kept = (await store.recordings([unit]))[unit]
+        assert [recording.run.ran_at for recording in kept] == [NOW - timedelta(hours=hours) for hours in (1, 2, 3, 4)]
+
+
+class TestSnapshot:
+    @pytest.mark.asyncio
+    async def test_a_snapshot_holds_every_live_recording_and_build_with_its_citation(self, db_path):
+        unit, expired = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        [recorded, _] = await _record(_store(db_path), run(unit), run(expired, ran_at=NOW - RECORDING_MAX_AGE),
+                                      event=42)
+        [built] = await _record_build(_store(db_path), build())
+
+        snapshot = await _store(db_path, NOW + timedelta(seconds=1)).snapshot()
+
+        assert snapshot.runs == (docs.CitedRun(docs.Citation(recorded.recording_id, 42), recorded.run),)
+        assert snapshot.builds == (docs.CitedBuild(built.build_id, 7, built.build),)
+
+    @pytest.mark.asyncio
+    async def test_a_snapshot_of_a_missing_file_is_empty_and_creates_nothing(self, store, db_path):
+        assert await store.snapshot() == docs.SessionRecordings((), ())
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_snapshot_of_a_registry_without_the_tables_is_empty(self, db_path):
+        await registry.Registry(db_path).policy_state()
+
+        assert await _store(db_path).snapshot() == docs.SessionRecordings((), ())
