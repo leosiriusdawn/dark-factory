@@ -622,6 +622,18 @@ class TestCensusEscalationHolds:
             ESCALATION_PENDING_ROW, ESCALATION_RULED_ROW, ESCALATION_MISSING_ROW,
         }
 
+    def test_a_root_with_no_escalation_hold_never_looks_for_its_escalation_server(
+        self, census: Any, serve: Any, make_root: Any, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        root = make_root('A')
+        serve({str(root): [_recorded(41, until_condition(expires_at=None))]})
+
+        with caplog.at_level('WARNING', logger='dashboard.config'):
+            result = census('--project-root', str(root), '--check')
+
+        assert result.code == deferral_census.CensusExit.OK, result.out + result.err
+        assert [r.getMessage() for r in caplog.records if r.name == 'dashboard.config'] == []
+
 
 class TestCensusProjects:
     def test_an_unreadable_project_is_named_and_the_rest_still_report(

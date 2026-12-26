@@ -350,6 +350,18 @@ class TestEscalationReader:
 
         assert EscalationReader(url=URL, post=post).states(root, ['esc-1-1']) == {'esc-1-1': None}
 
+    def test_the_first_raise_reads_the_rest_unread_without_asking(self, root: Path) -> None:
+        asked: list[str] = []
+
+        def post(url: str, tool: str, arguments: dict[str, Any], *, timeout: float) -> Any:
+            asked.append(arguments['escalation_id'])
+            raise TimeoutError('hung')
+
+        states = EscalationReader(url=URL, post=post).states(root, ['esc-1-1', 'esc-1-2', 'esc-1-3'])
+
+        assert states == {'esc-1-1': None, 'esc-1-2': None, 'esc-1-3': None}
+        assert asked == ['esc-1-1']
+
     def test_a_tool_error_from_the_server_is_unread(self, root: Path) -> None:
         def raising(tool: str, arguments: Any) -> dict[str, Any]:
             raise RuntimeError('boom')

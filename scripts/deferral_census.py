@@ -7,9 +7,10 @@ Run it as ``uv run --project shared python scripts/deferral_census.py``.
 from __future__ import annotations
 
 import argparse
+import functools
 import sys
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
@@ -196,9 +197,12 @@ class ProjectCensus:
 
 
 def _escalation_states(
-    reader: EscalationReader | None, root: Path, ids: frozenset[str]
+    resolve: Callable[[Path], EscalationReader | None], root: Path, ids: frozenset[str]
 ) -> Mapping[str, EscalationState | None]:
-    if reader is None or not ids:
+    if not ids:
+        return {}
+    reader = resolve(root)
+    if reader is None:
         return {}
     return reader.states(root, sorted(ids))
 
@@ -208,9 +212,13 @@ def census_project(
     target: ProjectTarget,
     *,
     now: datetime,
-    escalations: EscalationReader | None,
+    escalations: Callable[[Path], EscalationReader | None],
 ) -> ProjectCensus | UnreadableProject:
-    """One project's census; *escalations* None means its escalation server is not configured."""
+    """One project's census.
+
+    *escalations* resolves the root's escalation reader, None when the root
+    configures no escalation server. It is called only when a hold needs it.
+    """
     if (unknown := project_report.unknown_project(target)) is not None:
         return unknown
     try:
@@ -327,7 +335,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     store = deferral_store.store_from_args(args)
     now = datetime.now(UTC)
     results = [
-        census_project(store, target, now=now, escalations=_escalation_reader(store, target.root))
+        census_project(store, target, now=now, escalations=functools.partial(_escalation_reader, store))
         for target in targets
     ]
     project_report.render(results, _census_lines, out=sys.stdout)
