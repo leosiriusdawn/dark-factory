@@ -20,6 +20,7 @@ from typing import Any
 import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
+from _verify_cache_units_fixture_project import FixtureProject, begin_answer
 from df_access_classes import tracked_tree_from_ls_files
 from df_child_trace import NotTracing
 
@@ -534,3 +535,53 @@ class TestBeginCall:
         built = [line for line in lines if _PROGRAM in line]
         assert len(built) == 1 and begin.BuildReason.INPUTS_CHANGED.value in built[0]
         assert len([line for line in lines if _OTHER in line]) == 1
+
+
+#: The fixture project's programs and each one's tests.
+_FIXTURE_TESTS: Mapping[str, tuple[str, ...]] = {
+    'fixture-core::reads_data@debug': ('reads_greeting',),
+    'fixture-core@debug': ('tests::adds',),
+    'fixture-tools@debug': ('tests::doubles',),
+}
+
+
+@pytest.fixture
+def fixture_project(tmp_path: Path) -> Iterator[FixtureProject]:
+    made = FixtureProject(tmp_path)
+    yield made
+    made.stop()
+
+
+def _begun_in_verify(project: FixtureProject, on: frozenset[TestUnitClass] = frozenset()) -> tuple[Any, ...]:
+    """What begin answered in a passing verify of *project*, each list sorted by program."""
+    project.session(on)
+    verified = project.verify()
+    assert verified.returncode == 0, (verified.stdout, verified.stderr)
+    answer = begin_answer(verified)
+    return (
+        sorted(answer.build),
+        sorted((entry.program, entry.tests) for entry in answer.left_out),
+        sorted((entry.program, entry.tests) for entry in answer.would_leave_out),
+    )
+
+
+def _fixture_tests(*programs: str) -> list[tuple[str, tuple[str, ...]]]:
+    return sorted((program, _FIXTURE_TESTS[program]) for program in programs)
+
+
+@pytest.mark.host
+def test_on_the_fixture_begin_builds_all_in_log_naming_what_on_leaves_out_and_with_on_what_an_edit_reaches(
+    fixture_project: FixtureProject,
+) -> None:
+    every = sorted(_FIXTURE_TESTS)
+    assert _begun_in_verify(fixture_project) == (every, [], [])
+    assert _begun_in_verify(fixture_project) == (every, [], _fixture_tests(*every))
+
+    assert _begun_in_verify(fixture_project, frozenset({TestUnitClass.RUST})) == ([], _fixture_tests(*every), [])
+
+    tools = fixture_project.checkout / 'crates/tools/src/lib.rs'
+    tools.write_text(tools.read_text() + '\n// an edit that reaches only the program built from this package\n')
+    core = ['fixture-core::reads_data@debug', 'fixture-core@debug']
+    assert _begun_in_verify(fixture_project, frozenset({TestUnitClass.RUST})) == (
+        ['fixture-tools@debug'], _fixture_tests(*core), [],
+    )
