@@ -2875,8 +2875,8 @@ next start with its reason, holder and `since_ts`: it still reads as
 timeout, full-disk and narrowed-retry counters, the per-request landing
 retries (lost CASes and gate re-verifies, docs-lane landings included), and
 the per-branch conflict bounces and chain generations. They keep today's
-clear points and drop after 7 days untouched, so a restart never refunds a
-spent budget. The recent-verify window comes back with its probe round, minus
+clear points (a requeue still starts a request's landing retries afresh) and
+drop after 7 days untouched, so a restart never refunds a spent budget. The recent-verify window comes back with its probe round, minus
 any outcome older than 8 hours, so a restarted lane does not act on stale
 flakiness. `get_merge_queue` shows a waiting entry's `bounces` and the window
 as `speculation.recent_verify`.

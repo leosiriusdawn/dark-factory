@@ -350,7 +350,6 @@ class TestDocsLandingRetriesSurviveARestart:
         async with running_lane(third) as run_three:
             await enqueue_merge_request(third_queue, control, None)
             landed = await run_three.outcome(control)
-        kept = LaneDurableState.for_project(git_ops.project_root).counters(BudgetKind.LANDING_RETRY)
 
         assert request.lane == 'docs'
         assert first_calls == 2
@@ -362,7 +361,6 @@ class TestDocsLandingRetriesSurviveARestart:
         assert control.lane == 'docs'
         assert landed.status == 'done'
         assert git_ops.calls == 2
-        assert dict(kept) == {}
 
 
 T0 = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)

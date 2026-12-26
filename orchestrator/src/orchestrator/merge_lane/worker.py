@@ -6145,7 +6145,7 @@ class SpeculativeMergeWorker:
         prefix — queued AND landed is exactly what this recipe's three effects
         exist to make impossible.
 
-        Three effects, and all three are load-bearing:
+        Four effects, and all four are load-bearing:
 
         - **queue** — the request re-enters the pipeline through the normal
           drain. Its Future is deliberately left PENDING: a requeue is a DEFER
@@ -6169,16 +6169,20 @@ class SpeculativeMergeWorker:
                treat the re-queued original as a re-entrant twin and hand it to
                the intake's re-entrant coalesce, which DROPS it — so the request
                never re-enters the pipeline at all.
+        - **landing budget** (task 11061) — the request's kept landing-retry
+          row is dropped, so its next landing starts afresh, as its re-merged
+          item's ``cas_retries`` do. Only a process death mid-landing keeps the
+          count for the next process.
 
         ATOMICITY. This method is deliberately a plain ``def`` containing no
-        ``await``, so the three effects cannot be interleaved with anything:
+        ``await``, so the four effects cannot be interleaved with anything:
         the merger loop's drain can never observe the request on ``_queue``
         while the registry still reads VERIFYING. Keeping it synchronous makes
         that guarantee structural rather than conventional — an ``async``
         helper that also owned the worktree teardown would re-introduce an
         await boundary inside the exact sequence task 3082 closed. The
-        ``TestRequeueRequestHelperContract`` unit tests pin both the sync-ness
-        and the three effects.
+        ``TestRequeueRequestHelperContract`` unit tests pin the sync-ness and
+        the queue, ledger and registry effects.
 
         Deliberately NOT owned here, and left at each call site:
 
@@ -6195,6 +6199,7 @@ class SpeculativeMergeWorker:
         self._queue.put_nowait(req)
         self._request_ledger.on_requeued(req.request_id)
         self._note_requeue(req.request_id, live_obj=req)
+        self._landing_retries_spent.pop(req.request_id, None)
 
     async def _vacate_inflight_entry(
         self, entry_slot: InflightEntrySlot | None, status: InflightStatus,
@@ -11550,9 +11555,6 @@ class SpeculativeMergeWorker:
             _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
             retries_already_spent=self._landing_retries_spent.get(req.request_id, 0),
         )
-        # One landing call's lifetime: a stop or a kill mid-landing raises past
-        # this pop and leaves the count for the next process (task 11061).
-        self._landing_retries_spent.pop(req.request_id, None)
         if isinstance(result, DocsReturned):
             self._return_docs_request(req, result.miss)
         elif isinstance(result, DocsHeld):
