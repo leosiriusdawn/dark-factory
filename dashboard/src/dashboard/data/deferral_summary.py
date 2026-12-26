@@ -53,7 +53,7 @@ __all__ = [
     'HoldState',
     'carrier_ids',
     'deferral_row_fields',
-    'escalation_ids',
+    'escalation_holds',
     'escalation_states',
     'read_liveness',
     'session_holders',
@@ -178,31 +178,42 @@ def carrier_ids(rows: Iterable[Mapping[str, Any]]) -> frozenset[int]:
     )
 
 
-def escalation_ids(rows: Iterable[Mapping[str, Any]]) -> frozenset[str]:
-    """The escalation of every DEFERRED row held until an escalation is ruled."""
-    return frozenset(
-        record.escalation_id
-        for record in (_record_of(row) for row in rows if _is_deferred(row))
-        if isinstance(record, UntilEscalationDeferral)
-    )
+def escalation_holds(rows: Iterable[Mapping[str, Any]]) -> dict[str, datetime]:
+    """Each escalation a DEFERRED row is held on, with the latest ``stamped_at`` among those rows."""
+    holds: dict[str, datetime] = {}
+    for record in (_record_of(row) for row in rows if _is_deferred(row)):
+        if isinstance(record, UntilEscalationDeferral):
+            previous = holds.get(record.escalation_id)
+            if previous is None or record.stamped_at > previous:
+                holds[record.escalation_id] = record.stamped_at
+    return holds
 
 
 def _escalation_state(
-    escalation_id: str, lookup: StatusLookup
+    escalation_id: str, held_since: datetime, lookup: StatusLookup
 ) -> EscalationState | None:
     status = lookup.found.get(escalation_id)
     if status is not None:
         return escalation_state_of(status)
-    return EscalationState.NOT_FOUND if lookup.complete else None
+    if lookup.proves_absent(escalation_id, existed_by=held_since):
+        return EscalationState.NOT_FOUND
+    return None
 
 
 def escalation_states(
-    ids: Iterable[str], lookup: StatusLookup | None
+    holds: Mapping[str, datetime], lookup: StatusLookup | None
 ) -> dict[str, EscalationState | None]:
-    """Each escalation in *ids* as a hold reads it; ``None`` where *lookup* cannot say."""
+    """Each held escalation as its hold reads it; ``None`` where *lookup* cannot say.
+
+    *holds* maps each escalation to its latest hold stamp: a walk older than
+    that stamp cannot prove the escalation absent.
+    """
     if lookup is None:
-        return dict.fromkeys(ids)
-    return {escalation_id: _escalation_state(escalation_id, lookup) for escalation_id in ids}
+        return dict.fromkeys(holds)
+    return {
+        escalation_id: _escalation_state(escalation_id, held_since, lookup)
+        for escalation_id, held_since in holds.items()
+    }
 
 
 def session_holders(rows: Iterable[Mapping[str, Any]]) -> dict[int, ProcessIdentity]:

@@ -72,7 +72,7 @@ from dashboard.data.census import (
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
 from dashboard.data.deferral_summary import (
     carrier_ids,
-    escalation_ids,
+    escalation_holds,
     escalation_states,
     read_liveness,
     session_holders,
@@ -733,15 +733,15 @@ async def _read_hold_escalations(
 ) -> Mapping[str, EscalationState | None]:
     """Each deferred until_escalation hold's escalation in *project_root*'s queue.
 
-    A unit with no such hold reads no corpus.
+    A unit with no such hold reads no corpus. A walk older than a hold leaves that hold's escalation unread.
     """
-    ids = escalation_ids(rows.value or [])
-    if not ids:
+    holds = escalation_holds(rows.value or [])
+    if not holds:
         return {}
     corpus = await serve_corpus(
         corpus_queues(config), now=now, wait_seconds=HOLD_ESCALATIONS_WAIT_SECONDS,
     )
-    return escalation_states(ids, escalation_statuses(corpus, project_root, ids))
+    return escalation_states(holds, escalation_statuses(corpus, project_root, holds))
 
 
 def unmeasured_snapshot(
