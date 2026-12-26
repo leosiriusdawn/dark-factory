@@ -475,14 +475,26 @@ def session_alive(sid: int, *, proc: Path = PROC) -> bool:
     return any(_session_of(Path(entry.path)) == sid for entry in os.scandir(proc) if entry.name.isdigit())
 
 
+def process_running(pid: int, *, proc: Path = PROC) -> bool:
+    """Whether *pid* is listed in *proc* and is in no state but zombie (Z) or dead (X)."""
+    fields = _stat_after_name(proc / str(pid))
+    return fields is not None and len(fields) > 0 and fields[0] not in ('Z', 'X')
+
+
 def _session_of(process: Path) -> int | None:
     """The session id of the process whose /proc directory is *process*; None once it is gone."""
+    fields = _stat_after_name(process)
+    return int(fields[3]) if fields is not None and len(fields) > 3 else None
+
+
+def _stat_after_name(process: Path) -> list[str] | None:
+    """The fields of <process>/stat after the ') ' that ends the process's name, from its state
+    on; None once the process is gone."""
     try:
         text = (process / 'stat').read_text()
     except OSError:
         return None
-    after_name = text[text.rfind(')') + 2:].split()
-    return int(after_name[3]) if len(after_name) > 3 else None
+    return text[text.rfind(')') + 2:].split()
 
 
 def checkout_from_conf(session_dir: Path, policy_key: str) -> Checkout:
@@ -507,11 +519,13 @@ def _git(root: Path, *arguments: str) -> str:
 @dataclass(frozen=True)
 class Seams:
     """What a collector asks of the world: a monotonic clock and a pause on it, whether a session
-    id is alive, the wall clock, and the checkout a session's policy names."""
+    id is alive, whether a pid is still running, the wall clock, and the checkout a session's
+    policy names."""
 
     clock: Callable[[], float] = time.monotonic
     pause: Callable[[float], None] = _pause
     alive: Callable[[int], bool] = session_alive
+    running: Callable[[int], bool] = process_running
     now: Callable[[], datetime] = utc_now
     checkout_of: Callable[[Path, str], Checkout] = checkout_from_conf
 
