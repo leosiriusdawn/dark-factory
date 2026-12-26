@@ -244,12 +244,14 @@ def _make_spec_item(tmp_path: Path, *, speculative: bool):
     left as an auto-attribute MagicMock) because full ``snapshot()`` calls
     build an 'entries' dict per queued item and compute
     ``max(0.0, now - req.enqueued_at)``, which raises TypeError comparing a
-    bare MagicMock against a float.
+    bare MagicMock against a float. ``branch.bare_id`` is a real str for the
+    same reason: each entry's ``bounces`` reads the kept conflict-bounce
+    count, whose row key is built from it (task 11061).
     """
     from orchestrator.merge_lane.types import RealMergeItem
 
     return RealMergeItem(
-        request=MagicMock(enqueued_at=1_000_000.0),
+        request=MagicMock(enqueued_at=1_000_000.0, **{'branch.bare_id': 'task/spec'}),
         merge_result=MagicMock(merge_commit='deadbeef01234567890a'),
         merge_wt=tmp_path / '_merge-x',
         base_sha='aabbccdd00000000aaaa',
