@@ -2182,7 +2182,7 @@ session:
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
-| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`) or `unowned` (the orphan) |
+| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`, and kept across a restart) or `unowned` (the orphan) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__escalation__get_warm_lane_status` | The task-dispatch warm-lane pool: its census (`size` / `n_free` / `n_assigned_dispatched` / `n_pinned_non_dispatched` / `n_unknown_dispatch` / `n_quarantined`) plus one row per lane, giving the in-memory `state`, the assigned `task_id`, whether that task is `dispatched`, and the durable `.lane-state` record (`record_state`, `record_task_id`). For PINNED triage, read the rows whose `dispatched` is `false`; `null` there means unknown or not assigned. A row with `state` null is a record-only lane. A set `records_error` means the durable records were unreadable: every `record_*` and `census.n_quarantined` is then null. `enabled: false` with `unavailable_reason` means the pool is off |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
@@ -2863,6 +2863,23 @@ filed as `wip_conflict` for such a conflict before task 4838 remain
 candidates, subject to the same `project_root` re-test. A released record still
 needs its human disposition (for example, a WIP recovery branch to reapply),
 but it no longer appears as `owner_esc_id` in `get_merge_halt_status`.
+
+**What the lane keeps across a restart** (task 11061, PRD
+`plans/merge-pool-batches-prd.md` ruling L12). An operator halt from
+`halt_merge_queue` is kept in
+`data/orchestrator/guards/merge_lane/operator_halt.json` and restored at the
+next start with its reason, holder and `since_ts`: it still reads as
+`lane_halt_kind: operator`, has no age bound, and lifts only through
+`unhalt_merge_queue`. The lane's budgets sit in
+`data/orchestrator/guards/merge_lane/lane_state.json`: the per-task verify
+timeout, full-disk and narrowed-retry counters, the per-request landing
+retries (lost CASes and gate re-verifies, docs-lane landings included), and
+the per-branch conflict bounces and chain generations. They keep today's
+clear points and drop after 7 days untouched, so a restart never refunds a
+spent budget. The recent-verify window comes back with its probe round, minus
+any outcome older than 8 hours, so a restarted lane does not act on stale
+flakiness. `get_merge_queue` shows a waiting entry's `bounces` and the window
+as `speculation.recent_verify`.
 
 #### `park_lock_contended` — a blocked merge, **not** a halt
 
