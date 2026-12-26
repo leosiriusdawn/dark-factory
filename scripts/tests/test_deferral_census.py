@@ -17,10 +17,12 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import deferral_census
 import pytest
 from deferral_census import NoValidRecord, RowVerdict, classify_deferred, fails_check, referents
+from deferral_fake_escalation import FakeEscalation
 from deferral_fake_fused_memory import FakeFusedMemory, FakeFusedMemoryServer
 from deferral_store import TaskRow
 from shared.process_identity import Liveness, ProcessIdentity, capture
@@ -29,14 +31,18 @@ from shared.task_deferral import (
     CarriedByDeferral,
     Deferral,
     DeferralKind,
+    EscalationState,
     HeldBySessionDeferral,
     LegacyUnknownDeferral,
     NeedsHumanReason,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
+    escalation_state_of,
     record_to_json,
 )
 from shared.task_statuses import TaskStatus
+from shared.testing_mcp_stub import StubMcpServer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -70,6 +76,10 @@ def planning(*, stamped_at: datetime) -> Deferral:
     return PlanningDeferral(**_stamps(stamped_at))
 
 
+def until_escalation(escalation_id: str) -> Deferral:
+    return UntilEscalationDeferral(escalation_id=escalation_id, **_stamps())
+
+
 def legacy_unknown() -> Deferral:
     return LegacyUnknownDeferral(deferred_at=None, stamped_at=NOW - DAY, stamped_by='migrate-deferrals')
 
@@ -94,10 +104,17 @@ def row(task_id: int, record: Deferral | None = None, **kwargs: Any) -> TaskRow:
 
 
 def classify_one(
-    task_row: TaskRow, *, liveness: Mapping[int, Liveness | None] | None = None
+    task_row: TaskRow,
+    *,
+    liveness: Mapping[int, Liveness | None] | None = None,
+    escalations: Mapping[str, EscalationState | None] | None = None,
 ) -> RowVerdict:
     (verdict,) = classify_deferred(
-        [task_row], now=NOW, carrier_statuses=CARRIER_STATUSES, holder_liveness=liveness or {}
+        [task_row],
+        now=NOW,
+        carrier_statuses=CARRIER_STATUSES,
+        holder_liveness=liveness or {},
+        escalation_states=escalations or {},
     )
     return verdict
 
@@ -215,13 +232,40 @@ class TestClassifyDeferred:
     def test_one_verdict_per_row_in_order_carrying_id_and_title(self) -> None:
         rows = [row(21, carried_by(900)), row(20), row(22, legacy_unknown())]
 
-        verdicts = classify_deferred(rows, now=NOW, carrier_statuses=CARRIER_STATUSES, holder_liveness={})
+        verdicts = classify_deferred(
+            rows, now=NOW, carrier_statuses=CARRIER_STATUSES, holder_liveness={}, escalation_states={}
+        )
 
         assert [(v.task_id, v.title) for v in verdicts] == [
             (21, 'task 21'),
             (20, 'task 20'),
             (22, 'task 22'),
         ]
+
+
+class TestUntilEscalation:
+    @pytest.mark.parametrize(
+        ('state', 'expected'),
+        [
+            (EscalationState.PENDING, None),
+            (EscalationState.RULED, NeedsHumanReason.ESCALATION_RULED),
+            (EscalationState.NOT_FOUND, NeedsHumanReason.ESCALATION_MISSING),
+            (None, NeedsHumanReason.ESCALATION_UNKNOWN),
+        ],
+    )
+    def test_an_escalation_hold_reads_its_escalation(
+        self, state: EscalationState | None, expected: NeedsHumanReason | None
+    ) -> None:
+        verdict = classify_one(row(40, until_escalation('esc-4-1')), escalations={'esc-4-1': state})
+
+        assert verdict.held is DeferralKind.UNTIL_ESCALATION
+        assert verdict.needs_human is expected
+        assert fails_check(verdict) is False
+
+    def test_an_escalation_absent_from_the_states_is_unread(self) -> None:
+        verdict = classify_one(row(40, until_escalation('esc-4-1')), escalations={})
+
+        assert verdict.needs_human is NeedsHumanReason.ESCALATION_UNKNOWN
 
 
 class TestFailsCheck:
@@ -246,12 +290,15 @@ class TestReferents:
             row(34, until_condition(expires_at=NOW + DAY)),
             row(35),
             TaskRow.from_wire(wire_row(36, metadata='[]')),
+            row(37, until_escalation('esc-4-1')),
+            row(38, until_escalation('esc-4-2')),
         ]
 
         found = referents(rows)
 
         assert found.carrier_ids == frozenset({900, 901})
         assert dict(found.holders) == {33: HOLDER}
+        assert found.escalation_ids == frozenset({'esc-4-1', 'esc-4-2'})
 
 
 class TestReadHolderLiveness:
@@ -325,13 +372,19 @@ def row22_fixture() -> list[dict[str, Any]]:
     ]
 
 
-def _needs_human_count(rows: list[dict[str, Any]]) -> int:
+def _needs_human_count(
+    rows: list[dict[str, Any]], escalations: Mapping[str, EscalationState | None] | None = None
+) -> int:
     deferred = [TaskRow.from_wire(r) for r in rows if r['status'] == 'deferred']
     found = referents(deferred)
     statuses = {TaskRow.from_wire(r).task_id: TaskStatus(r['status']) for r in rows}
     liveness = {task_id: deferral_census.read_holder_liveness(holder) for task_id, holder in found.holders.items()}
     verdicts = classify_deferred(
-        deferred, now=datetime.now(UTC), carrier_statuses=statuses, holder_liveness=liveness
+        deferred,
+        now=datetime.now(UTC),
+        carrier_statuses=statuses,
+        holder_liveness=liveness,
+        escalation_states=escalations or {},
     )
     return sum(verdict.needs_human is not None for verdict in verdicts)
 
@@ -507,6 +560,67 @@ class TestCensusCheck:
 
         assert result.code == deferral_census.CensusExit.OK
         assert any('clean' in line for line in result.block(root))
+
+
+ESCALATION_PENDING_ROW, ESCALATION_RULED_ROW, ESCALATION_MISSING_ROW = 111, 112, 113
+ESCALATION_RECORDS: Mapping[str, str] = {'esc-111-1': 'pending', 'esc-112-1': 'resolved'}
+
+
+def escalation_rows() -> list[dict[str, Any]]:
+    return [
+        _recorded(ESCALATION_PENDING_ROW, until_escalation('esc-111-1')),
+        _recorded(ESCALATION_RULED_ROW, until_escalation('esc-112-1')),
+        _recorded(ESCALATION_MISSING_ROW, until_escalation('esc-113-1')),
+    ]
+
+
+@pytest.fixture
+def escalation_server() -> Iterator[StubMcpServer]:
+    with StubMcpServer(stateful=False, tools=FakeEscalation(ESCALATION_RECORDS).answer) as server:
+        yield server
+
+
+def _configure_escalation(root: Path, server: StubMcpServer) -> None:
+    port = urlsplit(server.url).port
+    (root / 'dark-factory-orchestrator.yaml').write_text(
+        f'escalation:\n  host: 127.0.0.1\n  port: {port}\n'
+    )
+
+
+class TestCensusEscalationHolds:
+    def test_check_passes_and_lists_ruled_and_missing_escalation_holds(
+        self, census: Any, serve: Any, make_root: Any, escalation_server: StubMcpServer
+    ) -> None:
+        root = make_root('A')
+        _configure_escalation(root, escalation_server)
+        fake = serve({str(root): escalation_rows()})
+
+        result = census('--project-root', str(root), '--check')
+
+        assert result.code == deferral_census.CensusExit.OK, result.out + result.err
+        assert result.failing(root) == []
+        assert result.listed(root, 'escalation_ruled') == {ESCALATION_RULED_ROW}
+        assert result.listed(root, 'escalation_missing') == {ESCALATION_MISSING_ROW}
+        states = {
+            **{eid: escalation_state_of(status) for eid, status in ESCALATION_RECORDS.items()},
+            'esc-113-1': EscalationState.NOT_FOUND,
+        }
+        count = _needs_human_count(fake.projects[str(root)], states)
+        assert count == 2
+        assert f'needs human: {count}' in [line.strip() for line in result.block(root)]
+
+    def test_a_root_with_no_escalation_server_lists_its_holds_as_unknown(
+        self, census: Any, serve: Any, make_root: Any
+    ) -> None:
+        root = make_root('A')
+        serve({str(root): escalation_rows()})
+
+        result = census('--project-root', str(root), '--check')
+
+        assert result.code == deferral_census.CensusExit.OK, result.out + result.err
+        assert result.listed(root, 'escalation_unknown') == {
+            ESCALATION_PENDING_ROW, ESCALATION_RULED_ROW, ESCALATION_MISSING_ROW,
+        }
 
 
 class TestCensusProjects:
