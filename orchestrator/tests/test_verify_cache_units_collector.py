@@ -241,8 +241,8 @@ class _Clock:
 def _seams(scene: _Scene, ticking: _Clock | None = None, **changes: Any) -> collector.Seams:
     ticking = ticking or _Clock()
     fields: dict[str, Any] = {
-        'clock': ticking, 'pause': ticking.pause, 'alive': lambda sid: True, 'now': lambda: NOW,
-        'checkout_of': lambda session_dir, policy_key: scene.checkout,
+        'clock': ticking, 'pause': ticking.pause, 'alive': lambda sid: True, 'running': lambda pid: False,
+        'now': lambda: NOW, 'checkout_of': lambda session_dir, policy_key: scene.checkout,
     }
     fields.update(changes)
     return collector.Seams(**fields)
@@ -504,10 +504,11 @@ class TestStop:
         assert (scene.session_dir / journal.COLLECTOR_STOP).exists()
 
 
-def _process(proc: Path, pid: int, sid: int) -> None:
-    """A /proc entry for *pid* in session *sid*, its name holding the ') ' its parser must skip."""
+def _process(proc: Path, pid: int, sid: int, *, state: str = 'S') -> None:
+    """A /proc entry for *pid* in session *sid* and in *state*, its name holding the ') ' its parser
+    must skip."""
     (proc / str(pid)).mkdir(parents=True)
-    (proc / str(pid) / 'stat').write_text(f'{pid} (odd) name) S 1 {pid} {sid} 0 -1 4194560\n')
+    (proc / str(pid) / 'stat').write_text(f'{pid} (odd) name) {state} 1 {pid} {sid} 0 -1 4194560\n')
 
 
 class TestSessionAlive:
@@ -531,6 +532,22 @@ class TestSessionAlive:
         (tmp_path / 'self').mkdir()
 
         assert not collector.session_alive(4000, proc=tmp_path)
+
+
+class TestProcessRunning:
+    @pytest.mark.parametrize(('state', 'running'), [('S', True), ('R', True), ('Z', False), ('X', False)],
+                             ids=['sleeping', 'running', 'zombie', 'dead'])
+    def test_a_listed_process_runs_unless_it_is_a_zombie_or_dead(
+        self, tmp_path: Path, state: str, running: bool,
+    ) -> None:
+        _process(tmp_path, 300, 4000, state=state)
+
+        assert collector.process_running(300, proc=tmp_path) is running
+
+    def test_a_pid_with_no_proc_entry_is_not_running(self, tmp_path: Path) -> None:
+        (tmp_path / 'self').mkdir()
+
+        assert not collector.process_running(300, proc=tmp_path)
 
 
 class TestThePassesPrograms:
