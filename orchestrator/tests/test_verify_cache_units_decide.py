@@ -3,10 +3,11 @@ it from. Observations are asked through a fake ask; no client runs."""
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, run, rust_unit, session
@@ -43,7 +44,10 @@ def _holding(*recording_ids: int):
 _CANDIDATES = tuple(_cited(recording_id, hours_ago=recording_id) for recording_id in range(1, 7))
 
 
-def _decide(candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds=lambda _run: True, **given) -> decide.Decided:
+def _decide(
+    candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds: Callable[[docs.RecordedRun], bool] = lambda _run: True,
+    **given: Any,
+) -> decide.Decided:
     return decide.decide(TestUnitClass.RUST, _UNIT, session(**given), candidates, holds)
 
 
@@ -54,7 +58,7 @@ class TestDecide:
         assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.RETRY, None)
 
     @pytest.mark.parametrize('given', [{'pinned_units': frozenset({_UNIT})}, {'pinned_programs': frozenset({PROGRAM})}])
-    def test_a_pinned_unit_or_a_unit_of_a_pinned_program_runs(self, given: Mapping[str, frozenset[str]]) -> None:
+    def test_a_pinned_unit_or_a_unit_of_a_pinned_program_runs(self, given: Mapping[str, Any]) -> None:
         assert _decide(**given).reason is DecisionReason.PINNED
 
     def test_unreadable_flake_debt_runs_every_unit(self) -> None:

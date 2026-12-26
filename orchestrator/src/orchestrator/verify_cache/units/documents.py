@@ -200,6 +200,12 @@ def rust_unit_id(program: str, test: str) -> str:
     return f'{program}${test}'
 
 
+def rust_unit_program(test_unit: str) -> str:
+    """The program of the Rust unit *test_unit*, the inverse of rust_unit_id."""
+    require_test_unit(TestUnitClass.RUST, test_unit, 'test_unit')
+    return test_unit.partition('$')[0]
+
+
 def require_test_unit(unit_class: TestUnitClass, test_unit: str, where: str) -> None:
     """ValueError unless *test_unit* names a unit of *unit_class*; a Rust unit is ``<program>$<test>``."""
     if not test_unit:

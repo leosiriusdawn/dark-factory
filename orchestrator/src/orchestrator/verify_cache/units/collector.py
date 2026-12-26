@@ -97,6 +97,14 @@ def output_placeholder(index: int) -> str:
     return f'{OUTPUT_PLACEHOLDER_PREFIX}{index}{OUTPUT_PLACEHOLDER_SUFFIX}'
 
 
+def output_index(placeholder: str) -> int:
+    """The index *placeholder* is output_placeholder of; ValueError when it is none."""
+    digits = placeholder.removeprefix(OUTPUT_PLACEHOLDER_PREFIX).removesuffix(OUTPUT_PLACEHOLDER_SUFFIX)
+    if not (digits.isascii() and digits.isdigit()) or output_placeholder(int(digits)) != placeholder:
+        raise ValueError(f'{placeholder!r} is no output placeholder')
+    return int(digits)
+
+
 @dataclass(frozen=True)
 class Checkout:
     """The checkout a policy names, as observe sees it: its root, the git store it shares, what it

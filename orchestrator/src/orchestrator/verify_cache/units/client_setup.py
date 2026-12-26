@@ -32,7 +32,7 @@ from orchestrator.verify_cache.units.documents import DocumentError, load_policy
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
 
-#: FNV-1a 64-bit, which policy_key and the client both hash with.
+#: FNV-1a 64-bit, which fnv1a_hex and the client both hash with.
 FNV_OFFSET: Final = 0xCBF29CE484222325
 FNV_PRIME: Final = 0x100000001B3
 _FNV_MASK: Final = (1 << 64) - 1
@@ -67,13 +67,18 @@ class ClientConf:
     tracer: StraceTemplate | NotTracing
 
 
-def policy_key(policy_path: str) -> str:
-    """The FNV-1a 64-bit hash of *policy_path*'s bytes, in hex: the conf's name, which the client
-    computes the same way from the absolute path it was given."""
+def fnv1a_hex(data: bytes) -> str:
+    """The FNV-1a 64-bit hash of *data*, in 16 hex digits, as the client computes it."""
     hashed = FNV_OFFSET
-    for byte in os.fsencode(policy_path):
+    for byte in data:
         hashed = ((hashed ^ byte) * FNV_PRIME) & _FNV_MASK
     return f'{hashed:016x}'
+
+
+def policy_key(policy_path: str) -> str:
+    """The hash of *policy_path*'s bytes: the conf's name, which the client computes the same way
+    from the absolute path it was given."""
+    return fnv1a_hex(os.fsencode(policy_path))
 
 
 def prepare(
