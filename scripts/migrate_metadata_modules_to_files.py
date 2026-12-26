@@ -7,20 +7,22 @@ with the final dry-run reporting zero pending actions.
 
 Behaviour per task carrying ``metadata.modules``:
 
-- If ``metadata.files`` is missing or empty: copy ``modules`` into ``files``
-  SANITIZED THROUGH THE LOCK CHARTER (``shared.locking.strip_directory_locks``),
+- If ``metadata.files`` declares no file (``shared.declared_files``: it is
+  absent, empty, or a list with no non-blank str entry): copy ``modules`` into
+  ``files`` SANITIZED THROUGH THE LOCK CHARTER
+  (``shared.locking.strip_directory_locks``),
   then drop ``modules``. The sanitization is not optional politeness: the
   server rejects any ``metadata.files`` write carrying a directory-shaped entry
   (``_reject_directory_locks_in_update_metadata``), so a verbatim copy of a
   directory-shaped ``modules`` is a guaranteed write failure. Measured across
   the seven live corpora, ALL of the copy-branch tasks were all-directory.
 - If the sanitized list is EMPTY — nothing in ``modules`` was file-level —
-  ``files`` is deliberately left empty (an absent key stays absent, an existing
+  ``files`` is deliberately left alone (an absent key stays absent, an existing
   ``[]`` stays ``[]``) and the outcome is reported as ``sanitized_empty``, not
   as a copy. Scope is deferred to the architect, which widens it at plan time.
   Reporting this as a copy would claim tasks got their scope back when nothing
   was written.
-- If ``metadata.files`` is non-empty: keep ``files`` as authoritative, drop
+- If ``metadata.files`` declares a file: keep ``files`` as authoritative, drop
   ``modules``.
 
 ``done``/``cancelled``/``deferred`` are skipped BY POLICY, not by necessity:
@@ -70,6 +72,7 @@ from typing import Any, NamedTuple
 
 import _checkout as _checkout
 from _task_db_scan import resolve_project_roots
+from shared.declared_files import declared_files
 
 # `strip_directory_locks` is the one sanctioned metadata.files sanitizer (PRD
 # review-all-s10 D5), from the same module the server-side gate,
@@ -392,7 +395,7 @@ async def _migrate_one_project(
             )
             failed += 1
             continue
-        files = raw_files or []
+        files = declared_files(meta)
 
         # Build a full new metadata dict (None-deletion via merge doesn't
         # work — a merge/append=True keeps existing keys). We copy the existing
