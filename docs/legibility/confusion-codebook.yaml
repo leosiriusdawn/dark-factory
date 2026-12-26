@@ -32275,6 +32275,13 @@ entries:
     manifested_phase: implement
     note: Ruff isort reports I001 on a test file whose import block includes a first-party module (escalation.landing_index) that does not exist yet, which is the TDD RED state. The digest shows the I001 error on that same import block.
     evidence_quote: They run over a real tmp directory and import `escalation.landing_index`, which does not exist yet.
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 52233959-8523-4c8b-ac80-ac6c17a6c2cc
+    origin_phase: implement
+    manifested_phase: implement
+    note: Ruff I001 fires on the import block of a test file whose first-party import target is not yet present (the test module raises ImportError), and the agent is committing a test-first change in its task worktree. The digest does not show the module's absence directly, so this match rests on the ImportError and the I001 appearing together.
+    evidence_quote: I001 [*] Import block is un-sorted or un-formatted ... ImportError while importing test module '/home/leo/src/dark-factory/.worktrees/15445/tests/scripts/test_df_child_trace_writes.py'.
   filed_tickets:
   - ticket: tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM
     project_root: /home/leo/src/dark-factory
@@ -32369,6 +32376,13 @@ entries:
     manifested_phase: recon
     note: The digest shows the __fallback__ verify profile running bare pytest/ruff/pyright, which fail as command-not-found because no config is discovered. This is the mechanism the entry title names.
     evidence_quote: __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found"
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 57d916c8-1723-4896-864a-8c729098d0d2
+    origin_phase: verify
+    manifested_phase: recon
+    note: The digest shows the __fallback__ verify profile running bare pytest/ruff/pyright, and every command failing as command-not-found. The recon session records this failure in its not_found signal.
+    evidence_quote: 's''s __fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found". Fix: tests/orchestrator.yaml with test_command/"uv run pytest -q", lint_command/"uv run ruff check", type_check_command/"uv run pyright" makes _discover_module_configs return a non-empty map'
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/dark-factory
@@ -33003,6 +33017,55 @@ entries:
     manifested_phase: unknown
     note: The not_found signal fired on a 'does not exist' error string quoted inside a memory record's prose (record 48, kind amendment). No command actually failed in this session, so the signal reflects quoted documentation text rather than a real failed command.
     evidence_quote: '(record 48) [does not exist] .../<wt> meta root must exist first, or plan-tools exits with \"Error: <meta-root> does not exist\".'
+  - date: '2026-12-25'
+    project: dark_factory
+    session: d9f8d2d4-ed84-4321-af48-42eaf4fd3be2
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Most not_found hits are documentation or prose text, not failed commands: records 59, 456, 778, 1027 and 1047 quote ''does not exist'' or ''not found in'' wording. Record 456 is representative. Records 71, 324 and 1171 are real shell failures, but they do not change this match.'
+    evidence_quote: (record 456) [does not exist] "does not exist; the guard would read '' and fail safe on every run"
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 75857ff1-e003-4b8b-ad81-5f58a56d4398
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal counted 'not found' and 'does not exist' text that came from source code, a source comment, and a codebook YAML quote read by the agent. None of these was an actual failed command. The session has 0 user turns and tool_error is 0, so the not_found count does not reflect a real failure.
+    evidence_quote: '- (record 129) [command not found] orchestrator/src/orchestrator/verify_runner.py:4000:# POSIX "command not found" return code.  A remote shell reached over ssh'
+  - date: '2026-12-25'
+    project: dark_factory
+    session: eb288956-fd7d-4853-876e-9489db89483a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on command-not-found text quoted from documentation prose (record 691) and on a does-not-exist phrase from a docstring (record 306), not on a failed command. The session's only real miss is a grep on a nonexistent path (record 442), which is a separate event.
+    evidence_quote: (record 691) [command not found] 269:# check <file>`` that exits 127 (command not found). ``uv run ruff`` resolves
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 45fa2059-ba9e-41cd-bfde-66217b98e67b
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on text quoted from source code and docstrings, not on a failed command. The digest shows no executed command that failed, and signal_counts.not_found is 3 with all hits in the Not Found section drawn from code/doc text.
+    evidence_quote: (record 28) [does not exist] """Raised when a subprocess cannot start because its ``cwd`` does not exist.
+  - date: '2026-12-25'
+    project: dark_factory
+    session: ada19353-1f40-489b-a8df-1e2cbf104ad6
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on text quoted from source code in a file read, not on a failed command. The title names the same mechanism (not_found firing on quoted text rather than an actual failed command), though the quoted text here is source code rather than documentation prose.
+    evidence_quote: "- (record 221) [no such file or directory] 273\t            raise FileNotFoundError(2, \"No such file or directory\", \"ss\")"
+  - date: '2026-12-25'
+    project: dark_factory
+    session: ccfecd9a-22a1-49a2-9fce-e59dedeea913/subagents/agent-a07f1c44fb49a6842
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The sole fired signal is not_found, and its record text is documentation prose describing ModuleNotFoundError, not a failed command. The digest shows no failed command in this watcher session (tool_error is 0).
+    evidence_quote: '- (record 65) [modulenotfounderror] text: ``ModuleNotFoundError`` gives ``module``; any other ``ImportError`` gives'
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 32192786-cd79-4e74-92dc-a15da68f6901
+    origin_phase: recon
+    manifested_phase: unknown
+    note: The not_found signal fired on the phrase 'does not exist' inside a recon record's prose describing a producer step, not on a failed lookup or command. The digest's own not_found entry is quoted documentation text, which is the mechanism this entry names.
+    evidence_quote: '- (record 40) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies \"does not exist today\": the strand_converted event, the metadata stamp naming pinning records, the conversion playbook row, and the missing escalation-watcher-auto playbook row for category workflow_exit_contract (...'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -33220,6 +33283,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 'landlock_exec: inner command not found: codex'
+  - date: '2026-12-25'
+    project: dark_factory
+    session: d88aeb70-a15f-448d-972f-f846611c2e25
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The digest shows the sandbox's inner exec failing to resolve the codex binary, which the sandbox reports as command-not-found. This matches the entry's mechanism of the Landlock exec unable to resolve a binary in its inner PATH. The origin phase is not clear from the digest, so it is recorded as unknown.
+    evidence_quote: '- landlock_exec: inner command not found: codex'
   filed_tickets:
   - ticket: tkt_0RYHJEFSS7A1W7C28ZZ0S2345M
     project_root: /home/leo/src/dark-factory
@@ -52965,6 +53035,32 @@ candidates:
     origin_phase: unknown
     manifested_phase: ops
     evidence_quote: 'That''s wrong for lists of dicts like `dry_run_proposals`, which are concatenated with no dedup. The step also rests on an older claim that is no longer true: `set_task_status` no longer drops those keys. So following the step doubles the proposals list.'
+- id: cand-20261225-1
+  title: Task-worktree agent's detached `git worktree add` fails under sandbox permissions because the worktree admin dir lives in the main repo's .git
+  cause: A reproduction attempt inside a task worktree tried to create a nested detached worktree. Git writes its admin directory under the main repository's .git, which the sandbox does not permit, so the command fails with Permission denied. The agent is not told that worktree creation is unavailable from inside a task worktree and has no documented alternative for reproducing against a clean HEAD.
+  area: sandbox / worktree tooling
+  first_seen: '2026-12-25'
+  disposition: pending
+  sightings:
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 51549da0-e2e0-45a0-93fd-22d4b2944732
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'fatal: could not create directory of ''/home/leo/src/dark-factory/.git/worktrees/rev15388.boMr'': Permission denied'
+- id: cand-20261225-2
+  title: Revised memory record leaves a superseded, contradicting correction in place because no removal or supersede primitive is available
+  cause: The agent re-recorded corrected premises, but the earlier wording stayed alongside the revision. The agent had no tool to delete or supersede the stale record, so a future reader can find a claim that the current plan contradicts.
+  area: memory-store
+  first_seen: '2026-12-25'
+  disposition: pending
+  sightings:
+  - date: '2026-12-25'
+    project: dark_factory
+    session: 67e86731-e6ea-4750-a1a1-32e7387ab99e
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: I re-recorded the premise corrections, but an earlier wording of the chain-fallback correction stayed alongside the revised one and I have no tool to remove it. It says fallbacks are decoded by `read_merge_observation`, which is no longer the plan.
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
