@@ -20,6 +20,7 @@ from _selection_recall_scene import (
     COLD,
     FLAKY,
     OTHER,
+    SCENE_MODULE,
     TOUCHED,
     RecallScene,
     attribution,
@@ -98,11 +99,18 @@ def _would_be_section(text: str) -> str:
     return text.split(heading, 1)[1]
 
 
-class _Project(RecallScene):
-    """The shared scene, plus the junit archive that prices its test files, run through the script's main."""
+def _register_module(root: Path) -> None:
+    """Give the scene's module config a field, without which the orchestrator registers no module there."""
+    (root / 'orchestrator' / 'orchestrator.yaml').write_text(f'test_command: "{SCENE_MODULE.test_command}"\n')
 
-    def __init__(self, root: Path) -> None:
+
+class _Project(RecallScene):
+    """The shared scene with its module registered, plus the junit archive that prices its test files, run through the script's main."""
+
+    def __init__(self, root: Path, *, registered: bool = True) -> None:
         super().__init__(root)
+        if registered:
+            _register_module(root)
         write_gz(
             root / 'data' / 'verify-logs' / 'A' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
             junit_xml(self.now.isoformat(), [
@@ -178,6 +186,14 @@ class TestWeeklyPass:
         ]
         assert [row.skipped_at_prev_role for row in rows] == [True, False, True]
         assert {row.merge_sha for row in rows} == {project.merge_sha}
+
+    def test_a_red_under_a_module_the_orchestrator_does_not_register_is_unattributed(self, tmp_path):
+        unregistered = _Project(tmp_path / 'unregistered', registered=False)
+
+        assert unregistered.run(tmp_path / 'unregistered.md') == 0
+
+        rows = read_attributions(runs_db(unregistered.root), since=unregistered.since)
+        assert {row.test_file for row in rows} == {None}
 
     def test_a_second_pass_leaves_the_same_rows(self, project, report, tmp_path):
         before = read_attributions(runs_db(project.root), since=project.since)

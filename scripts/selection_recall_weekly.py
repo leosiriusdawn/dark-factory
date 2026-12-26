@@ -3,7 +3,10 @@
 One pass per project reads its window through
 orchestrator/src/orchestrator/selection_recall.py::window_metrics, which
 attributes each merge-gate red node to the task-role verify before it and
-defines every metric this report shows. This script prices each test file,
+defines every metric this report shows. A red's module-relative test id
+resolves under the verify modules orchestrator.config.discover_module_configs
+finds, the discovery that gives the orchestrator, and so the selector governor,
+its modules. This script prices each test file,
 upserts the labelled attributions
 (orchestrator/src/orchestrator/red_node_attribution.py::record_attributions),
 and renders one markdown report.
@@ -22,10 +25,11 @@ from pathlib import Path
 
 import _checkout as _checkout
 import _repo_root as _repo_root
+from orchestrator.config import discover_module_configs
 from orchestrator.red_node_attribution import DiffCause, record_attributions
 from orchestrator.selection_recall import WeeklyMetrics, window_metrics
 from shared.project_layout import runs_db
-from suite_census_evidence import PytestFunction, archived_junit_evidence, verify_modules
+from suite_census_evidence import PytestFunction, archived_junit_evidence
 from suite_census_outcomes import census_outcomes
 
 
@@ -95,7 +99,9 @@ def _runtimes(root: Path) -> dict[str, float]:
 
 def project_report(root: Path, *, since: datetime, until: datetime) -> str:
     """Attribute *root*'s merge-gate reds in [since, until], record the attributions, and render its report."""
-    reading = window_metrics(root, since=since, until=until, runtimes=_runtimes(root), prefixes=verify_modules(root))
+    reading = window_metrics(
+        root, since=since, until=until, runtimes=_runtimes(root), prefixes=tuple(discover_module_configs(root)),
+    )
     record_attributions(runs_db(root), [row for row in reading.attributions if row.diff_caused is not None])
     return render_markdown(root.name, reading.metrics)
 
