@@ -387,6 +387,7 @@ class TestClose:
             docs.CitedRun(admitted.citation, held),
         ))
         differing = replace(_command(unit), start=replace(START, env={**START.env, 'DF_NEW': 'x'}))
+        _with_collected(session_dir, RECORDED)
         _with_collected(session_dir, _collected(
             'u-000004', unit, unit_class=docs.TestUnitClass.RUST, ended=docs.TestUnitEnding.FAILED, exit_code=1,
             command=differing, reasons=frozenset({R.FAILED}),
@@ -394,10 +395,14 @@ class TestClose:
 
         assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
 
-        [reported] = docs.load_report((session_dir / journal.REPORT).read_bytes()).units
+        report = docs.load_report((session_dir / journal.REPORT).read_bytes())
+        [reported] = [reported for reported in report.units if reported.test_unit == unit]
         assert (reported.reason, reported.of_no_use_to_begin) == (docs.DecisionReason.COMMAND_DIFFERS, True)
-        [cited] = asyncio.run(_store(session_dir).snapshot()).runs_of(unit)
+        assert [run.test_unit for run in report.recordings] == [RECORDED.test_unit]
+        snapshot = asyncio.run(_store(session_dir).snapshot())
+        [cited] = snapshot.runs_of(unit)
         assert (cited.cites, cited.run, cited.of_no_use_to_begin) == (admitted.citation, held, True)
+        assert [cited.of_no_use_to_begin for cited in snapshot.runs_of(RECORDED.test_unit)] == [False]
 
     def test_a_report_close_cannot_build_exits_1_naming_why(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],

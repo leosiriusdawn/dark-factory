@@ -398,11 +398,12 @@ class TestUnitStore:
 
     async def mark_of_no_use_to_begin(self, citations: Iterable[Citation]) -> int:
         """Mark each cited recording the store holds of no use to begin; how many it newly marked. A
-        citation of no recording marks nothing. No citations opens no store."""
-        recording_ids = tuple(dict.fromkeys(citation.recording_id for citation in citations))
-        if not recording_ids:
+        citation marks only the recording with both its id and its verify event, so a citation of no
+        recording, or of a recording another store made, marks nothing. No citations opens no store."""
+        cited = tuple(dict.fromkeys(citations))
+        if not cited:
             return 0
-        return await self._call(lambda conn: _mark_of_no_use_to_begin(conn, recording_ids))
+        return await self._call(lambda conn: _mark_of_no_use_to_begin(conn, cited))
 
     async def recordings(self, test_units: Iterable[str]) -> Mapping[str, tuple[TestUnitRecording, ...]]:
         """The live recordings of each of *test_units* that has one, most recent run first, in one batched read."""
@@ -577,15 +578,12 @@ def _record_runs(
     return tuple(recorded)
 
 
-def _mark_of_no_use_to_begin(conn: sqlite3.Connection, recording_ids: tuple[int, ...]) -> int:
-    return sum(
-        conn.execute(
-            'INSERT OR IGNORE INTO test_unit_of_no_use_to_begin (recording_id) '
-            f'SELECT recording_id FROM test_unit_recordings WHERE recording_id IN ({_placeholders(chunk)})',
-            tuple(chunk),
-        ).rowcount
-        for chunk in _chunks(recording_ids)
-    )
+def _mark_of_no_use_to_begin(conn: sqlite3.Connection, citations: tuple[Citation, ...]) -> int:
+    return conn.executemany(
+        'INSERT OR IGNORE INTO test_unit_of_no_use_to_begin (recording_id) '
+        'SELECT recording_id FROM test_unit_recordings WHERE recording_id = ? AND evidence_event_id = ?',
+        [(citation.recording_id, citation.evidence_event_id) for citation in citations],
+    ).rowcount
 
 
 _RECORDING_SELECT = (
