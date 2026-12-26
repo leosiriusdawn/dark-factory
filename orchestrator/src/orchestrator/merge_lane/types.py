@@ -1085,24 +1085,16 @@ class MergeRequest:
     (``merge_lane/intake_buffers.py::_keeps_its_place``): a settled request
     joins its lane at its first-enqueue age instead of at the back.
 
-    Restart disposition (INV-15): dropped. The journal
-    (``merge_lane/queue_store.py::PersistedMergeRequest``) carries neither this
-    flag nor ``merge_first_enqueued_at``, so a request recovered at start-up
-    says False and joins its lane at the back in recovery order, as every
-    recovered request does. Owner: task 11062, the merge lane's register of
-    restart state."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
     route: MergeRoute | None = field(default=None, kw_only=True)
     """The door this request entered by; None for an ordinary workflow merge phase.
 
-    Restart disposition (INV-15): replaced. The journal does not carry it; a
-    request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
     held_lock_keys: tuple[str, ...] = field(default=(), kw_only=True)
     """Lock keys taken for this request's task at intake because no workflow
     held them (task 10214); empty when nothing was taken.
 
-    Restart disposition (INV-15): kept. The journal
-    (``merge_lane/queue_store.py::PersistedMergeRequest.held_lock_keys``)
-    carries them, so a restart restores the hold its request had."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
 
     @property
     def first_enqueued_at(self) -> float:

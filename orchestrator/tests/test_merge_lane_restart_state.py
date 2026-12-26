@@ -58,7 +58,7 @@ from orchestrator.merge_lane.restart_state import (
 
 sys.path.insert(0, str(REPO_ROOT / 'scripts'))
 
-import governed_list_agreement  # noqa: E402
+import governed_list_agreement
 
 DROPPED_LANE_STATE = governed_exceptions(
     'orchestrator.merge_lane.restart_state.dropped',
