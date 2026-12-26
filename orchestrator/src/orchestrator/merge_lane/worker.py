@@ -289,13 +289,11 @@ from orchestrator.merge_lane.tip_relation import (
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
-    CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
     AnchorPending,
     CapPermit,
     ChainPlan,
     ChainResult,
-    ChainTruncationReason,
     Decided,
     DecidedItem,
     DeepPlacement,
@@ -374,8 +372,10 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_verify_facts import (
+    CHAIN_FAULT_REASONS,
     BaseRelation,
     ChainDepthReason,
+    ChainTruncationReason,
     classify_base_relation,
 )
 from orchestrator.narrow_gate_class import GateMiss
@@ -2305,11 +2305,11 @@ async def build_chain(
     # (`CHAIN_FAULT_REASONS`: an item's `merge_error` — missing ref, hook
     # rejection — and the lane's `lane_base_mismatch`) as opposed to the
     # benign caps (conflict / already_merged / train_request /
-    # stacked_on_unlanded_base) escalate to
-    # WARNING, because no event carries the truncation reason (ε's reader keys
-    # on `chain_items`/`passed`); a fault here is otherwise visible only in
-    # this line — a silent fault is exactly the shape the no-silent-fail-soft
-    # design invariant exists to prevent.
+    # stacked_on_unlanded_base) escalate to WARNING.  A chain-arm merge_verify
+    # row carries chain_truncated_reason / chain_truncated_at
+    # (merge_verify_facts.py::ChainTruncation), but a zero-link build degrades
+    # to the adjacent verify, whose row carries none, so a position-0 fault is
+    # visible only here and in the merge_observation row's chain_build.
     #
     # `elapsed_ms` is on the line for the reason in the Caller-cost note of the
     # docstring: the blocking cost of a round is otherwise invisible from the

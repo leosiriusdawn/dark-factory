@@ -79,7 +79,7 @@ from orchestrator.merge_lane.types import (
     VerifyWorktreeHandle,
     item_merge_wt,
 )
-from orchestrator.merge_pool_facts import with_chain_members
+from orchestrator.merge_pool_facts import with_chain_as_built
 from orchestrator.merge_verify_facts import (
     BaseRelation,
     MergeVerifyDispatchFacts,
@@ -414,14 +414,14 @@ class VerifyDispatcher:
         def local() -> Coroutine[Any, Any, MergeOutcome | None]:
             return self.post_merge_verify(
                 git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate,
-                dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
+                dispatch_facts=with_chain_as_built(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
             )
         if decided_gate is None or lease is None or lease.is_local:
             return await local()
         try:
             return await self.post_merge_verify(
                 git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate, runner=lease.runner,
-                dispatch_facts=with_chain_members(_GATE_ON_HEAD_HOST_FACTS, req, None), **gate_kwargs,
+                dispatch_facts=with_chain_as_built(_GATE_ON_HEAD_HOST_FACTS, req, None), **gate_kwargs,
             )
         except RunnerUnavailable as exc:
             self._custody.bench_unavailable_runner(lease.name, exc)

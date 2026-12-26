@@ -64,7 +64,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     VouchingVerdict,
     finalized_fields,
 )
-from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
+from orchestrator.merge_verify_facts import ChainDepthReason, ChainTruncationReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
@@ -1598,15 +1598,6 @@ class Decided:
     merge_result: MergeResult | None = None
 
 
-ChainTruncationReason: TypeAlias = Literal[
-    'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
-    'merge_error', 'lane_base_mismatch',
-]
-CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(
-    {'merge_error', 'lane_base_mismatch'},
-)
-
-
 @dataclass
 class ChainResult:
     """Result of a deep merge-ahead chain build (``plans/deep-merge-ahead-prd.md``
@@ -1645,11 +1636,15 @@ class ChainResult:
       ``head_merge_commit``, or could not be read, so nothing was stacked —
       a lane-provisioning fault, distinct from ``'merge_error'``, which is
       an ITEM's merge failing).  **Only ``'merge_error'`` and
-      ``'lane_base_mismatch'`` denote genuine faults**
-      (``CHAIN_FAULT_REASONS``) — conflict / train_request /
-      stacked_on_unlanded_base / already_merged are benign caps and are
-      deliberately NOT collapsed into them, so a reader of truncation reasons
-      is not inflated with non-faults.
+      ``'lane_base_mismatch'`` denote genuine faults** — conflict /
+      train_request / stacked_on_unlanded_base / already_merged are benign
+      caps and are deliberately NOT collapsed into them, so a reader of
+      truncation reasons is not inflated with non-faults.  The vocabulary is
+      ``orchestrator/src/orchestrator/merge_verify_facts.py::ChainTruncationReason``
+      and its faults ``::CHAIN_FAULT_REASONS``.  The chain arm carries it, with
+      ``truncated_at``, onto the ``merge_verify`` event as
+      ``chain_truncated_reason`` / ``chain_truncated_at``, the same way
+      ``build_ms`` becomes ``chain_build_ms``.
     * ``lane`` / ``lane_warm`` — the ONE scratch worktree holding ``tip``.
     * ``build_ms`` — wall-clock milliseconds the build cost, stamped by
       ``_build_planned_chain``'s build (``_build_deep_chain``) rather than by
