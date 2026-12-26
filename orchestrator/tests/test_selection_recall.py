@@ -251,7 +251,7 @@ class TestWouldBeSelection:
         result = metrics(verifies=[logged_verify()], runtimes={TOUCHED: 2.0, OTHER: 3.0, SIBLING: 5.0, COLD: 7.0})
 
         assert result.would_seconds_by_leg == {
-            'orchestrator': WouldLegSeconds(would_skip_s=pytest.approx(7.0), would_add_s=pytest.approx(3.0)),
+            'orchestrator': WouldLegSeconds(would_skip_s=7.0, would_add_s=3.0),
         }
 
     def test_only_the_logged_records_are_priced(self):
@@ -260,7 +260,7 @@ class TestWouldBeSelection:
         )
 
         assert result.would_seconds_by_leg == {
-            'orchestrator': WouldLegSeconds(would_skip_s=pytest.approx(14.0), would_add_s=pytest.approx(6.0)),
+            'orchestrator': WouldLegSeconds(would_skip_s=14.0, would_add_s=6.0),
         }
 
 

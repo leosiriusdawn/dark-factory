@@ -6,7 +6,7 @@ narrowed leg lists files, each with the reason it was kept, so every other
 file's selection follows from its leg. A selector that is not off also records
 what it would have selected, in the same leg shape. :func:`selection_of` is the
 one decoder of a file, and :func:`node_selection_of` of one test; both decode
-the real and the would-be legs through the same owning-leg rule.
+the real and the would-be legs through the same owning-leg rule, :func:`owning_leg`.
 """
 
 from __future__ import annotations
@@ -290,7 +290,7 @@ def _decoded(record: TaskSelectionRecord, path: str) -> tuple[FileSelection, Sel
 def _decode_in(legs: Iterable[LegSelection], path: str, unlisted: SelectionReason) -> _LegDecode:
     """*path*'s selection under its owning leg among *legs*; a narrowed leg that
     does not list it skipped it for the *unlisted* reason."""
-    leg = _owning_leg(legs, path)
+    leg = owning_leg(legs, path)
     if leg is None or leg.disposition is LegDisposition.NOT_RUN:
         return _LegDecode(False, SelectionReason.POLICY_LEG_NOT_RUN, None)
     if leg.disposition is LegDisposition.CACHED:
@@ -303,5 +303,6 @@ def _decode_in(legs: Iterable[LegSelection], path: str, unlisted: SelectionReaso
     return _LegDecode(True, listed.reason, listed)
 
 
-def _owning_leg(legs: Iterable[LegSelection], path: str) -> LegSelection | None:
+def owning_leg(legs: Iterable[LegSelection], path: str) -> LegSelection | None:
+    """The leg among *legs* that decides *path*: the longest module that owns it."""
     return max((leg for leg in legs if leg.owns(path)), key=lambda leg: len(leg.module), default=None)

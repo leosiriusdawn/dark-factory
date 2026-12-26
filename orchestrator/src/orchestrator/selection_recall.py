@@ -52,6 +52,20 @@ The metrics, over the window:
   cover. A guard member is never narrowed out inside its own module, so this
   differs from the distinct det-escape files only when a guard member escaped
   through a leg that did not run.
+
+The would-be metrics read what a selector that is not off would have selected
+(verify_selection.py::SelectorContext.would_select), the readout task 8397's
+gate reads before it turns the selector on. All are None when no task verify in
+the window recorded such a selector.
+
+- would escape: a labelled red node whose test the selector would have skipped
+  (red_node_attribution.py::RedNodeAttribution.would_skip_at_prev_role),
+  counted per diff cause and per 100 landings, as escapes are.
+- would-skip and would-add seconds, per would-be leg (the would-be leg that owns
+  the file, verify_selection.py::owning_leg), over every (verify, priced file)
+  pair of a verify that recorded a would-be selection: the seconds of the files
+  that leg would skip, and of the files it would keep that the verify did not
+  select. A file no would-be leg owns enters neither.
 """
 from __future__ import annotations
 
@@ -80,7 +94,13 @@ from orchestrator.red_node_attribution import (
     resolve_test_file,
 )
 from orchestrator.verify_outcome_store import Stage, non_passing
-from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, selection_of
+from orchestrator.verify_selection import (
+    SelectionReason,
+    SelectorMode,
+    TaskSelectionRecord,
+    owning_leg,
+    selection_of,
+)
 
 MAIN_SIDE_BEFORE = timedelta(minutes=10)
 MAIN_SIDE_AFTER = timedelta(hours=6)
@@ -104,6 +124,14 @@ class HostSkew:
 
 
 @dataclass(frozen=True)
+class WouldLegSeconds:
+    """One would-be leg's seconds: what it would skip, and what it would add over the real selection."""
+
+    would_skip_s: float
+    would_add_s: float
+
+
+@dataclass(frozen=True)
 class WeeklyMetrics:
     verifies: int
     landings: int
@@ -119,6 +147,9 @@ class WeeklyMetrics:
     registry_drift: int
     excluded_unconfirmable: int
     unattributable: int
+    would_escapes_by_cause: Mapping[DiffCause, int] | None
+    would_escapes_per_100_landings: Mapping[DiffCause, float | None] | None
+    would_seconds_by_leg: Mapping[str, WouldLegSeconds] | None
 
 
 class WindowReading(NamedTuple):
@@ -160,6 +191,11 @@ def weekly_metrics(
     det_escapes = [row for row in escapes if row.diff_caused is DiffCause.DET]
     escapes_by_cause = {cause: sum(row.diff_caused is cause for row in escapes) for cause in DiffCause}
     caught, det_red_merges = _det_red_merges([row for row in attributed if row.diff_caused is DiffCause.DET])
+    logged = [record for record in verifies if record.selector.mode is not SelectorMode.OFF]
+    would_escapes_by_cause = None if not logged else {
+        cause: sum(row.would_skip_at_prev_role is True and row.diff_caused is cause for row in labelled)
+        for cause in DiffCause
+    }
     return WeeklyMetrics(
         verifies=len(verifies),
         landings=landings,
@@ -168,9 +204,7 @@ def weekly_metrics(
         cpu_saved_s=skipped_s if priced_s else None,
         seconds_by_reason=by_reason,
         escapes_by_cause=escapes_by_cause,
-        escapes_per_100_landings={
-            cause: None if landings == 0 else 100 * count / landings for cause, count in escapes_by_cause.items()
-        },
+        escapes_per_100_landings=_per_100(escapes_by_cause, landings),
         extra_lane_verifies=len({row.merge_sha for row in det_escapes}),
         change_recall=None if task_role_reds is None else _ratio(
             task_role_reds + caught, task_role_reds + det_red_merges,
@@ -182,6 +216,11 @@ def weekly_metrics(
         }),
         excluded_unconfirmable=len(attributions) - len(labelled),
         unattributable=len(labelled) - len(attributed),
+        would_escapes_by_cause=would_escapes_by_cause,
+        would_escapes_per_100_landings=None if would_escapes_by_cause is None else _per_100(
+            would_escapes_by_cause, landings,
+        ),
+        would_seconds_by_leg=_would_seconds_by_leg(logged, runtimes) if logged else None,
     )
 
 
@@ -236,6 +275,26 @@ def _skipped_runtime(
                 skipped += seconds
                 by_reason[selection.reason] = by_reason.get(selection.reason, 0.0) + seconds
     return priced, skipped, by_reason
+
+
+def _would_seconds_by_leg(
+    logged: Sequence[TaskSelectionRecord], runtimes: Mapping[str, float],
+) -> dict[str, WouldLegSeconds]:
+    skip_s: defaultdict[str, float] = defaultdict(float)
+    add_s: defaultdict[str, float] = defaultdict(float)
+    for record in logged:
+        for path, seconds in runtimes.items():
+            leg = owning_leg(record.selector.would_select or (), path)
+            if leg is None:
+                continue
+            selection = selection_of(record, path)
+            skip_s[leg.module] += seconds if selection.would_skip else 0.0
+            add_s[leg.module] += seconds if not selection.would_skip and not selection.selected else 0.0
+    return {module: WouldLegSeconds(skip_s[module], add_s[module]) for module in sorted(skip_s)}
+
+
+def _per_100(counts: Mapping[DiffCause, int], landings: int) -> dict[DiffCause, float | None]:
+    return {cause: None if landings == 0 else 100 * count / landings for cause, count in counts.items()}
 
 
 def _det_red_merges(det_reds: Sequence[RedNodeAttribution]) -> tuple[int, int]:

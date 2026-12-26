@@ -62,8 +62,27 @@ def render_markdown(project: str, metrics: WeeklyMetrics) -> str:
     )
     return (
         f'## Task-role selection: {project}\n\n{summary}\n\n'
-        f'### Escapes by diff cause\n\n{causes}\n\n### Skipped runtime by skip reason\n\n{reasons}\n'
+        f'### Escapes by diff cause\n\n{causes}\n\n### Skipped runtime by skip reason\n\n{reasons}\n\n'
+        f'### Would-be selection (log mode)\n\n{_would_be(metrics)}\n'
     )
+
+
+def _would_be(metrics: WeeklyMetrics) -> str:
+    """The would-be escapes and per-leg seconds; one 'no data' row each when no verify logged a selector."""
+    escapes, rates, legs = (
+        metrics.would_escapes_by_cause, metrics.would_escapes_per_100_landings, metrics.would_seconds_by_leg,
+    )
+    causes = _table(
+        ['diff cause', 'would escapes', 'per 100 landings'],
+        [[str(cause), str(escapes[cause]), _cell(rates[cause], '.2f')] for cause in DiffCause]
+        if escapes is not None and rates is not None else [['no data', 'no data', 'no data']],
+    )
+    seconds = _table(
+        ['would-be leg', 'would-skip seconds', 'would-add seconds'],
+        [[module, f'{leg.would_skip_s:.1f}', f'{leg.would_add_s:.1f}'] for module, leg in legs.items()]
+        if legs else [['no data', 'no data', 'no data']],
+    )
+    return f'{causes}\n\n{seconds}'
 
 
 def _runtimes(root: Path) -> dict[str, float]:
