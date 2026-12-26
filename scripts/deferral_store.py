@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,9 @@ from shared.task_deferral import (
     DeferralInvalidReason,
     DeferralRefusalCode,
     DeferralRequest,
+    EscalationState,
     InvalidRecord,
+    escalation_state_of,
     parse_record,
 )
 from shared.task_metadata_wire import coerce_task_metadata
@@ -35,6 +38,7 @@ __all__ = [
     'ECHO_UNPARSEABLE',
     'Changed',
     'DeferralStore',
+    'EscalationReader',
     'RecordHit',
     'Refused',
     'RestampOutcome',
@@ -53,6 +57,11 @@ ECHO_UNPARSEABLE: Final = 'echo_unparseable'
 _SHOWN_CHARS: Final = 200
 
 _Parsed = TypeVar('_Parsed')
+logger = logging.getLogger(__name__)
+
+# The escalation server's not-found answer, word for word:
+# escalation/src/escalation/server.py::get_escalation
+ESCALATION_NOT_FOUND_TEXT: Final = 'Escalation {escalation_id} not found'
 
 
 def _shown(value: object) -> str:
@@ -291,6 +300,52 @@ class DeferralStore:
             'agent_id': agent_id,
         }
         return self._post('set_task_status', arguments, lambda reply: _restamp_outcome(_mapping(reply, 'reply')))
+
+
+def _escalation_state(escalation_id: str, reply: object) -> EscalationState | None:
+    if not isinstance(reply, Mapping):
+        return None
+    status = reply.get('status')
+    if isinstance(status, str):
+        return escalation_state_of(status)
+    if reply.get('error') == ESCALATION_NOT_FOUND_TEXT.format(escalation_id=escalation_id):
+        return EscalationState.NOT_FOUND
+    return None
+
+
+@dataclass(frozen=True)
+class EscalationReader:
+    """The until_escalation holds' escalations, read from one project's escalation MCP server.
+
+    Nothing here is a store failure: any reply that is not a status or the exact
+    not-found answer reads as unread (None), so an escalation outage never makes
+    a project unreadable.
+    """
+
+    url: str
+    post: mcp_servers.Post
+    call_timeout_secs: float = 30.0
+
+    def _state(self, project_root: str, escalation_id: str) -> EscalationState | None:
+        arguments = {'escalation_id': escalation_id, 'project_root': project_root}
+        try:
+            reply = self.post(self.url, 'get_escalation', arguments, timeout=self.call_timeout_secs)
+        except Exception as exc:
+            logger.warning(
+                'get_escalation %s for %s raised %s: %s', escalation_id, project_root, type(exc).__name__, exc
+            )
+            return None
+        state = _escalation_state(escalation_id, reply)
+        if state is None:
+            logger.warning(
+                'get_escalation %s for %s answered no status: %s', escalation_id, project_root, _shown(reply)
+            )
+        return state
+
+    def states(self, root: Path, ids: Iterable[str]) -> Mapping[str, EscalationState | None]:
+        """Each escalation in *ids* as a hold reads it; None where the server gave no usable answer."""
+        project_root = _root_argument(root)
+        return MappingProxyType({escalation_id: self._state(project_root, escalation_id) for escalation_id in ids})
 
 
 def known_project(root: Path) -> bool:
