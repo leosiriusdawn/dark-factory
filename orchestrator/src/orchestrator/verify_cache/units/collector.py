@@ -40,7 +40,7 @@ from typing import Any, Final
 
 from df_access_classes import TrackedTree, tracked_tree_from_ls_files
 from df_child_trace import FINAL_WAIT_SECONDS as DEFAULT_FINAL_WAIT_SECONDS
-from df_child_trace import lock_released, read_tracer_cpu
+from df_child_trace import lock_released, read_given, read_tracer_cpu
 from df_child_trace_writes import read_unit_trace
 from shared.safe_io import atomic_write_text
 
@@ -423,7 +423,9 @@ def _text(value: object, where: str) -> str:
 POLL_SECONDS: Final = 0.05
 #: How often a serving collector asks whether the session's process tree is still alive.
 ALIVE_CHECK_SECONDS: Final = 5.0
-#: How long after a unit's end, as the collector first saw it, its tracer may keep its lock.
+#: How long after a unit's end, as the collector first saw it, its tracer may keep its lock while
+#: the unit's trace names a process still running; a tracer with nothing left to trace is waited
+#: for until it lets go.
 FINAL_WAIT_SECONDS: Final = DEFAULT_FINAL_WAIT_SECONDS
 _LOCK_ATTEMPTS: Final = 20
 _LOCK_RETRY_SECONDS: Final = 0.005
@@ -475,14 +477,26 @@ def session_alive(sid: int, *, proc: Path = PROC) -> bool:
     return any(_session_of(Path(entry.path)) == sid for entry in os.scandir(proc) if entry.name.isdigit())
 
 
+def process_running(pid: int, *, proc: Path = PROC) -> bool:
+    """Whether *pid* is listed in *proc* in a state other than zombie (Z) or dead (X)."""
+    fields = _stat_after_name(proc / str(pid))
+    return fields is not None and len(fields) > 0 and fields[0] not in ('Z', 'X')
+
+
 def _session_of(process: Path) -> int | None:
     """The session id of the process whose /proc directory is *process*; None once it is gone."""
+    fields = _stat_after_name(process)
+    return int(fields[3]) if fields is not None and len(fields) > 3 else None
+
+
+def _stat_after_name(process: Path) -> list[str] | None:
+    """The fields of <process>/stat after the ') ' that ends the process's name, from its state
+    on; None once the process is gone."""
     try:
         text = (process / 'stat').read_text()
     except OSError:
         return None
-    after_name = text[text.rfind(')') + 2:].split()
-    return int(after_name[3]) if len(after_name) > 3 else None
+    return text[text.rfind(')') + 2:].split()
 
 
 def checkout_from_conf(session_dir: Path, policy_key: str) -> Checkout:
@@ -507,16 +521,26 @@ def _git(root: Path, *arguments: str) -> str:
 @dataclass(frozen=True)
 class Seams:
     """What a collector asks of the world: a monotonic clock and a pause on it, whether a session
-    id is alive, the wall clock, and the checkout a session's policy names."""
+    id is alive, whether a pid is still running, the wall clock, and the checkout a session's
+    policy names."""
 
     clock: Callable[[], float] = time.monotonic
     pause: Callable[[float], None] = _pause
     alive: Callable[[int], bool] = session_alive
+    running: Callable[[int], bool] = process_running
     now: Callable[[], datetime] = utc_now
     checkout_of: Callable[[Path, str], Checkout] = checkout_from_conf
 
 
 REAL_SEAMS: Final = Seams()
+
+
+@dataclass(frozen=True)
+class _Unended:
+    """The pids a unit's trace leaves unended, as read from its first *size* bytes."""
+
+    size: int
+    pids: frozenset[int]
 
 
 class Collector:
@@ -535,6 +559,7 @@ class Collector:
         self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
+        self._unended: dict[str, _Unended] = {}
         self._done: set[str] = set()
         self._checkouts: dict[str, Checkout | str] = {}
         self._askers: dict[str, Asker] = {}
@@ -546,7 +571,9 @@ class Collector:
 
     def sweep(self) -> Swept:
         """Collects every ended unit whose trace is final, or whose tracer kept its lock
-        FINAL_WAIT_SECONDS past the end; then deletes its trace and its temporary directory."""
+        FINAL_WAIT_SECONDS past the end while its trace names a process still running, then deletes
+        its trace and its temporary directory. A tracer with nothing left to trace is waited for
+        until it lets go."""
         self._read()
         collected = pending = 0
         for unit_dir, ended in self._ended.items():
@@ -563,6 +590,7 @@ class Collector:
             dump_collected(self._session_dir, self._collect(entered, ended))
             _clear(directory, entered)
             self._done.add(unit_dir)
+            self._unended.pop(unit_dir, None)
             collected += 1
         return Swept(collected, pending)
 
@@ -630,10 +658,33 @@ class Collector:
             atomic_write_text(self._session_dir / journal.DRAIN_DONE, str(requested))
 
     def _waiting(self, entered: journal.Entered, directory: Path) -> bool:
+        """Whether the unit's tracer still holds its lock and may yet let go of a final trace:
+        within FINAL_WAIT_SECONDS of the end as this collector first saw it, or past that for as
+        long as no process its trace names still runs."""
         first_seen = self._first_seen.setdefault(entered.unit_dir, self._seams.clock())
         tracing = entered.traced and not (directory / journal.UNTRACED_MARK).exists()
-        return (tracing and not lock_released(directory / journal.TRACE_LOCK)
-                and self._seams.clock() - first_seen < FINAL_WAIT_SECONDS)
+        if not tracing or lock_released(directory / journal.TRACE_LOCK):
+            return False
+        return self._seams.clock() - first_seen < FINAL_WAIT_SECONDS or not self._tree_running(entered, directory)
+
+    def _tree_running(self, entered: journal.Entered, directory: Path) -> bool:
+        """Whether some process the unit's trace names, on a line of its own or as a clone's result,
+        and does not show ending still runs; a trace that cannot be read answers yes, so
+        FINAL_WAIT_SECONDS bounds the wait as for a live process."""
+        try:
+            unended = self._unended_in(entered.unit_dir, directory / journal.TRACE, PurePosixPath(entered.cwd))
+        except _UNIT_FAULTS:
+            return True
+        return any(self._seams.running(pid) for pid in unended)
+
+    def _unended_in(self, unit_dir: str, trace: Path, cwd: PurePosixPath) -> frozenset[int]:
+        """The pids *trace* leaves unended, *cwd* being where its tree started; read again only once
+        the trace has grown since this collector last read it."""
+        known = self._unended.get(unit_dir)
+        if known is None or known.size != trace.stat().st_size:
+            data = trace.read_bytes()
+            known = self._unended[unit_dir] = _Unended(len(data), read_given(data, cwd).unended)
+        return known.pids
 
     def _collect(self, entered: journal.Entered, ended: journal.Ended) -> CollectedUnit:
         checkout = self._checkouts.get(entered.policy_key)

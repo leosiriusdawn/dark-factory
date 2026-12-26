@@ -229,7 +229,8 @@ class GivenTrace:
     the program its process last executed, in first-seen order; the calls handed back whole (the
     opens that may change their path, each bind of a unix socket to a path, and the calls named in
     read_given's *also*); the inet ports
-    the tree bound; every pid seen and those that ended; and each line that could not be read whole."""
+    the tree bound; every pid seen on a line of its own and those that ended; each line that could
+    not be read whole; and each pid a successful clone in the trace returned."""
 
     accesses: tuple[GivenAccess, ...]
     connections: tuple[GivenConnection, ...]
@@ -238,6 +239,13 @@ class GivenTrace:
     pids: frozenset[int]
     ended: frozenset[int]
     unparsed: tuple[str, ...]
+    cloned: frozenset[int] = frozenset()
+
+    @property
+    def unended(self) -> frozenset[int]:
+        """The pids the trace names, on a line of their own or as a clone's result, that it does
+        not show ending."""
+        return (self.pids | self.cloned) - self.ended
 
 
 @dataclass
@@ -291,6 +299,7 @@ def read_given(data: bytes, root_cwd: PurePosixPath, *, also: frozenset[str] = f
         tuple(item for item in reading.items if isinstance(item, GivenAccess)),
         tuple(item for item in reading.items if isinstance(item, GivenConnection)),
         tuple(reading.other_calls), frozenset(reading.bound_ports), pids, ended, tuple(reading.unparsed),
+        frozenset(reading.parents),
     )
 
 
