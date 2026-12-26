@@ -7,7 +7,9 @@ client runs ``run`` itself, so no interpreter starts for each test, and it execs
 this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
 session's detached collector (units/collector.py). ``open`` decides every unit of a built pass and
 prints the build answer (units/open_pass.py); a document it cannot read exits 1, and the caller then
-builds and runs everything. ``session --store`` prepares a session on a
+builds and runs everything. ``decide`` decides one unit of a class decided at run and writes its
+decision (units/decide.py::decide_at_run); the client calls it once before such a unit's first
+attempt, and runs the unit when it fails. ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture; new_session is that call for a caller in Python.
 ``close`` stops the collector and prints each collected unit, and with ``--show`` everything it
 observed and wrote; it names on stderr each journal Fault, and each journal line that is no record,
@@ -20,6 +22,7 @@ import asyncio
 import os
 import shlex
 import socket
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -34,6 +37,7 @@ from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
 from orchestrator.verify_cache.units import (
     client_setup,
     collector,
+    decide,
     journal,
     open_pass,
     tagged_fields,
@@ -46,6 +50,7 @@ from orchestrator.verify_cache.units.documents import (
     Session,
     SpotCheck,
     TestUnitClass,
+    TestUnitDecision,
     dump_build_answer,
     dump_session,
 )
@@ -142,6 +147,10 @@ def client_defines(shim: Path) -> dict[str, str | int]:
         'DF_VU_CHECKOUT_PLACEHOLDER': collector.CHECKOUT_PLACEHOLDER,
         'DF_VU_OUTPUT_PLACEHOLDER_PREFIX': collector.OUTPUT_PLACEHOLDER_PREFIX,
         'DF_VU_OUTPUT_PLACEHOLDER_SUFFIX': collector.OUTPUT_PLACEHOLDER_SUFFIX,
+        'DF_VU_DECIDED_DIR': journal.DECIDED_DIR, 'DF_VU_HELD': journal.HELD,
+        'DF_VU_HELD_COMMAND': journal.HELD_COMMAND, 'DF_VU_HELD_VERSION': decide.HELD_VERSION.decode(),
+        'DF_VU_REPLAY': TestUnitDecision.REPLAY.value, 'DF_VU_DECIDED_AT_OPEN': decide.DECIDED_AT_OPEN.value,
+        'DF_VU_CALL_DEADLINE_SECONDS': open_pass.CALL_DEADLINE_SECONDS,
         'DF_VU_TRACE_TOKEN': TRACE_TOKEN, 'DF_VU_PRELOAD_TOKEN': PRELOAD_TOKEN, 'DF_VU_LOCK_TOKEN': LOCK_TOKEN,
         'DF_VU_CPU_TOKEN': CPU_TOKEN, 'DF_VU_COMMAND_TOKEN': COMMAND_TOKEN, 'DF_VU_PRELOAD_ENV': PRELOAD_ENV,
     }
@@ -157,7 +166,8 @@ def main(argv: Sequence[str], *, seams: Seams = REAL_SEAMS) -> int:
     if arguments.build is not None:
         return _build(arguments.build)
     calls: dict[str, Callable[[argparse.Namespace, Seams], int]] = {
-        'session': _session, 'prepare': _prepare, 'collect': _collect, 'open': _open, 'close': _close,
+        'session': _session, 'prepare': _prepare, 'collect': _collect, 'open': _open, 'decide': _decide,
+        'close': _close,
     }
     return calls[arguments.call](arguments, seams)
 
@@ -183,6 +193,12 @@ def _parser() -> argparse.ArgumentParser:
     opened.add_argument('--policy', type=Path, required=True, metavar='FILE')
     opened.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
     opened.add_argument('--shim', type=Path, metavar='FILE', help=f'default: the shim built beside ${CLIENT_VARIABLE}')
+    decided = calls.add_parser('decide', help='decide one unit of a class decided at run (the client calls this)')
+    decided.add_argument('--session', type=Path, required=True, metavar='DIR')
+    decided.add_argument('--class', dest='unit_class', required=True,
+                         choices=[member.value for member in TestUnitClass if member is not decide.DECIDED_AT_OPEN])
+    decided.add_argument('--unit', required=True)
+    decided.add_argument('--policy', required=True, metavar='FILE', help='the absolute path the client was given')
     close = calls.add_parser('close', help='stop the collector and print each collected unit')
     close.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
     close.add_argument('--show', action='store_true', help='also print every observation, write and live item')
@@ -288,6 +304,17 @@ def _open(arguments: argparse.Namespace, seams: Seams) -> int:
         print(f'open {arguments.programs}: {exc}', file=sys.stderr)
         return 1
     print(dump_build_answer(answer))
+    return 0
+
+
+def _decide(arguments: argparse.Namespace, seams: Seams) -> int:
+    session_dir: Path = arguments.session
+    try:
+        checkout = collector.checkout_from_conf(session_dir, client_setup.policy_key(arguments.policy))
+        decide.decide_at_run(session_dir, TestUnitClass(arguments.unit_class), arguments.unit, checkout)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print(f'decide {arguments.unit}: {exc}', file=sys.stderr)
+        return 1
     return 0
 
 

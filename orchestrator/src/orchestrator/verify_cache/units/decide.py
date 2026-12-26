@@ -15,7 +15,9 @@ reader sees a whole decision or none:
   compares with the command it renders;
 - for a replay, outputs/<n>: each recorded output's content.
 
-df_verify_units_client.c is the held descriptor's one reader in C.
+df_verify_units_client.c is the held descriptor's one reader in C. open decides every unit of
+DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
+any other class before its first attempt.
 """
 from __future__ import annotations
 
@@ -53,6 +55,8 @@ from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
 HELD_VERSION: Final = b'df-verify-units-held/1\n'
+#: The class whose units open decides for a whole pass; every other class is decided at run.
+DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
 _DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held'})
@@ -195,7 +199,9 @@ def read_decision(session_dir: Path, test_unit: str) -> Decided:
 def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout) -> Decided:
     """Decides *test_unit*, of a class decided when it runs, from the session's recordings file, and
     writes its decision. Such a unit's recordings have no code. An unreadable recordings file runs it
-    as a fault, unless an earlier reason runs it anyway."""
+    as a fault, unless an earlier reason runs it anyway. A unit of DECIDED_AT_OPEN is refused."""
+    if unit_class is DECIDED_AT_OPEN:
+        raise ValueError(f'unit {test_unit!r}: the {unit_class} class is decided at open, not at run')
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     try:
         recordings = load_recordings(Path(session.recordings).read_bytes())

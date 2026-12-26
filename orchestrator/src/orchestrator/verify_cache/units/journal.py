@@ -112,13 +112,14 @@ class Entered:
     """A unit the client started: its id and class, which attempt, its time limit, its directory's
     name under units/, the conf it ran under, why it ran untraced (None: traced), the instant it
     started (CLOCK_REALTIME_COARSE, ns, taken before the fork), the client's pid, the directory the
-    test started in, the unit's own temporary directory, and each --output path in the order given
-    (the copy of the n-th is <unit_dir>/outputs/<n>)."""
+    test started in, the unit's own temporary directory, each --output path in the order given
+    (the copy of the n-th is <unit_dir>/outputs/<n>), and whether the command it rendered was the
+    held recording's byte for byte (None: no recording was held for it)."""
 
     kind: ClassVar[str] = 'entered'
     keys: ClassVar[frozenset[str]] = frozenset({
         'test_unit', 'class', 'attempt', 'limit_seconds', 'unit_dir', 'policy_key', 'untraced_reason', 'started_ns',
-        'pid', 'cwd', 'unit_temp', 'outputs',
+        'pid', 'cwd', 'unit_temp', 'outputs', 'command_matched',
     })
 
     test_unit: str
@@ -133,6 +134,7 @@ class Entered:
     cwd: str
     unit_temp: str
     outputs: tuple[str, ...] = ()
+    command_matched: bool | None = None
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
@@ -150,7 +152,7 @@ class Entered:
             'policy_key': self.policy_key,
             'untraced_reason': None if self.untraced_reason is None else self.untraced_reason.value,
             'started_ns': self.started_ns, 'pid': self.pid, 'cwd': self.cwd, 'unit_temp': self.unit_temp,
-            'outputs': list(self.outputs),
+            'outputs': list(self.outputs), 'command_matched': self.command_matched,
         }
 
     @classmethod
@@ -170,6 +172,7 @@ class Entered:
             cwd=_text(fields, 'cwd', where),
             unit_temp=_text(fields, 'unit_temp', where),
             outputs=_texts(fields, 'outputs', where),
+            command_matched=optional_field(fields, 'command_matched', bool, where),
         )
 
 

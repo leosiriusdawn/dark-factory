@@ -4,17 +4,23 @@
    and every name, token and constant it shares with Python as a DF_VU_ define, taken from that
    name's one home there. A renamed name is a new define, so a new client is built.
 
-   It runs `run` itself, so no interpreter starts for each test, and execs every other call to
-   `DF_VU_PYTHON -E DF_VU_ENTRY <call>...`. It is mechanical: it decides nothing about recording and
-   defines no format of its own. Every file it reads or writes is defined in Python:
-   - the client conf it reads, and policy_key, the conf's name:
+   It runs `run` itself, so no interpreter starts for each Rust test, and execs every other call to
+   `DF_VU_PYTHON -E DF_VU_ENTRY <call>...`. It is mechanical: it decides nothing about recording or
+   replaying and defines no format of its own. Before the first attempt of a unit of a class open
+   does not decide, it calls `decide` once. It then reads the unit's held descriptor, compares the
+   command it renders with the held command byte for byte, and replays a held REPLAY whose command
+   matched. Every file it reads or writes is defined in Python:
+   - the client conf it reads, and fnv_key, the conf's and a decision directory's name:
      orchestrator/src/orchestrator/verify_cache/units/client_setup.py (framing: tagged_fields.py);
-   - the journal records it appends (Entered, Ended, Fault) and every name inside a session
-     directory: orchestrator/src/orchestrator/verify_cache/units/journal.py;
+   - the decision directory, its held descriptor, the held command and the recorded outputs:
+     orchestrator/src/orchestrator/verify_cache/units/decide.py;
+   - the journal records it appends (Entered, Ended, Replayed, Fault) and every name inside a
+     session directory: orchestrator/src/orchestrator/verify_cache/units/journal.py;
    - the unit's command file, its placeholders, the output copies and the untraced mark:
      orchestrator/src/orchestrator/verify_cache/units/collector.py;
    - strace's command line and its whole-token sentinels: df_child_trace.py::strace_template.
-   The conf's and the command file's tags and the journal's JSON keys are still spelled here. A
+   The conf's, the held descriptor's and the command file's tags and the journal's JSON keys are
+   still spelled here. A
    disagreement there is loud: a conf it cannot read makes it run the test untraced and journal a
    Fault, a command file Python cannot read is that unit's FAULT, and close names every journal
    line that is no record. tests/scripts/test_df_verify_units_run.py pins that the two sides agree. */
@@ -336,29 +342,44 @@ static int read_conf(const char *path, Conf *conf) {
     return -1;
 }
 
-static void policy_key(const char *policy, char key[17]) {
+/* client_setup.py::fnv1a_hex of *text*'s bytes: a policy path's conf name, a unit's decision directory. */
+static void fnv_key(const char *text, char key[17]) {
     uint64_t hash = DF_VU_FNV_OFFSET;
-    for (const unsigned char *at = (const unsigned char *)policy; *at; at++) {
+    for (const unsigned char *at = (const unsigned char *)text; *at; at++) {
         hash ^= *at;
         hash *= DF_VU_FNV_PRIME;
     }
     snprintf(key, 17, "%016llx", (unsigned long long)hash);
 }
 
-static int prepare(const char *session, const char *policy) {
+/* Runs `DF_VU_PYTHON -E DF_VU_ENTRY <arguments>` with its output on stderr; 0 when it exits 0.
+   *deadline* seconds, when not 0, end it by SIGALRM. */
+static int call_entry(char *const arguments[], unsigned deadline) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
         dup2(STDERR_FILENO, STDOUT_FILENO);
-        char *arguments[] = {DF_VU_PYTHON, "-E", DF_VU_ENTRY, "prepare", "--session", (char *)session,
-                             "--policy", (char *)policy, "--shim", DF_VU_SHIM, NULL};
-        execv(DF_VU_PYTHON, arguments);
+        size_t count = 0;
+        while (arguments[count]) count++;
+        char **argv = calloc(count + 4, sizeof *argv);
+        argv[0] = DF_VU_PYTHON;
+        argv[1] = "-E";
+        argv[2] = DF_VU_ENTRY;
+        memcpy(argv + 3, arguments, count * sizeof *argv);
+        if (deadline) alarm(deadline);
+        execv(DF_VU_PYTHON, argv);
         _exit(127);
     }
     int status;
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return -1;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+}
+
+static int prepare(const char *session, const char *policy) {
+    char *arguments[] = {"prepare", "--session", (char *)session, "--policy", (char *)policy, "--shim", DF_VU_SHIM,
+                         NULL};
+    return call_entry(arguments, 0);
 }
 
 /* The session's conf for *policy*, prepared once more when it is missing or names other policy
@@ -457,18 +478,22 @@ static void exec_test(char **argv, const Environment *environment) {
 static const char *fault_session, *fault_unit;
 static char **fault_argv;
 
+/* A fault of the cache's own, journalled when the journal can be written. */
+static void journal_fault(const char *reason) {
+    if (!fault_session) return;
+    Buffer record = {0};
+    add_text(&record, "{\"record\":\"fault\",\"test_unit\":");
+    add_json_text_or_null(&record, fault_unit);
+    add_text(&record, ",\"reason\":");
+    add_json_string(&record, reason);
+    append_record(fault_session, &record);
+}
+
 /* A fault before the test starts: journalled when the journal can be written, then the test runs
    untraced, as given, without the session's variables. */
 static void fallback(const char *reason) {
     fprintf(stderr, "df_verify_units_client: %s; the test runs untraced\n", reason);
-    if (fault_session) {
-        Buffer record = {0};
-        add_text(&record, "{\"record\":\"fault\",\"test_unit\":");
-        add_json_text_or_null(&record, fault_unit);
-        add_text(&record, ",\"reason\":");
-        add_json_string(&record, reason);
-        append_record(fault_session, &record);
-    }
+    journal_fault(reason);
     if (!fault_argv || !fault_argv[0]) exit(2);
     Environment environment = inherited_environment();
     exec_test(fault_argv, &environment);
@@ -567,9 +592,9 @@ static void add_limits(Buffer *command) {
     }
 }
 
-/* The canonical command file (collector.py::render_command): argv, the start directory, the
-   environment sorted by name, the processor count, the affinity and the limits. */
-static int write_command(const Unit *unit, const Environment *environment) {
+/* The canonical command file's bytes (collector.py::render_command): argv, the start directory,
+   the environment sorted by name, the processor count, the affinity and the limits. */
+static Buffer render_command(const Unit *unit, const Environment *environment) {
     Buffer command = {0};
     add_text(&command, DF_VU_COMMAND_VERSION);
     for (char **argument = unit->options.argv; *argument; argument++) add_field(&command, "arg", 1, canonical(unit, *argument));
@@ -588,11 +613,123 @@ static int write_command(const Unit *unit, const Environment *environment) {
     add_affinity(&command);
     add_limits(&command);
     add_field(&command, DF_VU_FIELDS_END, 0);
-    char *path = format("%s/%s", unit->unit_dir, DF_VU_COMMAND_FILE);
-    return write_file(path, command.data, command.length);
+    return command;
 }
 
-static int append_entered(const Unit *unit, long long started_ns) {
+static int write_command(const Unit *unit, const Buffer *command) {
+    char *path = format("%s/%s", unit->unit_dir, DF_VU_COMMAND_FILE);
+    return write_file(path, command->data, command->length);
+}
+
+/* --- the decision (units/decide.py) ----------------------------------------------------------- */
+
+typedef struct {
+    Buffer bytes;
+    const char *unit, *decision;
+    long *outputs; /* the recorded outputs' indices, from 1 */
+    size_t output_count;
+} Held;
+
+/* The held descriptor at *path*, or -1 when it is not one whole descriptor. */
+static int read_held(const char *path, Held *held) {
+    memset(held, 0, sizeof *held);
+    if (read_file(path, &held->bytes) != 0) return -1;
+    size_t version = strlen(DF_VU_HELD_VERSION);
+    char *data = held->bytes.data, *end = data + held->bytes.length;
+    if (held->bytes.length <= version || memcmp(data, DF_VU_HELD_VERSION, version) != 0 || end[-1] != '\0') return -1;
+    held->outputs = calloc(held->bytes.length, sizeof *held->outputs);
+    for (char *at = data + version; at < end;) {
+        const char *tag = at;
+        at += strlen(at) + 1;
+        if (strcmp(tag, DF_VU_FIELDS_END) == 0) return at == end && held->unit && held->decision ? 0 : -1;
+        if (at >= end) return -1;
+        const char *value = at;
+        at += strlen(at) + 1;
+        if (strcmp(tag, "unit") == 0) held->unit = value;
+        else if (strcmp(tag, "decision") == 0) held->decision = value;
+        else if (strcmp(tag, "output") == 0) {
+            char *after;
+            errno = 0;
+            long index = strtol(value, &after, 10);
+            if (errno || after == value || *after || index < 1) return -1;
+            held->outputs[held->output_count++] = index;
+        } else return -1;
+    }
+    return -1;
+}
+
+/* Asks Python to decide *unit* of a class decided at run, within the call deadline. */
+static int decide_unit(const Unit *unit, const char *policy) {
+    char *arguments[] = {"decide", "--session", (char *)unit->session, "--class", (char *)unit->options.unit_class,
+                         "--unit", (char *)unit->options.unit, "--policy", (char *)policy, NULL};
+    return call_entry(arguments, DF_VU_CALL_DEADLINE_SECONDS);
+}
+
+/* The unit's decision directory, after deciding the unit when its class is decided at run and it
+   has none; NULL when no decision applies (a later attempt, or a retry session). */
+static char *decision_directory(const Unit *unit, const char *policy) {
+    if (unit->options.attempt != 1 || strcmp(unit->conf->retry, "1") == 0) return NULL;
+    char key[17];
+    fnv_key(unit->options.unit, key);
+    char *directory = format("%s/%s/%s", unit->session, DF_VU_DECIDED_DIR, key);
+    if (strcmp(unit->options.unit_class, DF_VU_DECIDED_AT_OPEN) != 0 && access(directory, F_OK) != 0 &&
+        decide_unit(unit, policy) != 0)
+        journal_fault("the decide call failed; the unit runs");
+    return directory;
+}
+
+/* Whether *held*'s recorded outputs are each one this run was given, read into *contents*. */
+static int read_recorded_outputs(const Unit *unit, const Held *held, const char *directory, Buffer *contents) {
+    for (size_t index = 0; index < held->output_count; index++) {
+        if ((size_t)held->outputs[index] > unit->options.output_count) return -1;
+        char *path = format("%s/%s/%ld", directory, DF_VU_OUTPUTS_DIR, held->outputs[index]);
+        int failed = read_file(path, &contents[index]);
+        free(path);
+        if (failed != 0) return -1;
+    }
+    return 0;
+}
+
+static long long now_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME_COARSE, &now);
+    return (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+}
+
+static int append_replayed(const Unit *unit) {
+    Buffer record = {0};
+    add_text(&record, "{\"record\":\"replayed\",\"test_unit\":");
+    add_json_string(&record, unit->options.unit);
+    add_text(&record, ",\"class\":");
+    add_json_string(&record, unit->options.unit_class);
+    add_format(&record, ",\"attempt\":%ld,\"started_ns\":%lld,\"pid\":%ld", unit->options.attempt, now_ns(),
+               (long)getpid());
+    return append_record(unit->session, &record);
+}
+
+/* Replays the held recording: the Replayed record first, so the journal has it before it takes
+   effect, then each recorded output written to its path, then exit 0. Returns when it cannot
+   begin, so the test runs; a failure after the record is journalled ends the call with 70. */
+static void replay(const Unit *unit, const Held *held, const char *directory) {
+    Buffer *contents = calloc(held->output_count + 1, sizeof *contents);
+    if (read_recorded_outputs(unit, held, directory, contents) != 0) {
+        journal_fault("a held recording's outputs cannot be read; the unit runs");
+        return;
+    }
+    if (append_replayed(unit) != 0) return;
+    for (size_t index = 0; index < held->output_count; index++) {
+        const char *target = unit->outputs[held->outputs[index] - 1];
+        if (write_file(target, contents[index].data, contents[index].length) != 0) {
+            fprintf(stderr, "df_verify_units_client: cannot write the replayed output %s: %s\n", target, strerror(errno));
+            journal_fault("a replayed output cannot be written");
+            exit(70);
+        }
+    }
+    rmdir(unit->unit_temp);
+    exit(0);
+}
+
+static int append_entered(const Unit *unit, long long started_ns, const char *command_matched) {
     Buffer record = {0};
     add_text(&record, "{\"record\":\"entered\",\"test_unit\":");
     add_json_string(&record, unit->options.unit);
@@ -616,7 +753,7 @@ static int append_entered(const Unit *unit, long long started_ns) {
         if (index) add_text(&record, ",");
         add_json_string(&record, unit->outputs[index]);
     }
-    add_text(&record, "]");
+    add_format(&record, "],\"command_matched\":%s", command_matched);
     return append_record(unit->session, &record);
 }
 
@@ -782,12 +919,35 @@ static int run(int argc, char **argv) {
     if (!unit.cwd) fallback("the working directory cannot be named");
     char *policy = absolute(unit.options.policy, unit.cwd);
     char key[17];
-    policy_key(policy, key);
+    fnv_key(policy, key);
     unit.policy_key = key;
     Conf conf;
     if (current_conf(unit.session, policy, key, &conf, &why) != 0) fallback(why);
     unit.conf = &conf;
     unit.untraced = untraced_reason(&unit.options, &conf);
+    char *decided = decision_directory(&unit, policy);
+
+    unit.unit_temp = make_unit_temp();
+    if (!unit.unit_temp) fallback("the unit's temporary directory cannot be made");
+    unit.outputs = calloc(unit.options.output_count + 1, sizeof *unit.outputs);
+    for (size_t index = 0; index < unit.options.output_count; index++)
+        unit.outputs[index] = output_path(unit.options.outputs[index], unit.cwd);
+    Environment test = test_environment(&conf, unit.unit_temp);
+    Buffer command = render_command(&unit, &test);
+
+    Held held;
+    const char *command_matched = "null";
+    if (decided) {
+        char *held_path = format("%s/%s", decided, DF_VU_HELD);
+        if (read_held(held_path, &held) == 0 && strcmp(held.unit, unit.options.unit) == 0) {
+            Buffer expected = {0};
+            char *expected_path = format("%s/%s", decided, DF_VU_HELD_COMMAND);
+            int matched = read_file(expected_path, &expected) == 0 && expected.length == command.length &&
+                          memcmp(expected.data, command.data, command.length) == 0;
+            command_matched = matched ? "true" : "false";
+            if (matched && strcmp(held.decision, DF_VU_REPLAY) == 0) replay(&unit, &held, decided);
+        }
+    }
 
     char *units = format("%s/%s", unit.session, DF_VU_UNITS_DIR);
     if (mkdir(units, 0755) != 0 && errno != EEXIST) fallback("the session's units directory cannot be made");
@@ -795,18 +955,8 @@ static int run(int argc, char **argv) {
     if (!mkdtemp(unit_dir)) fallback("the unit's directory cannot be made");
     unit.unit_dir = unit_dir;
     unit.unit_dir_name = strrchr(unit_dir, '/') + 1;
-    unit.unit_temp = make_unit_temp();
-    if (!unit.unit_temp) fallback("the unit's temporary directory cannot be made");
-    unit.outputs = calloc(unit.options.output_count + 1, sizeof *unit.outputs);
-    for (size_t index = 0; index < unit.options.output_count; index++)
-        unit.outputs[index] = output_path(unit.options.outputs[index], unit.cwd);
-
-    Environment test = test_environment(&conf, unit.unit_temp);
-    if (write_command(&unit, &test) != 0) fallback("the unit's command file cannot be written");
-    struct timespec started;
-    clock_gettime(CLOCK_REALTIME_COARSE, &started);
-    if (append_entered(&unit, (long long)started.tv_sec * 1000000000LL + started.tv_nsec) != 0)
-        fallback("the journal cannot be written");
+    if (write_command(&unit, &command) != 0) fallback("the unit's command file cannot be written");
+    if (append_entered(&unit, now_ns(), command_matched) != 0) fallback("the journal cannot be written");
     char **strace = unit.untraced ? NULL : strace_argv(&conf, &unit, &test);
     Environment strace_env = unit.untraced ? test : strace_environment(&conf, &unit, &test);
 
