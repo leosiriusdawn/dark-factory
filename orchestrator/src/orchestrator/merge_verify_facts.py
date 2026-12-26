@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import typing
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from enum import StrEnum
 from typing import Literal, TypeAlias
 
@@ -155,15 +155,12 @@ class ChainTruncation:
         if reason is None or at_task_id is None:
             raise ChainTruncationViolation(
                 f'truncated_together: a chain build names its truncation reason and the '
-                f'first request it left out together (reason={reason}, at={at_task_id})'
+                f'first request it left out together (reason={reason!r}, at_task_id={at_task_id!r})'
             )
         return cls(reason, at_task_id)
 
     def event_fields(self) -> dict[str, str]:
         return {'chain_truncated_reason': self.reason, 'chain_truncated_at': self.at_task_id}
-
-
-_NO_TRUNCATION_FIELDS: dict[str, None] = {'chain_truncated_reason': None, 'chain_truncated_at': None}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,7 +191,7 @@ class MergeVerifyDispatchFacts:
                 None if self.chain_depth_reason is None else self.chain_depth_reason.wire()
             ),
             'anchor_reason': _wire(self.anchor_reason),
-            **(_NO_TRUNCATION_FIELDS if self.truncation is None else self.truncation.event_fields()),
+            **_truncation_fields(self.truncation),
             **_member_fields(self.members),
         }
 
@@ -224,6 +221,12 @@ def _wire(member: StrEnum | None) -> str | None:
 
 def _member_fields(members: ChainMembers | None) -> dict[str, list[str]]:
     return {} if members is None else members.event_fields()
+
+
+def _truncation_fields(truncation: ChainTruncation | None) -> Mapping[str, str | None]:
+    if truncation is None:
+        return {'chain_truncated_reason': None, 'chain_truncated_at': None}
+    return truncation.event_fields()
 
 
 def classify_base_relation(

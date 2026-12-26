@@ -265,7 +265,7 @@ class TestChainTruncationInvariants:
         assert isinstance(raised.value, ValueError)
         message = str(raised.value)
         assert 'truncated_together' in message
-        assert f'reason={reason}' in message and f'at={at}' in message
+        assert f'reason={reason!r}' in message and f'at_task_id={at!r}' in message
 
     def test_an_unknown_reason_is_refused_by_name(self) -> None:
         with pytest.raises(ChainTruncationViolation, match='gremlins'):
