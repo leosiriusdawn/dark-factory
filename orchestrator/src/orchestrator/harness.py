@@ -59,6 +59,7 @@ from shared.cli_invoke import (
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.declared_checks import SUBSTRATE, check_role
+from shared.declared_files import declared_files
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.fleet_coordination import (
@@ -69,6 +70,7 @@ from shared.fleet_coordination import (
     lease_max_age_secs,
     resolve,
 )
+from shared.locking import strip_directory_locks
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -308,7 +310,7 @@ from orchestrator.merge_test_schedule.state import (
     last_green_main_commit,
     schedule_db_path,
 )
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
@@ -12380,7 +12382,7 @@ class Harness:
             'routing': {
                 'routing_tier': RoutingState.from_metadata(task_metadata).routing_tier + 1,
             },
-            'files': sanitize_files_for_persist(task_metadata.get('files') or []),
+            'files': strip_directory_locks(declared_files(task_metadata)),
         }
 
         submit_text = redo_submit_text(
@@ -20147,10 +20149,10 @@ class Harness:
         one ``workflow.py::TaskWorkflow._set_task_scope`` already has: plan.json
         takes the RAW union (it is allowed directory charters, which
         ``module_charter.derive_modules`` strips again at derive time), while
-        ``metadata.files`` goes through ``sanitize_files_for_persist`` per that
-        function's stated whole-repo contract — every ``metadata.files`` write
-        path must call it so the field only ever holds genuine file-level
-        paths. The hazard here is concrete, not theoretical: ``granted_files``
+        ``metadata.files`` goes through ``shared.locking.strip_directory_locks``,
+        the one sanctioned sanitizer (PRD review-all-s10 D5): every
+        ``metadata.files`` write path must call it so the field only ever
+        holds genuine file-level paths. The hazard here is concrete, not theoretical: ``granted_files``
         reaches this method UNVALIDATED (``escalation/server.py::resolve_issue``
         and ``escalation/queue.py::EscalationQueue.resolve`` both write whatever
         the steward typed through verbatim), and a single unsanitized
@@ -20286,7 +20288,7 @@ class Harness:
             # metadata.files takes only the FILE-LEVEL entries — see "The two
             # halves are written differently" above. plan.json keeps the raw
             # union written just now.
-            honest = sanitize_files_for_persist(union)
+            honest = strip_directory_locks(union)
             dropped = sorted(set(union) - set(honest))
             if dropped:
                 # Mirrors _persist_files_metadata's dropped-entry diagnostic.
@@ -20299,7 +20301,7 @@ class Harness:
                     task_id, len(dropped), 'ies' if len(dropped) > 1 else 'y',
                     dropped,
                 )
-            if honest == sanitize_files_for_persist(current):
+            if honest == strip_directory_locks(current):
                 # An all-directory grant widens plan.json but has nothing NEW
                 # to persist to metadata, so it skips the update_task
                 # round-trip rather than clobbering an unchanged list. The

@@ -5118,7 +5118,7 @@ class TestBlastRadiusModuleCacheSeam:
     ):
         """A dir-bearing persist_files list must be stripped to file-level-only
         entries before update_task sees it (the _persist_files_metadata
-        sanitize contract, now routed through sanitize_files_for_persist).
+        sanitize contract, now routed through strip_directory_locks).
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])

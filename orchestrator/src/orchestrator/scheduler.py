@@ -42,9 +42,11 @@ from shared.cancel_dispositions import (
 )
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
+from shared.declared_files import declared_files
 from shared.locking import (
     files_to_modules,
     normalize_lock,
+    strip_directory_locks,
 )
 from shared.mcp_envelope import (
     EnvelopeParseError,
@@ -159,11 +161,7 @@ from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
-from orchestrator.module_charter import (
-    contested_paths,
-    derive_modules,
-    sanitize_files_for_persist,
-)
+from orchestrator.module_charter import contested_paths, derive_modules
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
 from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
@@ -1614,21 +1612,14 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
-def _row_files(task: Mapping[str, Any]) -> list[Any]:
-    """*task*'s row ``metadata.files`` as written; empty unless a list."""
-    metadata = task.get('metadata') or {}
-    files = metadata.get('files', []) if isinstance(metadata, dict) else []
-    return files if isinstance(files, list) else []
-
-
-def _declared_file_set(files: list[Any]) -> frozenset[str]:
+def _declared_file_set(files: list[str] | tuple[str, ...]) -> frozenset[str]:
     """*files* as the set ``metadata.files`` would record: its file-level entries."""
-    return frozenset(sanitize_files_for_persist(files))
+    return frozenset(strip_directory_locks(files))
 
 
 def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
     """The declared file set of *task*'s row ``metadata.files``."""
-    return _declared_file_set(_row_files(task))
+    return _declared_file_set(declared_files(task.get('metadata')))
 
 
 def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -9611,7 +9602,7 @@ class Scheduler:
         (``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_PASSTHROUGH_ONLY_REFUSALS``).
 
         ``files`` must be file-level paths (not depth-coarsened module paths).
-        Directory entries are stripped via ``sanitize_files_for_persist`` so that the
+        Directory entries are stripped via ``strip_directory_locks`` so that the
         persisted ``metadata.files`` field always holds genuine file paths —
         making it genuinely idempotent at all lock depths.  On restart
         ``_get_modules`` can re-derive the correct module lock from a file-level
@@ -9624,7 +9615,7 @@ class Scheduler:
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
-        honest = sanitize_files_for_persist(files)
+        honest = strip_directory_locks(files)
         dropped = sorted(set(files) - set(honest))
         if dropped:
             logger.debug(
@@ -11373,7 +11364,7 @@ class Scheduler:
 
     def _modules_from_files(self, task: dict) -> list[str]:
         """*task*'s lock keys derived from ``metadata.files``; empty when it lists none that derive."""
-        files = _row_files(task)
+        files = declared_files(task.get('metadata'))
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))

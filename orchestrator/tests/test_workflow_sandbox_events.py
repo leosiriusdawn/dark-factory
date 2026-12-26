@@ -250,7 +250,7 @@ class TestInvokeWiresEnsureSandboxDirs:
 
 
 async def _task42_workflow(
-    tmp_path: Path, *, metadata_files: list[str],
+    tmp_path: Path, *, metadata_files: object,
     role_env_overrides: dict[str, dict[str, str]] | None = None,
 ) -> tuple[TaskWorkflow, Path]:
     """A fully-constructed TaskWorkflow for task 42 over a real repo and
@@ -337,7 +337,7 @@ class TestInvokeEmitsSandboxAppliedForReadMostlyRoles:
 
 
 async def _declared_files_seen(
-    tmp_path: Path, monkeypatch, *, role, plan: dict, metadata_files: list[str],
+    tmp_path: Path, monkeypatch, *, role, plan: dict, metadata_files: object,
     write_set: WriteSet,
 ) -> list[object]:
     """The ``declared_files`` each ``compute_write_set`` call received while
@@ -369,14 +369,17 @@ class TestInvokeForwardsDeclaredFiles:
         )
         assert seen == [['docs/a.md']]
 
+    @pytest.mark.parametrize(
+        'metadata_files', [['docs/a.md'], 'docs/a.md'], ids=['list', 'plain-string'],
+    )
     async def test_simple_task_without_plan_falls_back_to_metadata_files(
-        self, tmp_path, monkeypatch, caplog,
+        self, tmp_path, monkeypatch, caplog, metadata_files,
     ):
         granted = _docs_grant_write_set(tmp_path)
         with caplog.at_level(logging.INFO, logger='orchestrator.workflow'):
             seen = await _declared_files_seen(
                 tmp_path, monkeypatch, role=SIMPLE_TASK,
-                plan={}, metadata_files=['docs/a.md'], write_set=granted,
+                plan={}, metadata_files=metadata_files, write_set=granted,
             )
 
         assert seen == [['docs/a.md']]

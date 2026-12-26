@@ -41,6 +41,7 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from escalation.queue import EscalationQueue
+from shared.locking import strip_directory_locks
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
@@ -50,7 +51,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, MergeRequest
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -151,7 +152,7 @@ def _wire_scope_backend(
     if for_module is not None:
         cast(MagicMock, wf.config).for_module.side_effect = for_module
     wf._module_configs = wf._resolve_module_configs()
-    wf.task['metadata'] = {'files': sanitize_files_for_persist(files)}
+    wf.task['metadata'] = {'files': strip_directory_locks(files)}
     backend = FakeMetadataBackend(lock_depth=wf.config.lock_depth)
     wire_metadata_backend(
         cast(MagicMock, wf.scheduler), backend,
@@ -196,7 +197,7 @@ async def _assert_declined_pass_left_scope_untouched(
     assert wf.artifacts.read_plan()['files'] == pre
     assert backend.blast_radius_calls == []
     assert backend.update_task_calls == []
-    assert backend.blob['files'] == sanitize_files_for_persist(pre)
+    assert backend.blob['files'] == strip_directory_locks(pre)
     assert wf.escalation_queue is not None
     await wf._check_scope_invariant()
     assert wf.escalation_queue.get_by_task(wf.task_id, status='pending') == []
@@ -3264,17 +3265,34 @@ class TestUnionTrainScopeAlphaStrip:
         assert 'crates' in union_files
         assert 'crates/reify-eval/src/lib.rs' in union_files
 
-    def test_file_level_member_files_behaviour_preserved(self, tmp_path: Path):
+    @pytest.mark.parametrize('member_metadata', [
+        pytest.param(
+            {'files': ['crates/reify-compiler/src/foo.rs']}, id='file-level-list',
+        ),
+        pytest.param(
+            {
+                'files': 'crates/reify-compiler/src/foo.rs',
+                'files_to_modify': ['other/pkg/b.py'],
+            },
+            id='plain-string-files-and-retired-key',
+        ),
+    ])
+    def test_file_level_member_files_behaviour_preserved(
+        self, tmp_path: Path, member_metadata: dict,
+    ):
         """Non-regression: an all-file-level metadata.files list derives the
-        same module set as before the migration (no dirs to strip)."""
+        same module set as before the migration (no dirs to strip).
+
+        A member's str metadata.files is one declared path (PRD
+        review-all-s10 C4), never walked character by character, and its
+        retired files_to_modify contributes neither files nor locks."""
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': []}
         wf._resolve_module_configs = lambda modules=None: modules  # type: ignore[method-assign,return-value]
 
-        members = [
-            {'metadata': {'files': ['crates/reify-compiler/src/foo.rs']}},
-        ]
+        members = [{'metadata': member_metadata}]
 
-        _union_files, union_modules = wf._union_train_scope(members)
+        union_files, union_modules = wf._union_train_scope(members)
 
+        assert union_files == ['crates/reify-compiler/src/foo.rs']
         assert union_modules == ['mod_a', 'crates/reify-compiler']

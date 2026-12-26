@@ -266,6 +266,25 @@ async def test_preserves_existing_files_when_merge_sha_missing(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_preserves_a_plain_string_files_declaration_when_merge_sha_missing(
+    tmp_path: Path,
+):
+    """A str metadata.files is one declared path (PRD review-all-s10 C4), so
+    the sha-less keep-what-the-backend-has fallback keeps it as that one path
+    rather than sanitizing its characters away to an empty scope."""
+    wf, update_task, _, _ = _make_workflow(
+        project_root=tmp_path, backend_metadata={'files': 'src/prior_a.py'},
+    )
+    wf._merge_sha = None
+    wf.plan = {'files': ['anything.py']}
+
+    await wf._reconcile_metadata_files_for_done()
+
+    assert _persisted_payload(update_task) == {'files': ['src/prior_a.py']}
+    assert wf.task['metadata']['files'] == ['src/prior_a.py']
+
+
+@pytest.mark.asyncio
 async def test_explicit_empty_override_still_blanks_when_merge_sha_missing(
     tmp_path: Path,
 ):
@@ -767,7 +786,7 @@ class TestLandedScopeStamp:
         diff = ['src/a.py', 'src/b.py']
         wf, update_task, _, get_merge_commit_diff_files = _make_workflow(
             project_root=tmp_path,
-            backend_metadata={'files': 'not-a-list'},
+            backend_metadata={'files': {'path': 'x'}},
             event_store=store,
         )
         wf.plan = {'files': ['src/a.py', {'path': 'x'}, 7], 'steps': []}
@@ -781,6 +800,25 @@ class TestLandedScopeStamp:
         assert stamp['plan_files']['declared'] == ['src/a.py']
         assert stamp['metadata_files'] == {
             'declared': [], 'undeclared': diff, 'undelivered': [],
+        }
+
+    async def test_a_plain_string_metadata_declaration_is_one_declared_path(
+        self, tmp_path: Path,
+    ):
+        store = _event_store(tmp_path)
+        wf, _, _, get_merge_commit_diff_files = _make_workflow(
+            project_root=tmp_path,
+            backend_metadata={'files': 'src/a.py'},
+            event_store=store,
+        )
+        wf.plan = {'files': ['src/a.py'], 'steps': []}
+        wf._merge_sha = _MERGE_SHA
+        get_merge_commit_diff_files.return_value = (['src/a.py', 'src/b.py'], None)
+
+        await wf._reconcile_metadata_files_for_done()
+
+        assert _only_stamp(store)['metadata_files'] == {
+            'declared': ['src/a.py'], 'undeclared': ['src/b.py'], 'undelivered': [],
         }
 
     async def test_without_an_event_store_the_reconcile_is_unchanged(

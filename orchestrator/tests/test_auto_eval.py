@@ -925,6 +925,18 @@ async def test_redo_sibling_files_are_sanitized(tmp_path: Path):
     assert _submitted_redo_metadata(f)['files'] == ['mod_a/src/foo.py']
 
 
+@pytest.mark.asyncio
+async def test_redo_sibling_inherits_a_plain_string_files_declaration(tmp_path: Path):
+    """A str metadata.files is one declared path (PRD review-all-s10 C4), so
+    the redo inherits it as that path rather than sanitized to nothing."""
+    f = _make(project_root=tmp_path / 'proj')
+    f.assignment.task['metadata']['files'] = 'mod_a/src/foo.py'
+
+    await f.harness._maybe_auto_eval(f.assignment, _make_report())
+
+    assert _submitted_redo_metadata(f)['files'] == ['mod_a/src/foo.py']
+
+
 # ---------------------------------------------------------------------------
 # Supersede prior auto-eval redo siblings on repeated re-block (task 2075)
 # ---------------------------------------------------------------------------
@@ -1287,31 +1299,36 @@ async def test_a_non_trigger_emits_neither_event(
     assert _auto_eval_skipped_events(f) == []
 
 
-def _corrupt_files_metadata(f: _Fixture) -> None:
-    """A non-iterable ``metadata.files`` makes building the redo's metadata raise TypeError."""
-    f.assignment.task['metadata']['files'] = 7
+def _break_redo_submit(f: _Fixture) -> None:
+    """The redo's ``submit_task`` records its attempt, then raises ConnectionError."""
+
+    async def _unreachable(arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
+        f.submit_calls.append(('submit_task', arguments))
+        raise ConnectionError('fused-memory unreachable')
+
+    f.harness.scheduler.submit_task = _unreachable
 
 
 @pytest.mark.asyncio
 async def test_a_hook_raise_after_the_trigger_is_recorded_then_re_raised(tmp_path: Path):
     f = _make(project_root=tmp_path / 'proj')
-    _corrupt_files_metadata(f)
+    _break_redo_submit(f)
 
-    with pytest.raises(TypeError):
+    with pytest.raises(ConnectionError):
         await f.harness._maybe_auto_eval(f.assignment, _make_report())
 
     [skipped] = _auto_eval_skipped_events(f)
     assert skipped.kwargs['task_id'] == 'orig-task'
     assert skipped.kwargs['data']['reason'] == 'hook_raised'
-    assert skipped.kwargs['data']['error'] == 'TypeError'
+    assert skipped.kwargs['data']['error'] == 'ConnectionError'
     assert _auto_eval_events(f) == []
-    assert [c for c in f.submit_calls if c[0] == 'submit_task'] == []
+    assert [c[0] for c in f.submit_calls] == ['submit_task']
 
 
 @pytest.mark.asyncio
 async def test_a_non_trigger_never_reaches_the_dispatch_body(tmp_path: Path):
     f = _make(project_root=tmp_path / 'proj')
-    _corrupt_files_metadata(f)
+    _break_redo_submit(f)
 
     await f.harness._maybe_auto_eval(
         f.assignment, _make_report(outcome=WorkflowOutcome.DONE),

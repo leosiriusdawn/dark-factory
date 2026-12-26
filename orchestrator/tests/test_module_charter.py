@@ -2,9 +2,8 @@
 composition of Lock-charter Contract 1 (metadata.files is ALWAYS file-level;
 coarsen at READ only).
 
-derive_modules and sanitize_files_for_persist replace 4+ per-site
-re-implementations of the strip_directory_locks -> files_to_modules(depth)
-pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion for
+derive_modules replaces 4+ per-site re-implementations of the
+strip_directory_locks -> files_to_modules(depth) pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion for
 the call sites this module consolidates).
 """
 
@@ -15,11 +14,7 @@ import logging
 import pytest
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.module_charter import (
-    contested_paths,
-    derive_modules,
-    sanitize_files_for_persist,
-)
+from orchestrator.module_charter import contested_paths, derive_modules
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.scheduler import Scheduler
 
@@ -58,22 +53,6 @@ class TestDeriveModules:
             f'Expected an INFO log naming the stripped directory entry; got '
             f'{[record.getMessage() for record in caplog.records]!r}'
         )
-
-
-class TestSanitizeFilesForPersist:
-    """sanitize_files_for_persist(files) -> list[str]."""
-
-    def test_strips_directory_shaped_entries(self):
-        files = ['crates/reify-eval/src', 'a/b.py', 'crates/reify-eval/tests', 'c.rs']
-        assert sanitize_files_for_persist(files) == ['a/b.py', 'c.rs']
-
-    def test_drops_non_string_and_blank_and_whitespace_tokens(self):
-        files = [None, 42, '', '   ', 'src/foo.py']
-        assert sanitize_files_for_persist(files) == ['src/foo.py']
-
-    def test_preserves_order_of_surviving_file_level_entries(self):
-        files = ['z/mod/foo.py', 'crates/reify-eval/src', 'a/mod/bar.py']
-        assert sanitize_files_for_persist(files) == ['z/mod/foo.py', 'a/mod/bar.py']
 
 
 # ---------------------------------------------------------------------------
@@ -211,30 +190,6 @@ class TestGetModulesDoesNotFallThroughToSyntheticLock:
             f'two tasks editing hooks/project-checks derived DISJOINT charters '
             f'({modules_a!r} vs {modules_b!r}), so neither blocks the other'
         )
-
-
-class TestSanitizeFilesForPersistKeepsExtensionlessFiles:
-    """The WRITE-path half of the same defect.
-
-    Every ``metadata.files`` write path calls ``sanitize_files_for_persist``.
-    While extension-less files classified as directories, this erased them from
-    ``metadata.files`` on EVERY persist — so even a correctly-declared charter
-    decayed to empty behind the task's back.
-    """
-
-    def test_extensionless_entry_is_preserved(self):
-        assert sanitize_files_for_persist(['hooks/project-checks']) == [
-            'hooks/project-checks'
-        ], (
-            'sanitize_files_for_persist erased a real tracked file from '
-            'metadata.files; the charter would decay to empty on next persist'
-        )
-
-    def test_mixed_list_preserves_both(self):
-        result = sanitize_files_for_persist(
-            ['hooks/pre-commit', 'shared/src/shared/locking.py']
-        )
-        assert result == ['hooks/pre-commit', 'shared/src/shared/locking.py']
 
 
 class TestAlphaStripStillRejectsRealDirectories:

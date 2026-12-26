@@ -305,7 +305,7 @@ def is_file_path(path: str) -> bool:
     return ext in FILE_EXTENSIONS
 
 
-def directory_locks(files: list[Any]) -> list[str]:
+def directory_locks(files: list[Any] | tuple[Any, ...]) -> list[str]:
     """Return the ordered, de-duplicated list of directory-like entries in *files*.
 
     Non-string, empty, and whitespace-only tokens are silently skipped, as
@@ -323,7 +323,7 @@ def directory_locks(files: list[Any]) -> list[str]:
     return result
 
 
-def strip_directory_locks(files: list[Any]) -> list[str]:
+def strip_directory_locks(files: list[Any] | tuple[Any, ...]) -> list[str]:
     """Return only the file-level entries from *files* (inverse of directory_locks).
 
     Non-string, empty, and whitespace-only tokens are silently skipped.

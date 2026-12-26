@@ -1347,12 +1347,15 @@ class TestCheckScopeInvariant:
             'lock-module granularity, not file granularity'
         )
 
+    @pytest.mark.parametrize(('plan_files', 'metadata_files'), [
+        pytest.param(['a.py', 'b.py'], ['a.py', 'b.py'], id='equal-lists'),
+        pytest.param(['pkg_a/mod/x.py'], 'pkg_a/mod/x.py', id='plain-string-files'),
+    ])
     async def test_consistent_plan_and_metadata_files_no_escalation(
-        self, config, git_ops, task_assignment, tmp_path,
+        self, config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
     ):
         workflow, scheduler, queue = self._arrange(
-            config, git_ops, task_assignment, tmp_path,
-            ['a.py', 'b.py'], ['a.py', 'b.py'],
+            config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
         )
 
         await workflow._check_scope_invariant()
@@ -1523,15 +1526,13 @@ class TestCheckScopeInvariant:
     ):
         """Same robustness gap, reached via the other route: every
         plan.files entry is directory-shaped (no recognised file
-        extension), so ``sanitize_files_for_persist`` alpha-strips the list
+        extension), so ``strip_directory_locks`` alpha-strips the list
         to empty before ``_check_scope_invariant`` ever computes
         ``plan_modules`` — structurally identical to a genuinely empty
         plan.files from this method's point of view, and must escalate for
         the same reason.
         """
-        from shared.locking import is_file_path
-
-        from orchestrator.module_charter import sanitize_files_for_persist
+        from shared.locking import is_file_path, strip_directory_locks
 
         plan_files = ['pkg']  # directory-shaped: no '.', stripped on sanitize
         metadata_files = ['a.py']
@@ -1540,7 +1541,7 @@ class TestCheckScopeInvariant:
             f'recognised extension); is_file_path({plan_files[0]!r}) says '
             'otherwise'
         )
-        sanitized_plan_files = sanitize_files_for_persist(plan_files)
+        sanitized_plan_files = strip_directory_locks(plan_files)
         plan_modules = set(
             files_to_modules(sanitized_plan_files, config.lock_depth)
         )
@@ -1550,7 +1551,7 @@ class TestCheckScopeInvariant:
         assert not plan_modules and metadata_modules, (
             'precondition: an all-directory plan_files must derive NO lock '
             f'modules once sanitized (mirroring _check_scope_invariant\'s '
-            f'own sanitize_files_for_persist call); '
+            f'own strip_directory_locks call); '
             f'sanitized={sanitized_plan_files!r} plan_modules={plan_modules!r}'
         )
         workflow, scheduler, queue = self._arrange(
