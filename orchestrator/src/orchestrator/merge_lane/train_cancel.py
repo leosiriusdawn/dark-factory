@@ -7,11 +7,17 @@ train's merge stops at the next checkpoint and reports which one.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
-from orchestrator.merge_lane.types import ItemLifecycleState, MergeCancelRefusal
+from orchestrator.merge_lane.types import (
+    ItemLifecycleState,
+    MergeCancelRefusal,
+    OperatorMergeCancel,
+)
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -25,7 +31,7 @@ MERGING the merger has decided it and is delivering it."""
 
 
 class TrainLandingWindow:
-    """The train whose CAS is in progress, if any.
+    """The declared train from its first CAS until the merger has handed its outcome on, if any.
 
     Holds one request id at most: the merger runs trains inline, one at a time.
     """
@@ -78,3 +84,18 @@ class TrainMergeAbandoned(Exception):
     def __init__(self, point: TrainAbandonPoint) -> None:
         super().__init__(f'merge train abandoned {point.value}')
         self.point = point
+
+
+def train_cancel_cause(result: asyncio.Future[Any]) -> str:
+    """Who cancelled the train whose result future is *result*, for its log line.
+
+    An operator's ``merge_cancel`` carries an :class:`OperatorMergeCancel`;
+    any other cancel, such as the tip workflow's own soft-cancel, carries none.
+    """
+    try:
+        result.result()
+    except asyncio.CancelledError as cancelled:
+        operator = OperatorMergeCancel.carried_by(cancelled)
+        if operator is not None:
+            return operator.describe()
+    return "its result future was cancelled, not by an operator's merge_cancel"

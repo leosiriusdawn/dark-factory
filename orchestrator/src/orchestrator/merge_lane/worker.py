@@ -298,6 +298,7 @@ from orchestrator.merge_lane.train_cancel import (
     TrainLandingWindow,
     TrainMergeAbandoned,
     declared_train_refusal,
+    train_cancel_cause,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -3102,7 +3103,7 @@ class _TrainCasPorts:
     async def advance(self, cursor: CasCursor) -> AdvanceOutcome:
         """One CAS attempt, lost-CAS retries included, behind the abandonment checkpoint.
 
-        A train an operator cancelled raises :class:`TrainMergeAbandoned` here,
+        A train whose result future was cancelled raises :class:`TrainMergeAbandoned` here,
         before anything is journalled.  Otherwise the train enters its landing
         window with no await in between, and leaves it again only when main did
         not move to this tree (``cas_failed``, ``rebased_pending_reverify``).
@@ -3293,10 +3294,18 @@ async def _until_done_or_abandoned(
     await asyncio.wait({task})
 
 
+class _VerifyReaper(Protocol):
+    """The teardown :func:`_run_verify_reaped` hands a still-live verify task to."""
+
+    def __call__(
+        self, task: asyncio.Task[MergeOutcome | None], /, *, cancel: VerifyCancel | None,
+    ) -> Awaitable[None]: ...
+
+
 async def _run_verify_reaped(
     verify: Coroutine[Any, Any, MergeOutcome | None],
     *,
-    reap: Callable[..., Awaitable[None]],
+    reap: _VerifyReaper,
     abandoned: asyncio.Future[Any] | None = None,
     host: str | None = None,
 ) -> MergeOutcome | None:
@@ -3309,7 +3318,7 @@ async def _run_verify_reaped(
     returned or raised as is.
 
     The verify races the request's *abandoned* future (task 7309): cancelled
-    by an operator while the verify still runs, the verify is reaped with an
+    while the verify still runs, the verify is reaped with an
     ABANDONED :class:`VerifyCancel` on *host*, which writes one
     ``merge_verify_cancelled`` row, and :class:`TrainMergeAbandoned` is
     raised.  A verify that already finished is never torn down.
@@ -3389,7 +3398,7 @@ class _TrainVerifyHost:
 
         Every train verify, the CAS-retry re-verifies and the local fallback
         included, restarts the drain's deadline clock and is reported on this
-        host while it runs. Interrupted, or its train cancelled by an operator
+        host while it runs. Interrupted, or its train's result future cancelled
         (:class:`TrainMergeAbandoned`), the verify is aborted on its host and
         reaped through the worker's teardown chokepoint while it is still live.
         """
@@ -3491,8 +3500,8 @@ async def _rebase_tip_onto_main(git_ops: GitOps, req: GroupMergeRequest) -> str 
 
 
 def _train_abandoned(req: GroupMergeRequest, point: TrainAbandonPoint) -> TrainAbandoned:
-    """The outcome of a train an operator cancelled, stopped at *point*."""
-    logger.info('Train %s: cancelled by an operator at %s', req.train_id, point)
+    """The outcome of a train whose result future was cancelled, stopped at *point*."""
+    logger.info('Train %s: %s; abandoned at %s', req.train_id, train_cancel_cause(req.result), point)
     return TrainAbandoned(point)
 
 
@@ -3602,9 +3611,8 @@ async def _do_train_merge(
         condition, and before any flip, every member's stack-base record is
         dropped (:func:`_forget_landed_stack_bases`).
 
-    Abandonment checkpoints (task 7309).  A train whose result future an
-    operator cancelled (``SpeculativeMergeWorker.cancel_request``) stops at
-    the next checkpoint and returns :class:`TrainAbandoned` naming it: on
+    Abandonment checkpoints (task 7309).  A train whose result future was
+    cancelled stops at the next checkpoint and returns :class:`TrainAbandoned` naming it: on
     entry, before any git work; after the merge and screen, before a verify
     host is leased; during the verify, which races the cancel
     (:func:`_run_verify_reaped`); and before every CAS
@@ -11809,7 +11817,7 @@ class SpeculativeMergeWorker:
     ) -> None:
         """Run the dequeued train *req*'s merge and hand its outcome to the verifier.
 
-        A train an operator cancelled (:class:`TrainAbandoned`) is dropped
+        A train whose result future was cancelled (:class:`TrainAbandoned`) is dropped
         instead.  The caller leaves the train's landing window once this returns
         or raises, so the train is never cancellable between a landed CAS and
         its outcome's handover.
@@ -11902,7 +11910,7 @@ class SpeculativeMergeWorker:
         finishes either way — the only thing this defers is the train's own
         start.  Fail-safe: on timeout it logs and proceeds, degrading to that
         re-verify rather than stalling the merger forever.  A train whose
-        *abandoned* future (its result) an operator cancelled stops waiting at
+        *abandoned* future (its result) was cancelled stops waiting at
         once (task 7309), for ``_do_train_merge``'s entry checkpoint to drop it.
         """
         pred = self._last_merged_request

@@ -7,6 +7,7 @@ abandon a merge that still lands, so it is refused as a finalize window.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 
 import pytest
@@ -17,8 +18,13 @@ from orchestrator.merge_lane.train_cancel import (
     TrainLandingWindow,
     TrainMergeAbandoned,
     declared_train_refusal,
+    train_cancel_cause,
 )
-from orchestrator.merge_lane.types import ItemLifecycleState, MergeCancelRefusal
+from orchestrator.merge_lane.types import (
+    ItemLifecycleState,
+    MergeCancelRefusal,
+    OperatorMergeCancel,
+)
 
 _CANCELLABLE = (
     ItemLifecycleState.QUEUED,
@@ -102,3 +108,24 @@ class TestAbandonVocabulary:
         attribute = 'point'
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(abandoned, attribute, TrainAbandonPoint.BEFORE_MERGE)
+
+
+@pytest.mark.asyncio
+class TestTrainCancelCause:
+    async def test_an_operator_cancel_is_named_with_its_request(self) -> None:
+        result = asyncio.get_running_loop().create_future()
+        result.cancel(OperatorMergeCancel('mr-t'))
+        assert train_cancel_cause(result) == OperatorMergeCancel('mr-t').describe()
+
+    async def test_a_plain_cancel_is_not_blamed_on_an_operator(self) -> None:
+        result = asyncio.get_running_loop().create_future()
+        result.cancel()
+        cause = train_cancel_cause(result)
+        assert "not by an operator's merge_cancel" in cause
+        assert cause != OperatorMergeCancel('mr-t').describe()
+
+    async def test_the_cause_is_read_without_consuming_the_cancel(self) -> None:
+        result = asyncio.get_running_loop().create_future()
+        result.cancel(OperatorMergeCancel('mr-t'))
+        train_cancel_cause(result)
+        assert train_cancel_cause(result) == OperatorMergeCancel('mr-t').describe()

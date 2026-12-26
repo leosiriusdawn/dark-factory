@@ -5475,7 +5475,7 @@ def create_server(
                 MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED: (
                     f'Request {request_id!r} is, or is being stacked into, a '
                     'coalesce merge train, which cannot be cancelled (coalescing '
-                    "is off and being removed). Wait for the train's outcome."
+                    "is being removed, task 13389). Wait for the train's outcome."
                 ),
             }
             state = (
