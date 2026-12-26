@@ -86,6 +86,7 @@ class ByKind:
 
 
 Disposition = Restored | Rebuilt | Dropped | NotSchedulingState | ByKind
+Entries = tuple[tuple[StateName, Disposition], ...]
 
 LANE = 'orchestrator/src/orchestrator/merge_lane/'
 TESTS = 'orchestrator/tests/'
@@ -97,7 +98,7 @@ VALUE = NotSchedulingState('the payload of an exception, result or value object,
 CALL = NotSchedulingState('held by one merge, verify, scan or landing call and dropped with it; no decision across calls reads it')
 CACHE = NotSchedulingState('a cache of answers that a miss recomputes')
 CONSTANT = NotSchedulingState('a table built at import and never written')
-COMPONENT = NotSchedulingState("holds a lane component built at construction; that component's own entries register its state")
+COMPONENT = NotSchedulingState("holds a component built at construction whose class this register covers; that class's own entries register its state")
 
 BY_DESIGN = RatificationRow('inv12-merge-lane-restart-drops-by-design')
 SPECULATION = Dropped('a restart ends every speculative merge and frees every permit; waiting requests are re-read from the merge journal and speculated afresh', BY_DESIGN)
@@ -109,19 +110,23 @@ HOSTS = Dropped('a restart builds every verify host free and unbenched, and re-p
 LOOPS = Dropped('a restart starts fresh merger, verifier and heartbeat loops with no restart history', BY_DESIGN)
 COALESCING = Dropped('a restart ends any coalescing in progress; the next pass coalesces afresh from the recovered requests', BY_DESIGN)
 ADMISSION = Dropped("the admission halt exists only to drain this process for its restart; the next process admits", BY_DESIGN)
+PROBE_TURNS = Dropped('a restart ends every main probe waiting for or holding a turn; the next process grants turns afresh', BY_DESIGN)
 WORKFLOW = Dropped("the awaiting workflow died with the process, so a recovered request is no coalesce candidate", BY_DESIGN)
 
 MAIN_HEALTH = Dropped('a main-health hold and its auto-heal attempts start empty; the next probe of main decides afresh', OwnerTask(9176))
 REDISPATCH = Dropped('a parked redispatch loses its front priority: its request is recovered from the journal and joins its lane at the back', OwnerTask(10217))
 FIRST_ENQUEUE = Dropped('a recovered request joins its lane at the back in recovery order, not at its first-enqueue age', OwnerTask(5623))
-UNOWNED = OwnerTicket('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')
-VERIFY_COUNTS = Dropped("the cold-verify valve's period and each task's dead-verify aborts restart from zero", UNOWNED)
-CONTENDED = Dropped("a request's contended-lease defer streak restarts from zero", UNOWNED)
-BREAKER = Dropped("the no-landings breaker's sample window, its trip and the landings count it samples start empty", UNOWNED)
+RESTART_FATE_FOLLOWUP = OwnerTask(15541)
+VERIFY_COUNTS = Dropped("the cold-verify valve's period and each task's dead-verify aborts restart from zero", RESTART_FATE_FOLLOWUP)
+CONTENDED = Dropped("a request's contended-lease defer streak restarts from zero", RESTART_FATE_FOLLOWUP)
+BREAKER = Dropped("the no-landings breaker's sample window, its trip and the landings count it samples start empty", RESTART_FATE_FOLLOWUP)
 
 BUDGETS = TESTS + 'test_merge_lane_budgets_survive_restart.py'
 DURABLE = TESTS + 'test_merge_lane_durable_state.py'
-JOURNAL = Restored('the merge journal, merge_queue.json', RestartTest(
+SCENES = TESTS + 'test_merge_lane_restart_state_scenes.py'
+JOURNAL_FILE = 'the merge journal, merge_queue.json'
+JOURNAL = Restored(JOURNAL_FILE, RestartTest(SCENES, 'test_a_recovered_request_carries_every_journaled_field'))
+JOURNAL_STORE = Restored(JOURNAL_FILE, RestartTest(
     TESTS + 'test_merge_queue_journal_admission.py', 'test_a_request_accepted_but_never_buffered_comes_back_after_a_restart'))
 LANE_STATE_ROWS = RestartTest(DURABLE, 'TestBudgetCounters::test_a_restart_reads_every_kinds_counts')
 PROBE_WINDOW = Restored('lane_state.json', RestartTest(BUDGETS, 'TestRecentVerifyWindowSurvivesARestart::test_the_window_comes_back_unless_it_is_stale'))
@@ -134,7 +139,7 @@ LANE_HALT = ByKind(parts=(
 ))
 
 
-def _held(path: str, owner: str | None, names: tuple[str, ...], disposition: Disposition) -> tuple[tuple[StateName, Disposition], ...]:
+def _held(path: str, owner: str | None, names: tuple[str, ...], disposition: Disposition) -> Entries:
     return tuple((StateName(LANE + path, owner, name), disposition) for name in names)
 
 
@@ -142,7 +147,7 @@ def _lane_budget(store: str, test: RestartTest) -> Restored:
     return Restored(f'lane_state.json ({store})', test)
 
 
-ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
+ENTRIES: Entries = (
     *_held('batch_rule.py', 'BatchRuleViolation', ('invariant',), VALUE),
     *_held('batch_state.py', 'BatchState', ('_store', '_escalations', '_settings', '_now'), WIRED),
     *_held('batch_state.py', 'BatchState', ('_tables',), Rebuilt('merge_batch_state change and checkpoint rows', RestartTest(
@@ -184,7 +189,7 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     *_held('gates.py', None, ('POST_ADVANCE_GATES', '_OVERLAP_GIT_ERROR_SENTINEL'), CONSTANT),
     *_held('gates.py', None, ('DESCOPE_GATE_TALLY',), OBSERVED),
     *_held('gates.py', None, ('_QUEUE_VERIFIED_MAIN_TIPS',), Dropped(
-        'every rebase-under-drift re-verifies until the queue lands a tip green again', UNOWNED)),
+        'every rebase-under-drift re-verifies until the queue lands a tip green again', RESTART_FATE_FOLLOWUP)),
     *_held('gates.py', 'DescopeGateTally', ('_fail_opens', '_unresolvable'), OBSERVED),
     *_held('git_read.py', 'GitReadFailed', ('command', 'stderr'), VALUE),
     *_held('halt.py', 'HaltState', ('_lanes', '_now', '_on_resume', '_operator_halt_store'), WIRED),
@@ -212,7 +217,7 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
         '_is_chain_reserved', '_is_in_scan', '_lanes', '_lifecycle', '_merge_pool', '_merge_store', '_note_pick',
         '_now', '_on_outcome', '_queue', '_task_priority', '_unawaited_landing_sink'), WIRED),
     *_held('intake_buffers.py', 'MergeIntake', ('_lane_buffers',), Rebuilt('the merge journal, re-enqueued at start-up', RestartTest(
-        TESTS + 'test_merge_queue_store.py', 'TestRecoverPendingMerges::test_recover_selects_survivors'))),
+        SCENES, 'test_a_request_buffered_in_its_lane_is_back_in_that_lane_after_a_restart'))),
     *_held('intake_buffers.py', 'MergeIntake', ('_redispatch',), REDISPATCH),
     *_held('intake_buffers.py', 'MergeIntake', ('_suffix_tracker',), NotSchedulingState(
         'holds the suffix-conflict tracker, whose graph is recomputed from the lane buffers and whose bounces are MergeBounceRegistry._bounces')),
@@ -255,7 +260,7 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     *_held('queries.py', 'QueryUnavailable', ('arguments', 'query', 'reason'), VALUE),
     *_held('queue_store.py', 'JournaledMergeQueue', ('_store',), WIRED),
     *_held('queue_store.py', 'MergeQueueStore', ('_path',), WIRED),
-    *_held('queue_store.py', 'MergeQueueStore', ('_cache',), JOURNAL),
+    *_held('queue_store.py', 'MergeQueueStore', ('_cache',), JOURNAL_STORE),
     *_held('queue_store.py', 'MergeQueueStore', ('_record_owners',), PROCESS),
     *_held('queue_store.py', 'MergeQueueStore', ('journal_corrupt',), OBSERVED),
     *_held('request_ledger.py', 'RequestLedger', ('_entries',), OBSERVED),
@@ -296,8 +301,14 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     *_held('types.py', 'TerminalOutcomeRecord', ('reason',), VALUE),
     *_held('types.py', 'VerifyWorktreeHandle', ('acquiring', 'merge_wt', 'spec_warm'), CALL),
     *_held('types.py', 'MergeRequest', (
-        'branch', 'enqueued_at', 'generation', 'held_lock_keys', 'lane', 'module_configs', 'request_id', 'snapshot_tip',
-        'task_files', 'task_id', 'worktree'), JOURNAL),
+        'branch', 'enqueued_at', 'generation', 'lane', 'request_id', 'snapshot_tip', 'task_files', 'task_id', 'worktree'),
+        JOURNAL),
+    *_held('types.py', 'MergeRequest', ('held_lock_keys',), Restored(JOURNAL_FILE, RestartTest(
+        TESTS + 'test_recovered_merge_holds.py',
+        'TestRecordedKeysAreRestoredWhateverTheStatus::test_the_recorded_keys_are_held_again_after_recovery'))),
+    *_held('types.py', 'MergeRequest', ('module_configs',), Restored(
+        f'{JOURNAL_FILE} (module prefixes, resolved again against the live config)', RestartTest(
+            TESTS + 'test_merge_queue_store.py', 'TestPersistedPrefixesAreDedupedByResolvedConfig::test_dedupe_preserves_first_seen_order'))),
     *_held('types.py', 'MergeRequest', ('config',), WIRED),
     *_held('types.py', 'MergeRequest', ('result',), PROCESS),
     *_held('types.py', 'MergeRequest', ('lane_assignment',), Rebuilt('the recovered request, classified again at its re-enqueue', RestartTest(
@@ -305,8 +316,10 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     *_held('types.py', 'MergeRequest', ('merge_first_enqueued_at', 'submitted_by_settle'), FIRST_ENQUEUE),
     *_held('types.py', 'MergeRequest', ('awaited_by_workflow',), WORKFLOW),
     *_held('types.py', 'MergeRequest', ('retry_failed_only',), Dropped(
-        "a recovered request's post-merge verify retries re-verify in full", UNOWNED)),
-    *_held('types.py', 'MergeRequest', ('pre_rebased',), Dropped('a recovered request is rebased before it merges', UNOWNED)),
+        "a recovered request's post-merge verify retries re-verify in full", RESTART_FATE_FOLLOWUP)),
+    *_held('types.py', 'MergeRequest', ('pre_rebased',), Dropped(
+        'main has usually moved across a restart, so queue_store.py::reconstruct_merge_request sets it False and a '
+        'recovered request is rebased before it merges', BY_DESIGN)),
     *_held('types.py', 'MergeRequest', ('route',), NotSchedulingState(
         "read only as the intake row's and the snapshot's source; a recovered request says RESTART_RECOVERY")),
     *_held('unmeasured_delivery.py', None, ('_POLICY', '_STOPPED_PICK_HEADS'), CONSTANT),
@@ -317,7 +330,8 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     *_held('verify_dispatch.py', 'VerifyDispatcher', (
         '_chain_planning', '_clock', '_custody', '_dead_bases', '_frontier', '_git_ops', '_halt', '_host_allocator',
         '_lane_context', '_main_tip', '_merger', '_permits', '_remerge', '_verifier', '_worktrees'), WIRED),
-    *_held('verify_dispatch.py', 'VerifyDispatcher', ('_inflight_lane',), COMPONENT),
+    *_held('verify_dispatch.py', 'VerifyDispatcher', ('_inflight_lane',), NotSchedulingState(
+        "a frozen bundle of the dispatcher's collaborators; the counters it shares are VerifyDispatcher._counters")),
     *_held('verify_dispatch.py', 'VerifyDispatcher', ('_counters',), VERIFY_COUNTS),
     *_held('verify_dispatch.py', 'VerifyDispatcher', ('_chain_invalidated',), CHAINS),
     *_held('verify_dispatch.py', 'VerifyDispatcher', ('_announced_parks',), OBSERVED),
@@ -342,8 +356,10 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
         '_batch_state', '_rate_window', '_scan_queue', '_drift', '_landed_outbox', '_lifecycle', '_host_quarantine',
         '_host_allocator', '_dead_base_commits', '_lineage_shadow', '_verify_durations', '_cancelled_dispatches',
         '_duplicate_render_log', '_halt_state', '_verify_dispatch', '_chain_reservations', '_lookahead_hold', '_intake',
-        '_merge_metrics', '_request_ledger', '_phantom_heads', '_main_probe_turns', '_warm_base_pin_alarm',
-        '_resource_audit_log_gate', '_resource_audit_violations'), COMPONENT),
+        '_merge_metrics', '_request_ledger', '_phantom_heads'), COMPONENT),
+    *_held('worker.py', 'SpeculativeMergeWorker', ('_main_probe_turns',), PROBE_TURNS),
+    *_held('worker.py', 'SpeculativeMergeWorker', (
+        '_warm_base_pin_alarm', '_resource_audit_log_gate', '_resource_audit_violations'), OBSERVED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_background_tasks', '_shadow_compare_tasks', '_running', '_stop_requested', '_merger_task', '_verifier_task',
         '_heartbeat_task', '_reprobe_task', '_lane_loops_drain', '_pending_get', '_pending_verifier_get',
@@ -387,9 +403,6 @@ ENTRIES: tuple[tuple[StateName, Disposition], ...] = (
     ),
 )
 
-LANE_STATE: Mapping[StateName, Disposition] = MappingProxyType(dict(ENTRIES))
-
-
 def labelled(name: StateName, disposition: Disposition) -> tuple[tuple[str, Disposition], ...]:
     """*disposition* keyed by *name*'s key, or each ByKind part keyed ``key (label)``."""
     if isinstance(disposition, ByKind):
@@ -397,17 +410,17 @@ def labelled(name: StateName, disposition: Disposition) -> tuple[tuple[str, Disp
     return ((name.key, disposition),)
 
 
-def _every_labelled() -> tuple[tuple[str, Disposition], ...]:
-    return tuple(pair for name, disposition in ENTRIES for pair in labelled(name, disposition))
+def _every_labelled(entries: Entries) -> tuple[tuple[str, Disposition], ...]:
+    return tuple(pair for name, disposition in entries for pair in labelled(name, disposition))
 
 
-def dropped() -> Mapping[str, Dropped]:
-    """Every dropped entry and ByKind part, keyed by its StateName key (a part as ``key (label)``)."""
-    return MappingProxyType({key: d for key, d in _every_labelled() if isinstance(d, Dropped)})
+def dropped(entries: Entries = ENTRIES) -> Mapping[str, Dropped]:
+    """Every dropped entry and ByKind part of *entries*, keyed by its StateName key (a part as ``key (label)``)."""
+    return MappingProxyType({key: d for key, d in _every_labelled(entries) if isinstance(d, Dropped)})
 
 
-def restart_tests() -> Mapping[str, RestartTest]:
-    """The restart test of every restored or rebuilt entry and ByKind part, keyed as :func:`dropped` keys."""
+def restart_tests(entries: Entries = ENTRIES) -> Mapping[str, RestartTest]:
+    """The restart test of every restored or rebuilt entry and ByKind part of *entries*, keyed as :func:`dropped` keys."""
     return MappingProxyType({
-        key: d.restart_test for key, d in _every_labelled() if isinstance(d, Restored | Rebuilt)
+        key: d.restart_test for key, d in _every_labelled(entries) if isinstance(d, Restored | Rebuilt)
     })

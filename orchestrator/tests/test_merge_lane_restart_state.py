@@ -2,7 +2,8 @@
 
 The register is ``orchestrator/src/orchestrator/merge_lane/restart_state.py``.
 This guard reads the lane's code for the names it holds: attributes its
-classes assign on ``self`` or ``cls``, module-level mutables, the fields of
+classes assign on ``self`` or ``cls``, mutables bound in a class body,
+module-level mutables, the fields of
 ``MergeRequest`` and the attributes of ``verify_runner.py::HostAllocator``.
 A name the code holds with no entry fails, and so does an entry naming
 nothing, a name entered twice, and a restored or rebuilt entry whose restart
@@ -42,8 +43,8 @@ from shared.governed_exceptions import (
 from orchestrator.merge_lane import restart_state
 from orchestrator.merge_lane.restart_state import (
     ByKind,
-    Disposition,
     Dropped,
+    Entries,
     NotSchedulingState,
     Owner,
     OwnerTask,
@@ -53,7 +54,6 @@ from orchestrator.merge_lane.restart_state import (
     RestartTest,
     Restored,
     StateName,
-    labelled,
 )
 
 sys.path.insert(0, str(REPO_ROOT / 'scripts'))
@@ -66,28 +66,27 @@ DROPPED_LANE_STATE = governed_exceptions(
     'ticket that will make it survive, or is dropped by design under a ratification row.',
     sorted(restart_state.dropped()),
     default=Policy('inv12-merge-lane-restart-drops-by-design'),
-    default_covers=60,
+    default_covers=62,
     dispositions={
-        'orchestrator/src/orchestrator/merge_lane/gates.py::_QUEUE_VERIFIED_MAIN_TIPS': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/gates.py::_QUEUE_VERIFIED_MAIN_TIPS': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt (main-health hold)': Debt(TaskRef(9176)),
         'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt_owner (main-health hold)': Debt(TaskRef(9176)),
-        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._dead_verify_aborts': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._verify_attempts': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._dead_verify_aborts': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._verify_attempts': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._redispatch': Debt(TaskRef(10217)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MainHealthAutoHealRegistry._attempts': Debt(TaskRef(9176)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.merge_first_enqueued_at': Debt(TaskRef(5623)),
-        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.pre_rebased': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.retry_failed_only': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.retry_failed_only': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.submitted_by_settle': Debt(TaskRef(5623)),
-        'orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._counters': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::MergeMetrics._landings': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._free_at_trip': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._landings_at_trip': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._samples': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._tripped': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_first_defer_at': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_last_defer_at': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
-        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_requeues': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._counters': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::MergeMetrics._landings': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._free_at_trip': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._landings_at_trip': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._samples': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._tripped': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_first_defer_at': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_last_defer_at': Debt(TaskRef(15541)),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_requeues': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.auto_heal_registry': Debt(TaskRef(9176)),
     },
 )
@@ -108,6 +107,10 @@ MUTABLE_FACTORIES = frozenset({
 })
 MUTABLE_DISPLAYS = (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+def is_mutable_value(value: ast.expr) -> bool:
+    return isinstance(value, MUTABLE_DISPLAYS) or callee_name(value) in MUTABLE_FACTORIES
 
 
 @dataclass(frozen=True)
@@ -157,8 +160,21 @@ def is_class_var(annotation: ast.expr) -> bool:
     )
 
 
+def class_body_mutables(body: list[ast.stmt]) -> Iterator[str]:
+    """Names a class body binds to a mutable display or factory call: state every instance shares."""
+    for statement in body:
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        else:
+            continue
+        if is_mutable_value(value):
+            yield from (leaf.id for target in targets for leaf in target_leaves(target) if isinstance(leaf, ast.Name))
+
+
 class ClassStateReader(ast.NodeVisitor):
-    """Assignments on ``self``/``cls`` by innermost enclosing class, annotated class-body fields, and ``global`` names."""
+    """Assignments on ``self``/``cls`` and class-body mutables by innermost enclosing class, annotated class-body fields, and ``global`` names."""
 
     def __init__(self) -> None:
         self.classes: list[str] = []
@@ -169,6 +185,7 @@ class ClassStateReader(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self.classes.append(node.name)
         owner = '.'.join(self.classes)
+        self.attributes.update((owner, name) for name in class_body_mutables(node.body))
         self.fields.extend(
             (owner, statement.target.id)
             for statement in node.body
@@ -258,7 +275,7 @@ def facts_of_tree(path: str, tree: ast.Module) -> FileStateFacts:
         path=path,
         class_attributes=tuple(sorted(reader.attributes)),
         stateful_classes=frozenset(owner.rsplit('.', 1)[-1] for owner, _ in reader.attributes),
-        module_mutables=tuple(name for name, value in bindings if isinstance(value, MUTABLE_DISPLAYS) or callee_name(value) in MUTABLE_FACTORIES),
+        module_mutables=tuple(name for name, value in bindings if is_mutable_value(value)),
         module_calls=tuple((name, callee) for name, value in bindings if (callee := callee_name(value)) is not None),
         rebound_globals=tuple(sorted(name for name in reader.global_names if not is_dunder(name))),
         dataclass_fields=tuple(reader.fields),
@@ -336,17 +353,14 @@ def restart_test_exists(test: RestartTest, repo_root: Path, seen: dict[str, froz
     return test.test in seen[test.path]
 
 
-def restart_test_gaps(entries: tuple[tuple[StateName, Disposition], ...], repo_root: Path) -> Iterator[RegisterGap]:
+def restart_test_gaps(entries: Entries, repo_root: Path) -> Iterator[RegisterGap]:
     seen: dict[str, frozenset[str]] = {}
-    for key, part in (pair for name, disposition in entries for pair in labelled(name, disposition)):
-        if isinstance(part, Restored | Rebuilt) and not restart_test_exists(part.restart_test, repo_root, seen):
-            cited = f'{part.restart_test.path}::{part.restart_test.test}'
-            yield RegisterGap(GapKind.MISSING_RESTART_TEST, key, f'its restart test {cited} does not exist')
+    for key, test in restart_state.restart_tests(entries).items():
+        if not restart_test_exists(test, repo_root, seen):
+            yield RegisterGap(GapKind.MISSING_RESTART_TEST, key, f'its restart test {test.path}::{test.test} does not exist')
 
 
-def register_gaps(
-    found: frozenset[StateName], entries: tuple[tuple[StateName, Disposition], ...], repo_root: Path,
-) -> tuple[RegisterGap, ...]:
+def register_gaps(found: frozenset[StateName], entries: Entries, repo_root: Path) -> tuple[RegisterGap, ...]:
     """Where *entries* and the *found* names disagree, and every restored or rebuilt entry whose restart test is absent."""
     counts = Counter(name for name, _ in entries)
     gaps = (
@@ -372,9 +386,13 @@ ANALYSIS = TreeAnalysis(name=Path(__file__).stem, files=ORCHESTRATOR_SRC, extrac
 TREE_ANALYSES = (ANALYSIS,)
 
 
-def live_gaps(tree_pass: TreePass, kind: GapKind) -> tuple[RegisterGap, ...]:
-    found = found_state(tree_pass.facts(ANALYSIS).values())
-    return tuple(gap for gap in register_gaps(found, restart_state.ENTRIES, REPO_ROOT) if gap.kind is kind)
+@pytest.fixture(scope='module')
+def live_register_gaps(tree_pass: TreePass) -> tuple[RegisterGap, ...]:
+    return register_gaps(found_state(tree_pass.facts(ANALYSIS).values()), restart_state.ENTRIES, REPO_ROOT)
+
+
+def of_kind(gaps: tuple[RegisterGap, ...], kind: GapKind) -> tuple[RegisterGap, ...]:
+    return tuple(gap for gap in gaps if gap.kind is kind)
 
 
 def by_file(gaps: Iterable[RegisterGap]) -> str:
@@ -392,26 +410,26 @@ def test_the_pass_saw_the_lane_s_sources(tree_pass: TreePass) -> None:
     assert ('HostAllocator', '_slots') in facts[VERIFY_RUNNER].class_attributes
 
 
-def test_every_name_the_code_holds_has_a_register_entry(tree_pass: TreePass) -> None:
-    gaps = live_gaps(tree_pass, GapKind.UNDECLARED)
+def test_every_name_the_code_holds_has_a_register_entry(live_register_gaps: tuple[RegisterGap, ...]) -> None:
+    gaps = of_kind(live_register_gaps, GapKind.UNDECLARED)
 
     assert not gaps, f'{len(gaps)} name(s) the merge lane holds have no restart disposition; {UNDECLARED_DETAIL}:\n{by_file(gaps)}'
 
 
-def test_no_register_entry_names_state_the_code_no_longer_holds(tree_pass: TreePass) -> None:
-    gaps = live_gaps(tree_pass, GapKind.STALE)
+def test_no_register_entry_names_state_the_code_no_longer_holds(live_register_gaps: tuple[RegisterGap, ...]) -> None:
+    gaps = of_kind(live_register_gaps, GapKind.STALE)
 
     assert not gaps, 'remove the entries naming state the code no longer holds:\n' + by_file(gaps)
 
 
-def test_no_name_is_registered_twice(tree_pass: TreePass) -> None:
-    gaps = live_gaps(tree_pass, GapKind.DUPLICATE)
+def test_no_name_is_registered_twice(live_register_gaps: tuple[RegisterGap, ...]) -> None:
+    gaps = of_kind(live_register_gaps, GapKind.DUPLICATE)
 
     assert not gaps, '\n'.join(gap.render() for gap in gaps)
 
 
-def test_every_restored_or_rebuilt_entry_names_a_restart_test_that_exists(tree_pass: TreePass) -> None:
-    gaps = live_gaps(tree_pass, GapKind.MISSING_RESTART_TEST)
+def test_every_restored_or_rebuilt_entry_names_a_restart_test_that_exists(live_register_gaps: tuple[RegisterGap, ...]) -> None:
+    gaps = of_kind(live_register_gaps, GapKind.MISSING_RESTART_TEST)
 
     assert not gaps, '\n'.join(gap.render() for gap in gaps)
 
@@ -472,8 +490,14 @@ def module_level(found: frozenset[StateName]) -> set[str]:
 
 CLASS_SOURCE = """
     from dataclasses import dataclass
+    from typing import ClassVar
 
     class Outer:
+        _seen = set()
+        _table: dict[str, int] = {}
+        LIMIT = 3
+        NAMES = ('a',)
+
         def __init__(self, x):
             self._a = 1
             self.b: int = 2
@@ -493,18 +517,22 @@ CLASS_SOURCE = """
     @dataclass(frozen=True)
     class Frozen:
         h: int
+        SHARED: ClassVar[dict[str, int]] = {}
 
         def __post_init__(self):
             object.__setattr__(self, 'h', 1)
 """
 
 
-def test_class_state_is_every_self_or_cls_target_of_its_innermost_class() -> None:
+def test_class_state_is_every_self_or_cls_target_and_class_body_mutable_of_its_innermost_class() -> None:
     path = SEED_LANE + 'seed.py'
 
     found = found_in((path, CLASS_SOURCE))
 
     assert found == {
+        StateName(path, 'Outer', '_seen'),
+        StateName(path, 'Outer', '_table'),
+        StateName(path, 'Frozen', 'SHARED'),
         StateName(path, 'Outer', '_a'),
         StateName(path, 'Outer', 'b'),
         StateName(path, 'Outer', 'c'),
@@ -662,7 +690,7 @@ def restart_test_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def gaps_of(entries: tuple[tuple[StateName, Disposition], ...], found: frozenset[StateName], repo: Path) -> set[tuple[GapKind, str]]:
+def gaps_of(entries: Entries, found: frozenset[StateName], repo: Path) -> set[tuple[GapKind, str]]:
     return {(gap.kind, gap.key) for gap in register_gaps(found, entries, repo)}
 
 
