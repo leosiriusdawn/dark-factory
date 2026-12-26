@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterable
+import shutil
+import subprocess
+from collections.abc import AsyncIterator, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,6 +28,8 @@ from shared.task_deferral import (
     LegacyUnknownDeferral,
     PlanningDeferral,
     UntilConditionDeferral,
+    needs_human,
+    parse_record,
     parse_utc_timestamp,
 )
 from shared.task_statuses import TaskStatus
@@ -237,6 +241,13 @@ class SweepRig:
     async def until_condition(self, title: str, *, expires_in: timedelta) -> tuple[str, dict[str, Any]]:
         task_id = await self.new_task(title)
         record = await self.defer(task_id, until_condition_request(datetime.now(UTC) + expires_in))
+        return task_id, record
+
+    async def held_by(self, title: str, holder_pid: int) -> tuple[str, dict[str, Any]]:
+        task_id = await self.new_task(title)
+        record = await self.defer(task_id, {
+            'kind': 'held_by_session', 'holder_pid': holder_pid, 'grace_secs': GRACE_SECS,
+        })
         return task_id, record
 
     def pass_expiry(self, *records: dict[str, Any]) -> None:
@@ -462,3 +473,193 @@ class TestExpiry:
         assert [write['task_id'] for write in stale.writes] == [first]
         assert dict(report.surfaced) == {first: SurfaceReason.ECHO_MISSING}
         assert (await rig.task(second))['status'] == 'deferred'
+
+
+# --- Holders, with real processes -------------------------------------------------
+
+
+class ClaudeHolder:
+    """A real process whose /proc/<pid>/comm reads 'claude'; kill() makes it DEAD."""
+
+    def __init__(self, directory: Path) -> None:
+        directory.mkdir()
+        binary = directory / 'claude'
+        sleep = shutil.which('sleep')
+        assert sleep is not None, 'the holder fixtures need a sleep binary on PATH'
+        shutil.copy(sleep, binary)
+        binary.chmod(0o755)
+        self._process = subprocess.Popen(
+            [str(binary), '600'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    @property
+    def pid(self) -> int:
+        return self._process.pid
+
+    def kill(self) -> None:
+        if self._process.poll() is None:
+            self._process.kill()
+        self._process.wait()
+
+
+@pytest.fixture
+def claude_holder(tmp_path: Path) -> Iterator[ClaudeHolder]:
+    holder = ClaudeHolder(tmp_path / 'holder')
+    try:
+        yield holder
+    finally:
+        holder.kill()
+
+
+def _sentinel(record: dict[str, Any]) -> str:
+    holder = record['holder']
+    return (
+        f"deferral-holder:{holder['host']}:{holder['boot_id'][:8]}:"
+        f"{holder['pid']}:{holder['start_ticks']}"
+    )
+
+
+def _holder_lost_events(rig: SweepRig) -> list[dict]:
+    return [event for event in rig.expired_events() if event['data']['cause'] == 'holder_lost']
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+@pytest.mark.usefixtures('code_default_config')
+@pytest.mark.spawns_agent_cli
+class TestHolders:
+    """Rows 13, 14 and 20, and the notice filed before any holder_lost flip."""
+
+    async def _two_rows_of_a_dead_holder(
+        self, rig: SweepRig, holder: ClaudeHolder,
+    ) -> tuple[str, str, dict[str, Any]]:
+        with_worktree, record = await rig.held_by('has a worktree', holder.pid)
+        without_worktree, _ = await rig.held_by('has none', holder.pid)
+        (rig.worktree_base / with_worktree).mkdir()
+        holder.kill()
+        return with_worktree, without_worktree, record
+
+    async def test_a_dead_holder_is_noticed_once_and_its_rows_released_after_grace(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        with_worktree, without_worktree, record = await self._two_rows_of_a_dead_holder(
+            rig, claude_holder,
+        )
+        first_seen_dead = rig.clock()
+
+        report = await rig.sweep()
+
+        [notice] = rig.queue.get_pending()
+        assert notice.level == 2
+        assert notice.severity == 'info'
+        assert notice.category == 'deferral_holder_lost'
+        assert notice.agent_role == SWEEP_AGENT
+        assert notice.task_id == _sentinel(record)
+        assert notice.id.startswith('esc-deferral-holder-')
+        assert 'informational' in notice.summary.lower()
+        release_at = first_seen_dead + timedelta(seconds=GRACE_SECS)
+        assert f'pid {claude_holder.pid}' in notice.detail
+        assert f'task {with_worktree}' in notice.detail
+        assert f'task {without_worktree}' in notice.detail
+        assert release_at.isoformat() in notice.detail
+        assert str(rig.worktree_base / with_worktree) in notice.detail
+        assert f'task/{with_worktree}' in notice.detail
+        assert str(rig.worktree_base / without_worktree) not in notice.detail
+        assert f'task/{without_worktree}' not in notice.detail
+        assert report.notified == 1
+        for task_id in (with_worktree, without_worktree):
+            assert (await rig.task(task_id))['status'] == 'deferred'
+
+        rig.clock.set(first_seen_dead + timedelta(seconds=GRACE_SECS - 1))
+        report = await rig.sweep()
+
+        assert (report.flipped, report.notified) == (0, 0)
+        assert len(rig.queue.get_by_task(_sentinel(record))) == 1
+        for task_id in (with_worktree, without_worktree):
+            assert (await rig.task(task_id))['status'] == 'deferred'
+
+        rig.clock.set(first_seen_dead + timedelta(seconds=GRACE_SECS + 1))
+        report = await rig.sweep()
+
+        assert report.flipped == 2
+        for task_id in (with_worktree, without_worktree):
+            assert (await rig.task(task_id))['status'] == 'pending'
+        assert sorted(event['task_id'] for event in _holder_lost_events(rig)) == sorted(
+            [with_worktree, without_worktree],
+        )
+        assert len(rig.queue.get_by_task(_sentinel(record))) == 1
+
+    async def test_a_live_holder_is_never_noticed_released_or_surfaced(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        task_id, record = await rig.held_by('held for a week', claude_holder.pid)
+        other_id, _ = await rig.held_by('also held', claude_holder.pid)
+
+        for _ in range(7):
+            rig.clock.advance(timedelta(days=1).total_seconds())
+            report = await rig.sweep()
+            assert (report.flipped, report.notified, report.failed) == (0, 0, 0)
+            assert dict(report.surfaced) == {}
+
+        for held in (task_id, other_id):
+            assert (await rig.task(held))['status'] == 'deferred'
+        assert rig.queue.get_pending() == []
+        assert rig.queue.get_by_task(_sentinel(record)) == []
+        assert needs_human(parse_record(record), rig.clock(), None, Liveness.ALIVE) is None
+
+    async def test_a_restarted_sweep_files_no_second_notice_and_restarts_the_grace(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        with_worktree, without_worktree, record = await self._two_rows_of_a_dead_holder(
+            rig, claude_holder,
+        )
+        await rig.sweep()
+        [notice] = rig.queue.get_pending()
+        rig.queue.resolve(
+            notice.id, 'read', resolved_by='test', resolution_action='close_only',
+        )
+        assert rig.queue.get_pending() == []
+
+        rig.queue = EscalationQueue(rig.queue.queue_dir)
+        rig.memory = SweepMemory()
+        rig.clock.advance(GRACE_SECS / 2)
+        restarted_at = rig.clock()
+        report = await rig.sweep()
+
+        assert report.notified == 0
+        assert rig.queue.get_pending() == []
+        assert [esc.id for esc in rig.queue.get_by_task(_sentinel(record))] == [notice.id]
+
+        rig.clock.set(restarted_at + timedelta(seconds=GRACE_SECS - 1))
+        report = await rig.sweep()
+
+        assert report.flipped == 0
+        for task_id in (with_worktree, without_worktree):
+            assert (await rig.task(task_id))['status'] == 'deferred'
+
+        rig.clock.set(restarted_at + timedelta(seconds=GRACE_SECS + 1))
+        report = await rig.sweep()
+
+        assert report.flipped == 2
+        for task_id in (with_worktree, without_worktree):
+            assert (await rig.task(task_id))['status'] == 'pending'
+        assert rig.queue.get_pending() == []
+
+    async def test_no_queue_withholds_a_holder_lost_flip_but_not_an_expiry(
+        self, rig: SweepRig, claude_holder: ClaudeHolder,
+    ):
+        held_id, _ = await rig.held_by('held', claude_holder.pid)
+        expiring_id, expiring = await rig.until_condition('expires', expires_in=timedelta(hours=1))
+        claude_holder.kill()
+        rig.with_queue = False
+        await rig.sweep()
+
+        rig.pass_expiry(expiring)
+        report = await rig.sweep()
+
+        assert (await rig.task(held_id))['status'] == 'deferred'
+        assert (await rig.task(expiring_id))['status'] == 'pending'
+        assert report.failed == 1
+        assert report.flipped == 1
+        assert _holder_lost_events(rig) == []
