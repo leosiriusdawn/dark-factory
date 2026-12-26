@@ -26,6 +26,7 @@ from _merge_lane_fakes import (
     RestartScene,
     branch_merge_request,
     fails,
+    hangs_until,
     killed,
     lane_entry,
     lane_scene_config,
@@ -140,6 +141,25 @@ async def _first_process_resolves(
         await end(first, run)
 
 
+async def _spend_one_retry_then_kill(
+    scene: RestartScene, git_ops: ScriptedAdvanceGitOps, request: MergeRequest,
+) -> None:
+    """Run a first lane whose landing of *request* loses one CAS and holds on the next, then kill it."""
+    git_ops.next_process(Advance.LOSE, then=Advance.HOLD)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    first = scene.lane(queue, run_id='first')
+    first.MAX_CAS_RETRIES = 2
+    run = asyncio.create_task(first.run())
+    queue.put_nowait(request)
+    try:
+        await LaneRun(run).reaches(
+            git_ops.held, label='the second advance held', unresolved=[request],
+        )
+    finally:
+        await killed(first, run)
+    assert git_ops.calls == 2
+
+
 def _bounces(directory: Path) -> MergeBounceRegistry:
     return MergeBounceRegistry(LaneDurableState(directory).counters(BudgetKind.CONFLICT_BOUNCE))
 
@@ -239,20 +259,7 @@ class TestRetryBudgetsSurviveARestart:
         git_ops = ScriptedAdvanceGitOps(seed_repo(tmp_path / 'repo', README_SEED))
         scene = _scene(tmp_path, git_ops)
         request = await branch_merge_request(git_ops, scene.config, 'race', filename='race.txt')
-
-        git_ops.next_process(Advance.LOSE, then=Advance.HOLD)
-        queue: asyncio.Queue[Any] = asyncio.Queue()
-        first = scene.lane(queue, run_id='first')
-        first.MAX_CAS_RETRIES = 2
-        run = asyncio.create_task(first.run())
-        queue.put_nowait(request)
-        try:
-            await LaneRun(run).reaches(
-                git_ops.held, label='the second advance held', unresolved=[request],
-            )
-        finally:
-            await killed(first, run)
-        assert git_ops.calls == 2
+        await _spend_one_retry_then_kill(scene, git_ops, request)
 
         git_ops.next_process(then=Advance.LOSE)
         lane, _, recovered = await scene.restarted(run_id='second')
@@ -264,6 +271,38 @@ class TestRetryBudgetsSurviveARestart:
         assert git_ops.calls == 2
         assert outcome.status == 'blocked'
         assert outcome.reason == cas_exhausted_reason('race', 2)
+
+    @pytest.mark.defect('review:11061:54a07712f26e')
+    async def test_a_requeue_gives_a_landing_its_full_budget_again(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = ScriptedAdvanceGitOps(seed_repo(tmp_path / 'repo', README_SEED))
+        scene = _scene(tmp_path, git_ops)
+        request = await branch_merge_request(git_ops, scene.config, 'race', filename='race.txt')
+        await _spend_one_retry_then_kill(scene, git_ops, request)
+
+        git_ops.next_process(Advance.LOSE, Advance.LOSE, then=Advance.REAL)
+        release, entered = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(sequence=[hangs_until(release, entered=entered)])
+        lane, _, recovered = await scene.restarted(run_id='second', verifier=verifier)
+        lane.MAX_CAS_RETRIES = 2
+        assert [r.request_id for r in recovered] == [request.request_id]
+        rid = recovered[0].request_id
+        async with running_lane(lane) as run:
+            await run.reaches(
+                entered, label='the recovered request verifies', unresolved=[recovered[0]],
+            )
+            lane.operator_halt('requeue the recovered landing', holder=OPERATOR_TOOL_HOLDER)
+            await run.until(
+                lambda: lane_state(lane, rid) == 'queued',
+                label='the halt requeued it', unresolved=[recovered[0]],
+            )
+            lane.unhalt_wip('operator lifted')
+            outcome = await run.outcome(recovered[0])
+
+        assert outcome.status == 'done', outcome
+        assert git_ops.calls == 3
+        assert verifier.verified == ['race', 'race']
 
 
 DOCS_LANE = NarrowMergeGateConfig(
