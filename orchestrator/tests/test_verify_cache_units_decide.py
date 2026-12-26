@@ -259,3 +259,29 @@ class TestDecideAtRun:
 
         assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.FAULT)
         assert decide.read_decision(session_dir, _INFRA) == decided
+
+
+_UNDECIDED_DEFECT = 'review:15447:1c39b008daf8'
+
+
+class TestUndecided:
+    @pytest.mark.defect(_UNDECIDED_DEFECT)
+    @pytest.mark.parametrize(('unit_class', 'test_unit'), [(TestUnitClass.INFRA, _INFRA), (TestUnitClass.RUST, _UNIT)])
+    def test_in_a_retry_session_a_unit_no_call_decided_ran_for_retry(
+        self, unit_class: TestUnitClass, test_unit: str,
+    ) -> None:
+        decided = decide.undecided(unit_class, test_unit, session(retry=True))
+
+        assert decided == decide.Decided(test_unit, unit_class, TestUnitDecision.RUN, DecisionReason.RETRY, None)
+
+    @pytest.mark.defect(_UNDECIDED_DEFECT)
+    def test_a_pinned_unit_no_call_decided_ran_as_pinned(self) -> None:
+        decided = decide.undecided(TestUnitClass.INFRA, _INFRA, session(pinned_units=frozenset({_INFRA})))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.PINNED)
+
+    @pytest.mark.defect(_UNDECIDED_DEFECT)
+    def test_otherwise_a_unit_no_call_decided_ran_undecided(self) -> None:
+        decided = decide.undecided(TestUnitClass.INFRA, _INFRA, session())
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.UNDECIDED)

@@ -31,6 +31,7 @@ LAUNCH = docs.RecordedLaunch(
 START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
 SHARED = docs.Observation(K.FILE, 'target/debug/out.json', 'sha256:before')
 TRACKED = docs.Observation(K.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644')
+CLASSES = {docs.TestUnitClass.RUST: docs.ClassState.ON, docs.TestUnitClass.INFRA: docs.ClassState.LOG}
 
 
 def _command(test_unit: str, env: Mapping[str, str] | None = None) -> docs.TestUnitCommand:
@@ -121,8 +122,7 @@ def _recorded_answer(path: str) -> str:
 def scene(tmp_path: Path) -> Scene:
     directory = tmp_path / 'session'
     directory.mkdir()
-    classes = {docs.TestUnitClass.RUST: docs.ClassState.ON, docs.TestUnitClass.INFRA: docs.ClassState.LOG}
-    (directory / journal.SESSION_FILE).write_text(docs.dump_session(session(classes=classes)))
+    (directory / journal.SESSION_FILE).write_text(docs.dump_session(session(classes=CLASSES)))
     journal.append(directory, journal.FirstUse(host='ws-7', pid=1, sid=1, cwd='/w', at=NOW))
     (directory / journal.PASSES_DIR).mkdir()
     saved = SavedPass(docs.TestUnitClass.RUST, LAUNCH, (
@@ -208,6 +208,22 @@ def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(sce
     stopped = _unit(report, unended)
     assert (stopped.reason, stopped.ended, stopped.cpu_seconds) == (R.NO_RECORDING, E.UNENDED, None)
     assert _recordings(report, unended) == []
+
+
+@pytest.mark.defect('review:15447:1c39b008daf8')
+def test_in_a_retry_session_a_unit_no_call_decided_ran_for_retry(scene: Scene) -> None:
+    (scene.directory / journal.SESSION_FILE).write_text(docs.dump_session(session(retry=True, classes=CLASSES)))
+    scene.ran('scripts/infra.sh', 'u-infra', unit_class=docs.TestUnitClass.INFRA)
+    unit = rust_unit(TESTS[5])
+    scene.decided(unit, D.RUN, reason=R.RETRY)
+    scene.ran(unit, 'u-rust')
+
+    report = scene.report()
+
+    for test_unit in ('scripts/infra.sh', unit):
+        reported = _unit(report, test_unit)
+        assert (reported.decision, reported.reason) == (D.RUN, R.RETRY)
+    assert report.decided == {R.RETRY: 2}
 
 
 def test_a_failed_unit_is_not_recorded_and_its_later_attempts_change_nothing(scene: Scene) -> None:

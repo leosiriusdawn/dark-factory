@@ -835,3 +835,23 @@ class TestSessionsOnOnePrivateStore:
             (docs.DivergenceKind.SHARED_PATH, unit),
         ]
         assert _stored(scene, unit) == ()
+
+
+@pytest.mark.defect('review:15447:1c39b008daf8')
+def test_an_infra_unit_in_a_retry_session_is_reported_run_for_retry(scene: Scene) -> None:
+    session = scene.session()
+    session_file = _session_dir(session) / journal.SESSION_FILE
+    session_file.write_text(docs.dump_session(replace(docs.load_session(session_file.read_bytes()), retry=True)))
+
+    ran = scene.call(_run_arguments(READS, 'sh', READS), session)
+    assert ran.returncode == 0, ran.stderr
+    closed = scene.call(['close'], session)
+    assert closed.returncode == 0, closed.stderr
+
+    assert _entered(session, READS).untraced_reason is journal.UntracedReason.RETRY
+    with pytest.raises(OSError):
+        decide.read_decision(_session_dir(session), READS)
+    unit = _unit_report(session, READS)
+    assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.RETRY), unit
+    line = _unit_block(closed.stdout, READS)[0]
+    assert line.startswith(f'{READS} run retry, '), line
