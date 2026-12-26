@@ -18,8 +18,9 @@ collected attempts observed and wrote. It names on stderr each journal Fault, an
 that is no record, for which it exits 1, as it does for a late collector or a report it cannot build.
 A session ``session --store`` prepared carries the PRIVATE_STORE mark naming its store, and its
 recordings file is that store's snapshot; close of such a session admits the report's recordings
-and builds into the store and evicts the units its shared-path divergences name. ``run`` given to
-this file execs the client, so both answer the same calls.
+and builds into the store, evicts the units its shared-path divergences name, and marks the
+recordings it names of no use to begin. ``run`` given to this file execs the client, so both answer
+the same calls.
 """
 from __future__ import annotations
 
@@ -454,10 +455,12 @@ def _report(session_dir: Path, seams: Seams) -> SessionReport | None:
 
 
 async def _admit(store: TestUnitStore, report: SessionReport, run_id: str) -> None:
-    """Evicts the units *report*'s shared-path divergences name, then admits its recordings and builds."""
+    """Evicts the units *report*'s shared-path divergences name, marks the recordings it names of no
+    use to begin, then admits its recordings and builds."""
     voided = [divergence.subject for divergence in report.divergences if divergence.kind is DivergenceKind.SHARED_PATH]
     if voided:
         await store.evict_test_units(voided, DivergenceKind.SHARED_PATH)
+    await store.mark_of_no_use_to_begin(report.of_no_use_to_begin)
     provenance = {'host': report.host, 'evidence_event_id': PRIVATE_STORE_EVENT_ID, 'run_id': run_id}
     await store.record_runs(report.recordings, **provenance)
     await store.record_builds(report.builds, **provenance)
