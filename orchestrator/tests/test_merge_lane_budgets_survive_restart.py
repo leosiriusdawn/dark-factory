@@ -10,22 +10,114 @@ through successive ``RestartScene`` lanes over one repository.
 from __future__ import annotations
 
 import asyncio
+import enum
 from pathlib import Path
+from typing import Any
 
 import pytest
+from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import INTAKE_GIT, RecordingLifecycle
+from _merge_lane_fakes import (
+    FakeVerifier,
+    LaneRun,
+    ProcessEnd,
+    RestartScene,
+    branch_merge_request,
+    killed,
+    lane_scene_config,
+    running_lane,
+    stopped,
+    times_out,
+)
+from _merge_worker_drive import make_merge_request
 
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_lane.cas_loop import cas_exhausted_reason
 from orchestrator.merge_lane.durable_state import BudgetKind, LaneDurableState
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.intake_buffers import MergeIntake
-from orchestrator.merge_lane.types import MergeBounceRegistry
+from orchestrator.merge_lane.types import MergeBounceRegistry, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.worker import ABANDONED_REASON_PREFIX
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 BRANCH = 'task/591'
+
+PROCESS_ENDS = [pytest.param(killed, id='killed'), pytest.param(stopped, id='stopped')]
+
+
+def _scene(tmp_path: Path, git_ops: GitOps | None = None, **config: Any) -> RestartScene:
+    """A scene over a fresh repo, or over *git_ops*'s; *config* adds scene config fields."""
+    ops = GitOps(INTAKE_GIT, seed_repo(tmp_path / 'repo', README_SEED)) if git_ops is None else git_ops
+    return RestartScene(
+        git_ops=ops,
+        config=lane_scene_config(
+            ops.project_root, INTAKE_GIT, merge_verify_min_free_disk_bytes=0, **config,
+        ),
+        events_db=tmp_path / 'events.db',
+        journal=tmp_path / 'merge_queue.json',
+    )
+
+
+class Advance(enum.Enum):
+    """What one scripted ``advance_main`` call does."""
+
+    LOSE = 'lose'
+    """Lose the CAS."""
+
+    HOLD = 'hold'
+    """Hold until the process dies."""
+
+
+class ScriptedAdvanceGitOps(GitOps):
+    """The real GitOps whose ``advance_main`` follows a script set per process.
+
+    ``next_process`` sets the steps the coming process's calls take in order,
+    then *then* for every later call, and restarts the call count.  ``held``
+    is set when a call starts holding.
+    """
+
+    def __init__(self, project_root: Path) -> None:
+        super().__init__(INTAKE_GIT, project_root)
+        self.next_process(then=Advance.LOSE)
+
+    def next_process(self, *steps: Advance, then: Advance) -> None:
+        self._steps = list(steps)
+        self._then = then
+        self.calls = 0
+        self.held = asyncio.Event()
+
+    async def advance_main(
+        self,
+        merge_sha: str,
+        merge_worktree: Path | None = None,
+        branch: str | None = None,
+        max_attempts: int = 3,
+        expected_main: str | None = None,
+        reverify_on_rebase: bool = False,
+    ) -> AdvanceOutcome:
+        self.calls += 1
+        step = self._steps.pop(0) if self._steps else self._then
+        if step is Advance.HOLD:
+            self.held.set()
+            await asyncio.Event().wait()
+        return AdvanceOutcome('cas_failed')
+
+
+async def _first_process_resolves(
+    scene: RestartScene, request: MergeRequest, end: ProcessEnd, **lane: Any,
+) -> MergeOutcome:
+    """Run a first lane until it resolves *request*, then *end* it; return the outcome."""
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    first = scene.lane(queue, run_id='first', **lane)
+    run = asyncio.create_task(first.run())
+    queue.put_nowait(request)
+    try:
+        return await LaneRun(run).outcome(request)
+    finally:
+        await end(first, run)
 
 
 def _bounces(directory: Path) -> MergeBounceRegistry:
@@ -87,3 +179,68 @@ class TestConflictBouncesSurviveARestart:
 
         assert registry.record_bounce(BRANCH) == 1
         assert MergeBounceRegistry().count(BRANCH) == 0
+
+
+class TestRetryBudgetsSurviveARestart:
+    @pytest.mark.parametrize('end', PROCESS_ENDS)
+    async def test_a_tasks_verify_timeouts_carry_into_the_next_process(
+        self, tmp_path: Path, end: ProcessEnd,
+    ) -> None:
+        scene = _scene(tmp_path)
+        timed_out = await branch_merge_request(scene.git_ops, scene.config, 'slow', filename='slow.txt')
+        outcome = await _first_process_resolves(
+            scene, timed_out, end, verifier=FakeVerifier(times_out()),
+        )
+        assert outcome.status == 'blocked'
+        assert not outcome.reason.startswith(ABANDONED_REASON_PREFIX)
+
+        verifier = FakeVerifier()
+        lane, queue, recovered = await scene.restarted(run_id='second', verifier=verifier)
+        lane.MAX_POST_MERGE_VERIFY_TIMEOUTS = 1
+        resubmitted = make_merge_request(
+            'slow', timed_out.branch.full_name, timed_out.worktree, scene.config,
+        )
+        control = await branch_merge_request(scene.git_ops, scene.config, 'quick', filename='quick.txt')
+        async with running_lane(lane) as run:
+            queue.put_nowait(resubmitted)
+            queue.put_nowait(control)
+            abandoned = await run.outcome(resubmitted)
+            landed = await run.outcome(control)
+
+        assert recovered == []
+        assert abandoned.status == 'blocked'
+        assert abandoned.reason.startswith(ABANDONED_REASON_PREFIX)
+        assert landed.status == 'done'
+        assert verifier.verified == ['quick']
+
+    async def test_a_landing_keeps_the_cas_retries_it_spent_before_a_kill(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = ScriptedAdvanceGitOps(seed_repo(tmp_path / 'repo', README_SEED))
+        scene = _scene(tmp_path, git_ops)
+        request = await branch_merge_request(git_ops, scene.config, 'race', filename='race.txt')
+
+        git_ops.next_process(Advance.LOSE, then=Advance.HOLD)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        first = scene.lane(queue, run_id='first')
+        first.MAX_CAS_RETRIES = 2
+        run = asyncio.create_task(first.run())
+        queue.put_nowait(request)
+        try:
+            await LaneRun(run).reaches(
+                git_ops.held, label='the second advance held', unresolved=[request],
+            )
+        finally:
+            await killed(first, run)
+        assert git_ops.calls == 2
+
+        git_ops.next_process(then=Advance.LOSE)
+        lane, _, recovered = await scene.restarted(run_id='second')
+        lane.MAX_CAS_RETRIES = 2
+        assert [r.request_id for r in recovered] == [request.request_id]
+        async with running_lane(lane) as second:
+            outcome = await second.outcome(recovered[0])
+
+        assert git_ops.calls == 2
+        assert outcome.status == 'blocked'
+        assert outcome.reason == cas_exhausted_reason('race', 2)

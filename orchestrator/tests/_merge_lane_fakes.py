@@ -48,6 +48,9 @@ once armed, held on an Event, which holds the merger inside an acquire pass.
 tree of a culprit scan through an injected ``ScanAnswer`` by the tree's name
 and, given a repo, by the ``*.txt`` names in it, runs member trees only on
 the live checks as ``run_scan`` does, and can hold a run on an Event or die.
+``RestartScene`` builds successive lanes over one repo, one events db and one
+merge journal, each loading the lane's durable state (task 11061) afresh from
+the scene repo's ``data/orchestrator/guards/merge_lane/``.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -95,6 +98,7 @@ from orchestrator.merge_lane.culprit_scan import (
     TreeRun,
     live_checks,
 )
+from orchestrator.merge_lane.durable_state import LaneDurableState
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
@@ -1372,7 +1376,10 @@ class RestartScene:
     ``restarted`` is a later one, in the harness's startup order
     (``Harness._recover_pending_merges`` before ``_launch_merge_worker_loop``):
     the real journal recovery re-enqueues what survived into a fresh queue,
-    and the lane is built over that queue and the same journal.
+    and the lane is built over that queue and the same journal.  Every lane
+    loads its durable state afresh from the scene repo's guards directory,
+    as the harness derives it (``LaneDurableState.for_project``), unless
+    *kwargs* name ``durable_state``.
     """
 
     git_ops: GitOps
@@ -1384,10 +1391,15 @@ class RestartScene:
         return EventStore(self.events_db, run_id)
 
     def lane(self, queue: asyncio.Queue[Any], *, run_id: str, **kwargs: Any) -> MergeLane:
-        """A lane over the scene, scanning as the scene's config says unless *kwargs* name ``merge_evidence``."""
+        """A lane over the scene, scanning as the scene's config says unless *kwargs* name
+        ``merge_evidence``, over the scene repo's durable state unless they name ``durable_state``."""
         return make_lane(
             self.git_ops, queue, event_store=self.events(run_id), merge_store=MergeQueueStore(self.journal),
-            **{'merge_evidence': self.config.merge_evidence, **kwargs},
+            **{
+                'merge_evidence': self.config.merge_evidence,
+                'durable_state': LaneDurableState.for_project(self.git_ops.project_root),
+                **kwargs,
+            },
         )
 
     async def restarted(
