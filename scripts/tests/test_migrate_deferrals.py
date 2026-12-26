@@ -187,7 +187,10 @@ class TestPlanRow:
     def test_the_legacy_reason_names_what_each_mapping_needs(self, metadata: dict[str, Any]) -> None:
         reason = reason_of(planned(row(**metadata)))
 
-        assert reason == 'migrated: no mapped legacy key (x_coalesced_into, deferred_watch with trigger, x_armed_by)'
+        assert reason == (
+            'migrated: no mapped legacy key '
+            '(x_coalesced_into, deferred_watch with trigger, x_armed_by, x_deferral with escalation_id)'
+        )
 
     @pytest.mark.parametrize(('flag', 'noted'), [(True, True), ('yes', True), (False, False), (None, False)])
     def test_legacy_unknown_notes_a_human_decomposed_row(self, flag: object, noted: bool) -> None:
