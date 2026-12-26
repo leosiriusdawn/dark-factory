@@ -80,6 +80,7 @@ from orchestrator.red_node_attribution import (
     RedNodeAttribution,
     attribute_red_node,
     record_attributions,
+    resolve_test_file,
 )
 from orchestrator.verify_outcome_store import Stage, non_passing
 from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, selection_of
@@ -125,14 +126,6 @@ class WeeklyMetrics:
     registry_drift: int
     excluded_unconfirmable: int
     unattributable: int
-
-
-def resolve_test_file(test_id: str, prefixes: Sequence[str], exists: Callable[[str], bool]) -> str | None:
-    """The one existing repo file *test_id* names, as given or under a verify module prefix; None unless exactly one."""
-    file = test_id.partition('::')[0]
-    candidates = dict.fromkeys((file, *(f'{prefix}/{file}' for prefix in prefixes if prefix)))
-    found = [candidate for candidate in candidates if exists(candidate)]
-    return found[0] if len(found) == 1 else None
 
 
 def cause_facts(

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -124,6 +124,14 @@ def attribute_red_node(
         skip_reason_at_prev_role=None if selection is None else selection.reason,
         diff_caused=diff_cause(occurrence.verdict, main_side=main_side, runner_fault=runner_fault),
     )
+
+
+def resolve_test_file(test_id: str, prefixes: Sequence[str], exists: Callable[[str], bool]) -> str | None:
+    """The one existing repo file *test_id* names, as given or under a verify module prefix; None unless exactly one."""
+    file = test_id.partition('::')[0]
+    candidates = dict.fromkeys((file, *(f'{prefix}/{file}' for prefix in prefixes if prefix)))
+    found = [candidate for candidate in candidates if exists(candidate)]
+    return found[0] if len(found) == 1 else None
 
 
 def _repo_node_id(test_id: str, test_file: str) -> str:

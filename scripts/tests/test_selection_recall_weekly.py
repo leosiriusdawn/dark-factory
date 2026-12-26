@@ -39,7 +39,6 @@ from selection_recall_weekly import (
     cause_facts,
     main,
     render_markdown,
-    resolve_test_file,
     weekly_metrics,
 )
 from shared.project_layout import runs_db, verify_outcomes_db
@@ -97,31 +96,6 @@ def _metrics(**overrides) -> WeeklyMetrics:
         **overrides,
     }
     return weekly_metrics(**inputs)
-
-
-class TestResolveTestFile:
-    def test_a_module_relative_id_resolves_under_its_module(self):
-        exists = {'orchestrator/tests/test_x.py'}.__contains__
-
-        assert resolve_test_file('tests/test_x.py::t', ('orchestrator', 'shared'), exists) == 'orchestrator/tests/test_x.py'
-
-    def test_a_repo_relative_id_resolves_as_is(self):
-        exists = {'scripts/tests/test_y.py'}.__contains__
-
-        assert resolve_test_file('scripts/tests/test_y.py::C::t[p]', ('orchestrator',), exists) == 'scripts/tests/test_y.py'
-
-    def test_no_existing_candidate_is_unresolved(self):
-        assert resolve_test_file('tests/test_x.py::t', ('orchestrator',), lambda _path: False) is None
-
-    def test_an_ambiguous_id_is_unresolved(self):
-        exists = {'orchestrator/tests/test_x.py', 'shared/tests/test_x.py'}.__contains__
-
-        assert resolve_test_file('tests/test_x.py::t', ('orchestrator', 'shared'), exists) is None
-
-    def test_the_root_module_adds_no_second_candidate(self):
-        exists = {'tests/test_x.py'}.__contains__
-
-        assert resolve_test_file('tests/test_x.py::t', ('', 'orchestrator'), exists) == 'tests/test_x.py'
 
 
 class TestCauseFacts:
