@@ -34,6 +34,7 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    MutableMapping,
     MutableSet,
     Sequence,
 )
@@ -133,7 +134,11 @@ from orchestrator.merge_lane.docs_landing import (
 )
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftStateStore
-from orchestrator.merge_lane.durable_state import MERGE_QUEUE_RESIDENCY_BOUND
+from orchestrator.merge_lane.durable_state import (
+    MERGE_QUEUE_RESIDENCY_BOUND,
+    BudgetKind,
+    LaneDurableState,
+)
 from orchestrator.merge_lane.finalize_head_liveness import (
     PhantomHeadEvidence,
     PhantomHeadMonitor,
@@ -919,7 +924,7 @@ async def _maybe_auto_chain_generation(
     event_store: EventStore | None,
     *,
     merged_branch_tip: str | None,
-    counts: dict[str, int],
+    counts: MutableMapping[str, int],
     queue: asyncio.Queue,
     max_auto_generations: int,
     task_priority: TaskPriorityLookup | None = None,
@@ -1350,8 +1355,8 @@ class _GateHost(Protocol):
 
     _git_ops: GitOps
     _event_store: EventStore | None
-    _post_merge_verify_timeouts: dict[str, int]
-    _post_merge_verify_enospc_retries: dict[str, int]
+    _post_merge_verify_timeouts: MutableMapping[str, int]
+    _post_merge_verify_enospc_retries: MutableMapping[str, int]
     MAX_POST_MERGE_VERIFY_TIMEOUTS: int
     MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int
 
@@ -1381,7 +1386,7 @@ class _TrainMergeHost(_GateHost, Protocol):
     # counter (task 2835) — decoupled from _post_merge_verify_enospc_retries
     # above so an unrelated prior ENOSPC event never starves a narrowed
     # retry's separate, larger budget.
-    _post_merge_verify_narrowed_retries: dict[str, int]
+    _post_merge_verify_narrowed_retries: MutableMapping[str, int]
     _cas_retries: dict[str, int]
 
     # ── Class-level thresholds ────────────────────────────────────────────
@@ -5227,6 +5232,7 @@ class SpeculativeMergeWorker:
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
+        durable_state: LaneDurableState | None = None,
     ):
         self._git_ops = git_ops
         # The lane timing budgets (task 9140, INV-16): production derives them
@@ -5389,31 +5395,45 @@ class SpeculativeMergeWorker:
         # which pop it; nothing writes it since a landing's CAS retries travel
         # on its cas_cursor.py::CasCursor (task 6269).
         self._cas_retries: dict[str, int] = {}
+        # The lane's restart-durable state (task 11061, PRD L12): the budget
+        # counters below survive a restart, each keeping its clear points; a
+        # bare worker keeps them in memory.
+        durable = LaneDurableState(None) if durable_state is None else durable_state
         # Retries a single-branch landing has spent (lost CASes and gate
         # rebases, CasCursor.spent), per request id: _LandingCasPorts.spent
-        # writes each new total.
-        self._landing_retries_spent: dict[str, int] = {}
+        # writes each new total, and a restarted landing resumes from it.
+        self._landing_retries_spent: MutableMapping[str, int] = durable.counters(
+            BudgetKind.LANDING_RETRY,
+        )
         # Per-task consecutive post-merge-verify-timeout counter.  Bumped by
         # the Verifier when a post-merge verify finishes with timed_out=True,
         # cleared on a successful CAS advance.  Keyed by task_id; lives
-        # across submissions so an orchestrator re-queue of the same task
-        # continues to feed the same counter.
-        self._post_merge_verify_timeouts: dict[str, int] = {}
+        # across submissions, and restarts, so an orchestrator re-queue of
+        # the same task continues to feed the same counter.
+        self._post_merge_verify_timeouts: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_TIMEOUT,
+        )
         # Per-task ENOSPC prune-and-retry counter; every _TrainMergeHost
         # implementer defines a matching MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES
         # class constant (see the Protocol above).  Persists across
-        # submissions, reset on a successful CAS advance.
-        self._post_merge_verify_enospc_retries: dict[str, int] = {}
+        # submissions and restarts, reset on a successful CAS advance.
+        self._post_merge_verify_enospc_retries: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_FULL_DISK,
+        )
         # Per-task NARROWED (failed-only) classified-infra-transient retry
         # counter (task 2835) — separate budget from the ENOSPC counter
         # above, decoupled so an earlier unrelated ENOSPC event never
-        # starves it; see MAX_POST_MERGE_VERIFY_NARROWED_RETRIES.
-        self._post_merge_verify_narrowed_retries: dict[str, int] = {}
+        # starves it; see MAX_POST_MERGE_VERIFY_NARROWED_RETRIES.  Restart-durable.
+        self._post_merge_verify_narrowed_retries: MutableMapping[str, int] = durable.counters(
+            BudgetKind.VERIFY_NARROWED_RETRY,
+        )
         # γ2 per-branch generation auto-chain counter, bounded by the
         # module-level MAX_AUTO_CHAINED_GENERATIONS.  Incremented on each
         # consecutive tip-advance equivalence failure; popped on a clean
-        # 'done' landing or bound-exceeded escalation.
-        self._generation_chain_counts: dict[str, int] = {}
+        # 'done' landing or bound-exceeded escalation.  Restart-durable.
+        self._generation_chain_counts: MutableMapping[str, int] = durable.counters(
+            BudgetKind.CHAIN_GENERATION,
+        )
         # task 2828 amend (reviewer_comprehensive, robustness): per-task
         # consecutive contended-lease requeue counter.  Incremented each time
         # merge_verify_lease raises MergeVerifyLeaseContended and the item is
@@ -15981,7 +16001,8 @@ class SpeculativeMergeWorker:
                 candidate = LandingCandidate(
                     item=item,
                     cursor=CasCursor.start(
-                        merge_commit, verified_on=item.base_sha, spent=item.cas_retries,
+                        merge_commit, verified_on=item.base_sha,
+                        spent=max(item.cas_retries, self._landing_retries_spent.get(req.request_id, 0)),
                     ),
                     merge_wt=landing.merge_wt,
                     spec_warm=landing.spec_warm, warm_results=_warm_results,
