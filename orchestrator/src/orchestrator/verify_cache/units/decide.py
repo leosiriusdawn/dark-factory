@@ -29,7 +29,7 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, TypeAlias
+from typing import Any, Final
 
 from shared.safe_io import atomic_write_text
 
@@ -41,17 +41,17 @@ from orchestrator.verify_cache.units.documents import (
     ClassState,
     DecisionReason,
     DocumentError,
-    ObservationKind,
     RecordedRun,
     Session,
     TestUnitClass,
     TestUnitDecision,
     load_recordings,
     load_session,
+    loaded,
     require_test_unit,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Asked, Asker, NotAskable
+from orchestrator.verify_cache.units.observations import Ask, Asked, Asker, NotAskable
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -61,9 +61,6 @@ DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
 _DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held'})
-
-#: Asks one stored observation again: its kind and its path as stored.
-Ask: TypeAlias = Callable[[ObservationKind, str], Asked | NotAskable]
 
 
 @dataclass(frozen=True)
@@ -255,7 +252,9 @@ def _require_own(target: Path, decided: Decided) -> None:
 
 
 def _read(directory: Path) -> Decided:
-    return Decided.from_wire(json.loads((directory / journal.DECISION).read_text()), str(directory))
+    """The decision in *directory*; one that cannot be typed raises DocumentError."""
+    text = (directory / journal.DECISION).read_text()
+    return loaded(f'decision {directory}', lambda: Decided.from_wire(json.loads(text), str(directory)))
 
 
 def _dumped(wire: Mapping[str, Any]) -> str:

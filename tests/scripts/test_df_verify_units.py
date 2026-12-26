@@ -11,6 +11,7 @@ nothing is spawned.
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -377,6 +378,23 @@ class TestClose:
 
         assert status == 1
         assert 'scripts/undecided.sh' in capsys.readouterr().err
+        assert not (session_dir / journal.REPORT).exists()
+
+    def test_a_decision_that_cannot_be_typed_is_no_report_yet_close_still_names_the_faults(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _replayed(session_dir, _recording('scripts/replays.sh'))
+        decision = session_dir / journal.DECIDED_DIR / decide.decision_key('scripts/replays.sh') / journal.DECISION
+        decision.write_text(json.dumps({**json.loads(decision.read_text()), 'class': 3}))
+        journal.append(session_dir, journal.Fault('scripts/env.sh', 'prepare wrote no conf for the policy'))
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 1
+        err = capsys.readouterr().err
+        assert f'close: no report for {session_dir}' in err
+        assert 'scripts/env.sh: prepare wrote no conf for the policy' in err
         assert not (session_dir / journal.REPORT).exists()
 
     def test_close_show_also_prints_each_observation_write_and_live_item(

@@ -587,6 +587,34 @@ class TestRecordings:
         _refused(docs.load_recordings, _recordings(runs=runs), 'recording_id')
 
 
+def _pass(**changes: Any) -> dict[str, Any]:
+    program = {'program': _PROGRAM, 'path': '/w/target/debug/deps/harness_modal-0123', 'identity': 'identity-1',
+               'tests': ['free_vibration::cantilever'], 'build': _recorded_build()}
+    raw: dict[str, Any] = {
+        'schema': docs.PASS_SCHEMA, 'class': 'rust', 'launch': _recorded_run()['launch'],
+        'programs': [program, {**program, 'program': 'reify-core::lib@debug', 'identity': None, 'build': None}],
+    }
+    raw.update(changes)
+    return raw
+
+
+class TestThePass:
+    def test_the_pass_round_trips(self):
+        saved = docs.load_pass(_text(_pass()))
+
+        assert docs.load_pass(docs.dump_pass(saved)) == saved
+        assert [program.identity for program in saved.programs] == ['identity-1', None]
+
+    def test_a_mistyped_field_is_refused_as_a_document_naming_it(self):
+        programs = _pass()['programs']
+        _refused(docs.load_pass, _pass(programs=[{**programs[0], 'tests': 'free_vibration::cantilever'}]),
+                 'pass', 'tests')
+
+    def test_an_unknown_key_and_a_wrong_schema_are_refused(self):
+        _refused(docs.load_pass, _pass(extra=1), 'extra')
+        _refused(docs.load_pass, _pass(schema='df.verify-pass/0'), 'schema')
+
+
 class TestTheTreeObservation:
     def test_a_tree_observation_round_trips(self):
         tree = docs.Observation(docs.ObservationKind.TREE, 'crates/app/src', 'tree:ab12')

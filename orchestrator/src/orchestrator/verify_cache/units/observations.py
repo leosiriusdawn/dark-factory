@@ -32,7 +32,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Final, Generic, Protocol, TypeVar
+from typing import Any, BinaryIO, Final, Generic, Protocol, TypeAlias, TypeVar
 
 from df_access_classes import (
     Connection,
@@ -134,6 +134,10 @@ class NotAskable:
 
     reason: NotRecordedReason
     detail: str
+
+
+#: Asks one stored observation again: its kind and its path as stored.
+Ask: TypeAlias = Callable[[ObservationKind, str], Asked | NotAskable]
 
 
 @dataclass(frozen=True)

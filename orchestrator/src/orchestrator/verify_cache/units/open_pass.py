@@ -12,7 +12,6 @@ builds and runs everything (A8.12 item 4, decided by leaf C2).
 """
 from __future__ import annotations
 
-import json
 import os
 import posixpath
 import secrets
@@ -20,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 
 from df_child_trace import NotTracing, Tracer
 from shared.safe_io import atomic_write_text
@@ -34,11 +33,12 @@ from orchestrator.verify_cache.units.documents import (
     Policy,
     ProgramEntry,
     ProgramsCall,
-    RecordedBuild,
-    RecordedLaunch,
+    SavedPass,
+    SavedProgram,
     Session,
     SessionRecordings,
     TestUnitClass,
+    dump_pass,
     load_policy,
     load_programs,
     load_recordings,
@@ -47,12 +47,8 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.launch import process_start_now, recorded_launch
 from orchestrator.verify_cache.units.observations import Asker
-from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fields
 
 CALL_DEADLINE_SECONDS: Final = 120
-PASS_SCHEMA: Final = 'df.verify-pass/1'
-_PASS_KEYS: Final = frozenset({'schema', 'class', 'launch', 'programs'})
-_PROGRAM_KEYS: Final = frozenset({'program', 'path', 'identity', 'tests', 'build'})
 
 
 @dataclass(frozen=True)
@@ -66,71 +62,6 @@ class Seams:
     host: str
     clock: Callable[[], datetime]
     top_level: Callable[[Path], Path]
-
-
-@dataclass(frozen=True)
-class SavedProgram:
-    """One program of a saved pass: its name, absolute path, content identity (None when it could
-    not be read), tests, and build recording."""
-
-    program: str
-    path: str
-    identity: str | None
-    tests: tuple[str, ...]
-    build: RecordedBuild | None
-
-    def to_wire(self) -> dict[str, Any]:
-        return {
-            'program': self.program, 'path': self.path, 'identity': self.identity, 'tests': list(self.tests),
-            'build': None if self.build is None else self.build.to_wire(),
-        }
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str) -> SavedProgram:
-        fields = wire_fields(raw, _PROGRAM_KEYS, where)
-        tests = typed_field(fields, 'tests', list, where)
-        if not all(isinstance(test, str) for test in tests):
-            raise TypeError(f'{where}.tests must be a list of strings, got {tests!r}')
-        build = fields['build']
-        return cls(
-            program=typed_field(fields, 'program', str, where),
-            path=typed_field(fields, 'path', str, where),
-            identity=optional_field(fields, 'identity', str, where),
-            tests=tuple(tests),
-            build=None if build is None else RecordedBuild.from_wire(build, f'{where}.build'),
-        )
-
-
-@dataclass(frozen=True)
-class SavedPass:
-    """A pass as open saw it: its class, the session's launch, and its programs."""
-
-    unit_class: TestUnitClass
-    launch: RecordedLaunch
-    programs: tuple[SavedProgram, ...]
-
-    def to_wire(self) -> dict[str, Any]:
-        return {
-            'schema': PASS_SCHEMA, 'class': self.unit_class.value, 'launch': self.launch.to_wire(),
-            'programs': [program.to_wire() for program in self.programs],
-        }
-
-    @classmethod
-    def from_wire(cls, raw: object, where: str = 'pass') -> SavedPass:
-        fields = wire_fields(raw, _PASS_KEYS, where)
-        if fields['schema'] != PASS_SCHEMA:
-            raise ValueError(f'{where}.schema is {fields["schema"]!r}, expected {PASS_SCHEMA!r}')
-        programs = typed_field(fields, 'programs', list, where)
-        return cls(
-            unit_class=TestUnitClass(typed_field(fields, 'class', str, where)),
-            launch=RecordedLaunch.from_wire(fields['launch'], f'{where}.launch'),
-            programs=tuple(SavedProgram.from_wire(item, f'{where}.programs[{at}]') for at, item in enumerate(programs)),
-        )
-
-
-def load_pass(data: str | bytes) -> SavedPass:
-    """A pass document open saved."""
-    return SavedPass.from_wire(json.loads(data))
 
 
 def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: Seams) -> BuildAnswer:
@@ -158,7 +89,7 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     pass_name = f'{secrets.token_hex(8)}.json'
     passes = session_dir / journal.PASSES_DIR
     passes.mkdir(exist_ok=True)
-    atomic_write_text(passes / pass_name, json.dumps(saved.to_wire(), sort_keys=True))
+    atomic_write_text(passes / pass_name, dump_pass(saved))
     journal.append(session_dir, journal.Opened(now, pass_name, tuple(program.path for program in saved.programs)))
     return BuildAnswer(tuple(program.program for program in saved.programs), (), ())
 

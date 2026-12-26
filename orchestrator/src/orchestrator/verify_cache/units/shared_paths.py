@@ -25,9 +25,8 @@ from dataclasses import dataclass
 from typing import Final
 
 from orchestrator.verify_cache.units import journal
-from orchestrator.verify_cache.units.decide import Ask
 from orchestrator.verify_cache.units.documents import Observation, ObservationKind
-from orchestrator.verify_cache.units.observations import Asked
+from orchestrator.verify_cache.units.observations import Ask, Asked
 
 TMP: Final = '/tmp'
 

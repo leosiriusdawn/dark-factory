@@ -3,10 +3,12 @@
 One loader per document of plans/verify-result-cache-prd-a8-recorded-runs.md A8.4: the session
 (``df.verify-session/1``), the programs a pass builds (``df.verify-programs/1``), the build answer
 (``df.verify-build/1``), the project's policy file (``df.verify-policy/1``, TOML), the session
-report (``df.verify-report/1``) and the recordings a session may replay from
-(``df.verify-recordings/1``). Each refuses a key it does not know, or a value it cannot type, with a
-DocumentError naming the document and the field. The documents dark-factory writes (session, build
-answer, report, recordings) also have a dumper, so writer and reader share one definition.
+report (``df.verify-report/1``), the recordings a session may replay from
+(``df.verify-recordings/1``) and a pass as ``open`` saw it (``df.verify-pass/1``). Each refuses a
+key it does not know, or a value it cannot type, with a DocumentError naming the document and the
+field; loaded is that refusal, for a document whose type lives with its producer. The documents
+dark-factory writes (session, build answer, report, recordings, pass) also have a dumper, so writer
+and reader share one definition.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ BUILD_SCHEMA: Final = 'df.verify-build/1'
 POLICY_SCHEMA: Final = 'df.verify-policy/1'
 REPORT_SCHEMA: Final = 'df.verify-report/1'
 RECORDINGS_SCHEMA: Final = 'df.verify-recordings/1'
+PASS_SCHEMA: Final = 'df.verify-pass/1'
 
 #: The variables that hand a command its session (A8.4); never compared, so no policy row names them.
 SESSION_VARIABLE_PREFIX: Final = 'DF_VERIFY_UNITS'
@@ -1218,6 +1221,61 @@ class SessionReport:
         )
 
 
+# --- df.verify-pass/1 ----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SavedProgram:
+    """One program of a saved pass: its name, absolute path, content identity (None when it could
+    not be read), tests, and build recording."""
+
+    program: str
+    path: str
+    identity: str | None
+    tests: tuple[str, ...]
+    build: RecordedBuild | None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            'program': self.program, 'path': self.path, 'identity': self.identity, 'tests': list(self.tests),
+            'build': None if self.build is None else self.build.to_wire(),
+        }
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'program') -> SavedProgram:
+        fields = _Fields(raw, where, ('program', 'path', 'identity', 'tests', 'build'))
+        return cls(
+            program=fields.text('program'), path=fields.text('path'), identity=fields.optional_text('identity'),
+            tests=fields.texts('tests'),
+            build=None if fields.is_null('build') else RecordedBuild.from_wire(fields.mapping('build'), fields.at('build')),
+        )
+
+
+@dataclass(frozen=True)
+class SavedPass:
+    """A pass as open saw it: its class, the session's launch, and its programs."""
+
+    unit_class: TestUnitClass
+    launch: RecordedLaunch
+    programs: tuple[SavedProgram, ...]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            'schema': PASS_SCHEMA, 'class': self.unit_class.value, 'launch': self.launch.to_wire(),
+            'programs': [program.to_wire() for program in self.programs],
+        }
+
+    @classmethod
+    def from_wire(cls, raw: object, where: str = 'pass') -> SavedPass:
+        fields = _Fields(raw, where, ('schema', 'class', 'launch', 'programs'))
+        _require_schema(fields, PASS_SCHEMA)
+        return cls(
+            unit_class=fields.choice('class', TestUnitClass),
+            launch=RecordedLaunch.from_wire(fields.mapping('launch'), fields.at('launch')),
+            programs=fields.objects('programs', SavedProgram.from_wire),
+        )
+
+
 # --- df.verify-recordings/1 ----------------------------------------------------------------------
 
 
@@ -1290,7 +1348,9 @@ class SessionRecordings:
 # --- loading and dumping -------------------------------------------------------------------------
 
 
-def _loaded(document: str, parse: Callable[[], _T]) -> _T:
+def loaded(document: str, parse: Callable[[], _T]) -> _T:
+    """What *parse* decodes of *document*; a value it cannot type, or text that is not the
+    document, raises DocumentError naming *document*."""
     try:
         return parse()
     except (TypeError, ValueError, RecursionError) as exc:
@@ -1298,27 +1358,31 @@ def _loaded(document: str, parse: Callable[[], _T]) -> _T:
 
 
 def load_session(text: str | bytes) -> Session:
-    return _loaded('session', lambda: Session.from_wire(json.loads(text)))
+    return loaded('session', lambda: Session.from_wire(json.loads(text)))
 
 
 def load_programs(text: str | bytes, call: ProgramsCall) -> Programs:
-    return _loaded('programs', lambda: _programs(json.loads(text), call))
+    return loaded('programs', lambda: _programs(json.loads(text), call))
 
 
 def load_build_answer(text: str | bytes) -> BuildAnswer:
-    return _loaded('build answer', lambda: BuildAnswer.from_wire(json.loads(text)))
+    return loaded('build answer', lambda: BuildAnswer.from_wire(json.loads(text)))
 
 
 def load_policy(text: str) -> Policy:
-    return _loaded('policy', lambda: _policy(tomllib.loads(text)))
+    return loaded('policy', lambda: _policy(tomllib.loads(text)))
 
 
 def load_report(text: str | bytes) -> SessionReport:
-    return _loaded('report', lambda: SessionReport.from_wire(json.loads(text)))
+    return loaded('report', lambda: SessionReport.from_wire(json.loads(text)))
 
 
 def load_recordings(text: str | bytes) -> SessionRecordings:
-    return _loaded('recordings', lambda: SessionRecordings.from_wire(json.loads(text)))
+    return loaded('recordings', lambda: SessionRecordings.from_wire(json.loads(text)))
+
+
+def load_pass(text: str | bytes) -> SavedPass:
+    return loaded('pass', lambda: SavedPass.from_wire(json.loads(text)))
 
 
 def dump_session(session: Session) -> str:
@@ -1335,3 +1399,7 @@ def dump_report(report: SessionReport) -> str:
 
 def dump_recordings(recordings: SessionRecordings) -> str:
     return json.dumps(recordings.to_wire())
+
+
+def dump_pass(saved: SavedPass) -> str:
+    return json.dumps(saved.to_wire(), sort_keys=True)

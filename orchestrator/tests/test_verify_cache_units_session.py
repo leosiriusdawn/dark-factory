@@ -15,8 +15,8 @@ from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit, sessio
 from orchestrator.verify_cache.units import collector, decide, journal
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import session as session_report
+from orchestrator.verify_cache.units.documents import SavedPass, SavedProgram
 from orchestrator.verify_cache.units.observations import Asked, NotAskable
-from orchestrator.verify_cache.units.open_pass import SavedPass, SavedProgram
 
 D, R, E, NR = docs.TestUnitDecision, docs.DecisionReason, docs.TestUnitEnding, docs.NotRecordedReason
 K = docs.ObservationKind
@@ -293,3 +293,37 @@ def test_the_report_written_reads_back_equal(scene: Scene) -> None:
     session_report.write_report(scene.directory, report)
 
     assert docs.load_report((scene.directory / journal.REPORT).read_bytes()) == report
+
+
+def _mistype_decision(scene: Scene, test_unit: str) -> None:
+    path = scene.directory / journal.DECIDED_DIR / decide.decision_key(test_unit) / journal.DECISION
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'held': 'not a recording'}))
+
+
+def test_an_entered_unit_whose_decision_cannot_be_typed_ran_undecided(scene: Scene) -> None:
+    unit = rust_unit(TESTS[4])
+    scene.decided(unit, D.WOULD_REPLAY)
+    _mistype_decision(scene, unit)
+    scene.ran(unit, 'u-mistyped', command_matched=True)
+
+    reported = _unit(scene.report(), unit)
+
+    assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.UNDECIDED, None)
+
+
+def test_a_replayed_unit_whose_decision_cannot_be_typed_is_no_report(scene: Scene) -> None:
+    unit = rust_unit(TESTS[5])
+    scene.decided(unit, D.REPLAY)
+    _mistype_decision(scene, unit)
+    scene.replayed(unit)
+
+    with pytest.raises(ValueError, match='replayed'):
+        scene.report()
+
+
+def test_a_pass_document_that_cannot_be_typed_is_refused_as_a_document(scene: Scene) -> None:
+    path = scene.directory / journal.PASSES_DIR / 'pass-1'
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'programs': 'none'}))
+
+    with pytest.raises(docs.DocumentError, match='pass'):
+        scene.report()

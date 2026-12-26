@@ -3,6 +3,7 @@ it from. Observations are asked through a fake ask; no client runs."""
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import timedelta
@@ -187,18 +188,30 @@ class TestDecisionDirectory:
         assert decide.decision_key(_UNIT) == client_setup.fnv1a_hex(_UNIT.encode())
         assert client_setup.fnv1a_hex(b'') == 'cbf29ce484222325'
 
-    def test_a_second_unit_whose_key_is_taken_is_refused_naming_both(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        monkeypatch.setattr(decide, 'decision_key', lambda _unit: '0000000000000000')
+    def test_a_second_unit_whose_key_is_taken_is_refused_naming_both(self, tmp_path: Path) -> None:
         decide.write_decision(tmp_path, _decided(TestUnitDecision.RUN))
         other = decide.Decided(rust_unit('beam::plate'), TestUnitClass.RUST, TestUnitDecision.RUN,
                                DecisionReason.NO_RECORDING, None)
+        decided_dir = tmp_path / journal.DECIDED_DIR
+        shutil.copytree(decided_dir / decide.decision_key(_UNIT), decided_dir / decide.decision_key(other.test_unit))
 
         with pytest.raises(ValueError) as refused:
             decide.write_decision(tmp_path, other)
+        with pytest.raises(ValueError) as unread:
+            decide.read_decision(tmp_path, other.test_unit)
 
-        assert _UNIT in str(refused.value) and other.test_unit in str(refused.value)
+        for message in (str(refused.value), str(unread.value)):
+            assert _UNIT in message and other.test_unit in message
+
+    def test_a_decision_that_cannot_be_typed_is_refused_as_a_document(self, tmp_path: Path) -> None:
+        decide.write_decision(tmp_path, _decided(TestUnitDecision.RUN))
+        decision = tmp_path / journal.DECIDED_DIR / decide.decision_key(_UNIT) / journal.DECISION
+        decision.write_text(json.dumps({**json.loads(decision.read_text()), 'decision': 7}))
+
+        with pytest.raises(docs.DocumentError) as refused:
+            decide.read_decision(tmp_path, _UNIT)
+
+        assert 'decision' in str(refused.value)
 
 
 def _session_dir(tmp_path: Path, recordings: docs.SessionRecordings | None) -> Path:

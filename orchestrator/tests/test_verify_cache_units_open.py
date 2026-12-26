@@ -140,7 +140,7 @@ class TestOpen:
 
         records, _ = journal.read_journal(scene.session_dir)
         opened = next(record for record in records if isinstance(record, journal.Opened))
-        saved = open_pass.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
+        saved = docs.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         assert saved.unit_class is TestUnitClass.RUST
         (program,) = saved.programs
         assert (program.program, program.path, program.tests) == (_PROGRAM, str(scene.program), _TESTS)
@@ -201,7 +201,7 @@ class TestOpen:
 
         records, _ = journal.read_journal(scene.session_dir)
         opened = next(record for record in records if isinstance(record, journal.Opened))
-        saved = open_pass.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
+        saved = docs.load_pass((scene.session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
         assert saved.programs[0].build is None
         assert {scene.decided(test).reason for test in _TESTS} == {DecisionReason.RETRY}
 

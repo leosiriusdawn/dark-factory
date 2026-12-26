@@ -30,7 +30,7 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import collector, decide, journal, shared_paths
 from orchestrator.verify_cache.units.collector import CollectedUnit
-from orchestrator.verify_cache.units.decide import Ask, Decided
+from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     CanaryResult,
     CommandPart,
@@ -42,6 +42,8 @@ from orchestrator.verify_cache.units.documents import (
     RecordedBuild,
     RecordedLaunch,
     RecordedRun,
+    SavedPass,
+    SavedProgram,
     SessionEnding,
     SessionReport,
     TestUnitCommand,
@@ -49,11 +51,11 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitEnding,
     TestUnitReport,
     dump_report,
+    load_pass,
     load_session,
     rust_unit_program,
 )
-from orchestrator.verify_cache.units.observations import Asker
-from orchestrator.verify_cache.units.open_pass import SavedPass, SavedProgram, load_pass
+from orchestrator.verify_cache.units.observations import Ask, Asker
 
 
 def _real_ask(session_dir: Path, policy_key: str) -> Ask:
