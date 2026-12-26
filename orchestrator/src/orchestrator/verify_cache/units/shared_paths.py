@@ -15,13 +15,14 @@ built.
 
 At close, each shared observation is asked again. For a unit that ran, an answer holds when it is
 unchanged and was last changed before the session's earlier tests could have written it: before
-threshold_ns, read from the journal's order, never compared across clocks. For a unit that replayed,
+thresholds_ns, read from the journal's order, never compared across clocks. For a unit that replayed,
 only the answer is compared.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Final
 
 from orchestrator.verify_cache.units import journal
@@ -46,23 +47,20 @@ def is_shared(observation: Observation, places: SharedPlaces) -> bool:
     return _beneath(path, TMP) or _beneath(path, places.units_temp_base)
 
 
-def threshold_ns(records: Sequence[journal.Record], unit_dir: str) -> int:
-    """The instant from which an earlier test could have written what the unit in *unit_dir* read:
-    the start of the first unit entered after the last Opened before that unit, or the session's
-    first unit when no Opened comes before it. ValueError when the journal never entered it."""
-    entered_at = next(
-        (index for index, record in enumerate(records)
-         if isinstance(record, journal.Entered) and record.unit_dir == unit_dir),
-        None,
-    )
-    if entered_at is None:
-        raise ValueError(f'the journal entered no unit {unit_dir!r}')
-    opened_at = max(
-        (index for index, record in enumerate(records[:entered_at]) if isinstance(record, journal.Opened)),
-        default=-1,
-    )
-    first = next(record for record in records[opened_at + 1:] if isinstance(record, journal.Entered))
-    return first.started_ns
+def thresholds_ns(records: Iterable[journal.Record]) -> Mapping[str, int]:
+    """For each unit directory the journal entered, the instant from which an earlier test could
+    have written what that unit read: the start of the first unit entered after the last Opened
+    before it, or the session's first unit when no Opened comes before it. One pass over *records*."""
+    thresholds: dict[str, int] = {}
+    since_opened: int | None = None
+    for record in records:
+        if isinstance(record, journal.Opened):
+            since_opened = None
+        elif isinstance(record, journal.Entered):
+            if since_opened is None:
+                since_opened = record.started_ns
+            thresholds.setdefault(record.unit_dir, since_opened)
+    return MappingProxyType(thresholds)
 
 
 def recheck(observations: Sequence[Observation], ask: Ask, threshold: int) -> tuple[Observation, ...]:

@@ -396,8 +396,11 @@ async def _admit(store: TestUnitStore, report: SessionReport, run_id: str) -> No
 
 def _print_units(report: SessionReport, collected: Sequence[collector.CollectedUnit], *, show: bool) -> None:
     recorded = {run.test_unit for run in report.recordings}
+    attempts_of: dict[str, list[collector.CollectedUnit]] = {}
+    for attempt in collected:
+        attempts_of.setdefault(attempt.test_unit, []).append(attempt)
     for unit in report.units:
-        attempts = [attempt for attempt in collected if attempt.test_unit == unit.test_unit]
+        attempts = attempts_of.get(unit.test_unit, [])
         first = next((attempt for attempt in attempts if attempt.attempt == 1), attempts[0] if attempts else None)
         print(_unit_line(unit, first, recorded=unit.test_unit in recorded))
         for attempt in attempts:

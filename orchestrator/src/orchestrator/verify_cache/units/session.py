@@ -110,6 +110,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
     ended = {record.unit_dir for record in records if isinstance(record, journal.Ended)}
     asks = _Asks(session_dir, seams)
     places = _places(records)
+    thresholds = shared_paths.thresholds_ns(records)
     tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), [])
     units: list[TestUnitReport] = []
     for first in _first_attempts(records):
@@ -124,7 +125,7 @@ def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
         ran_as = decided or decide.undecided(first.unit_class, first.test_unit, session)
         units.append(_ran_unit(first, ran_as, unit))
         if unit is not None and unit.recorded:
-            _record(first, unit, passes, asks.of(first.policy_key), records, tally)
+            _record(first, unit, passes, asks.of(first.policy_key), thresholds[first.unit_dir], tally)
     return SessionReport(
         host=_host(records, seams), ending=_ending(session_dir), built=passes.built, left_out=(), units=tuple(units),
         recordings=tuple(tally.recordings), builds=passes.builds,
@@ -242,14 +243,13 @@ def differing_parts(held: TestUnitCommand, now: TestUnitCommand) -> tuple[tuple[
 
 
 def _record(
-    entered: journal.Entered, unit: CollectedUnit, passes: _Passes, ask: Ask, records: Sequence[journal.Record],
-    tally: _Tally,
+    entered: journal.Entered, unit: CollectedUnit, passes: _Passes, ask: Ask, threshold: int, tally: _Tally,
 ) -> None:
-    """Adds *unit*'s recording, unless a shared observation an earlier test could have written no
-    longer holds, or its program is not one open saw."""
+    """Adds *unit*'s recording, unless a shared observation an earlier test could have written (from
+    *threshold* on) no longer holds, or its program is not one open saw."""
     places = shared_paths.SharedPlaces(units_temp_base=str(PurePosixPath(entered.unit_temp).parent))
     shared = [observation for observation in unit.observations if shared_paths.is_shared(observation, places)]
-    if shared_paths.recheck(shared, ask, shared_paths.threshold_ns(records, entered.unit_dir)):
+    if shared_paths.recheck(shared, ask, threshold):
         tally.not_recorded[NotRecordedReason.SHARED_PATH] += 1
         return
     code_and_launch = _code_and_launch(unit, passes)

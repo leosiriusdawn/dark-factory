@@ -20,7 +20,7 @@ from orchestrator.verify_cache.units.shared_paths import (
     is_shared,
     recheck,
     recheck_replayed,
-    threshold_ns,
+    thresholds_ns,
 )
 
 K = ObservationKind
@@ -71,20 +71,25 @@ def test_the_threshold_is_the_first_unit_entered_after_the_last_open_before_the_
         _opened('pass-2'), _entered('u-d', 150), _entered('u-e', 500),
     )
 
-    assert threshold_ns(records, 'u-c') == 300
-    assert threshold_ns(records, 'u-e') == 150
-    assert threshold_ns(records, 'u-d') == 150
+    assert thresholds_ns(records) == {'u-a': 100, 'u-b': 300, 'u-c': 300, 'u-d': 150, 'u-e': 150}
 
 
 def test_with_no_open_before_it_the_threshold_is_the_sessions_first_unit() -> None:
     records = (_entered('u-a', 400), _entered('u-b', 100), _opened('pass-1'), _entered('u-c', 900))
 
-    assert threshold_ns(records, 'u-b') == 400
+    thresholds = thresholds_ns(records)
+
+    assert (thresholds['u-a'], thresholds['u-b'], thresholds['u-c']) == (400, 400, 900)
 
 
 def test_a_unit_the_journal_never_entered_has_no_threshold() -> None:
-    with pytest.raises(ValueError, match='u-x'):
-        threshold_ns((_entered('u-a', 1),), 'u-x')
+    assert 'u-x' not in thresholds_ns((_entered('u-a', 1),))
+
+
+def test_a_unit_entered_again_keeps_the_threshold_of_its_first_entry() -> None:
+    records = (_entered('u-a', 100), _opened('pass-1'), _entered('u-b', 300), _entered('u-a', 400))
+
+    assert thresholds_ns(records)['u-a'] == 100
 
 
 def _ask(answers: dict[str, Asked | NotAskable]):
