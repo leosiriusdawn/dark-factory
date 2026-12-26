@@ -30,6 +30,7 @@ import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
 from escalation.merge_status_answer import map_terminal_state
+from shared.branch_names import QueuedBranch
 from shared.merge_state import SUBMIT_TERMINAL, MergeState, MergeSubmitStatus
 
 import orchestrator.merge_lane as facade
@@ -58,7 +59,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     MergeRoute,
     OperatorMergeCancel,
-    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution

@@ -22,6 +22,7 @@ from _main_probe_doubles import script_bare_main
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
 from _recording_event_store import _RecordingEventStore
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind
 from shared.task_metadata import RetryLedger
 
@@ -36,7 +37,6 @@ from orchestrator.merge_lane.types import (
     MergeBlockCategory,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.verify_failure_outcome import (
     MAIN_HEALTH_PROBE_PENDING_NOTE,

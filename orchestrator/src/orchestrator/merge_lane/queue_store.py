@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from shared import safe_io
+from shared.branch_names import QueuedBranch
 from shared.safe_io import load_json_or_warn
 
 from orchestrator.event_store import EventType
@@ -65,7 +66,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     MergeRoute,
-    QueuedBranch,
     TerminalOutcomeRecord,
     WaiterRecord,
 )

@@ -31,13 +31,14 @@ from _verify_host_drive import (
     runner_double,
 )
 from _verify_result_doubles import real_verify_result
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore
 from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
-from orchestrator.merge_lane.types import QueuedBranch, RecoveryEvidence
+from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult

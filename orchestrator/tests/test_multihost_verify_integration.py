@@ -76,6 +76,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import PYPROJECT_DEFAULT_TIMEOUT, wait_responsive
 from _verify_host_drive import runner_double
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import (
     _inject_two_host_allocator,
     _make_branch_with_file,
@@ -93,7 +94,6 @@ from orchestrator.merge_lane.liveness import (
     enforce_persistent_worktree_serial_lane,
 )
 from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (

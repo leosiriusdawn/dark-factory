@@ -12,11 +12,12 @@ from pathlib import Path
 import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config, make_lane, running_lane
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
-from orchestrator.merge_lane import MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeRequest
 from orchestrator.starvation_watchdog import HaltedLaneWaiter
 
 

@@ -57,11 +57,11 @@ try:
     from orchestrator.event_store import EventStore, EventType  # type: ignore[reportMissingImports]
     from orchestrator.merge_lane.worker import (
         MergeRequest,
-        QueuedBranch,
         RealMergeItem,
         SpeculativeItem,
         SpeculativeMergeWorker,
     )
+    from shared.branch_names import QueuedBranch
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False

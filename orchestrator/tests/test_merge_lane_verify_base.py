@@ -28,10 +28,11 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeOutcome, MergeRequest
 
 pytestmark = pytest.mark.medium
 

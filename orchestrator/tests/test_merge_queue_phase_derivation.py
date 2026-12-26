@@ -108,7 +108,9 @@ def _make_request(
     request_liveness.py (per-file duplication convention — see this file's
     module docstring).
     """
-    from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+    from shared.branch_names import QueuedBranch
+
+    from orchestrator.merge_lane.types import MergeRequest
 
     return MergeRequest(
         task_id=task_id,

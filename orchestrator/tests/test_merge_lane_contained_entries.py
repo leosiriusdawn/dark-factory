@@ -18,6 +18,7 @@ from typing import Literal
 import pytest
 from _merge_lane_fakes import VerifyTask, VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
@@ -35,7 +36,6 @@ from orchestrator.merge_lane.types import (
     InflightVerifyResult,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
 )
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict

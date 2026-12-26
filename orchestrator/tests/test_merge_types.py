@@ -63,7 +63,7 @@ class TestQueuedBranch:
 
     def test_parse_bare_raw(self) -> None:
         """parse('4778', 'task/') -> bare_id='4778', full_name='task/4778'."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.parse('4778', 'task/')
         assert qb.bare_id == '4778'
@@ -71,7 +71,7 @@ class TestQueuedBranch:
 
     def test_parse_already_prefixed_raw(self) -> None:
         """parse('task/4778', 'task/') yields the SAME shape as the bare form."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.parse('task/4778', 'task/')
         assert qb.bare_id == '4778'
@@ -79,13 +79,13 @@ class TestQueuedBranch:
 
     def test_bare_and_prefixed_raw_compare_equal(self) -> None:
         """Mixed input shape collapses to one canonical value (value equality)."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         assert QueuedBranch.parse('4778', 'task/') == QueuedBranch.parse('task/4778', 'task/')
 
     def test_parse_is_idempotent_round_trip(self) -> None:
         """Re-parsing either derived field reproduces the same QueuedBranch."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.parse('4778', 'task/')
         assert QueuedBranch.parse(qb.full_name, 'task/') == qb
@@ -93,7 +93,7 @@ class TestQueuedBranch:
 
     def test_parse_empty_prefix_is_noop(self) -> None:
         """An empty branch_prefix leaves bare_id and full_name identical."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.parse('4778', '')
         assert qb.bare_id == '4778'
@@ -106,14 +106,14 @@ class TestQueuedBranch:
         bare_id — so this only trips on a direct, bypassing-parse
         construction. Realizes "mixed shape unrepresentable" (PRD DD7).
         """
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         with pytest.raises(ValueError):
             QueuedBranch(bare_id='4778', full_name='wrong/9999')
 
     def test_parse_result_is_frozen(self) -> None:
         """A QueuedBranch produced by parse is immutable."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.parse('4778', 'task/')
         with pytest.raises(dataclasses.FrozenInstanceError):
@@ -124,7 +124,7 @@ class TestQueuedBranch:
     )
     def test_of_ref_names_a_non_task_ref_as_is(self, ref: str) -> None:
         """of_ref on a ref outside the prefix namespace keeps it as the full name and the bare id."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         qb = QueuedBranch.of_ref(ref, 'task/')
         assert qb.full_name == ref
@@ -132,13 +132,13 @@ class TestQueuedBranch:
 
     def test_of_ref_on_a_task_ref_equals_parse(self) -> None:
         """A task ref keeps parse()'s canonical value, so its bookkeeping key is unchanged."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         assert QueuedBranch.of_ref('task/4778', 'task/') == QueuedBranch.parse('4778', 'task/')
 
     def test_of_ref_round_trips_the_full_name(self) -> None:
         """of_ref(qb.full_name) reproduces qb for a task branch and a non-task branch."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         task_branch = QueuedBranch.parse('4778', 'task/')
         non_task_branch = QueuedBranch.of_ref('prd/foo', 'task/')
@@ -147,13 +147,13 @@ class TestQueuedBranch:
 
     def test_of_ref_empty_prefix_equals_parse(self) -> None:
         """An empty branch_prefix gives the same value as parse()."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         assert QueuedBranch.of_ref('4778', '') == QueuedBranch.parse('4778', '')
 
     def test_of_ref_of_the_bare_prefix_raises(self) -> None:
         """The prefix alone strips to an empty bare id, which the existing guard refuses."""
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         with pytest.raises(ValueError):
             QueuedBranch.of_ref('task/', 'task/')

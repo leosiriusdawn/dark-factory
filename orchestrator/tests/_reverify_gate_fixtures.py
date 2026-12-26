@@ -13,10 +13,11 @@ from pathlib import Path
 
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeRequest
 
 GIT_CONFIG = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

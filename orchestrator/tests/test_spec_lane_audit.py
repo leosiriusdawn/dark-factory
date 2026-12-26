@@ -17,6 +17,7 @@ from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_fakes import hangs_until, lane_scene_config, make_lane, running_lane
 from _orch_helpers import wait_responsive
 from _spec_lane_scene import s_behind_held_head, spec_lane_scene
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
@@ -29,7 +30,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     VerifyWorktreeHandle,
 )

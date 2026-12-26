@@ -10,12 +10,12 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from shared.branch_names import QueuedBranch
 
 from orchestrator.merge_lane.branch_resolution import (
     ResolvedQueuedBranch,
     resolve_queued_branch,
 )
-from orchestrator.merge_lane.types import QueuedBranch
 
 
 class _DictRefs:

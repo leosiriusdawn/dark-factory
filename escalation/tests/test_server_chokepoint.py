@@ -2289,8 +2289,8 @@ class TestBoundaryTableMcpSurface:
         """
         from orchestrator.merge_lane.worker import (
             MergeRequest,
-            QueuedBranch,
         )
+        from shared.branch_names import QueuedBranch
 
         queued_spy: list[int] = []
         monkeypatch.setattr(
@@ -3684,9 +3684,9 @@ class TestDecidedRequestSurfacesAgree:
         from orchestrator.merge_lane import (
             MergeOutcome,
             MergeRequest,
-            QueuedBranch,
             enqueue_merge_request,
         )
+        from shared.branch_names import QueuedBranch
 
         server, mq, store = _server_over_a_real_lane(tmp_path)
         req = MergeRequest(

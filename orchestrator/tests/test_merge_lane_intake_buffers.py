@@ -35,6 +35,7 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import PriorityTable, drain_picks
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
@@ -56,7 +57,6 @@ from orchestrator.merge_lane.types import (
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.narrow_gate_class import MissReason

@@ -67,13 +67,14 @@ from _merge_lane_fakes import (
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _recording_event_store import _RecordingEventStore
 from _scene_git import gitops_task_branch
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import newest_content_mtime
 from orchestrator.merge_lane.ports import ProductionClock
-from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 if TYPE_CHECKING:

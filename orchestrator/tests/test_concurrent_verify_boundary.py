@@ -37,6 +37,7 @@ from _merge_lane_fakes import FakeVerifier, delegates_to, fails, hangs_until
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from shared.branch_names import QueuedBranch
 
 # Reuse the γ harness fakes/fixtures (established cross-test-module import pattern).
 from test_merge_queue_concurrent_verify import (
@@ -51,7 +52,6 @@ from test_merge_queue_concurrent_verify import git_config as git_config
 from test_merge_queue_concurrent_verify import git_ops as git_ops
 from test_merge_queue_concurrent_verify import git_repo as git_repo
 
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify_runner import RunnerUnavailable
 

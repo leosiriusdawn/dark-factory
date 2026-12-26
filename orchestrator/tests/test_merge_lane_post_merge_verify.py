@@ -34,6 +34,7 @@ from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, NarrowGateRecorder
 from _narrow_remote_host import RUNNABLE_MODULE, NarrowRemoteHost, evidenced_verdict
 from _orch_helpers import git_env_with_ceiling
 from _verify_cache_fixtures import put_pytest_on_path
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFacts
 
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
@@ -50,7 +51,6 @@ from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     TerminalOutcomeRecord,
 )
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX

@@ -36,6 +36,7 @@ import pytest
 from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 from shared.chain_telemetry import RedMainAttribution
 from shared.elision import elision_marker
 from shared.runs_read.merge_lane import chain_telemetry_in_window
@@ -57,7 +58,6 @@ from orchestrator.merge_lane.main_health_probe import (
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.triage_text import CAUSE_CHARS, SUMMARY_CHARS
 from orchestrator.verify import _PROBE_CACHE, VerifyResult, clear_main_probe_caches

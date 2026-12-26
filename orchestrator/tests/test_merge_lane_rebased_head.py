@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from _merge_lane_fakes import lane_scene_config
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
@@ -31,7 +32,6 @@ from orchestrator.merge_lane.types import (
     LandingCandidate,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
     RemergeBase,
     RemergeReason,

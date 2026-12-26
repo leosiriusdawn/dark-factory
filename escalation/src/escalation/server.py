@@ -189,9 +189,9 @@ if TYPE_CHECKING:
     from orchestrator.merge_lane.types import (
         IntakeHold,
         LaneMetadataWrite,
-        QueuedBranch,
     )
     from orchestrator.task_priority import TaskPriorityLookup
+    from shared.branch_names import QueuedBranch
 
 logger = logging.getLogger(__name__)
 
@@ -4476,7 +4476,6 @@ def create_server(
             MergeOutcome,
             MergeRequest,
             MergeRoute,
-            QueuedBranch,
             WaiterRecord,
             dedupe_merge_request,
             patch_content_contained,
@@ -4489,6 +4488,7 @@ def create_server(
             branch_is_degenerate,
         )
         from orchestrator.merge_lane.lane_assignment import lane_assigned_by
+        from shared.branch_names import QueuedBranch
 
         # Single git_ops handle reused for both the already_merged fast-path
         # (below) and the dedupe-gate disk-scan (dedupe_merge_request call).

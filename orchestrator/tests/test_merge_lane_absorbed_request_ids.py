@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -24,7 +25,6 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     WaiterRecord,
     dedupe_merge_request,
     enqueue_merge_request,

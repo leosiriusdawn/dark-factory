@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -32,7 +33,7 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_failure_outcome import conviction_outcome
 
 pytestmark = pytest.mark.asyncio

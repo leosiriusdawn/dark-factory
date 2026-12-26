@@ -1618,7 +1618,7 @@ class TestSubmitVerifiedGreenMergeRequest:
         pipeline_depth: Callable[[], int] | None = None,
         task_priority: TaskPriorityLookup | None = None,
     ):
-        from orchestrator.merge_lane.types import QueuedBranch
+        from shared.branch_names import QueuedBranch
 
         queue = merge_queue if merge_queue is not None else asyncio.Queue()
         cfg = config

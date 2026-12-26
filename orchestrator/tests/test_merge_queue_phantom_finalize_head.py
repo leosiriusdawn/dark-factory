@@ -35,6 +35,7 @@ from _merge_lane_fakes import (
     lane_scene_config,
     make_lane,
 )
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
@@ -48,7 +49,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     VerifyWorktreeHandle,
 )

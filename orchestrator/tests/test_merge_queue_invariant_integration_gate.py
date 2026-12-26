@@ -111,6 +111,7 @@ from _merge_lane_fakes import (
     passes,
 )
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import (
     _gated_runner,
     _inject_two_host_allocator,
@@ -122,7 +123,6 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import AdvanceOutcome, GitOps, MergeResult, _run
 from orchestrator.merge_lane import MergeLane, WaiterRecord
 from orchestrator.merge_lane.intake import dedupe_merge_request
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     InflightEntry,

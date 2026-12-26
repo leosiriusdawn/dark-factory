@@ -22,6 +22,7 @@ from _merge_lane_fakes import FakeVerifier, TreeKeyedVerifier, passes
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _poll_responsive import poll_responsive
 from _scan_scene import T, holding, red_of
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -31,7 +32,7 @@ from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfi
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.root_control import FileCheck
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
     RedVerifyContext,

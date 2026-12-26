@@ -37,6 +37,7 @@ from _merge_lane_fakes import (
 )
 from _narrow_remote_host import DOCS_CHANGE, seeded_decision
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -89,7 +90,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     NoHost,
     ParkedDispatch,
-    QueuedBranch,
     RealMergeItem,
     RemergeBase,
     RemergeReason,

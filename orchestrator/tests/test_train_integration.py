@@ -35,12 +35,12 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     PRODUCTION_VERIFIER,
     GroupMergeRequest,

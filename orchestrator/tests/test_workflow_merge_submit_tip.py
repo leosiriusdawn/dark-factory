@@ -28,6 +28,7 @@ from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
 from _scene_git import commit, git_async
 from _workflow_merge_scene import TASK, scene_workflow, spec_config, task_repo
+from shared.branch_names import QueuedBranch
 
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import intake, tip_relation
@@ -40,7 +41,6 @@ from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import WorkflowOutcome

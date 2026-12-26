@@ -65,6 +65,7 @@ from _merge_lane_fakes import (
 from _merge_queue_harness import finalize_through_gate
 from _orch_helpers import MERGE_RESULT_TIMEOUT
 from _poll_responsive import poll_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -82,7 +83,6 @@ from orchestrator.merge_lane.types import (
     InflightEntrySlot,
     ItemLifecycleState,
     MergeResult,
-    QueuedBranch,
     RealMergeItem,
     SpecPermit,
     VerifyWorktreeHandle,

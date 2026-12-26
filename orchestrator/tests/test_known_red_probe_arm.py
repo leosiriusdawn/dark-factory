@@ -23,6 +23,7 @@ from _known_red_fakes import BookScene, ByCheckRunner, file_check, make_book
 from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
@@ -40,7 +41,7 @@ from orchestrator.merge_lane.known_red_arm import (
 )
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.root_control import FileCheck
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_failure_outcome import (
     DryRunInvestigationHandles,
     RedVerifyContext,

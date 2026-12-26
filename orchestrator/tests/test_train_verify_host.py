@@ -31,6 +31,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import wait_responsive
 from _recording_event_store import _RecordingEventStore
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -40,7 +41,6 @@ from orchestrator.merge_lane import (
     GroupMergeRequest,
     MergeLane,
     MergeRequest,
-    QueuedBranch,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]

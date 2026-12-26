@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -29,7 +30,6 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeRequest,
-    QueuedBranch,
 )
 
 pytestmark = pytest.mark.medium

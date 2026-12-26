@@ -44,7 +44,7 @@ from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
 from shared.backends import parse_backend
 from shared.billing_mode import BillingMode, invocation_billing_mode
-from shared.branch_names import canonical_queued_branch_name
+from shared.branch_names import QueuedBranch, canonical_queued_branch_name
 from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentFailureKind,
@@ -340,7 +340,6 @@ from orchestrator.merge_lane.types import (
     MergeRoute,
     OperatorMergeCancel,
     OutcomeKind,
-    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.unmeasured_delivery import (
@@ -2437,14 +2436,14 @@ class TaskWorkflow:
         Returns the mapped ``WorkflowOutcome``, or ``None`` to signal the caller
         to park the workflow as ``MERGE_DEFERRED``.
         """
+        from shared.branch_names import QueuedBranch
+
         from orchestrator.merge_lane import MAIN_HEALTH_RED_REASON_PREFIX
         from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
         from orchestrator.merge_lane.worker import (
             TRAIN_INCOMPLETE_REASON_PREFIX,
             TRAIN_VERIFY_FAILED_REASON_PREFIX,
             GroupMergeRequest,
-            MergeOutcome,  # noqa: F401 — kept for type completeness
-            QueuedBranch,
         )
 
         train = self._train
@@ -15206,7 +15205,9 @@ class TaskWorkflow:
         submit_tip = await self._submit_tip_or_none()
 
         future: asyncio.Future[MergeOutcome] = asyncio.get_event_loop().create_future()
-        from orchestrator.merge_lane.worker import QueuedBranch, lane_for_task_metadata
+        from shared.branch_names import QueuedBranch
+
+        from orchestrator.merge_lane.worker import lane_for_task_metadata
         merge_request = MergeRequest(
             task_id=self.task_id,
             branch=QueuedBranch.parse(branch_name, self.config.git.branch_prefix),

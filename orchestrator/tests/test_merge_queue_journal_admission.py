@@ -17,6 +17,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
 from _merge_settle_cases import SETTLE_CASES, SettleFuture
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -39,7 +40,6 @@ from orchestrator.merge_lane.types import (
     MergeLaneName,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 

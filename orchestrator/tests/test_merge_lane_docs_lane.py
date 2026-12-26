@@ -18,12 +18,13 @@ from _landing_git_scenarios import LandingRepo
 from _merge_lane_fakes import FakeClock, FakeVerifier, lane_scene_config
 from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import ClockPort, MergeLane, MergeOutcome, intake, types, worker
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeRequest
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 pytestmark = pytest.mark.medium

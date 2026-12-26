@@ -15,12 +15,13 @@ from _harness_gate_fixtures import (
     write_manifest,
 )
 from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, lane_scene_config
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, NarrowMergeGateConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import VerifyRunner
 

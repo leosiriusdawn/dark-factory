@@ -18,12 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_lane_fakes import FakeVerifier, fails, lane_scene_config
 from _orch_helpers import make_placeholder_future, pydantic_spec
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, MergeResult
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,

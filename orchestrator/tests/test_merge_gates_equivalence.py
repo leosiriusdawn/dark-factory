@@ -25,6 +25,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -35,7 +36,7 @@ from orchestrator.merge_lane.gates import (
     _finalize_advanced_merge,
     _GenerationChainContext,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 pytestmark = pytest.mark.medium

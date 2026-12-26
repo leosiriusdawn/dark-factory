@@ -42,6 +42,8 @@ from orchestrator.task_runtime import _derive_phase
 from orchestrator.task_write import TaskMetadataWriter
 
 if TYPE_CHECKING:
+    from shared.branch_names import QueuedBranch
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.git_ops import GitOps
     from orchestrator.merge_lane.types import (
@@ -49,7 +51,6 @@ if TYPE_CHECKING:
         MergeOutcome,
         MergeRequest,
         MergeRoute,
-        QueuedBranch,
     )
     from orchestrator.task_priority import TaskPriorityLookup
 

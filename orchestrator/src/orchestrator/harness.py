@@ -50,6 +50,7 @@ from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.api_health import ApiHealthGate
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
+from shared.branch_names import QueuedBranch
 from shared.chain_telemetry import ChainTelemetry
 from shared.cli_invoke import (
     invoke_with_cap_retry,
@@ -285,7 +286,6 @@ from orchestrator.merge_lane.types import (
     LaneTimingBudgets,
     MergeOutcome,
     MergeRoute,
-    QueuedBranch,
     TrainCallbacks,
 )
 from orchestrator.merge_lane.worker import (

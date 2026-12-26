@@ -29,6 +29,7 @@ from _merge_lane_fakes import (
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore
@@ -37,7 +38,6 @@ from orchestrator.merge_lane import (
     MergeLane,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     enqueue_merge_request,
 )
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
