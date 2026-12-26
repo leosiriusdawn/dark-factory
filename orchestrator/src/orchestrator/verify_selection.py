@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -114,7 +115,6 @@ class LegSelection:
     module: str
     disposition: LegDisposition
     files: tuple[SelectedFile, ...] = ()
-    _by_path: Mapping[str, SelectedFile] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         require_invariant(
@@ -123,7 +123,6 @@ class LegSelection:
             module=self.module, disposition=str(self.disposition), files=[file.path for file in self.files],
         )
         _require_unique([file.path for file in self.files], 'a leg lists each file once', module=self.module)
-        object.__setattr__(self, '_by_path', MappingProxyType({file.path: file for file in self.files}))
 
     def owns(self, path: str) -> bool:
         return self.module == '' or path == self.module or path.startswith(f'{self.module}/')
@@ -131,6 +130,10 @@ class LegSelection:
     def listed(self, path: str) -> SelectedFile | None:
         """The file this leg lists at *path*; None when it lists none there."""
         return self._by_path.get(path)
+
+    @cached_property
+    def _by_path(self) -> Mapping[str, SelectedFile]:
+        return MappingProxyType({file.path: file for file in self.files})
 
     def to_dict(self) -> dict[str, Any]:
         return {
