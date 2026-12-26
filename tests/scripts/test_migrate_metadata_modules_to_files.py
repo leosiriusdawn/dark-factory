@@ -869,6 +869,23 @@ def test_a_file_level_files_list_still_drops_cleanly():
     assert (counts.failed, counts.dropped) == (0, 1)
 
 
+def test_a_files_list_with_no_path_entries_declares_nothing():
+    """A list holding no non-blank str declares no files (``shared.declared_files``, C4).
+
+    So the task takes the copy branch and gets its scope from ``modules``,
+    rather than the drop branch re-sending ``[7, '']`` verbatim as if it were
+    a declaration.
+    """
+    client = _CannedProject([_task('f2', modules=['scripts/a.py'], files=[7, ''])])
+
+    counts = _run(client)
+
+    meta = _written(client, 'f2')
+    assert meta['files'] == ['scripts/a.py']
+    assert 'modules' not in meta
+    assert counts.copied == 1
+
+
 # ---------------------------------------------------------------------------
 # Amendment pass: a root that was never read is not a clean root.
 # ---------------------------------------------------------------------------
