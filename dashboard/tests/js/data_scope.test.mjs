@@ -353,7 +353,11 @@ function railServer() {
       },
       [FULL_TASKS_URL]: {
         TASKS_SNAPSHOT: {
-          df: { census: freshWireDatum(census, servedAt), rows, in_progress_live: 0, in_progress_stranded: 0, skew_seconds: 0 },
+          df: {
+            census: freshWireDatum(census, servedAt), rows, in_progress_live: 0, in_progress_stranded: 0, skew_seconds: 0,
+            // The row ships every key of its own, so an empty table is a valid compact wire.
+            ...(rows.value === null ? {} : { row_defaults: {} }),
+          },
         },
         TASKS_OFFLINE: false, TASKS_OFFLINE_PROJECTS: [], TASKS_DEGRADED_PROJECTS: [],
         TASKS_COUNT_UNKNOWN_PROJECTS: [], TASKS_PROJECT_COUNT: 1,
