@@ -123,6 +123,7 @@ def _unit_report(**changes: Any) -> dict[str, Any]:
         'cited_cpu_seconds': 0.75,
         'differing': [],
         'differed': [],
+        'of_no_use_to_begin': False,
     }
     entry.update(changes)
     return entry
@@ -430,6 +431,7 @@ class TestReport:
           'cited_cpu_seconds': None, 'differing': ['cwd']}, 'cites'),
         ({'differing': ['umask']}, 'umask'),
         ({'decision': 'would_replay', 'ended': 'unended', 'cpu_seconds': 1.0}, 'cpu_seconds'),
+        ({'of_no_use_to_begin': True}, 'of_no_use_to_begin'),
     ])
     def test_the_rules_of_the_parts_later_leaves_read_are_enforced(self, changes, named):
         _refused(docs.load_report, _report(units=[_unit_report(**changes)]), named)
@@ -451,6 +453,15 @@ class TestReport:
 
         assert unit.differing == (docs.CommandPart.CWD, docs.CommandPart.ENV)
         assert {part.value for part in docs.CommandPart} == {'argv', 'cwd', 'env', 'processors', 'affinity', 'limits'}
+
+    def test_a_unit_whose_command_differed_under_its_launch_names_its_recording_of_no_use_to_begin(self):
+        differs = _unit_report(decision='run', reason='command_differs', ended='passed', cpu_seconds=1.0,
+                               differing=['env'], differed=['DF_NEW'], of_no_use_to_begin=True)
+        report = docs.load_report(_text(_report(units=[differs])))
+
+        assert docs.load_report(docs.dump_report(report)) == report
+        assert report.of_no_use_to_begin == (docs.Citation(4, 77),)
+        assert docs.load_report(_text(_report())).of_no_use_to_begin == ()
 
     def test_a_unit_reported_twice_is_refused(self):
         _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)
