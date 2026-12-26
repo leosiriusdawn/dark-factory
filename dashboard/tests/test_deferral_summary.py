@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -288,7 +288,7 @@ class TestEscalationHolds:
         lookup = StatusLookup(
             found={'esc-1-1': 'pending', 'esc-1-2': 'dismissed'}, complete=True, as_of=NOW,
         )
-        holds = dict.fromkeys(('esc-1-1', 'esc-1-2', 'esc-1-3'), NOW - timedelta(days=1))
+        holds: dict[str, datetime] = dict.fromkeys(('esc-1-1', 'esc-1-2', 'esc-1-3'), NOW - timedelta(days=1))
 
         states = escalation_states(holds, lookup)
 
@@ -326,7 +326,7 @@ class TestEscalationHolds:
 
     def test_an_incomplete_lookup_never_calls_an_absent_id_missing(self):
         lookup = StatusLookup(found={'esc-1-1': 'resolved'}, complete=False, as_of=NOW)
-        holds = dict.fromkeys(('esc-1-1', 'esc-1-3'), NOW - timedelta(days=1))
+        holds: dict[str, datetime] = dict.fromkeys(('esc-1-1', 'esc-1-3'), NOW - timedelta(days=1))
 
         states = escalation_states(holds, lookup)
 
