@@ -106,7 +106,12 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
-from orchestrator.agent_pytest_runs import ingest_record_dir, open_record_dir
+from orchestrator.agent_pytest_runs import (
+    discard_record_dir,
+    ingest_record_dir,
+    open_record_dir,
+    records_exist,
+)
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext, caller_agent_id
@@ -18144,11 +18149,14 @@ class TaskWorkflow:
             if self._has_markup_outbox():
                 await asyncio.shield(asyncio.to_thread(self._deliver_markup_outboxes))
             if pytest_record_dir is not None:
-                await asyncio.to_thread(
-                    ingest_record_dir, pytest_record_dir, worktree=cwd, task_id=str(self.task_id),
-                    agent_session_id=archived_session_id, agent_role=role.name,
-                    db_path=verify_outcomes_db(self.config.project_root),
-                )
+                if records_exist(pytest_record_dir):
+                    await asyncio.to_thread(
+                        ingest_record_dir, pytest_record_dir, worktree=cwd, task_id=str(self.task_id),
+                        agent_session_id=archived_session_id, agent_role=role.name,
+                        db_path=verify_outcomes_db(self.config.project_root),
+                    )
+                else:
+                    discard_record_dir(pytest_record_dir)
         completed_at = datetime.now(UTC).isoformat()
         if sandbox_modules is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.

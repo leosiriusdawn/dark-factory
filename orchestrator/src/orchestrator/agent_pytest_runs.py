@@ -38,7 +38,7 @@ from orchestrator.verify_outcome_store import (
     record_worktree_session,
 )
 
-__all__ = ['ingest_record_dir', 'open_record_dir']
+__all__ = ['discard_record_dir', 'ingest_record_dir', 'open_record_dir', 'records_exist']
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,19 @@ def open_record_dir(worktree: Path) -> Path | None:
         logger.warning('agent_pytest_runs: cannot create record dir %s', record_dir, exc_info=True)
         return None
     return record_dir
+
+
+def records_exist(record_dir: Path) -> bool:
+    """Whether *record_dir* holds any ``*.jsonl``, write errors included; a missing dir holds none."""
+    try:
+        return any(record_dir.glob('*.jsonl'))
+    except OSError:
+        return False
+
+
+def discard_record_dir(record_dir: Path) -> None:
+    """Remove *record_dir* and everything in it, if it is there. Never raises."""
+    shutil.rmtree(record_dir, ignore_errors=True)
 
 
 def ingest_record_dir(
