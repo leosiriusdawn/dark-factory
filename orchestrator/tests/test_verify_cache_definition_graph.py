@@ -26,7 +26,9 @@ from orchestrator.verify_cache.definition_graph import (
     closure,
     closure_base,
     extend,
+    files_loaded_by,
     import_reach,
+    runtime_imports,
 )
 from orchestrator.verify_cache.graph_parts import PART_RETENTION, PartCache, PartStore
 from orchestrator.verify_cache.source_model import (
@@ -901,6 +903,29 @@ class TestImportReach:
 
     def test_an_import_under_a_declared_root_resolves_as_module_file_does(self, tmp_path: Path) -> None:
         assert _reach(tmp_path, 'rooted.py') == {'rooted.py', 'src/lib/__init__.py', 'src/lib/mod.py'}
+
+
+class TestFilesLoadedBy:
+    """The public half of import resolution: the files a given list of imports in one file loads."""
+
+    @pytest.mark.parametrize('root', ['dotted.py', 'from_sub.py', 'from_name.py', 'p/rel.py', 'star.py', 'rooted.py'])
+    def test_top_level_imports_load_what_import_reach_follows(self, tmp_path: Path, root: str) -> None:
+        graph = _build(MemoryTree(_REACH_FILES), _store(tmp_path))
+
+        loaded = frozenset(files_loaded_by(graph, root, runtime_imports(graph.files[root].model)))
+
+        assert loaded == import_reach(graph, [root]) - {root}
+
+    def test_a_function_local_binding_loads_what_the_same_top_level_import_would(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_REACH_FILES), _store(tmp_path))
+        local = [binding for binding, _rest in graph.files['local.py'].model.functions['f'].local_imports]
+
+        assert frozenset(files_loaded_by(graph, 'local.py', local)) == {'a/__init__.py', 'a/b/__init__.py', 'a/b/c.py'}
+
+    def test_an_import_outside_the_tree_loads_nothing(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_REACH_FILES), _store(tmp_path))
+
+        assert tuple(files_loaded_by(graph, 'outside.py', runtime_imports(graph.files['outside.py'].model))) == ()
 
 
 def _union(*starts: StartSet) -> StartSet:

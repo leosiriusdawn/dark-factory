@@ -95,6 +95,7 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
+from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
@@ -6935,6 +6936,9 @@ class OrchestratorConfig(BaseSettings):
     # An absent stanza is OFF for both roles.
     verify_cache: VerifyCacheConfig = Field(default_factory=VerifyCacheConfig)
 
+    # The task-role test selector (task 8396, docs/task-role-pytest-floor.md). Off by default.
+    task_test_selector: TaskTestSelectorConfig = Field(default_factory=TaskTestSelectorConfig)
+
     # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
     merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
 
@@ -8496,6 +8500,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Verify-result cache (task 5652): read per verify decision, so green tier;
     # each role's mode is its own leaf, so a task-only edit applies alone.
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
+    # The task-role test selector (task 8396): read per verify and per background tick, so green tier.
+    _submodel_leaf_paths('task_test_selector', TaskTestSelectorConfig),
     # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
     _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
     # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).

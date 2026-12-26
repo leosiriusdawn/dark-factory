@@ -1783,6 +1783,26 @@ verify_cache:
   remote_task_mode: log
   remote_merge_mode: log
 
+# Task-role test selector (task 8396; docs/task-role-pytest-floor.md, "The task selector").
+# Log first, per Leo 2026-11-04: every task verify records what the selector would have
+# run and still runs the floor. Turning it `on` is task 8397's human gate; the code
+# default is off. The other knobs keep their code defaults. A blanket trigger runs
+# whole legs whenever the diff touches a matching path: every leg (scope all), or only
+# the leg owning the path (scope owner).
+task_test_selector:
+  mode: log
+  blanket_triggers:
+    - {glob: 'uv.lock', scope: all}
+    - {glob: '*/uv.lock', scope: owner}
+    - {glob: 'package.json', scope: all}
+    - {glob: 'package-lock.json', scope: all}
+    - {glob: '*/package*.json', scope: owner}
+    - {glob: 'df_pytest_isolation.py', scope: all}
+    - {glob: '*defaults.yaml', scope: owner}
+    - {glob: 'dark-factory-orchestrator.yaml', scope: all}
+    - {glob: '*/orchestrator.yaml', scope: owner}
+    - {glob: '*prompts/*', scope: owner}
+
 # ── Lever C (multi-host post-merge verify): remote verify host, prefer_remote ──
 # ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). A remote
 # verify host joins this project's merge-verify pool. The host is declared in the private

@@ -8662,6 +8662,56 @@ replayed`.
 
 ---
 
+## 11b. Task-role test selector
+
+The task-role test selector (task 8396) decides each registered module's task
+verify test leg from failure history, import reachability and blanket triggers.
+`task_test_selector` in `dark-factory-orchestrator.yaml`
+(`orchestrator/src/orchestrator/task_selector_config.py::TaskTestSelectorConfig`)
+holds its mode and knobs; every leaf is green-tier, so
+`mcp__escalation__reload_config` applies an edit. This project runs it in
+`log`: each task verify records the would-be selection and still runs the
+floor. Turning it `on` is task 8397's human gate. The design is in
+`docs/task-role-pytest-floor.md` §"The task selector"; this is the operator
+surface only.
+
+**Reading the demotion.** While the mode is `on`, the hourly
+`task-selector-governor` service can demote the selector to `log`. It does so
+when det escapes, merge-side recall or registry drift breaches its
+`task_test_selector.governor` threshold for its streak of all-`on` weeks. The
+demotion is the active row of the `task_selector_demotion` table in the
+project's runs.db. That row records when, which condition (`escapes`,
+`recall` or `drift`) and its per-week values and threshold. The governor logs it
+as a WARNING naming the verdict. Read it read-only:
+
+```bash
+sqlite3 -readonly data/orchestrator/runs.db \
+  "SELECT demoted_at, reason, metrics_json FROM task_selector_demotion WHERE cleared_at IS NULL"
+```
+
+While it is active, a configured `on` runs as `log`; a reload does not clear
+it, because it lives in runs.db, not in config.
+
+**Resuming.** Once the misses are understood, run
+`uv run --project orchestrator orchestrator task-selector resume --project-root <root>`.
+It reads `task_test_selector.governor.resume_after_days` from
+`<root>/dark-factory-orchestrator.yaml` (or `--config`), and refuses, exiting
+non-zero and naming the earliest resume time, until the demotion is that old.
+
+**Rebuilding the index by hand.** The `task-selector-index` service rebuilds
+the reverse-import index when main moves, attempting at most once per
+`index_refresh_secs`; a failed attempt also waits that long, so a build that
+keeps failing logs one WARNING per interval. To build one now, run
+`uv run --project orchestrator orchestrator task-selector index --project-root <root> --commit main`.
+It runs niced. Its output names the stored file and the counts, and the newest
+three indexes are kept. Without a readable index no would-be leg narrows: each
+records `graph_unavailable`, or an earlier reason, in `full_reasons`.
+
+**Switching it off.** Set `task_test_selector.mode: off` and reload: task
+verifies record the floor selector again and both services go idle.
+
+---
+
 ## 12. Nightly maintenance timers
 
 Recurring maintenance runs as systemd **user** timers, not as orchestrator

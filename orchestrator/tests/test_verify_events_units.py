@@ -50,7 +50,6 @@ from orchestrator.verify_runner import (
     result_to_dict,
 )
 from orchestrator.verify_selection import (
-    FLOOR_SELECTOR,
     FileSelection,
     SelectionReason,
     TaskSelectionRecord,
@@ -882,7 +881,7 @@ class TestWorkflowVerifySelection:
 
         data = _row(result, site)
 
-        expected = task_selection_record(result.plan, result.units, FLOOR_SELECTOR)
+        expected = task_selection_record(result.plan, result.units)
         assert expected is not None
         assert data['selection'] == expected.to_dict()
 

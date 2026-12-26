@@ -107,7 +107,7 @@ _BUILD_WORKFLOW_PARAMS = (
     'initial_plan_origin', 'steward_factory', 'merge_queue', 'merge_worker',
     'merge_inflight_registry',
     'event_store', 'cost_store', 'cancel_event', 'resume_session_id', 'run_id',
-    'resume_outcome_sink', 'task_verify', 'task_priority', 'verify_cache',
+    'resume_outcome_sink', 'task_verify', 'task_priority', 'verify_cache', 'task_selector',
     'stack_target', 'shadow_coordinator', 'queued_work_launch', 'api_health',
     'agent_cgroups',
 )

@@ -60,6 +60,7 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.task_priority import UNKNOWN_PRIORITY, TaskPriority
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.task_verify_dispatch import (
     CrossCheck,
     DispatchDecision,
@@ -100,6 +101,7 @@ from orchestrator.verify_runner import (
     VerifyCancelledByDispatcher,
     result_to_json,
 )
+from orchestrator.verify_selection import SelectorMode
 from orchestrator.verify_spec_shared import VerifyCommand
 
 pytestmark = pytest.mark.medium
@@ -468,8 +470,9 @@ _NOT_HANDED = object()
 class _LocalRun:
     """A recording stand-in for run_scoped_verification; *body*, when set, is
     awaited with the call's admission plan before the verdict. Each call's
-    ``verify_cache``, ``admission_plan`` and ``dispatch_reason`` are kept apart
-    in *caches*, *plans* and *reasons*, so *calls* compares as before."""
+    ``verify_cache``, ``admission_plan``, ``dispatch_reason`` and ``task_selector``
+    are kept apart in *caches*, *plans*, *reasons* and *selectors*, so *calls*
+    compares as before."""
 
     def __init__(self, observe: Callable[[], object]) -> None:
         self.result = _result(True, summary='local verdict')
@@ -480,11 +483,13 @@ class _LocalRun:
         self.caches: list[CacheAccess | None] = []
         self.plans: list[AdmissionPlan | None] = []
         self.reasons: list[object] = []
+        self.selectors: list[TaskSelectorInput | None] = []
         self.observed: list[object] = []
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.caches.append(kwargs.pop('verify_cache', None))
         self.reasons.append(kwargs.pop('dispatch_reason', _NOT_HANDED))
+        self.selectors.append(kwargs.pop('task_selector', None))
         plan = kwargs.pop('admission_plan', None)
         self.plans.append(plan)
         self.calls.append((args, kwargs))
@@ -564,6 +569,18 @@ class _Harness:
         return sidecars[0]
 
 
+class _SelectorSource:
+    """A TaskSelectorSource stand-in answering *answer*; each ``input_for`` call is kept in *asked*."""
+
+    def __init__(self, answer: TaskSelectorInput | None) -> None:
+        self.answer = answer
+        self.asked: list[tuple[OrchestratorConfig, list[str]]] = []
+
+    async def input_for(self, config: OrchestratorConfig, task_files: list[str]) -> TaskSelectorInput | None:
+        self.asked.append((config, list(task_files)))
+        return self.answer
+
+
 def _harness(
     tmp_path: Path,
     policy: TaskVerifyPolicy,
@@ -577,6 +594,7 @@ def _harness(
     verify_cache: CacheAccess | None = None,
     extra_seed: tuple[tuple[str, str], ...] = (),
     lane_alarm: DegradedLaneAlarm | None = None,
+    task_selector: _SelectorSource | None = None,
 ) -> _Harness:
     repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(*_SEED.files, *extra_seed), message=_SEED.message))
     base = _git(repo, 'rev-parse', 'HEAD')
@@ -622,7 +640,7 @@ def _harness(
     harness.dispatcher = task_verify_dispatch.TaskVerifyDispatcher(
         pool, GitOps(GitConfig(main_branch='main'), repo),
         policy_of=lambda _config: harness.policy, run_local=harness.local,
-        verify_cache=verify_cache, priority_wiring=wiring, lane_alarm=lane_alarm,
+        verify_cache=verify_cache, priority_wiring=wiring, lane_alarm=lane_alarm, task_selector=task_selector,
     )
     return harness
 
@@ -742,6 +760,113 @@ class TestTheRemoteArmShipsAViewOfTheTaskCache:
 
         assert h.only_sidecar()['reason'] == 'remote'
         assert _sent_spec(h.transport).verify_cache is None
+
+
+# ---------------------------------------------------------------------------
+# Task 8396: one selector input per call, carried by every leg the call runs
+# ---------------------------------------------------------------------------
+
+
+_SELECTOR_INPUT = TaskSelectorInput(
+    mode=SelectorMode.LOG, graph_sha='g' * 40, registry_sha='r' * 64, wf_days=28, new_files=frozenset(),
+    hot=frozenset(), fresh_modules=frozenset({'orchestrator'}), reachable=frozenset(), blanket={},
+)
+
+
+@pytest.mark.asyncio
+class TestEveryLegPlansWithOneSelectorInput:
+    async def test_the_local_policy_asks_the_source_once_and_hands_its_run_the_input(self, tmp_path: Path) -> None:
+        source = _SelectorSource(_SELECTOR_INPUT)
+        h = _harness(tmp_path, TaskVerifyPolicy(), task_selector=source)
+
+        await h.call()
+
+        assert source.asked == [(h.config, [_A_PY])]
+        assert h.local.selectors == [_SELECTOR_INPUT]
+
+    @pytest.mark.parametrize(('policy', 'remotes', 'quarantined', 'dirty', 'reason'), [
+        pytest.param(TaskVerifyPolicy(host_policy='remote_all'), (), False, False, 'no_host', id='no-host'),
+        pytest.param(
+            TaskVerifyPolicy(host_policy='remote_modules', remote_modules=('fused_memory',)),
+            ('laptop',), False, False, 'not_eligible', id='not-eligible',
+        ),
+        pytest.param(_ORCH_ONLY, ('laptop',), False, True, 'dirty_tree', id='dirty-tree'),
+        pytest.param(_ORCH_ONLY, ('laptop',), True, False, 'local_granted_first', id='race-won-locally'),
+    ])
+    async def test_a_local_run_in_place_of_a_remote_hands_its_run_the_input(
+        self, tmp_path: Path, policy: TaskVerifyPolicy, remotes: tuple[str, ...], quarantined: bool, dirty: bool,
+        reason: str,
+    ) -> None:
+        source = _SelectorSource(_SELECTOR_INPUT)
+        h = _harness(tmp_path, policy, remotes=remotes, task_selector=source)
+        if quarantined:
+            h.quarantine.add('laptop')
+        if dirty:
+            (h.repo / 'scratch.txt').write_text('untracked\n')
+
+        await h.call()
+
+        assert h.only_sidecar()['reason'] == reason
+        assert len(source.asked) == 1
+        assert h.local.selectors == [_SELECTOR_INPUT]
+
+    async def test_a_remote_verdict_ships_the_input_on_its_spec(self, tmp_path: Path) -> None:
+        source = _SelectorSource(_SELECTOR_INPUT)
+        h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(_result(True))), task_selector=source)
+
+        await h.call()
+
+        assert h.only_sidecar()['reason'] == 'remote'
+        assert h.local.calls == []
+        assert len(source.asked) == 1
+        assert _sent_spec(h.transport).task_selector == _SELECTOR_INPUT
+
+    @pytest.mark.parametrize(('parity', 'remote', 'reason'), [
+        pytest.param({'cross_check_every_n': 1}, _result(True), 'cross_check', id='cross-check'),
+        pytest.param(
+            {'red_confirms_locally': True}, _result(False, category='test_failure'), 'red_confirm',
+            id='red-confirm',
+        ),
+    ])
+    async def test_a_parity_rerun_carries_the_input_the_remote_spec_shipped(
+        self, tmp_path: Path, parity: dict[str, Any], remote: VerifyResult, reason: str,
+    ) -> None:
+        source = _SelectorSource(_SELECTOR_INPUT)
+        h = _harness(
+            tmp_path, dataclasses.replace(_ORCH_ONLY, **parity), transport=_Transport(verify=_answers(remote)),
+            task_selector=source,
+        )
+
+        await h.call()
+
+        assert h.only_sidecar()['reason'] == reason
+        assert len(source.asked) == 1
+        assert _sent_spec(h.transport).task_selector == _SELECTOR_INPUT
+        assert h.local.selectors == [_SELECTOR_INPUT]
+
+    @pytest.mark.parametrize('policy', [
+        pytest.param(TaskVerifyPolicy(), id='local'),
+        pytest.param(dataclasses.replace(_ORCH_ONLY, cross_check_every_n=1), id='remote-then-parity'),
+    ])
+    async def test_a_dispatcher_with_no_source_plans_every_leg_with_none(
+        self, tmp_path: Path, policy: TaskVerifyPolicy,
+    ) -> None:
+        h = _harness(tmp_path, policy, transport=_Transport(verify=_answers(_result(True))))
+
+        await h.call()
+
+        assert h.local.selectors == [None]
+        if policy.host_policy != 'local':
+            assert _sent_spec(h.transport).task_selector is None
+
+    async def test_a_call_with_no_task_files_asks_no_source(self, tmp_path: Path) -> None:
+        source = _SelectorSource(_SELECTOR_INPUT)
+        h = _harness(tmp_path, TaskVerifyPolicy(), task_selector=source)
+
+        await h.call(task_files=None)
+
+        assert source.asked == []
+        assert h.local.selectors == [None]
 
 
 # ---------------------------------------------------------------------------

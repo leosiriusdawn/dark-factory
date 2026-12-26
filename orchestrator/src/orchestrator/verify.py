@@ -66,6 +66,7 @@ from shared.git_async import run_git
 from shared.proc_group import terminate_process_group
 from shared.project_layout import verify_outcomes_db
 from shared.psi import cpu_some10_or_none, read_psi_sample
+from shared.pytest_collection import is_collectable_test_file
 from shared.python_env import without_python_env_selection
 from shared.secret_env import without_secret_env
 from shared.task_metadata import RetryLedger
@@ -162,6 +163,7 @@ from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.tree_removal import remove_tree
 from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
@@ -262,7 +264,7 @@ from orchestrator.verify_scope_systemd import (
     ScopeLiveness,
     classify_is_active,
 )
-from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
+from orchestrator.verify_selection import TaskSelectionRecord
 from orchestrator.verify_worker_pin import pin_ini_literal_worker_count
 from orchestrator.xdist_mode import resolve_xdist_mode
 
@@ -477,7 +479,8 @@ def _cargo_scope_str(cmd: str | None, crates: list[str]) -> str | None:
 # fix (or a future D-invariant) here is automatically visible in both.
 #
 # _is_conftest / _is_collectable_test_file / _is_test_file are direct
-# identity re-exports — step-3/4 (TestDerivedPredicates) already proved them
+# identity aliases (_is_collectable_test_file of shared.pytest_collection's,
+# which verify_plan also classifies with; the other two of verify_plan's) — step-3/4 (TestDerivedPredicates) already proved them
 # behaviorally equivalent to the predicates they replace, across a path
 # table covering conftest at various depths, test_*/*_test files, data
 # modules under tests/, and plain source — all of that table is ``.py``
@@ -489,7 +492,7 @@ def _cargo_scope_str(cmd: str | None, crates: list[str]) -> str | None:
 # would say True. See verify_plan._is_test_file's docstring for the full
 # narrowed contract.
 _is_conftest = verify_plan._is_conftest
-_is_collectable_test_file = verify_plan.is_collectable_test_file
+_is_collectable_test_file = is_collectable_test_file
 _is_test_file = verify_plan._is_test_file
 
 
@@ -6225,7 +6228,7 @@ class VerifyResult:
     @property
     def task_selection(self) -> TaskSelectionRecord | None:
         """What this verdict's plan selected per test file (verify_plan.py::task_selection_record)."""
-        return verify_plan.task_selection_record(self.plan, self.units, FLOOR_SELECTOR)
+        return verify_plan.task_selection_record(self.plan, self.units)
 
     @property
     def slot_wait_secs(self) -> float | None:
@@ -11214,6 +11217,7 @@ async def run_scoped_verification(
     only_units: frozenset[str] | None = None,
     chain_task_ids: tuple[str, ...] | None = None,
     dispatch_reason: str | None = None,
+    task_selector: TaskSelectorInput | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
@@ -11239,6 +11243,10 @@ async def run_scoped_verification(
     plan executes, each scoped as that plan scopes it. A named leg the plan does not
     execute does not run, and when none does, nothing runs and the verify passes
     with no unit (task 12046).
+
+    *task_selector* (role ``'task'`` only) is the task selector's input, which
+    the file-scoped module branch's plan records as its would-be selection
+    (verify_plan.py::derive_verify_plan); other branches and roles ignore it.
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -11330,6 +11338,7 @@ async def run_scoped_verification(
         only_modules=only_modules,
         only_units=only_units,
         outcome_run=outcome_run,
+        task_selector=task_selector if role == 'task' else None,
     )
     result = await _recorded_verify(config, event_store, admission_plan, scoped_verify, task_id=task_id)
     return replace(result, run_key=None if outcome_run is None else outcome_run.run_key)
@@ -11409,6 +11418,7 @@ async def _run_scoped_verification_body(
     only_units: frozenset[str] | None = None,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
     archive_subdir: str | None = None,
+    task_selector: TaskSelectorInput | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -11663,6 +11673,7 @@ async def _run_scoped_verification_body(
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_py_under=worktree_py_lister(worktree),
                     screen=screen,
+                    task_selector=task_selector,
                 )
                 scoped = _executed_module_configs_from_plan(module_configs, plan)
                 scoped_prefixes = {mc.prefix for mc in scoped}

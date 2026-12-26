@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.event_store import EventStore
     from orchestrator.git_ops import GitOps
+    from orchestrator.task_selector import TaskSelectorInput
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,27 @@ class LocalVerifyPort(TaskVerifyPort, Protocol):
         admission_plan: AdmissionPlan | None = None,
         verify_cache: CacheAccess | None = None,
         dispatch_reason: str | None = None,
+        task_selector: TaskSelectorInput | None = None,
     ) -> VerifyResult: ...
+
+
+class TaskSelectorSourcePort(Protocol):
+    """Where the dispatcher reads one call's task selector input (task_selector_source.py::TaskSelectorSource)."""
+
+    async def input_for(self, config: OrchestratorConfig, task_files: list[str]) -> TaskSelectorInput | None: ...
+
+
+async def selector_input_for(
+    source: TaskSelectorSourcePort | None, config: OrchestratorConfig, task_files: list[str] | None,
+) -> TaskSelectorInput | None:
+    """*source*'s input for a task verify of *task_files*.
+
+    None without a source, or when the verify derives its own files (no
+    *task_files*), which leaves no file list to read reach from.
+    """
+    if source is None or task_files is None:
+        return None
+    return await source.input_for(config, task_files)
 
 
 HostPolicy = VerifyTaskHostPolicy
@@ -319,6 +340,7 @@ class _VerifyCall:
     role: Literal['task']
     event_store: EventStore | None
     verify_cache: CacheAccess | None
+    task_selector: TaskSelectorInput | None
 
     async def run(
         self, port: LocalVerifyPort, *,
@@ -338,10 +360,12 @@ class _VerifyCall:
         self, port: LocalVerifyPort, admission_plan: AdmissionPlan, verify_cache: CacheAccess | None,
         dispatch_reason: DispatchReason | None,
     ) -> VerifyResult:
-        """Hand *port* *dispatch_reason* only when given; the ``local`` policy passes none."""
+        """Hand *port* *dispatch_reason* only when given (the ``local`` policy passes none), and likewise the selector input."""
         reason: dict[str, Any] = {}
         if dispatch_reason is not None:
             reason['dispatch_reason'] = dispatch_reason
+        if self.task_selector is not None:
+            reason['task_selector'] = self.task_selector
         result = await port(
             self.worktree, self.config, self.module_configs,
             task_files=self.task_files,
@@ -564,7 +588,9 @@ class TaskVerifyDispatcher(DispatchRecords):
     lane wanted and not obtained as a cold-build fallback (``cold_fallback.py``).
     With none given, the alarm's reporter is unbound and only logs.  Every
     verdict's build_cache facts, local or remote, go to the process observer
-    (``build_cache_observer.py``).
+    (``build_cache_observer.py``).  A *task_selector* source is asked once per
+    call that names its task files, and every leg the call runs, local or
+    remote, plans with that one input.
     """
 
     def __init__(
@@ -577,6 +603,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         verify_cache: CacheAccess | None = None,
         priority_wiring: AdmissionPriorityWiring | None = None,
         lane_alarm: DegradedLaneAlarm | None = None,
+        task_selector: TaskSelectorSourcePort | None = None,
     ) -> None:
         self._pool = pool
         self._git_ops = git_ops
@@ -584,6 +611,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         self._run_local = run_local
         self._verify_cache = verify_cache
         self._priority_wiring = priority_wiring
+        self._task_selector = task_selector
         self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm(
             reporter_or_log_only(None, project_root=git_ops.project_root),
         )
@@ -608,6 +636,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         call = _VerifyCall(
             worktree, config, module_configs, task_files, attempt_id, task_id,
             archive_root, force_workspace, role, event_store, self._verify_cache,
+            await selector_input_for(self._task_selector, config, task_files),
         )
         policy = self._policy_of(config)
         if policy.host_policy == 'local':
@@ -788,7 +817,7 @@ class TaskVerifyDispatcher(DispatchRecords):
             spec = build_task_verify_spec(
                 call.config, scope.module_configs, scope.task_files,
                 force_workspace=False, attempt_id=call.attempt_id,
-                task_id=call.task_id, tip_sha=scope.tip_sha,
+                task_id=call.task_id, tip_sha=scope.tip_sha, task_selector=call.task_selector,
             )
             remote = verifying = asyncio.ensure_future(runner.run_task_verify(
                 spec, task_id=call.task_id, archive_root=call.archive_root,

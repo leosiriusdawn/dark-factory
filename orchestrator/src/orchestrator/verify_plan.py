@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, StrEnum
 from typing import Any, Literal
 
+from shared.pytest_collection import is_collectable_test_file, is_conftest_file
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -32,6 +33,13 @@ from orchestrator.pytest_markers import (
     lookup_pytest_config,
 )
 from orchestrator.screen_manifest import ManifestCheck, parse_screen_manifest_text
+from orchestrator.task_selector import (
+    LegFacts,
+    TaskSelectorInput,
+    full_run_cause,
+    select_leg,
+    selector_context,
+)
 from orchestrator.verify_artifact_consumers import (
     BEHAVIOURAL_ARTIFACTS,
     ConsumerDemand,
@@ -59,12 +67,15 @@ from orchestrator.verify_fallback_floor import (
     has_configured_suite,
 )
 from orchestrator.verify_selection import (
+    FLOOR_SELECTOR,
     LegDisposition,
     LegSelection,
     SelectedFile,
     SelectionReason,
     SelectorContext,
+    SelectorMode,
     TaskSelectionRecord,
+    WouldFullReason,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,12 +145,10 @@ def classify_file(path: str, content: str | None) -> FileKind:
     if not path.endswith('.py'):
         return FileKind.INERT
 
-    name = path.rsplit('/', 1)[-1]
-
-    if name == 'conftest.py':
+    if is_conftest_file(path):
         return FileKind.CONFTEST
 
-    if name.startswith('test_') or name.endswith('_test.py'):
+    if is_collectable_test_file(path):
         return FileKind.COLLECTABLE_TEST
 
     if '/tests/' in path or path.startswith('tests/'):
@@ -154,17 +163,6 @@ def classify_file(path: str, content: str | None) -> FileKind:
 def _is_conftest(path: str) -> bool:
     """Return True when *path* is a ``conftest.py`` file."""
     return classify_file(path, None) is FileKind.CONFTEST
-
-
-def is_collectable_test_file(path: str) -> bool:
-    """Return True for files pytest will actually collect when passed as a target.
-
-    NARROW predicate: ``COLLECTABLE_TEST`` only. A data module under ``tests/``
-    (e.g. ``shared/tests/silent_fallthrough_allowlist.py``) is test-tree
-    membership (``_is_test_file``) but not this — passing it to pytest
-    produces rc=5 ("no tests ran").
-    """
-    return classify_file(path, None) is FileKind.COLLECTABLE_TEST
 
 
 def _is_test_file(path: str) -> bool:
@@ -421,22 +419,44 @@ class VerifyPlan:
     runs: tuple[PlannedRun, ...]
     needs_pipeline_guard_check: bool = False
     screen_notes: tuple[ScreenNote, ...] = ()
+    selector: SelectorContext | None = None
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — attached to ``VerifyResult.plan``."""
-        return {
+        record = {
             'runs': [run.to_dict() for run in self.runs],
             'needs_pipeline_guard_check': self.needs_pipeline_guard_check,
             'screen_notes': [{'check': note.check, 'message': note.message} for note in self.screen_notes],
         }
+        if self.selector is not None:
+            record['selector'] = self.selector.to_dict()
+        return record
 
     def restricted_to(self, modules: frozenset[str]) -> VerifyPlan:
-        """This plan with only the runs of *modules*, each unchanged."""
-        return replace(self, runs=tuple(run for run in self.runs if run.module_prefix in modules))
+        """This plan with only the runs of *modules*, each unchanged, and only their would-be legs."""
+        return replace(
+            self,
+            runs=tuple(run for run in self.runs if run.module_prefix in modules),
+            selector=_selector_restricted(self.selector, lambda module: module in modules),
+        )
 
     def restricted_to_units(self, units: frozenset[str]) -> VerifyPlan:
-        """This plan with only the runs of the module legs *units* names, each unchanged."""
-        return replace(self, runs=tuple(run for run in self.runs if _run_unit(run) in units))
+        """This plan with only the runs of the module legs *units* names, each unchanged, and only their would-be legs."""
+        return replace(
+            self,
+            runs=tuple(run for run in self.runs if _run_unit(run) in units),
+            selector=_selector_restricted(self.selector, lambda module: module_leg_name(module, Leg.TEST) in units),
+        )
+
+
+def _selector_restricted(selector: SelectorContext | None, keeps: Callable[[str], bool]) -> SelectorContext | None:
+    if selector is None or selector.would_select is None:
+        return selector
+    return replace(
+        selector,
+        would_select=tuple(leg for leg in selector.would_select if keeps(leg.module)),
+        full_reasons={module: reason for module, reason in selector.full_reasons.items() if keeps(module)},
+    )
 
 
 def _log_dropped_chain_clauses(raw: str, keyword: str, retained: str) -> None:
@@ -2248,6 +2268,7 @@ def derive_verify_plan(
     fallback_test_floor: bool = True,
     screen: TaskScreen | None = None,
     selection: LeftOut | None = None,
+    task_selector: TaskSelectorInput | None = None,
 ) -> VerifyPlan:
     """Derive the declarative VerifyPlan for one verify attempt (PRD task γ).
 
@@ -2340,7 +2361,44 @@ def derive_verify_plan(
     With a *selection*, the full-breadth merge plan's pytest runs become
     SCHEDULED, leaving out the selection's files with ``--ignore``; it
     reshapes nothing else.
+
+    With a *task_selector* at role='task', the plan records the task
+    selector's would-be selection as ``selector`` (:func:`_with_task_selector`);
+    only an ``on`` selector changes a run. Other roles ignore it. A ``log``
+    selector that fails is logged and leaves the floor plan, recorded with no
+    selector; an ``on`` one raises.
     """
+    plan = _floor_plan(
+        existing_files, module_configs, config, worktree_reader, role,
+        list_py_under=list_py_under, fallback_test_floor=fallback_test_floor, screen=screen, selection=selection,
+    )
+    if role != 'task' or task_selector is None:
+        return plan
+    if task_selector.mode is SelectorMode.ON:
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+    try:
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+    except Exception:
+        logger.warning(
+            'task selector (%s): no would-be selection for this verify; it runs and records its floor',
+            task_selector.mode, exc_info=True,
+        )
+        return plan
+
+
+def _floor_plan(
+    existing_files: list[str],
+    module_configs: list[ModuleConfig],
+    config: OrchestratorConfig | None,
+    worktree_reader: Callable[[str], str | None],
+    role: Literal['merge', 'task'],
+    *,
+    list_py_under: Callable[[str], list[str]] | None,
+    fallback_test_floor: bool,
+    screen: TaskScreen | None,
+    selection: LeftOut | None,
+) -> VerifyPlan:
+    """:func:`derive_verify_plan`'s plan before any task selector: the floor every task verify runs without one."""
     present = {mc.prefix for mc in module_configs}
     if not (module_configs and _task_screen_applies(existing_files, module_configs, config, role)):
         screen = NO_SCREEN
@@ -2396,6 +2454,94 @@ def derive_verify_plan(
         existing_files, config, worktree_reader, role=role,
         fallback_test_floor=fallback_test_floor,
     )))
+
+
+def _with_task_selector(
+    plan: VerifyPlan,
+    module_configs: Sequence[ModuleConfig],
+    selector_input: TaskSelectorInput,
+    worktree_reader: Callable[[str], str | None],
+    list_py_under: Callable[[str], list[str]] | None,
+) -> VerifyPlan:
+    """*plan* with the selector's decision for every registered test leg it runs, each run rewritten when ON.
+
+    A leg's floor is its run's selected files, and it runs whole in the plan
+    when its run is FULL_SUITE (docs/task-role-pytest-floor.md).
+    """
+    modules = {mc.prefix: mc for mc in module_configs}
+    decisions: list[tuple[LegSelection, WouldFullReason | None]] = []
+    runs: list[PlannedRun] = []
+    for run in plan.runs:
+        mc = modules.get(run.module_prefix)
+        if mc is None or not mc.test_command or not _runs_a_test_leg(run):
+            runs.append(run)
+            continue
+        decision = select_leg(selector_input, _leg_facts(run, mc, worktree_reader, list_py_under))
+        decisions.append(decision)
+        on = selector_input.mode is SelectorMode.ON
+        runs.append(_run_as_selected(run, mc.test_command, decision, selector_input, worktree_reader) if on else run)
+    return replace(plan, runs=tuple(runs), selector=selector_context(selector_input, decisions))
+
+
+def _leg_facts(
+    run: PlannedRun,
+    mc: ModuleConfig,
+    worktree_reader: Callable[[str], str | None],
+    list_py_under: Callable[[str], list[str]] | None,
+) -> LegFacts:
+    """What the selector needs of *run*'s leg; the roots are listed once, and not at all for a leg run whole."""
+    roots = _collection_roots(mc)
+    module = _leg_module(run.module_prefix)
+    if run.scope_kind is ScopeKind.FULL_SUITE:
+        return LegFacts(module=module, roots=roots, floor=(), plan_full=True, guard_family=())
+    listed = None if list_py_under is None else {root: list_py_under(root) for root in roots}
+    return LegFacts(
+        module=module,
+        roots=roots,
+        floor=_selected_files(run.to_dict()),
+        plan_full=False,
+        guard_family=whole_tree_guard_family(roots, None if listed is None else listed.__getitem__, worktree_reader),
+        collectable=None if listed is None else frozenset(
+            path for paths in listed.values() for path in paths if is_collectable_test_file(path)
+        ),
+    )
+
+
+def _runs_a_test_leg(run: PlannedRun) -> bool:
+    return planned_run_leg(run) is Leg.TEST and run.cmd is not None and run.scope_kind in _RAN_SCOPES
+
+
+def _run_as_selected(
+    run: PlannedRun,
+    test_command: str,
+    decision: tuple[LegSelection, WouldFullReason | None],
+    selector_input: TaskSelectorInput,
+    worktree_reader: Callable[[str], str | None],
+) -> PlannedRun:
+    """*run* rewritten to the selector's *decision*; a run the plan already runs whole is kept."""
+    leg, full_reason = decision
+    if run.scope_kind is ScopeKind.FULL_SUITE:
+        return run
+    if full_reason is not None:
+        cause = full_run_cause(selector_input, leg.module, full_reason)
+        return _selector_full_suite_run(run, test_command, f'the task selector runs it whole: {cause}')
+    targets, kept_by = _targets_of(leg.files)
+    deselecting = deselecting_expression_for_command(test_command, targets, worktree_reader)
+    if deselecting is not None:
+        return _selector_full_suite_run(
+            run, test_command, f'not narrowed: the selection is entirely deselected by -m {deselecting!r}',
+        )
+    rewrite = PytestSlotRewrite(
+        f'pytest: task selector runs {len(leg.files)} test file(s), the plan\'s floor first; '
+        'the full suite runs at the merge gate',
+        targets, kept_by,
+    )
+    return replace(rewrite.applied_to(run), cmd=scope_prefix_to_keyword(test_command, 'pytest', list(targets)))
+
+
+def _selector_full_suite_run(run: PlannedRun, test_command: str, why: str) -> PlannedRun:
+    rewrite = PytestSlotRewrite(f'pytest: owning-module full suite (task role) — {why}')
+    return replace(rewrite.applied_to(run), cmd=parse_config_command(test_command))
 
 
 def executed_module_prefixes(plan: VerifyPlan) -> frozenset[str]:
@@ -2472,14 +2618,15 @@ def full_suite_type_check_modules(plan: Mapping[str, Any] | None) -> frozenset[s
 def task_selection_record(
     plan: Mapping[str, Any] | None,
     units: Sequence[VerifyUnit] | None,
-    selector: SelectorContext,
 ) -> TaskSelectionRecord | None:
     """What the verify that ran *plan* selected per test file, read from
     :meth:`VerifyPlan.to_dict`'s shape (``VerifyResult.plan``); a test leg
     whose *units* replayed it whole, or that ran under a replayed whole tree,
-    is cached."""
+    is cached. Its selector is the plan's, else :data:`FLOOR_SELECTOR`."""
     if plan is None:
         return None
+    recorded = plan.get('selector')
+    selector = FLOOR_SELECTOR if recorded is None else SelectorContext.from_dict(recorded)
     runs = plan['runs']
     if len(runs) == 1 and runs[0]['scope_kind'] == ScopeKind.TRIVIAL:
         return TaskSelectionRecord(selector, ())
@@ -2495,8 +2642,12 @@ def task_selection_record(
     ))
 
 
+def _leg_module(prefix: str) -> str:
+    return '' if _is_sentinel_prefix(prefix) else prefix
+
+
 def _leg_selection(prefix: str, runs: Sequence[Mapping[str, Any]], replayed: bool) -> LegSelection:
-    module = '' if _is_sentinel_prefix(prefix) else prefix
+    module = _leg_module(prefix)
     test_run = next((run for run in runs if _leg_of_reason(run['reason']) is Leg.TEST), None)
     if test_run is None or test_run['cmd'] is None or test_run['scope_kind'] not in _RAN_SCOPES:
         return LegSelection(module, LegDisposition.NOT_RUN)
@@ -2526,6 +2677,15 @@ def _selected_files(run: Mapping[str, Any]) -> tuple[SelectedFile, ...]:
     return tuple(
         SelectedFile(path, reason, () if path in whole else node_ids[path]) for path, reason in reasons.items()
     )
+
+
+def _targets_of(files: Sequence[SelectedFile]) -> tuple[tuple[str, ...], tuple[tuple[str, SelectionReason], ...]]:
+    """The pytest targets selecting *files*, a file's node ids or else its path, and the reason keeping each."""
+    targets = tuple(target for file in files for target in file.node_ids or (file.path,))
+    kept_by = tuple(
+        (target, file.reason) for file in files if file.reason is not None for target in file.node_ids or (file.path,)
+    )
+    return targets, kept_by
 
 
 # ---------------------------------------------------------------------------

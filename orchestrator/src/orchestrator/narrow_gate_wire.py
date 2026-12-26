@@ -31,7 +31,7 @@ from orchestrator.verify_plan import (
     VerifyPlan,
     executed_module_prefixes,
 )
-from orchestrator.verify_selection import SelectionReason
+from orchestrator.verify_selection import SelectionReason, SelectorContext
 from orchestrator.verify_spec_shared import VerifyCommand
 
 
@@ -75,6 +75,7 @@ class NarrowGateWire:
                 'runs': [_run_to_wire(run) for run in self.plan.runs],
                 'needs_pipeline_guard_check': self.plan.needs_pipeline_guard_check,
                 'screen_notes': [[note.check, note.message] for note in self.plan.screen_notes],
+                'selector': None if self.plan.selector is None else self.plan.selector.to_dict(),
             },
             'changed_paths': list(self.changed_paths),
             'modules': [module.to_dict() for module in self.modules],
@@ -90,6 +91,7 @@ class NarrowGateWire:
                 runs=tuple(_run_from_wire(run) for run in plan['runs']),
                 needs_pipeline_guard_check=plan['needs_pipeline_guard_check'],
                 screen_notes=tuple(ScreenNote(check, message) for check, message in plan['screen_notes']),
+                selector=None if plan['selector'] is None else SelectorContext.from_dict(plan['selector']),
             ),
             changed_paths=tuple(d['changed_paths']),
             modules=tuple(VerifyCommand.from_dict(module) for module in d['modules']),
