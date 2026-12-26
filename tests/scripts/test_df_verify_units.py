@@ -159,6 +159,8 @@ class TestSession:
         assert recordings == docs.dump_recordings(asyncio.run(db.snapshot()))
         [cited] = docs.load_recordings(recordings).runs_of('scripts/reads.sh')
         assert cited.run == _recording('scripts/reads.sh')
+        unit_slice = Path(f'{_load(session_dir).recordings}{decide.SLICES_SUFFIX}') / decide.decision_key('scripts/reads.sh')
+        assert docs.load_recordings(unit_slice.read_bytes()).runs_of('scripts/reads.sh') == (cited,)
         assert (session_dir / journal.PRIVATE_STORE).read_text() == str(store.absolute())
 
     def test_an_empty_store_gives_a_session_no_recordings(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

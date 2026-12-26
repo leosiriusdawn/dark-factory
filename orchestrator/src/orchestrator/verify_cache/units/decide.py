@@ -19,6 +19,10 @@ df_verify_units_client.c is the held descriptor's one reader in C. open decides 
 DECIDED_AT_OPEN; the client asks decide_at_run, through ``df_verify_units.py decide``, for a unit of
 any other class before its first attempt in a session that is not a retry. undecided names what a
 unit no call decided ran as.
+
+Each decide_at_run is a Python of its own, so it reads its unit's slice of the recordings alone:
+write_recordings puts, beside the session's recordings file, one df.verify-recordings/1 document
+per decision key holding the runs of every unit of a class decided at run under that key.
 """
 from __future__ import annotations
 
@@ -43,8 +47,10 @@ from orchestrator.verify_cache.units.documents import (
     DocumentError,
     RecordedRun,
     Session,
+    SessionRecordings,
     TestUnitClass,
     TestUnitDecision,
+    dump_recordings,
     load_recordings,
     load_session,
     loaded,
@@ -61,6 +67,8 @@ DECIDED_AT_OPEN: Final = TestUnitClass.RUST
 _UNIT, _DECISION, _OUTPUT = 'unit', 'decision', 'output'
 _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REPLAY})
 _DECIDED_KEYS: Final = frozenset({'test_unit', 'class', 'decision', 'reason', 'held'})
+#: Beside a recordings file, the directory of its slices, one per decision key.
+SLICES_SUFFIX: Final = '.units'
 
 
 @dataclass(frozen=True)
@@ -202,22 +210,55 @@ def read_decision(session_dir: Path, test_unit: str) -> Decided:
     return decided
 
 
+def write_recordings(path: Path, recordings: SessionRecordings) -> None:
+    """Writes *recordings* at *path* and, in place of any slices beside it, the slice of each
+    decision key that a unit of a class decided at run has a run under."""
+    path.write_text(dump_recordings(recordings))
+    slices = _slices(path)
+    shutil.rmtree(slices, ignore_errors=True)
+    slices.mkdir()
+    by_key: dict[str, list[CitedRun]] = {}
+    for cited in recordings.runs:
+        if cited.run.unit_class is not DECIDED_AT_OPEN:
+            by_key.setdefault(decision_key(cited.run.test_unit), []).append(cited)
+    for key, runs in by_key.items():
+        (slices / key).write_text(dump_recordings(SessionRecordings(tuple(runs), ())))
+
+
 def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, checkout: Checkout) -> Decided:
-    """Decides *test_unit*, of a class decided when it runs, from the session's recordings file, and
-    writes its decision. Such a unit's recordings have no code. An unreadable recordings file runs it
-    as a fault, unless an earlier reason runs it anyway. A unit of DECIDED_AT_OPEN is refused."""
+    """Decides *test_unit*, of a class decided when it runs, from its slice of the session's
+    recordings, and writes its decision. Such a unit's recordings have no code. Recordings with no
+    slices, or a slice that cannot be read, run it as a fault, unless an earlier reason runs it
+    anyway. A unit of DECIDED_AT_OPEN is refused."""
     if unit_class is DECIDED_AT_OPEN:
         raise ValueError(f'unit {test_unit!r}: the {unit_class} class is decided at open, not at run')
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     try:
-        recordings = load_recordings(Path(session.recordings).read_bytes())
+        candidates = _slice_runs(Path(session.recordings), test_unit)
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
         ask = real_ask(checkout, Asker(object_format=checkout.object_format))
-        decided = decide(unit_class, test_unit, session, recordings.runs_of(test_unit), lambda run: holds(run, (), ask))
+        decided = decide(unit_class, test_unit, session, candidates, lambda run: holds(run, (), ask))
     write_decision(session_dir, decided)
     return decided
+
+
+def _slices(recordings: Path) -> Path:
+    return recordings.with_name(recordings.name + SLICES_SUFFIX)
+
+
+def _slice_runs(recordings: Path, test_unit: str) -> tuple[CitedRun, ...]:
+    """*test_unit*'s runs from its slice: none when no run is under its key. OSError when the
+    recordings have no slices."""
+    slices = _slices(recordings)
+    if not slices.is_dir():
+        raise FileNotFoundError(f'the recordings {recordings} have no slices at {slices}')
+    try:
+        text = (slices / decision_key(test_unit)).read_bytes()
+    except FileNotFoundError:
+        return ()
+    return load_recordings(text).runs_of(test_unit)
 
 
 def _write_files(directory: Path, decided: Decided) -> None:

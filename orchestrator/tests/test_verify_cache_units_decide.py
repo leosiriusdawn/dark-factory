@@ -219,7 +219,7 @@ def _session_dir(tmp_path: Path, recordings: docs.SessionRecordings | None) -> P
     session_dir.mkdir()
     path = session_dir / 'recordings'
     if recordings is not None:
-        path.write_text(docs.dump_recordings(recordings))
+        decide.write_recordings(path, recordings)
     given = session(classes={TestUnitClass.INFRA: ClassState.ON}, recordings=str(path))
     (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(given))
     return session_dir
@@ -264,14 +264,65 @@ class TestDecideAtRun:
         assert decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root)).reason \
             is DecisionReason.NOT_HELD
 
-    def test_an_unreadable_recordings_file_runs_as_a_fault(self, tmp_path: Path, root: Path) -> None:
+    def test_recordings_with_no_slices_run_as_a_fault(self, tmp_path: Path, root: Path) -> None:
         session_dir = _session_dir(tmp_path, None)
-        (session_dir / 'recordings').write_text(json.dumps({'schema': 'nope'}))
+        (session_dir / 'recordings').write_text(docs.dump_recordings(self._recordings(root)))
 
         decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
 
         assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.FAULT)
         assert decide.read_decision(session_dir, _INFRA) == decided
+
+    def test_an_unreadable_slice_runs_as_a_fault(self, tmp_path: Path, root: Path) -> None:
+        session_dir = _session_dir(tmp_path, self._recordings(root))
+        (session_dir / f'recordings{decide.SLICES_SUFFIX}' / decide.decision_key(_INFRA)).write_text('{"schema": 1}')
+
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.FAULT)
+
+    def test_a_unit_is_decided_from_its_own_slice_without_reading_the_whole_file(
+        self, tmp_path: Path, root: Path,
+    ) -> None:
+        session_dir = _session_dir(tmp_path, self._recordings(root))
+        (session_dir / 'recordings').write_text('not the recordings')
+
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.REPLAY, DecisionReason.HELD)
+
+    def test_a_unit_with_no_run_under_its_key_has_no_recording(self, tmp_path: Path, root: Path) -> None:
+        session_dir = _session_dir(tmp_path, self._recordings(root))
+
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, 'scripts/other.sh', _checkout(root))
+
+        assert (decided.decision, decided.reason) == (TestUnitDecision.RUN, DecisionReason.NO_RECORDING)
+
+
+class TestWriteRecordings:
+    def test_each_unit_decided_at_run_gets_a_slice_of_its_runs_and_a_rust_unit_none(self, tmp_path: Path) -> None:
+        infra = (_cited(1, test_unit=_INFRA, unit_class=TestUnitClass.INFRA, code=()),
+                 _cited(2, hours_ago=1, test_unit=_INFRA, unit_class=TestUnitClass.INFRA, code=()))
+        gui = _cited(3, test_unit='gui/window.spec', unit_class=TestUnitClass.GUI, code=())
+        recordings = docs.SessionRecordings((*infra, gui, _cited(4)), ())
+        path = tmp_path / 'recordings'
+
+        decide.write_recordings(path, recordings)
+
+        slices = tmp_path / f'recordings{decide.SLICES_SUFFIX}'
+        assert docs.load_recordings(path.read_bytes()) == recordings
+        assert sorted(entry.name for entry in slices.iterdir()) == sorted(
+            decide.decision_key(unit) for unit in (_INFRA, 'gui/window.spec'))
+        assert docs.load_recordings((slices / decide.decision_key(_INFRA)).read_bytes()).runs == infra
+
+    def test_writing_again_replaces_the_slices(self, tmp_path: Path) -> None:
+        path = tmp_path / 'recordings'
+        decide.write_recordings(path, docs.SessionRecordings(
+            (_cited(1, test_unit=_INFRA, unit_class=TestUnitClass.INFRA, code=()),), ()))
+
+        decide.write_recordings(path, docs.SessionRecordings((), ()))
+
+        assert list((tmp_path / f'recordings{decide.SLICES_SUFFIX}').iterdir()) == []
 
 
 _UNDECIDED_DEFECT = 'review:15447:1c39b008daf8'

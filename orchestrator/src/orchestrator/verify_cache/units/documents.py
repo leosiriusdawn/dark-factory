@@ -20,7 +20,7 @@ import math
 import tomllib
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
@@ -1324,15 +1324,21 @@ class SessionRecordings:
 
     runs: tuple[CitedRun, ...]
     builds: tuple[CitedBuild, ...]
+    _by_unit: Mapping[str, tuple[CitedRun, ...]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _distinct((str(run.cites.recording_id) for run in self.runs), 'recordings.runs recording_id')
         _distinct((str(build.build_id) for build in self.builds), 'recordings.builds build_id')
+        by_unit: dict[str, list[CitedRun]] = {}
+        for run in self.runs:
+            by_unit.setdefault(run.run.test_unit, []).append(run)
+        object.__setattr__(self, '_by_unit', MappingProxyType({
+            unit: tuple(sorted(runs, key=lambda run: run.run.ran_at, reverse=True)) for unit, runs in by_unit.items()
+        }))
 
     def runs_of(self, test_unit: str) -> tuple[CitedRun, ...]:
-        """*test_unit*'s recordings, the most recent first."""
-        own = (run for run in self.runs if run.run.test_unit == test_unit)
-        return tuple(sorted(own, key=lambda run: run.run.ran_at, reverse=True))
+        """*test_unit*'s recordings, the most recent first, indexed once when the recordings are made."""
+        return self._by_unit.get(test_unit, ())
 
     def to_wire(self) -> dict[str, Any]:
         return {'schema': RECORDINGS_SCHEMA, 'runs': [run.to_wire() for run in self.runs],

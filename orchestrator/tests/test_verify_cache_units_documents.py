@@ -562,6 +562,16 @@ def _recordings(**changes: Any) -> dict[str, Any]:
     return raw
 
 
+class _WalkCounted(tuple):
+    """A tuple that counts how often it is walked."""
+
+    walks = 0
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
+
+
 class TestRecordings:
     def test_the_recordings_round_trip(self):
         recordings = docs.load_recordings(_text(_recordings()))
@@ -575,6 +585,17 @@ class TestRecordings:
 
         assert [run.cites.recording_id for run in recordings.runs_of(_UNIT)] == [2, 1]
         assert recordings.runs_of(f'{_PROGRAM}$no_such_test') == ()
+
+    def test_runs_of_reads_the_index_made_once_and_never_walks_the_runs_again(self):
+        loaded = docs.load_recordings(_text(_recordings()))
+        walked = _WalkCounted(loaded.runs)
+        recordings = docs.SessionRecordings(walked, loaded.builds)
+        walks = walked.walks
+
+        lookups = [recordings.runs_of(_UNIT) for _ in range(50)]
+
+        assert walked.walks == walks
+        assert all(found == loaded.runs_of(_UNIT) for found in lookups)
 
     def test_an_unknown_key_is_refused(self):
         _refused(docs.load_recordings, _recordings(extra=1), 'extra')

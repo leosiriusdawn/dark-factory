@@ -673,7 +673,7 @@ class TestAHeldReplay:
 def _with_recording(session: Mapping[str, str], replayable: Replayable) -> None:
     cited = docs.CitedRun(docs.Citation(1, 1), replayable.recorded)
     recordings = Path(docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings)
-    recordings.write_text(docs.dump_recordings(docs.SessionRecordings(runs=(cited,), builds=())))
+    decide.write_recordings(recordings, docs.SessionRecordings(runs=(cited,), builds=()))
 
 
 class TestADecisionAtRun:
@@ -706,11 +706,12 @@ class TestADecisionAtRun:
         [entered] = _entries(session, replayable.unit)
         assert entered.command_matched is True
 
-    def test_an_unreadable_recordings_file_runs_the_unit_as_a_fault(self, scene: Scene, tmp_path: Path) -> None:
+    def test_an_unreadable_slice_of_the_recordings_runs_the_unit_as_a_fault(self, scene: Scene, tmp_path: Path) -> None:
         replayable = _recorded_once(scene, tmp_path, 'scripts/unreadable.sh')
         session = scene.session(on=['infra'])
-        recordings = Path(docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings)
-        recordings.write_text('not a recordings document')
+        recordings = docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings
+        unit_slice = Path(f'{recordings}{decide.SLICES_SUFFIX}') / decide.decision_key(replayable.unit)
+        unit_slice.write_text('not a recordings document')
 
         ran = scene.call(replayable.arguments(), session)
 

@@ -63,7 +63,6 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitEnding,
     TestUnitReport,
     dump_build_answer,
-    dump_recordings,
     dump_session,
 )
 from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
@@ -280,7 +279,7 @@ def new_session(
         flake_debt=FlakeDebt(readable=True, units=frozenset()), spot_check=SpotCheck(0.0, session_dir.name),
         canary_due=False, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
     )
-    (session_dir / RECORDINGS_FILE).write_text(dump_recordings(recordings))
+    decide.write_recordings(session_dir / RECORDINGS_FILE, recordings)
     (session_dir / journal.PRIVATE_STORE).write_text(str(store.absolute()))
     (session_dir / journal.SESSION_FILE).write_text(dump_session(session))
     return PreparedSession(session_dir, MappingProxyType({
