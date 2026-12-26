@@ -11,12 +11,15 @@ test does not exist.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import enum
+import sys
 import textwrap
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from _tree_scan import (
@@ -27,6 +30,14 @@ from _tree_scan import (
     TreeAnalysis,
     TreePass,
 )
+from shared.governed_exceptions import (
+    Debt,
+    GovernedList,
+    Policy,
+    TaskRef,
+    TicketRef,
+    governed_exceptions,
+)
 
 from orchestrator.merge_lane import restart_state
 from orchestrator.merge_lane.restart_state import (
@@ -34,12 +45,51 @@ from orchestrator.merge_lane.restart_state import (
     Disposition,
     Dropped,
     NotSchedulingState,
+    Owner,
     OwnerTask,
+    OwnerTicket,
+    RatificationRow,
     Rebuilt,
     RestartTest,
     Restored,
     StateName,
     labelled,
+)
+
+sys.path.insert(0, str(REPO_ROOT / 'scripts'))
+
+import governed_list_agreement  # noqa: E402
+
+DROPPED_LANE_STATE = governed_exceptions(
+    'orchestrator.merge_lane.restart_state.dropped',
+    'Merge-lane scheduling state an orchestrator restart drops: each entry is owned by a live task or '
+    'ticket that will make it survive, or is dropped by design under a ratification row.',
+    sorted(restart_state.dropped()),
+    default=Policy('inv12-merge-lane-restart-drops-by-design'),
+    default_covers=60,
+    dispositions={
+        'orchestrator/src/orchestrator/merge_lane/gates.py::_QUEUE_VERIFIED_MAIN_TIPS': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt (main-health hold)': Debt(TaskRef(9176)),
+        'orchestrator/src/orchestrator/merge_lane/halt.py::HaltState._lane_halt_owner (main-health hold)': Debt(TaskRef(9176)),
+        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._dead_verify_aborts': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyCounters._verify_attempts': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._redispatch': Debt(TaskRef(10217)),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MainHealthAutoHealRegistry._attempts': Debt(TaskRef(9176)),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.merge_first_enqueued_at': Debt(TaskRef(5623)),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.pre_rebased': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.retry_failed_only': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.submitted_by_settle': Debt(TaskRef(5623)),
+        'orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._counters': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::MergeMetrics._landings': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._free_at_trip': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._landings_at_trip': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._samples': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::NoLandingsCircuitBreaker._tripped': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_first_defer_at': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_last_defer_at': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._contended_lease_requeues': Debt(TicketRef('tkt_0RYKP5NB8QK9SC7WDRGP29DMCE')),
+        'orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.auto_heal_registry': Debt(TaskRef(9176)),
+    },
 )
 
 # The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
@@ -364,6 +414,45 @@ def test_every_restored_or_rebuilt_entry_names_a_restart_test_that_exists(tree_p
     gaps = live_gaps(tree_pass, GapKind.MISSING_RESTART_TEST)
 
     assert not gaps, '\n'.join(gap.render() for gap in gaps)
+
+
+def declared_disposition(owner: Owner) -> Debt | Policy:
+    """The INV-12 disposition that states the same owner as *owner*."""
+    if isinstance(owner, OwnerTask):
+        return Debt(TaskRef(owner.id))
+    if isinstance(owner, OwnerTicket):
+        return Debt(TicketRef(owner.id))
+    return Policy(owner.id)
+
+
+def owner_disagreements(dropped: Mapping[str, Dropped], declared: GovernedList) -> tuple[str, ...]:
+    """The dropped keys whose register owner differs from their declared disposition."""
+    return tuple(sorted(
+        key for key, entry in dropped.items() if declared.disposition_for(key) != declared_disposition(entry.owner)
+    ))
+
+
+def test_the_register_reads_every_declaration_here_as_it_evaluates() -> None:
+    governed_list_agreement.assert_register_reads_as_evaluated(__file__, globals())
+
+
+def test_an_owner_changed_on_one_side_is_the_one_disagreement() -> None:
+    dropped = restart_state.dropped()
+    changed = min(dropped)
+    declared = dataclasses.replace(
+        DROPPED_LANE_STATE,
+        overrides=MappingProxyType({**DROPPED_LANE_STATE.overrides, changed: Debt(TaskRef(1))}),
+    )
+
+    assert owner_disagreements(dropped, declared) == (changed,)
+
+
+def test_a_by_design_drop_declares_its_ratification_row() -> None:
+    assert declared_disposition(RatificationRow('row-id')) == Policy('row-id')
+
+
+def test_every_dropped_entry_s_owner_agrees_with_its_declaration() -> None:
+    assert owner_disagreements(restart_state.dropped(), DROPPED_LANE_STATE) == ()
 
 
 SEED_LANE = LANE_DIRECTORY
