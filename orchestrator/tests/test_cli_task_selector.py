@@ -1,6 +1,7 @@
 """``orchestrator task-selector``: the reverse-import index built at one commit, and the resume after a demotion (task 8396)."""
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -62,6 +63,22 @@ class TestIndex:
         assert result.exit_code != 0
         assert 'no-such-ref' in result.output
         assert not index_dir(project).exists()
+
+    def test_building_an_index_never_renices_the_process_that_invokes_it(self, project, monkeypatch):
+        increments: list[int] = []
+
+        def nice_at_zero(increment: int) -> int:
+            increments.append(increment)
+            return 0
+
+        monkeypatch.setattr(os, 'nice', nice_at_zero)
+        head = GitCli(project).main_head()
+        assert head is not None
+
+        result = _index(project, head)
+
+        assert result.exit_code == 0, result.output
+        assert [increment for increment in increments if increment != 0] == []
 
 
 _RESUME_AFTER_DAYS = 3
