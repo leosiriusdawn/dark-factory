@@ -143,14 +143,23 @@ class FleetCensus:
     from live measurements (task 5824, pre-1). The active and terminal counts,
     module pools, dependency densities and merge-cap fill here were re-measured
     live on 2026-11-15 (task 10139): 7,245 active rows across 12 projects
-    (dark-factory 3,635, reify 2,760) and 10,743 scheduler modules. The fleet
+    (dark-factory 3,635, reify 2,760) and 10,743 scheduler modules. The
+    PENDING counts were re-measured live on 2026-12-26 (task 15515): 12,639
+    active rows across 14 projects (dark-factory 6,441, reify 4,251,
+    solar-challenge-platform 1,155), 12,502 of them pending. Each root seeds
+    its live pending count. The in-progress, blocked and deferred counts stay
+    at 2026-11-15's, because only in-progress rows carry non-default runtime
+    fields, and live's 10 in-progress rows on 2026-12-26 were a trough. workshop-rig's
+    47 rows and simple-algo's none are not seeded. The fleet
     titles 11 dependencies in 12, so the densities seed 9,883 dependencies to
     match live's titled ones (9,043 of 11,623); the rest are id-only
     references to finished tasks. The per-row shapes were measured against
     the live dashboard on 2026-10-21 (5,335 active rows):
 
     * titles average 120 characters, ``meta_files`` 5.5 paths of 43;
-    * 36% of rows name a PRD of 45 characters; 1.1% carry an external dep;
+    * 1.1% of rows carry an external dep; a PRD path is 45 characters. 36%
+      of rows named a PRD then, and on 2026-12-26 1,271 of 12,639 (10.1%)
+      did, so 3 rows in 25 (12%) name one here;
     * 480 held modules, 9 parked tasks, 8 skipped, 17 pinned, 7 recovery
       events in the last hour;
     * the 2026-09-23 per-field accounting put a task description at about
@@ -281,7 +290,7 @@ CENSUS = FleetCensus(
         RootCensus(
             'dark-factory',
             {
-                TaskStatus.PENDING: 3346, TaskStatus.DEFERRED: 255, TaskStatus.IN_PROGRESS: 24,
+                TaskStatus.PENDING: 6412, TaskStatus.DEFERRED: 255, TaskStatus.IN_PROGRESS: 24,
                 TaskStatus.BLOCKED: 10,
             },
             {TaskStatus.DONE: 5951, TaskStatus.CANCELLED: 601},
@@ -292,7 +301,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'reify',
-            {TaskStatus.PENDING: 2526, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
+            {TaskStatus.PENDING: 4197, TaskStatus.DEFERRED: 218, TaskStatus.IN_PROGRESS: 16},
             {TaskStatus.DONE: 6445, TaskStatus.CANCELLED: 786},
             files_per_row=5, modules=4181, deps_per_100_rows=201, parked=4, skipped=4,
             pending_escalations=24, resolved_escalations=8658,
@@ -300,7 +309,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'solar-challenge-platform',
-            {TaskStatus.PENDING: 563, TaskStatus.BLOCKED: 13},
+            {TaskStatus.PENDING: 1141, TaskStatus.BLOCKED: 13},
             {TaskStatus.DONE: 1242, TaskStatus.CANCELLED: 106},
             files_per_row=8, modules=1327, deps_per_100_rows=233,
             pending_escalations=6, resolved_escalations=1380,
@@ -308,7 +317,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'solar-challenge',
-            {TaskStatus.PENDING: 165, TaskStatus.BLOCKED: 2},
+            {TaskStatus.PENDING: 244, TaskStatus.BLOCKED: 2},
             {TaskStatus.DONE: 1118, TaskStatus.CANCELLED: 146},
             files_per_row=8, modules=380, deps_per_100_rows=296, recovery_events=6,
             resolved_escalations=633,
@@ -316,7 +325,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'scoping-intake',
-            {TaskStatus.PENDING: 22},
+            {TaskStatus.PENDING: 135},
             {TaskStatus.DONE: 924, TaskStatus.CANCELLED: 15},
             files_per_row=5, modules=46, deps_per_100_rows=455,
             pending_escalations=2, resolved_escalations=67,
@@ -324,7 +333,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'know-live',
-            {TaskStatus.DEFERRED: 10, TaskStatus.BLOCKED: 1},
+            {TaskStatus.PENDING: 2, TaskStatus.DEFERRED: 10, TaskStatus.BLOCKED: 1},
             {TaskStatus.DONE: 599, TaskStatus.CANCELLED: 2},
             files_per_row=2, modules=14, deps_per_100_rows=273,
             pending_escalations=3, resolved_escalations=13,
@@ -332,7 +341,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'pump-web-ui',
-            {TaskStatus.PENDING: 54, TaskStatus.BLOCKED: 3},
+            {TaskStatus.PENDING: 74, TaskStatus.BLOCKED: 3},
             {TaskStatus.DONE: 71, TaskStatus.CANCELLED: 2},
             files_per_row=3, modules=61, deps_per_100_rows=44,
             pending_escalations=3,
@@ -340,7 +349,7 @@ CENSUS = FleetCensus(
         ),
         RootCensus(
             'autopilot-video',
-            {TaskStatus.DEFERRED: 1},
+            {TaskStatus.PENDING: 92, TaskStatus.DEFERRED: 1},
             {TaskStatus.DONE: 616, TaskStatus.CANCELLED: 37},
             files_per_row=1, modules=2,
             pending_escalations=3, resolved_escalations=7,
@@ -350,7 +359,7 @@ CENSUS = FleetCensus(
         RootCensus('mission-control', {}, {}, orchestrator_running=False, pending_escalations=1),
         RootCensus(
             'stream-touch',
-            {TaskStatus.PENDING: 4, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
+            {TaskStatus.PENDING: 164, TaskStatus.BLOCKED: 3, TaskStatus.DEFERRED: 9},
             {TaskStatus.DONE: 481, TaskStatus.CANCELLED: 13},
             files_per_row=2, modules=28, deps_per_100_rows=206,
             pending_escalations=3, resolved_escalations=247,
@@ -365,7 +374,7 @@ CENSUS = FleetCensus(
     description_len=2600,
     file_path_len=43,
     prd_path_len=45,
-    prd_rows_per_25=9,
+    prd_rows_per_25=3,
     external_dep_every=90,
     untitled_dep_every=12,
     claimant_len=40,

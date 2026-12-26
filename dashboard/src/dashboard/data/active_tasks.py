@@ -71,7 +71,7 @@ fetches them for the selected task from
         'deps': [{'id': 'dark_factory/T-15', 'done': True}, ...],  # titled client-side from
                                                                  # the dep's own row
         'meta_files': ['src/...py', ...],  # taskmaster metadata.files; in-process only (the
-                                           # scheduler's lock set) — wire_rows strips it
+                                           # scheduler's lock set) — never served
         'train': {'id': 'demo', 'order': 0},  # present when metadata.train is set; None otherwise
         'deferral': {...},  # ONLY on a deferred row: dashboard.data.deferral_summary's summary,
                             # or None when the row carries no record
@@ -409,7 +409,9 @@ IN_PROCESS_ROW_FIELDS: frozenset[str] = frozenset({'meta_files'})
 """The row fields only in-process consumers read; never served.
 
 ``scheduler.py::_compose_rows`` derives each task's lock set from
-``meta_files``. :func:`wire_rows` strips these before a row crosses the wire.
+``meta_files``. A row crosses the wire without them: a terminal window's
+through :func:`wire_rows`, a ``TASKS_SNAPSHOT`` entry's through
+``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``.
 """
 
 
@@ -678,7 +680,7 @@ def _unit_rows(
 def _with_render_facts(unit_row: UnitRow, rt: dict) -> dict:
     """A new in-process row: *unit_row*'s fields under one render's runtime fields *rt*.
 
-    It still carries ``meta_files``; :func:`wire_rows` makes it a wire row.
+    It still carries ``meta_files``; ``tasks_wire.snapshot_entry`` makes it a wire row.
 
     Every key of *rt* is already on the row, so each keeps its wire position.
     Every container on the row is copied too, so a render owns its row as

@@ -18,6 +18,7 @@ import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
 from _provider_health_node import read_provider_health_in_node
+from _task_rows import complete_task_row
 from _task_units import measured_unit
 from shared.testing_fake_clock import FakeClock
 
@@ -301,8 +302,8 @@ def test_tasks_endpoint_carries_a_validated_census_per_root(client):
     entry = body['TASKS_SNAPSHOT']['dark-factory']
     assert set(entry) == {
         'census', 'rows', 'in_progress_live', 'in_progress_stranded',
-        'skew_seconds',
-    }
+        'skew_seconds', 'row_defaults',
+    }, 'an entry whose rows Datum holds a list carries its row_defaults beside the five keys'
     census = entry['census']
     assert census['state'] == 'fresh'
     assert census['value']['counts']['done'] == 7
@@ -584,16 +585,8 @@ _RAW_ONLY_KEYS = frozenset({
 """The raw ``_shape_task`` fields the shaper narrows away, ``metadata`` the heaviest."""
 
 
-def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
-    """``TASKS_SNAPSHOT[p].rows`` carries the shaped task rows, not raw MCP rows.
-
-    ``Datum.to_wire()`` renders ``value`` verbatim. So the unit's RAW rows used
-    to ship beside the shaped ones: every active row twice per render, the
-    second copy with the whole ``metadata`` blob, on the endpoint this leaf
-    exists to shrink. That also broke the PRD's declared
-    ``Datum[list[TaskRow]]``. The snapshot is now the rows' only exposure, so
-    each one must carry exactly the shaped fields.
-    """
+def _shaped_rows_render(client) -> tuple[dict, int]:
+    """The /tasks entry of the app's own root over four canned rows, one deferred, and how many rows there are."""
     from datetime import UTC
 
     from _canned_mcp import CannedMCP, _raw_row
@@ -617,17 +610,82 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     resp = _render_through_the_real_collector(client, canned)
 
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    wire_rows = body['TASKS_SNAPSHOT'][label]['rows']['value']
-    assert len(wire_rows) == len(pairs)
-    for row in wire_rows:
-        keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
-        assert set(row) == keys, sorted(set(row) ^ keys)
-        assert not set(row) & _RAW_ONLY_KEYS
-    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    return resp.json()['TASKS_SNAPSHOT'][label], len(pairs)
+
+
+def _assert_deps_are_id_and_done(rows: list[dict]) -> None:
+    wire_deps = [dep for row in rows for dep in row['deps']]
     assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
     for dep in wire_deps:
         assert set(dep) == {'id', 'done'}, dep
+
+
+def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows_compacted(client):
+    """``TASKS_SNAPSHOT[p].rows`` carries the shaped task rows, not raw MCP rows, each without its default-valued keys.
+
+    ``Datum.to_wire()`` renders ``value`` verbatim. So the unit's RAW rows used
+    to ship beside the shaped ones: every active row twice per render, the
+    second copy with the whole ``metadata`` blob, on the endpoint this leaf
+    exists to shrink. That also broke the PRD's declared
+    ``Datum[list[TaskRow]]``. The snapshot is now the rows' only exposure.
+    Each row leaves out ``project`` and every key equal to its entry's
+    ``row_defaults`` (``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``),
+    so a row's own keys and those defaults together are exactly the shaped
+    fields.
+    """
+    entry, count = _shaped_rows_render(client)
+
+    defaults = entry['row_defaults']
+    wire_rows = entry['rows']['value']
+    assert len(wire_rows) == count
+    assert defaults['project'] == client.app.state.config.project_root.name
+    for row in wire_rows:
+        assert 'project' not in row, row
+        assert not set(row) & _RAW_ONLY_KEYS
+        at_default = sorted(k for k, v in row.items() if k in defaults and v == defaults[k])
+        assert at_default == [], f'row {row["id"]} serves {at_default} at their default'
+        keys = _DEFERRED_TASK_ROW_KEYS if 'deferral' in row else _TASK_ROW_KEYS
+        assert set(row) | set(defaults) == keys, sorted((set(row) | set(defaults)) ^ keys)
+    assert sum('deferral' in row for row in wire_rows) == 1
+    _assert_deps_are_id_and_done(wire_rows)
+
+
+@pytest.mark.large
+def test_the_snapshot_rows_expand_to_exactly_the_shaped_task_rows(client):
+    """The rows the client holds once ``static/redux/tasks_wire.js::expandTasksSnapshot`` has run carry exactly the shaped fields."""
+    from _tasks_wire_node import expand_tasks_snapshot
+
+    entry, count = _shaped_rows_render(client)
+    label = client.app.state.config.project_root.name
+
+    expanded = expand_tasks_snapshot({label: entry})[label]
+    assert 'row_defaults' not in expanded
+    rows = expanded['rows']['value']
+    assert len(rows) == count
+    for row in rows:
+        keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
+        assert set(row) == keys, sorted(set(row) ^ keys)
+        assert row['project'] == label
+        assert not set(row) & _RAW_ONLY_KEYS
+    _assert_deps_are_id_and_done(rows)
+
+
+def test_a_pending_row_at_every_default_serves_only_its_per_row_keys(client):
+    """A pending row with every runtime field at its default serves only id, title, created_at and deps."""
+    row = complete_task_row(
+        'p0/T-1', 'p0', title='quiet', meta_files=['a.py'], deps=[{'id': 'p0/T-2', 'done': True}],
+    )
+    _install_roots(client, _fake_roots(1))
+    with patch(
+        'dashboard.api.tasks.collect_tasks_with_counts',
+        new=AsyncMock(return_value={'p0': measured_unit([row])}),
+    ):
+        resp = client.get('/api/v2/dashboard/tasks')
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['TASKS_SNAPSHOT']['p0']['rows']['value'] == [
+        {'id': 'p0/T-1', 'title': 'quiet', 'created_at': None, 'deps': [{'id': 'p0/T-2', 'done': True}]},
+    ]
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
@@ -661,13 +719,11 @@ def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
     label = 'dark-factory'
-    mock_row = {
-        'id': 'dark-factory/T-5',
-        'project': label,
-        'title': 'waits on upstream',
-        'status': 'pending',
-        'external_deps': [{'id': 'dark_factory:13', 'status': 'done'}],
-    }
+    mock_row = complete_task_row(
+        'dark-factory/T-5', label,
+        title='waits on upstream',
+        external_deps=[{'id': 'dark_factory:13', 'status': 'done'}],
+    )
     rows = Datum([mock_row], datetime.now(UTC), DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
     mock = AsyncMock(return_value={label: replace(_snapshot(), rows=rows)})
 
@@ -2282,8 +2338,9 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
+    from dashboard.data.tasks_wire import snapshot_entry
 
-    row = {'id': 'p0/T-1', 'project': 'p0', 'status': 'in-progress'}
+    row = complete_task_row('p0/T-1', 'p0', status='in-progress')
     last_good = Datum(
         [row], datetime.now(UTC) - timedelta(minutes=5), DatumState.STALE,
         'canned offline root', FRESHNESS_BOUND_SECONDS,
@@ -2298,7 +2355,8 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'] == [row]
+    assert body['TASKS_SNAPSHOT']['p0']['rows'] == snapshot_entry('p0', offline)['rows']
+    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'][0]['status'] == 'in-progress'
     assert body['TASKS_SNAPSHOT']['p0']['rows']['state'] == 'stale'
     assert body['TASKS_OFFLINE_PROJECTS'] == ['p0']
     assert body['TASKS_OFFLINE'] is True

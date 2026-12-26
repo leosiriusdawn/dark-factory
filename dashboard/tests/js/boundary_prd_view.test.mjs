@@ -55,9 +55,12 @@ function servedWindow(t, prdsName, tasksName = null) {
   const { window } = harness;
   const loader = window.DF_DATA_LOADER;
   const patch = { __receipt: {} };
+  // A served body's value is landed as data.js holds it: decoded by the
+  // registry's own spec, which seedDashboardData does not run.
   const land = (body, keys) => {
     for (const key of keys) {
-      patch[key] = body[key];
+      const { decode } = servingEndpoint(loader, key).spec;
+      patch[key] = decode ? decode(body[key]) : body[key];
       patch.__receipt[servingEndpoint(loader, key).stateKey] = { servedAt: body.served_at, receivedAt: Date.now() };
     }
   };
@@ -578,7 +581,7 @@ test('prd lanes #21: an expanded row draws its open members as graph nodes from 
   for (const id of notDrawn) assert.ok(notDrawnText.includes(`#${id}`), notDrawnText);
 
   const renamed = `${kept.title} renamed`;
-  const snapshot = structuredClone(payload('prd_lanes_tasks').TASKS_SNAPSHOT);
+  const snapshot = tab.window.DF_TASKS_WIRE.expandTasksSnapshot(structuredClone(payload('prd_lanes_tasks').TASKS_SNAPSHOT));
   snapshot[PROJECT].rows.value.find(row => row.id === kept.id).title = renamed;
   seedDashboardData(tab.window, { TASKS_SNAPSHOT: snapshot });
   tab.handle.rerender({ ...TAB_PROPS, search: kept.title });

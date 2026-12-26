@@ -422,11 +422,13 @@ def test_sketch_11_a_missing_journal_is_unknown_not_a_quiet_day(served_bodies):
 
 def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_served(served_bodies):
     scheduler = served_bodies['scheduler_offline']['SCHEDULER']
-    rows = served_bodies['tasks_with_p']['TASKS_SNAPSHOT'][OFFLINE_SCHEDULER]['rows']
+    entry = served_bodies['tasks_with_p']['TASKS_SNAPSHOT'][OFFLINE_SCHEDULER]
+    rows = entry['rows']
 
     assert scheduler['offline_projects'] == [OFFLINE_SCHEDULER]
     assert rows['state'] == 'fresh', rows
-    assert sum(row['status'] == 'in-progress' for row in rows['value']) >= 2
+    assert entry['row_defaults']['status'] != 'in-progress', 'so no in-progress row leaves its status out'
+    assert sum(row.get('status') == 'in-progress' for row in rows['value']) >= 2
 
 
 @pytest.mark.large
