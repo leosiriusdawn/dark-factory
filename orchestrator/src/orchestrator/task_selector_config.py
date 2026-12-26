@@ -62,7 +62,7 @@ class TaskTestSelectorConfig(BaseModel):
         default=24, ge=1, description='A leg not run green on main within this many hours runs whole.',
     )
     index_refresh_secs: int = Field(
-        default=1800, ge=1, description='Minimum seconds between two builds of the reverse-import index.',
+        default=1800, ge=1, description='Minimum seconds between two build attempts of the reverse-import index, failed or not.',
     )
     blanket_triggers: tuple[BlanketTrigger, ...] = Field(
         default=(), description='Diff-path globs that run whole legs whatever the reach.',

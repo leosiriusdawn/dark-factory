@@ -8699,8 +8699,9 @@ It reads `task_test_selector.governor.resume_after_days` from
 non-zero and naming the earliest resume time, until the demotion is that old.
 
 **Rebuilding the index by hand.** The `task-selector-index` service rebuilds
-the reverse-import index when main moves, at most once per
-`index_refresh_secs`. To build one now, run
+the reverse-import index when main moves, attempting at most once per
+`index_refresh_secs`; a failed attempt also waits that long, so a build that
+keeps failing logs one WARNING per interval. To build one now, run
 `uv run --project orchestrator orchestrator task-selector index --project-root <root> --commit main`.
 It runs niced. Its output names the stored file and the counts, and the newest
 three indexes are kept. Without a readable index no would-be leg narrows: each

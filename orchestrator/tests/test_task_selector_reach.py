@@ -221,8 +221,18 @@ class _Heads:
         return self.head
 
 
-def _indexer(builds: _Builds, heads: _Heads | None = None, now: datetime = _NOW) -> TaskSelectorIndexer:
-    return TaskSelectorIndexer(head=heads or _Heads(), build=builds, clock=lambda: now)
+class _Clock:
+    """The clock port: answers *now* until moved on."""
+
+    def __init__(self, now: datetime = _NOW) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def _indexer(builds: _Builds, heads: _Heads | None = None, clock: _Clock | None = None) -> TaskSelectorIndexer:
+    return TaskSelectorIndexer(head=heads or _Heads(), build=builds, clock=clock or _Clock())
 
 
 @pytest.mark.asyncio
@@ -303,10 +313,11 @@ class TestIndexerTick:
         assert builds.calls == [(tmp_path, _HEAD)]
 
     async def test_a_finished_build_frees_the_next_tick(self, tmp_path):
-        builds = _Builds()
-        indexer = _indexer(builds)
+        builds, clock = _Builds(), _Clock()
+        indexer = _indexer(builds, clock=clock)
 
         await indexer.run_tick(tmp_path, _REFRESH, 'main')
+        clock.now += timedelta(seconds=1800)
         status = await indexer.run_tick(tmp_path, _REFRESH, 'main')
 
         assert status is IndexTickStatus.BUILT
@@ -322,7 +333,19 @@ class TestIndexerTick:
         assert status is IndexTickStatus.FAILED
         assert 'graph build exploded' in caplog.text
         assert _HEAD in caplog.text
-        assert await indexer.run_tick(tmp_path, _REFRESH, 'main') is IndexTickStatus.FAILED
+
+    async def test_a_failed_build_is_retried_only_once_the_refresh_interval_has_passed(self, tmp_path):
+        builds, clock = _Builds(fail=RuntimeError('graph build exploded')), _Clock()
+        indexer = _indexer(builds, clock=clock)
+
+        await indexer.run_tick(tmp_path, _REFRESH, 'main')
+        clock.now += timedelta(seconds=1799)
+        inside = await indexer.run_tick(tmp_path, _REFRESH, 'main')
+        clock.now += timedelta(seconds=1)
+        after = await indexer.run_tick(tmp_path, _REFRESH, 'main')
+
+        assert (inside, after) == (IndexTickStatus.NOT_DUE, IndexTickStatus.FAILED)
+        assert len(builds.calls) == 2
 
 
 @pytest.mark.asyncio

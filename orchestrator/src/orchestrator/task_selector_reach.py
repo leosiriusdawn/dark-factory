@@ -9,7 +9,8 @@ directory. Building and reading are synchronous and refuse an event-loop thread.
 The harness's ``task-selector-index`` service keeps the newest index near main's
 head: :class:`TaskSelectorIndexer` builds a new one, in a niced
 ``orchestrator task-selector index`` subprocess, once main has moved and
-``index_refresh_secs`` have passed since the newest was built.
+``index_refresh_secs`` have passed since the newest was built and since its own
+last attempt, failed or not.
 """
 from __future__ import annotations
 
@@ -206,7 +207,10 @@ def _utc_now() -> datetime:
 class TaskSelectorIndexer:
     """Builds a new index once main has moved past the newest and its refresh interval has passed.
 
-    One indexer starts at most one build at a time: a tick while one runs is BUSY.
+    The interval runs from the newest index's build and from this indexer's last
+    attempt, so a build that keeps failing is retried no more often than one
+    that succeeds. One indexer starts at most one build at a time: a tick while
+    one runs is BUSY.
     """
 
     def __init__(
@@ -220,6 +224,7 @@ class TaskSelectorIndexer:
         self._build = build
         self._clock = clock
         self._running = False
+        self._last_attempt: datetime | None = None
 
     async def run_tick(self, project_root: Path, settings: TaskTestSelectorConfig, main_ref: str) -> IndexTickStatus:
         if settings.mode is SelectorMode.OFF:
@@ -240,9 +245,12 @@ class TaskSelectorIndexer:
         newest = await asyncio.to_thread(latest_index, project_root)
         if newest is not None and newest.commit == head:
             return IndexTickStatus.CURRENT
-        refresh = timedelta(seconds=settings.index_refresh_secs)
-        if newest is not None and self._clock() - newest.built_at < refresh:
+        now = self._clock()
+        built = None if newest is None else newest.built_at
+        last = max((moment for moment in (built, self._last_attempt) if moment is not None), default=None)
+        if last is not None and now - last < timedelta(seconds=settings.index_refresh_secs):
             return IndexTickStatus.NOT_DUE
+        self._last_attempt = now
         try:
             await self._build(project_root, head)
         except Exception as exc:
