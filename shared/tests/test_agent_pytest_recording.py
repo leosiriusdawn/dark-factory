@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import importlib.metadata
 import os
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from shared.agent_pytest_recording import (
     RECORD_DIR_ENV,
@@ -16,6 +20,22 @@ from shared.agent_pytest_recording import (
 )
 
 _RECORD_DIR = Path('/tmp/agent-pytest/abc')
+
+_OLDEST_SUPPORTED_PYTHON = '>=3.9,<3.11'
+
+_LOAD_PYTEST11_ENTRY_POINTS = '''
+import importlib.metadata
+import sys
+
+sys.path.insert(0, sys.argv[2])
+loaded = 0
+for distribution in importlib.metadata.distributions(path=[sys.argv[1]]):
+    for entry_point in distribution.entry_points:
+        if entry_point.group == 'pytest11':
+            entry_point.load()
+            loaded += 1
+print(loaded)
+'''
 
 
 def _pythonpath(*entries: str) -> str:
@@ -99,3 +119,37 @@ class TestRecorderDistInfo:
         remove_recorder_dist_info(tmp_path)
         assert list(tmp_path.iterdir()) == []
         remove_recorder_dist_info(tmp_path)
+
+
+def _old_python() -> str:
+    if shutil.which('uv') is None:
+        pytest.skip(f'uv is not on PATH to find a Python {_OLDEST_SUPPORTED_PYTHON}')
+    found = subprocess.run(
+        ['uv', 'python', 'find', '--no-project', '--no-python-downloads', _OLDEST_SUPPORTED_PYTHON],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if found.returncode != 0:
+        pytest.skip(f'uv found no Python {_OLDEST_SUPPORTED_PYTHON}: {found.stderr.strip()}')
+    return found.stdout.strip()
+
+
+class TestRecorderInterpreterFloor:
+    @pytest.mark.host
+    @pytest.mark.defect('review:12334:73b8bd76f194')
+    def test_its_entry_point_loads_under_python_3_9(self, tmp_path: Path) -> None:
+        python = _old_python()
+        write_recorder_dist_info(tmp_path)
+        loaded = subprocess.run(
+            [python, '-I', '-c', _LOAD_PYTEST11_ENTRY_POINTS, str(tmp_path), str(RECORDER_DIR)],
+            env={},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert loaded.returncode == 0, loaded.stderr
+        assert loaded.stdout.strip() == '1', loaded.stderr
+        assert loaded.stderr == ''
