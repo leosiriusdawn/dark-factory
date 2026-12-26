@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -31,7 +32,7 @@ _FLOOR = (SelectedFile(_TOUCHED, SelectionReason.TOUCHED_KEPT), SelectedFile(_GU
 
 
 def _input(**overrides: object) -> TaskSelectorInput:
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         'mode': SelectorMode.LOG,
         'graph_sha': 'g' * 40,
         'registry_sha': 'r' * 64,
@@ -43,15 +44,15 @@ def _input(**overrides: object) -> TaskSelectorInput:
         'blanket': {},
     }
     fields.update(overrides)
-    return TaskSelectorInput(**fields)  # type: ignore[arg-type]
+    return TaskSelectorInput(**fields)
 
 
 def _facts(**overrides: object) -> LegFacts:
-    fields: dict[str, object] = {
+    fields: dict[str, Any] = {
         'module': 'orchestrator', 'roots': _ROOTS, 'floor': _FLOOR, 'plan_full': False, 'guard_family': (_GUARD,),
     }
     fields.update(overrides)
-    return LegFacts(**fields)  # type: ignore[arg-type]
+    return LegFacts(**fields)
 
 
 class TestInput:

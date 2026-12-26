@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -249,8 +250,9 @@ class TestInvariants:
         reasons['shared'] = WouldFullReason.BLANKET
 
         assert selector.full_reasons['shared'] is WouldFullReason.STALE
+        writable: Any = selector.full_reasons
         with pytest.raises(TypeError):
-            selector.full_reasons['shared'] = WouldFullReason.BLANKET  # type: ignore[index]
+            writable['shared'] = WouldFullReason.BLANKET
 
     def test_an_off_selector_has_no_full_reasons(self):
         with pytest.raises(ValueError, match='full_reasons'):

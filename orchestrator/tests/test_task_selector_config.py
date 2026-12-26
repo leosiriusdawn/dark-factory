@@ -60,7 +60,7 @@ class TestValidation:
 
     def test_an_unknown_governor_key_is_rejected(self):
         with pytest.raises(ValidationError, match='recall_flor'):
-            TaskSelectorGovernorConfig(recall_flor=0.9)  # type: ignore[call-arg]
+            TaskSelectorGovernorConfig.model_validate({'recall_flor': 0.9})
 
     @pytest.mark.parametrize('mode_text', ['off', 'log', 'on'])
     def test_every_selector_mode_loads(self, tmp_path, mode_text):
@@ -84,7 +84,7 @@ class TestValidation:
 
     def test_any_other_trigger_scope_is_rejected(self):
         with pytest.raises(ValidationError, match='scope'):
-            BlanketTrigger(glob='x', scope='module')  # type: ignore[arg-type]
+            BlanketTrigger.model_validate({'glob': 'x', 'scope': 'module'})
 
     @pytest.mark.parametrize(('leaf', 'value'), [
         ('window_days', 0),
