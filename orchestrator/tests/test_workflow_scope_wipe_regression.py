@@ -11,6 +11,8 @@ The heal's predicate is module-set divergence between ``metadata.files`` and
 plan.files, not emptiness, and it restores from plan.files, the authoritative
 source.  It belongs to the plan boundary alone: the scope grant persists its
 own file-level set, so a diverged record is written once on either path.
+The dispatch that adopts a crash-recovered plan is also a plan boundary
+(task 15529).
 """
 
 from __future__ import annotations
@@ -20,16 +22,23 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import FakeScheduler
+from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeScheduler
+from _workflow_run import WorkflowRun
 from escalation.classify import SCOPE_DIVERGENCE_SUGGESTED_ACTION
 from escalation.queue import EscalationQueue
+from shared.cli_result import AgentResult
 
+from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_moot import MootClass, moot_class
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
+from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
 from orchestrator.task_write import MetadataWriteFailed
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
+
+pytestmark = pytest.mark.medium
 
 _LOCK_DEPTH = 2
 _TASK_ID = '5602'
@@ -214,3 +223,102 @@ async def test_scope_grant_on_a_diverged_record_writes_files_once(tmp_path: Path
     assert fs.blast_radius_calls == []
     assert _persisted(fs) == {'files': _PLAN_FILES}
     assert wf.task['metadata']['memory_hints'] == _HINTS
+
+
+_RUN_TASK_ID = PLAN['task_id']
+_FALLBACK_LOCK = [f'task-{_RUN_TASK_ID}']
+
+
+class _ScopeRecordingStub(AgentStub):
+    """AgentStub that records ``(lock set, metadata.files)`` as the workflow holds them at each implementer dispatch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.workflow: TaskWorkflow | None = None
+        self.implementer_scopes: list[tuple[list[str], list[str]]] = []
+
+    async def invoke_agent(
+        self, prompt: str, system_prompt: str, cwd: Path, *args, **kwargs,
+    ) -> AgentResult:
+        if self._detect_role(system_prompt) == 'implementer':
+            assert self.workflow is not None
+            metadata = self.workflow.task.get('metadata') or {}
+            self.implementer_scopes.append(
+                (sorted(self.workflow.modules), list(metadata.get('files') or [])),
+            )
+        return await super().invoke_agent(prompt, system_prompt, cwd, *args, **kwargs)
+
+
+class _RecoveredPlanRun(WorkflowRun[FakeBriefing]):
+    """A real run that adopts the shared confirmed PLAN as a crash-recovered plan, holding *held* with a blanked metadata.files."""
+
+    def __init__(self, tmp_path: Path, monkeypatch, *, held: list[str]) -> None:
+        self.stub = _ScopeRecordingStub()
+        assignment = TaskAssignment(
+            task_id=_RUN_TASK_ID,
+            task={
+                'id': _RUN_TASK_ID, 'title': 'X', 'description': 'Y', 'status': 'pending',
+                'metadata': {'files': []}, 'dependencies': [],
+            },
+            modules=list(held),
+        )
+        super().__init__(
+            tmp_path, monkeypatch, self.stub, FakeBriefing(), assignment,
+            briefing=ReviewBriefing.DIFF_ONLY, router_enabled=False,
+        )
+        self.stub.workflow = self.workflow
+        self.workflow.initial_plan = {**PLAN, '_session_id': 'old'}
+        self.workflow.initial_plan_origin = 'recovered'
+
+    def plan_modules(self) -> list[str]:
+        return derive_modules(
+            PLAN['files'], self.workflow.config.lock_depth, task_id=_RUN_TASK_ID,
+        )
+
+
+@pytest.mark.asyncio
+class TestAnAdoptedRecoveredPlanReconcilesItsScope:
+    @pytest.mark.defect('followup:3837:d4ce03bda9e151a4')
+    async def test_a_cold_cache_acquires_the_plan_modules_before_the_round(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        run = _RecoveredPlanRun(tmp_path, monkeypatch, held=_FALLBACK_LOCK)
+
+        outcome = await run.run()
+
+        assert outcome == WorkflowOutcome.DONE
+        first_locks, _files = run.stub.implementer_scopes[0]
+        assert first_locks == sorted(run.plan_modules())
+        assert run.scheduler.blast_radius_calls[0] == (
+            _FALLBACK_LOCK, run.plan_modules(), PLAN['files'],
+        )
+
+    async def test_a_warm_cache_heals_the_blanked_record_before_the_round(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        held = list(PLAN['files'])
+        run = _RecoveredPlanRun(tmp_path, monkeypatch, held=held)
+        assert run.plan_modules() == held, 'root-level files are their own lock keys'
+
+        outcome = await run.run()
+
+        assert outcome == WorkflowOutcome.DONE
+        assert run.scheduler.blast_radius_calls == []
+        _locks, first_files = run.stub.implementer_scopes[0]
+        assert first_files == PLAN['files']
+        assert (_RUN_TASK_ID, {'files': PLAN['files']}) in run.scheduler.update_task_calls
+
+    async def test_a_lock_conflict_requeues_before_any_round(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        run = _RecoveredPlanRun(tmp_path, monkeypatch, held=_FALLBACK_LOCK)
+        run.scheduler.blast_radius_result = BlastRadiusResult(applied=False)
+
+        report = await run.workflow.run()
+
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.reason == 'plan_blast_radius_lock_conflict'
+        assert report.phase == WorkflowState.PLAN
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+        assert run.stub.implementer_scopes == []
+        assert 'pending' in run.scheduler.statuses[_RUN_TASK_ID]

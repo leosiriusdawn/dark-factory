@@ -869,6 +869,7 @@ class TestStatusPreservationOnResume:
                 queue, task_assignment.task_id, ['new.py'],
             ),
         )
+        workflow.modules = files_to_modules(PLAN['files'], config.lock_depth)
         # Sibling holds the additional lock the grant needs.
         scheduler.blast_radius_result = BlastRadiusResult(applied=False)
         evrl_mock, state = _make_evrl_returner(
