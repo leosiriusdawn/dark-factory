@@ -18,6 +18,7 @@ import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
 from _provider_health_node import read_provider_health_in_node
+from _task_rows import complete_task_row
 from _task_units import measured_unit
 from shared.testing_fake_clock import FakeClock
 
@@ -671,15 +672,9 @@ def test_the_snapshot_rows_expand_to_exactly_the_shaped_task_rows(client):
 
 def test_a_pending_row_at_every_default_serves_only_its_per_row_keys(client):
     """A pending row with every runtime field at its default serves only id, title, created_at and deps."""
-    import copy
-
-    from dashboard.data.tasks_wire import ROW_DEFAULTS
-
-    row = {
-        'id': 'p0/T-1', 'project': 'p0', 'title': 'quiet', 'created_at': None,
-        'meta_files': ['a.py'], 'deps': [{'id': 'p0/T-2', 'done': True}],
-        **copy.deepcopy(dict(ROW_DEFAULTS)),
-    }
+    row = complete_task_row(
+        'p0/T-1', 'p0', title='quiet', meta_files=['a.py'], deps=[{'id': 'p0/T-2', 'done': True}],
+    )
     _install_roots(client, _fake_roots(1))
     with patch(
         'dashboard.api.tasks.collect_tasks_with_counts',
@@ -707,24 +702,6 @@ def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
     assert body['TASKS_OFFLINE_PROJECTS'] == ['dark-factory']
 
 
-def _complete_row(uid: str, project: str, **overrides: object) -> dict:
-    """An active row carrying every key ``active_tasks._build_task_row`` gives one, plus ``started`` and ``deps``.
-
-    ``tasks_wire.snapshot_entry`` refuses a row lacking a defaulted key, so a
-    canned row the route serves must be complete.
-    """
-    row: dict = {
-        'id': uid, 'project': project, 'title': '', 'status': 'pending', 'agent': None,
-        'loops': 0, 'attempts': 0, 'lane': None, 'phase': None, 'lane_state': None,
-        'runtime_offline': False, 'runtime_status': 'ok', 'queued_work': None,
-        'claimant_run_id': None, 'heartbeat_at': None, 'stranded': False,
-        'created_at': None, 'created_at_source': 'stamped', 'meta_files': [],
-        'train': None, 'external_deps': [], 'prd': None, 'started': 0, 'deps': [],
-    }
-    row.update(overrides)
-    return row
-
-
 def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(client):
     """api_tasks must call collect_tasks_with_counts with resolve_external=True
     and forward the external_deps field in the snapshot rows unchanged.
@@ -742,7 +719,7 @@ def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
     label = 'dark-factory'
-    mock_row = _complete_row(
+    mock_row = complete_task_row(
         'dark-factory/T-5', label,
         title='waits on upstream',
         external_deps=[{'id': 'dark_factory:13', 'status': 'done'}],
@@ -2363,7 +2340,7 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
     from dashboard.data.tasks_wire import snapshot_entry
 
-    row = _complete_row('p0/T-1', 'p0', status='in-progress')
+    row = complete_task_row('p0/T-1', 'p0', status='in-progress')
     last_good = Datum(
         [row], datetime.now(UTC) - timedelta(minutes=5), DatumState.STALE,
         'canned offline root', FRESHNESS_BOUND_SECONDS,

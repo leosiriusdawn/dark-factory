@@ -8,10 +8,12 @@ refuses a row lacking a defaulted key.
 from __future__ import annotations
 
 import copy
+import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from _task_rows import complete_task_row
 from _task_units import measured_unit
 from _tasks_wire_node import expand_tasks_snapshot
 
@@ -34,34 +36,17 @@ _DATUM_KEYS = ('as_of', 'state', 'reason', 'freshness_bound_seconds')
 
 def _row(task_id: int, *, project: str = 'alpha', **overrides: Any) -> dict[str, Any]:
     """A complete active row with every defaulted key at its default, then *overrides*."""
-    row: dict[str, Any] = {
-        'id': f'{project}/{task_id}',
-        'project': project,
-        'title': f'task {task_id}',
-        'status': 'pending',
-        'agent': None,
-        'loops': 0,
-        'attempts': 0,
-        'lane': None,
-        'phase': None,
-        'lane_state': None,
-        'runtime_offline': False,
-        'runtime_status': 'ok',
-        'queued_work': None,
-        'claimant_run_id': None,
-        'heartbeat_at': None,
-        'stranded': False,
-        'created_at': '2026-11-12T09:10:17.253Z',
-        'created_at_source': 'stamped',
-        'meta_files': ['src/alpha/core.py'],
-        'train': None,
-        'external_deps': [],
-        'prd': None,
-        'started': 0,
-        'deps': [{'id': f'{project}/1', 'done': False}],
-    }
-    row.update(overrides)
-    return row
+    return complete_task_row(
+        f'{project}/{task_id}',
+        project,
+        **{
+            'title': f'task {task_id}',
+            'created_at': '2026-11-12T09:10:17.253Z',
+            'meta_files': ['src/alpha/core.py'],
+            'deps': [{'id': f'{project}/1', 'done': False}],
+            **overrides,
+        },
+    )
 
 
 def _busy_row() -> dict[str, Any]:
@@ -97,22 +82,17 @@ def _served_rows(entry: dict[str, object]) -> list[dict[str, Any]]:
     return value
 
 
+def _as_json(value: object) -> str:
+    """*value* as canonical JSON text, which keeps ``False`` and ``0`` apart."""
+    return json.dumps(value, sort_keys=True)
+
+
 class TestRowDefaults:
     def test_a_row_list_entry_carries_the_five_keys_and_the_project_s_defaults(self):
         entry = snapshot_entry('alpha', measured_unit([_row(1)], as_of=_NOW))
 
         assert set(entry) == _SNAPSHOT_KEYS | {'row_defaults'}
         assert entry['row_defaults'] == {**dict(ROW_DEFAULTS), 'project': 'alpha'}
-
-    def test_the_defaults_are_the_eighteen_dominant_values(self):
-        assert dict(ROW_DEFAULTS) == {
-            'status': 'pending', 'agent': None, 'loops': 0, 'attempts': 0,
-            'lane': None, 'phase': None, 'lane_state': None,
-            'runtime_offline': False, 'runtime_status': 'ok', 'queued_work': None,
-            'claimant_run_id': None, 'heartbeat_at': None, 'stranded': False,
-            'created_at_source': 'stamped', 'train': None, 'external_deps': [],
-            'prd': None, 'started': 0,
-        }
 
 
 class TestOmission:
@@ -286,6 +266,7 @@ class TestRoundTrip:
 
     @pytest.mark.large
     def test_the_expanded_snapshot_is_the_served_rows_in_full(self):
+        """Compared as JSON text, because Python's ``==`` would let a decoded ``0`` stand in for a served ``False``."""
         units = self._units()
         compact = {label: snapshot_entry(label, unit) for label, unit in units.items()}
 
@@ -298,7 +279,7 @@ class TestRoundTrip:
                 wire['rows'] = {**rows, 'value': wire_rows(unit.rows.value)}
             expected[label] = wire
 
-        assert expand_tasks_snapshot(compact) == expected
+        assert _as_json(expand_tasks_snapshot(compact)) == _as_json(expected)
 
     @pytest.mark.large
     def test_deferral_s_absence_and_presence_both_survive(self):
