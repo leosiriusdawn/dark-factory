@@ -167,3 +167,34 @@ class TestCollectorRunning:
             held = journal.collector_running(tmp_path)
 
         assert (absent, held, journal.collector_running(tmp_path)) == (False, True, False)
+
+
+OPENED = journal.Opened(
+    at=datetime(2026, 12, 26, 9, 0, tzinfo=UTC), pass_name='debug.json',
+    programs=('/w/target/debug/deps/app-0123', '/w/target/debug/deps/lib-4567'),
+)
+REPLAYED = journal.Replayed(test_unit='scripts/probe.sh', unit_class=TestUnitClass.INFRA, attempt=1,
+                            started_ns=1_798_000_000_123_456_789, pid=4400)
+
+
+class TestOpenedAndReplayed:
+    def test_an_opened_and_a_replayed_record_come_back_as_appended(self, tmp_path: Path) -> None:
+        for record in (OPENED, ENTERED, ENDED, REPLAYED):
+            journal.append(tmp_path, record)
+
+        assert journal.read_journal(tmp_path)[0] == (OPENED, ENTERED, ENDED, REPLAYED)
+
+    def test_an_opened_record_at_a_naive_instant_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='at'):
+            replace(OPENED, at=datetime(2026, 12, 26, 9, 0))
+
+    def test_a_replayed_line_as_the_client_spells_it_reads_as_that_record(self, tmp_path: Path) -> None:
+        (tmp_path / journal.JOURNAL).write_text(
+            '{"record":"replayed","test_unit":"scripts/probe.sh","class":"infra","attempt":1,'
+            '"started_ns":1798000000123456789,"pid":4400}\n'
+        )
+
+        assert journal.read_journal(tmp_path)[0] == (REPLAYED,)
+
+    def test_a_replayed_unit_is_no_unit_without_an_end(self) -> None:
+        assert journal.units_without_end((OPENED, REPLAYED, ENTERED, ENDED)) == ()
