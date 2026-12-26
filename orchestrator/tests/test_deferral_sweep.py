@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+from collections.abc import AsyncIterator, Iterable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
 
 import pytest
+import pytest_asyncio
+from _git_fixtures import seed_repo
+from _live_fused_memory import FakeClock, LiveFusedMemory
+from escalation.queue import EscalationQueue
+from shared.mcp_envelope import parse_tool_result
 from shared.process_identity import Liveness, ProcessIdentity
 from shared.task_deferral import (
     CarriedByDeferral,
@@ -16,8 +27,23 @@ from shared.task_deferral import (
     PlanningDeferral,
     UntilConditionDeferral,
 )
+from shared.task_statuses import TaskStatus
 
-from orchestrator.deferral_sweep import Flip, Hold, Notify, SurfaceReason, decide
+from orchestrator.config import FusedMemoryConfig, OrchestratorConfig, PsiAdmissionConfig
+from orchestrator.deferral_sweep import (
+    DeferralTaskStore,
+    Flip,
+    Hold,
+    Notify,
+    PassReport,
+    SurfaceReason,
+    SweepContext,
+    SweepMemory,
+    decide,
+    run_deferral_sweep_pass,
+)
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.scheduler import Scheduler
 
 NOW = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 STAMPED = NOW - timedelta(hours=1)
@@ -121,3 +147,312 @@ class TestDecide:
     )
     def test_a_hold_the_sweep_never_ends_holds_quietly(self, kind):
         assert _decide(_ONE_RECORD_PER_KIND[kind]) == Hold()
+
+
+# --- The live rig --------------------------------------------------------------
+
+PROJECT_ID = 'deferral_sweep_fixture'
+SWEEP_AGENT = 'orchestrator-deferral-sweep'
+_TOOL_TIMEOUT_S = 30.0
+_SCHEDULER_CLOSE_TIMEOUT_S = 5.0
+
+
+@dataclass
+class SweepRig:
+    """A real Scheduler over a live fused-memory, a real queue and event store, and a fake clock.
+
+    tasks is the port the pass reads and writes through: the Scheduler unless a
+    test wraps it. held is what merge_held answers; merge_raises makes it raise.
+    """
+
+    root: Path
+    server: LiveFusedMemory
+    scheduler: Scheduler
+    queue: EscalationQueue
+    events: EventStore
+    clock: FakeClock
+    worktree_base: Path
+    session_root: Path
+    memory: SweepMemory = field(default_factory=SweepMemory)
+    tasks: DeferralTaskStore | None = None
+    held: frozenset[str] = frozenset()
+    merge_raises: bool = False
+    with_queue: bool = True
+
+    def merge_held(self) -> frozenset[str]:
+        if self.merge_raises:
+            raise RuntimeError('the merge lane could not be read')
+        return self.held
+
+    def context(self) -> SweepContext:
+        return SweepContext(
+            tasks=self.scheduler if self.tasks is None else self.tasks,
+            queue=self.queue if self.with_queue else None,
+            events=self.events,
+            merge_held=self.merge_held,
+            project_id=PROJECT_ID,
+            claimant_ttl=timedelta(seconds=self.scheduler.config.claimant_liveness_ttl_secs),
+            flip_failure_streak=self.scheduler.config.deferral_flip_failure_streak,
+            worktree_base=self.worktree_base,
+            branch_prefix='task/',
+            session_root=self.session_root,
+            filing_claimant_run_id=None,
+        )
+
+    async def sweep(self) -> PassReport:
+        return await run_deferral_sweep_pass(self.memory, self.context(), now=self.clock())
+
+    async def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        reply = await self.scheduler.dispatch_tool(tool, arguments, timeout=_TOOL_TIMEOUT_S)
+        payload, err = parse_tool_result(reply, None, dict)
+        if not isinstance(payload, dict):
+            raise AssertionError(f'{tool} returned no payload: {err}')
+        return payload
+
+    async def call_ok(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        reply = await self.call(tool, **arguments)
+        if 'error' in reply or reply.get('success') is False:
+            raise AssertionError(f'{tool} refused: {reply}')
+        return reply
+
+    async def task(self, task_id: str) -> dict[str, Any]:
+        return await self.call_ok('get_task', id=task_id, project_root=str(self.root))
+
+    async def new_task(self, title: str, *, status: str = 'pending') -> str:
+        added = await self.server.run(self.server.backend.add_task(
+            project_root=str(self.root), title=title, priority='medium',
+            metadata=json.dumps({}), status=status,
+        ))
+        return str(added['id'])
+
+    async def defer(self, task_id: str, deferral: dict[str, Any]) -> dict[str, Any]:
+        """Enter (or re-stamp) a deferral through the real gate; the stored record."""
+        reply = await self.call_ok(
+            'set_task_status', id=task_id, status='deferred', project_root=str(self.root),
+            deferral=deferral,
+        )
+        return reply['deferral']
+
+    async def until_condition(self, title: str, *, expires_in: timedelta) -> tuple[str, dict[str, Any]]:
+        task_id = await self.new_task(title)
+        record = await self.defer(task_id, until_condition_request(datetime.now(UTC) + expires_in))
+        return task_id, record
+
+    def expired_events(self) -> list[dict]:
+        return self.events.fetch_events_by_type(EventType.deferral_expired)
+
+
+def until_condition_request(expires_at: datetime, condition: str = 'the carrier lands') -> dict[str, Any]:
+    return {'kind': 'until_condition', 'condition': condition, 'expires_at': expires_at.isoformat()}
+
+
+def _scheduler(root: Path, url: str, clock: FakeClock, state_dir: Path) -> Scheduler:
+    config = OrchestratorConfig(
+        project_root=root,
+        fused_memory=FusedMemoryConfig(url=url, project_id=PROJECT_ID),
+        max_per_module=1,
+        psi_admission=PsiAdmissionConfig(enabled=False),
+    )
+    scheduler = Scheduler(
+        config,
+        event_store=EventStore(state_dir / 'scheduler-events.db', run_id='deferral-sweep-scheduler'),
+        wall_time_source=clock,
+        time_source=clock.timestamp,
+    )
+    scheduler.finish_startup()
+    return scheduler
+
+
+@pytest_asyncio.fixture
+async def rig(tmp_path: Path) -> AsyncIterator[SweepRig]:
+    root = seed_repo(tmp_path / PROJECT_ID).resolve()
+    state_dir = tmp_path / 'fused-memory-state'
+    state_dir.mkdir()
+    server = LiveFusedMemory(root, state_dir)
+    clock = FakeClock(datetime.now(UTC).replace(microsecond=0))
+    worktree_base = tmp_path / 'worktrees'
+    worktree_base.mkdir()
+    session_root = tmp_path / 'sessions'
+    session_root.mkdir()
+    opened = SweepRig(
+        root=root,
+        server=server,
+        scheduler=_scheduler(root, server.url, clock, state_dir),
+        queue=EscalationQueue(tmp_path / 'escalations'),
+        events=EventStore(tmp_path / 'events.db', run_id='deferral-sweep'),
+        clock=clock,
+        worktree_base=worktree_base,
+        session_root=session_root,
+    )
+    try:
+        await server.start(lambda: opened.call('get_tasks', project_root=str(root)))
+        yield opened
+    finally:
+        try:
+            await asyncio.wait_for(opened.scheduler.aclose(), timeout=_SCHEDULER_CLOSE_TIMEOUT_S)
+        finally:
+            server.stop()
+
+
+class RecordingTasks:
+    """The rig's Scheduler as the pass's port, recording every status write the pass makes."""
+
+    def __init__(self, inner: Scheduler) -> None:
+        self.inner = inner
+        self.writes: list[dict[str, Any]] = []
+
+    @property
+    def is_paused(self) -> bool:
+        return self.inner.is_paused
+
+    async def get_tasks(
+        self, *, statuses: Iterable[str] | None, distinguish_failure: Literal[True],
+    ) -> list[dict] | None:
+        return await self.inner.get_tasks(statuses=statuses, distinguish_failure=distinguish_failure)
+
+    async def set_task_status(
+        self, task_id: str, status: TaskStatus, *,
+        agent_id: str | None, client_op_id: str | None, expected_stamped_at: str | None,
+    ) -> dict | None:
+        self.writes.append({
+            'task_id': task_id, 'status': status, 'agent_id': agent_id,
+            'client_op_id': client_op_id, 'expected_stamped_at': expected_stamped_at,
+        })
+        return await self.inner.set_task_status(
+            task_id, status, agent_id=agent_id, client_op_id=client_op_id,
+            expected_stamped_at=expected_stamped_at,
+        )
+
+
+class RestampingAfterRead(RecordingTasks):
+    """Reads the real rows, then re-stamps one of them through the live server before returning."""
+
+    def __init__(self, rig: SweepRig, task_id: str, restamp: dict[str, Any]) -> None:
+        super().__init__(rig.scheduler)
+        self._rig = rig
+        self._task_id = task_id
+        self._restamp = restamp
+
+    async def get_tasks(
+        self, *, statuses: Iterable[str] | None, distinguish_failure: Literal[True],
+    ) -> list[dict] | None:
+        rows = await super().get_tasks(statuses=statuses, distinguish_failure=distinguish_failure)
+        await self._rig.defer(self._task_id, self._restamp)
+        return rows
+
+
+class UnreadableTasks(RecordingTasks):
+    async def get_tasks(
+        self, *, statuses: Iterable[str] | None, distinguish_failure: Literal[True],
+    ) -> list[dict] | None:
+        return None
+
+
+class PreDeferralServer(RecordingTasks):
+    """A server that predates the deferral gate: a landed write echoes no deferral_cleared."""
+
+    async def set_task_status(
+        self, task_id: str, status: TaskStatus, *,
+        agent_id: str | None, client_op_id: str | None, expected_stamped_at: str | None,
+    ) -> dict | None:
+        self.writes.append({'task_id': task_id, 'status': status})
+        return {'success': True}
+
+
+def _streak_of(memory: SweepMemory, task_id: str) -> int:
+    streak = memory.streaks.get(task_id)
+    return 0 if streak is None else streak[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+@pytest.mark.usefixtures('code_default_config')
+class TestExpiry:
+    """Rows 15 and 17, the claimant skip, a failed read and a pre-gate server."""
+
+    async def test_an_expired_condition_is_released_to_pending_with_one_event(self, rig: SweepRig):
+        task_id, record = await rig.until_condition('expires', expires_in=timedelta(hours=1))
+        rig.tasks = recording = RecordingTasks(rig.scheduler)
+        rig.clock.advance(3601)
+
+        report = await rig.sweep()
+
+        task = await rig.task(task_id)
+        assert task['status'] == 'pending'
+        assert 'deferral' not in (task.get('metadata') or {})
+        assert rig.queue.get_pending() == []
+        [event] = rig.expired_events()
+        assert event['task_id'] == task_id
+        assert event['data'] == {
+            'task_id': task_id, 'kind': 'until_condition', 'cause': 'expired', 'record': record,
+        }
+        assert report.flipped == 1
+        [write] = recording.writes
+        assert write['agent_id'] == SWEEP_AGENT
+        assert write['client_op_id'] == f'deferral-flip:{PROJECT_ID}:{task_id}:{record["stamped_at"]}'
+        assert write['expected_stamped_at'] == record['stamped_at']
+
+    async def test_a_restamp_racing_the_flip_wins_and_is_a_benign_skip(self, rig: SweepRig):
+        task_id, _ = await rig.until_condition('races', expires_in=timedelta(hours=1))
+        restamp = until_condition_request(datetime.now(UTC) + timedelta(days=2), 'a new condition')
+        rig.tasks = RestampingAfterRead(rig, task_id, restamp)
+        rig.clock.advance(3601)
+
+        report = await rig.sweep()
+
+        task = await rig.task(task_id)
+        assert task['status'] == 'deferred'
+        assert task['metadata']['deferral']['condition'] == 'a new condition'
+        assert report.failed == 0
+        assert report.flipped == 0
+        assert _streak_of(rig.memory, task_id) == 0
+
+    async def test_a_row_with_a_live_claimant_is_held(self, rig: SweepRig):
+        task_id, _ = await rig.until_condition('claimed', expires_in=timedelta(hours=1))
+        rig.clock.advance(3601)
+        await rig.scheduler.set_task_claimant(
+            task_id, claimant_run_id='run-live', heartbeat_at=rig.clock().isoformat(),
+        )
+
+        report = await rig.sweep()
+
+        assert (await rig.task(task_id))['status'] == 'deferred'
+        assert report.flipped == 0
+
+    async def test_a_row_whose_claimant_heartbeat_is_stale_is_released(self, rig: SweepRig):
+        task_id, _ = await rig.until_condition('stale claim', expires_in=timedelta(hours=1))
+        rig.clock.advance(3601)
+        ttl = timedelta(seconds=rig.scheduler.config.claimant_liveness_ttl_secs)
+        await rig.scheduler.set_task_claimant(
+            task_id, claimant_run_id='run-dead',
+            heartbeat_at=(rig.clock() - ttl - timedelta(seconds=1)).isoformat(),
+        )
+
+        report = await rig.sweep()
+
+        assert (await rig.task(task_id))['status'] == 'pending'
+        assert report.flipped == 1
+
+    async def test_a_failed_read_counts_failed_and_writes_nothing(self, rig: SweepRig):
+        task_id, _ = await rig.until_condition('unread', expires_in=timedelta(hours=1))
+        rig.tasks = unreadable = UnreadableTasks(rig.scheduler)
+        rig.clock.advance(3601)
+
+        report = await rig.sweep()
+
+        assert (report.failed, report.evaluated) == (1, 0)
+        assert unreadable.writes == []
+        assert (await rig.task(task_id))['status'] == 'deferred'
+
+    async def test_a_server_without_the_echo_stops_the_passs_flips(self, rig: SweepRig):
+        first, _ = await rig.until_condition('first', expires_in=timedelta(hours=1))
+        second, _ = await rig.until_condition('second', expires_in=timedelta(hours=1))
+        rig.tasks = stale = PreDeferralServer(rig.scheduler)
+        rig.clock.advance(3601)
+
+        report = await rig.sweep()
+
+        assert [write['task_id'] for write in stale.writes] == [first]
+        assert dict(report.surfaced) == {first: SurfaceReason.ECHO_MISSING}
+        assert (await rig.task(second))['status'] == 'deferred'
