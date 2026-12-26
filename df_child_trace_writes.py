@@ -86,7 +86,8 @@ class Write:
 class UnitTrace:
     """What one test unit's trace says: read_given's accesses, with a probe for each path a
     failed write call named; its connections; each write in trace order; the inet ports the tree
-    bound; every pid seen and those that ended; and each line that could not be read whole."""
+    bound; every pid seen on a line of its own and those that ended; each line that could not be
+    read whole; and each pid a successful clone in the trace returned."""
 
     accesses: tuple[GivenAccess, ...]
     connections: tuple[GivenConnection, ...]
@@ -95,6 +96,13 @@ class UnitTrace:
     pids: frozenset[int]
     ended: frozenset[int]
     unparsed: tuple[str, ...]
+    cloned: frozenset[int] = frozenset()
+
+    @property
+    def unended(self) -> frozenset[int]:
+        """The pids the trace names, on a line of their own or as a clone's result, that it does
+        not show ending."""
+        return (self.pids | self.cloned) - self.ended
 
 
 def read_unit_trace(data: bytes, root_cwd: PurePosixPath) -> UnitTrace:
@@ -120,7 +128,7 @@ def read_unit_trace(data: bytes, root_cwd: PurePosixPath) -> UnitTrace:
             )
     return UnitTrace(
         tuple(dict.fromkeys((*given.accesses, *probes))), given.connections, tuple(writes), given.bound_ports,
-        given.pids, given.ended, (*given.unparsed, *unparsed),
+        given.pids, given.ended, (*given.unparsed, *unparsed), given.cloned,
     )
 
 
