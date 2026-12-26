@@ -2,8 +2,10 @@
 
 An operator holding only a request id from ``get_merge_queue``/``merge_status``
 must be able to cancel it whether it is queued, verifying or re-verifying a
-rebased tree, with no caller blocked on its future; a request mid-CAS, a train,
-or a single being stacked into one is refused.
+rebased tree, with no caller blocked on its future.  A declared merge train is
+cancellable as a whole too (task 7309).  A request mid-CAS, a declared train
+whose CAS is in progress or whose outcome is decided, a coalesce train, and a
+single being stacked into one are refused.
 Every scene runs a real lane over a tmp repo, and reads the outcome back off
 the lane's public census, the request's own future, and main.
 """
@@ -19,19 +21,23 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    delegates_to,
     hangs_until,
     lane_scene_config,
     lane_state,
     make_lane,
     passes,
+    real_paced_verify_clock,
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from _recording_event_store import _RecordingEventStore
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import (
     GroupMergeRequest,
@@ -95,6 +101,36 @@ async def _branch(git_ops: GitOps, task_id: str, filename: str | None = None) ->
     (worktree / (filename or f'{task_id}.py')).write_text(f'{task_id} = 1\n')
     await git_ops.commit(worktree, f'Add {task_id}')
     return worktree
+
+
+async def _declared_train(
+    git_ops: GitOps, config: OrchestratorConfig, *,
+    members: tuple[str, ...] = ('root', 'tip'),
+    mark_member_done: AsyncMock | None = None,
+    train_id: str = 'train-1',
+) -> GroupMergeRequest:
+    """A declared train over *members*, root to tip.
+
+    Only the tip has a branch: it already carries every member, and the lane
+    merges only the tip branch.
+    """
+    tip = members[-1]
+    return GroupMergeRequest(
+        task_id=tip,
+        branch=QueuedBranch.parse(tip, config.git.branch_prefix),
+        worktree=await _branch(git_ops, tip),
+        pre_rebased=False,
+        task_files=None,
+        module_configs=[],
+        config=config,
+        result=asyncio.get_running_loop().create_future(),
+        train_id=train_id,
+        member_task_ids=list(members),
+        tip_branch=QueuedBranch.parse(tip, config.git.branch_prefix),
+        tip_task_id=tip,
+        status_check=AsyncMock(return_value=dict.fromkeys(members, 'merge-deferred')),
+        mark_member_done=mark_member_done or AsyncMock(),
+    )
 
 
 def _coalescing_lane(git_ops: GitOps, queue: asyncio.Queue[Any], **kwargs: Any) -> Any:
@@ -301,6 +337,253 @@ class TestCancellable:
             await _until(lambda: not tree.exists(), 'the lane disposing of its tree')
 
 
+class TestTrainCancel:
+    """A declared train is cancelled as a whole, by its own request id (task 7309)."""
+
+    async def test_a_queued_train_is_cancelled_and_its_worktree_left_to_the_lane(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        train = await _declared_train(git_ops, config)
+        await queue.put(train)
+
+        verdict = lane.cancel_request(train.request_id)
+
+        assert verdict.cancelled
+        assert (verdict.task_id, verdict.branch) == ('tip', 'tip')
+        assert verdict.lane_disposes_worktree is True
+        assert _operator_cancel_on(train) == OperatorMergeCancel(train.request_id)
+        assert lane_state(lane, train.request_id) is None
+
+    async def test_a_cancelled_queued_train_is_dropped_and_never_merged(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        verifier = FakeVerifier()
+        lane = make_lane(git_ops, queue, verifier=verifier)
+        train = await _declared_train(git_ops, config)
+        single = _request('sv', await _branch(git_ops, 'sv'), config)
+        await queue.put(train)
+        assert lane.cancel_request(train.request_id).cancelled
+
+        async with running_lane(lane) as run:
+            await queue.put(single)
+            assert (await run.outcome(single)).status == 'done'
+
+        assert verifier.verified == ['sv']
+        assert not (Path(config.project_root) / 'tip.py').exists()
+        train.mark_member_done.assert_not_awaited()
+
+    async def test_a_train_cancelled_mid_verify_is_torn_down_and_dropped(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        verifier = _CancelRecordingVerifier(scripts={'tip': hangs_until(asyncio.Event())})
+        store = _RecordingEventStore()
+        lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+        train = await _declared_train(git_ops, config)
+        single = _request('after', await _branch(git_ops, 'after'), config)
+        main_before = await git_ops.get_main_sha()
+
+        async with running_lane(lane) as run:
+            await queue.put(train)
+            await asyncio.wait_for(verifier.await_entry(), _SCENE_TIMEOUT)
+            assert lane_state(lane, train.request_id) == 'merging', 'a train verifies inline'
+
+            assert lane.cancel_request(train.request_id).cancelled
+
+            await _until(lambda: verifier.torn_down == ['tip'], 'the verify teardown')
+            await _until(
+                lambda: not lane.snapshot()['owned_merge_worktrees'],
+                'the merge worktree reap',
+            )
+            await _until(lambda: lane_state(lane, train.request_id) is None, 'the drop')
+            assert await git_ops.get_main_sha() == main_before
+            train.mark_member_done.assert_not_awaited()
+            assert _operator_cancel_on(train) == OperatorMergeCancel(train.request_id)
+            cancels = [
+                event['data'] for name, event in store.events
+                if name == str(EventType.merge_verify_cancelled)
+            ]
+            assert [row['cause'] for row in cancels] == ['abandoned']
+
+            await queue.put(single)
+            assert (await run.outcome(single)).status == 'done', 'the merger is not wedged'
+
+    async def test_a_train_whose_future_is_cancelled_by_its_waiter_mid_verify_is_dropped(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        """A plain ``Future.cancel``, as the tip workflow's own soft-cancel
+        makes, abandons an in-flight train just as an operator's cancel does."""
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        verifier = _CancelRecordingVerifier(scripts={'tip': hangs_until(asyncio.Event())})
+        lane = make_lane(git_ops, queue, verifier=verifier)
+        train = await _declared_train(git_ops, config)
+        main_before = await git_ops.get_main_sha()
+
+        async with running_lane(lane):
+            await queue.put(train)
+            await wait_responsive(
+                verifier.await_entry(), timeout=_SCENE_TIMEOUT, label="the train's verify",
+            )
+
+            train.result.cancel()
+
+            await _until(lambda: verifier.torn_down == ['tip'], 'the verify teardown')
+            await _until(lambda: lane_state(lane, train.request_id) is None, 'the drop')
+        assert await git_ops.get_main_sha() == main_before
+        train.mark_member_done.assert_not_awaited()
+        assert _operator_cancel_on(train) is None
+
+    async def test_a_train_cancelled_while_its_rebased_tree_reverifies_never_cases_again(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        reverifying, release = asyncio.Event(), asyncio.Event()
+        verifier = _CancelRecordingVerifier(
+            sequence=[passes(), hangs_until(release, entered=reverifying)],
+        )
+        store = _RecordingEventStore()
+        lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+        train = await _declared_train(git_ops, config)
+        main_before = await git_ops.get_main_sha()
+        advances: list[Any] = []
+        monkeypatch.setattr(git_ops, 'advance_main', _main_moved_under_it(advances, main_before))
+
+        async with running_lane(lane):
+            await queue.put(train)
+            await wait_responsive(
+                reverifying.wait(), timeout=_SCENE_TIMEOUT,
+                label="the train's gate re-verify to start holding",
+            )
+
+            try:
+                assert lane.cancel_request(train.request_id).cancelled
+
+                await _until(lambda: verifier.torn_down == ['tip'], 'the re-verify teardown')
+            finally:
+                release.set()
+            await _until(lambda: lane_state(lane, train.request_id) is None, 'the drop')
+        cancels = [
+            event['data'] for name, event in store.events
+            if name == str(EventType.merge_verify_cancelled)
+        ]
+        assert [row['cause'] for row in cancels] == ['abandoned']
+        assert len(advances) == 1, 'a cancelled train must not CAS again'
+        assert await git_ops.get_main_sha() == main_before
+        train.mark_member_done.assert_not_awaited()
+
+    async def test_a_train_cancelled_after_its_verify_never_cases(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        verdicts: list[Any] = []
+        train_box: list[GroupMergeRequest] = []
+
+        async def _cancel_then_pass(*args: Any, **kwargs: Any) -> VerifyResult:
+            verdicts.append(lane.cancel_request(train_box[0].request_id))
+            return passes().result
+
+        lane = make_lane(git_ops, queue, verifier=FakeVerifier(
+            scripts={'tip': delegates_to(_cancel_then_pass)},
+        ))
+        train = await _declared_train(git_ops, config)
+        train_box.append(train)
+        main_before = await git_ops.get_main_sha()
+        advances: list[Any] = []
+        advance_main = git_ops.advance_main
+
+        async def _recorded_advance(*args: Any, **kwargs: Any) -> Any:
+            advances.append(args)
+            return await advance_main(*args, **kwargs)
+
+        monkeypatch.setattr(git_ops, 'advance_main', _recorded_advance)
+        async with running_lane(lane):
+            await queue.put(train)
+            await _until(lambda: verdicts, 'the cancel from inside the verify')
+            await _until(lambda: lane_state(lane, train.request_id) is None, 'the drop')
+            await _until(
+                lambda: not lane.snapshot()['owned_merge_worktrees'],
+                'the merge worktree reap',
+            )
+
+        assert [verdict.cancelled for verdict in verdicts] == [True]
+        assert advances == [], 'a cancelled train must never CAS'
+        assert await git_ops.get_main_sha() == main_before
+        train.mark_member_done.assert_not_awaited()
+
+    async def test_a_landing_train_is_refused_and_still_lands(
+        self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        train = await _declared_train(git_ops, config)
+        advancing, release = asyncio.Event(), asyncio.Event()
+        advance_main = git_ops.advance_main
+
+        async def _held_advance(*args: Any, **kwargs: Any) -> Any:
+            advancing.set()
+            await release.wait()
+            return await advance_main(*args, **kwargs)
+
+        monkeypatch.setattr(git_ops, 'advance_main', _held_advance)
+        async with running_lane(lane) as run:
+            try:
+                await queue.put(train)
+                await wait_responsive(
+                    advancing.wait(), timeout=_SCENE_TIMEOUT, label="the train's CAS advance",
+                )
+
+                verdict = lane.cancel_request(train.request_id)
+
+                assert verdict.refusal is MergeCancelRefusal.FINALIZE_WINDOW
+                assert not train.result.done()
+            finally:
+                release.set()
+            assert (await run.outcome(train)).status == 'done'
+        assert [c.args[0] for c in train.mark_member_done.await_args_list] == ['root', 'tip']
+
+
+    async def test_a_train_parked_behind_a_predecessor_is_dropped_without_waiting(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        """The park's bound is the predecessor's verify timeout plus slack on the
+        lane clock.  A real-paced clock keeps that bound far beyond the scene's
+        timeout, so only the park's own cancel exit lets the train go."""
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        pre_verifying, release_pre = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(scripts={'pre': hangs_until(release_pre, entered=pre_verifying)})
+        lane = make_lane(git_ops, queue, verifier=verifier, clock=real_paced_verify_clock())
+        pre = _request('pre', await _branch(git_ops, 'pre'), config)
+        train = await _declared_train(git_ops, config)
+
+        async with running_lane(lane) as run:
+            try:
+                await queue.put(pre)
+                await wait_responsive(
+                    pre_verifying.wait(), timeout=_SCENE_TIMEOUT, label="the predecessor's verify",
+                )
+                await queue.put(train)
+                await _until(
+                    lambda: lane_state(lane, train.request_id) == 'merging',
+                    'the train parked behind its predecessor',
+                )
+
+                assert lane.cancel_request(train.request_id).cancelled
+
+                await _until(
+                    lambda: lane_state(lane, train.request_id) is None,
+                    'the drop, while the predecessor still verifies',
+                )
+                assert lane_state(lane, pre.request_id) == 'verifying'
+                assert 'tip' not in verifier.verified
+                train.mark_member_done.assert_not_awaited()
+            finally:
+                release_pre.set()
+            assert (await run.outcome(pre)).status == 'done'
+
+
 class TestRefused:
     async def test_a_landing_request_is_refused_and_still_lands(
         self, git_ops: GitOps, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
@@ -331,28 +614,12 @@ class TestRefused:
             release.set()
             assert (await run.outcome(request)).status == 'done'
 
-    async def test_a_train_is_refused(
+    async def test_a_coalesce_train_is_refused(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         queue: asyncio.Queue[Any] = asyncio.Queue()
         lane = make_lane(git_ops, queue)
-        tip = await _branch(git_ops, 'tip')
-        train = GroupMergeRequest(
-            task_id='tip',
-            branch=QueuedBranch.parse('tip', config.git.branch_prefix),
-            worktree=tip,
-            pre_rebased=False,
-            task_files=None,
-            module_configs=[],
-            config=config,
-            result=asyncio.get_running_loop().create_future(),
-            train_id='train-1',
-            member_task_ids=['root', 'tip'],
-            tip_branch=QueuedBranch.parse('tip', config.git.branch_prefix),
-            tip_task_id='tip',
-            status_check=AsyncMock(return_value={}),
-            mark_member_done=AsyncMock(),
-        )
+        train = await _declared_train(git_ops, config, train_id='coalesce-x')
         await queue.put(train)
 
         verdict = lane.cancel_request(train.request_id)

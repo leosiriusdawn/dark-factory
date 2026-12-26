@@ -5467,14 +5467,15 @@ def create_server(
                     'cancel reached it; poll merge_status for its outcome.'
                 ),
                 MergeCancelRefusal.FINALIZE_WINDOW: (
-                    f'Request {request_id!r} is landing (its CAS is in progress); a '
+                    f'Request {request_id!r} is landing (its CAS is in progress), '
+                    'or is a merge train whose outcome is already decided; a '
                     'cancel now could abandon a merge that still lands. Poll '
                     'merge_status for its outcome.'
                 ),
                 MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED: (
-                    f'Request {request_id!r} is, or is being stacked into, a merge '
-                    'train, and trains cannot be cancelled yet. Block the member '
-                    "tasks instead, or wait for the train's outcome."
+                    f'Request {request_id!r} is, or is being stacked into, a '
+                    'coalesce merge train, which cannot be cancelled (coalescing '
+                    "is being removed, task 13389). Wait for the train's outcome."
                 ),
             }
             state = (
@@ -5565,9 +5566,14 @@ def create_server(
              (a workflow-enqueued, recovered, or otherwise waiterless request) is
              cancelled by the merge lane itself, MergeLane.cancel_request, then
              retired as on path 4; when no TaskWorkflow awaits it, this server files
-             the merge_cancelled_by_operator L1 the workflow would have.  The lane
-             refuses a request mid-CAS or a train: cancelled False with the lane's
-             state and a ``code`` naming the refusal
+             the merge_cancelled_by_operator L1 the workflow would have.  A
+             declared merge train is cancelled by the request_id
+             get_merge_queue / merge_status list for it: its tip workflow blocks
+             and files the merge_cancelled_by_operator L1, and its other members
+             stay merge-deferred until a human unblocks the tip.  The lane
+             refuses a request mid-CAS (a train's landing included), a train
+             whose outcome is decided, or a coalesce train: cancelled False with
+             the lane's state and a ``code`` naming the refusal
              (orchestrator.merge_lane.MergeCancelRefusal).  A current-run
              outcome returns that state with 'Request already finalized; cannot
              cancel.'; an epistemic answer returns its state with the reason's hint.

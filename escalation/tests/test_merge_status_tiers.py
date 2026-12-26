@@ -1094,16 +1094,39 @@ class TestMergeCancelThroughTheLane:
         )
         assert self._escalations(tmp_path) == [], 'the attached workflow owns the cancel'
 
-    async def test_a_train_is_refused_with_its_code(self, tmp_path: Path) -> None:
-        _, current = _event_stores(tmp_path)
-        train = _lane_request(tmp_path, train=dict(
-            train_id='train-1',
+    def _train(self, tmp_path: Path, train_id: str, **flags: Any) -> MergeRequest:
+        return _lane_request(tmp_path, train=dict(
+            train_id=train_id,
             member_task_ids=['41', _TASK],
             tip_branch=QueuedBranch.parse(_BRANCH, 'task/'),
             tip_task_id=_TASK,
             status_check=AsyncMock(return_value={}),
             mark_member_done=AsyncMock(),
-        ))
+        ), **flags)
+
+    async def test_a_declared_train_is_cancelled_and_its_tip_workflow_owns_the_l1(
+        self, tmp_path: Path,
+    ) -> None:
+        """A declared train is built awaited_by_workflow, as its tip workflow
+        builds it (task 7309); that workflow files the L1, this server none."""
+        _, current = _event_stores(tmp_path)
+        train = self._train(tmp_path, 'train-1', awaited_by_workflow=True)
+        server = await self._lane_holding(tmp_path, current, train)
+
+        response = await call_merge_cancel(server, request_id=train.request_id)
+
+        assert response == {'cancelled': True, 'state': MergeState.abandoned, 'reason': None}
+        assert train.result.cancelled()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            train.result.result()
+        assert OperatorMergeCancel.carried_by(cancelled.value) == (
+            OperatorMergeCancel(train.request_id)
+        )
+        assert self._escalations(tmp_path) == [], 'the tip workflow owns the cancel'
+
+    async def test_a_coalesce_train_is_refused_with_its_code(self, tmp_path: Path) -> None:
+        _, current = _event_stores(tmp_path)
+        train = self._train(tmp_path, 'coalesce-1')
         server = await self._lane_holding(tmp_path, current, train)
 
         response = await call_merge_cancel(server, request_id=train.request_id)
@@ -1111,6 +1134,6 @@ class TestMergeCancelThroughTheLane:
         assert response['cancelled'] is False
         assert response['state'] is MergeState.queued
         assert response['code'] == 'train_cancel_unsupported'
-        assert 'Block the member' in response['reason']
+        assert 'coalesce' in response['reason']
         assert not train.result.done()
         assert self._escalations(tmp_path) == []

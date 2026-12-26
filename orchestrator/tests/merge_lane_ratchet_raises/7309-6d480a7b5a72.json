@@ -1,0 +1,18 @@
+{
+  "task_id": "7309",
+  "reason": "net-additive: task 7309's review amendment makes a cancelled declared train's log line name who cancelled it -- train_cancel.py::train_cancel_cause reads OperatorMergeCancel off the cancelled result future and otherwise says it was not an operator's merge_cancel, so a soft-cancelled train is no longer logged as an operator cancel",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/train_cancel.py",
+      "baseline": 3,
+      "current": 6
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7375,
+      "current": 7378
+    }
+  ]
+}

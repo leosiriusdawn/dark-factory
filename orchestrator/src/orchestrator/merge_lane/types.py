@@ -835,9 +835,11 @@ class MergeCancelRefusal(StrEnum):
     NOT_LIVE = 'not_live'
     """The lane holds no undecided request under that id."""
     FINALIZE_WINDOW = 'finalize_window'
-    """The request is landing; a cancel could abandon a merge that still lands."""
+    """The request is landing, or is a declared merge train whose CAS is in
+    progress or whose outcome is decided; a cancel could abandon a merge that
+    still lands."""
     TRAIN_CANCEL_UNSUPPORTED = 'train_cancel_unsupported'
-    """The request is, or is being stacked into, a merge train; see
+    """The request is a coalesce train, or a single being stacked into one; see
     ``worker.py::_train_cancel_refusal``."""
 
 
@@ -848,9 +850,10 @@ class MergeCancelVerdict:
     *task_id*/*branch* name the request the lane found, so the caller can
     retire it by branch, *state* is the ``snapshot()`` wire state it was in,
     and *awaited_by_workflow* is the request's own flag; all are empty when
-    nothing was found.  *lane_disposes_worktree* is True when the lane is still
-    re-verifying in the request's merge worktree and disposes of it itself once
-    that returns, so the caller must not reap it.
+    nothing was found.  *lane_disposes_worktree* is True when the lane disposes
+    of the request's merge worktree itself, so the caller must not reap it: for
+    every merge train, and for a single the lane is still re-verifying in its
+    merge worktree.
     """
 
     request_id: str
@@ -1057,16 +1060,20 @@ class MergeRequest:
     Default ``False`` remains a strict no-op: no payload is built, no probe is
     run, and every retry path behaves byte-identically."""
     awaited_by_workflow: bool = field(default=False, kw_only=True)
-    """True when a TaskWorkflow awaits this request's result and parks the task
-    at merge-deferred on a 'superseded' outcome
-    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``).
+    """True when a TaskWorkflow awaits this request's result: a single whose
+    workflow parks the task at merge-deferred on a 'superseded' outcome
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``),
+    or a declared train, which its tip workflow awaits
+    (``TaskWorkflow._maybe_enqueue_group_merge``, task 7309).
 
-    The coalescing pass absorbs only such requests: a coalesce train lands only
+    The coalescing pass absorbs only such singles: a coalesce train lands only
     once every member is merge-deferred, and only a workflow parks a task
     there. The default covers the MCP ``merge_request``, the stranded-branch
     reaper and journal recovery, whose submitters never park. Not journaled: a
-    recovered request's workflow died with the process. Read only on single
-    requests; a GroupMergeRequest is never a coalesce candidate."""
+    recovered request's workflow died with the process. The coalescing pass
+    reads it only on singles; a GroupMergeRequest is never a coalesce
+    candidate. ``MergeLane.cancel_request`` reports it, so the escalation
+    server files no second L1 for a cancel the awaiting workflow escalates."""
     submitted_by_settle: bool = field(default=False, kw_only=True)
     """True only on the first submission after the settle at merge entry
     (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
