@@ -275,8 +275,8 @@ typedef struct {
     Buffer bytes;
     const char *root, *policy, *retry, *not_tracing;
     Pair *fixed, *strace_env;
-    const char **removed, **never_trace, **strace_args;
-    size_t fixed_count, strace_env_count, removed_count, never_trace_count, strace_arg_count;
+    const char **removed, **never_trace, **strace_args, **second_roots;
+    size_t fixed_count, strace_env_count, removed_count, never_trace_count, strace_arg_count, second_root_count;
 } Conf;
 
 static int conf_arity(const char *tag) {
@@ -295,6 +295,7 @@ static void keep_field(Conf *conf, const char *tag, const char *const values[2])
     else if (strcmp(tag, "remove") == 0) conf->removed[conf->removed_count++] = values[0];
     else if (strcmp(tag, "never_trace") == 0) conf->never_trace[conf->never_trace_count++] = values[0];
     else if (strcmp(tag, "strace_arg") == 0) conf->strace_args[conf->strace_arg_count++] = values[0];
+    else if (strcmp(tag, "second_root") == 0) conf->second_roots[conf->second_root_count++] = values[0];
     else if (strcmp(tag, "fix") == 0) conf->fixed[conf->fixed_count++] = (Pair){values[0], values[1]};
     else if (strcmp(tag, "strace_env") == 0) conf->strace_env[conf->strace_env_count++] = (Pair){values[0], values[1]};
 }
@@ -313,6 +314,7 @@ static int read_conf(const char *path, Conf *conf) {
     conf->removed = calloc(tokens, sizeof *conf->removed);
     conf->never_trace = calloc(tokens, sizeof *conf->never_trace);
     conf->strace_args = calloc(tokens, sizeof *conf->strace_args);
+    conf->second_roots = calloc(tokens, sizeof *conf->second_roots);
     for (char *at = data + version; at < end;) {
         const char *tag = at;
         at += strlen(at) + 1;
@@ -477,19 +479,35 @@ static char *absolute(const char *path, const char *cwd) {
 }
 
 typedef struct {
+    const Conf *conf;
     const char *cwd, *session, *policy_key, *unit_dir_name, *unit_dir, *unit_temp;
     const char *untraced; /* journal.py::UntracedReason, or NULL: traced */
     char **outputs; /* absolute */
     Options options;
 } Unit;
 
-/* *value* as the command file keeps it: the unit's temporary directory and each output as placeholders. */
+/* *value* with *top* at its start replaced by the checkout placeholder, when it is *top* or lies
+   beneath it; NULL otherwise. */
+static char *beneath_checkout(const char *value, const char *top) {
+    size_t length = strlen(top);
+    if (strncmp(value, top, length) != 0 || (value[length] != '\0' && value[length] != '/')) return NULL;
+    return format("%s%s", DF_VU_CHECKOUT_PLACEHOLDER, value + length);
+}
+
+/* *value* as the command file keeps it: the unit's temporary directory and each output as
+   placeholders, then a value at or beneath a second root or the root as the checkout placeholder
+   plus the rest. Second roots come first, as observations.py::CheckoutRoots.stored maps them. */
 static char *canonical(const Unit *unit, const char *value) {
     if (strcmp(value, unit->unit_temp) == 0) return strdup(DF_VU_UNIT_TEMP_PLACEHOLDER);
     for (size_t index = 0; index < unit->options.output_count; index++)
         if (strcmp(value, unit->options.outputs[index]) == 0 || strcmp(value, unit->outputs[index]) == 0)
             return format("%s%zu%s", DF_VU_OUTPUT_PLACEHOLDER_PREFIX, index + 1, DF_VU_OUTPUT_PLACEHOLDER_SUFFIX);
-    return strdup(value);
+    for (size_t index = 0; index < unit->conf->second_root_count; index++) {
+        char *mapped = beneath_checkout(value, unit->conf->second_roots[index]);
+        if (mapped) return mapped;
+    }
+    char *mapped = beneath_checkout(value, unit->conf->root);
+    return mapped ? mapped : strdup(value);
 }
 
 static void add_field(Buffer *buffer, const char *tag, int count, ...) {
@@ -549,12 +567,13 @@ static void add_limits(Buffer *command) {
     }
 }
 
-/* The canonical command file (collector.py::render_command): argv, the environment sorted by name,
-   the processor count, the affinity and the limits. */
+/* The canonical command file (collector.py::render_command): argv, the start directory, the
+   environment sorted by name, the processor count, the affinity and the limits. */
 static int write_command(const Unit *unit, const Environment *environment) {
     Buffer command = {0};
     add_text(&command, DF_VU_COMMAND_VERSION);
     for (char **argument = unit->options.argv; *argument; argument++) add_field(&command, "arg", 1, canonical(unit, *argument));
+    add_field(&command, "cwd", 1, canonical(unit, unit->cwd));
     char **sorted = calloc(environment->count + 1, sizeof *sorted);
     memcpy(sorted, environment->entries, environment->count * sizeof *sorted);
     qsort(sorted, environment->count, sizeof *sorted, by_name);
@@ -767,6 +786,7 @@ static int run(int argc, char **argv) {
     unit.policy_key = key;
     Conf conf;
     if (current_conf(unit.session, policy, key, &conf, &why) != 0) fallback(why);
+    unit.conf = &conf;
     unit.untraced = untraced_reason(&unit.options, &conf);
 
     char *units = format("%s/%s", unit.session, DF_VU_UNITS_DIR);

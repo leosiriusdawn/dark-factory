@@ -3,7 +3,11 @@ whether it can be recorded (plans/verify-result-cache-prd-a8-recorded-runs.md A8
 
 This module is the one definition of the files df_verify_units_client.c writes into a unit's
 directory, besides the journal: the canonical command file (tagged_fields.py's framing; render_command
-and read_command), the --output copies, and the untraced mark. The tracer CPU line is the shim's,
+and read_command), the --output copies, and the untraced mark. In the command file the client writes
+the unit's temporary directory, each --output path and the checkout as placeholders. A value (an
+argv element, the start directory, an environment value) that is the checkout's root or a second
+root, or lies beneath one, is written as CHECKOUT_PLACEHOLDER plus the rest, so one command compares
+equal in every checkout. The tracer CPU line is the shim's,
 read by df_child_trace.read_tracer_cpu. A collected unit is kept as <unit_dir>/collected.json; leaf
 C2 builds the session report from those documents.
 
@@ -70,9 +74,11 @@ UNIT_TEMP_PLACEHOLDER: Final = '@DF_UNIT_TEMP@'
 #: What it writes for the n-th --output path, from 1: the prefix, n in decimal, then the suffix.
 OUTPUT_PLACEHOLDER_PREFIX: Final = '@DF_OUTPUT_'
 OUTPUT_PLACEHOLDER_SUFFIX: Final = '@'
+#: What it writes for the checkout's root, or a second root, at the start of a value.
+CHECKOUT_PLACEHOLDER: Final = '@DF_CHECKOUT@'
 COMMAND_VERSION: Final = b'df-verify-units-command/1\n'
-_ARG, _ENV, _CPUS, _CPU, _LIMIT = 'arg', 'env', 'cpus', 'cpu', 'limit'
-_COMMAND_ARITY: Final = {_ARG: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3}
+_ARG, _CWD, _ENV, _CPUS, _CPU, _LIMIT = 'arg', 'cwd', 'env', 'cpus', 'cpu', 'limit'
+_COMMAND_ARITY: Final = {_ARG: 1, _CWD: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3}
 _UNLIMITED: Final = b'unlimited'
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 _UNTRACED: Final = MappingProxyType({
@@ -221,11 +227,12 @@ def load_collected(session_dir: Path) -> tuple[CollectedUnit, ...]:
 
 
 def render_command(command: TestUnitCommand) -> bytes:
-    """The canonical command file: argv, the environment sorted by name, the processor count, the
-    affinity and the limits sorted by name, an unlimited bound as 'unlimited'."""
+    """The canonical command file: argv, the start directory, the environment sorted by name, the
+    processor count, the affinity and the limits sorted by name, an unlimited bound as 'unlimited'."""
     start = command.start
     fields: list[tuple[str, Sequence[bytes]]] = [
         *((_ARG, [os.fsencode(arg)]) for arg in command.argv),
+        (_CWD, [os.fsencode(command.cwd)]),
         *((_ENV, [name.encode(), os.fsencode(value)]) for name, value in sorted(start.env.items())),
         (_CPUS, [str(start.cpus).encode()]),
         *((_CPU, [str(cpu).encode()]) for cpu in start.affinity),
@@ -237,6 +244,7 @@ def render_command(command: TestUnitCommand) -> bytes:
 def read_command(data: bytes) -> TestUnitCommand:
     """The command a command file holds; tagged_fields.FieldsError or ValueError when it is not one."""
     argv: list[str] = []
+    cwds: list[str] = []
     env: dict[str, str] = {}
     cpus: list[int] = []
     affinity: list[int] = []
@@ -244,6 +252,8 @@ def read_command(data: bytes) -> TestUnitCommand:
     for tag, values in tagged_fields.decode(data, COMMAND_VERSION, _COMMAND_ARITY, 'the command file'):
         if tag == _ARG:
             argv.append(os.fsdecode(values[0]))
+        elif tag == _CWD:
+            cwds.append(os.fsdecode(values[0]))
         elif tag == _ENV:
             env[values[0].decode()] = os.fsdecode(values[1])
         elif tag == _CPUS:
@@ -254,8 +264,10 @@ def read_command(data: bytes) -> TestUnitCommand:
             limits[values[0].decode()] = (_read_bound(values[1]), _read_bound(values[2]))
     if len(cpus) != 1:
         raise tagged_fields.FieldsError(f'the command file names the processor count {len(cpus)} times')
+    if len(cwds) != 1:
+        raise tagged_fields.FieldsError(f'the command file names the start directory (cwd) {len(cwds)} times')
     return TestUnitCommand(
-        tuple(argv), ProcessStart(MappingProxyType(env), cpus[0], tuple(affinity), MappingProxyType(limits)),
+        tuple(argv), cwds[0], ProcessStart(MappingProxyType(env), cpus[0], tuple(affinity), MappingProxyType(limits)),
     )
 
 

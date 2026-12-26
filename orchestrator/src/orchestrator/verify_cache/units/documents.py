@@ -381,27 +381,34 @@ def _limit_pair(raw: object, where: str) -> tuple[int | None, int | None]:
 
 @dataclass(frozen=True)
 class TestUnitCommand:
-    """The command ``run`` started a unit with, outputs as placeholders (A8.4 Environment, Outputs)."""
+    """The command ``run`` started a unit with, and the directory it started in, outputs and the
+    checkout as placeholders (A8.4 Environment, Outputs)."""
 
     __test__ = False
 
     argv: tuple[str, ...]
+    cwd: str
     start: ProcessStart
 
     def __post_init__(self) -> None:
         if not self.argv:
             raise ValueError('command.argv is empty')
+        if not self.cwd:
+            raise ValueError('command.cwd is empty')
 
     def to_wire(self) -> dict[str, Any]:
-        return {'argv': list(self.argv), 'start': self.start.to_wire()}
+        return {'argv': list(self.argv), 'cwd': self.cwd, 'start': self.start.to_wire()}
 
     @classmethod
     def from_wire(cls, raw: object, where: str = 'command') -> TestUnitCommand:
-        fields = _Fields(raw, where, ('argv', 'start'))
+        fields = _Fields(raw, where, ('argv', 'cwd', 'start'))
         argv = fields.items('argv')
         if not all(isinstance(arg, str) for arg in argv):
             raise TypeError(f'{fields.at("argv")} must be a list of strings, got {argv!r}')
-        return cls(tuple(cast(list[str], argv)), ProcessStart.from_wire(fields.mapping('start'), fields.at('start')))
+        return cls(
+            tuple(cast(list[str], argv)), fields.text('cwd'),
+            ProcessStart.from_wire(fields.mapping('start'), fields.at('start')),
+        )
 
 
 @dataclass(frozen=True)
