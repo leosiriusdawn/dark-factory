@@ -12,6 +12,7 @@ was added.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Mapping
 from pathlib import Path
@@ -31,6 +32,15 @@ def write_recorder_dist_info(record_dir: Path) -> None:
     dist_info.mkdir(exist_ok=True)
     (dist_info / 'METADATA').write_text(_METADATA, encoding='utf-8')
     (dist_info / 'entry_points.txt').write_text(_ENTRY_POINTS, encoding='utf-8')
+
+
+def remove_recorder_dist_info(record_dir: Path) -> None:
+    """Undo :func:`write_recorder_dist_info`, whatever part of it ran; an ``OSError`` other than absence propagates."""
+    dist_info = record_dir / _DIST_INFO
+    (dist_info / 'METADATA').unlink(missing_ok=True)
+    (dist_info / 'entry_points.txt').unlink(missing_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        dist_info.rmdir()
 
 
 def with_agent_pytest_recording(env: Mapping[str, str], record_dir: Path) -> dict[str, str]:

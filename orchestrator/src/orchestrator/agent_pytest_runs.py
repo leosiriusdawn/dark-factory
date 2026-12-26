@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from shared.agent_pytest_recording import write_recorder_dist_info
+from shared.agent_pytest_recording import remove_recorder_dist_info, write_recorder_dist_info
 
 from orchestrator.junit_executions import failure_summary
 from orchestrator.verify_evidence import GLOBAL_MODULE
@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 _RECORD_ROOT = ('.task', 'agent-pytest')
 _WRITE_ERRORS = 'write-errors.jsonl'
+#: Makes a record dir ignore itself, so an agent's ``git add -A`` never commits it, whatever the project ignores.
+_SELF_IGNORE = '.gitignore'
 
 
 def open_record_dir(worktree: Path) -> Path | None:
@@ -51,10 +53,11 @@ def open_record_dir(worktree: Path) -> Path | None:
     record_dir = worktree.joinpath(*_RECORD_ROOT, uuid.uuid4().hex)
     try:
         record_dir.mkdir(parents=True)
+        (record_dir / _SELF_IGNORE).write_text('*\n', encoding='utf-8')
         write_recorder_dist_info(record_dir)
     except OSError:
-        shutil.rmtree(record_dir, ignore_errors=True)
         logger.warning('agent_pytest_runs: cannot create record dir %s', record_dir, exc_info=True)
+        discard_record_dir(record_dir)
         return None
     return record_dir
 
@@ -68,8 +71,20 @@ def records_exist(record_dir: Path) -> bool:
 
 
 def discard_record_dir(record_dir: Path) -> None:
-    """Remove *record_dir* and everything in it, if it is there. Never raises."""
-    shutil.rmtree(record_dir, ignore_errors=True)
+    """Remove a *record_dir* that holds no records, if it is there. Never raises.
+
+    It undoes :func:`open_record_dir` entry by entry, without a recursive
+    delete, so a coroutine may call it inline. A dir holding anything else
+    stays, with a warning.
+    """
+    try:
+        remove_recorder_dist_info(record_dir)
+        (record_dir / _SELF_IGNORE).unlink(missing_ok=True)
+        record_dir.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning('agent_pytest_runs: cannot discard record dir %s', record_dir, exc_info=True)
 
 
 def ingest_record_dir(

@@ -16,8 +16,12 @@ from typing import Any
 
 import pytest
 from shared.cli_result import SubprocessResult
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.agents.invoke import invoke_agent
+
+#: Own time one nested pytest session over the scene's few tests may spend; the wall clock is only a backstop.
+_PYTEST_OWN_TIME_BUDGET_SECS = 180.0
 
 TOP_TEST = 'tests/test_x.py'
 SUB_TEST = 'sub/tests/test_y.py'
@@ -112,16 +116,11 @@ def run_pytest(
     repo: Path, args: list[str], env: dict[str, str], cwd: Path | None = None, *, python_flags: tuple[str, ...] = (),
 ) -> PytestRun:
     """``python <python_flags> -m pytest -p no:cacheprovider <args>`` in *cwd* (default *repo*), as the agent would run it."""
-    log_dir = repo.parent / 'pytest-logs'
-    log_dir.mkdir(exist_ok=True)
-    stdout_path = log_dir / f'{len(list(log_dir.iterdir()))}.out'
-    stderr_path = stdout_path.with_suffix('.err')
-    with stdout_path.open('w') as stdout, stderr_path.open('w') as stderr:
-        done = subprocess.run(
-            [sys.executable, *python_flags, '-m', 'pytest', '-p', 'no:cacheprovider', *args],
-            cwd=cwd or repo, env=env, stdout=stdout, stderr=stderr, timeout=180, check=False,
-        )
-    return PytestRun(done.returncode, stdout_path.read_text(), stderr_path.read_text())
+    done = run_on_own_time(
+        [sys.executable, *python_flags, '-m', 'pytest', '-p', 'no:cacheprovider', *args],
+        budget=_PYTEST_OWN_TIME_BUDGET_SECS, cwd=cwd or repo, env=env,
+    )
+    return PytestRun(done.returncode, done.stdout, done.stderr)
 
 
 __all__ = [

@@ -369,7 +369,7 @@ class TestSecretEnvScrub:
             monkeypatch.setenv(name, value)
 
         rc, out, timed_out = await verify._run_cmd(
-            f"{sys.executable} -m pytest -q -p no:cacheprovider tests", repo, timeout=120.0,
+            f"{sys.executable} -m pytest -q -p no:cacheprovider tests", repo, timeout=UNREACHED_COMMAND_TIMEOUT_SECS,
         )
 
         assert (rc, timed_out) == (0, False), out

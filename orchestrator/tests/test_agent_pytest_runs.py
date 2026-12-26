@@ -382,3 +382,26 @@ def test_discarding_removes_the_dir_and_its_dist_info_and_tolerates_a_second_cal
     discard_record_dir(record_dir)
     assert not record_dir.exists()
     discard_record_dir(record_dir)
+
+
+def test_a_record_dir_is_invisible_to_git_in_a_repo_that_does_not_ignore_task(tmp_path: Path) -> None:
+    repo = tmp_path / 'plain'
+    write(repo, 'README', 'x\n')
+    git(repo, 'init', '-q')
+    opened = open_record_dir(repo)
+    assert opened is not None
+    (opened / f'{"0" * 32}.jsonl').write_text('{}\n')
+    assert git(repo, 'status', '--porcelain', '--untracked-files=all') == '?? README'
+
+
+def test_discarding_removes_its_self_ignore_too(tmp_path: Path) -> None:
+    opened = open_record_dir(tmp_path)
+    assert opened is not None
+    discard_record_dir(opened)
+    assert not opened.exists()
+
+
+def test_discarding_keeps_a_dir_that_holds_more_than_its_dist_info(record_dir: Path) -> None:
+    (record_dir / 'unexpected').write_text('')
+    discard_record_dir(record_dir)
+    assert (record_dir / 'unexpected').exists()

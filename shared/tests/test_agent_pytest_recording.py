@@ -9,6 +9,7 @@ from pathlib import Path
 from shared.agent_pytest_recording import (
     RECORD_DIR_ENV,
     RECORDER_DIR,
+    remove_recorder_dist_info,
     with_agent_pytest_recording,
     without_agent_pytest_recording,
     write_recorder_dist_info,
@@ -92,3 +93,9 @@ class TestRecorderDistInfo:
 
     def test_the_tree_tracks_no_dist_info(self) -> None:
         assert list(importlib.metadata.distributions(path=[str(RECORDER_DIR)])) == []
+
+    def test_removing_it_leaves_the_dir_empty_and_tolerates_a_second_call(self, tmp_path: Path) -> None:
+        write_recorder_dist_info(tmp_path)
+        remove_recorder_dist_info(tmp_path)
+        assert list(tmp_path.iterdir()) == []
+        remove_recorder_dist_info(tmp_path)

@@ -572,11 +572,13 @@ and a failed collector as an `error` of its own node id. Not recorded:
 **Where the files live.** `<worktree>/.task/agent-pytest/<invocation key>/<run_key>.jsonl`,
 one per session, plus `write-errors.jsonl` when the recorder could not write
 (it never fails or prints in the agent's run; the orchestrator logs one
-WARNING per line at ingestion). The same dir holds the recorder's dist-info.
+WARNING per line at ingestion). The same dir holds the recorder's dist-info
+and a `.gitignore` of `*`, so an agent's `git add -A` never commits it, even
+in a project whose own ignores do not cover `.task/`.
 At the end of the invocation, `orchestrator/src/orchestrator/agent_pytest_runs.py`
 ingests a dir that holds any `*.jsonl` on a worker thread, and removes it once
 every session is stored. A dir that holds none (the agent ran no pytest) is
-removed inline, with no thread hop. An invocation the orchestrator never saw
+removed inline, entry by entry, with no thread hop and no recursive delete. An invocation the orchestrator never saw
 end leaves its dir until worktree teardown.
 
 **How it is stored.** A session is a `verify_run` with stage `worktree`,

@@ -26,6 +26,7 @@ from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import _config, _make_transcript_workflow, fixed_prompt
 from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.project_layout import verify_outcomes_db
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.agent_pytest_runs import ingest_record_dir
 from orchestrator.agents.invoke import AgentResult
@@ -35,6 +36,8 @@ from orchestrator.verify_outcome_store import WorktreeSessionRecord, non_passing
 pytestmark = pytest.mark.medium
 
 _SINCE = datetime(2000, 1, 1, tzinfo=UTC)
+#: Own time the agent's one pytest session over two tiny files may spend; the wall clock is only a backstop.
+_PYTEST_OWN_TIME_BUDGET_SECS = 180.0
 _PASSING = 'tests/test_agent_pass.py'
 _FAILING = 'tests/test_agent_fail.py'
 
@@ -65,9 +68,9 @@ def _agent(cwd: Path, seen: dict[str, Any], then: Callable[[], AgentResult], *, 
         seen.update(kwargs)
         record_dir = kwargs['pytest_record_dir']
         if runs_pytest and record_dir is not None:
-            subprocess.run(
+            run_on_own_time(
                 [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', _PASSING, _FAILING],
-                cwd=cwd, env=_agent_env(record_dir), capture_output=True, timeout=180, check=False,
+                budget=_PYTEST_OWN_TIME_BUDGET_SECS, cwd=cwd, env=_agent_env(record_dir),
             )
         return then()
     return _side_effect
