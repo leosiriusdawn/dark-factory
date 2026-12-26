@@ -1300,9 +1300,10 @@ async def test_a_non_trigger_emits_neither_event(
 
 
 def _break_redo_submit(f: _Fixture) -> None:
-    """The redo's ``submit_task`` raises ConnectionError before recording any call."""
+    """The redo's ``submit_task`` records its attempt, then raises ConnectionError."""
 
     async def _unreachable(arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
+        f.submit_calls.append(('submit_task', arguments))
         raise ConnectionError('fused-memory unreachable')
 
     f.harness.scheduler.submit_task = _unreachable
@@ -1321,7 +1322,7 @@ async def test_a_hook_raise_after_the_trigger_is_recorded_then_re_raised(tmp_pat
     assert skipped.kwargs['data']['reason'] == 'hook_raised'
     assert skipped.kwargs['data']['error'] == 'ConnectionError'
     assert _auto_eval_events(f) == []
-    assert [c for c in f.submit_calls if c[0] == 'submit_task'] == []
+    assert [c[0] for c in f.submit_calls] == ['submit_task']
 
 
 @pytest.mark.asyncio
