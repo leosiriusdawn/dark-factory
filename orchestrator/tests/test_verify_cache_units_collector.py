@@ -264,6 +264,22 @@ def _collected_dirs(scene: _Scene) -> list[str]:
     return [unit.unit_dir for unit in collector.load_collected(scene.session_dir)]
 
 
+#: The line strace prints once the unit's process has exited, which a starved strace may not have
+#: printed yet when the client journals the unit's end.
+_EXITED = b'200 +++ exited with 0 +++\n'
+#: Pid 200 clones pid 300, which runs sleep, then exits, leaving pid 300 behind.
+_LEFT_RUNNING = b"""200 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7ee60f314a10) = 300
+300 execve("/bin/sleep", ["sleep", "100"], 0x7ffe /* 3 vars */) = 0
+200 exit_group(0) = ?
+200 +++ exited with 0 +++
+"""
+#: The same, pid 300 making no traced call: only the clone's result names it.
+_LEFT_RUNNING_CLONE_ONLY = b"""200 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7ee60f314a10) = 300
+200 exit_group(0) = ?
+200 +++ exited with 0 +++
+"""
+
+
 class TestSweep:
     def test_it_collects_each_ended_unit_with_a_final_trace_then_deletes_its_trace_and_temp(self, scene: _Scene) -> None:
         entered = _ended_unit(scene, outputs={str(scene.root.parent / 'count'): b'3'})
@@ -276,10 +292,36 @@ class TestSweep:
         assert not (unit / journal.TRACE).exists() and not Path(entered.unit_temp).exists()
         assert (unit / journal.COLLECTED).exists() and (unit / journal.OUTPUTS_DIR / '1').read_bytes() == b'3'
 
-    def test_a_held_trace_lock_waits_until_final_wait_after_the_end_then_is_incomplete(self, scene: _Scene) -> None:
-        entered = _ended_unit(scene)
+    @pytest.mark.parametrize('unprinted', [b'', _EXITED], ids=['exit-printed', 'exit-not-yet-printed'])
+    def test_a_held_trace_lock_over_no_process_still_running_is_waited_for_past_final_wait_until_released(
+        self, scene: _Scene, unprinted: bytes,
+    ) -> None:
+        entered = _ended_unit_with(scene, _read_data(scene).removesuffix(unprinted))
+        unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
         clock = _Clock()
-        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock))
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=lambda pid: False))
+
+        with held(unit / journal.TRACE_LOCK):
+            waiting = sweeping.sweep()
+            clock.now += 10 * collector.FINAL_WAIT_SECONDS
+            still_waiting = sweeping.sweep()
+            with open(unit / journal.TRACE, 'ab') as trace:
+                trace.write(unprinted)
+        released = sweeping.sweep()
+
+        assert waiting == collector.Swept(collected=0, pending=1)
+        assert still_waiting == collector.Swept(collected=0, pending=1)
+        assert released == collector.Swept(collected=1, pending=0)
+        [collected] = collector.load_collected(scene.session_dir)
+        assert collected.reasons == frozenset()
+
+    @pytest.mark.parametrize('trace', [_LEFT_RUNNING, _LEFT_RUNNING_CLONE_ONLY], ids=['own-line', 'clone-only'])
+    def test_a_held_trace_lock_over_a_process_still_running_waits_final_wait_after_the_end_then_is_incomplete(
+        self, scene: _Scene, trace: bytes,
+    ) -> None:
+        entered = _ended_unit_with(scene, trace)
+        clock = _Clock()
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=lambda pid: pid == 300))
 
         with held(journal.unit_directory(scene.session_dir, entered.unit_dir) / journal.TRACE_LOCK):
             waiting = sweeping.sweep()
