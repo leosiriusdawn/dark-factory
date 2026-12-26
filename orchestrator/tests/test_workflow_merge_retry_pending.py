@@ -37,6 +37,7 @@ from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import ConflictProbe, GitOps, TrainMembership
+from orchestrator.scheduler import BlastRadiusResult
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import StewardResolved
@@ -87,6 +88,7 @@ def _make(
     scheduler.update_task = update_task
     scheduler.set_task_status = AsyncMock()
     scheduler.get_status = AsyncMock(return_value='in-progress')
+    scheduler.handle_blast_radius_expansion = AsyncMock(return_value=BlastRadiusResult(applied=True))
     # _merge_fresh_metadata reads backend metadata before every stamp/clear.
     scheduler.get_task = AsyncMock(
         return_value={'metadata': backend_metadata if backend_metadata is not None else {}}
