@@ -21,12 +21,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import shared.locking
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeScheduler
 from _workflow_run import WorkflowRun
 from escalation.classify import SCOPE_DIVERGENCE_SUGGESTED_ACTION
 from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
+from shared.locking import is_file_path, strip_directory_locks
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
@@ -160,6 +162,27 @@ async def test_module_change_still_routes_through_blast_radius_only(tmp_path: Pa
     assert [persist for _cur, _need, persist in fs.blast_radius_calls] == [_PLAN_FILES]
     assert fs.update_task_calls == []
     assert wf.modules == _modules(_PLAN_FILES)
+
+
+@pytest.mark.asyncio
+async def test_a_record_an_allowlist_widening_made_stale_routes_through_blast_radius(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Task 3263: the record omits an entry the old allowlist classified as a directory."""
+    plan_files = ['src/a/x.py', 'tests/infra/run-all-classification.widened']
+    assert not is_file_path(plan_files[1])
+    stale = strip_directory_locks(plan_files)
+    wf, fs = _make(tmp_path, metadata={'files': stale}, modules=_modules(stale))
+    monkeypatch.setattr(
+        shared.locking, 'FILE_EXTENSIONS', shared.locking.FILE_EXTENSIONS | {'widened'},
+    )
+    assert is_file_path(plan_files[1])
+
+    result = await wf._reconcile_plan_scope(list(plan_files))
+
+    assert result.applied
+    assert [persist for _cur, _need, persist in fs.blast_radius_calls] == [plan_files]
+    assert 'tests/infra' in wf.modules
 
 
 @pytest.mark.asyncio
