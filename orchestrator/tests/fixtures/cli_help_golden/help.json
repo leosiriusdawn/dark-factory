@@ -762,6 +762,32 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "task-selector": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "task-selector index": {
+    "options": [
+      [
+        "--project-root DIRECTORY",
+        "The project checkout whose index is built; the current directory when omitted."
+      ],
+      [
+        "--commit TEXT",
+        "The commit, or a ref naming it, to index.  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache": {
     "options": [
       [

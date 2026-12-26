@@ -4,23 +4,35 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+import threading
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 
+from orchestrator.background_service import BackgroundService, BackoffPolicy
+from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.task_selector_reach import (
+    INDEX_CHECK_INTERVAL_SECS,
+    INDEX_SERVICE_NAME,
+    IndexTickStatus,
     ReachIndex,
     ReachIndexError,
+    TaskSelectorIndexer,
     build_reach_index,
     index_dir,
     latest_index,
     prune,
+    task_selector_index_service,
     write_index,
 )
 from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_selection import SelectorMode
 
 pytestmark = pytest.mark.medium
 
@@ -173,3 +185,202 @@ class TestStore:
 
         with pytest.raises(ReachIndexError, match='event-loop thread'):
             asyncio.run(read())
+
+
+_HEAD = 'f' * 40
+_REFRESH = TaskTestSelectorConfig(mode=SelectorMode.LOG, index_refresh_secs=1800)
+
+
+class _Builds:
+    """The build port: records each (project root, commit) and blocks while *release* is unset."""
+
+    def __init__(self, *, fail: BaseException | None = None) -> None:
+        self.calls: list[tuple[Path, str]] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.release.set()
+        self._fail = fail
+
+    async def __call__(self, project_root: Path, commit: str) -> None:
+        self.calls.append((project_root, commit))
+        self.started.set()
+        await self.release.wait()
+        if self._fail is not None:
+            raise self._fail
+
+
+class _Heads:
+    """The main-head port: answers *head* and records the thread and ref of every read."""
+
+    def __init__(self, head: str | None = _HEAD) -> None:
+        self.head = head
+        self.reads: list[tuple[Path, str, int]] = []
+
+    def __call__(self, project_root: Path, main_ref: str) -> str | None:
+        self.reads.append((project_root, main_ref, threading.get_ident()))
+        return self.head
+
+
+def _indexer(builds: _Builds, heads: _Heads | None = None, now: datetime = _NOW) -> TaskSelectorIndexer:
+    return TaskSelectorIndexer(head=heads or _Heads(), build=builds, clock=lambda: now)
+
+
+class TestIndexerTick:
+    async def test_mode_off_reads_nothing_and_builds_nothing(self, tmp_path):
+        builds, heads = _Builds(), _Heads()
+
+        status = await _indexer(builds, heads).run_tick(
+            tmp_path, TaskTestSelectorConfig(mode=SelectorMode.OFF), 'main',
+        )
+
+        assert status is IndexTickStatus.MODE_OFF
+        assert (builds.calls, heads.reads) == ([], [])
+
+    async def test_a_project_with_no_index_builds_one_at_mains_head(self, tmp_path):
+        builds, heads = _Builds(), _Heads()
+
+        status = await _indexer(builds, heads).run_tick(tmp_path, _REFRESH, 'trunk')
+
+        assert status is IndexTickStatus.BUILT
+        assert builds.calls == [(tmp_path, _HEAD)]
+        assert [(root, ref) for root, ref, _thread in heads.reads] == [(tmp_path, 'trunk')]
+
+    async def test_the_head_is_read_off_the_loop_thread(self, tmp_path):
+        heads = _Heads()
+
+        await _indexer(_Builds(), heads).run_tick(tmp_path, _REFRESH, 'main')
+
+        assert [thread for _root, _ref, thread in heads.reads] != [threading.get_ident()]
+
+    async def test_a_moved_head_builds_once_the_refresh_interval_has_passed(self, tmp_path):
+        await asyncio.to_thread(write_index, tmp_path, _index('a' * 40, _NOW - timedelta(seconds=1800)))
+        builds = _Builds()
+
+        status = await _indexer(builds).run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.BUILT
+        assert builds.calls == [(tmp_path, _HEAD)]
+
+    async def test_a_moved_head_inside_the_refresh_interval_builds_nothing(self, tmp_path):
+        await asyncio.to_thread(write_index, tmp_path, _index('a' * 40, _NOW - timedelta(seconds=1799)))
+        builds = _Builds()
+
+        status = await _indexer(builds).run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.NOT_DUE
+        assert builds.calls == []
+
+    async def test_a_head_equal_to_the_newest_index_builds_nothing(self, tmp_path):
+        await asyncio.to_thread(write_index, tmp_path, _index(_HEAD, _NOW - timedelta(days=3)))
+        builds = _Builds()
+
+        status = await _indexer(builds).run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.CURRENT
+        assert builds.calls == []
+
+    async def test_an_unreadable_head_builds_nothing(self, tmp_path):
+        builds = _Builds()
+
+        status = await _indexer(builds, _Heads(head=None)).run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.NO_HEAD
+        assert builds.calls == []
+
+    async def test_concurrent_ticks_start_at_most_one_build(self, tmp_path):
+        builds = _Builds()
+        builds.release.clear()
+        indexer = _indexer(builds)
+
+        first = asyncio.create_task(indexer.run_tick(tmp_path, _REFRESH, 'main'))
+        await builds.started.wait()
+        second = await indexer.run_tick(tmp_path, _REFRESH, 'main')
+        builds.release.set()
+
+        assert second is IndexTickStatus.BUSY
+        assert await first is IndexTickStatus.BUILT
+        assert builds.calls == [(tmp_path, _HEAD)]
+
+    async def test_a_finished_build_frees_the_next_tick(self, tmp_path):
+        builds = _Builds()
+        indexer = _indexer(builds)
+
+        await indexer.run_tick(tmp_path, _REFRESH, 'main')
+        status = await indexer.run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.BUILT
+        assert len(builds.calls) == 2
+
+    async def test_a_failed_build_logs_and_does_not_raise(self, tmp_path, caplog):
+        builds = _Builds(fail=RuntimeError('graph build exploded'))
+        indexer = _indexer(builds)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.task_selector_reach'):
+            status = await indexer.run_tick(tmp_path, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.FAILED
+        assert 'graph build exploded' in caplog.text
+        assert _HEAD in caplog.text
+        assert await indexer.run_tick(tmp_path, _REFRESH, 'main') is IndexTickStatus.FAILED
+
+
+class TestDefaultPorts:
+    async def test_the_default_ports_build_the_index_of_mains_head_in_a_subprocess(self, tmp_path):
+        repo = seed_repo(tmp_path / 'project', RepoSeed(files=tuple(_FILES.items()), message='seed'))
+        head = GitCli(repo).main_head()
+
+        status = await TaskSelectorIndexer(clock=lambda: _NOW).run_tick(repo, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.BUILT
+        stored = await asyncio.to_thread(latest_index, repo)
+        assert stored is not None
+        assert stored.commit == head
+        assert stored.reachable_tests(['pkg/core.py']) == {'tests/test_transitive.py', 'tests/test_local.py'}
+
+    async def test_a_failed_subprocess_build_is_a_failed_tick_naming_the_commit(self, tmp_path, caplog):
+        repo = seed_repo(tmp_path / 'project', RepoSeed(files=tuple(_FILES.items()), message='seed'))
+        missing = '0' * 40
+        indexer = TaskSelectorIndexer(head=lambda _root, _ref: missing, clock=lambda: _NOW)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.task_selector_reach'):
+            status = await indexer.run_tick(repo, _REFRESH, 'main')
+
+        assert status is IndexTickStatus.FAILED
+        assert missing in caplog.text
+        assert not index_dir(repo).exists()
+
+
+class TestIndexService:
+    def _service(self, config: Callable[[], OrchestratorConfig], indexer: TaskSelectorIndexer) -> BackgroundService:
+        return task_selector_index_service(
+            config, backoff=BackoffPolicy(), stop_timeout_secs=5.0, max_failure_logs=3, streak_port=None,
+            indexer=indexer,
+        )
+
+    def test_the_service_is_named_and_paced(self, tmp_path):
+        service = self._service(lambda: OrchestratorConfig(project_root=tmp_path), _indexer(_Builds()))
+
+        assert isinstance(service, BackgroundService)
+        assert (service.name, service.interval_secs) == (INDEX_SERVICE_NAME, INDEX_CHECK_INTERVAL_SECS)
+        assert INDEX_SERVICE_NAME == 'task-selector-index'
+
+    async def test_a_pass_ticks_the_configured_project_on_its_main_branch(self, tmp_path):
+        config = OrchestratorConfig(project_root=tmp_path, task_test_selector=_REFRESH)
+        builds, heads = _Builds(), _Heads()
+
+        assert await self._service(lambda: config, _indexer(builds, heads)).pass_fn() is None
+
+        assert builds.calls == [(tmp_path, _HEAD)]
+        assert [(root, ref) for root, ref, _thread in heads.reads] == [(tmp_path, config.git.main_branch)]
+
+    async def test_a_pass_reads_the_config_per_pass(self, tmp_path):
+        current = [OrchestratorConfig(project_root=tmp_path, task_test_selector=_REFRESH)]
+        builds = _Builds()
+        service = self._service(lambda: current[0], _indexer(builds))
+        current[0] = OrchestratorConfig(
+            project_root=tmp_path, task_test_selector=TaskTestSelectorConfig(mode=SelectorMode.OFF),
+        )
+
+        await service.pass_fn()
+
+        assert builds.calls == []
