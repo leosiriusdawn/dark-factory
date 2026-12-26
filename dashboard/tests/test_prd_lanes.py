@@ -18,7 +18,7 @@ import pytest
 from _prd_lanes_tree import Scenario, holder_processes, lanes_tree, sidecar, tree_tasks
 from shared.capability_manifest import parse_capability_manifest
 from shared.process_identity import Liveness
-from shared.task_deferral import NeedsHumanReason
+from shared.task_deferral import EscalationState, NeedsHumanReason, escalation_state_of
 from shared.task_statuses import TERMINAL
 
 from dashboard.data.datum import Datum, DatumState
@@ -77,12 +77,14 @@ def lanes_inputs(tree: Mapping[str, Scenario]) -> PrdViewInputs:
         if task.status not in TERMINAL
     ]
     escalations: dict[int, tuple[str, ...]] = {}
+    hold_escalations: dict[str, EscalationState] = {}
     started: dict[int, datetime] = {}
     completed: dict[int, datetime] = {}
     documents: dict[str, PrdDocument] = {}
     for scenario in tree.values():
         for filed in scenario.escalations:
-            if filed.level == HUMAN_LEVEL:
+            hold_escalations[filed.escalation_id] = escalation_state_of(filed.status)
+            if filed.level == HUMAN_LEVEL and filed.status == 'pending':
                 escalations[filed.task_id] = (*escalations.get(filed.task_id, ()), filed.escalation_id)
         started.update(scenario.started)
         completed.update(scenario.completed)
@@ -105,6 +107,7 @@ def lanes_inputs(tree: Mapping[str, Scenario]) -> PrdViewInputs:
         activity=_fresh(activity),
         documents=_fresh(MappingProxyType(documents)),
         liveness=_fresh(MappingProxyType(read_liveness(session_holders(rows)))),
+        hold_escalations=_fresh(MappingProxyType(hold_escalations)),
     )
 
 
@@ -243,6 +246,8 @@ _NEEDING_A_HUMAN: Mapping[str, tuple[int, NeedsHumanReason]] = MappingProxyType(
     'condition_expiry_overdue': (316, NeedsHumanReason.EXPIRY_OVERDUE),
     'invalid_record': (317, NeedsHumanReason.INVALID_RECORD),
     'legacy_record': (318, NeedsHumanReason.LEGACY_UNKNOWN),
+    'escalation_ruled': (392, NeedsHumanReason.ESCALATION_RULED),
+    'escalation_unread': (393, NeedsHumanReason.ESCALATION_UNKNOWN),
 })
 """Each scenario whose one deferral needs a human: that member and why."""
 
@@ -257,8 +262,10 @@ def test_parked_needs_every_open_member_held_by_a_recorded_trigger(wire, tree):
         wire, tree,
         'parked_caller_kinds', 'parked_one_unrecorded', 'all_planning', 'held_by_dead_session',
         *_NEEDING_A_HUMAN, 'milestone_unfired', 'milestone_fired', 'milestone_malformed',
+        'parked_by_escalation',
     ) == {
         'parked_caller_kinds': 'parked',
+        'parked_by_escalation': 'parked',
         'parked_one_unrecorded': 'stuck',
         'all_planning': 'stuck',
         'held_by_dead_session': 'stuck',
@@ -280,6 +287,29 @@ def test_a_session_hold_whose_liveness_was_not_read_needs_a_human(tree):
     assert parked['lane'] == 'stuck'
     assert parked['state_line'] == _needs_human_line(283, NeedsHumanReason.LIVENESS_UNKNOWN)
     assert parked['detail']['needs_human_refs'] == [{'task_id': 283, 'reason': 'liveness_unknown'}]
+
+
+def test_a_hold_on_a_pending_escalation_is_parked_and_needs_no_human(wire, tree):
+    parked = row(wire, tree, 'parked_by_escalation')
+
+    assert parked['state_line'] == 'held: 1 deferred with a recorded trigger'
+    assert parked['detail']['needs_human_refs'] == []
+    assert 'need a human' not in parked['state_line']
+
+
+def test_a_hold_on_a_ruled_escalation_names_its_ruling(wire, tree):
+    ruled = row(wire, tree, 'escalation_ruled')
+
+    assert ruled['detail']['needs_human_refs'] == [{'task_id': 392, 'reason': 'escalation_ruled'}]
+    assert ruled['state_line'].endswith('#392 (escalation ruled)')
+
+
+def test_a_hold_whose_escalation_was_not_read_needs_a_human(wire, tree):
+    unread = row(wire, tree, 'escalation_unread')
+
+    assert unread['detail']['needs_human_refs'] == [
+        {'task_id': 393, 'reason': 'escalation_unknown'},
+    ]
 
 
 def test_every_needs_human_reason_has_its_text():

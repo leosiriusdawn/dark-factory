@@ -904,6 +904,8 @@ def _file_lane_escalations(root: Path, tree: Mapping[str, Scenario]) -> None:
                 status='pending',
                 level=filed.level,
             ))
+            if filed.status != 'pending':
+                queue.resolve(filed.escalation_id, 'ruled', resolved_by='interactive')
 
 
 def _furnish_lanes(

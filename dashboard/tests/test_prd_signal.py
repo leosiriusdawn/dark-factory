@@ -333,6 +333,7 @@ def signal_view(documents: Mapping[str, PrdDocument]) -> PrdView:
         activity=fresh(TaskActivity(MappingProxyType({}), MappingProxyType({}), frozenset(), None)),
         documents=fresh(MappingProxyType(dict(documents))),
         liveness=fresh(MappingProxyType({})),
+        hold_escalations=fresh(MappingProxyType({})),
     )
     datum = build_prd_view(inputs, now=NOW)
     assert datum.value is not None, datum.reason
