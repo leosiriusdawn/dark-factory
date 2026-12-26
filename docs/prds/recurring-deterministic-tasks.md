@@ -329,3 +329,18 @@ path; the gauge computation is per-root, ms-scale, in the dashboard.
    dark_factory's store, because its timer instance already ran from the dark-factory checkout,
    and all three timer instances retire. The seed payloads live in OPERATIONS.md
    §"Orphaned-worktree reclaim (04:00)" and §"Nightly legibility transcript check (04:00)".
+
+   **Demonstrated in r6 (task 15412, B10), measured 2026-12-26T04:03Z:** each chain turned
+   once. Read through `get_task` on the seeds and successors, `find_tasks_by_metadata` on key
+   `recurrence`, and `GET /api/v2/dashboard/invariants` (served_at
+   2026-12-26T04:03:43Z, dark-factory root `chains`, from
+   `dashboard/src/dashboard/data/recurrence_gauge.py::chain_state`). Every seed was dated
+   2026-12-26T04:00:00+00:00 and passed its predicate.
+
+   | key | seed id | seed `done_provenance.kind` | link-2 id (`minted_from` = seed) | link-2 `milestone.at` | gauge link_id/state |
+   |---|---|---|---|---|---|
+   | `orphaned-worktree-reclaim` | 15409 | `deterministic-milestone` | 15495 | 2026-12-27T04:00:26+00:00 | 15495 / `scheduled` |
+   | `legibility-transcript-check-dark-factory` | 15410 | `deterministic-milestone` | 15496 | 2026-12-27T04:00:32+00:00 | 15496 / `scheduled` |
+   | `legibility-transcript-check-reify` | 15411 | `deterministic-milestone` | 15497 | 2026-12-27T04:00:39+00:00 | 15497 / `scheduled` |
+
+   Each link-2 `at` is its seed's terminal time + 86400 s (C-3, C-6).
