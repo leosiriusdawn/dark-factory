@@ -548,7 +548,8 @@ class TestReportTotals:
 
 def _cited_run(recording_id: int, ran_at: str, test: str = 'free_vibration::cantilever') -> dict[str, Any]:
     return {'cites': {'recording_id': recording_id, 'evidence_event_id': 70 + recording_id},
-            'run': {**_recorded_run(), 'test_unit': f'{_PROGRAM}${test}', 'ran_at': ran_at}}
+            'run': {**_recorded_run(), 'test_unit': f'{_PROGRAM}${test}', 'ran_at': ran_at},
+            'of_no_use_to_begin': False}
 
 
 def _recordings(**changes: Any) -> dict[str, Any]:
@@ -606,6 +607,18 @@ class TestRecordings:
     def test_two_runs_citing_one_recording_are_refused(self):
         runs = [_cited_run(1, '2026-12-25T15:00:00+00:00'), _cited_run(1, '2026-12-25T16:00:00+00:00')]
         _refused(docs.load_recordings, _recordings(runs=runs), 'recording_id')
+
+    def test_a_run_marked_of_no_use_to_begin_round_trips_marked(self):
+        marked = {**_cited_run(1, '2026-12-25T15:00:00+00:00'), 'of_no_use_to_begin': True}
+        recordings = docs.load_recordings(_text(_recordings(runs=[marked, _cited_run(2, '2026-12-25T17:00:00+00:00')])))
+
+        assert docs.load_recordings(docs.dump_recordings(recordings)) == recordings
+        assert [run.of_no_use_to_begin for run in recordings.runs] == [True, False]
+
+    def test_a_run_without_its_mark_is_refused_naming_it(self):
+        unmarked = _cited_run(1, '2026-12-25T15:00:00+00:00')
+        del unmarked['of_no_use_to_begin']
+        _refused(docs.load_recordings, _recordings(runs=[unmarked]), 'of_no_use_to_begin')
 
 
 def _pass(**changes: Any) -> dict[str, Any]:

@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
@@ -82,6 +82,12 @@ def _programs_document(**overrides: Any) -> dict[str, Any]:
 
 def _left_out(*programs: str) -> tuple[ProgramTests, ...]:
     return tuple(ProgramTests(program, _PROGRAMS[program][0]) for program in programs)
+
+
+def _cited(citation: docs.Citation, recorded: docs.RecordedRun, of_no_use_to_begin: bool) -> docs.CitedRun:
+    if of_no_use_to_begin:
+        return docs.CitedRun(citation, recorded, of_no_use_to_begin=True)
+    return docs.CitedRun(citation, recorded)
 
 
 class _Scene:
@@ -159,10 +165,13 @@ class _Scene:
 
     def start(
         self, runs: list[docs.RecordedRun], builds: list[docs.RecordedBuild], *, warm_base: bool = False,
-        **given: Any,
+        of_no_use_to_begin: Collection[int] = (), **given: Any,
     ) -> None:
+        """A session whose recordings are *runs*, each cited by its 1-based position, and *builds*; the
+        runs at the positions *of_no_use_to_begin* names are marked of no use to begin."""
         recordings = docs.SessionRecordings(
-            tuple(docs.CitedRun(docs.Citation(index, 7), recorded) for index, recorded in enumerate(runs, 1)),
+            tuple(_cited(docs.Citation(index, 7), recorded, index in of_no_use_to_begin)
+                  for index, recorded in enumerate(runs, 1)),
             tuple(docs.CitedBuild(index, 7, built) for index, built in enumerate(builds, 1)),
         )
         self.recordings_path.write_text(docs.dump_recordings(recordings))
@@ -455,6 +464,31 @@ class TestTheLaunch:
         scene.start([*newer, *scene.every_unit()], [scene.build(program) for program in _PROGRAMS], classes=_RUST_ON)
 
         assert isinstance(scene.verdict(), begin.LeftOut)
+
+    @pytest.mark.defect('followup:15448:1fa2a263a03c5cc8')
+    def test_a_recording_of_no_use_to_begin_builds_its_program_though_its_launch_is_equal(
+        self, scene: _Scene,
+    ) -> None:
+        scene.start(scene.every_unit(), [scene.build(program) for program in _PROGRAMS], classes=_RUST_ON,
+                    of_no_use_to_begin={1})
+
+        begun = scene.begun()
+
+        assert begun.answer == docs.BuildAnswer((_PROGRAM,), _left_out(_OTHER), ())
+        assert begin.Built(
+            _PROGRAM, begin.BuildReason.UNIT_RUNS, docs.rust_unit_id(_PROGRAM, 'tests::one'), DecisionReason.NOT_HELD,
+        ) in begun.verdicts
+
+    def test_an_older_recording_not_marked_still_holds_past_a_newer_marked_one(self, scene: _Scene) -> None:
+        newer = replace(scene.unit('tests::one'), ran_at=NOW + timedelta(minutes=1))
+        scene.start([newer, *scene.every_unit()], [scene.build(program) for program in _PROGRAMS], classes=_RUST_ON,
+                    of_no_use_to_begin={1})
+
+        verdict = scene.verdict()
+
+        assert isinstance(verdict, begin.LeftOut), verdict
+        [one] = [unit for unit in verdict.units if unit.test_unit == docs.rust_unit_id(_PROGRAM, 'tests::one')]
+        assert one.held is not None and one.held.cites.recording_id == 2
 
 
 @pytest.fixture
