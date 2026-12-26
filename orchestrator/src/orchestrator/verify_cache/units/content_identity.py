@@ -3,7 +3,7 @@ sha256 of its loaded sections without the build id and without debug sections, r
 by a small struct parser.
 
 What counts: the header's class, byte order, type, machine, entry and flags, then each allocated
-section that is not a debug section, in file order, by its name, type, flags, address, size, entry
+section that is not a debug section, in section-table order, by its name, type, flags, address, size, entry
 size, alignment and bytes. A section the file holds no bytes for (SHT_NOBITS) counts by those fields
 alone. An allocated note section counts note by note, without the GNU build-id note. Debug sections are
 the ones named ``.debug*`` or ``.zdebug*``, allocated or not: rustc writes a per-session suffix into
@@ -49,7 +49,7 @@ class SectionDigest:
 
 @dataclass(frozen=True)
 class ContentIdentity:
-    """A program's identity, and the counted sections it is made of, in file order."""
+    """A program's identity, and the counted sections it is made of, in section-table order."""
 
     digest: str
     sections: tuple[SectionDigest, ...]

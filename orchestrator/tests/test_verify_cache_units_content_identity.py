@@ -18,7 +18,7 @@ from orchestrator.verify_cache.units import content_identity as ci
 
 SHT_PROGBITS, SHT_STRTAB, SHT_NOTE, SHT_NOBITS = 1, 3, 7, 8
 SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR, SHF_MERGE, SHF_STRINGS = 0x1, 0x2, 0x4, 0x10, 0x20
-NT_GNU_BUILD_ID, NT_GNU_PROPERTY = 3, 5
+NT_GNU_ABI_TAG, NT_GNU_BUILD_ID, NT_GNU_PROPERTY = 1, 3, 5
 _HEADER = '16sHHIQQQIHHHHHH'
 _SECTION = 'IIQQQQIIQQ'
 _SHN_XINDEX = 0xFFFF
@@ -144,12 +144,30 @@ class TestWhatTheIdentityKeeps:
         assert first.digest != second.digest
         assert ci.differing_sections(first, second) == (section,)
 
-    def test_the_identity_names_each_loaded_section_in_file_order(self, tmp_path: Path) -> None:
+    def test_the_identity_names_each_loaded_section_in_section_table_order(self, tmp_path: Path) -> None:
         identity = _identity(tmp_path, 'a', _image(_program()))
 
         assert [section.name for section in identity.sections] == [
             '.interp', '.note.gnu.property', '.note.gnu.build-id', '.text', '.bss',
         ]
+
+    @pytest.mark.parametrize(('abi_tag', 'build_id', 'differing'), [
+        (b'\0' * 16, b'\x02' * 20, ()),
+        (b'\0' * 12 + b'\x01\0\0\0', b'\x01' * 20, ('.note',)),
+    ], ids=['build_id_only', 'abi_tag'])
+    def test_one_note_section_holding_a_build_id_and_another_note_counts_only_the_other(
+        self, tmp_path: Path, abi_tag: bytes, build_id: bytes, differing: tuple[str, ...],
+    ) -> None:
+        def program(abi_tag: bytes, build_id: bytes) -> list[Section]:
+            notes = _note(b'GNU\0', NT_GNU_ABI_TAG, abi_tag) + _note(b'GNU\0', NT_GNU_BUILD_ID, build_id)
+            return [Section('.note', SHT_NOTE, SHF_ALLOC, 0x300, notes, align=4),
+                    Section('.text', flags=SHF_ALLOC | SHF_EXECINSTR, address=0x1000, data=b'\x90' * 32, align=16)]
+
+        first = _identity(tmp_path, 'a', _image(program(b'\0' * 16, b'\x01' * 20)))
+        second = _identity(tmp_path, 'b', _image(program(abi_tag, build_id)))
+
+        assert (first.digest == second.digest) is (differing == ())
+        assert ci.differing_sections(first, second) == differing
 
     def test_a_section_only_one_build_has_is_named(self, tmp_path: Path) -> None:
         sections = _program()
