@@ -2560,7 +2560,8 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         Each drive builds its OWN tmp repo and mints its OWN fresh session
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
-        config-dir handle, the session-start callback and the reserve's
+        config-dir handle, the pytest record dir (its last component minted
+        fresh for each invocation), the session-start callback and the reserve's
         work-class function (objects with no value equality) and everything
         derived from the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
@@ -2571,6 +2572,7 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         out = dict(cap.kwargs)
         out['cwd'] = Path(out['cwd']).relative_to(repo)
         out['config_dir'] = Path(out['config_dir'].path).relative_to(repo)
+        out['pytest_record_dir'] = Path(out['pytest_record_dir']).parent.relative_to(repo)
         out['mcp_config'] = json.loads(
             json.dumps(out['mcp_config']).replace(str(repo), '<repo>')
         )
