@@ -321,7 +321,9 @@ _REFUSALS = [
             escalation_id,
             id=f'escalation-{escalation_id!r}',
         )
-        for escalation_id in ('esc-1/../x', 'esc 1', 'x-1', 'esc-', 'esc-1\\x')
+        for escalation_id in (
+            'esc-1/../x', 'esc 1', 'x-1', 'esc-', 'esc-1\\x', 'esc-*', 'esc-4681-?', 'esc-[1]',
+        )
     ),
     pytest.param(
         _escalation(escalation_id='esc-' + '9' * 197),

@@ -173,7 +173,9 @@ LAPSE_OVERDUE_AFTER_SECS: Final = 2 * DEFAULT_SWEEP_INTERVAL_SECS
 CONDITION_MAX_CHARS: Final = 500
 REASON_MAX_CHARS: Final = 2000
 ESCALATION_ID_MAX_CHARS: Final = 200
-_ESCALATION_ID_SHAPE: Final = re.compile(r'esc-[^/\\\s]+')
+_ESCALATION_ID_SHAPE: Final = re.compile(r'esc-[A-Za-z0-9._:-]+')
+"""The characters escalation ids are minted from: no path separator, and no glob metacharacter
+for ``EscalationQueue``'s archive ``rglob`` to expand into another record."""
 
 
 def parse_utc_timestamp(value: str | datetime) -> datetime:
@@ -202,7 +204,7 @@ def _non_blank(text: str) -> str:
 def _escalation_id_shaped(text: str) -> str:
     if _ESCALATION_ID_SHAPE.fullmatch(text) is None:
         raise PydanticCustomError(
-            'invalid_value', 'must be esc- followed by no path separator or whitespace'
+            'invalid_value', 'must be esc- followed by letters, digits, ".", "_", ":" or "-"'
         )
     return text
 

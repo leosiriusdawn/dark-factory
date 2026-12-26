@@ -346,7 +346,7 @@ def _read_holder(pid: int, proc_root: Path) -> ProcessIdentity:
     return identity
 
 
-def _read_escalation(escalation_id: str, queue_dir: Path) -> None:
+def _require_pending_escalation(escalation_id: str, queue_dir: Path) -> None:
     """Refuse unless *escalation_id* is pending in the queue at *queue_dir*; creates nothing."""
     escalation = EscalationQueue(queue_dir).get(escalation_id) if queue_dir.is_dir() else None
     if escalation is None:
@@ -396,7 +396,7 @@ async def _corroborate_request(
     if isinstance(request, HeldBySessionRequest):
         return await asyncio.to_thread(_read_holder, request.holder_pid, proc_root)
     if isinstance(request, UntilEscalationRequest):
-        await asyncio.to_thread(_read_escalation, request.escalation_id, escalation_queue)
+        await asyncio.to_thread(_require_pending_escalation, request.escalation_id, escalation_queue)
     if isinstance(request, CarriedByRequest):
         try:
             await read_task(str(request.carrier_task_id))
