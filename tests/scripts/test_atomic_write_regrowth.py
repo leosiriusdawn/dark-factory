@@ -485,6 +485,19 @@ _ALLOWED_RENAMERS = {
         'bytes exactly. Its sibling text writers in units/collector.py delegate '
         'to atomic_write_text. A migration candidate if safe_io ever gains a '
         'bytes writer. Added by task 15445.',
+    # --- task 15447
+    ('orchestrator/src/orchestrator/verify_cache/units/decide.py', 'write_decision'):
+        'DIRECTORY PUBLISH, not a file write. A unit\'s decision is a directory, '
+        '<session>/decided/<key>/, holding decision.json and, for a held unit, '
+        'the held descriptor, the expected command bytes and outputs/. The '
+        'compiled client (df_verify_units_client.c) takes the directory\'s '
+        'existence as "decided" and then reads its files, so every file must be '
+        'present before the name appears: write_decision fills a mkdtemp '
+        'staging directory and renames it into place whole. atomic_write_text '
+        'publishes one file at a time, and takes str where the held descriptor, '
+        'command and outputs are bytes, so it cannot give that guarantee. '
+        'Inside the private staging directory, decision.json still goes '
+        'through atomic_write_text. Added by task 15447.',
 }
 
 
