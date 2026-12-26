@@ -198,23 +198,31 @@ def with_chain_as_built(
     Its members: *req* alone when nothing chained; *req* then each link when
     *chain* did. Its truncation: where *chain* stopped short of the links it
     was handed, and why; none when it did not. Both are read off the one
-    *chain*. Left without members when the chain's links cannot be named,
-    and never raises.
+    *chain*, and each is left unrecorded, with a WARNING, when it cannot be
+    read, so this never raises.
     """
     base = facts if facts is not None else MergeVerifyDispatchFacts()
+    members = _members_or_none(req, chain)
+    covered = base if members is None else base.covering(members)
+    return covered.truncated_by(_truncation_or_none(req, chain))
+
+
+def _members_or_none(req: MergeRequest, chain: ChainResult | None) -> ChainMembers | None:
     try:
-        members = _chain_members(req, chain)
+        return _chain_members(req, chain)
     except Exception:
         logger.warning('merge pool facts: no chain members for %s', req.request_id, exc_info=True)
-        return base
-    covered = base if members is None else base.covering(members)
-    return covered.truncated_by(_chain_truncation(chain))
-
-
-def _chain_truncation(chain: ChainResult | None) -> ChainTruncation | None:
-    if chain is None or chain.truncated_reason is None or chain.truncated_at is None:
         return None
-    return ChainTruncation(chain.truncated_reason, chain.truncated_at)
+
+
+def _truncation_or_none(req: MergeRequest, chain: ChainResult | None) -> ChainTruncation | None:
+    if chain is None:
+        return None
+    try:
+        return ChainTruncation.of(chain.truncated_reason, chain.truncated_at)
+    except Exception:
+        logger.warning('merge pool facts: no chain truncation for %s', req.request_id, exc_info=True)
+        return None
 
 
 def _chain_members(req: MergeRequest, chain: ChainResult | None) -> ChainMembers | None:

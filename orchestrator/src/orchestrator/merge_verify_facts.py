@@ -127,12 +127,37 @@ CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(
 )
 
 
+class ChainTruncationViolation(ValueError):
+    """A chain truncation missing its reason or its task, or naming an unknown reason; the message names both values."""
+
+
 @dataclasses.dataclass(frozen=True)
 class ChainTruncation:
     """Where a chain build stopped short of the links it was handed, and why."""
 
     reason: ChainTruncationReason
     at_task_id: str
+
+    def __post_init__(self) -> None:
+        if self.reason not in CHAIN_TRUNCATION_REASONS or not self.at_task_id:
+            raise ChainTruncationViolation(
+                f'known_reason_and_task: a truncation names a known reason and the '
+                f'first request left out (reason={self.reason!r}, at_task_id={self.at_task_id!r})'
+            )
+
+    @classmethod
+    def of(
+        cls, reason: ChainTruncationReason | None, at_task_id: str | None,
+    ) -> ChainTruncation | None:
+        """The truncation a build reported as *reason* at *at_task_id*; None when it reported none."""
+        if reason is None and at_task_id is None:
+            return None
+        if reason is None or at_task_id is None:
+            raise ChainTruncationViolation(
+                f'truncated_together: a chain build names its truncation reason and the '
+                f'first request it left out together (reason={reason}, at={at_task_id})'
+            )
+        return cls(reason, at_task_id)
 
     def event_fields(self) -> dict[str, str]:
         return {'chain_truncated_reason': self.reason, 'chain_truncated_at': self.at_task_id}
