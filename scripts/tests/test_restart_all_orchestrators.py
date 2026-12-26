@@ -3505,9 +3505,9 @@ def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
     slots: a plain sweep dispatches them first, and on --drain UNIT_C's gate
     is held verifying until their restarts have begun. They then hold until
     UNIT_C is ready (at once on a plain sweep; on --drain, once its idle poll
-    is in the trace) and a second more, so a third restart started past the
-    cap would be in flight beside them. dark-factory's restart begins only
-    after every other unit's has ended."""
+    is in the trace) and then for a hold that scales with host load, so a
+    third restart started past the cap would be in flight beside them.
+    dark-factory's restart begins only after every other unit's has ended."""
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
@@ -3517,9 +3517,11 @@ def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
             UNIT_SELF: _hb_drain([]),
         },
     )
+    # The hold is time without progress, so it is capped well under the stall bound.
+    hold_secs = load_scaled_grace(1, cap_secs=_SWEEP_STALL_TIMEOUT_SECS // 3)
     state = _load_state(state_path)
     for unit in (UNIT_R, UNIT_S):
-        state["units"][unit].update(restart_barrier=2, restart_hold_secs=1)
+        state["units"][unit].update(restart_barrier=2, restart_hold_secs=hold_secs)
         if drain:
             state["units"][unit]["restart_hold_until_line"] = [str(trace_path), f"idle\t{UNIT_C}"]
     state_path.write_text(json.dumps(state))
@@ -3531,7 +3533,9 @@ def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
 
     state = _load_state(state_path)
     events = _restart_events(state)
-    context = f"events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    context = (
+        f"hold_secs={hold_secs} events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
     assert result.returncode == 0, context
     assert sorted([unit for event, unit, _ in events if event == "begin"][:2]) == sorted(
         [UNIT_R, UNIT_S]
