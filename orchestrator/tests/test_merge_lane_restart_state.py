@@ -10,7 +10,12 @@ test does not exist.
 """
 from __future__ import annotations
 
+import ast
+import enum
 import textwrap
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -23,9 +28,10 @@ from orchestrator.merge_lane.restart_state import (
     NotSchedulingState,
     OwnerTask,
     Rebuilt,
-    Restored,
     RestartTest,
+    Restored,
     StateName,
+    labelled,
 )
 
 # The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
@@ -35,7 +41,263 @@ pytestmark = [
     pytest.mark.medium,
 ]
 
-SEED_LANE = 'orchestrator/src/orchestrator/merge_lane/'
+LANE_DIRECTORY = 'orchestrator/src/orchestrator/merge_lane/'
+VERIFY_RUNNER = 'orchestrator/src/orchestrator/verify_runner.py'
+
+MUTABLE_FACTORIES = frozenset({
+    'list', 'dict', 'set', 'bytearray', 'defaultdict', 'deque', 'Counter', 'OrderedDict',
+    'WeakKeyDictionary', 'WeakValueDictionary', 'WeakSet',
+})
+MUTABLE_DISPLAYS = (ast.Dict, ast.List, ast.Set, ast.DictComp, ast.ListComp, ast.SetComp)
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+@dataclass(frozen=True)
+class StateScope:
+    """Which names the register covers: everything under *directory*, plus named classes elsewhere."""
+
+    directory: str
+    classes_alone: frozenset[tuple[str, str]]
+    dataclass_fields_of: frozenset[tuple[str, str]]
+
+    def covers_file(self, path: str) -> bool:
+        return path.startswith(self.directory) or any(path == owner_path for owner_path, _ in self.classes_alone)
+
+
+LANE_SCOPE = StateScope(
+    directory=LANE_DIRECTORY,
+    classes_alone=frozenset({(VERIFY_RUNNER, 'HostAllocator')}),
+    dataclass_fields_of=frozenset({(LANE_DIRECTORY + 'types.py', 'MergeRequest')}),
+)
+
+
+@dataclass(frozen=True)
+class FileStateFacts:
+    """What one file holds, before scoping: (owner, name) pairs and module-level binding names."""
+
+    path: str
+    class_attributes: tuple[tuple[str, str], ...] = ()
+    stateful_classes: frozenset[str] = frozenset()
+    module_mutables: tuple[str, ...] = ()
+    module_calls: tuple[tuple[str, str], ...] = ()
+    rebound_globals: tuple[str, ...] = ()
+    dataclass_fields: tuple[tuple[str, str], ...] = ()
+
+
+def target_leaves(target: ast.expr) -> Iterator[ast.expr]:
+    if isinstance(target, ast.Tuple | ast.List):
+        for element in target.elts:
+            yield from target_leaves(element)
+    else:
+        yield target
+
+
+def is_class_var(annotation: ast.expr) -> bool:
+    head = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    return (isinstance(head, ast.Name) and head.id == 'ClassVar') or (
+        isinstance(head, ast.Attribute) and head.attr == 'ClassVar'
+    )
+
+
+class ClassStateReader(ast.NodeVisitor):
+    """Assignments on ``self``/``cls`` by innermost enclosing class, annotated class-body fields, and ``global`` names."""
+
+    def __init__(self) -> None:
+        self.classes: list[str] = []
+        self.attributes: set[tuple[str, str]] = set()
+        self.fields: list[tuple[str, str]] = []
+        self.global_names: set[str] = set()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self.classes.append(node.name)
+        owner = '.'.join(self.classes)
+        self.fields.extend(
+            (owner, statement.target.id)
+            for statement in node.body
+            if isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name)
+            and not is_class_var(statement.annotation)
+        )
+        self.generic_visit(node)
+        self.classes.pop()
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        for target in node.targets:
+            self.record(target)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.record(node.target)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        self.record(node.target)
+        self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        self.global_names.update(node.names)
+
+    def record(self, target: ast.expr) -> None:
+        if not self.classes:
+            return
+        owner = '.'.join(self.classes)
+        self.attributes.update(
+            (owner, leaf.attr)
+            for leaf in target_leaves(target)
+            if isinstance(leaf, ast.Attribute) and isinstance(leaf.value, ast.Name) and leaf.value.id in ('self', 'cls')
+        )
+
+
+def module_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """*body*'s statements, descending into top-level ``if``/``try``/``with`` blocks."""
+    for statement in body:
+        if isinstance(statement, ast.If):
+            yield from module_statements([*statement.body, *statement.orelse])
+        elif isinstance(statement, ast.Try | ast.TryStar):
+            handled = [line for handler in statement.handlers for line in handler.body]
+            yield from module_statements([*statement.body, *handled, *statement.orelse, *statement.finalbody])
+        elif isinstance(statement, ast.With):
+            yield from module_statements(statement.body)
+        else:
+            yield statement
+
+
+def is_dunder(name: str) -> bool:
+    return name.startswith('__') and name.endswith('__')
+
+
+def module_bindings(tree: ast.Module) -> Iterator[tuple[str, ast.expr]]:
+    for statement in module_statements(tree.body):
+        if isinstance(statement, ast.Assign):
+            targets, value = statement.targets, statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            targets, value = [statement.target], statement.value
+        else:
+            continue
+        for leaf in (leaf for target in targets for leaf in target_leaves(target)):
+            if isinstance(leaf, ast.Name) and not is_dunder(leaf.id):
+                yield leaf.id, value
+
+
+def callee_name(value: ast.expr) -> str | None:
+    if not isinstance(value, ast.Call):
+        return None
+    callee = value.func
+    if isinstance(callee, ast.Name):
+        return callee.id
+    return callee.attr if isinstance(callee, ast.Attribute) else None
+
+
+def facts_of_source(path: str, source: str) -> FileStateFacts:
+    """Every name *source* holds, unscoped; *path* is repo-relative."""
+    tree = ast.parse(source)
+    reader = ClassStateReader()
+    reader.visit(tree)
+    bindings = tuple(module_bindings(tree))
+    return FileStateFacts(
+        path=path,
+        class_attributes=tuple(sorted(reader.attributes)),
+        stateful_classes=frozenset(owner.rsplit('.', 1)[-1] for owner, _ in reader.attributes),
+        module_mutables=tuple(name for name, value in bindings if isinstance(value, MUTABLE_DISPLAYS) or callee_name(value) in MUTABLE_FACTORIES),
+        module_calls=tuple((name, callee) for name, value in bindings if (callee := callee_name(value)) is not None),
+        rebound_globals=tuple(sorted(name for name in reader.global_names if not is_dunder(name))),
+        dataclass_fields=tuple(reader.fields),
+    )
+
+
+def class_names_in(facts: FileStateFacts, scope: StateScope) -> Iterator[StateName]:
+    whole_file = facts.path.startswith(scope.directory)
+    for owner, name in facts.class_attributes:
+        if whole_file or (facts.path, owner) in scope.classes_alone:
+            yield StateName(facts.path, owner, name)
+    for owner, name in facts.dataclass_fields:
+        if (facts.path, owner) in scope.dataclass_fields_of:
+            yield StateName(facts.path, owner, name)
+
+
+def module_names_in(facts: FileStateFacts, scope: StateScope, stateful: frozenset[str]) -> Iterator[StateName]:
+    if not facts.path.startswith(scope.directory):
+        return
+    instances = tuple(name for name, callee in facts.module_calls if callee in stateful)
+    for name in (*facts.module_mutables, *facts.rebound_globals, *instances):
+        yield StateName(facts.path, None, name)
+
+
+def found_state(facts: Iterable[FileStateFacts], scope: StateScope = LANE_SCOPE) -> frozenset[StateName]:
+    """The names *scope* covers across *facts*; an instance counts when its class assigns on self anywhere in *facts*."""
+    every = tuple(facts)
+    stateful = frozenset(name for file_facts in every for name in file_facts.stateful_classes)
+    return frozenset(
+        name
+        for file_facts in every
+        for name in (*class_names_in(file_facts, scope), *module_names_in(file_facts, scope, stateful))
+    )
+
+
+class GapKind(enum.Enum):
+    UNDECLARED = 'undeclared'
+    STALE = 'stale'
+    DUPLICATE = 'duplicate'
+    MISSING_RESTART_TEST = 'missing restart test'
+
+
+@dataclass(frozen=True)
+class RegisterGap:
+    kind: GapKind
+    key: str
+    detail: str
+
+    def render(self) -> str:
+        return f'{self.kind.value}: {self.key}: {self.detail}'
+
+
+UNDECLARED_DETAIL = (
+    'add an entry to orchestrator/src/orchestrator/merge_lane/restart_state.py valued '
+    'restored, rebuilt, dropped or not scheduling state'
+)
+
+
+def restart_test_ids_in(source: str) -> frozenset[str]:
+    """``test_name`` and ``TestClass::test_name`` for every test function *source* defines at module or class level."""
+    tree = ast.parse(source)
+    ids = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and node.name.startswith('test_')}
+    ids.update(
+        f'{node.name}::{method.name}'
+        for node in tree.body if isinstance(node, ast.ClassDef)
+        for method in node.body if isinstance(method, FUNCTIONS) and method.name.startswith('test_')
+    )
+    return frozenset(ids)
+
+
+def restart_test_exists(test: RestartTest, repo_root: Path, seen: dict[str, frozenset[str]]) -> bool:
+    if test.path not in seen:
+        file = repo_root / test.path
+        seen[test.path] = restart_test_ids_in(file.read_text(encoding='utf-8')) if file.is_file() else frozenset()
+    return test.test in seen[test.path]
+
+
+def restart_test_gaps(entries: tuple[tuple[StateName, Disposition], ...], repo_root: Path) -> Iterator[RegisterGap]:
+    seen: dict[str, frozenset[str]] = {}
+    for key, part in (pair for name, disposition in entries for pair in labelled(name, disposition)):
+        if isinstance(part, Restored | Rebuilt) and not restart_test_exists(part.restart_test, repo_root, seen):
+            cited = f'{part.restart_test.path}::{part.restart_test.test}'
+            yield RegisterGap(GapKind.MISSING_RESTART_TEST, key, f'its restart test {cited} does not exist')
+
+
+def register_gaps(
+    found: frozenset[StateName], entries: tuple[tuple[StateName, Disposition], ...], repo_root: Path,
+) -> tuple[RegisterGap, ...]:
+    """Where *entries* and the *found* names disagree, and every restored or rebuilt entry whose restart test is absent."""
+    counts = Counter(name for name, _ in entries)
+    gaps = (
+        *(RegisterGap(GapKind.UNDECLARED, name.key, UNDECLARED_DETAIL) for name in found - counts.keys()),
+        *(RegisterGap(GapKind.STALE, name.key, 'the code no longer holds it; remove the entry') for name in counts.keys() - found),
+        *(RegisterGap(GapKind.DUPLICATE, name.key, f'entered {n} times') for name, n in counts.items() if n > 1),
+        *restart_test_gaps(entries, repo_root),
+    )
+    return tuple(sorted(gaps, key=lambda gap: (gap.kind.value, gap.key)))
+
+
+SEED_LANE = LANE_DIRECTORY
 
 
 def seeded(path: str, source: str) -> FileStateFacts:
