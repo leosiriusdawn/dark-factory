@@ -3,11 +3,14 @@ decision per unit. Git runs on a tmp checkout whose program is a byte copy of a 
 collector's spawn and the tracer probe go through seams."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
 import sys
+import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -15,7 +18,7 @@ from typing import Any
 import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
-from df_child_trace import NotTracing
+from df_child_trace import NotCompiled, NotTracing
 
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal, open_pass
 from orchestrator.verify_cache.units import documents as docs
@@ -28,6 +31,7 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitDecision,
 )
 from orchestrator.verify_cache.units.observations import Asked, Asker, CheckoutRoots
+from orchestrator.verify_cache.units.store import BuildRecording, TestUnitRecording, TestUnitStore
 
 pytestmark = pytest.mark.medium
 
@@ -240,3 +244,148 @@ class TestOpenCall:
         assert code == 1
         assert 'selection' in capsys.readouterr().err
         assert not (scene.session_dir / journal.DECIDED_DIR).exists()
+
+
+_FIXTURE = Path(__file__).with_name('_verify_units_fixture')
+_READS = 'fixture-core::reads_data@debug$reads_greeting'
+_RUST_UNITS = (_READS, 'fixture-core@debug$tests::adds', 'fixture-tools@debug$tests::doubles')
+_RUST_PROGRAMS = ('fixture-core::reads_data@debug', 'fixture-core@debug', 'fixture-tools@debug')
+#: The variables the fixture's verify inherits, so one unit is started alike in every session.
+_INHERITED = ('PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME')
+#: How long one verify of the fixture may take: a cold cargo build, then three traced units.
+_VERIFY_TIMEOUT_SECONDS = 600
+#: How long teardown waits for a session's collector to stop.
+_STOP_WAIT_SECONDS = 60
+
+
+class _Fixture:
+    """A git copy of the fixture project, its target directory and TMPDIR outside it, a private
+    store, and the fixed environment its verify runs in."""
+
+    def __init__(self, base: Path) -> None:
+        self.checkout = base / 'fixture'
+        shutil.copytree(_FIXTURE, self.checkout, ignore=shutil.ignore_patterns('target'))
+        for command in (['git', 'init', '--quiet'], ['git', 'add', '--all']):
+            subprocess.run(command, cwd=self.checkout, check=True, capture_output=True)
+        self.store = base / 'store'
+        temp = base / 'tmp'
+        temp.mkdir()
+        self.env = {
+            **{name: os.environ[name] for name in _INHERITED if name in os.environ},
+            'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(base / 'target'),
+        }
+        self.client = self._build(base / 'bin')
+        self.sessions: list[Path] = []
+        self._exports: dict[str, str] = {}
+
+    @staticmethod
+    def _build(directory: Path) -> str:
+        built = df_verify_units.build(directory)
+        assert not isinstance(built, NotCompiled), f'the client did not build here: {built.reason}'
+        return str(built.path)
+
+    def session(self, on: frozenset[TestUnitClass] = frozenset()) -> Path:
+        prepared = df_verify_units.new_session(self.store, self.client, on=on, role='task')
+        self.sessions.append(prepared.directory)
+        self._exports = dict(prepared.exports)
+        return prepared.directory
+
+    def verify(self, extra: dict[str, str] | None = None, *, in_session: bool = True) -> subprocess.CompletedProcess[str]:
+        session = self._exports if in_session else {}
+        return subprocess.run(
+            ['python3', 'verify.py'], cwd=self.checkout, env={**self.env, **(extra or {}), **session},
+            capture_output=True, text=True, timeout=_VERIFY_TIMEOUT_SECONDS, check=False,
+        )
+
+    def verified(self, on: frozenset[TestUnitClass] = frozenset(), extra: dict[str, str] | None = None) -> Path:
+        session_dir = self.session(on)
+        verified = self.verify(extra)
+        assert verified.returncode == 0, (verified.stdout, verified.stderr)
+        return session_dir
+
+    def stored_runs(self, unit: str) -> tuple[TestUnitRecording, ...]:
+        registry = TestUnitStore(self.store / df_verify_units.STORE_FILE)
+        return asyncio.run(registry.recordings([unit])).get(unit, ())
+
+    def stored_builds(self, program: str) -> tuple[BuildRecording, ...]:
+        registry = TestUnitStore(self.store / df_verify_units.STORE_FILE)
+        return asyncio.run(registry.build_recordings([program])).get(program, ())
+
+
+@pytest.fixture
+def fixture_project(tmp_path: Path) -> Iterator[_Fixture]:
+    made = _Fixture(tmp_path)
+    yield made
+    for session_dir in made.sessions:
+        if (session_dir / journal.SESSION_FILE).exists():
+            collector.stop(session_dir, time.monotonic() + _STOP_WAIT_SECONDS)
+
+
+def _report(session_dir: Path) -> docs.SessionReport:
+    return docs.load_report((session_dir / journal.REPORT).read_bytes())
+
+
+def _units(session_dir: Path) -> dict[str, docs.TestUnitReport]:
+    return {unit.test_unit: unit for unit in _report(session_dir).units}
+
+
+def _decisions(session_dir: Path) -> dict[str, tuple[TestUnitDecision, DecisionReason]]:
+    return {name: (unit.decision, unit.reason) for name, unit in _units(session_dir).items()}
+
+
+def _journalled(session_dir: Path, kind: type[journal.Entered] | type[journal.Replayed]) -> list[str]:
+    records, _ = journal.read_journal(session_dir)
+    return sorted(record.test_unit for record in records if isinstance(record, kind))
+
+
+_RUST_ON = frozenset({TestUnitClass.RUST})
+
+
+@pytest.mark.host
+def test_the_fixtures_verify_records_then_would_replay_then_replays_then_runs_what_no_longer_holds(
+    fixture_project: _Fixture,
+) -> None:
+    first = fixture_project.verified()
+    report = _report(first)
+    assert report.complete, report
+    assert _decisions(first) == {unit: (TestUnitDecision.RUN, DecisionReason.NO_RECORDING) for unit in _RUST_UNITS}
+    assert sorted(run.test_unit for run in report.recordings) == sorted(_RUST_UNITS), report
+    assert sorted(build.program for build in report.builds) == sorted(_RUST_PROGRAMS), report
+    assert all(fixture_project.stored_runs(unit) for unit in _RUST_UNITS)
+    assert all(fixture_project.stored_builds(program) for program in _RUST_PROGRAMS)
+
+    second = fixture_project.verified()
+    assert _decisions(second) == {unit: (TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD) for unit in _RUST_UNITS}
+    assert _journalled(second, journal.Entered) == sorted(_RUST_UNITS)
+
+    third = fixture_project.verified(_RUST_ON)
+    assert _decisions(third) == {unit: (TestUnitDecision.REPLAY, DecisionReason.HELD) for unit in _RUST_UNITS}
+    assert _journalled(third, journal.Replayed) == sorted(_RUST_UNITS)
+    assert _journalled(third, journal.Entered) == []
+
+    greeting = fixture_project.checkout / 'crates/core/data/greeting.txt'
+    greeting.write_text('hello \n')
+    fourth = fixture_project.verified(_RUST_ON)
+    expected = {unit: (TestUnitDecision.REPLAY, DecisionReason.HELD) for unit in _RUST_UNITS}
+    expected[_READS] = (TestUnitDecision.RUN, DecisionReason.NOT_HELD)
+    assert _decisions(fourth) == expected
+    assert _journalled(fourth, journal.Entered) == [_READS]
+
+    fifth = fixture_project.verified(_RUST_ON, extra={'DF_FIXTURE_UNNAMED': 'set'})
+    assert _decisions(fifth) == {unit: (TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS) for unit in _RUST_UNITS}
+    assert {unit.differed for unit in _units(fifth).values()} == {('DF_FIXTURE_UNNAMED',)}
+
+
+@pytest.mark.host
+def test_without_a_session_the_fixtures_verify_runs_the_workspace_under_nextest_and_exits_with_its_status(
+    fixture_project: _Fixture,
+) -> None:
+    passed = fixture_project.verify(in_session=False)
+    assert passed.returncode == 0, (passed.stdout, passed.stderr)
+    assert '3 tests run: 3 passed' in passed.stderr, passed.stderr
+
+    (fixture_project.checkout / 'crates/core/data/greeting.txt').write_text('goodbye\n')
+    failed = fixture_project.verify(in_session=False)
+    assert failed.returncode != 0, (failed.stdout, failed.stderr)
+    assert '1 failed' in failed.stderr, failed.stderr
+    assert not fixture_project.sessions
