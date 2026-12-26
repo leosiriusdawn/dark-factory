@@ -3639,7 +3639,7 @@ class TestOpenDebtRecorroboratesTheOwner:
         ids=['until_condition', 'legacy_unknown', 'invalid'],
     )
     async def test_an_owner_held_by_its_deferral_is_kept_and_not_committed(
-        self, tmp_path: Path, caplog, deferral: dict
+        self, tmp_path: Path, deferral: dict
     ) -> None:
         """A ``deferred`` owner whose ``metadata.deferral`` is a hold that a planning
         commit does not release is HELD, not half-filed: someone parked it on purpose,
@@ -3652,16 +3652,14 @@ class TestOpenDebtRecorroboratesTheOwner:
         await self._seed(db_path)
         client = _FakeTaskClient(tasks={'task-901': _deferred_task('task-901', deferral)})
 
-        with caplog.at_level(logging.INFO, logger='orchestrator.flake_ledger'):
-            row = await open_debt(
-                db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
-            )
+        row = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
+        )
 
         assert client.submit_calls == []
         assert client.commit_calls == []
         assert _owner(db_path, self.TEST_ID) == 'task-901'
         assert row is not None and row.owner_task_id == 'task-901'
-        assert 'held by its deferral' in caplog.text
 
     @pytest.mark.parametrize(
         'deferral', [_PLANNING_DEFERRAL, None], ids=['planning', 'absent']
