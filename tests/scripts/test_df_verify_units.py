@@ -1,14 +1,17 @@
 """The test-unit cache's entry (``df_verify_units``): ``session --store`` preparing a session on a
-private store, ``close [--show]`` printing what the collector made of each unit, and ``prepare``,
-``collect`` and ``run`` handing over to the units modules and the built client
-(plans/verify-result-cache-prd-a8-recorded-runs.md A8.4, leaf B).
+private store with its recordings, ``close [--show]`` writing the session's report, printing each
+unit's line from it and admitting it into a private store, and ``prepare``, ``collect`` and ``run``
+handing over to the units modules and the built client
+(plans/verify-result-cache-prd-a8-recorded-runs.md A8.4, leaves B and C2).
 
 Medium: the store is sqlite on tmp_path, and main(argv) runs in-process. The tracer probe, the
-collector spawn, the clocks and the exec are injected through main's seams, so nothing is spawned.
+collector spawn, the clocks, the report's asks and the exec are injected through main's seams, so
+nothing is spawned.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import shlex
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -16,9 +19,16 @@ from pathlib import Path
 from typing import NoReturn
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, journal
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units import documents as docs
-from orchestrator.verify_cache.units.observations import Live, LiveCause, UnitWrite
+from orchestrator.verify_cache.units import session as session_report
+from orchestrator.verify_cache.units.observations import (
+    Asked,
+    Live,
+    LiveCause,
+    NotAskable,
+    UnitWrite,
+)
 from orchestrator.verify_cache.units.store import Pin, PinSubject, TestUnitStore
 
 import df_verify_units
@@ -31,8 +41,20 @@ R = docs.NotRecordedReason
 POLICY = 'schema = "df.verify-policy/1"\n'
 
 
+#: What the report's asks answer now, by path; a path not here answers as it was stored.
+ANSWERS_NOW: dict[str, str] = {}
+STORED_ANSWERS = {'data.txt': 'blob:abc', 'out/shared.txt': 'sha256:before'}
+
+
+def _ask_now(_kind: docs.ObservationKind, path: str) -> Asked | NotAskable:
+    return Asked(ANSWERS_NOW.get(path, STORED_ANSWERS.get(path, 'answer')), 0)
+
+
+REPORT_SEAMS = session_report.Seams(ask=lambda _session_dir, _key: _ask_now, host=lambda: 'h1')
+
+
 def _seams(**changes: object) -> df_verify_units.Seams:
-    return replace(df_verify_units.Seams(clock=lambda: NOW, host=lambda: 'h1'), **changes)
+    return replace(df_verify_units.Seams(clock=lambda: NOW, host=lambda: 'h1', report=REPORT_SEAMS), **changes)
 
 
 def _exports(out: str) -> dict[str, str]:
@@ -123,6 +145,31 @@ class TestSession:
 
         assert len(list((store / df_verify_units.SESSIONS_DIR).iterdir())) == 2
 
+    def test_the_session_holds_the_private_stores_recordings_and_names_the_store(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        store = tmp_path / 'store'
+        db = TestUnitStore(store / 'verify_cache.db', clock=lambda: NOW)
+        asyncio.run(db.record_runs([_recording('scripts/reads.sh')], host='h1', evidence_event_id=1, run_id='s0'))
+
+        assert df_verify_units.main(['session', '--store', str(store), '--client', '/opt/c'], seams=_seams()) == 0
+
+        session_dir = _only_session(store)
+        recordings = Path(_load(session_dir).recordings).read_text()
+        assert recordings == docs.dump_recordings(asyncio.run(db.snapshot()))
+        [cited] = docs.load_recordings(recordings).runs_of('scripts/reads.sh')
+        assert cited.run == _recording('scripts/reads.sh')
+        unit_slice = Path(f'{_load(session_dir).recordings}{decide.SLICES_SUFFIX}') / decide.decision_key('scripts/reads.sh')
+        assert docs.load_recordings(unit_slice.read_bytes()).runs_of('scripts/reads.sh') == (cited,)
+        assert (session_dir / journal.PRIVATE_STORE).read_text() == str(store.absolute())
+
+    def test_an_empty_store_gives_a_session_no_recordings(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+
+        recordings = docs.load_recordings(Path(_load(session_dir).recordings).read_bytes())
+
+        assert (recordings.runs, recordings.builds) == ((), ())
+
     def test_an_unknown_on_class_exits_2_naming_it(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         store = tmp_path / 'store'
 
@@ -134,11 +181,27 @@ class TestSession:
         assert not (store / df_verify_units.SESSIONS_DIR).exists()
 
 
+START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=2, affinity=(0, 1), limits={})
+
+
+def _command(test_unit: str) -> docs.TestUnitCommand:
+    return docs.TestUnitCommand(('sh', test_unit), '@DF_CHECKOUT@', START)
+
+
+def _recording(test_unit: str, *observations: docs.Observation) -> docs.RecordedRun:
+    return docs.RecordedRun(
+        test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, code=(), command=_command(test_unit),
+        launch=docs.RecordedLaunch(START, files={}, facts={}),
+        observations=observations or (docs.Observation(docs.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),),
+        outputs=(), cpu_seconds=0.75, wall_seconds=1.0, ran_at=NOW - timedelta(hours=1),
+    )
+
+
 def _collected(unit_dir: str, test_unit: str, **changes: object) -> collector.CollectedUnit:
     unit = collector.CollectedUnit(
         test_unit=test_unit, unit_class=docs.TestUnitClass.INFRA, unit_dir=unit_dir, attempt=1,
         ended=docs.TestUnitEnding.PASSED, exit_code=0, signal=None, started_at=NOW, wall_seconds=1.25,
-        cpu_seconds=0.5, tracer_cpu_seconds=0.03, command=None, outputs=(),
+        cpu_seconds=0.5, tracer_cpu_seconds=0.03, command=_command(test_unit), outputs=(),
         observations=(docs.Observation(docs.ObservationKind.TRACKED, 'data.txt', 'blob:abc'),), writes=(), live=(),
         reasons=frozenset(), fault=None,
     )
@@ -155,10 +218,41 @@ NOT_RECORDED = _collected(
 )
 
 
-def _with_collected(session_dir: Path, *units: collector.CollectedUnit) -> None:
-    for unit in units:
+POLICY_KEY = 'cd' * 8
+
+
+def _with_collected(session_dir: Path, *units: collector.CollectedUnit, command_matched: bool | None = None) -> None:
+    """Each of *units* entered, ended and collected, in order."""
+    for index, unit in enumerate(units):
         journal.unit_directory(session_dir, unit.unit_dir).mkdir(parents=True)
+        journal.append(session_dir, journal.Entered(
+            test_unit=unit.test_unit, unit_class=unit.unit_class, attempt=unit.attempt, limit_seconds=None,
+            unit_dir=unit.unit_dir, policy_key=POLICY_KEY, untraced_reason=None, started_ns=1_000 + index, pid=1,
+            cwd='/w', unit_temp=f'/scratch/units/df-unit-{unit.unit_dir}', command_matched=command_matched,
+        ))
+        journal.append(session_dir, journal.Ended(unit.unit_dir, unit.exit_code, None, False, unit.cpu_seconds, 0.5))
         collector.dump_collected(session_dir, unit)
+
+
+def _replayed(session_dir: Path, recording: docs.RecordedRun) -> None:
+    """*recording*'s unit decided to replay from it, and replayed."""
+    cited = docs.CitedRun(docs.Citation(1, 1), recording)
+    decide.write_decision(session_dir, decide.Decided(
+        recording.test_unit, recording.unit_class, docs.TestUnitDecision.REPLAY, docs.DecisionReason.HELD, cited,
+    ))
+    journal.append(session_dir, journal.Replayed(
+        test_unit=recording.test_unit, unit_class=recording.unit_class, attempt=1, started_ns=999, pid=1,
+        policy_key=POLICY_KEY,
+    ))
+
+
+def _store(session_dir: Path) -> TestUnitStore:
+    return TestUnitStore(session_dir.parent.parent / 'verify_cache.db', clock=lambda: NOW)
+
+
+@pytest.fixture(autouse=True)
+def _answers_as_stored() -> None:
+    ANSWERS_NOW.clear()
 
 
 class TestClose:
@@ -171,13 +265,139 @@ class TestClose:
         status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
 
         assert status == 0
-        recorded, not_recorded = capsys.readouterr().out.splitlines()
-        assert 'scripts/reads.sh' in recorded and 'passed' in recorded
-        assert 'cpu 0.500s' in recorded and 'tracer cpu 0.030s' in recorded
-        assert recorded.endswith('recorded') and 'not recorded' not in recorded
-        assert 'scripts/writes.sh' in not_recorded and 'failed' in not_recorded
-        assert 'cpu 0.250s' in not_recorded and 'tracer cpu -' in not_recorded
-        assert not_recorded.endswith('not recorded: failed, live, wrote_outside')
+        assert capsys.readouterr().out.splitlines() == [
+            'scripts/reads.sh run undecided, passed, cpu 0.500s, tracer cpu 0.030s, recorded',
+            'scripts/writes.sh run undecided, failed (exit 1), cpu 0.250s, tracer cpu -, '
+            'not recorded: failed, live, wrote_outside',
+        ]
+
+    def test_close_prints_a_replayed_unit_and_a_held_one_that_ran_from_the_report(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _replayed(session_dir, _recording('scripts/replays.sh'))
+        decide.write_decision(session_dir, decide.Decided(
+            'scripts/reads.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
+            docs.CitedRun(docs.Citation(2, 1), _recording('scripts/reads.sh')),
+        ))
+        _with_collected(session_dir, RECORDED, command_matched=True)
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 0
+        assert capsys.readouterr().out.splitlines() == [
+            'scripts/replays.sh replay held, replayed, cpu -, tracer cpu -',
+            'scripts/reads.sh would_replay held, passed, cpu 0.500s, tracer cpu 0.030s, recorded',
+        ]
+
+    def test_a_unit_only_the_reports_checks_refuse_is_printed_not_recorded_at_close(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        shared = docs.Observation(docs.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
+        session_dir = _session_dir(tmp_path, capsys)
+        _with_collected(session_dir, _collected('u-000003', 'scripts/shared.sh', observations=(shared,)))
+        ANSWERS_NOW['out/shared.txt'] = 'sha256:after'
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert capsys.readouterr().out.splitlines() == [
+            'scripts/shared.sh run undecided, passed, cpu 0.500s, tracer cpu 0.030s, not recorded at close',
+        ]
+        assert docs.load_report((session_dir / journal.REPORT).read_bytes()).not_recorded[R.SHARED_PATH] == 1
+
+    def test_close_writes_the_sessions_report(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _with_collected(session_dir, RECORDED, NOT_RECORDED)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        report = docs.load_report((session_dir / journal.REPORT).read_bytes())
+        assert report == session_report.build_report(session_dir, REPORT_SEAMS)
+        assert report.complete and report.host == 'h1'
+        assert [unit.test_unit for unit in report.units] == ['scripts/reads.sh', 'scripts/writes.sh']
+        assert [run.test_unit for run in report.recordings] == ['scripts/reads.sh']
+        assert report.not_recorded[R.FAILED] == 1
+
+    def test_close_admits_the_reports_recordings_into_the_private_store(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _with_collected(session_dir, RECORDED, NOT_RECORDED)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        admitted = asyncio.run(_store(session_dir).recordings(['scripts/reads.sh', 'scripts/writes.sh']))
+        [recording] = admitted['scripts/reads.sh']
+        assert 'scripts/writes.sh' not in admitted
+        assert (recording.host, recording.run_id) == ('h1', session_dir.name)
+        assert recording.evidence_event_id == df_verify_units.PRIVATE_STORE_EVENT_ID == 1
+        report = docs.load_report((session_dir / journal.REPORT).read_bytes())
+        assert (recording.run,) == report.recordings
+
+    def test_a_session_without_the_private_store_mark_admits_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        (session_dir / journal.PRIVATE_STORE).unlink()
+        _with_collected(session_dir, RECORDED)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        assert (session_dir / journal.REPORT).exists()
+        assert asyncio.run(_store(session_dir).recordings(['scripts/reads.sh'])) == {}
+
+    def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        shared = docs.Observation(docs.ObservationKind.FILE, 'out/shared.txt', 'sha256:before')
+        voided, kept = _recording('scripts/voided.sh', shared), _recording('scripts/kept.sh')
+        session_dir = _session_dir(tmp_path, capsys)
+        asyncio.run(_store(session_dir).record_runs([voided, kept], host='h1', evidence_event_id=1, run_id='s0'))
+        _replayed(session_dir, voided)
+        ANSWERS_NOW['out/shared.txt'] = 'sha256:after'
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        report = docs.load_report((session_dir / journal.REPORT).read_bytes())
+        assert report.void
+        assert [(divergence.kind, divergence.subject) for divergence in report.divergences] == [
+            (docs.DivergenceKind.SHARED_PATH, 'scripts/voided.sh'),
+        ]
+        assert set(asyncio.run(_store(session_dir).recordings(['scripts/voided.sh', 'scripts/kept.sh']))) == {
+            'scripts/kept.sh',
+        }
+
+    def test_a_report_close_cannot_build_exits_1_naming_why(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        journal.append(session_dir, journal.Replayed(
+            test_unit='scripts/undecided.sh', unit_class=docs.TestUnitClass.INFRA, attempt=1, started_ns=1, pid=1,
+            policy_key=POLICY_KEY,
+        ))
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 1
+        assert 'scripts/undecided.sh' in capsys.readouterr().err
+        assert not (session_dir / journal.REPORT).exists()
+
+    def test_a_decision_that_cannot_be_typed_is_no_report_yet_close_still_names_the_faults(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _replayed(session_dir, _recording('scripts/replays.sh'))
+        decision = session_dir / journal.DECIDED_DIR / decide.decision_key('scripts/replays.sh') / journal.DECISION
+        decision.write_text(json.dumps({**json.loads(decision.read_text()), 'class': 3}))
+        journal.append(session_dir, journal.Fault('scripts/env.sh', 'prepare wrote no conf for the policy'))
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 1
+        err = capsys.readouterr().err
+        assert f'close: no report for {session_dir}' in err
+        assert 'scripts/env.sh: prepare wrote no conf for the policy' in err
+        assert not (session_dir / journal.REPORT).exists()
 
     def test_close_show_also_prints_each_observation_write_and_live_item(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
@@ -214,14 +434,15 @@ class TestClose:
     ) -> None:
         session_dir = _session_dir(tmp_path, capsys)
         _with_collected(session_dir, RECORDED)
-        (session_dir / journal.JOURNAL).write_text('{"record":"exploded"}\n')
+        with (session_dir / journal.JOURNAL).open('a') as lines:
+            lines.write('{"record":"exploded"}\n')
 
         status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
 
         assert status == 1
         printed = capsys.readouterr()
         assert 'scripts/reads.sh' in printed.out
-        assert 'byte 0' in printed.err and 'exploded' in printed.err
+        assert 'byte ' in printed.err and 'exploded' in printed.err
 
     def test_close_names_each_journalled_fault(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         session_dir = _session_dir(tmp_path, capsys)

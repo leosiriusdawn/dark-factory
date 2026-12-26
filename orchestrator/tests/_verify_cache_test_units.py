@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.collector import output_placeholder
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
 PROGRAM = 'reify-eval::harness_modal@debug'
@@ -24,16 +26,19 @@ def rust_unit(test: str, program: str = PROGRAM) -> str:
 def run(
     test_unit: str = rust_unit('beam::cantilever'), *, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
     ran_at: datetime = NOW, observations: tuple[docs.Observation, ...] = OBSERVATIONS, cpu_seconds: float = 0.5,
+    code: tuple[str, ...] = ('identity-1',),
 ) -> docs.RecordedRun:
     """A recording of *test_unit* that ran at *ran_at*."""
     return docs.RecordedRun(
         test_unit=test_unit,
         unit_class=unit_class,
-        code=('identity-1',),
-        command=docs.TestUnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), _START),
+        code=code,
+        command=docs.TestUnitCommand(
+            ('target/debug/deps/harness_modal-0123', '--exact', test_unit), '@DF_CHECKOUT@', _START,
+        ),
         launch=_LAUNCH,
         observations=observations,
-        outputs=(docs.RecordedOutput('{output:0}', b'counts: 1\n'),),
+        outputs=(docs.RecordedOutput(output_placeholder(1), b'counts: 1\n'),),
         cpu_seconds=cpu_seconds,
         wall_seconds=cpu_seconds * 2,
         ran_at=ran_at,
@@ -52,4 +57,21 @@ def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetim
         input_env={'RUSTFLAGS': None},
         facts={'rustc': '1.92.0', 'packages': 'workspace'},
         built_at=built_at,
+    )
+
+
+def session(
+    *, retry: bool = False, classes: Mapping[docs.TestUnitClass, docs.ClassState] | None = None,
+    recordings: str = 'recordings.json', pinned_units: frozenset[str] = frozenset(),
+    pinned_programs: frozenset[str] = frozenset(), flake_debt: docs.FlakeDebt | None = None,
+) -> docs.Session:
+    """A session of the task role, by default with no pins and readable, empty flake debt, every
+    class in *classes* (default: rust in log)."""
+    return docs.Session(
+        role='task', retry=retry, warm_base=False,
+        classes=classes if classes is not None else {docs.TestUnitClass.RUST: docs.ClassState.LOG},
+        pinned_units=pinned_units, pinned_programs=pinned_programs,
+        flake_debt=flake_debt if flake_debt is not None else docs.FlakeDebt(True, frozenset()),
+        spot_check=docs.SpotCheck(0.0, 'seed'), canary_due=False, stop_at=NOW + timedelta(hours=24),
+        recordings=recordings,
     )

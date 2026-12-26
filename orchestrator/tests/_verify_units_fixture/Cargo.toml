@@ -1,6 +1,7 @@
 # The test-unit cache's fixture project (plans/verify-result-cache-prd-a8-recorded-runs.md, begun by
-# leaf P): a small cargo workspace run under nextest, and three shell scripts in scripts/. Tests copy it
-# into a checkout of its own and build it there; nothing is built in place.
+# leaf P): a small cargo workspace run under nextest, and three shell scripts in scripts/. verify.py is its
+# verify command, the calls of a cache session included (leaf C2). Tests copy it into a checkout of its own
+# and build it there; nothing is built in place.
 [workspace]
 members = ["crates/core", "crates/tools"]
 resolver = "2"

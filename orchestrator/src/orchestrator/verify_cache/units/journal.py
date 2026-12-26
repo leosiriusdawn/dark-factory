@@ -4,8 +4,9 @@
 The journal is JSON lines, one record per line, its kind under the key ``record``. Every append is a
 single O_APPEND write of one whole line, so concurrent writers never interleave and a reader that
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
-records, and Fault records for faults it meets itself; the C client df_verify_units_client.c writes
-Entered, Ended and Fault records in this same format, with the same append discipline. The host
+records, an Opened record for each pass ``open`` decides, and Fault records for faults it meets
+itself; the C client df_verify_units_client.c writes Entered, Ended, Replayed and Fault records in
+this same format, with the same append discipline. The host
 tests in tests/scripts/test_df_verify_units_run.py pin that agreement. read_lines keeps a complete
 line that is no record as its JournalError and reads on, so one damaged line costs only itself;
 read_journal raises it.
@@ -38,6 +39,17 @@ COLLECTOR_STOP: Final = 'collector.stop'
 COLLECTOR_STATE: Final = 'collector.json'
 DRAIN_REQUEST: Final = 'drain.request'
 DRAIN_DONE: Final = 'drain.done'
+#: open's saved pass documents, each named as its Opened record says.
+PASSES_DIR: Final = 'passes'
+#: One directory per decided unit, named by its key: Python's decision, and for a held unit the
+#: client's descriptor, the expected command bytes and the recorded outputs (under OUTPUTS_DIR).
+DECIDED_DIR: Final = 'decided'
+DECISION: Final = 'decision.json'
+HELD: Final = 'held'
+HELD_COMMAND: Final = 'command'
+REPORT: Final = 'report.json'
+#: The mark new_session leaves in a session whose store is the caller's own.
+PRIVATE_STORE: Final = 'private-store'
 
 #: The names inside one unit's directory, <session>/units/<unit_dir>.
 COMMAND: Final = 'command'
@@ -100,13 +112,14 @@ class Entered:
     """A unit the client started: its id and class, which attempt, its time limit, its directory's
     name under units/, the conf it ran under, why it ran untraced (None: traced), the instant it
     started (CLOCK_REALTIME_COARSE, ns, taken before the fork), the client's pid, the directory the
-    test started in, the unit's own temporary directory, and each --output path in the order given
-    (the copy of the n-th is <unit_dir>/outputs/<n>)."""
+    test started in, the unit's own temporary directory, each --output path in the order given
+    (the copy of the n-th is <unit_dir>/outputs/<n>), and whether the command it rendered was the
+    held recording's byte for byte (None: no recording was held for it)."""
 
     kind: ClassVar[str] = 'entered'
     keys: ClassVar[frozenset[str]] = frozenset({
         'test_unit', 'class', 'attempt', 'limit_seconds', 'unit_dir', 'policy_key', 'untraced_reason', 'started_ns',
-        'pid', 'cwd', 'unit_temp', 'outputs',
+        'pid', 'cwd', 'unit_temp', 'outputs', 'command_matched',
     })
 
     test_unit: str
@@ -121,6 +134,7 @@ class Entered:
     cwd: str
     unit_temp: str
     outputs: tuple[str, ...] = ()
+    command_matched: bool | None = None
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
@@ -138,7 +152,7 @@ class Entered:
             'policy_key': self.policy_key,
             'untraced_reason': None if self.untraced_reason is None else self.untraced_reason.value,
             'started_ns': self.started_ns, 'pid': self.pid, 'cwd': self.cwd, 'unit_temp': self.unit_temp,
-            'outputs': list(self.outputs),
+            'outputs': list(self.outputs), 'command_matched': self.command_matched,
         }
 
     @classmethod
@@ -158,6 +172,7 @@ class Entered:
             cwd=_text(fields, 'cwd', where),
             unit_temp=_text(fields, 'unit_temp', where),
             outputs=_texts(fields, 'outputs', where),
+            command_matched=optional_field(fields, 'command_matched', bool, where),
         )
 
 
@@ -220,9 +235,76 @@ class Fault:
         return cls(optional_field(fields, 'test_unit', str, cls.kind), typed_field(fields, 'reason', str, cls.kind))
 
 
-Record: TypeAlias = FirstUse | Entered | Ended | Fault
-_KINDS: Final[Mapping[str, type[FirstUse] | type[Entered] | type[Ended] | type[Fault]]] = {
-    record.kind: record for record in (FirstUse, Entered, Ended, Fault)
+@dataclass(frozen=True)
+class Opened:
+    """A pass ``open`` decided: the instant, its document's name under PASSES_DIR, and the absolute
+    path of each program the pass built."""
+
+    kind: ClassVar[str] = 'opened'
+    keys: ClassVar[frozenset[str]] = frozenset({'at', 'pass_name', 'programs'})
+
+    at: datetime
+    pass_name: str
+    programs: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        require_aware('opened.at', self.at)
+        _require_plain_name('opened.pass_name', self.pass_name)
+        relative = [program for program in self.programs if not program.startswith('/')]
+        if relative:
+            raise ValueError(f'opened.programs must be absolute paths, got {relative!r}')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'at': self.at.isoformat(), 'pass_name': self.pass_name,
+                'programs': list(self.programs)}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> Opened:
+        at = datetime.fromisoformat(typed_field(fields, 'at', str, cls.kind))
+        return cls(at, _text(fields, 'pass_name', cls.kind), _texts(fields, 'programs', cls.kind))
+
+
+@dataclass(frozen=True)
+class Replayed:
+    """A unit the client replayed from its held recording instead of starting it: its id and class,
+    which attempt, the instant (CLOCK_REALTIME_COARSE, ns), the client's pid, and the conf it ran
+    under, whose checkout close asks the replayed recording's shared observations in."""
+
+    kind: ClassVar[str] = 'replayed'
+    keys: ClassVar[frozenset[str]] = frozenset({'test_unit', 'class', 'attempt', 'started_ns', 'pid', 'policy_key'})
+
+    test_unit: str
+    unit_class: TestUnitClass
+    attempt: int
+    started_ns: int
+    pid: int
+    policy_key: str
+
+    def __post_init__(self) -> None:
+        if self.attempt < 1:
+            raise ValueError(f'replayed.attempt must be >= 1, got {self.attempt}')
+
+    def to_wire(self) -> dict[str, Any]:
+        return {_RECORD_KEY: self.kind, 'test_unit': self.test_unit, 'class': self.unit_class.value,
+                'attempt': self.attempt, 'started_ns': self.started_ns, 'pid': self.pid,
+                'policy_key': self.policy_key}
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, object]) -> Replayed:
+        where = cls.kind
+        return cls(
+            test_unit=_text(fields, 'test_unit', where),
+            unit_class=TestUnitClass(_text(fields, 'class', where)),
+            attempt=_integer(fields, 'attempt', where),
+            started_ns=_integer(fields, 'started_ns', where),
+            pid=_integer(fields, 'pid', where),
+            policy_key=_text(fields, 'policy_key', where),
+        )
+
+
+Record: TypeAlias = FirstUse | Entered | Ended | Fault | Opened | Replayed
+_KINDS: Final[Mapping[str, type[Record]]] = {
+    record.kind: record for record in (FirstUse, Entered, Ended, Fault, Opened, Replayed)
 }
 
 
@@ -317,8 +399,12 @@ def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:
 
 
 def _require_unit_dir(unit_dir: str) -> None:
-    if unit_dir in ('', '.', '..') or '/' in unit_dir or '\0' in unit_dir:
-        raise ValueError(f'unit_dir must be one plain name, got {unit_dir!r}')
+    _require_plain_name('unit_dir', unit_dir)
+
+
+def _require_plain_name(what: str, name: str) -> None:
+    if name in ('', '.', '..') or '/' in name or '\0' in name:
+        raise ValueError(f'{what} must be one plain name, got {name!r}')
 
 
 def _text(fields: Mapping[str, object], name: str, where: str) -> str:

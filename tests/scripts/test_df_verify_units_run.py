@@ -1,7 +1,8 @@
 """The test-unit cache by hand, through the compiled client (``df_verify_units_client.c``) and the real
 tracer: ``session --store``, then ``$DF_VERIFY_UNITS run ... -- argv`` per test process, then
 ``close --show`` (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4, leaf B; boundary rows 6, 7,
-8, 24 and the capture half of 28).
+8, 24 and the capture half of 28), and leaf C2's held replay, decision at run and sessions on one
+private store whose close reports and admits.
 
 These cases also pin that the client and the Python modules agree on every file they share: the
 client conf it reads (units/client_setup.py), the journal records and unit directory it writes
@@ -12,8 +13,10 @@ compiler, or with ptrace refused, FAILS here, naming why: it never skips.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -26,8 +29,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import pytest
-from orchestrator.verify_cache.units import client_setup, collector, journal
+from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import store as store_module
 
 import df_child_trace
 import df_verify_units
@@ -90,10 +94,11 @@ class Scene:
 
     def call(
         self, arguments: Sequence[str], session: Mapping[str, str], extra: Mapping[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.built.client), *arguments], cwd=self.checkout, env=self.env(session, extra), capture_output=True,
-            text=True, timeout=CALL_TIMEOUT_SECONDS, check=False,
+            [str(self.built.client), *arguments], cwd=cwd or self.checkout, env=self.env(session, extra),
+            capture_output=True, text=True, timeout=CALL_TIMEOUT_SECONDS, check=False,
         )
 
     def start(self, arguments: Sequence[str], session: Mapping[str, str]) -> subprocess.Popen[str]:
@@ -103,8 +108,9 @@ class Scene:
             stderr=subprocess.PIPE, text=True, start_new_session=True,
         )
 
-    def session(self) -> dict[str, str]:
-        made = self.call(['session', '--store', str(self.store), '--client', str(self.built.client)], {})
+    def session(self, on: Sequence[str] = ()) -> dict[str, str]:
+        made = self.call(['session', '--store', str(self.store), '--client', str(self.built.client),
+                          *(argument for name in on for argument in ('--on', name))], {})
         assert made.returncode == 0, made.stderr
         exported: dict[str, str] = {}
         for line in made.stdout.splitlines():
@@ -116,8 +122,11 @@ class Scene:
         return exported
 
 
-def _run_arguments(unit: str, *argv: str, attempt: int = 1, extra: Sequence[str] = ()) -> list[str]:
-    return ['run', '--class', 'infra', '--unit', unit, '--attempt', str(attempt), *extra, '--policy', 'policy.toml',
+def _run_arguments(
+    unit: str, *argv: str, attempt: int = 1, extra: Sequence[str] = (), policy: str = 'policy.toml',
+    unit_class: str = 'infra',
+) -> list[str]:
+    return ['run', '--class', unit_class, '--unit', unit, '--attempt', str(attempt), *extra, '--policy', policy,
             '--', *argv]
 
 
@@ -174,8 +183,10 @@ def test_a_script_run_by_hand_prints_its_observations_its_writes_and_why_it_was_
                        ('absent', 'absent.txt')):
         assert any(line.startswith(f'  observation {kind} {path} ') for line in shown), (kind, path, shown)
     assert any(line.startswith('  write rename') and line.endswith(' moved.txt') for line in shown), shown
+    assert _collected(session)['scripts/reads.sh'].recorded
     reads = _unit_block(closed.stdout, 'scripts/reads.sh')
-    assert reads[0].endswith(', recorded'), reads
+    assert reads[0].endswith(', not recorded at close'), reads
+    assert _report(session).not_recorded[R.SHARED_PATH] == 1, 'reads.sh listed the checkout after probe.sh wrote it'
 
 
 def test_the_exit_status_is_the_tests_and_the_tracers_cpu_is_reported_apart(scene: Scene) -> None:
@@ -197,15 +208,18 @@ def test_the_exit_status_is_the_tests_and_the_tracers_cpu_is_reported_apart(scen
     assert 'tracer cpu -' not in line and ', cpu ' in line, line
 
 
-def test_a_second_run_in_a_prepared_session_starts_no_python(scene: Scene, tmp_path: Path) -> None:
+RUST_UNIT = 'fixture::reads@debug$reads'
+
+
+def test_a_second_rust_unit_in_a_prepared_session_starts_no_python(scene: Scene, tmp_path: Path) -> None:
     session = scene.session()
-    first = scene.call(_run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session)
+    first = scene.call(_run_arguments(RUST_UNIT, 'sh', 'scripts/reads.sh', unit_class='rust'), session)
     assert first.returncode == 0, first.stderr
     execs = tmp_path / 'execs.trace'
 
     watched = subprocess.run(
         ['strace', '-f', '-qq', '-e', 'trace=execve', '-o', str(execs), str(scene.built.client),
-         *_run_arguments('scripts/reads2.sh', 'sh', 'scripts/reads.sh')],
+         *_run_arguments(f'{RUST_UNIT}2', 'sh', 'scripts/reads.sh', unit_class='rust')],
         cwd=scene.checkout, env=scene.env(session), capture_output=True, text=True, timeout=CALL_TIMEOUT_SECONDS,
         check=False,
     )
@@ -442,3 +456,416 @@ def test_row_23_bytecode_read_is_observed_and_bytecode_written_is_a_write(scene:
     assert not [write for write in units['scripts/plain.py'].writes if write.path.startswith('__pycache__')]
     assert any(write.path.startswith('__pycache__/mod.') for write in units['scripts/isolated.py'].writes), (
         units['scripts/isolated.py'].writes)
+
+
+# --- the start directory and the checkout placeholder (esc-15445-1) --------------------------------
+
+CHECKOUT = collector.CHECKOUT_PLACEHOLDER
+
+
+def _command(session: Mapping[str, str], unit: str) -> docs.TestUnitCommand:
+    command = _collected(session)[unit].command
+    assert command is not None, unit
+    return command
+
+
+def _run_from(scene: Scene, session: Mapping[str, str], unit: str, checkout: Path, relative: str, **kwargs) -> None:
+    ran = scene.call(_run_arguments(unit, 'sh', '-c', 'true', policy=str(checkout / 'policy.toml')), session,
+                     cwd=checkout / relative, **kwargs)
+    assert ran.returncode == 0, ran.stderr
+
+
+def test_the_start_directory_is_kept_beneath_the_checkout_placeholder(scene: Scene) -> None:
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/in-sub.sh', scene.checkout, 'sub')
+    _run_from(scene, session, 'scripts/at-root.sh', scene.checkout, '.')
+    assert scene.call(['close'], session).returncode == 0
+
+    assert _command(session, 'scripts/in-sub.sh').cwd == f'{CHECKOUT}/sub'
+    assert _command(session, 'scripts/at-root.sh').cwd == CHECKOUT
+
+
+def test_values_beneath_the_checkout_or_a_second_root_are_kept_as_the_placeholder(
+    scene: Scene, tmp_path: Path,
+) -> None:
+    second = (tmp_path / 'canon').resolve()
+    (scene.checkout / 'policy.toml').write_text(f'schema = "df.verify-policy/1"\nsecond_roots = ["{second}"]\n')
+    session = scene.session()
+    beneath, alongside = str(scene.checkout / 'sub' / 'a.txt'), f'{scene.checkout}-other/a.txt'
+
+    ran = scene.call(
+        _run_arguments('scripts/values.sh', 'sh', '-c', 'true', beneath, alongside), session,
+        extra={'DF_TEST_BENEATH': beneath, 'DF_TEST_SECOND': f'{second}/ws/x', 'DF_TEST_ROOT': str(scene.checkout),
+               'DF_TEST_ALONGSIDE': alongside},
+    )
+    assert ran.returncode == 0, ran.stderr
+    assert scene.call(['close'], session).returncode == 0
+
+    command = _command(session, 'scripts/values.sh')
+    assert command.argv[-2:] == (f'{CHECKOUT}/sub/a.txt', alongside)
+    env = command.start.env
+    assert env['DF_TEST_BENEATH'] == f'{CHECKOUT}/sub/a.txt'
+    assert env['DF_TEST_SECOND'] == f'{CHECKOUT}/ws/x'
+    assert env['DF_TEST_ROOT'] == CHECKOUT
+    assert env['DF_TEST_ALONGSIDE'] == alongside
+
+
+def test_one_script_started_alike_in_two_checkouts_collects_equal_commands(scene: Scene, tmp_path: Path) -> None:
+    other = tmp_path / 'another-checkout'
+    shutil.copytree(scene.checkout, other, symlinks=True)
+    other = other.resolve()
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/here.sh', scene.checkout, 'sub')
+    _run_from(scene, session, 'scripts/there.sh', other, 'sub')
+    assert scene.call(['close'], session).returncode == 0
+
+    assert _command(session, 'scripts/here.sh') == _command(session, 'scripts/there.sh')
+
+
+def test_the_clients_command_file_is_the_one_python_renders(scene: Scene) -> None:
+    session = scene.session()
+
+    _run_from(scene, session, 'scripts/in-sub.sh', scene.checkout, 'sub', extra={'DF_TEST_AT': str(scene.checkout)})
+    entered = _entered(session, 'scripts/in-sub.sh')
+    written = (journal.unit_directory(Path(session[df_verify_units.SESSION_VARIABLE]), entered.unit_dir)
+               / journal.COMMAND).read_bytes()
+
+    assert collector.render_command(collector.read_command(written)) == written
+
+
+# --- the replay, and the decision at run (A8.4 Which process does this; leaf C2) ---------------------
+
+
+#: A unit that writes its --output and leaves a mark that it started: "$1" the output, "$2" the mark.
+OUTPUT_AND_MARK = ('sh', '-c', 'echo recorded > "$1"; echo started >> "$2"', 'sh')
+
+
+@dataclass(frozen=True)
+class Replayable:
+    """A script run once traced, its output path, the mark it leaves when it starts, and its recording."""
+
+    unit: str
+    output: Path
+    mark: Path
+    recorded: docs.RecordedRun
+
+    def arguments(self, *, attempt: int = 1) -> list[str]:
+        return _run_arguments(self.unit, *OUTPUT_AND_MARK, str(self.output), str(self.mark), attempt=attempt,
+                              extra=('--output', str(self.output)))
+
+
+def _recording(unit: collector.CollectedUnit) -> docs.RecordedRun:
+    assert unit.command is not None, unit
+    return docs.RecordedRun(
+        test_unit=unit.test_unit, unit_class=unit.unit_class, code=(), command=unit.command,
+        launch=docs.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
+        outputs=unit.outputs, cpu_seconds=unit.cpu_seconds, wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
+    )
+
+
+def _recorded_once(scene: Scene, tmp_path: Path, unit: str, extra: Mapping[str, str] | None = None) -> Replayable:
+    output, mark = tmp_path / 'out.txt', tmp_path / 'started.txt'
+    arguments = _run_arguments(unit, *OUTPUT_AND_MARK, str(output), str(mark), extra=('--output', str(output)))
+    session = scene.session()
+    ran = scene.call(arguments, session, extra=extra)
+    assert ran.returncode == 0, ran.stderr
+    assert scene.call(['close'], session).returncode == 0
+    output.unlink()
+    mark.unlink()
+    return Replayable(unit, output, mark, _recording(_collected(session)[unit]))
+
+
+def _decided(replayable: Replayable, decision: docs.TestUnitDecision) -> decide.Decided:
+    return decide.Decided(
+        replayable.unit, docs.TestUnitClass.INFRA, decision, docs.DecisionReason.HELD,
+        docs.CitedRun(docs.Citation(1, 1), replayable.recorded),
+    )
+
+
+def _session_dir(session: Mapping[str, str]) -> Path:
+    return Path(session[df_verify_units.SESSION_VARIABLE])
+
+
+def _replayed(session: Mapping[str, str], unit: str) -> list[journal.Replayed]:
+    return [record for record in _records(session) if isinstance(record, journal.Replayed) and record.test_unit == unit]
+
+
+def _entries(session: Mapping[str, str], unit: str) -> list[journal.Entered]:
+    return [record for record in _records(session) if isinstance(record, journal.Entered) and record.test_unit == unit]
+
+
+def _started(replayable: Replayable) -> bool:
+    return replayable.mark.exists()
+
+
+class TestAHeldReplay:
+    def test_a_replay_with_the_same_command_writes_the_output_and_does_not_start_the_script(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/replays.sh')
+        session = scene.session()
+        decide.write_decision(_session_dir(session), _decided(replayable, docs.TestUnitDecision.REPLAY))
+
+        replayed = scene.call(replayable.arguments(), session)
+
+        assert replayed.returncode == 0, replayed.stderr
+        assert not _started(replayable)
+        assert replayable.output.read_bytes() == b'recorded\n'
+        [record] = _replayed(session, replayable.unit)
+        assert (record.unit_class, record.attempt) == (docs.TestUnitClass.INFRA, 1), record
+        assert _entries(session, replayable.unit) == []
+
+    def test_a_changed_variable_starts_the_script_and_says_the_command_did_not_match(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/changed.sh', extra={'DF_TEST_VARIABLE': 'one'})
+        session = scene.session()
+        decide.write_decision(_session_dir(session), _decided(replayable, docs.TestUnitDecision.REPLAY))
+
+        ran = scene.call(replayable.arguments(), session, extra={'DF_TEST_VARIABLE': 'two'})
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        assert _replayed(session, replayable.unit) == []
+        [entered] = _entries(session, replayable.unit)
+        assert entered.command_matched is False
+
+    def test_a_would_be_replay_starts_the_script_and_says_the_command_matched(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/would.sh')
+        session = scene.session()
+        decide.write_decision(_session_dir(session), _decided(replayable, docs.TestUnitDecision.WOULD_REPLAY))
+
+        ran = scene.call(replayable.arguments(), session)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        [entered] = _entries(session, replayable.unit)
+        assert entered.command_matched is True
+
+    def test_a_unit_with_no_held_recording_says_nothing_of_its_command(self, scene: Scene) -> None:
+        session = scene.session()
+
+        ran = scene.call(_run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _entered(session, 'scripts/reads.sh').command_matched is None
+
+    def test_a_later_attempt_with_a_replay_decision_starts_the_script_untraced(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/later.sh')
+        session = scene.session()
+        decide.write_decision(_session_dir(session), _decided(replayable, docs.TestUnitDecision.REPLAY))
+
+        ran = scene.call(replayable.arguments(attempt=2), session)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        [entered] = _entries(session, replayable.unit)
+        assert entered.untraced_reason is journal.UntracedReason.LATER_ATTEMPT
+        assert entered.command_matched is None
+
+
+#: Linux's CLOCK_REALTIME_COARSE, which Python's time module does not name.
+_CLOCK_REALTIME_COARSE = 5
+
+
+def _until_the_coarse_clock_passes_the_change_of(path: Path) -> None:
+    """Returns once CLOCK_REALTIME_COARSE, the clock a unit's start is taken from, is past *path*'s
+    st_ctime_ns: a unit started from now on starts after *path* last changed, so a shared observation
+    of it holds."""
+    changed = os.stat(path).st_ctime_ns
+    while time.clock_gettime_ns(_CLOCK_REALTIME_COARSE) <= changed:
+        os.sched_yield()
+
+
+def _with_recording(session: Mapping[str, str], replayable: Replayable) -> None:
+    cited = docs.CitedRun(docs.Citation(1, 1), replayable.recorded)
+    recordings = Path(docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings)
+    decide.write_recordings(recordings, docs.SessionRecordings(runs=(cited,), builds=()))
+
+
+class TestADecisionAtRun:
+    def test_an_infra_unit_whose_recording_holds_replays_when_its_class_is_on(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/on.sh')
+        session = scene.session(on=['infra'])
+        _with_recording(session, replayable)
+
+        replayed = scene.call(replayable.arguments(), session)
+
+        assert replayed.returncode == 0, replayed.stderr
+        assert decide.read_decision(_session_dir(session), replayable.unit).decision is docs.TestUnitDecision.REPLAY
+        assert not _started(replayable)
+        assert replayable.output.read_bytes() == b'recorded\n'
+        assert len(_replayed(session, replayable.unit)) == 1
+
+    def test_in_log_it_runs_and_its_decision_says_it_would_have_replayed(self, scene: Scene, tmp_path: Path) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/log.sh')
+        session = scene.session()
+        _with_recording(session, replayable)
+
+        ran = scene.call(replayable.arguments(), session)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        assert decided.decision is docs.TestUnitDecision.WOULD_REPLAY
+        [entered] = _entries(session, replayable.unit)
+        assert entered.command_matched is True
+
+    def test_an_unreadable_slice_of_the_recordings_runs_the_unit_as_a_fault(self, scene: Scene, tmp_path: Path) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/unreadable.sh')
+        session = scene.session(on=['infra'])
+        recordings = docs.load_session((_session_dir(session) / journal.SESSION_FILE).read_bytes()).recordings
+        unit_slice = Path(f'{recordings}{decide.SLICES_SUFFIX}') / decide.decision_key(replayable.unit)
+        unit_slice.write_text('not a recordings document')
+
+        ran = scene.call(replayable.arguments(), session)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        decided = decide.read_decision(_session_dir(session), replayable.unit)
+        assert (decided.decision, decided.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.FAULT)
+
+    def test_a_decide_call_that_fails_journals_a_fault_and_the_unit_still_runs(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        replayable = _recorded_once(scene, tmp_path, 'scripts/failed.sh')
+        session = scene.session(on=['infra'])
+        _with_recording(session, replayable)
+        session_file = _session_dir(session) / journal.SESSION_FILE
+        kept = session_file.read_bytes()
+        assert scene.call(_run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session).returncode == 0
+        session_file.write_text('not a session document')
+        try:
+            ran = scene.call(replayable.arguments(), session)
+        finally:
+            session_file.write_bytes(kept)
+
+        assert ran.returncode == 0, ran.stderr
+        assert _started(replayable)
+        assert _faults(session, replayable.unit), _records(session)
+        assert _replayed(session, replayable.unit) == []
+
+
+def test_every_entered_line_the_client_writes_says_whether_its_command_matched(scene: Scene) -> None:
+    session = scene.session()
+    assert scene.call(_run_arguments('scripts/reads.sh', 'sh', 'scripts/reads.sh'), session).returncode == 0
+    assert scene.call(_run_arguments('scripts/later.sh', 'sh', 'scripts/reads.sh', attempt=2), session).returncode == 0
+
+    lines = [json.loads(line) for line in (_session_dir(session) / journal.JOURNAL).read_text().splitlines()]
+
+    entered = [line for line in lines if line['record'] == journal.Entered.kind]
+    assert len(entered) == 2 and all('command_matched' in line for line in entered), entered
+
+
+def _report(session: Mapping[str, str]) -> docs.SessionReport:
+    return docs.load_report((_session_dir(session) / journal.REPORT).read_bytes())
+
+
+def _unit_report(session: Mapping[str, str], unit: str) -> docs.TestUnitReport:
+    return next(entry for entry in _report(session).units if entry.test_unit == unit)
+
+
+def _stored(scene: Scene, unit: str) -> tuple[store_module.TestUnitRecording, ...]:
+    db = store_module.TestUnitStore(scene.store / df_verify_units.STORE_FILE)
+    return asyncio.run(db.recordings([unit])).get(unit, ())
+
+
+READS = 'scripts/reads.sh'
+
+
+class TestSessionsOnOnePrivateStore:
+    def _session_running_reads(
+        self, scene: Scene, on: Sequence[str] = (),
+    ) -> tuple[dict[str, str], subprocess.CompletedProcess[str]]:
+        session = scene.session(on=on)
+        ran = scene.call(_run_arguments(READS, 'sh', READS), session)
+        assert ran.returncode == 0, ran.stderr
+        closed = scene.call(['close'], session)
+        assert closed.returncode == 0, closed.stderr
+        return session, closed
+
+    def test_close_reports_admits_then_would_replay_then_replays_then_runs_what_no_longer_holds(
+        self, scene: Scene,
+    ) -> None:
+        first, closed = self._session_running_reads(scene)
+        report = _report(first)
+        assert report.complete, report
+        assert [run.test_unit for run in report.recordings] == [READS]
+        [admitted] = _stored(scene, READS)
+        assert admitted.run_id == _session_dir(first).name
+        assert admitted.evidence_event_id == df_verify_units.PRIVATE_STORE_EVENT_ID
+        line = _unit_block(closed.stdout, READS)[0]
+        assert line.startswith(f'{READS} run no_recording, passed, cpu '), line
+        assert ', tracer cpu ' in line and line.endswith(', recorded'), line
+
+        second, closed = self._session_running_reads(scene)
+        unit = _unit_report(second, READS)
+        assert (unit.decision, unit.reason, unit.ended) == (
+            docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD, docs.TestUnitEnding.PASSED,
+        ), unit
+        assert unit.cites == admitted.citation
+        assert _unit_block(closed.stdout, READS)[0].startswith(f'{READS} would_replay held, passed, cpu '), closed.stdout
+
+        third, closed = self._session_running_reads(scene, on=['infra'])
+        assert len(_replayed(third, READS)) == 1 and _entries(third, READS) == []
+        assert _unit_report(third, READS).ended is docs.TestUnitEnding.REPLAYED
+        assert _unit_block(closed.stdout, READS)[0] == f'{READS} replay held, replayed, cpu -, tracer cpu -'
+
+        (scene.checkout / 'data.txt').write_text('the data, edited\n')
+        fourth, closed = self._session_running_reads(scene, on=['infra'])
+        unit = _unit_report(fourth, READS)
+        assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.NOT_HELD), unit
+        assert _entries(fourth, READS) and _replayed(fourth, READS) == []
+        assert _unit_block(closed.stdout, READS)[0].startswith(f'{READS} run not_held, passed, cpu '), closed.stdout
+
+    def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(self, scene: Scene) -> None:
+        unit = 'scripts/shared.sh'
+        (scene.checkout / 'untracked.txt').write_text('before\n')
+        _until_the_coarse_clock_passes_the_change_of(scene.checkout / 'untracked.txt')
+        arguments = _run_arguments(unit, 'sh', '-c', 'cat data.txt untracked.txt > /dev/null')
+        first = scene.session()
+        assert scene.call(arguments, first).returncode == 0
+        assert scene.call(['close'], first).returncode == 0
+        assert len(_stored(scene, unit)) == 1, _report(first)
+
+        second = scene.session(on=['infra'])
+        assert scene.call(arguments, second).returncode == 0
+        assert len(_replayed(second, unit)) == 1
+        (scene.checkout / 'untracked.txt').write_text('after\n')
+        closed = scene.call(['close'], second)
+
+        assert closed.returncode == 0, closed.stderr
+        report = _report(second)
+        assert report.void
+        assert [(divergence.kind, divergence.subject) for divergence in report.divergences] == [
+            (docs.DivergenceKind.SHARED_PATH, unit),
+        ]
+        assert _stored(scene, unit) == ()
+
+
+@pytest.mark.defect('review:15447:1c39b008daf8')
+def test_an_infra_unit_in_a_retry_session_is_reported_run_for_retry(scene: Scene) -> None:
+    session = scene.session()
+    session_file = _session_dir(session) / journal.SESSION_FILE
+    session_file.write_text(docs.dump_session(replace(docs.load_session(session_file.read_bytes()), retry=True)))
+
+    ran = scene.call(_run_arguments(READS, 'sh', READS), session)
+    assert ran.returncode == 0, ran.stderr
+    closed = scene.call(['close'], session)
+    assert closed.returncode == 0, closed.stderr
+
+    assert _entered(session, READS).untraced_reason is journal.UntracedReason.RETRY
+    with pytest.raises(OSError):
+        decide.read_decision(_session_dir(session), READS)
+    unit = _unit_report(session, READS)
+    assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.RETRY), unit
+    line = _unit_block(closed.stdout, READS)[0]
+    assert line.startswith(f'{READS} run retry, '), line

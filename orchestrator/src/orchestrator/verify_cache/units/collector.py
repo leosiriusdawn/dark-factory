@@ -3,7 +3,11 @@ whether it can be recorded (plans/verify-result-cache-prd-a8-recorded-runs.md A8
 
 This module is the one definition of the files df_verify_units_client.c writes into a unit's
 directory, besides the journal: the canonical command file (tagged_fields.py's framing; render_command
-and read_command), the --output copies, and the untraced mark. The tracer CPU line is the shim's,
+and read_command), the --output copies, and the untraced mark. In the command file the client writes
+the unit's temporary directory, each --output path and the checkout as placeholders. A value (an
+argv element, the start directory, an environment value) that is the checkout's root or a second
+root, or lies beneath one, is written as CHECKOUT_PLACEHOLDER plus the rest, so one command compares
+equal in every checkout. The tracer CPU line is the shim's,
 read by df_child_trace.read_tracer_cpu. A collected unit is kept as <unit_dir>/collected.json; leaf
 C2 builds the session report from those documents.
 
@@ -58,6 +62,7 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.observations import (
     Asker,
+    CheckoutRoots,
     Live,
     UnitContext,
     UnitWrite,
@@ -70,9 +75,11 @@ UNIT_TEMP_PLACEHOLDER: Final = '@DF_UNIT_TEMP@'
 #: What it writes for the n-th --output path, from 1: the prefix, n in decimal, then the suffix.
 OUTPUT_PLACEHOLDER_PREFIX: Final = '@DF_OUTPUT_'
 OUTPUT_PLACEHOLDER_SUFFIX: Final = '@'
+#: What it writes for the checkout's root, or a second root, at the start of a value.
+CHECKOUT_PLACEHOLDER: Final = '@DF_CHECKOUT@'
 COMMAND_VERSION: Final = b'df-verify-units-command/1\n'
-_ARG, _ENV, _CPUS, _CPU, _LIMIT = 'arg', 'env', 'cpus', 'cpu', 'limit'
-_COMMAND_ARITY: Final = {_ARG: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3}
+_ARG, _CWD, _ENV, _CPUS, _CPU, _LIMIT = 'arg', 'cwd', 'env', 'cpus', 'cpu', 'limit'
+_COMMAND_ARITY: Final = {_ARG: 1, _CWD: 1, _ENV: 2, _CPUS: 1, _CPU: 1, _LIMIT: 3}
 _UNLIMITED: Final = b'unlimited'
 _EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 _UNTRACED: Final = MappingProxyType({
@@ -90,6 +97,14 @@ def output_placeholder(index: int) -> str:
     return f'{OUTPUT_PLACEHOLDER_PREFIX}{index}{OUTPUT_PLACEHOLDER_SUFFIX}'
 
 
+def output_index(placeholder: str) -> int:
+    """The index *placeholder* is output_placeholder of; ValueError when it is none."""
+    digits = placeholder.removeprefix(OUTPUT_PLACEHOLDER_PREFIX).removesuffix(OUTPUT_PLACEHOLDER_SUFFIX)
+    if not (digits.isascii() and digits.isdigit()) or output_placeholder(int(digits)) != placeholder:
+        raise ValueError(f'{placeholder!r} is no output placeholder')
+    return int(digits)
+
+
 @dataclass(frozen=True)
 class Checkout:
     """The checkout a policy names, as observe sees it: its root, the git store it shares, what it
@@ -101,6 +116,10 @@ class Checkout:
     object_format: str
     ignore: tuple[str, ...]
     second_roots: tuple[PurePosixPath, ...]
+
+    @property
+    def roots(self) -> CheckoutRoots:
+        return CheckoutRoots(self.root, self.second_roots)
 
 
 @dataclass(frozen=True)
@@ -185,19 +204,20 @@ _COLLECTED_KEYS: Final = frozenset({
 
 def collect_unit(
     session_dir: Path, entered: journal.Entered, ended: journal.Ended, session: Session, checkout: Checkout,
-    asker: Asker,
+    asker: Asker, programs: frozenset[PurePosixPath] = frozenset(),
 ) -> CollectedUnit:
     """The unit *entered* and *ended* journal, read from its directory now. Its trace counts only
-    when final: its lock released and every pid in it ended. Any fault reading the unit's own files
-    gives FAULT, and nothing else is read; what observing the files read raises is not a fault of
-    the unit's, and is raised."""
+    when final: its lock released and every pid in it ended. A read or execution of one of
+    *programs*, those the session's passes built, is observed as a test program. Any fault reading
+    the unit's own files gives FAULT, and nothing else is read; what observing the files read
+    raises is not a fault of the unit's, and is raised."""
     directory = journal.unit_directory(session_dir, entered.unit_dir)
     run = _run_reasons(entered, ended, session)
     try:
         files = _read_unit_files(directory, entered)
     except _UNIT_FAULTS as exc:
         return _faulted(entered, ended, session, f'{type(exc).__name__}: {exc}')
-    traced = _traced(files.trace, entered, checkout, asker)
+    traced = _traced(files.trace, entered, checkout, asker, programs)
     return _collected(entered, ended, files.command, files.outputs, replace(traced, reasons=traced.reasons | run), None)
 
 
@@ -221,11 +241,12 @@ def load_collected(session_dir: Path) -> tuple[CollectedUnit, ...]:
 
 
 def render_command(command: TestUnitCommand) -> bytes:
-    """The canonical command file: argv, the environment sorted by name, the processor count, the
-    affinity and the limits sorted by name, an unlimited bound as 'unlimited'."""
+    """The canonical command file: argv, the start directory, the environment sorted by name, the
+    processor count, the affinity and the limits sorted by name, an unlimited bound as 'unlimited'."""
     start = command.start
     fields: list[tuple[str, Sequence[bytes]]] = [
         *((_ARG, [os.fsencode(arg)]) for arg in command.argv),
+        (_CWD, [os.fsencode(command.cwd)]),
         *((_ENV, [name.encode(), os.fsencode(value)]) for name, value in sorted(start.env.items())),
         (_CPUS, [str(start.cpus).encode()]),
         *((_CPU, [str(cpu).encode()]) for cpu in start.affinity),
@@ -237,6 +258,7 @@ def render_command(command: TestUnitCommand) -> bytes:
 def read_command(data: bytes) -> TestUnitCommand:
     """The command a command file holds; tagged_fields.FieldsError or ValueError when it is not one."""
     argv: list[str] = []
+    cwds: list[str] = []
     env: dict[str, str] = {}
     cpus: list[int] = []
     affinity: list[int] = []
@@ -244,6 +266,8 @@ def read_command(data: bytes) -> TestUnitCommand:
     for tag, values in tagged_fields.decode(data, COMMAND_VERSION, _COMMAND_ARITY, 'the command file'):
         if tag == _ARG:
             argv.append(os.fsdecode(values[0]))
+        elif tag == _CWD:
+            cwds.append(os.fsdecode(values[0]))
         elif tag == _ENV:
             env[values[0].decode()] = os.fsdecode(values[1])
         elif tag == _CPUS:
@@ -254,8 +278,10 @@ def read_command(data: bytes) -> TestUnitCommand:
             limits[values[0].decode()] = (_read_bound(values[1]), _read_bound(values[2]))
     if len(cpus) != 1:
         raise tagged_fields.FieldsError(f'the command file names the processor count {len(cpus)} times')
+    if len(cwds) != 1:
+        raise tagged_fields.FieldsError(f'the command file names the start directory (cwd) {len(cwds)} times')
     return TestUnitCommand(
-        tuple(argv), ProcessStart(MappingProxyType(env), cpus[0], tuple(affinity), MappingProxyType(limits)),
+        tuple(argv), cwds[0], ProcessStart(MappingProxyType(env), cpus[0], tuple(affinity), MappingProxyType(limits)),
     )
 
 
@@ -311,7 +337,10 @@ def _read_trace(directory: Path, entered: journal.Entered) -> _Untraced | _Final
     return _FinalTrace(tracer_cpu, (directory / journal.TRACE).read_bytes())
 
 
-def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker) -> _Traced:
+def _traced(
+    read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker,
+    programs: frozenset[PurePosixPath],
+) -> _Traced:
     if isinstance(read, _Untraced):
         return _Traced(read.tracer_cpu_seconds, (), (), (), frozenset({read.reason}))
     tracer_cpu = read.tracer_cpu_seconds
@@ -320,7 +349,7 @@ def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: C
         root=checkout.root, git_common_dir=checkout.git_common_dir, tree=checkout.tree,
         unit_temp=PurePosixPath(entered.unit_temp), started_ns=entered.started_ns,
         outputs=frozenset(PurePosixPath(output) for output in entered.outputs), ignore=checkout.ignore,
-        second_roots=checkout.second_roots,
+        second_roots=checkout.second_roots, programs=programs,
     )
     observed = observe(trace, context, asker)
     final = bool(trace.pids) and trace.pids <= trace.ended
@@ -503,6 +532,7 @@ class Collector:
         self._ended: dict[str, journal.Ended] = {}
         self._ended_at: dict[str, int] = {}
         self._first_use: journal.FirstUse | None = None
+        self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
         self._done: set[str] = set()
@@ -587,6 +617,8 @@ class Collector:
                 self._ended_at.setdefault(record.unit_dir, line.offset)
             elif isinstance(record, journal.FirstUse) and self._first_use is None:
                 self._first_use = record
+            elif isinstance(record, journal.Opened):
+                self._programs |= {PurePosixPath(program) for program in record.programs}
 
     def _answer_drain(self) -> None:
         """Answers the drain request once this collector has drained the journal to its offset."""
@@ -614,7 +646,7 @@ class Collector:
         if isinstance(checkout, str):
             return _faulted(entered, ended, self._session, checkout)
         asker = self._askers.setdefault(checkout.object_format, Asker(object_format=checkout.object_format))
-        return collect_unit(self._session_dir, entered, ended, self._session, checkout, asker)
+        return collect_unit(self._session_dir, entered, ended, self._session, checkout, asker, self._programs)
 
     def _lock(self, descriptor: int) -> bool:
         """Takes the lock, retrying briefly, since a drain or prepare may probe it for a moment."""

@@ -83,7 +83,7 @@ def _recorded_run() -> dict[str, Any]:
         'class': 'rust',
         'code': ['identity-1'],
         'command': {'argv': ['target/debug/deps/harness_modal-0123', '--exact', 'free_vibration::cantilever'],
-                    'start': _start()},
+                    'cwd': '@DF_CHECKOUT@/crates/reify-eval', 'start': _start()},
         'launch': {'start': _start(), 'files': {'.config/nextest.toml': 'sha256:aa'}, 'facts': {'nextest': '0.9.136'}},
         'observations': [
             {'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json', 'answer': 'blob:1f 100644'},
@@ -120,6 +120,8 @@ def _unit_report(**changes: Any) -> dict[str, Any]:
         'cpu_seconds': None,
         'tracer_cpu_seconds': None,
         'cites': {'recording_id': 4, 'evidence_event_id': 77},
+        'cited_cpu_seconds': 0.75,
+        'differing': [],
         'differed': [],
     }
     entry.update(changes)
@@ -136,7 +138,8 @@ def _report(**changes: Any) -> dict[str, Any]:
         'units': [
             _unit_report(),
             _unit_report(test_unit='scripts/check.sh', **{'class': 'infra'}, decision='run', reason='no_recording',
-                         ended='passed', cpu_seconds=2.0, tracer_cpu_seconds=0.5, cites=None, differed=['HOME']),
+                         ended='passed', cpu_seconds=2.0, tracer_cpu_seconds=0.5, cites=None, cited_cpu_seconds=None,
+                         differing=['env'], differed=['HOME']),
         ],
         'recordings': [_recorded_run()],
         'builds': [_recorded_build()],
@@ -418,6 +421,37 @@ class TestReport:
     def test_a_unit_entry_breaking_its_rules_is_refused(self, changes, named):
         _refused(docs.load_report, _report(units=[_unit_report(**changes)]), named)
 
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'cited_cpu_seconds': None}, 'cited_cpu_seconds'),
+        ({'decision': 'run', 'reason': 'drawn', 'ended': 'passed', 'cpu_seconds': 1.0, 'cites': None}, 'cited_cpu_seconds'),
+        ({'differing': ['argv'], 'differed': ['HOME']}, 'differed'),
+        ({'decision': 'run', 'reason': 'command_differs', 'ended': 'passed', 'cpu_seconds': 1.0}, 'differing'),
+        ({'decision': 'run', 'reason': 'command_differs', 'ended': 'passed', 'cpu_seconds': 1.0, 'cites': None,
+          'cited_cpu_seconds': None, 'differing': ['cwd']}, 'cites'),
+        ({'differing': ['umask']}, 'umask'),
+        ({'decision': 'would_replay', 'ended': 'unended', 'cpu_seconds': 1.0}, 'cpu_seconds'),
+    ])
+    def test_the_rules_of_the_parts_later_leaves_read_are_enforced(self, changes, named):
+        _refused(docs.load_report, _report(units=[_unit_report(**changes)]), named)
+
+    def test_an_unended_unit_and_an_undecided_one_are_accepted(self):
+        unended = _unit_report(decision='would_replay', ended='unended')
+        undecided = _unit_report(test_unit='scripts/a.sh', **{'class': 'infra'}, decision='run', reason='undecided',
+                                 ended='passed', cpu_seconds=1.0, cites=None, cited_cpu_seconds=None)
+        report = docs.load_report(_text(_report(units=[unended, undecided])))
+
+        assert docs.load_report(docs.dump_report(report)) == report
+        assert [unit.ended for unit in report.units] == [docs.TestUnitEnding.UNENDED, docs.TestUnitEnding.PASSED]
+        assert report.units[1].reason is docs.DecisionReason.UNDECIDED
+
+    def test_a_command_that_differed_names_its_parts(self):
+        differs = _unit_report(decision='run', reason='command_differs', ended='passed', cpu_seconds=1.0,
+                               differing=['cwd', 'env'], differed=['HOME'])
+        [unit] = docs.load_report(_text(_report(units=[differs]))).units
+
+        assert unit.differing == (docs.CommandPart.CWD, docs.CommandPart.ENV)
+        assert {part.value for part in docs.CommandPart} == {'argv', 'cwd', 'env', 'processors', 'affinity', 'limits'}
+
     def test_a_unit_reported_twice_is_refused(self):
         _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)
 
@@ -448,10 +482,173 @@ class TestReport:
         run['command']['start']['affinity'] = [3, 1]
         _refused(docs.load_report, _report(recordings=[run]), 'affinity')
 
+    @pytest.mark.parametrize('cwd', [None, ''])
+    def test_a_recorded_command_without_a_start_directory_is_refused(self, cwd):
+        run = _recorded_run()
+        if cwd is None:
+            del run['command']['cwd']
+        else:
+            run['command']['cwd'] = cwd
+        _refused(docs.load_report, _report(recordings=[run]), 'cwd')
+
     def test_a_recording_with_an_unknown_observation_kind_is_refused(self):
         run = _recorded_run()
         run['observations'][0]['kind'] = 'smell'
         _refused(docs.load_report, _report(recordings=[run]), 'kind', 'smell')
+
+
+def _units_report(*units: dict[str, Any]) -> docs.SessionReport:
+    named = [{**unit, 'test_unit': f'{_PROGRAM}$case_{index}'} for index, unit in enumerate(units)]
+    return docs.load_report(_text(_report(units=named)))
+
+
+_RUN_UNCITED = {'decision': 'run', 'cites': None, 'cited_cpu_seconds': None}
+
+
+class TestReportTotals:
+    def test_checked_counts_would_be_replays_a_real_run_checked(self):
+        report = _units_report(
+            _unit_report(decision='would_replay', ended='passed', cpu_seconds=1.0, cited_cpu_seconds=0.5),
+            _unit_report(decision='would_replay', ended='failed', cpu_seconds=1.0, cited_cpu_seconds=0.5),
+            _unit_report(decision='would_replay', ended='unended', cited_cpu_seconds=0.5),
+            _unit_report(decision='would_replay', ended='stopped', cpu_seconds=1.0, cited_cpu_seconds=0.5),
+            _unit_report(),
+            _unit_report(decision='run', reason='command_differs', ended='passed', cpu_seconds=1.0,
+                         differing=['argv']),
+        )
+
+        assert report.checked == 2
+
+    def test_decided_counts_each_reason(self):
+        report = _units_report(
+            _unit_report(),
+            _unit_report(),
+            _unit_report(**_RUN_UNCITED, reason='no_recording', ended='passed', cpu_seconds=1.0),
+        )
+
+        assert report.decided == {docs.DecisionReason.HELD: 2, docs.DecisionReason.NO_RECORDING: 1}
+
+    def test_the_cpu_totals_sum_what_is_known_and_count_what_is_not(self):
+        report = _units_report(
+            _unit_report(cited_cpu_seconds=4.0),
+            _unit_report(decision='would_replay', ended='passed', cpu_seconds=1.5, tracer_cpu_seconds=0.25,
+                         cited_cpu_seconds=2.0),
+            _unit_report(**_RUN_UNCITED, reason='no_recording', ended='passed', cpu_seconds=3.0,
+                         tracer_cpu_seconds=None),
+            _unit_report(**_RUN_UNCITED, reason='no_recording', ended='unended'),
+            _unit_report(decision='run', reason='drawn', ended='passed', cpu_seconds=0.5, tracer_cpu_seconds=0.5,
+                         cited_cpu_seconds=8.0),
+        )
+
+        assert report.cpu_seconds == pytest.approx(5.0)
+        assert report.tracer_cpu_seconds == pytest.approx(0.75)
+        assert report.tracer_cpu_unknown == 2
+        assert report.saved_cpu_seconds == pytest.approx(6.0)
+
+
+def _cited_run(recording_id: int, ran_at: str, test: str = 'free_vibration::cantilever') -> dict[str, Any]:
+    return {'cites': {'recording_id': recording_id, 'evidence_event_id': 70 + recording_id},
+            'run': {**_recorded_run(), 'test_unit': f'{_PROGRAM}${test}', 'ran_at': ran_at}}
+
+
+def _recordings(**changes: Any) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        'schema': docs.RECORDINGS_SCHEMA,
+        'runs': [_cited_run(1, '2026-12-25T15:00:00+00:00'), _cited_run(2, '2026-12-25T17:00:00+00:00'),
+                 _cited_run(3, '2026-12-25T16:00:00+00:00', 'free_vibration::plate')],
+        'builds': [{'build_id': 9, 'evidence_event_id': 71, 'build': _recorded_build()}],
+    }
+    raw.update(changes)
+    return raw
+
+
+class _WalkCounted(tuple):
+    """A tuple that counts how often it is walked."""
+
+    walks = 0
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
+
+
+class TestRecordings:
+    def test_the_recordings_round_trip(self):
+        recordings = docs.load_recordings(_text(_recordings()))
+
+        assert docs.load_recordings(docs.dump_recordings(recordings)) == recordings
+        assert recordings.runs[0].cites == docs.Citation(1, 71)
+        assert recordings.builds[0].build_id == 9 and recordings.builds[0].build.program == _PROGRAM
+
+    def test_runs_of_a_unit_are_its_own_most_recent_first(self):
+        recordings = docs.load_recordings(_text(_recordings()))
+
+        assert [run.cites.recording_id for run in recordings.runs_of(_UNIT)] == [2, 1]
+        assert recordings.runs_of(f'{_PROGRAM}$no_such_test') == ()
+
+    def test_runs_of_reads_the_index_made_once_and_never_walks_the_runs_again(self):
+        loaded = docs.load_recordings(_text(_recordings()))
+        walked = _WalkCounted(loaded.runs)
+        recordings = docs.SessionRecordings(walked, loaded.builds)
+        walks = walked.walks
+
+        lookups = [recordings.runs_of(_UNIT) for _ in range(50)]
+
+        assert walked.walks == walks
+        assert all(found == loaded.runs_of(_UNIT) for found in lookups)
+
+    def test_an_unknown_key_is_refused(self):
+        _refused(docs.load_recordings, _recordings(extra=1), 'extra')
+
+    def test_a_wrong_schema_is_refused(self):
+        _refused(docs.load_recordings, _recordings(schema='df.verify-recordings/0'), 'schema')
+
+    def test_two_runs_citing_one_recording_are_refused(self):
+        runs = [_cited_run(1, '2026-12-25T15:00:00+00:00'), _cited_run(1, '2026-12-25T16:00:00+00:00')]
+        _refused(docs.load_recordings, _recordings(runs=runs), 'recording_id')
+
+
+def _pass(**changes: Any) -> dict[str, Any]:
+    program = {'program': _PROGRAM, 'path': '/w/target/debug/deps/harness_modal-0123', 'identity': 'identity-1',
+               'tests': ['free_vibration::cantilever'], 'build': _recorded_build()}
+    raw: dict[str, Any] = {
+        'schema': docs.PASS_SCHEMA, 'class': 'rust', 'launch': _recorded_run()['launch'],
+        'programs': [program, {**program, 'program': 'reify-core::lib@debug', 'identity': None, 'build': None}],
+    }
+    raw.update(changes)
+    return raw
+
+
+class TestThePass:
+    def test_the_pass_round_trips(self):
+        saved = docs.load_pass(_text(_pass()))
+
+        assert docs.load_pass(docs.dump_pass(saved)) == saved
+        assert [program.identity for program in saved.programs] == ['identity-1', None]
+
+    def test_a_mistyped_field_is_refused_as_a_document_naming_it(self):
+        programs = _pass()['programs']
+        _refused(docs.load_pass, _pass(programs=[{**programs[0], 'tests': 'free_vibration::cantilever'}]),
+                 'pass', 'tests')
+
+    def test_an_unknown_key_and_a_wrong_schema_are_refused(self):
+        _refused(docs.load_pass, _pass(extra=1), 'extra')
+        _refused(docs.load_pass, _pass(schema='df.verify-pass/0'), 'schema')
+
+
+class TestTheTreeObservation:
+    def test_a_tree_observation_round_trips(self):
+        tree = docs.Observation(docs.ObservationKind.TREE, 'crates/app/src', 'tree:ab12')
+
+        assert docs.Observation.from_wire(tree.to_wire()) == tree
+
+
+class TestTheCommand:
+    def test_a_command_with_its_start_directory_round_trips(self):
+        command = docs.TestUnitCommand.from_wire(_recorded_run()['command'])
+
+        assert command.cwd == '@DF_CHECKOUT@/crates/reify-eval'
+        assert docs.TestUnitCommand.from_wire(command.to_wire()) == command
 
 
 class TestNames:
