@@ -1,0 +1,294 @@
+"""The session's report (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4 The session, R3, R10):
+what was decided for each unit the command started, how its first attempt ended, the recordings and
+build recordings it made, why the rest made none, and the divergences close found.
+
+build_report reads the session directory alone: session.json, the journal, the pass documents open
+saved, each unit's decision (decide.py) and each collected unit (collector.py). A unit's first
+attempt fixes its decision and ending; a later attempt changes neither (R10).
+
+A unit that ran is recorded when the collector found no reason against it and every shared
+observation it made still holds (shared_paths.recheck); one that does not is counted under
+SHARED_PATH. A replayed unit whose recording's shared observation no longer answers as stored is a
+SHARED_PATH divergence, which voids the session (R1). A Rust unit's recording carries its program's
+identity and launch from the pass; a unit of a class decided at run carries no code and a launch of
+its own start.
+
+An entered unit with no collected document is reported unended; when the journal says it did end,
+the collector was late, and the report is not complete.
+"""
+from __future__ import annotations
+
+import socket
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType
+from typing import Final
+
+from shared.safe_io import atomic_write_text
+
+from orchestrator.verify_cache.units import collector, decide, journal, shared_paths
+from orchestrator.verify_cache.units.collector import CollectedUnit
+from orchestrator.verify_cache.units.decide import Ask, Decided
+from orchestrator.verify_cache.units.documents import (
+    CanaryResult,
+    CommandPart,
+    DecisionReason,
+    Divergence,
+    DivergenceKind,
+    NotRecordedReason,
+    ProgramTests,
+    RecordedBuild,
+    RecordedLaunch,
+    RecordedRun,
+    SessionEnding,
+    SessionReport,
+    TestUnitCommand,
+    TestUnitDecision,
+    TestUnitEnding,
+    TestUnitReport,
+    dump_report,
+    rust_unit_program,
+)
+from orchestrator.verify_cache.units.observations import Asker
+from orchestrator.verify_cache.units.open_pass import SavedPass, SavedProgram, load_pass
+
+
+def _real_ask(session_dir: Path, policy_key: str) -> Ask:
+    checkout = collector.checkout_from_conf(session_dir, policy_key)
+    return decide.real_ask(checkout, Asker(object_format=checkout.object_format))
+
+
+@dataclass(frozen=True)
+class Seams:
+    """What the report asks of the world: an observation asked again in the checkout of a session's
+    conf, and the host's name when the journal has no FirstUse."""
+
+    ask: Callable[[Path, str], Ask] = _real_ask
+    host: Callable[[], str] = socket.gethostname
+
+
+REAL_SEAMS: Final = Seams()
+
+
+@dataclass(frozen=True)
+class _Passes:
+    """Every pass open saved: the programs by name, with the launch of the pass each came from."""
+
+    programs: Mapping[str, tuple[SavedProgram, RecordedLaunch]]
+
+    @property
+    def built(self) -> tuple[ProgramTests, ...]:
+        return tuple(ProgramTests(name, program.tests) for name, (program, _) in self.programs.items())
+
+    @property
+    def builds(self) -> tuple[RecordedBuild, ...]:
+        return tuple(program.build for program, _ in self.programs.values() if program.build is not None)
+
+
+@dataclass
+class _Tally:
+    """What the report gathers unit by unit."""
+
+    recordings: list[RecordedRun]
+    not_recorded: Counter[NotRecordedReason]
+    divergences: list[Divergence]
+    complete: bool = True
+
+
+def build_report(session_dir: Path, seams: Seams = REAL_SEAMS) -> SessionReport:
+    """The report of the session in *session_dir*, as far as it is collected now."""
+    records = tuple(line.record for line in journal.read_lines(session_dir)[0]
+                    if not isinstance(line.record, journal.JournalError))
+    passes = _passes(session_dir, records)
+    collected = {unit.unit_dir: unit for unit in collector.load_collected(session_dir)}
+    ended = {record.unit_dir for record in records if isinstance(record, journal.Ended)}
+    asks = _Asks(session_dir, seams)
+    places = _places(records)
+    tally = _Tally([], Counter(reason for unit in collected.values() for reason in unit.reasons), [])
+    units: list[TestUnitReport] = []
+    for first in _first_attempts(records):
+        decided = _decision(session_dir, first.test_unit)
+        if isinstance(first, journal.Replayed):
+            units.append(_replayed_unit(first, decided))
+            _recheck_replayed(first, decided, asks.of(first.policy_key), places, tally)
+            continue
+        unit = collected.get(first.unit_dir)
+        if unit is None and first.unit_dir in ended:
+            tally.complete = False
+        units.append(_ran_unit(first, decided, unit))
+        if unit is not None and unit.recorded:
+            _record(first, unit, passes, asks.of(first.policy_key), records, tally)
+    return SessionReport(
+        host=_host(records, seams), ending=_ending(session_dir), built=passes.built, left_out=(), units=tuple(units),
+        recordings=tuple(tally.recordings), builds=passes.builds,
+        not_recorded=MappingProxyType(dict(tally.not_recorded)), divergences=tuple(tally.divergences), drawn=(),
+        canary=CanaryResult.NOT_DUE, complete=tally.complete,
+    )
+
+
+def write_report(session_dir: Path, report: SessionReport) -> None:
+    """Puts *report* in place as the session's report.json, whole."""
+    atomic_write_text(session_dir / journal.REPORT, dump_report(report))
+
+
+class _Asks:
+    """One Ask per conf of the session, made when first needed."""
+
+    def __init__(self, session_dir: Path, seams: Seams) -> None:
+        self._session_dir = session_dir
+        self._seams = seams
+        self._made: dict[str, Ask] = {}
+
+    def of(self, policy_key: str) -> Ask:
+        if policy_key not in self._made:
+            self._made[policy_key] = self._seams.ask(self._session_dir, policy_key)
+        return self._made[policy_key]
+
+
+def _passes(session_dir: Path, records: Sequence[journal.Record]) -> _Passes:
+    programs: dict[str, tuple[SavedProgram, RecordedLaunch]] = {}
+    for opened in (record for record in records if isinstance(record, journal.Opened)):
+        saved: SavedPass = load_pass((session_dir / journal.PASSES_DIR / opened.pass_name).read_bytes())
+        for program in saved.programs:
+            programs.setdefault(program.program, (program, saved.launch))
+    return _Passes(MappingProxyType(programs))
+
+
+def _places(records: Sequence[journal.Record]) -> shared_paths.SharedPlaces:
+    """The session's shared places: the units' temporary directories lie under the TMPDIR its
+    first entered unit's client inherited, or /tmp when no unit was entered."""
+    first = next((record for record in records if isinstance(record, journal.Entered)), None)
+    base = shared_paths.TMP if first is None else str(PurePosixPath(first.unit_temp).parent)
+    return shared_paths.SharedPlaces(units_temp_base=base)
+
+
+def _first_attempts(records: Iterable[journal.Record]) -> tuple[journal.Entered | journal.Replayed, ...]:
+    """Each unit's first attempt, entered or replayed, in journal order."""
+    seen: set[str] = set()
+    firsts: list[journal.Entered | journal.Replayed] = []
+    for record in records:
+        if isinstance(record, (journal.Entered, journal.Replayed)) and record.test_unit not in seen:
+            seen.add(record.test_unit)
+            firsts.append(record)
+    return tuple(firsts)
+
+
+def _decision(session_dir: Path, test_unit: str) -> Decided | None:
+    try:
+        return decide.read_decision(session_dir, test_unit)
+    except (OSError, ValueError):
+        return None
+
+
+def _replayed_unit(replayed: journal.Replayed, decided: Decided | None) -> TestUnitReport:
+    if decided is None or decided.held is None or decided.decision is not TestUnitDecision.REPLAY:
+        raise ValueError(f'unit {replayed.test_unit!r} was replayed, yet its decision holds no recording to replay')
+    held = decided.held
+    return TestUnitReport(
+        replayed.test_unit, replayed.unit_class, TestUnitDecision.REPLAY, DecisionReason.HELD, TestUnitEnding.REPLAYED,
+        None, None, held.cites, held.run.cpu_seconds, (), (),
+    )
+
+
+def _ran_unit(entered: journal.Entered, decided: Decided | None, unit: CollectedUnit | None) -> TestUnitReport:
+    ending = TestUnitEnding.UNENDED if unit is None else unit.ended
+    cpu = None if unit is None else unit.cpu_seconds
+    tracer = None if unit is None else unit.tracer_cpu_seconds
+    decision, reason, differing, differed = _ran_decision(entered, decided, unit)
+    held = None if decided is None else decided.held
+    return TestUnitReport(
+        entered.test_unit, entered.unit_class, decision, reason, ending, cpu, tracer,
+        None if held is None else held.cites, None if held is None else held.run.cpu_seconds, differing, differed,
+    )
+
+
+def _ran_decision(
+    entered: journal.Entered, decided: Decided | None, unit: CollectedUnit | None,
+) -> tuple[TestUnitDecision, DecisionReason, tuple[CommandPart, ...], tuple[str, ...]]:
+    """What a unit that was started reports as decided: a held recording it did not replay ran it
+    as a would-be replay when the command matched, for a differing command when it did not, and as a
+    fault when the client could not compare or could not replay."""
+    if decided is None:
+        return TestUnitDecision.RUN, DecisionReason.UNDECIDED, (), ()
+    if decided.held is None:
+        return TestUnitDecision.RUN, decided.reason, (), ()
+    if entered.command_matched and decided.decision is TestUnitDecision.WOULD_REPLAY:
+        return TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD, (), ()
+    if entered.command_matched is False and unit is not None and unit.command is not None:
+        differing, differed = differing_parts(decided.held.run.command, unit.command)
+        if differing:
+            return TestUnitDecision.RUN, DecisionReason.COMMAND_DIFFERS, differing, differed
+    return TestUnitDecision.RUN, DecisionReason.FAULT, (), ()
+
+
+def differing_parts(held: TestUnitCommand, now: TestUnitCommand) -> tuple[tuple[CommandPart, ...], tuple[str, ...]]:
+    """The parts of *now* that differ from *held*, and the variables that differ, by name."""
+    parts = {
+        CommandPart.ARGV: held.argv != now.argv,
+        CommandPart.CWD: held.cwd != now.cwd,
+        CommandPart.ENV: dict(held.start.env) != dict(now.start.env),
+        CommandPart.PROCESSORS: held.start.cpus != now.start.cpus,
+        CommandPart.AFFINITY: held.start.affinity != now.start.affinity,
+        CommandPart.LIMITS: dict(held.start.limits) != dict(now.start.limits),
+    }
+    names = held.start.env.keys() | now.start.env.keys()
+    differed = sorted(name for name in names if held.start.env.get(name) != now.start.env.get(name))
+    return tuple(part for part, differs in parts.items() if differs), tuple(differed)
+
+
+def _record(
+    entered: journal.Entered, unit: CollectedUnit, passes: _Passes, ask: Ask, records: Sequence[journal.Record],
+    tally: _Tally,
+) -> None:
+    """Adds *unit*'s recording, unless a shared observation an earlier test could have written no
+    longer holds, or its program is not one open saw."""
+    places = shared_paths.SharedPlaces(units_temp_base=str(PurePosixPath(entered.unit_temp).parent))
+    shared = [observation for observation in unit.observations if shared_paths.is_shared(observation, places)]
+    if shared_paths.recheck(shared, ask, shared_paths.threshold_ns(records, entered.unit_dir)):
+        tally.not_recorded[NotRecordedReason.SHARED_PATH] += 1
+        return
+    code_and_launch = _code_and_launch(unit, passes)
+    if code_and_launch is None or unit.command is None:
+        tally.not_recorded[NotRecordedReason.FAULT] += 1
+        return
+    code, launch = code_and_launch
+    tally.recordings.append(RecordedRun(
+        test_unit=unit.test_unit, unit_class=unit.unit_class, code=code, command=unit.command, launch=launch,
+        observations=unit.observations, outputs=unit.outputs, cpu_seconds=unit.cpu_seconds,
+        wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
+    ))
+
+
+def _code_and_launch(unit: CollectedUnit, passes: _Passes) -> tuple[tuple[str, ...], RecordedLaunch] | None:
+    if unit.command is None:
+        return None
+    if unit.unit_class is not decide.DECIDED_AT_OPEN:
+        return (), RecordedLaunch(unit.command.start, files={}, facts={})
+    found = passes.programs.get(rust_unit_program(unit.test_unit))
+    if found is None:
+        return None
+    program, launch = found
+    return None if program.identity is None else ((program.identity,), launch)
+
+
+def _recheck_replayed(
+    replayed: journal.Replayed, decided: Decided | None, ask: Ask, places: shared_paths.SharedPlaces, tally: _Tally,
+) -> None:
+    if decided is None or decided.held is None:
+        return
+    shared = [observation for observation in decided.held.run.observations
+              if shared_paths.is_shared(observation, places)]
+    if shared_paths.recheck_replayed(shared, ask):
+        tally.divergences.append(Divergence(DivergenceKind.SHARED_PATH, replayed.test_unit, replayed.unit_class,
+                                            None, None))
+
+
+def _host(records: Sequence[journal.Record], seams: Seams) -> str:
+    first = next((record for record in records if isinstance(record, journal.FirstUse)), None)
+    return seams.host() if first is None else first.host
+
+
+def _ending(session_dir: Path) -> SessionEnding:
+    return SessionEnding.ABANDONED if collector.read_ending(session_dir) is SessionEnding.ABANDONED else SessionEnding.CLOSED

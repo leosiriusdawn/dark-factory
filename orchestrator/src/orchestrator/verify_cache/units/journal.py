@@ -267,16 +267,18 @@ class Opened:
 @dataclass(frozen=True)
 class Replayed:
     """A unit the client replayed from its held recording instead of starting it: its id and class,
-    which attempt, the instant (CLOCK_REALTIME_COARSE, ns) and the client's pid."""
+    which attempt, the instant (CLOCK_REALTIME_COARSE, ns), the client's pid, and the conf it ran
+    under, whose checkout close asks the replayed recording's shared observations in."""
 
     kind: ClassVar[str] = 'replayed'
-    keys: ClassVar[frozenset[str]] = frozenset({'test_unit', 'class', 'attempt', 'started_ns', 'pid'})
+    keys: ClassVar[frozenset[str]] = frozenset({'test_unit', 'class', 'attempt', 'started_ns', 'pid', 'policy_key'})
 
     test_unit: str
     unit_class: TestUnitClass
     attempt: int
     started_ns: int
     pid: int
+    policy_key: str
 
     def __post_init__(self) -> None:
         if self.attempt < 1:
@@ -284,7 +286,8 @@ class Replayed:
 
     def to_wire(self) -> dict[str, Any]:
         return {_RECORD_KEY: self.kind, 'test_unit': self.test_unit, 'class': self.unit_class.value,
-                'attempt': self.attempt, 'started_ns': self.started_ns, 'pid': self.pid}
+                'attempt': self.attempt, 'started_ns': self.started_ns, 'pid': self.pid,
+                'policy_key': self.policy_key}
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, object]) -> Replayed:
@@ -295,6 +298,7 @@ class Replayed:
             attempt=_integer(fields, 'attempt', where),
             started_ns=_integer(fields, 'started_ns', where),
             pid=_integer(fields, 'pid', where),
+            policy_key=_text(fields, 'policy_key', where),
         )
 
 

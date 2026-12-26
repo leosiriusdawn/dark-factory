@@ -702,8 +702,9 @@ static int append_replayed(const Unit *unit) {
     add_json_string(&record, unit->options.unit);
     add_text(&record, ",\"class\":");
     add_json_string(&record, unit->options.unit_class);
-    add_format(&record, ",\"attempt\":%ld,\"started_ns\":%lld,\"pid\":%ld", unit->options.attempt, now_ns(),
-               (long)getpid());
+    add_format(&record, ",\"attempt\":%ld,\"started_ns\":%lld,\"pid\":%ld,\"policy_key\":", unit->options.attempt,
+               now_ns(), (long)getpid());
+    add_json_string(&record, unit->policy_key);
     return append_record(unit->session, &record);
 }
 

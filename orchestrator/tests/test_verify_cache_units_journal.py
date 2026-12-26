@@ -174,7 +174,7 @@ OPENED = journal.Opened(
     programs=('/w/target/debug/deps/app-0123', '/w/target/debug/deps/lib-4567'),
 )
 REPLAYED = journal.Replayed(test_unit='scripts/probe.sh', unit_class=TestUnitClass.INFRA, attempt=1,
-                            started_ns=1_798_000_000_123_456_789, pid=4400)
+                            started_ns=1_798_000_000_123_456_789, pid=4400, policy_key='0123456789abcdef')
 
 
 class TestOpenedAndReplayed:
@@ -191,7 +191,7 @@ class TestOpenedAndReplayed:
     def test_a_replayed_line_as_the_client_spells_it_reads_as_that_record(self, tmp_path: Path) -> None:
         (tmp_path / journal.JOURNAL).write_text(
             '{"record":"replayed","test_unit":"scripts/probe.sh","class":"infra","attempt":1,'
-            '"started_ns":1798000000123456789,"pid":4400}\n'
+            '"started_ns":1798000000123456789,"pid":4400,"policy_key":"0123456789abcdef"}\n'
         )
 
         assert journal.read_journal(tmp_path)[0] == (REPLAYED,)
