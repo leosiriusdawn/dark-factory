@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeVar, assert_never
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers, get_http_request
 from pydantic import Field
-from shared.branch_names import bare_queued_branch_id
+from shared.branch_names import QueuedBranch, bare_queued_branch_id
 from shared.escalation_project_scope import escalation_project_for
 from shared.eval_lane import eval_lane_provenance
 
@@ -191,7 +191,6 @@ if TYPE_CHECKING:
         LaneMetadataWrite,
     )
     from orchestrator.task_priority import TaskPriorityLookup
-    from shared.branch_names import QueuedBranch
 
 logger = logging.getLogger(__name__)
 
@@ -4488,7 +4487,6 @@ def create_server(
             branch_is_degenerate,
         )
         from orchestrator.merge_lane.lane_assignment import lane_assigned_by
-        from shared.branch_names import QueuedBranch
 
         # Single git_ops handle reused for both the already_merged fast-path
         # (below) and the dedupe-gate disk-scan (dedupe_merge_request call).

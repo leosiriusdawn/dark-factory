@@ -2436,8 +2436,6 @@ class TaskWorkflow:
         Returns the mapped ``WorkflowOutcome``, or ``None`` to signal the caller
         to park the workflow as ``MERGE_DEFERRED``.
         """
-        from shared.branch_names import QueuedBranch
-
         from orchestrator.merge_lane import MAIN_HEALTH_RED_REASON_PREFIX
         from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
         from orchestrator.merge_lane.worker import (
@@ -15205,8 +15203,6 @@ class TaskWorkflow:
         submit_tip = await self._submit_tip_or_none()
 
         future: asyncio.Future[MergeOutcome] = asyncio.get_event_loop().create_future()
-        from shared.branch_names import QueuedBranch
-
         from orchestrator.merge_lane.worker import lane_for_task_metadata
         merge_request = MergeRequest(
             task_id=self.task_id,
