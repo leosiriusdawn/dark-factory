@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from _selection_recall_scene import (
     AT,
+    COLD,
     FLAKY,
     OTHER,
     SCENE_MODULE,
@@ -15,6 +16,7 @@ from _selection_recall_scene import (
     RecallScene,
     attribution,
     bare_landing_project,
+    logged_verify,
     metrics,
     narrowed_verify,
     occurrence,
@@ -29,6 +31,7 @@ from orchestrator.selection_recall import (
     HostSkew,
     MainHealthRed,
     WindowReading,
+    WouldLegSeconds,
     cause_facts,
     window_metrics,
 )
@@ -212,6 +215,53 @@ class TestRegistryDrift:
         )
 
         assert result.registry_drift == 1
+
+
+class TestWouldBeSelection:
+    def test_a_window_with_no_logging_selector_has_no_would_be_metrics(self):
+        result = metrics(attributions=[attribution(1, would_skip=True)])
+
+        assert result.would_escapes_by_cause is None
+        assert result.would_escapes_per_100_landings is None
+        assert result.would_seconds_by_leg is None
+
+    def test_would_escapes_are_labelled_reds_the_selector_would_have_skipped(self):
+        result = metrics(verifies=[logged_verify()], attributions=[
+            attribution(1, would_skip=True),
+            attribution(2, would_skip=False),
+            attribution(3, cause=DiffCause.FLAKY, would_skip=True),
+            attribution(4, would_skip=None),
+            attribution(5, cause=None, would_skip=True),
+        ])
+
+        assert result.would_escapes_by_cause == {
+            DiffCause.DET: 1, DiffCause.FLAKY: 1, DiffCause.MAIN_SIDE: 0, DiffCause.RUNNER: 0,
+        }
+        assert result.would_escapes_per_100_landings is not None
+        assert result.would_escapes_per_100_landings[DiffCause.DET] == pytest.approx(2.0)
+        assert result.would_escapes_per_100_landings[DiffCause.RUNNER] == pytest.approx(0.0)
+
+    def test_zero_landings_has_no_would_rate(self):
+        result = metrics(verifies=[logged_verify()], landings=0, attributions=[attribution(1, would_skip=True)])
+
+        assert result.would_escapes_per_100_landings is not None
+        assert all(rate is None for rate in result.would_escapes_per_100_landings.values())
+
+    def test_each_would_be_leg_prices_what_it_would_skip_and_add(self):
+        result = metrics(verifies=[logged_verify()], runtimes={TOUCHED: 2.0, OTHER: 3.0, SIBLING: 5.0, COLD: 7.0})
+
+        assert result.would_seconds_by_leg == {
+            'orchestrator': WouldLegSeconds(would_skip_s=pytest.approx(7.0), would_add_s=pytest.approx(3.0)),
+        }
+
+    def test_only_the_logged_records_are_priced(self):
+        result = metrics(
+            verifies=[narrowed_verify(), logged_verify(), logged_verify()], runtimes={OTHER: 3.0, COLD: 7.0},
+        )
+
+        assert result.would_seconds_by_leg == {
+            'orchestrator': WouldLegSeconds(would_skip_s=pytest.approx(14.0), would_add_s=pytest.approx(6.0)),
+        }
 
 
 def _window(scene: RecallScene, runtimes: dict[str, float]) -> WindowReading:

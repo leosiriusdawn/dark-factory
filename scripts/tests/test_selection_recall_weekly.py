@@ -17,12 +17,14 @@ import pytest
 sys.path.append(str(Path(__file__).resolve().parents[2] / 'orchestrator' / 'tests' / 'cross_suite_helpers'))
 
 from _selection_recall_scene import (
+    COLD,
     FLAKY,
     OTHER,
     TOUCHED,
     RecallScene,
     attribution,
     bare_landing_project,
+    logged_verify,
     metrics,
 )
 from orchestrator.red_node_attribution import DiffCause, read_attributions
@@ -71,6 +73,29 @@ class TestRenderMarkdown:
         )))
 
         assert summary['merge-side recall'] == '50.00%'
+
+    def test_a_logging_window_renders_the_would_be_section(self):
+        text = render_markdown('dark_factory', metrics(
+            verifies=[logged_verify()], runtimes={OTHER: 3.0, COLD: 7.0},
+            attributions=[attribution(1, would_skip=True)],
+        ))
+
+        section = _would_be_section(text)
+        assert '| det | 1 | 2.00 |' in section
+        assert '| orchestrator | 7.0 | 3.0 |' in section
+        assert 'no data' not in section
+
+    def test_a_window_without_a_logging_selector_renders_no_data(self):
+        section = _would_be_section(render_markdown('dark_factory', metrics(attributions=[attribution(1)])))
+
+        assert 'no data' in section
+        assert '| det |' not in section
+
+
+def _would_be_section(text: str) -> str:
+    heading = '### Would-be selection (log mode)'
+    assert heading in text
+    return text.split(heading, 1)[1]
 
 
 class _Project(RecallScene):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -32,6 +34,8 @@ from orchestrator.verify_selection import (
     LegSelection,
     SelectedFile,
     SelectionReason,
+    SelectorContext,
+    SelectorMode,
     TaskSelectionRecord,
 )
 
@@ -40,6 +44,7 @@ pytestmark = pytest.mark.medium
 _TOUCHED = 'orchestrator/tests/test_touched.py'
 _NARROWED_OUT = 'orchestrator/tests/test_other.py'
 _PARTLY_RUN = 'orchestrator/tests/test_screened.py'
+_COLD = 'orchestrator/tests/test_cold.py'
 _OBSERVED_AT = '2026-12-01T10:00:00+00:00'
 
 
@@ -63,6 +68,19 @@ def _prev(event_id: int = 77) -> PrevRoleSelection:
         )),
     ))
     return PrevRoleSelection(event_id=event_id, record=record)
+
+
+def _logged_prev(event_id: int = 78) -> PrevRoleSelection:
+    """_prev's selection under a logging selector that would also keep _NARROWED_OUT."""
+    selector = SelectorContext(
+        'task-c1-v1', SelectorMode.LOG, 'g' * 40, 'r' * 64, 28,
+        would_select=(LegSelection('orchestrator', LegDisposition.RAN_NARROWED, (
+            SelectedFile(_TOUCHED, SelectionReason.TOUCHED_KEPT),
+            SelectedFile(_NARROWED_OUT, SelectionReason.WINDOW_KEPT),
+        )),),
+        full_reasons={},
+    )
+    return PrevRoleSelection(event_id, TaskSelectionRecord(selector, _prev().record.legs))
 
 
 @pytest.fixture
@@ -198,6 +216,37 @@ class TestAttributeRedNode:
         assert attribution.skipped_at_prev_role is None
         assert attribution.skip_reason_at_prev_role is None
 
+    def test_an_off_selector_leaves_the_would_be_unknown(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation)
+
+        attribution = attribute_red_node(
+            occurrence, test_file=_NARROWED_OUT, prev=_prev(), main_side=False, runner_fault=False,
+        )
+
+        assert attribution.would_skip_at_prev_role is None
+        assert attribution.would_reason_at_prev_role is None
+
+    def test_a_logging_selector_records_a_file_it_would_have_kept(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation)
+
+        attribution = attribute_red_node(
+            occurrence, test_file=_NARROWED_OUT, prev=_logged_prev(), main_side=False, runner_fault=False,
+        )
+
+        assert attribution.skipped_at_prev_role is True
+        assert attribution.would_skip_at_prev_role is False
+        assert attribution.would_reason_at_prev_role is SelectionReason.WINDOW_KEPT
+
+    def test_a_logging_selector_records_a_file_it_would_have_skipped(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation, 'tests/test_cold.py::test_z')
+
+        attribution = attribute_red_node(
+            occurrence, test_file=_COLD, prev=_logged_prev(), main_side=False, runner_fault=False,
+        )
+
+        assert attribution.would_skip_at_prev_role is True
+        assert attribution.would_reason_at_prev_role is SelectionReason.UNREACHABLE
+
     def test_the_attribution_keys_on_the_file_not_the_test_id(self, db):
         occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation)
 
@@ -247,6 +296,68 @@ class TestAttributionTable:
         rows = read_attributions(db)
         assert len(rows) == 1
         assert rows[0].diff_caused is DiffCause.MAIN_SIDE
+
+
+_PRE_WOULD_BE_SCHEMA = """\
+CREATE TABLE red_node_attribution (
+    occurrence_id             INTEGER PRIMARY KEY,
+    task_id                   TEXT,
+    merge_sha                 TEXT,
+    observed_at               TEXT NOT NULL,
+    test_file                 TEXT,
+    prev_role_plan_id         INTEGER,
+    skipped_at_prev_role      INTEGER,
+    skip_reason_at_prev_role  TEXT,
+    diff_caused               TEXT,
+    attributed_at             TEXT NOT NULL
+);
+"""
+
+
+class TestWouldBeColumns:
+    def test_a_logged_attribution_round_trips(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation)
+        attribution = attribute_red_node(
+            occurrence, test_file=_NARROWED_OUT, prev=_logged_prev(), main_side=False, runner_fault=False,
+        )
+
+        record_attributions(db, [attribution])
+
+        assert read_attributions(db) == [attribution]
+
+    def test_a_table_predating_the_would_be_columns_gains_them_and_keeps_its_rows(self, tmp_path):
+        db = tmp_path / 'runs.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(_PRE_WOULD_BE_SCHEMA)
+            conn.execute(
+                'INSERT INTO red_node_attribution VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (7, '8403', 'm' * 40, _OBSERVED_AT, _NARROWED_OUT, 77, 1, 'narrowed_out', 'det', _OBSERVED_AT),
+            )
+
+        rows = read_attributions(db)
+
+        assert rows == [RedNodeAttribution(
+            occurrence_id=7, task_id='8403', merge_sha='m' * 40, observed_at=_OBSERVED_AT,
+            test_file=_NARROWED_OUT, prev_role_plan_id=77, skipped_at_prev_role=True,
+            skip_reason_at_prev_role=SelectionReason.NARROWED_OUT, diff_caused=DiffCause.DET,
+            would_skip_at_prev_role=None, would_reason_at_prev_role=None,
+        )]
+        with closing(sqlite3.connect(db)) as conn:
+            columns = {row[1] for row in conn.execute('PRAGMA table_info(red_node_attribution)')}
+        assert {'would_skip_at_prev_role', 'would_reason_at_prev_role'} <= columns
+
+    def test_a_migrated_table_records_the_would_be(self, tmp_path):
+        db = tmp_path / 'runs.db'
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript(_PRE_WOULD_BE_SCHEMA)
+        ensure_schema(db)
+        attribution = attribute_red_node(
+            _occurrence(db, FlakeVerdict.fails_in_isolation), test_file=_NARROWED_OUT, prev=_logged_prev(),
+            main_side=False, runner_fault=False,
+        )
+
+        assert record_attributions(db, [attribution]) == 1
+        assert read_attributions(db) == [attribution]
 
 
 class TestNeverRaises:

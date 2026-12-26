@@ -42,6 +42,8 @@ from orchestrator.verify_selection import (
     LegSelection,
     SelectedFile,
     SelectionReason,
+    SelectorContext,
+    SelectorMode,
     TaskSelectionRecord,
 )
 
@@ -49,6 +51,7 @@ AT = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 TOUCHED = 'orchestrator/tests/test_touched.py'
 OTHER = 'orchestrator/tests/test_other.py'
 SIBLING = 'shared/tests/test_sibling.py'
+COLD = 'orchestrator/tests/test_cold.py'
 
 
 def occurrence(*, task_id: str = '8403', runner: str = 'laptop', observed_at: datetime = AT) -> FlakeOccurrenceRow:
@@ -66,6 +69,7 @@ def attribution(
     test_file: str | None = OTHER,
     skipped: bool | None = True,
     cause: DiffCause | None = DiffCause.DET,
+    would_skip: bool | None = None,
 ) -> RedNodeAttribution:
     return RedNodeAttribution(
         occurrence_id=occurrence_id, task_id='8403', merge_sha=merge_sha, observed_at=AT.isoformat(),
@@ -74,6 +78,10 @@ def attribution(
             SelectionReason.NARROWED_OUT if skipped else SelectionReason.TOUCHED_KEPT
         ),
         diff_caused=cause,
+        would_skip_at_prev_role=would_skip,
+        would_reason_at_prev_role=None if would_skip is None else (
+            SelectionReason.UNREACHABLE if would_skip else SelectionReason.WINDOW_KEPT
+        ),
     )
 
 
@@ -82,6 +90,18 @@ def narrowed_verify() -> TaskSelectionRecord:
         LegSelection('orchestrator', LegDisposition.RAN_NARROWED, (SelectedFile(TOUCHED, SelectionReason.TOUCHED_KEPT),)),
         LegSelection('shared', LegDisposition.NOT_RUN),
     ))
+
+
+def logged_verify() -> TaskSelectionRecord:
+    """narrowed_verify's legs under a logging selector that would also keep OTHER and would skip COLD."""
+    selector = SelectorContext(
+        'task-c1-v1', SelectorMode.LOG, 'g' * 40, 'r' * 64, 28,
+        would_select=(LegSelection('orchestrator', LegDisposition.RAN_NARROWED, (
+            SelectedFile(TOUCHED, SelectionReason.TOUCHED_KEPT), SelectedFile(OTHER, SelectionReason.WINDOW_KEPT),
+        )),),
+        full_reasons={},
+    )
+    return TaskSelectionRecord(selector, narrowed_verify().legs)
 
 
 def metrics(**overrides: Any) -> WeeklyMetrics:
