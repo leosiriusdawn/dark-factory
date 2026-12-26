@@ -1644,6 +1644,60 @@ _REWRITE_WATCH_INTERVAL_SECS = 0.02
 
 
 @contextlib.contextmanager
+def _watcher_thread(watch, *, label):
+    """Run `watch(stop)` on a daemon thread for the duration of the with-body.
+
+    `watch` polls whatever ledger it keys on, waiting between reads with
+    `stop.wait(_REWRITE_WATCH_INTERVAL_SECS)`, and returns once it has acted
+    or `stop` is set. On exit `stop` is set and the thread joined.
+
+    An exception on the watcher thread is collected and surfaced on exit, so
+    a failed watcher can never masquerade as a passing test: as an
+    AssertionError naming `label`, or, if the with-body raised too (the stall
+    `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`, say), as
+    a note on that exception, which is the more diagnostic of the two and
+    stays primary.
+    """
+    stop = threading.Event()
+    errors = []
+
+    def _run():
+        try:
+            watch(stop)
+        except Exception as exc:  # collected, not raised -- see docstring
+            errors.append(exc)
+
+    watcher = threading.Thread(target=_run, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+        if errors:
+            in_flight = sys.exc_info()[1]
+            if in_flight is not None:
+                in_flight.add_note(f"ALSO: {label} raised: {errors!r}")
+            else:
+                raise AssertionError(f"{label} raised: {errors!r}")
+
+
+def _act_once_when(predicate, action, *, label):
+    """Call `action()` once, the first time `predicate()` holds, while the
+    with-body runs. A predicate that never holds is not an error; errors
+    surface as in _watcher_thread."""
+
+    def _watch(stop):
+        while not stop.is_set():
+            if predicate():
+                action()
+                return
+            stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
+
+    return _watcher_thread(_watch, label=label)
+
+
+@contextlib.contextmanager
 def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     """Apply `rewrites` to <fleet_dir>/<unit>.json in order, each once the
     drain gate has polled the verdict it waits for, while the script runs.
@@ -1671,12 +1725,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
 
     A rewrite whose trigger never arrives is not an error: a trap rewrite
     must never fire on correct code, and the callers' ledger assertions
-    report everything else. An exception on the watcher thread is collected
-    and surfaced on exit, so a failed rewrite can never masquerade as a
-    passing test: as an AssertionError, or, if the with-body raised too (the
-    stall `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`,
-    say), as a note on that exception, which is the more diagnostic of the
-    two and stays primary.
+    report everything else. An exception on the watcher thread is surfaced
+    on exit, as in _watcher_thread.
 
     Rewriting real heartbeat JSON, rather than shimming a fake `python3` onto
     PATH to script drain_check.py's own output, is deliberate: this module's
@@ -1687,10 +1737,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     `#!/usr/bin/env python3`: bin_dir is already first on PATH, so a fake
     `python3` placed there would shadow it too.
     """
-    stop = threading.Event()
-    errors = []
 
-    def _position_once_triggered(rewrite, since):
+    def _position_once_triggered(stop, rewrite, since):
         while True:
             records = read_drain_poll_trace(trace_path, complete_only=True)
             if records[since:].count((rewrite.after, unit)) >= rewrite.polls:
@@ -1698,33 +1746,19 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
             if stop.wait(_REWRITE_WATCH_INTERVAL_SECS):
                 return None
 
-    def _watch():
-        try:
-            position = 0
-            for rewrite in rewrites:
-                position = _position_once_triggered(rewrite, position)
-                if position is None:
-                    return
-                if rewrite.to is None:
-                    (Path(fleet_dir) / f"{unit}.json").unlink(missing_ok=True)
-                else:
-                    _write_heartbeat(fleet_dir, unit, **rewrite.to)
-        except Exception as exc:  # collected, not raised -- see docstring
-            errors.append(exc)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
-        if errors:
-            in_flight = sys.exc_info()[1]
-            if in_flight is not None:
-                in_flight.add_note(f"ALSO: heartbeat rewrite(s) raised: {errors!r}")
+    def _watch(stop):
+        position = 0
+        for rewrite in rewrites:
+            position = _position_once_triggered(stop, rewrite, position)
+            if position is None:
+                return
+            if rewrite.to is None:
+                (Path(fleet_dir) / f"{unit}.json").unlink(missing_ok=True)
             else:
-                raise AssertionError(f"heartbeat rewrite(s) raised: {errors!r}")
+                _write_heartbeat(fleet_dir, unit, **rewrite.to)
+
+    with _watcher_thread(_watch, label="heartbeat rewrite(s)"):
+        yield
 
 
 def _run_busy_unit_through(
@@ -3262,22 +3296,12 @@ def _drain_requests_seen_at_gate_poll(fleet_dir, trace_path, poll):
     unit's gate -- see _rewrites_on_gate_polls for why the ledger, not a clock.
     """
     seen = []
-    stop = threading.Event()
-
-    def _watch():
-        while not stop.is_set():
-            if poll in read_drain_poll_trace(trace_path, complete_only=True):
-                seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
-                return
-            stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
+    with _act_once_when(
+        lambda: poll in read_drain_poll_trace(trace_path, complete_only=True),
+        lambda: seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json"))),
+        label=f"the drain-request snapshot at {poll!r}",
+    ):
         yield seen
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
 
 
 def _drain_sweep_scene(tmp_path, heartbeats):
@@ -3315,39 +3339,44 @@ def _release_awaited_unit_once_others_are_restarted(fleet_dir, state_path, await
     Keyed on ledgers (the fake's calls and the request files), never a clock:
     the rewrite can only land once the later units really were restarted while
     *awaited* was still being awaited. An exception on the watcher thread is
-    surfaced on exit, as in _rewrites_on_gate_polls.
+    surfaced on exit, as in _watcher_thread.
     """
     seen = []
-    errors = []
-    stop = threading.Event()
 
-    def _watch():
-        try:
-            while not stop.is_set():
-                restarted = {call[-1] for call in _restart_calls(state_path)}
-                if set(others) <= restarted and not any(
-                    (Path(fleet_dir) / f"{unit}.drain.json").exists() for unit in others
-                ):
-                    seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
-                    _write_heartbeat(fleet_dir, awaited, **_hb_drain([]))
-                    return
-                stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
-        except Exception as exc:  # collected, not raised -- see docstring
-            errors.append(exc)
+    def _others_restarted():
+        restarted = {call[-1] for call in _restart_calls(state_path)}
+        return set(others) <= restarted and not any(
+            (Path(fleet_dir) / f"{unit}.drain.json").exists() for unit in others
+        )
 
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
+    def _release():
+        seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
+        _write_heartbeat(fleet_dir, awaited, **_hb_drain([]))
+
+    with _act_once_when(_others_restarted, _release, label="the awaited unit's release"):
         yield seen
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
-        if errors:
-            in_flight = sys.exc_info()[1]
-            if in_flight is not None:
-                in_flight.add_note(f"ALSO: the awaited unit's release raised: {errors!r}")
-            else:
-                raise AssertionError(f"the awaited unit's release raised: {errors!r}")
+
+
+@contextlib.contextmanager
+def _release_unit_once_restarts_have_begun(fleet_dir, state_path, unit, begun):
+    """Rewrite *unit*'s heartbeat to drained once the fake's overlap ledger
+    records a `begin` for every unit in *begun*.
+
+    Keyed on the fake's overlap ledger, never a clock: *unit*'s gate cannot
+    clear until each unit in *begun* really holds a restart slot. An exception
+    on the watcher thread is surfaced on exit, as in _watcher_thread.
+    """
+
+    def _all_begun():
+        events = _restart_events(_load_state(state_path))
+        return set(begun) <= {u for event, u, _ in events if event == "begin"}
+
+    with _act_once_when(
+        _all_begun,
+        lambda: _write_heartbeat(fleet_dir, unit, **_hb_drain([])),
+        label=f"{unit}'s release",
+    ):
+        yield
 
 
 class _AwaitedUnitSweep(NamedTuple):
@@ -3461,30 +3490,45 @@ def test_the_lease_names_every_unit_in_flight(tmp_path):
 def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
     """ORCH_RESTART_CONCURRENCY (default 2) restarts run at once, never more:
     UNIT_R's and UNIT_S's restarts each hold until two are in flight, so a
-    sweep that restarts one at a time cannot reach two. They then hold until
+    sweep that restarts one at a time cannot reach two. They take the two
+    slots: a plain sweep dispatches them first, and on --drain UNIT_C's gate
+    is held verifying until their restarts have begun. They then hold until
     UNIT_C is ready (at once on a plain sweep; on --drain, once its idle poll
-    is in the trace) and a second more, so a third restart started past the
-    cap would be in flight beside them. dark-factory's restart begins only
-    after every other unit's has ended."""
-    units = [UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]
+    is in the trace) and then for a hold that scales with host load, so a
+    third restart started past the cap would be in flight beside them.
+    dark-factory's restart begins only after every other unit's has ended."""
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
-        tmp_path, {unit: _hb_drain([]) for unit in units},
+        tmp_path,
+        {
+            UNIT_R: _hb_drain([]),
+            UNIT_S: _hb_drain([]),
+            UNIT_C: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+            UNIT_SELF: _hb_drain([]),
+        },
     )
+    # The hold is time without progress, so it is capped well under the stall bound.
+    hold_secs = load_scaled_grace(1, cap_secs=_SWEEP_STALL_TIMEOUT_SECS // 3)
     state = _load_state(state_path)
     for unit in (UNIT_R, UNIT_S):
-        state["units"][unit].update(restart_barrier=2, restart_hold_secs=1)
+        state["units"][unit].update(restart_barrier=2, restart_hold_secs=hold_secs)
         if drain:
             state["units"][unit]["restart_hold_until_line"] = [str(trace_path), f"idle\t{UNIT_C}"]
     state_path.write_text(json.dumps(state))
 
-    result = _run_sweep_while_progressing(
-        bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
-    )
+    with _release_unit_once_restarts_have_begun(fleet_dir, state_path, UNIT_C, [UNIT_R, UNIT_S]):
+        result = _run_sweep_while_progressing(
+            bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
+        )
 
     state = _load_state(state_path)
     events = _restart_events(state)
-    context = f"events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    context = (
+        f"hold_secs={hold_secs} events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
     assert result.returncode == 0, context
+    assert sorted([unit for event, unit, _ in events if event == "begin"][:2]) == sorted(
+        [UNIT_R, UNIT_S]
+    ), f"R and S must take the first two slots, or the cap is never tested. {context}"
     assert _max_restarts_in_flight(state) == 2, context
     self_begin = events.index(("begin", UNIT_SELF, 1))
     assert all(
