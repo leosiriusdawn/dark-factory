@@ -165,6 +165,8 @@ venv = ".venv"
 
 [tool.ruff]
 line-length = 100
+# The recorder loads under the agent's own interpreter; its floor is in its module docstring.
+per-file-target-version = { "src/shared/_pytest_agent_recorder/*.py" = "py39" }
 
 [tool.ruff.lint]
 select = ["E", "F", "UP", "B", "SIM", "I"]

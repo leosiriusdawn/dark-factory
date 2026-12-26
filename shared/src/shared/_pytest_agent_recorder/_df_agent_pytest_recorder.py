@@ -2,8 +2,10 @@
 
 It loads through the pytest11 entry point of the dist-info that
 ``shared/src/shared/agent_pytest_recording.py`` writes into the record dir, when
-both the record dir and this module's directory are on ``PYTHONPATH``, and imports the standard library and pytest only, so it loads under any
-interpreter the agent runs pytest with. It needs pytest 7 or later.
+both the record dir and this module's directory are on ``PYTHONPATH``. It
+imports the standard library and pytest only, and it needs Python 3.9 or later
+and pytest 7 or later. ``shared/pyproject.toml`` lints this directory at that
+Python floor.
 
 At configure, every session that loads this module first removes the
 recorder's own env from ``os.environ`` (``DF_AGENT_PYTEST_RECORD_DIR`` and the
@@ -44,7 +46,7 @@ import json
 import os
 import subprocess
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 
 _RECORD_DIR_ENV = 'DF_AGENT_PYTEST_RECORD_DIR'
@@ -121,7 +123,7 @@ class _SessionRecorder:
         self._append({
             'kind': 'session',
             'run_key': run_key,
-            'started_at': datetime.now(UTC).isoformat(),
+            'started_at': datetime.now(timezone.utc).isoformat(),
             'args': [str(arg) for arg in params.args],
             'invocation_dir': invocation_dir,
             'rootdir': str(self._config.rootpath),
