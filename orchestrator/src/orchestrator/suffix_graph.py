@@ -45,6 +45,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import functools
+import itertools
 import logging
 import secrets
 from collections.abc import Callable, Iterable, Mapping
@@ -60,7 +61,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
 )
 from orchestrator.merge_pool_config import MergePoolConfig, MergePoolOrder
-from orchestrator.overlap_footprint import Footprint, get_overlap_detector
 from orchestrator.rebase_recovery import WedgedWorktreeError
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -72,14 +72,20 @@ class SuffixConflictGraph:
 
     Holds two distinct pair-edge relations and one per-item marker:
 
-    * **footprint_edges** — pairs whose changed-path footprints overlap (γ seam).
-      Drives future ζ (ordering) consumers; computed cheaply via path-set
-      intersection without forking git.
+    * **footprint_edges** — pairs whose changed-path footprints share a path,
+      found by path-set intersection without forking git.  The arrival pick
+      order reads it through :meth:`footprint_neighbors`
+      (``orchestrator/src/orchestrator/merge_lane/pool_order.py::pick_next``),
+      and :meth:`SuffixConflictTracker.recompute` probes only these pairs for
+      a textual conflict.
 
-    * **textual_edges** — pairs with genuine 3-way textual conflicts (β seam).
-      Pruned to footprint-overlapping pairs only (textual ⇒ footprint contract).
-      Drives future η (bounce) consumers; each entry represents a confirmed
-      git merge-tree conflict.
+    * **textual_edges** — pairs with a confirmed 3-way textual conflict from a
+      git merge-tree probe, probed only over footprint_edges.  It is reported
+      (:meth:`to_snapshot_dict`; ``textual_conflict_pairs`` in
+      ``orchestrator/src/orchestrator/merge_pool_facts.py::PickRecords``) and
+      checked to be a subset of footprint_edges by
+      ``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.two_layer_invariants``.
+      The bounce does not read it: it reads conflicts_with_main.
 
     * **conflicts_with_main** — request_ids of suffix items that conflict with
       the current main tip (the δ user-signal).
@@ -320,8 +326,8 @@ class SuffixConflictTracker:
 
         Enumerates the waiting requests in pool order (the ``waiting`` port,
         task 9935), resolves each item's branch head SHA and changed-paths footprint,
-        builds footprint_edges (γ path-overlap) and textual_edges (β 3-way merge
-        probe), and marks items that conflict with the current main tip.
+        builds footprint_edges (path-set intersection) and textual_edges (3-way
+        merge probe), and marks items that conflict with the current main tip.
 
         **Debounce** — short-circuits when the :class:`SuffixSignature` (the SET
         of waiting request_ids, main_sha, ``merge_pool.order``) is unchanged
@@ -331,8 +337,16 @@ class SuffixConflictTracker:
         requests does not, because no edge depends on the order.  Within a recompute, merge_tree_conflicts results are
         memoized by (base_sha, head_sha) to avoid duplicate probes.
 
-        **Fail-open** — any probe error → conservative (treat as conflict/edge);
-        items with missing branch refs are skipped without aborting.  Never raises.
+        **Probe failures** — every git probe failure is caught.  A failed
+        ``get_main_sha`` skips the recompute and leaves the graph as it was.  A
+        branch ref that fails to resolve, or raises, marks the item missing: it
+        gets no footprint edge and no main probe.  A failed footprint probe
+        leaves that item's footprint unknown, so it gets no footprint edge.  A
+        merge-tree probe that raises counts as a conflict: a textual edge, or
+        membership of conflicts_with_main.  A failed footprint or merge-tree
+        probe also leaves the signature uncached, so the next call re-probes.
+        The injected ports (``waiting``, ``frozen_requests``,
+        ``frozen_prefix_tip``) are not guarded: a raise from one propagates.
 
         **Footprint** — under ``merge_pool.order`` ``'priority'`` it is what
         the branch itself changed, ``get_branch_changed_files(head)``
@@ -342,14 +356,12 @@ class SuffixConflictTracker:
         changed after the branch was cut, and can under-report a branch's
         footprint when main has since converged to identical content.
 
-        **Textual pruning** — the β/γ contract idealises textual-conflict ⇒
-        footprint-overlap.
-        Downstream ζ/η consumers should treat ``footprint_edges`` as a
-        best-effort (not guaranteed-complete) superset.  Only
-        footprint-overlapping pairs are probed via merge_tree_conflicts,
-        collapsing the O(n²) forks to the overlap subset; a missed footprint
-        edge means the textual probe is skipped, so a genuine textual conflict
-        could be silently omitted from ``textual_edges``.
+        **Textual pruning** — a textual conflict needs a path both branches
+        changed, so only footprint-overlapping pairs are probed via
+        merge_tree_conflicts, collapsing the O(n²) forks to the overlap subset.
+        Under ``'arrival'`` the current-main..head footprint can under-report
+        (above), and a missed footprint edge skips the textual probe, so a
+        genuine textual conflict can be absent from ``textual_edges``.
 
         This method is async (forks git subprocesses) while snapshot() stays
         synchronous and cheap (reads the stored graph; no await).
@@ -431,66 +443,40 @@ class SuffixConflictTracker:
             changed_paths_list.append(paths)
 
         # ── 5. Build footprint_edges via path-set intersection ────────────────
-        detector = get_overlap_detector(None)
-        footprint_edges: set[frozenset[str]] = set()
-
-        # Precompute footprints once per item — avoids O(E·n) recomputation
-        # inside the O(n²) pairwise loop (each detector.footprint() call
-        # allocates a fresh frozenset; hoisting it drops that to O(n)).
-        footprints_list: list[Footprint | None] = [
-            detector.footprint(p) if p is not None else None
-            for p in changed_paths_list
+        # An item whose footprint is unknown (missing ref, failed probe) has no edge.
+        known_footprints = [
+            (req.request_id, frozenset(paths))
+            for req, paths in zip(suffix, changed_paths_list, strict=True)
+            if paths is not None
         ]
+        footprint_edges: set[frozenset[str]] = {
+            frozenset({rid_a, rid_b})
+            for (rid_a, paths_a), (rid_b, paths_b) in itertools.combinations(known_footprints, 2)
+            if paths_a & paths_b
+        }
 
-        for i in range(len(suffix)):
-            fp_i = footprints_list[i]
-            if fp_i is None:
-                continue  # missing ref — skip pairwise comparison for this item
-            for j in range(i + 1, len(suffix)):
-                fp_j = footprints_list[j]
-                if fp_j is None:
-                    continue
-                try:
-                    overlap = detector.overlaps(fp_i, fp_j)
-                except Exception:
-                    logger.warning(
-                        'recompute_suffix_conflict_graph: footprint overlap check '
-                        'raised for pair (%s, %s); treating as overlap (fail-open)',
-                        suffix[i].request_id, suffix[j].request_id,
-                        exc_info=True,
-                    )
-                    overlap = True
-                if overlap:
-                    footprint_edges.add(frozenset({
-                        suffix[i].request_id,
-                        suffix[j].request_id,
-                    }))
-
-        # ── 6. Build textual_edges via merge_tree_conflicts (β) ──────────────
-        # Only probe footprint-overlapping pairs (textual ⇒ footprint contract
-        # from γ; note footprint is an approximation — see docstring caveat —
-        # so a genuine textual conflict without a footprint edge is possible).
+        # ── 6. Build textual_edges via merge_tree_conflicts ───────────────────
+        # Only probe footprint-overlapping pairs: a textual conflict needs a
+        # shared path.  Under 'arrival' the footprint can under-report (see the
+        # docstring), so a genuine textual conflict without a footprint edge is
+        # possible.
         # Memoize results by frozenset({head_a, head_b}) within this recompute
         # so a pair is probed at most once even when re-ordered.
         # None = the probe raised; treated as a conflict (fail-open).
         _probe_cache: dict[frozenset[str], ConflictProbe | None] = {}
         textual_edges: set[frozenset[str]] = set()
 
-        # Build once — invariant across all footprint-edge iterations (O(n) vs O(E·n)).
-        idx_map = {req.request_id: k for k, req in enumerate(suffix)}
+        # A footprint is known only for a resolved head, so every edge end is here.
+        head_of = {
+            req.request_id: head
+            for req, head in zip(suffix, heads, strict=True)
+            if head is not None
+        }
 
         for fp_edge in footprint_edges:
-            rids = tuple(fp_edge)
-            i_idx = idx_map.get(rids[0])
-            j_idx = idx_map.get(rids[1])
-            if i_idx is None or j_idx is None:
-                continue
-            head_i = heads[i_idx]
-            head_j = heads[j_idx]
-            if head_i is None or head_j is None:
-                # Conservative: missing ref → treat as textual conflict
-                textual_edges.add(fp_edge)
-                continue
+            rid_i, rid_j = fp_edge
+            head_i = head_of[rid_i]
+            head_j = head_of[rid_j]
             cache_key = frozenset({head_i, head_j})
             if cache_key in _probe_cache:
                 pair_probe = _probe_cache[cache_key]
@@ -501,7 +487,7 @@ class SuffixConflictTracker:
                     logger.warning(
                         'recompute_suffix_conflict_graph: merge_tree_conflicts raised '
                         'for pair (%s, %s); treating as conflict (fail-open)',
-                        suffix[i_idx].request_id, suffix[j_idx].request_id,
+                        rid_i, rid_j,
                         exc_info=True,
                     )
                     pair_probe = None

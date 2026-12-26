@@ -521,6 +521,33 @@ class TestTrackerRecomputeWithoutWorker:
             'get_main_sha() raises.'
         )
 
+    async def test_footprint_edges_are_exactly_the_path_sharing_pairs(
+        self, git_ops, config, git_repo,
+    ):
+        """Only the pair sharing a path is linked, even with a missing-ref item
+        queued between its two members.
+
+        Main stays put after the branches are cut: under ``'arrival'`` the
+        footprint is current-main..head, so a main advance would put its paths
+        in every footprint.
+        """
+        await _create_branch_editing(git_repo, 'task/fp-a', 'shared.txt', 'a\nline2\nline3\n')
+        await _create_branch_editing(git_repo, 'task/fp-b', 'shared.txt', 'b\nline2\nline3\n')
+        await _create_branch_editing(git_repo, 'task/fp-c', 'disjoint.txt', 'c\nbbb\nccc\n')
+        req_a = _make_req('task-a', 'fp-a', config, git_repo)
+        req_d = _make_req('task-d', 'fp-missing', config, git_repo)
+        req_b = _make_req('task-b', 'fp-b', config, git_repo)
+        req_c = _make_req('task-c', 'fp-c', config, git_repo)
+        buffers = _lane_buffers([req_a, req_d, req_b, req_c])
+        tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
+
+        await tracker.recompute()
+
+        assert tracker.graph.footprint_edges == frozenset({
+            frozenset({req_a.request_id, req_b.request_id}),
+        })
+        assert tracker.graph.textual_edges <= tracker.graph.footprint_edges
+
 
 # ── step-5: bounce_conflicting_suffix_items() without a worker ─────────────────
 

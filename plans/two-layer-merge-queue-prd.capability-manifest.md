@@ -13,6 +13,13 @@ produces it) · `floor:<bound> > <method-floor>` · `rejection-check:<X> fires`.
 `producer-downstream` / `producer-absent` / `producer-extent-short` / `fixture-ERROR` /
 `bound≤floor` / `rejection-absent`. **Batch clears the manifest gate.**
 
+> **Erratum 2026-12-26 (task 6944).** The crate-graph detector and `project_id`-keyed
+> registry bindings below were never wired: no orchestrator registered a project detector,
+> so path intersection was the only footprint relation ever live. Both were retired, by
+> reify task 8886 and dark-factory task 6944. The full statement is the "Erratum 2026-12-26"
+> section of `plans/two-layer-merge-queue-prd.md`. The verdicts below stay as the
+> decompose-time record.
+
 Substrate base (git 2.43.0 host, dark-factory main @ 8e15b84fab):
 `git merge-tree --write-tree` present · `_lane_buffers` merge_queue.py:5156 · `_pop_next_pickable`
 merge_queue.py:5597 · `MergeRequest(...)` submit chokepoint workflow.py:4888 ·
@@ -57,6 +64,8 @@ scheduler aging precedent `_starvation_first_seen` scheduler.py:1099.
 | default path-intersection detector | `producer:γ` (mirrors 1595 disjoint-delta path relation) | PASS |
 | `project_id`-keyed registration, default fallback | `producer:γ` | PASS |
 | (G6 branch-4) textual⇒overlap invariant holds; fail-open on detector raise | `rejection-check`: contract invariant; γ's boundary test authors a textually-conflicting pair and asserts `overlaps=True` — mechanism + assertion both in γ | PASS |
+
+> Erratum 2026-12-26: the `project_id`-keyed registration row was never wired, and γ's module is retired (task 6944); see the erratum above.
 
 ## δ (DF, intermediate → ε, ζ, λ) — conflict-graph over the unfrozen suffix
 
@@ -126,6 +135,8 @@ scheduler aging precedent `_starvation_first_seen` scheduler.py:1099.
 
 ## κ (RF, **leaf**) — crate-graph-aware OverlapFootprintDetector
 
+> Erratum 2026-12-26: κ's detector never ran in a merge queue and was deleted by reify task 8886; see the erratum above.
+
 *Signal:* two reify changesets touching different files in the **same crate's test target** report `overlaps=True` (path default returns False — proves the override earns its place).
 
 | Capability asserted | Evidence | Verdict |
@@ -168,7 +179,11 @@ All six §8λ prereqs (δ, ε, ζ, η, θ, ι) are upstream — no producer is d
 | reify detector on reify main (soft, deploy-time) | κ on reify main — **NOT a wired DF→κ edge** (one-directional cross-project policy; ν falls back to the §5.1 default detector if κ has not yet landed). The crate-graph detector is activated by the reify-side capstone ξ, not ν. | PASS (fail-open default) |
 | (G6 branch-3) live heartbeat shows new order/outcomes | delivered by λ upstream + the restart action ν performs | PASS |
 
+> Erratum 2026-12-26: the "reify detector on reify main" row never held, because κ was never wired into the merge queue; see the erratum above.
+
 ## ξ (RF, **leaf** — capstone auto-deploy, added 2026-06-23 post-decompose) — restart orchestrator-reify to activate the crate-graph detector
+
+> Erratum 2026-12-26: ξ's restart did not activate a crate-graph detector, because none was ever registered; see the erratum above.
 
 *Signal:* post-restart orchestrator-reify heartbeat shows the crate-graph detector ACTIVE — a same-crate/different-file reify changeset pair is sequenced by crate-overlap (the path default would miss it), live in the running merge queue.
 
@@ -183,6 +198,8 @@ Filed in reify (not dark-factory) so it can depend on κ via a reify-internal in
 ---
 
 ### Cross-project edge ledger (the one part not mechanized in the PRD)
+
+> Erratum 2026-12-26: the edges below carried a detector that was never wired and is retired (reify 8886, dark-factory 6944); see the erratum above.
 
 | Edge | Form | Wired? |
 |---|---|---|
