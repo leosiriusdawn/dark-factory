@@ -25,7 +25,8 @@ INHERITED = ('PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME')
 VERIFY_TIMEOUT_SECONDS = 600
 #: How long stop waits for a session's collector to stop.
 STOP_WAIT_SECONDS = 60
-#: What the fixture's verify.py writes on stderr before the answer begin printed.
+#: _verify_units_fixture/verify.py::BEGIN_ANSWERED, which the fixture's verify writes on stderr before
+#: begin's answer; a drift leaves begin_answer finding no answer.
 BEGIN_ANSWERED = 'verify.py: begin answered '
 
 
