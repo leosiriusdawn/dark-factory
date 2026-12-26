@@ -298,7 +298,7 @@ stateDiagram-v2
     in_progress --> pending: requeue
     blocked --> pending: re-pend
     merge_deferred --> pending
-    deferred --> pending
+    deferred --> pending: commit_planning / hold released / deferral sweep
     infra_hold --> pending
     review --> pending
     %% block
@@ -368,7 +368,10 @@ Tasks reach the queue through `mcp__fused-memory__submit_task`
   the task directly in status `deferred`, bypassing the curator, so a whole
   batch of interdependent tasks can be authored and wired together (deps,
   metadata) before a single `commit_planning` call releases them all to
-  `pending` at once.
+  `pending` at once. A task left `deferred` waits on whoever its
+  `metadata.deferral` names; the only automatic exit is the deferral sweep
+  (`orchestrator/src/orchestrator/deferral_sweep.py`), which releases a hold
+  whose holding session has died or whose `expires_at` has passed.
 
 Workflow roles (architect, implementer, steward, deep_reviewer) also file
 fire-and-forget follow-up tasks via `submit_task` as they work.

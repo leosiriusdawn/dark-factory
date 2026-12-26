@@ -2748,6 +2748,17 @@ The orchestrator no longer files a per-recovery info escalation; recovery is rec
 2. Leave the escalation pending
 3. Append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while this item is pending
 
+### `deferral_holder_lost` (info, L2)
+
+`orchestrator-deferral-sweep` files one of these, in-process at level 2 with severity `info`, on a `deferral-holder:<host>:<boot_id[:8]>:<pid>:<start_ticks>` sentinel `task_id` the first time it sees the process holding `held_by_session` deferrals dead. The detail names the holder's pid and session, each held task with its worktree and branch, and when the tasks go back to `pending`. The record is informational: nothing waits on it, and the release happens on its own once the hold's grace runs out.
+
+**Handling:**
+1. Tell the human, with the held tasks and the release time.
+2. Close it with `resolve_issue`, action `close_only`, `resolution_class` `status-info` and `ruled_by_human` False, once the human has read it, or after the human has resumed the session and re-stamped the hold within its grace.
+3. Never re-pend, re-defer or otherwise touch the named tasks from this record.
+
+`deferral_flip_stuck` (urgent, born at L2) means the sweep failed to release one task on several passes in a row and has stopped retrying it until that task's deferral record changes. Report it to the human with the record's detail, and leave it pending.
+
 ### `cold_build_fallback` (blocking, L1/L2)
 
 `orchestrator-cold-fallback` files one L1 per (project, site, reason) under the sentinel `task_id` `__cold_build_fallback__<site>__<reason>` when a verify that wanted a warm lane built cold. The build already ran, so nothing waits on the record. Leo's ruling (2026-11-23) is that each such fallback is investigated until its cause is owned. Repeats raise `dedupe_count` on the pending record.
