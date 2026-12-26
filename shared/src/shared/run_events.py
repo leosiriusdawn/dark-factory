@@ -269,13 +269,22 @@ class EventType(StrEnum):
     # PLUS chain_request_ids / chain_task_ids (task 9908): the requests the
     # verify covers as built, dispatching one first; absent where unknown
     # (trains, shadow and solo-attribution verifies). Built by
-    # orchestrator/src/orchestrator/merge_pool_facts.py::with_chain_members.
+    # orchestrator/src/orchestrator/merge_pool_facts.py::with_chain_as_built.
     # PLUS chain_depth_reason (task 8528): always present, null when the
     # dispatch never consulted the deep policy (kill switch, not
     # chain-eligible, a task marked to verify un-chained, or a non-dispatch
     # emitter such as shadow, the history leg or a train re-verify);
     # otherwise the wire shape of
     # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
+    # PLUS chain_truncated_reason / chain_truncated_at (task 7259): always
+    # present, null unless the verify ran on a built chain that stopped short
+    # of its plan. The reason vocabulary is
+    # orchestrator/src/orchestrator/merge_verify_facts.py::ChainTruncationReason;
+    # CHAIN_FAULT_REASONS there names the faults (merge_error,
+    # lane_base_mismatch), the rest are benign caps. chain_truncated_at is the
+    # task id of the first request the build did not chain, so it is never a
+    # member. A build that chained nothing verifies as the adjacent verify, so
+    # its row has both null.
     # PLUS schedule (task 12427): absent in merge test schedule mode off; else the
     # bounded block of orchestrator/src/orchestrator/merge_test_schedule/record.py::schedule_block
     # (plans/rotating-merge-test-schedule-prd.md §6.5).
