@@ -3,8 +3,9 @@
 The dimensions are computed elsewhere: blanket triggers (task_selector_policy), hot
 files and fresh modules (task_selector_history), and reached tests
 (task_selector_reach). :func:`select_leg` combines them for one leg the plan ran:
-the leg runs whole when policy demands it or any evidence is missing, and
-otherwise narrows to the plan's floor plus every test a dimension keeps.
+the leg runs whole when policy demands it, any evidence is missing, or the
+selection would name every collectable test of the leg anyway, and otherwise
+narrows to the plan's floor plus every test a dimension keeps.
 Rollout and stop rule: docs/task-role-pytest-floor.md.
 """
 from __future__ import annotations
@@ -24,15 +25,10 @@ from orchestrator.verify_selection import (
     SelectorContext,
     SelectorMode,
     WouldFullReason,
+    require_invariant,
 )
 
 SELECTOR_VERSION = 'task-c1-v1'
-
-
-def _require(holds: bool, invariant: str, **values: object) -> None:
-    if not holds:
-        rendered = ', '.join(f'{name}={value!r}' for name, value in values.items())
-        raise ValueError(f'{invariant}: {rendered}')
 
 
 @dataclass(frozen=True)
@@ -51,7 +47,7 @@ class TaskSelectorInput:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'blanket', MappingProxyType(dict(self.blanket)))
-        _require(self.mode is not SelectorMode.OFF, 'an off selector has no input', mode=str(self.mode))
+        require_invariant(self.mode is not SelectorMode.OFF, 'an off selector has no input', mode=str(self.mode))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,16 +79,21 @@ class TaskSelectorInput:
 
 @dataclass(frozen=True)
 class LegFacts:
-    """What the plan decided for one module's task-role test leg: its roots, the files it ran, whether it ran whole."""
+    """What the plan decided for one module's task-role test leg: its roots, the files it ran, whether it ran whole.
+
+    ``collectable`` is every collectable test at or under the roots, None when
+    they could not be listed.
+    """
 
     module: str
     roots: tuple[str, ...]
     floor: tuple[SelectedFile, ...]
     plan_full: bool
     guard_family: tuple[str, ...]
+    collectable: frozenset[str] | None = None
 
     def __post_init__(self) -> None:
-        _require(self.plan_full or bool(self.floor), 'a leg the plan narrowed has a floor', module=self.module)
+        require_invariant(self.plan_full or bool(self.floor), 'a leg the plan narrowed has a floor', module=self.module)
 
 
 def select_leg(selector_input: TaskSelectorInput, facts: LegFacts) -> tuple[LegSelection, WouldFullReason | None]:
@@ -100,7 +101,10 @@ def select_leg(selector_input: TaskSelectorInput, facts: LegFacts) -> tuple[LegS
     full_reason = _full_reason(selector_input, facts)
     if full_reason is not None:
         return LegSelection(facts.module, LegDisposition.RAN_FULL), full_reason
-    return LegSelection(facts.module, LegDisposition.RAN_NARROWED, _narrowed_files(selector_input, facts)), None
+    files = _narrowed_files(selector_input, facts)
+    if _covers(files, facts.collectable):
+        return LegSelection(facts.module, LegDisposition.RAN_FULL), WouldFullReason.COVERS_LEG
+    return LegSelection(facts.module, LegDisposition.RAN_NARROWED, files), None
 
 
 def selector_context(
@@ -157,6 +161,12 @@ def _narrowed_files(selector_input: TaskSelectorInput, facts: LegFacts) -> tuple
     floor_paths = {file.path for file in floor}
     additions = (SelectedFile(path, kept[path]) for path in sorted(kept) if path not in floor_paths)
     return (*floor, *additions)
+
+
+def _covers(files: Iterable[SelectedFile], collectable: frozenset[str] | None) -> bool:
+    if not collectable:
+        return False
+    return collectable <= {file.path for file in files}
 
 
 def _admitted(path: str, roots: tuple[str, ...]) -> bool:

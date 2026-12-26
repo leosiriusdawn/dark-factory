@@ -11,7 +11,8 @@ the real and the would-be legs through the same owning-leg rule, :func:`owning_l
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from types import MappingProxyType
@@ -54,20 +55,27 @@ class WouldFullReason(StrEnum):
     STALE = 'stale'
     HISTORY_UNAVAILABLE = 'history_unavailable'
     GRAPH_UNAVAILABLE = 'graph_unavailable'
+    #: The narrowed selection would name every collectable test under the leg's roots.
+    COVERS_LEG = 'covers_leg'
 
 
-def _require(holds: bool, invariant: str, **values: object) -> None:
+def require_invariant(holds: bool, invariant: str, **values: object) -> None:
+    """Raise ValueError naming *invariant* and every one of *values* unless *holds*."""
     if not holds:
         rendered = ', '.join(f'{name}={value!r}' for name, value in values.items())
         raise ValueError(f'{invariant}: {rendered}')
 
 
+def _require_unique(items: Sequence[str], invariant: str, **values: object) -> None:
+    """*invariant* that *items* repeat nothing; the repeats are counted only when some repeat."""
+    if len(set(items)) == len(items):
+        return
+    repeated = sorted(item for item, count in Counter(items).items() if count > 1)
+    require_invariant(False, invariant, **values, repeated=repeated)
+
+
 def _require_one_leg_per_module(legs: Iterable[LegSelection], holder: str) -> None:
-    modules = [leg.module for leg in legs]
-    _require(
-        len(set(modules)) == len(modules), f'{holder} holds one leg per module',
-        repeated=sorted({module for module in modules if modules.count(module) > 1}),
-    )
+    _require_unique([leg.module for leg in legs], f'{holder} holds one leg per module')
 
 
 @dataclass(frozen=True)
@@ -80,7 +88,7 @@ class SelectedFile:
 
     def __post_init__(self) -> None:
         strays = [node_id for node_id in self.node_ids if not node_id.startswith(f'{self.path}::')]
-        _require(not strays, "a selected file's node_ids are tests of that file", path=self.path, strays=strays)
+        require_invariant(not strays, "a selected file's node_ids are tests of that file", path=self.path, strays=strays)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,21 +114,23 @@ class LegSelection:
     module: str
     disposition: LegDisposition
     files: tuple[SelectedFile, ...] = ()
+    _by_path: Mapping[str, SelectedFile] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        _require(
+        require_invariant(
             bool(self.files) == (self.disposition is LegDisposition.RAN_NARROWED),
             'a leg lists files iff its disposition is ran_narrowed',
             module=self.module, disposition=str(self.disposition), files=[file.path for file in self.files],
         )
-        paths = [file.path for file in self.files]
-        _require(
-            len(set(paths)) == len(paths), 'a leg lists each file once',
-            module=self.module, repeated=sorted({path for path in paths if paths.count(path) > 1}),
-        )
+        _require_unique([file.path for file in self.files], 'a leg lists each file once', module=self.module)
+        object.__setattr__(self, '_by_path', MappingProxyType({file.path: file for file in self.files}))
 
     def owns(self, path: str) -> bool:
         return self.module == '' or path == self.module or path.startswith(f'{self.module}/')
+
+    def listed(self, path: str) -> SelectedFile | None:
+        """The file this leg lists at *path*; None when it lists none there."""
+        return self._by_path.get(path)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -157,17 +167,17 @@ class SelectorContext:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'full_reasons', MappingProxyType(dict(self.full_reasons)))
-        _require(
+        require_invariant(
             (self.would_select is None) == (self.mode is SelectorMode.OFF),
             'a selector records would_select iff its mode is not off',
             mode=str(self.mode), would_select=self.would_select,
         )
         legs = self.would_select or ()
         unrun = [(leg.module, str(leg.disposition)) for leg in legs if leg.disposition not in _WOULD_BE_DISPOSITIONS]
-        _require(not unrun, 'every would-be leg is ran_full or ran_narrowed', legs=unrun)
+        require_invariant(not unrun, 'every would-be leg is ran_full or ran_narrowed', legs=unrun)
         _require_one_leg_per_module(legs, 'a would-be selection')
         full_legs = sorted(leg.module for leg in legs if leg.disposition is LegDisposition.RAN_FULL)
-        _require(
+        require_invariant(
             sorted(self.full_reasons) == full_legs, 'full_reasons name exactly the ran_full would-be legs',
             full_reasons=sorted(self.full_reasons), full_legs=full_legs,
         )
@@ -187,7 +197,7 @@ class SelectorContext:
     def from_dict(cls, d: Mapping[str, Any]) -> SelectorContext:
         """Decode a record, including a legacy one whose ``would_skip`` is null."""
         legacy_would_skip = d.get('would_skip')
-        _require(legacy_would_skip is None, 'a legacy would_skip is null', would_skip=legacy_would_skip)
+        require_invariant(legacy_would_skip is None, 'a legacy would_skip is null', would_skip=legacy_would_skip)
         would_select = d.get('would_select')
         return cls(
             selector_version=d['selector_version'],
@@ -241,8 +251,8 @@ class FileSelection:
     partial: bool = False
 
     def __post_init__(self) -> None:
-        _require(self.selected or not self.partial, 'only a selected file is partial', reason=self.reason)
-        _require(
+        require_invariant(self.selected or not self.partial, 'only a selected file is partial', reason=self.reason)
+        require_invariant(
             self.would_skip is not None or self.would_reason is None,
             'only a file a selector decided has a would_reason', would_reason=self.would_reason,
         )
@@ -297,7 +307,7 @@ def _decode_in(legs: Iterable[LegSelection], path: str, unlisted: SelectionReaso
         return _LegDecode(False, SelectionReason.CACHED, None)
     if leg.disposition is LegDisposition.RAN_FULL:
         return _LegDecode(True, None, None)
-    listed = next((file for file in leg.files if file.path == path), None)
+    listed = leg.listed(path)
     if listed is None:
         return _LegDecode(False, unlisted, None)
     return _LegDecode(True, listed.reason, listed)

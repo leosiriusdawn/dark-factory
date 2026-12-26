@@ -148,21 +148,26 @@ module's task-role test leg from three separate dimensions:
 leg runs whole when the plan already runs it whole, a blanket trigger fires for
 it, the history or the index cannot be read, or its leg ran green in no passed
 merge verify within `staleness_hours`. Otherwise it is narrowed to the floor,
-plus new files, the guard family, the hot files and the reachable ones.
+plus new files, the guard family, the hot files and the reachable ones, unless
+that selection names every collectable test under the leg's roots: the leg then
+runs whole for `covers_leg`, as a diff the root conftest reaches usually does.
 That is a superset of the floor,
 so `on` widens a narrowed leg; it never narrows one further. The no-module
 fallback is `verify_task_tests_only_selection`'s, never this selector's.
 
 In `log` mode the record's `selector` carries `would_select`, the would-be legs,
 and `full_reasons`, why each whole would-be leg would not narrow, while the
-verify still runs the floor. In `on` mode the verify runs that selection. The
+verify still runs the floor. A `log` selector that fails is logged and leaves
+the floor plan, recorded as `task-floor-v1`. In `on` mode the verify runs that
+selection, and a selector failure fails the verify. The
 dispatcher computes the input once per verify
 (`orchestrator/src/orchestrator/task_selector_source.py::TaskSelectorSource`)
 and a remote host receives it on the verify spec, so it reads no selector
 config of its own.
 
-The `task-selector-index` harness service builds the index at most once per
-`index_refresh_secs`, when main has moved past the newest index, through a niced
+The `task-selector-index` harness service attempts a build at most once per
+`index_refresh_secs`, failed attempts included, when main has moved past the
+newest index, through a niced
 `orchestrator task-selector index --commit <main head>` subprocess. A verify
 only reads the newest stored index.
 

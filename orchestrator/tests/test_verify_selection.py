@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import MutableMapping
 
 import pytest
 
@@ -95,7 +95,7 @@ class TestVocabulary:
 
     def test_would_full_reason(self):
         assert {str(reason) for reason in WouldFullReason} == {
-            'plan_full', 'blanket', 'stale', 'history_unavailable', 'graph_unavailable',
+            'plan_full', 'blanket', 'stale', 'history_unavailable', 'graph_unavailable', 'covers_leg',
         }
 
 
@@ -250,9 +250,7 @@ class TestInvariants:
         reasons['shared'] = WouldFullReason.BLANKET
 
         assert selector.full_reasons['shared'] is WouldFullReason.STALE
-        writable: Any = selector.full_reasons
-        with pytest.raises(TypeError):
-            writable['shared'] = WouldFullReason.BLANKET
+        assert not isinstance(selector.full_reasons, MutableMapping)
 
     def test_an_off_selector_has_no_full_reasons(self):
         with pytest.raises(ValueError, match='full_reasons'):
@@ -364,6 +362,18 @@ class TestNodeSelectionOf:
     ])
     def test_any_other_test_takes_its_file_selection(self, node_id, expected):
         assert node_selection_of(self._record(), node_id) == expected
+
+
+class TestListed:
+    def test_a_narrowed_leg_finds_each_listed_file_by_its_path(self):
+        files = (SelectedFile(_TOUCHED, SelectionReason.TOUCHED_KEPT), SelectedFile(_GUARD, SelectionReason.REPO_WIDE_KEPT))
+        leg = _narrowed('orchestrator', *files)
+
+        assert [leg.listed(file.path) for file in files] == list(files)
+        assert leg.listed(_UNTOUCHED) is None
+
+    def test_a_leg_listing_nothing_finds_nothing(self):
+        assert LegSelection('orchestrator', LegDisposition.RAN_FULL).listed(_TOUCHED) is None
 
 
 class TestOwningLeg:

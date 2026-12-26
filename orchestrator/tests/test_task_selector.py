@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from dataclasses import replace
 
 import pytest
 
@@ -31,28 +31,26 @@ _NEW = 'orchestrator/tests/test_new.py'
 _FLOOR = (SelectedFile(_TOUCHED, SelectionReason.TOUCHED_KEPT), SelectedFile(_GUARD, SelectionReason.REPO_WIDE_KEPT))
 
 
+_BASE_INPUT = TaskSelectorInput(
+    mode=SelectorMode.LOG,
+    graph_sha='g' * 40,
+    registry_sha='r' * 64,
+    wf_days=28,
+    new_files=frozenset(),
+    hot=frozenset(),
+    fresh_modules=frozenset({'orchestrator', 'shared'}),
+    reachable=frozenset(),
+    blanket={},
+)
+_BASE_FACTS = LegFacts(module='orchestrator', roots=_ROOTS, floor=_FLOOR, plan_full=False, guard_family=(_GUARD,))
+
+
 def _input(**overrides: object) -> TaskSelectorInput:
-    fields: dict[str, Any] = {
-        'mode': SelectorMode.LOG,
-        'graph_sha': 'g' * 40,
-        'registry_sha': 'r' * 64,
-        'wf_days': 28,
-        'new_files': frozenset(),
-        'hot': frozenset(),
-        'fresh_modules': frozenset({'orchestrator', 'shared'}),
-        'reachable': frozenset(),
-        'blanket': {},
-    }
-    fields.update(overrides)
-    return TaskSelectorInput(**fields)
+    return replace(_BASE_INPUT, **overrides)
 
 
 def _facts(**overrides: object) -> LegFacts:
-    fields: dict[str, Any] = {
-        'module': 'orchestrator', 'roots': _ROOTS, 'floor': _FLOOR, 'plan_full': False, 'guard_family': (_GUARD,),
-    }
-    fields.update(overrides)
-    return LegFacts(**fields)
+    return replace(_BASE_FACTS, **overrides)
 
 
 class TestInput:
@@ -193,6 +191,24 @@ class TestNarrowedLegs:
         leg, _ = select_leg(selector_input, _facts())
 
         assert {file.path for file in _FLOOR} <= {file.path for file in leg.files}
+
+
+class TestCoveredLegs:
+    def test_a_selection_naming_every_collectable_test_of_the_leg_runs_it_whole(self):
+        collectable = frozenset({_TOUCHED, _GUARD, _REACHED})
+
+        decision = select_leg(_input(reachable=frozenset({_REACHED})), _facts(collectable=collectable))
+
+        assert decision == (LegSelection('orchestrator', LegDisposition.RAN_FULL), WouldFullReason.COVERS_LEG)
+
+    @pytest.mark.parametrize('collectable', [
+        None, frozenset(), frozenset({_TOUCHED, _GUARD, _REACHED, _HOT}),
+    ], ids=['unlisted', 'none-listed', 'one-left-out'])
+    def test_otherwise_the_leg_stays_narrowed(self, collectable):
+        leg, full_reason = select_leg(_input(reachable=frozenset({_REACHED})), _facts(collectable=collectable))
+
+        assert leg.disposition is LegDisposition.RAN_NARROWED
+        assert full_reason is None
 
 
 class TestSelectorContext:

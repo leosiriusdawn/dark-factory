@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -635,6 +636,38 @@ class TestLogModeSelector:
         assert would_leg(plan) == LegSelection('orchestrator', LegDisposition.RAN_FULL)
         assert recorded_selector(plan).full_reasons == {'orchestrator': WouldFullReason.STALE}
 
+    def test_a_selection_naming_every_listed_test_would_run_the_leg_whole(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](task_selector=selector_input(reachable=frozenset({BYSTANDER})))
+
+        assert would_leg(plan) == LegSelection('orchestrator', LegDisposition.RAN_FULL)
+        assert recorded_selector(plan).full_reasons == {'orchestrator': WouldFullReason.COVERS_LEG}
+
+    def test_a_leg_the_plan_runs_whole_costs_the_selector_no_read(self):
+        def reads_of(**kwargs: Any) -> list[str]:
+            reads: list[str] = []
+
+            def reader(path: str) -> str | None:
+                reads.append(path)
+                return CONTENTS.get(path)
+
+            derive_verify_plan(
+                ['orchestrator/tests/conftest.py', SOURCE], [ARTIFACT_ORCH_MC], None, reader, role='task',
+                list_py_under=list_py_under, **kwargs,
+            )
+            return reads
+
+        assert reads_of(task_selector=selector_input()) == reads_of()
+
+    def test_a_failing_selector_leaves_the_floor_plan_with_no_selector(self, caplog):
+        modules = [ARTIFACT_ORCH_MC, ARTIFACT_ORCH_MC]
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_plan'):
+            plan = task_plan([SOURCE, TOUCHED_TEST], modules, task_selector=selector_input())
+
+        assert plan == task_plan([SOURCE, TOUCHED_TEST], modules)
+        assert 'selector' not in plan.to_dict()
+        assert 'one leg per module' in caplog.text
+
     def test_a_trivial_plan_records_the_selector_with_no_legs(self):
         plan = derive_verify_plan(
             ['docs/README.md'], [ARTIFACT_ORCH_MC], None, CONTENTS.get, role='task', task_selector=selector_input(),
@@ -708,6 +741,24 @@ class TestOnModeSelector:
 
         assert run.scope_kind is ScopeKind.FULL_SUITE
         assert 'stale' in run.reason
+
+    def test_a_selection_naming_every_listed_test_runs_the_full_suite(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](
+            task_selector=selector_input(SelectorMode.ON, reachable=frozenset({BYSTANDER})),
+        )
+
+        run = pytest_run(plan)
+
+        assert run.scope_kind is ScopeKind.FULL_SUITE
+        assert 'covers_leg' in run.reason
+        assert ran_legs(plan) == recorded_selector(plan).would_select
+
+    def test_a_failing_selector_fails_the_plan(self):
+        with pytest.raises(ValueError, match='one leg per module'):
+            task_plan(
+                [SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC, ARTIFACT_ORCH_MC],
+                task_selector=selector_input(SelectorMode.ON),
+            )
 
     def test_a_leg_the_plan_runs_whole_is_unchanged(self):
         plan = SCENARIO_PLANS['conftest'](task_selector=selector_input(SelectorMode.ON))

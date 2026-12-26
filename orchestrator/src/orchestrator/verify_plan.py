@@ -2364,7 +2364,9 @@ def derive_verify_plan(
 
     With a *task_selector* at role='task', the plan records the task
     selector's would-be selection as ``selector`` (:func:`_with_task_selector`);
-    only an ``on`` selector changes a run. Other roles ignore it.
+    only an ``on`` selector changes a run. Other roles ignore it. A ``log``
+    selector that fails is logged and leaves the floor plan, recorded with no
+    selector; an ``on`` one raises.
     """
     plan = _floor_plan(
         existing_files, module_configs, config, worktree_reader, role,
@@ -2372,7 +2374,16 @@ def derive_verify_plan(
     )
     if role != 'task' or task_selector is None:
         return plan
-    return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+    if task_selector.mode is SelectorMode.ON:
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+    try:
+        return _with_task_selector(plan, module_configs, task_selector, worktree_reader, list_py_under)
+    except Exception:
+        logger.warning(
+            'task selector (%s): no would-be selection for this verify; it runs and records its floor',
+            task_selector.mode, exc_info=True,
+        )
+        return plan
 
 
 def _floor_plan(
@@ -2465,19 +2476,35 @@ def _with_task_selector(
         if mc is None or not mc.test_command or not _runs_a_test_leg(run):
             runs.append(run)
             continue
-        roots = _collection_roots(mc)
-        full = run.scope_kind is ScopeKind.FULL_SUITE
-        decision = select_leg(selector_input, LegFacts(
-            module=_leg_module(run.module_prefix),
-            roots=roots,
-            floor=() if full else _selected_files(run.to_dict()),
-            plan_full=full,
-            guard_family=whole_tree_guard_family(roots, list_py_under, worktree_reader),
-        ))
+        decision = select_leg(selector_input, _leg_facts(run, mc, worktree_reader, list_py_under))
         decisions.append(decision)
         on = selector_input.mode is SelectorMode.ON
         runs.append(_run_as_selected(run, mc.test_command, decision, selector_input, worktree_reader) if on else run)
     return replace(plan, runs=tuple(runs), selector=selector_context(selector_input, decisions))
+
+
+def _leg_facts(
+    run: PlannedRun,
+    mc: ModuleConfig,
+    worktree_reader: Callable[[str], str | None],
+    list_py_under: Callable[[str], list[str]] | None,
+) -> LegFacts:
+    """What the selector needs of *run*'s leg; the roots are listed once, and not at all for a leg run whole."""
+    roots = _collection_roots(mc)
+    module = _leg_module(run.module_prefix)
+    if run.scope_kind is ScopeKind.FULL_SUITE:
+        return LegFacts(module=module, roots=roots, floor=(), plan_full=True, guard_family=())
+    listed = None if list_py_under is None else {root: list_py_under(root) for root in roots}
+    return LegFacts(
+        module=module,
+        roots=roots,
+        floor=_selected_files(run.to_dict()),
+        plan_full=False,
+        guard_family=whole_tree_guard_family(roots, None if listed is None else listed.__getitem__, worktree_reader),
+        collectable=None if listed is None else frozenset(
+            path for paths in listed.values() for path in paths if is_collectable_test_file(path)
+        ),
+    )
 
 
 def _runs_a_test_leg(run: PlannedRun) -> bool:

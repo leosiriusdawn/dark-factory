@@ -66,6 +66,7 @@ from shared.git_async import run_git
 from shared.proc_group import terminate_process_group
 from shared.project_layout import verify_outcomes_db
 from shared.psi import cpu_some10_or_none, read_psi_sample
+from shared.pytest_collection import is_collectable_test_file
 from shared.python_env import without_python_env_selection
 from shared.secret_env import without_secret_env
 from shared.task_metadata import RetryLedger
@@ -478,7 +479,8 @@ def _cargo_scope_str(cmd: str | None, crates: list[str]) -> str | None:
 # fix (or a future D-invariant) here is automatically visible in both.
 #
 # _is_conftest / _is_collectable_test_file / _is_test_file are direct
-# identity re-exports — step-3/4 (TestDerivedPredicates) already proved them
+# identity aliases (_is_collectable_test_file of shared.pytest_collection's,
+# which verify_plan also classifies with; the other two of verify_plan's) — step-3/4 (TestDerivedPredicates) already proved them
 # behaviorally equivalent to the predicates they replace, across a path
 # table covering conftest at various depths, test_*/*_test files, data
 # modules under tests/, and plain source — all of that table is ``.py``
@@ -490,7 +492,7 @@ def _cargo_scope_str(cmd: str | None, crates: list[str]) -> str | None:
 # would say True. See verify_plan._is_test_file's docstring for the full
 # narrowed contract.
 _is_conftest = verify_plan._is_conftest
-_is_collectable_test_file = verify_plan.is_collectable_test_file
+_is_collectable_test_file = is_collectable_test_file
 _is_test_file = verify_plan._is_test_file
 
 
