@@ -200,6 +200,46 @@ def test_a_collection_error_is_an_error_of_the_files_node_id(
 
 
 @pytest.mark.large
+def test_a_failed_call_then_teardown_is_one_fail_and_a_failed_setup_one_error(
+    repo: Path, db: Path, record_dir: Path, env: dict[str, str],
+) -> None:
+    write(repo, 'tests/test_phases.py', (
+        'import pytest\n\n\n'
+        '@pytest.fixture\ndef breaks_in_teardown():\n    yield\n    raise RuntimeError("teardown")\n\n\n'
+        '@pytest.fixture\ndef breaks_in_setup():\n    raise KeyError("setup")\n\n\n'
+        'def test_call_then_teardown(breaks_in_teardown):\n    assert 1 == 2\n\n\n'
+        'def test_setup(breaks_in_setup):\n    pass\n'
+    ))
+
+    assert run_pytest(repo, ['-q', 'tests/test_phases.py'], env).returncode == 1
+    _ingest(record_dir, repo, db)
+
+    assert sorted((r.node_id, r.outcome, r.exc_type) for r in _non_passing(db)) == [
+        ('tests/test_phases.py::test_call_then_teardown', Outcome.FAIL, 'AssertionError'),
+        ('tests/test_phases.py::test_setup', Outcome.ERROR, 'KeyError'),
+    ]
+    for name in ('test_call_then_teardown', 'test_setup'):
+        assert [t.executions for t in _totals(db, f'tests/test_phases.py::{name}')] == [1]
+
+
+@pytest.mark.large
+def test_a_malformed_session_file_costs_only_itself(
+    repo: Path, db: Path, record_dir: Path, env: dict[str, str], caplog: pytest.LogCaptureFixture,
+) -> None:
+    malformed = record_dir / f'{"0" * 32}.jsonl'
+    malformed.write_text(json.dumps({'kind': 'session', 'run_key': 'r', 'toplevel': str(repo)}) + '\n')
+    assert run_pytest(repo, ['-q', TOP_TEST], env).returncode == 0
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.agent_pytest_runs'):
+        _ingest(record_dir, repo, db)
+
+    [record] = _sessions(db)
+    assert record.session.args == ('-p', 'no:cacheprovider', '-q', TOP_TEST)
+    assert any(str(malformed) in message for message in caplog.messages)
+    assert malformed.exists()
+
+
+@pytest.mark.large
 def test_a_session_in_another_repo_is_not_ingested(
     tmp_path: Path, repo: Path, db: Path, record_dir: Path, env: dict[str, str],
 ) -> None:
@@ -394,11 +434,10 @@ def test_a_record_dir_is_invisible_to_git_in_a_repo_that_does_not_ignore_task(tm
     assert git(repo, 'status', '--porcelain', '--untracked-files=all') == '?? README'
 
 
-def test_discarding_removes_its_self_ignore_too(tmp_path: Path) -> None:
-    opened = open_record_dir(tmp_path)
-    assert opened is not None
-    discard_record_dir(opened)
-    assert not opened.exists()
+def test_opening_a_record_dir_in_a_missing_worktree_creates_nothing(tmp_path: Path) -> None:
+    missing = tmp_path / 'removed-worktree'
+    assert open_record_dir(missing) is None
+    assert not missing.exists()
 
 
 def test_discarding_keeps_a_dir_that_holds_more_than_its_dist_info(record_dir: Path) -> None:

@@ -715,6 +715,13 @@ def _identity_under(conn: sqlite3.Connection, run_key: str) -> RunIdentity | Non
     )
 
 
+def _require_stored_identity(conn: sqlite3.Connection, run: RunIdentity) -> None:
+    """Raise ``ValueError`` unless *run*'s key is stored with exactly *run*'s identity."""
+    stored = _identity_under(conn, run.run_key)
+    if stored != run:
+        raise ValueError(f'run key {run.run_key} is recorded as {stored!r}, not {run!r}')
+
+
 def _upsert_run(conn: sqlite3.Connection, run: RunIdentity, stamp: str) -> int:
     conn.execute(
         """
@@ -730,9 +737,7 @@ def _upsert_run(conn: sqlite3.Connection, run: RunIdentity, stamp: str) -> int:
             run.dispatch_reason,
         ),
     )
-    stored = _identity_under(conn, run.run_key)
-    if stored != run:
-        raise ValueError(f'run key {run.run_key} is recorded as {stored!r}, not {run!r}')
+    _require_stored_identity(conn, run)
     (run_id,) = conn.execute('SELECT id FROM verify_run WHERE run_key = ?', (run.run_key,)).fetchone()
     return run_id
 
@@ -744,9 +749,7 @@ def _session_recorded(conn: sqlite3.Connection, run: RunIdentity) -> bool:
     ).fetchone()
     if row is None:
         return False
-    stored = _identity_under(conn, run.run_key)
-    if stored != run:
-        raise ValueError(f'run key {run.run_key} is recorded as {stored!r}, not {run!r}')
+    _require_stored_identity(conn, run)
     return True
 
 

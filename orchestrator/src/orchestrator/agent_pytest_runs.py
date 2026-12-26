@@ -49,10 +49,15 @@ _SELF_IGNORE = '.gitignore'
 
 
 def open_record_dir(worktree: Path) -> Path | None:
-    """A fresh record dir for one agent invocation in *worktree*; ``None`` when it cannot be made."""
+    """A fresh record dir for one agent invocation in *worktree*; ``None`` when it cannot be made.
+
+    It never creates *worktree* itself: a missing worktree gives ``None``.
+    """
     record_dir = worktree.joinpath(*_RECORD_ROOT, uuid.uuid4().hex)
     try:
-        record_dir.mkdir(parents=True)
+        for depth in range(1, len(_RECORD_ROOT) + 1):
+            worktree.joinpath(*_RECORD_ROOT[:depth]).mkdir(exist_ok=True)
+        record_dir.mkdir()
         (record_dir / _SELF_IGNORE).write_text('*\n', encoding='utf-8')
         write_recorder_dist_info(record_dir)
     except OSError:
@@ -101,7 +106,7 @@ def ingest_record_dir(
         owner = _Owner(worktree.resolve(), task_id, agent_session_id, agent_role)
         _report_write_errors(record_dir / _WRITE_ERRORS, owner)
         session_files = sorted(path for path in record_dir.glob('*.jsonl') if path.name != _WRITE_ERRORS)
-        stored = [_store_session(path, owner, db_path) for path in session_files]
+        stored = [_store_session_guarded(path, owner, db_path) for path in session_files]
         if all(stored):
             shutil.rmtree(record_dir)
     except Exception:
@@ -135,6 +140,18 @@ def _report_write_errors(path: Path, owner: _Owner) -> None:
             'agent_pytest_runs: task %s (%s) pytest session %s stopped recording: %s',
             owner.task_id, owner.agent_role, line.get('run_key'), line.get('error'),
         )
+
+
+def _store_session_guarded(path: Path, owner: _Owner, db_path: Path) -> bool:
+    """:func:`_store_session`, with a malformed session file costing only itself."""
+    try:
+        return _store_session(path, owner, db_path)
+    except Exception:
+        logger.warning(
+            'agent_pytest_runs: storing session file %s for task %s (%s) failed',
+            path, owner.task_id, owner.agent_role, exc_info=True,
+        )
+        return False
 
 
 def _store_session(path: Path, owner: _Owner, db_path: Path) -> bool:
