@@ -49,6 +49,7 @@ from shared.task_deferral import (
     parse_record,
     parse_request,
     parse_utc_timestamp,
+    planning_commit_releases,
     record_to_json,
     stamp,
 )
@@ -720,6 +721,23 @@ def test_needs_human_cases_cover_every_reason():
     covered = {case.values[-1] for case in _NEEDS_HUMAN_CASES} - {None}
 
     assert covered == set(NeedsHumanReason)
+
+
+@pytest.mark.parametrize('record', _EVERY_KIND_OF_RECORD, ids=lambda r: r.kind.value)
+def test_a_planning_commit_releases_only_a_planning_record(record):
+    assert planning_commit_releases(record) is (record.kind is DeferralKind.PLANNING)
+
+
+def test_a_planning_commit_releases_a_task_with_no_record():
+    assert planning_commit_releases(None) is True
+
+
+def test_a_planning_commit_does_not_release_an_invalid_record():
+    assert planning_commit_releases(InvalidRecord('x')) is False
+
+
+def test_the_planning_commit_cases_cover_every_kind():
+    assert {record.kind for record in _EVERY_KIND_OF_RECORD} == set(DeferralKind)
 
 
 @pytest.fixture

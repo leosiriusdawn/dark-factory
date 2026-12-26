@@ -27,6 +27,7 @@ from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
 from escalation.filing import SentinelSubject, subject_for
 from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
+from shared.task_deferral import UntilConditionDeferral, record_to_json
 from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_debt_drain
@@ -233,6 +234,35 @@ class TestDrainFilesTheOwner:
         assert _items(db) == []
         assert client.filed == ['deflake-1'], 'the retry completes the owner, files no second'
         assert client.status('deflake-1') == 'pending'
+
+    async def test_an_owner_held_by_its_deferral_settles_the_item(
+        self, tmp_path: Path,
+    ) -> None:
+        """An owner parked by an until_condition hold answers for its debt: the ledger
+        keeps it and commits nothing, so the drain's verdict is the ledger's and the item
+        settles rather than retrying OWNER_DEFERRED until the hold is lifted."""
+        db, clock = _db(tmp_path), _Clock()
+        held = UntilConditionDeferral(
+            condition='the flaky fixture is rewritten upstream',
+            deferred_at=clock.now,
+            stamped_at=clock.now,
+            stamped_by='claude-interactive',
+        )
+        client = FakeLedgerTaskClient(
+            status_after_submit='deferred',
+            planning_commits=False,
+            deferrals={'deflake-1': record_to_json(held)},
+        )
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert report.settled == 1
+        assert _items(db) == []
+        assert client.filed == ['deflake-1'], 'a held owner is kept, never refiled'
+        assert client.status('deflake-1') == 'deferred'
+        row = read_debt(db, A)
+        assert row is not None and row.owner_task_id == 'deflake-1'
 
     async def test_a_failed_filing_stays_due_until_the_backoff_and_files_once(
         self, tmp_path: Path,
