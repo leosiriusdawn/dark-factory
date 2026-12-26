@@ -3105,6 +3105,10 @@ class _TrainCasPorts:
             gate_clearance=gate_clearance,
         )
 
+    def spent(self, cursor: CasCursor) -> None:
+        """Nothing to keep: a train lands inline in one call, and after a
+        restart its members recover as separate requests."""
+
 
 @dataclasses.dataclass(frozen=True)
 class _LandingCasPorts:
@@ -3160,6 +3164,9 @@ class _LandingCasPorts:
             attempt=attempt, duration_ms=_elapsed_ms(self.started_monotonic),
             gate_clearance=gate_clearance,
         )
+
+    def spent(self, cursor: CasCursor) -> None:
+        self.worker._landing_retries_spent[self.req.request_id] = cursor.spent
 
 
 async def _settle_train_round(
@@ -5382,6 +5389,10 @@ class SpeculativeMergeWorker:
         # which pop it; nothing writes it since a landing's CAS retries travel
         # on its cas_cursor.py::CasCursor (task 6269).
         self._cas_retries: dict[str, int] = {}
+        # Retries a single-branch landing has spent (lost CASes and gate
+        # rebases, CasCursor.spent), per request id: _LandingCasPorts.spent
+        # writes each new total.
+        self._landing_retries_spent: dict[str, int] = {}
         # Per-task consecutive post-merge-verify-timeout counter.  Bumped by
         # the Verifier when a post-merge verify finishes with timed_out=True,
         # cleared on a successful CAS advance.  Keyed by task_id; lives
