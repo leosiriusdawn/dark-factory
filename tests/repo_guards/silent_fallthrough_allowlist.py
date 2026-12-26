@@ -127,13 +127,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "returns None (no proposal); callers handle None gracefully",
     ),
     (
-        "orchestrator/src/orchestrator/verify.py",
-        "run_main_tip_sweep",
-        "933d5ce757a9",
-        "debug-logged fail-safe: get_main_sha failure returns None to skip "
-        "sweep entirely (background probe, non-critical)",
-    ),
-    (
         "shared/src/shared/transcript.py",
         "transcript_path",
         "a8d1e062d1a7",

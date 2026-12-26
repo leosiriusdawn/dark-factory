@@ -31,7 +31,11 @@ file.
 - **No shadow, 2026-11-19.** Dark-factory adopts the gate when this task lands.
   There is no narrow-vs-full comparison run. A red main caused by a docs or
   comments merge is debugged directly from the main-tip sweep's finding and
-  the merge's `merge_gate_resolution` event.
+  the merge's `merge_gate_resolution` event. Since the sweep's retirement
+  (Leo, 2026-11-29, esc-10458-1; code removed by task 12492) the finding comes
+  from the reactive main-health probe
+  (`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`) on the
+  next failing merge verify.
 - **Amended 2026-11-20.** Three changes:
   - Queue order belongs to the docs lane, task 10996 (see
     [The docs merge lane](#the-docs-merge-lane-task-10996)). This gate adds no
@@ -565,8 +569,12 @@ stacked on it.
     base is released if the head lands through a docs-class gate
     (`worker.py::SpeculativeMergeWorker._dead_link_break`); it clears once the
     head lands.
-- **Backstops.** The landed tree, the verified tree plus the docs delta, is
-  checked after the fact only by the main-tip sweep. The both-hosts drift
+- **Backstops.** The landed tree, the verified tree plus the docs delta, was
+  checked after the fact only by the main-tip sweep. The sweep was retired
+  (Leo, 2026-11-29, esc-10458-1; code removed by task 12492), so a red landed
+  tree now surfaces at the next merge verify that fails on it, which spawns
+  the main-health probe
+  (`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`). The both-hosts drift
   check (`orchestrator/src/orchestrator/merge_lane/drift.py`) and the shadow
   compare run on the candidate's verified commit, which for any rebased
   landing is the pre-rebase tree: it already passed the full gate and never
@@ -590,7 +598,10 @@ the test that reads it in the narrow set. The backstops are:
   its task-role verify and `comments_gate` while overrunning its description
   budget, and main stayed red until task 14405 shortened it;
 - the whole-tree guard family in the narrow set;
-- the main-tip sweep;
+- the main-tip sweep, until its retirement (Leo, 2026-11-29, esc-10458-1;
+  code removed by task 12492). The main-health probe on the next failing merge
+  verify (`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`) now
+  takes this place;
 - the shadow's cold leg over map-less lands.
 
 A Rust doc comment is likewise visible beyond rustdoc. Doctests run only if the
@@ -626,7 +637,11 @@ clippy does. Self-reading sources and trybuild directories must be forced to
 the full gate, either by `git.merge_config_only_full_gate_globs`, which the
 narrow decision matches against every changed path, or by the project's
 `scripts/verify-pipeline-guard.sh`. Whatever a project leaves unforced, only
-the main-tip sweep catches.
+the main-tip sweep caught. Since the sweep's retirement (Leo, 2026-11-29,
+esc-10458-1; code removed by task 12492) it surfaces only when a later merge
+verify fails on it and the main-health probe
+(`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`) confirms main
+is red. Reify's heavy debug-profile tests are reify task 10837.
 
 The guard family itself is only as complete as its census. A repo-reading test
 that reaches the tree through a helper imported from elsewhere is invisible to
@@ -648,10 +663,19 @@ gate's docs-class arm, and it too defaults off.
 Reify adopts the gate through its own yaml, as reify task 11729, which depends
 on task 11763. A dark-factory branch cannot commit to the reify repo.
 
-- **The sweep backstop holds.** The main-tip sweep is this class's post-merge
+- **The sweep backstop held.** The main-tip sweep was this class's post-merge
   backstop. Reify task 7423 observed it complete and is done (merged
-  `a37863385e`), so that condition is met. The ticket asks for one re-run of
-  reify's sweep-observation check before enabling.
+  `a37863385e`), so that condition was met. The sweep has since been retired
+  for every project (Leo, 2026-11-29, esc-10458-1; code removed by task 12492):
+  the reactive main-health probe
+  (`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`) now catches
+  a red main on the next failing merge verify, and reify's heavy debug-profile
+  tests are reify task 10837. The ticket still asks for one re-run of
+  reify's sweep-observation check before enabling, and that re-run can no
+  longer happen: with the sweep's code removed there is nothing to observe.
+  The reify ticket's owner must replace that precondition, for example with
+  an observed main-health probe run or with reify task 10837's heavy-test
+  coverage, before enabling.
 - **Its commands are project-declared.** Reify has no `module_configs`, so it
   uses the global form. Its `scripts/verify.sh` forces `--scope all` under
   `DF_VERIFY_ROLE=merge` (contract C2), and `hooks/project-checks` runs

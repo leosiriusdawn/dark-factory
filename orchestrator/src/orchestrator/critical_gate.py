@@ -11,18 +11,13 @@ must be corroborated by EITHER:
 - a consecutive-failure streak reaching an explicit threshold
   (``streak >= threshold``).
 
-Three live callers delegate here:
+Two live callers delegate here:
 
 - ``MergeQueue._record_runner_unavailable`` — counts a persistent per-host
   consecutive-failure streak and passes an int ``threshold``
   (``verify_host_unreachable_escalate_after_n``, default 3).  The streak arm
   reproduces its original ``streak >= self._unreachable_escalate_after_n``
   predicate exactly.
-- ``Harness._run_main_tip_sweep`` — has no cross-cycle streak (it skips
-  re-verifying a non-advancing SHA, so a streak can never accumulate on a stuck
-  red main).  It passes ``rerun_confirmed`` (task 2370's subset re-run AND the
-  current tip still being the observed bad SHA) with ``threshold=None`` so the
-  streak arm is inert.
 - ``task_meta_gc.py::TaskMetaGc.run_pass`` — counts consecutive failed GC passes
   against ``task_meta_gc.failure_streak_threshold``; streak arm only.
 """

@@ -20,8 +20,7 @@ FALLBACK, reported:
   of ``merge_lane/liveness.py::acquire_chain_build_lane`` reach these arms.
 - ``git_ops.py::GitOps.ephemeral_worktree`` with ``warm_seed=True`` whose seed
   did not happen while ``GitOps.pool_in_use()``: site ``main_probe_seed`` for
-  the MAIN_PROBE, ``main_sweep_seed`` for a WARM-mode
-  ``verify.py::run_main_tip_sweep``.
+  the MAIN_PROBE, the only kind that may warm-seed.
 - ``merge_lane/screen.py::MergeScreen._enter_tree`` falling back from its
   ``_screen-merger`` lane: site ``merge_screen_lane``.
 - A remote task verify whose result carries a ``host_lane_note`` and kept
@@ -65,8 +64,8 @@ DELIBERATE, never reported:
   ``merge_lane/shadow.py::_run_cold_shadow_verify``.
 - ``merge_lane/liveness.py::_acquire_warm_verify_worktree`` when the inv.6
   safety valve is due or the persistent knob is off.
-- ``GitOps.ephemeral_worktree(warm_seed=True)`` with no pool in use, and the
-  COLD-mode sweep and failure confirm, which pass ``warm_seed=False``.
+- ``GitOps.ephemeral_worktree(warm_seed=True)`` with no pool in use, and every
+  ``ephemeral_worktree`` call that passes ``warm_seed=False``.
 - ``git_ops.py::GitOps.create_ephemeral_verify_worktree``, the cold primitive
   every deliberate caller above builds in. It never reports.
 
@@ -117,7 +116,6 @@ _RECENT_LIMIT = 10
 class ColdFallbackSite(StrEnum):
     SPEC_LANE = 'spec_lane'
     MAIN_PROBE_SEED = 'main_probe_seed'
-    MAIN_SWEEP_SEED = 'main_sweep_seed'
     MERGE_SCREEN_LANE = 'merge_screen_lane'
     TASK_VERIFY_LANE = 'task_verify_lane'
 

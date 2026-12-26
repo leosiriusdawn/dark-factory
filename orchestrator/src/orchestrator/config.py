@@ -6089,23 +6089,6 @@ class OrchestratorConfig(BaseSettings):
     )
     deferral_flip_failure_streak: int = Field(default=5, ge=1)
 
-    # Periodic full-suite + lint + typecheck sweep of the current main tip in
-    # a throwaway detached worktree, completely off the merge hot-path so
-    # per-merge latency is untouched.  When main has advanced since the last
-    # sweep, runs run_full_verification (all subprojects in parallel) against a
-    # _mainsweep-<hex> worktree pinned at that SHA and escalates (L1,
-    # infra_issue) on drift.  Catches test-suite drift that scoped per-merge
-    # verify misses (tasks 1829 / esc-1749-16).  SHA dedup avoids redundant
-    # full builds when main hasn't advanced within the interval.
-    main_tip_sweep_enabled: bool = Field(default=True)
-    main_tip_sweep_interval_secs: float = Field(default=1800.0)
-    # The sweep builds WARM (CoW-seeded from the warm-lane base) by default and
-    # COLD, as the ground-truth control, at most once per this many seconds since
-    # the last cold sweep that reached a verdict (persisted in runs.db; task 5812,
-    # superseding task 2567's always-cold sweep).  0 = every sweep cold.
-    # Restart-only (not in RELOADABLE_FIELDS), like the rest of the family.
-    main_tip_sweep_cold_interval_secs: float = Field(default=86400.0, ge=0.0)
-
     # Periodic deterministic-strand reconciliation sweep (task 2074).
     # Defensive/non-blocking background recovery sweep for deterministic
     # gate/deploy tasks (metadata.task_kind == 'deterministic') that were
@@ -6117,51 +6100,18 @@ class OrchestratorConfig(BaseSettings):
     # state, auto-resolving when the stated failure is now contradicted by a
     # healthy unit.  This is the recovery subsystem that task 2066 explicitly
     # scoped OUT (2066 only prevented NEW strands inside DeterministicRunner).
-    # Auto-on, zero manual wiring — mirrors main_tip_sweep_enabled's
-    # operator kill-switch convention.
+    # Auto-on, zero manual wiring, with an operator kill switch: set to False
+    # to disable without a code change.
     deterministic_recon_sweep_enabled: bool = Field(default=True)
     deterministic_recon_sweep_interval_secs: float = Field(default=900.0)
 
     # Generalized escalation-revalidation sweep (task 2114): single operator
     # kill-switch gating the harness auto-closing STALE OPEN escalations on
-    # POSITIVE, fail-safe evidence — (a) the escalation's subject task has
-    # become terminal (done/cancelled), read via scheduler.get_statuses and
-    # closed as a new Source C inside _run_deterministic_recon_sweep; and
-    # (b) a main-tip-sweep infra_issue escalation's swept SHA is superseded
-    # by a later clean full-verify PASS, closed as a self-heal inside
-    # _run_main_tip_sweep's passed branch.  Default-on, mirrors
-    # main_tip_sweep_enabled's operator kill-switch convention.
+    # POSITIVE, fail-safe evidence: the escalation's subject task has become
+    # terminal (done/cancelled), read via scheduler.get_statuses and closed as
+    # a new Source C inside _run_deterministic_recon_sweep.  Default-on; set
+    # to False to disable without a code change.
     escalation_revalidation_enabled: bool = Field(default=True)
-
-    # Current-tip re-confirmation gate for the main-tip sweep's CRITICAL/L1
-    # filer (task 2558).  A single red-main observation is never sufficient to
-    # file a destructive-intervention alarm: before submitting, _run_main_tip_sweep
-    # requires BOTH task 2370's confirm_main_tip_failure_is_real subset re-run
-    # AND that the current main tip is STILL the observed bad SHA (re-resolved
-    # via git_ops.get_main_sha() == swept_sha).  This closes the "evidence since
-    # mutated" gap (main advancing past the observed SHA during the minutes-long
-    # verify), the survey §1.7 "last-green rewind named a commit that also
-    # failed" precedent.  Default-on, mirrors main_tip_sweep_enabled's operator
-    # kill-switch convention; set to False to restore legacy single-observation
-    # filing (tip arm disabled — byte-identical post-2370 behavior).
-    main_tip_sweep_rerun_confirm_enabled: bool = Field(default=True)
-
-    # Isolated PRE-FILTER gating the main-tip sweep's full-suite retry (task
-    # 3095).  When a first-pass sweep fails, run_main_tip_sweep used to
-    # unconditionally re-run the WHOLE suite a second time in the same
-    # worktree — minutes of background CPU that itself worsens the contention
-    # it is trying to measure.  With this on, the sweep first re-runs just the
-    # first-pass failing node-ids, scoped + forced-serial + generous-timeout,
-    # in the already-pinned worktree: a deterministic reproduction SKIPS the
-    # expensive full retry, while a non-reproduction (or any unconfirmable
-    # outcome) still pays for it, so a genuine full-verify PASS remains the
-    # precondition for the harness's escalation self-heal.  The pre-filter is
-    # a COST gate only and never suppresses — the harness's fresh-worktree
-    # confirm_main_tip_failure_is_real gate remains the sole suppression
-    # authority.  Default-on, mirrors main_tip_sweep_rerun_confirm_enabled's
-    # operator kill-switch convention; set to False to restore byte-identical
-    # pre-3095 behavior (unconditional full retry).
-    main_tip_sweep_isolated_prefilter_enabled: bool = Field(default=True)
 
     # Category allowlist narrowing the terminal-subject auto-close (task 2724).
     # The subject-terminal Source-C close (criterion a above) used to fire for
@@ -6195,8 +6145,7 @@ class OrchestratorConfig(BaseSettings):
     # active on hosts that have it.  This is independent of warm_lane_disk_guard
     # (the reactive acquire-time burst gate, defaults False/opt-in) and
     # warm_lane_pool (gc reclaims both _lane-* and _spec-*).
-    # Operator kill-switch (mirrors main_tip_sweep_enabled; set to False to
-    # disable without a code change).  Default: True (MUST be on automatically
+    # Operator kill-switch (set to False to disable without a code change).  Default: True (MUST be on automatically
     # — the whole point of this task is to close the ε gap with zero manual
     # wiring, unlike the reactive gate that requires explicit enabling).
     warm_lane_gc_enabled: bool = Field(
@@ -6217,7 +6166,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     # The PTODO liveness sweep (task 5796): orchestrator/src/orchestrator/ptodo_liveness_sweep.py.
-    # Restart-only, like the main_tip_sweep_* family: absent from RELOADABLE_FIELDS.
+    # Restart-only: absent from RELOADABLE_FIELDS.
     ptodo_liveness_sweep_enabled: bool = Field(
         default=False,
         description=(
@@ -6251,7 +6200,7 @@ class OrchestratorConfig(BaseSettings):
     # are PROVISIONAL (PRD §11); calibration is a follow-up task.
     # Kill-switch for operators to disable a flapping breaker without a code change
     # (because the breaker HALTS dispatch, operators must be able to turn it off
-    # without a code change — mirrors main_tip_sweep_enabled).
+    # without a code change).
     no_landings_breaker_enabled: bool = Field(default=True)
     no_landings_breaker_interval_secs: float = Field(default=60.0)
     no_landings_breaker_window_samples: int = Field(

@@ -106,7 +106,6 @@ from orchestrator.verify import (
     CheckRun,
     VerifyAttempt,
     VerifyResult,
-    run_main_tip_sweep,
     verify_failure_is_preexisting_on_main,
 )
 from orchestrator.verify_categories import CATEGORY_POLICY, FailureCategory, _validate_exhaustive
@@ -1072,13 +1071,13 @@ _MAIN_TIP_PASSING_RESULT = VerifyResult(
 
 
 class TestEphemeralWorktreeNoPrune:
-    """Scenario 12 — GOLDEN: both main-tip probes
+    """Scenario 12 — GOLDEN: the main-tip probe
 
-    (verify_failure_is_preexisting_on_main, run_main_tip_sweep) build their
-    throwaway worktree via the REAL GitOps.ephemeral_worktree CM and NEVER
-    issue a broad ``git worktree prune`` (DD5/E1 — the incident-prevention
-    invariant this task exists to add), and both WorktreeKind prefixes are
-    E2-registered in PROTECTED_PREFIXES.
+    (verify_failure_is_preexisting_on_main) builds its throwaway worktree via
+    the REAL GitOps.ephemeral_worktree CM and NEVER issues a broad
+    ``git worktree prune`` (DD5/E1 — the incident-prevention invariant this
+    task exists to add), and its WorktreeKind prefix is E2-registered in
+    PROTECTED_PREFIXES.
 
     REAL: GitOps over the module's real git_repo fixture; the CM's own
     add/remove/cleanup control flow.
@@ -1090,9 +1089,9 @@ class TestEphemeralWorktreeNoPrune:
     with another test's entry in verify's process-wide, TTL-cached
     signature-probe caches).
 
-    RED until step-20 imports verify_failure_is_preexisting_on_main +
-    run_main_tip_sweep from orchestrator.verify and WorktreeKind +
-    PROTECTED_PREFIXES from orchestrator.git_ops.
+    RED until step-20 imports verify_failure_is_preexisting_on_main from
+    orchestrator.verify and WorktreeKind + PROTECTED_PREFIXES from
+    orchestrator.git_ops.
     """
 
     def test_verify_failure_is_preexisting_on_main_routes_through_cm_no_prune(
@@ -1149,42 +1148,8 @@ class TestEphemeralWorktreeNoPrune:
             'worktree' in c and 'remove' in c and '--force' in c for c in calls
         ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
 
-    def test_run_main_tip_sweep_routes_through_cm_no_prune(self, config, git_ops):
-        git_ops.get_main_sha = AsyncMock(return_value=_MAIN_TIP_SHA)
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        calls: list = []
-
-        async def _fake_full_verify(project_root, cfg, **kwargs):
-            return _MAIN_TIP_PASSING_RESULT
-
-        with (
-            patch.object(verify, 'run_full_verification', side_effect=_fake_full_verify),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_git_ops_run([0], calls)),
-            patch.object(
-                git_ops, 'ephemeral_worktree', wraps=git_ops.ephemeral_worktree,
-            ) as spied_cm,
-        ):
-            result = asyncio.run(run_main_tip_sweep(config, git_ops))
-
-        assert result is not None, f'expected a (sha, VerifyResult) tuple, got {result!r}'
-        assert spied_cm.call_count >= 1, (
-            'expected run_main_tip_sweep to build its sweep worktree via '
-            'git_ops.ephemeral_worktree(); got 0 calls'
-        )
-        assert not any(
-            'worktree' in c and 'prune' in c for c in calls
-        ), f'probe must NEVER issue a prune argv (DD5/E1); got calls={calls}'
-        assert any(
-            'worktree' in c and 'remove' in c and '--force' in c for c in calls
-        ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
-
-    def test_both_worktree_kind_prefixes_are_e2_registered(self):
+    def test_the_main_probe_worktree_kind_prefix_is_e2_registered(self):
         assert WorktreeKind.MAIN_PROBE.value in PROTECTED_PREFIXES, (
             f'expected MAIN_PROBE prefix in PROTECTED_PREFIXES; got keys='
-            f'{list(PROTECTED_PREFIXES)!r}'
-        )
-        assert WorktreeKind.MAIN_SWEEP.value in PROTECTED_PREFIXES, (
-            f'expected MAIN_SWEEP prefix in PROTECTED_PREFIXES; got keys='
             f'{list(PROTECTED_PREFIXES)!r}'
         )
