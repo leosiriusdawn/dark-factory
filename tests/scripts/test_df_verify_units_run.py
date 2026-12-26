@@ -1,7 +1,8 @@
 """The test-unit cache by hand, through the compiled client (``df_verify_units_client.c``) and the real
 tracer: ``session --store``, then ``$DF_VERIFY_UNITS run ... -- argv`` per test process, then
 ``close --show`` (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4, leaf B; boundary rows 6, 7,
-8, 24 and the capture half of 28).
+8, 24 and the capture half of 28), and leaf C2's held replay, decision at run and sessions on one
+private store whose close reports and admits.
 
 These cases also pin that the client and the Python modules agree on every file they share: the
 client conf it reads (units/client_setup.py), the journal records and unit directory it writes
@@ -12,6 +13,7 @@ compiler, or with ptrace refused, FAILS here, naming why: it never skips.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import json
@@ -29,6 +31,7 @@ from pathlib import Path
 import pytest
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import store as store_module
 
 import df_child_trace
 import df_verify_units
@@ -744,3 +747,89 @@ def test_every_entered_line_the_client_writes_says_whether_its_command_matched(s
 
     entered = [line for line in lines if line['record'] == journal.Entered.kind]
     assert len(entered) == 2 and all('command_matched' in line for line in entered), entered
+
+
+def _report(session: Mapping[str, str]) -> docs.SessionReport:
+    return docs.load_report((_session_dir(session) / journal.REPORT).read_bytes())
+
+
+def _unit_report(session: Mapping[str, str], unit: str) -> docs.TestUnitReport:
+    return next(entry for entry in _report(session).units if entry.test_unit == unit)
+
+
+def _stored(scene: Scene, unit: str) -> tuple[store_module.TestUnitRecording, ...]:
+    db = store_module.TestUnitStore(scene.store / df_verify_units.STORE_FILE)
+    return asyncio.run(db.recordings([unit])).get(unit, ())
+
+
+READS = 'scripts/reads.sh'
+
+
+class TestSessionsOnOnePrivateStore:
+    def _session_running_reads(
+        self, scene: Scene, on: Sequence[str] = (),
+    ) -> tuple[dict[str, str], subprocess.CompletedProcess[str]]:
+        session = scene.session(on=on)
+        ran = scene.call(_run_arguments(READS, 'sh', READS), session)
+        assert ran.returncode == 0, ran.stderr
+        closed = scene.call(['close'], session)
+        assert closed.returncode == 0, closed.stderr
+        return session, closed
+
+    def test_close_reports_admits_then_would_replay_then_replays_then_runs_what_no_longer_holds(
+        self, scene: Scene,
+    ) -> None:
+        first, closed = self._session_running_reads(scene)
+        report = _report(first)
+        assert report.complete, report
+        assert [run.test_unit for run in report.recordings] == [READS]
+        [admitted] = _stored(scene, READS)
+        assert admitted.run_id == _session_dir(first).name
+        assert admitted.evidence_event_id == df_verify_units.PRIVATE_STORE_EVENT_ID
+        line = _unit_block(closed.stdout, READS)[0]
+        assert line.startswith(f'{READS} run no_recording, passed, cpu '), line
+        assert ', tracer cpu ' in line and line.endswith(', recorded'), line
+
+        second, closed = self._session_running_reads(scene)
+        unit = _unit_report(second, READS)
+        assert (unit.decision, unit.reason, unit.ended) == (
+            docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD, docs.TestUnitEnding.PASSED,
+        ), unit
+        assert unit.cites == admitted.citation
+        assert _unit_block(closed.stdout, READS)[0].startswith(f'{READS} would_replay held, passed, cpu '), closed.stdout
+
+        third, closed = self._session_running_reads(scene, on=['infra'])
+        assert len(_replayed(third, READS)) == 1 and _entries(third, READS) == []
+        assert _unit_report(third, READS).ended is docs.TestUnitEnding.REPLAYED
+        assert _unit_block(closed.stdout, READS)[0] == f'{READS} replay held, replayed, cpu -, tracer cpu -'
+
+        (scene.checkout / 'data.txt').write_text('the data, edited\n')
+        fourth, closed = self._session_running_reads(scene, on=['infra'])
+        unit = _unit_report(fourth, READS)
+        assert (unit.decision, unit.reason) == (docs.TestUnitDecision.RUN, docs.DecisionReason.NOT_HELD), unit
+        assert _entries(fourth, READS) and _replayed(fourth, READS) == []
+        assert _unit_block(closed.stdout, READS)[0].startswith(f'{READS} run not_held, passed, cpu '), closed.stdout
+
+    def test_a_replay_voided_by_a_shared_path_is_evicted_from_the_private_store(self, scene: Scene) -> None:
+        unit = 'scripts/shared.sh'
+        (scene.checkout / 'untracked.txt').write_text('before\n')
+        time.sleep(0.05)
+        arguments = _run_arguments(unit, 'sh', '-c', 'cat data.txt untracked.txt > /dev/null')
+        first = scene.session()
+        assert scene.call(arguments, first).returncode == 0
+        assert scene.call(['close'], first).returncode == 0
+        assert len(_stored(scene, unit)) == 1, _report(first)
+
+        second = scene.session(on=['infra'])
+        assert scene.call(arguments, second).returncode == 0
+        assert len(_replayed(second, unit)) == 1
+        (scene.checkout / 'untracked.txt').write_text('after\n')
+        closed = scene.call(['close'], second)
+
+        assert closed.returncode == 0, closed.stderr
+        report = _report(second)
+        assert report.void
+        assert [(divergence.kind, divergence.subject) for divergence in report.divergences] == [
+            (docs.DivergenceKind.SHARED_PATH, unit),
+        ]
+        assert _stored(scene, unit) == ()
