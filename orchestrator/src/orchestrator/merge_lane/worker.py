@@ -317,6 +317,7 @@ from orchestrator.merge_lane.types import (
     LeaseActivity,
     LeaseRow,
     MainHealthAutoHealRegistry,
+    MergeBounceRegistry,
     MergeCancelRefusal,
     MergeCancelVerdict,
     MergedOk,
@@ -5696,6 +5697,7 @@ class SpeculativeMergeWorker:
         self._resume_signal = asyncio.Event()
         self._halt_state = HaltState(
             MERGE_LANES, on_resume=self._resume_signal.set, now=self._clock.now,
+            operator_halt_store=durable.operator_halt,
         )
         self._verify_dispatch = self._compose_verify_dispatch()
         # The lane-buffered requests each deep chain holds for its tip verify
@@ -5744,6 +5746,7 @@ class SpeculativeMergeWorker:
             merge_pool=merge_pool,
             now=self._clock.now,
             note_pick=note_pick,
+            bounce_registry=MergeBounceRegistry(durable.counters(BudgetKind.CONFLICT_BOUNCE)),
         )
         # Persistent queue.get() future — kept alive across iterations to
         # avoid the lost-item hazard of cancelling an in-flight get().
@@ -9469,6 +9472,7 @@ class SpeculativeMergeWorker:
             'cleared_at': self._batch_state.cleared_at(req.request_id),
             'alone': self._batch_state.alone(req.request_id),
             'in_scan': self._batch_state.in_scan(req.request_id),
+            'bounces': self._intake.bounce_registry.count(req.branch.bare_id),
         }
 
     def _infl_census_entry(self, now: float, infl: InflightEntry, position: int) -> dict:
@@ -9772,7 +9776,11 @@ class SpeculativeMergeWorker:
           lane_halt_kind: 'escalation' | 'operator' | 'unowned', or None when
             no lane is halted (task 4838; see :class:`HaltKind`).
           operator_halt: {reason, holder, since_ts} of the operator halt in
-            force (:class:`OperatorHalt`), or None.
+            force (:class:`OperatorHalt`), or None; it survives a restart.
+          speculation: the speculation controller's counters, plus
+            inflight_speculative and recent_verify — {outcomes, fail_rate,
+            probe_round}, the recent-verify window as restored across a
+            restart (task 11061; durable_state.py::ProbeHistory).
           restart_drain: {admission_halted, admission_halt_reason,
             verifies_in_flight} (task 5371) — the admission halt and every merge
             verify a restart would kill, from :meth:`_verifies_in_flight`.
@@ -9799,6 +9807,8 @@ class SpeculativeMergeWorker:
           cleared_at, alone, in_scan — the request's batch state (§6.4):
             cleared_at is the branch tip it was cleared at, or None; a request
             whose tip has moved since is new again, so compare tips.
+          bounces — the conflict bounces its branch has spent against
+            merge_pool.bounce_cap, kept across a restart (task 11061).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
           awaiting_host also marks a docs-lane request whose landing waits
