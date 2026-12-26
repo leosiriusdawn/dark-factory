@@ -1151,8 +1151,9 @@ class SessionReport:
         return any(divergence.kind is DivergenceKind.SHARED_PATH for divergence in self.divergences)
 
     @property
-    def of_no_use_to_begin(self) -> tuple[Citation, ...]:
-        """The recordings begin must not use (A8.4 How a test is started): the cites of the units marking theirs."""
+    def citations_of_no_use_to_begin(self) -> tuple[Citation, ...]:
+        """The citations of the recordings begin must not use (A8.4 How a test is started): the cites
+        of the units marking theirs."""
         return tuple(unit.cites for unit in self.units if unit.of_no_use_to_begin and unit.cites is not None)
 
     @property

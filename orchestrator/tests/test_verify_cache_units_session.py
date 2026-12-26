@@ -199,7 +199,7 @@ def test_a_held_unit_whose_command_differed_ran_naming_the_variable(
     assert (reported.decision, reported.reason, reported.cites) == (D.RUN, R.COMMAND_DIFFERS, held.cites)
     assert (reported.differing, reported.differed) == ((docs.CommandPart.ENV,), ('DF_NEW',))
     assert reported.of_no_use_to_begin is of_no_use_to_begin
-    assert report.of_no_use_to_begin == ((held.cites,) if of_no_use_to_begin else ())
+    assert report.citations_of_no_use_to_begin == ((held.cites,) if of_no_use_to_begin else ())
     assert report.checked == 0
 
 
@@ -212,7 +212,7 @@ def test_a_would_be_replay_held_under_the_pass_launch_whose_command_matched_is_o
 
     reported = _unit(report, unit)
     assert (reported.decision, reported.of_no_use_to_begin) == (D.WOULD_REPLAY, False)
-    assert report.of_no_use_to_begin == ()
+    assert report.citations_of_no_use_to_begin == ()
 
 
 def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:

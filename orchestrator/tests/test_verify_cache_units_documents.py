@@ -460,8 +460,8 @@ class TestReport:
         report = docs.load_report(_text(_report(units=[differs])))
 
         assert docs.load_report(docs.dump_report(report)) == report
-        assert report.of_no_use_to_begin == (docs.Citation(4, 77),)
-        assert docs.load_report(_text(_report())).of_no_use_to_begin == ()
+        assert report.citations_of_no_use_to_begin == (docs.Citation(4, 77),)
+        assert docs.load_report(_text(_report())).citations_of_no_use_to_begin == ()
 
     def test_a_unit_reported_twice_is_refused(self):
         _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)

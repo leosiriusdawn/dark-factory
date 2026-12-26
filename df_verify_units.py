@@ -460,7 +460,7 @@ async def _admit(store: TestUnitStore, report: SessionReport, run_id: str) -> No
     voided = [divergence.subject for divergence in report.divergences if divergence.kind is DivergenceKind.SHARED_PATH]
     if voided:
         await store.evict_test_units(voided, DivergenceKind.SHARED_PATH)
-    await store.mark_of_no_use_to_begin(report.of_no_use_to_begin)
+    await store.mark_of_no_use_to_begin(report.citations_of_no_use_to_begin)
     provenance = {'host': report.host, 'evidence_event_id': PRIVATE_STORE_EVENT_ID, 'run_id': run_id}
     await store.record_runs(report.recordings, **provenance)
     await store.record_builds(report.builds, **provenance)
