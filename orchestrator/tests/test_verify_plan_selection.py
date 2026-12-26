@@ -8,6 +8,7 @@ census guard would read a glob in this module as a whole-tree scan.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -20,6 +21,7 @@ from _verify_artifact_fixtures import (
 )
 
 from orchestrator.config import MergeScreenConfig, ModuleConfig
+from orchestrator.task_selector import SELECTOR_VERSION, TaskSelectorInput
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import (
     Leg,
@@ -41,6 +43,7 @@ from orchestrator.verify_plan import (
     VerifyPlan,
     derive_verify_plan,
     planned_run_leg,
+    scope_prefix_to_keyword,
     task_selection_record,
 )
 from orchestrator.verify_selection import (
@@ -102,7 +105,7 @@ def pytest_run(plan: VerifyPlan, prefix: str = 'orchestrator') -> PlannedRun:
     return next(run for run in plan.runs if run.module_prefix == prefix and run.reason.startswith('pytest:'))
 
 
-def screened_plan() -> VerifyPlan:
+def screened_plan(**kwargs: Any) -> VerifyPlan:
     config = registry_config(
         [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC],
         merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
@@ -115,23 +118,24 @@ def screened_plan() -> VerifyPlan:
         notes=(),
     )
     return task_plan(
-        [SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC], config=config, screen=screen,
+        [SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC], config=config, screen=screen, **kwargs,
     )
 
 
-SCENARIOS: dict[str, VerifyPlan] = {
-    'production_with_guard_family': task_plan([SOURCE, TOUCHED_TEST]),
-    'production_touching_a_guard': task_plan([SOURCE, GUARD_A]),
-    'test_only': task_plan([TOUCHED_TEST]),
-    'conftest': task_plan(['orchestrator/tests/conftest.py', SOURCE]),
-    'no_guard_family': task_plan([SOURCE, TOUCHED_TEST], list_py_under=None),
-    'screened': screened_plan(),
-    'consumers_with_floor': task_plan([SOURCE, UNBLOCK_SKILL]),
-    'consumers_only': task_plan([UNBLOCK_SKILL]),
-    'fallback_test_only': derive_verify_plan(
-        ['tests/test_root_thing.py'], [], None, CONTENTS.get, role='task', fallback_test_floor=False,
+SCENARIO_PLANS: dict[str, Callable[..., VerifyPlan]] = {
+    'production_with_guard_family': lambda **kwargs: task_plan([SOURCE, TOUCHED_TEST], **kwargs),
+    'production_touching_a_guard': lambda **kwargs: task_plan([SOURCE, GUARD_A], **kwargs),
+    'test_only': lambda **kwargs: task_plan([TOUCHED_TEST], **kwargs),
+    'conftest': lambda **kwargs: task_plan(['orchestrator/tests/conftest.py', SOURCE], **kwargs),
+    'no_guard_family': lambda **kwargs: task_plan([SOURCE, TOUCHED_TEST], list_py_under=None, **kwargs),
+    'screened': screened_plan,
+    'consumers_with_floor': lambda **kwargs: task_plan([SOURCE, UNBLOCK_SKILL], **kwargs),
+    'consumers_only': lambda **kwargs: task_plan([UNBLOCK_SKILL], **kwargs),
+    'fallback_test_only': lambda **kwargs: derive_verify_plan(
+        ['tests/test_root_thing.py'], [], None, CONTENTS.get, role='task', fallback_test_floor=False, **kwargs,
     ),
 }
+SCENARIOS: dict[str, VerifyPlan] = {name: build() for name, build in SCENARIO_PLANS.items()}
 
 
 class TestProductionArm:
@@ -324,7 +328,7 @@ def _plan_dict(*runs: PlannedRun) -> dict[str, Any]:
 
 
 def _record(*runs: PlannedRun, units: tuple[VerifyUnit, ...] | None = None) -> TaskSelectionRecord:
-    record = task_selection_record(_plan_dict(*runs), units, FLOOR_SELECTOR)
+    record = task_selection_record(_plan_dict(*runs), units)
     assert record is not None
     return record
 
@@ -443,14 +447,14 @@ class TestTaskSelectionRecord:
     def test_a_trivial_plan_holds_no_legs(self):
         plan = derive_verify_plan(['docs/README.md'], [ARTIFACT_ORCH_MC], None, CONTENTS.get, role='task')
 
-        record = task_selection_record(plan.to_dict(), None, FLOOR_SELECTOR)
+        record = task_selection_record(plan.to_dict(), None)
 
         assert record == TaskSelectionRecord(FLOOR_SELECTOR, ())
 
     def test_the_fallback_leg_is_the_root_module(self):
         plan = SCENARIOS['fallback_test_only'].to_dict()
 
-        record = task_selection_record(plan, None, FLOOR_SELECTOR)
+        record = task_selection_record(plan, None)
 
         assert record is not None
         assert [leg.module for leg in record.legs] == ['']
@@ -459,24 +463,30 @@ class TestTaskSelectionRecord:
     def test_a_cached_fallback_leg(self):
         plan = SCENARIOS['fallback_test_only'].to_dict()
 
-        record = task_selection_record(plan, (_test_leg_unit(FALLBACK_PREFIX, UnitOutcome.CACHE_HIT),), FLOOR_SELECTOR)
+        record = task_selection_record(plan, (_test_leg_unit(FALLBACK_PREFIX, UnitOutcome.CACHE_HIT),))
 
         assert record is not None
         assert record.legs == (LegSelection('', LegDisposition.CACHED),)
 
     def test_no_plan_has_no_record(self):
-        assert task_selection_record(None, None, FLOOR_SELECTOR) is None
+        assert task_selection_record(None, None) is None
 
-    def test_the_selector_is_carried_unchanged(self):
+    def test_the_selector_is_read_from_the_plan(self):
         selector = SelectorContext(
             'task-hot-v1', SelectorMode.LOG, 'g', 'r', 28,
             (LegSelection('a', LegDisposition.RAN_FULL),), {'a': WouldFullReason.STALE},
         )
 
-        record = task_selection_record(SCENARIOS['test_only'].to_dict(), None, selector)
+        record = task_selection_record({**SCENARIOS['test_only'].to_dict(), 'selector': selector.to_dict()}, None)
 
         assert record is not None
-        assert record.selector is selector
+        assert record.selector == selector
+
+    def test_a_plan_with_no_selector_records_the_floor_selector(self):
+        record = task_selection_record(SCENARIOS['test_only'].to_dict(), None)
+
+        assert record is not None
+        assert record.selector == FLOOR_SELECTOR
 
 
 class TestSelectionRoundTrip:
@@ -484,7 +494,7 @@ class TestSelectionRoundTrip:
 
     def _record(self) -> TaskSelectionRecord:
         plan = task_plan([SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC, self.SIBLING])
-        record = task_selection_record(plan.to_dict(), None, FLOOR_SELECTOR)
+        record = task_selection_record(plan.to_dict(), None)
         assert record is not None
         return record
 
@@ -501,3 +511,227 @@ class TestSelectionRoundTrip:
         record = self._record()
 
         assert TaskSelectionRecord.from_dict(record.to_dict()) == record
+
+
+HOT = 'orchestrator/tests/test_hot.py'
+REACHED = 'orchestrator/tests/test_reached.py'
+WINDOW = SelectionReason.WINDOW_KEPT
+NEVER_CACHED_MC = ModuleConfig(
+    prefix='shared', test_command='uv run --project shared pytest shared/tests', verify_cache='never',
+)
+
+
+def selector_input(mode: SelectorMode = SelectorMode.LOG, **overrides: Any) -> TaskSelectorInput:
+    values: dict[str, Any] = {
+        'mode': mode,
+        'graph_sha': 'g' * 40,
+        'registry_sha': 'r' * 64,
+        'wf_days': 28,
+        'new_files': frozenset(),
+        'hot': frozenset({HOT}),
+        'fresh_modules': frozenset({'orchestrator', 'scripts', 'shared'}),
+        'reachable': frozenset({REACHED}),
+        'blanket': {},
+        **overrides,
+    }
+    return TaskSelectorInput(**values)
+
+
+def recorded_selector(plan: VerifyPlan) -> SelectorContext:
+    return SelectorContext.from_dict(plan.to_dict()['selector'])
+
+
+def would_leg(plan: VerifyPlan, module: str = 'orchestrator') -> LegSelection:
+    would = recorded_selector(plan).would_select
+    assert would is not None
+    return next(leg for leg in would if leg.module == module)
+
+
+def floor_leg(plan: VerifyPlan, module: str = 'orchestrator') -> LegSelection:
+    record = task_selection_record(plan.to_dict(), None)
+    assert record is not None
+    return _leg(record, module)
+
+
+def ran_legs(plan: VerifyPlan) -> tuple[LegSelection, ...]:
+    record = task_selection_record(plan.to_dict(), None)
+    assert record is not None
+    return tuple(leg for leg in record.legs if leg.disposition is not LegDisposition.NOT_RUN)
+
+
+PRODUCTION_SCENARIOS = ['production_with_guard_family', 'production_touching_a_guard', 'screened']
+
+
+class TestLogModeSelector:
+    @pytest.mark.parametrize('scenario', sorted(SCENARIO_PLANS))
+    def test_the_runs_are_the_floors(self, scenario):
+        plan = SCENARIO_PLANS[scenario](task_selector=selector_input())
+
+        assert plan.runs == SCENARIOS[scenario].runs
+        assert plan_hash(plan.to_dict()) == plan_hash(SCENARIOS[scenario].to_dict())
+
+    def test_the_selector_is_recorded_on_the_plan_and_its_selection_record(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](task_selector=selector_input())
+        record = task_selection_record(plan.to_dict(), None)
+
+        selector = recorded_selector(plan)
+        assert (selector.selector_version, selector.mode) == (SELECTOR_VERSION, SelectorMode.LOG)
+        assert (selector.graph_sha, selector.registry_sha, selector.wf_days) == ('g' * 40, 'r' * 64, 28)
+        assert record is not None
+        assert record.selector == selector
+
+    @pytest.mark.parametrize('scenario', PRODUCTION_SCENARIOS)
+    def test_a_narrowed_would_be_leg_starts_with_the_floors_files(self, scenario):
+        plan = SCENARIO_PLANS[scenario](task_selector=selector_input())
+        floor = floor_leg(plan).files
+
+        would = would_leg(plan)
+
+        assert would.disposition is LegDisposition.RAN_NARROWED
+        assert would.files[:len(floor)] == floor
+
+    def test_the_production_leg_adds_the_hot_and_reached_tests(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](task_selector=selector_input())
+
+        assert would_leg(plan).files == (
+            SelectedFile(TOUCHED_TEST, TOUCHED),
+            SelectedFile(GUARD_A, REPO_WIDE),
+            SelectedFile(GUARD_B, REPO_WIDE),
+            SelectedFile(HOT, WINDOW),
+            SelectedFile(REACHED, None),
+        )
+
+    def test_a_conftest_touched_leg_would_run_whole_because_the_plan_does(self):
+        plan = SCENARIO_PLANS['conftest'](task_selector=selector_input())
+
+        assert would_leg(plan) == LegSelection('orchestrator', LegDisposition.RAN_FULL)
+        assert recorded_selector(plan).full_reasons == {'orchestrator': WouldFullReason.PLAN_FULL}
+
+    def test_a_never_cached_leg_on_a_production_diff_would_run_whole_because_the_plan_does(self):
+        plan = task_plan([SOURCE], [ARTIFACT_ORCH_MC, NEVER_CACHED_MC], task_selector=selector_input())
+
+        assert would_leg(plan, 'shared') == LegSelection('shared', LegDisposition.RAN_FULL)
+        assert recorded_selector(plan).full_reasons['shared'] is WouldFullReason.PLAN_FULL
+
+    def test_a_tests_only_leg_is_decided_with_its_guard_family_kept_repo_wide(self):
+        plan = SCENARIO_PLANS['test_only'](task_selector=selector_input())
+
+        assert would_leg(plan).files == (
+            SelectedFile(TOUCHED_TEST, TOUCHED),
+            SelectedFile(HOT, WINDOW),
+            SelectedFile(REACHED, None),
+            SelectedFile(GUARD_A, REPO_WIDE),
+            SelectedFile(GUARD_B, REPO_WIDE),
+        )
+
+    def test_a_stale_leg_would_run_whole(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](task_selector=selector_input(fresh_modules=frozenset()))
+
+        assert would_leg(plan) == LegSelection('orchestrator', LegDisposition.RAN_FULL)
+        assert recorded_selector(plan).full_reasons == {'orchestrator': WouldFullReason.STALE}
+
+    def test_a_trivial_plan_records_the_selector_with_no_legs(self):
+        plan = derive_verify_plan(
+            ['docs/README.md'], [ARTIFACT_ORCH_MC], None, CONTENTS.get, role='task', task_selector=selector_input(),
+        )
+
+        assert recorded_selector(plan).would_select == ()
+
+    def test_the_merge_role_ignores_the_selector(self):
+        def merge_plan(**kwargs: Any) -> VerifyPlan:
+            return derive_verify_plan(
+                [SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC], None, CONTENTS.get, role='merge',
+                list_py_under=list_py_under, **kwargs,
+            )
+
+        plan = merge_plan(task_selector=selector_input())
+
+        assert 'selector' not in plan.to_dict()
+        assert plan.runs == merge_plan().runs
+
+    def test_no_selector_records_no_selector_and_the_floor_selector(self):
+        plan = SCENARIOS['production_with_guard_family']
+        record = task_selection_record(plan.to_dict(), None)
+
+        assert 'selector' not in plan.to_dict()
+        assert record is not None
+        assert record.selector == FLOOR_SELECTOR
+
+
+TEST_COMMAND = ARTIFACT_ORCH_MC.test_command or ''
+
+
+class TestOnModeSelector:
+    def test_the_narrowed_run_is_the_would_be_selection_floor_first(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](task_selector=selector_input(SelectorMode.ON))
+        targets = (TOUCHED_TEST, GUARD_A, GUARD_B, HOT, REACHED)
+
+        run = pytest_run(plan)
+
+        assert run.scope_kind is ScopeKind.FILE_SCOPED
+        assert run.scoped_targets == targets
+        assert run.kept_by == ((TOUCHED_TEST, TOUCHED), (GUARD_A, REPO_WIDE), (GUARD_B, REPO_WIDE), (HOT, WINDOW))
+        assert run.reason.startswith('pytest:')
+        assert run.cmd == scope_prefix_to_keyword(TEST_COMMAND, 'pytest', list(targets))
+
+    @pytest.mark.parametrize('scenario', ['production_with_guard_family', 'test_only', 'conftest', 'screened'])
+    def test_the_recorded_legs_are_the_would_be_selection(self, scenario):
+        plan = SCENARIO_PLANS[scenario](task_selector=selector_input(SelectorMode.ON))
+
+        assert ran_legs(plan) == recorded_selector(plan).would_select
+
+    def test_a_blanket_leg_runs_its_full_suite_naming_the_trigger(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](
+            task_selector=selector_input(SelectorMode.ON, blanket={'orchestrator': 'uv.lock'}),
+        )
+
+        run = pytest_run(plan)
+
+        assert run.scope_kind is ScopeKind.FULL_SUITE
+        assert 'uv.lock' in run.reason
+        assert run.reason.startswith('pytest:')
+        assert run.cmd == parse_config_command(TEST_COMMAND)
+        assert (run.scoped_targets, run.kept_by) == ((), ())
+        assert ran_legs(plan) == recorded_selector(plan).would_select
+
+    def test_a_stale_leg_runs_its_full_suite(self):
+        plan = SCENARIO_PLANS['production_with_guard_family'](
+            task_selector=selector_input(SelectorMode.ON, fresh_modules=frozenset()),
+        )
+
+        run = pytest_run(plan)
+
+        assert run.scope_kind is ScopeKind.FULL_SUITE
+        assert 'stale' in run.reason
+
+    def test_a_leg_the_plan_runs_whole_is_unchanged(self):
+        plan = SCENARIO_PLANS['conftest'](task_selector=selector_input(SelectorMode.ON))
+
+        assert plan.runs == SCENARIOS['conftest'].runs
+
+    def test_a_would_be_selection_the_modules_marker_deselects_falls_back_to_the_full_suite(self):
+        gate = 'scripts/tests/test_gate.py'
+        contents = {
+            **CONTENTS,
+            'pyproject.toml': '[tool.pytest.ini_options]\naddopts = "-m \'not gate\'"\n',
+            gate: 'import pytest\npytestmark = pytest.mark.gate\n\n\ndef test_no_unowned_suppression():\n    pass\n',
+        }
+        config = registry_config(
+            [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC],
+            merge_screen=MergeScreenConfig(manifest='scripts/merge_screen.yaml'),
+        )
+        screen = TaskScreen(checks=(ScreenCheck('inline_suppressions', 'scripts', (SCRIPTS_SCREEN_ID,)),), notes=())
+
+        def plan_of(**kwargs: Any) -> VerifyPlan:
+            return derive_verify_plan(
+                [SOURCE], [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC], config, contents.get, role='task',
+                list_py_under=list_py_under, screen=screen, **kwargs,
+            )
+
+        assert pytest_run(plan_of(), 'scripts').scope_kind is ScopeKind.FILE_SCOPED
+
+        run = pytest_run(plan_of(task_selector=selector_input(SelectorMode.ON)), 'scripts')
+
+        assert run.scope_kind is ScopeKind.FULL_SUITE
+        assert "'not gate'" in run.reason
+        assert run.cmd == parse_config_command(ARTIFACT_SCRIPTS_MC.test_command or '')
