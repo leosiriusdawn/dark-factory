@@ -337,7 +337,7 @@ class SuffixConflictTracker:
         requests does not, because no edge depends on the order.  Within a recompute, merge_tree_conflicts results are
         memoized by (base_sha, head_sha) to avoid duplicate probes.
 
-        **Fail-open** — every git probe failure is caught.  A failed
+        **Probe failures** — every git probe failure is caught.  A failed
         ``get_main_sha`` skips the recompute and leaves the graph as it was.  A
         branch ref that fails to resolve, or raises, marks the item missing: it
         gets no footprint edge and no main probe.  A failed footprint probe
@@ -466,21 +466,17 @@ class SuffixConflictTracker:
         _probe_cache: dict[frozenset[str], ConflictProbe | None] = {}
         textual_edges: set[frozenset[str]] = set()
 
-        # Build once — invariant across all footprint-edge iterations (O(n) vs O(E·n)).
-        idx_map = {req.request_id: k for k, req in enumerate(suffix)}
+        # A footprint is known only for a resolved head, so every edge end is here.
+        head_of = {
+            req.request_id: head
+            for req, head in zip(suffix, heads, strict=True)
+            if head is not None
+        }
 
         for fp_edge in footprint_edges:
-            rids = tuple(fp_edge)
-            i_idx = idx_map.get(rids[0])
-            j_idx = idx_map.get(rids[1])
-            if i_idx is None or j_idx is None:
-                continue
-            head_i = heads[i_idx]
-            head_j = heads[j_idx]
-            if head_i is None or head_j is None:
-                # Conservative: missing ref → treat as textual conflict
-                textual_edges.add(fp_edge)
-                continue
+            rid_i, rid_j = fp_edge
+            head_i = head_of[rid_i]
+            head_j = head_of[rid_j]
             cache_key = frozenset({head_i, head_j})
             if cache_key in _probe_cache:
                 pair_probe = _probe_cache[cache_key]
@@ -491,7 +487,7 @@ class SuffixConflictTracker:
                     logger.warning(
                         'recompute_suffix_conflict_graph: merge_tree_conflicts raised '
                         'for pair (%s, %s); treating as conflict (fail-open)',
-                        suffix[i_idx].request_id, suffix[j_idx].request_id,
+                        rid_i, rid_j,
                         exc_info=True,
                     )
                     pair_probe = None
