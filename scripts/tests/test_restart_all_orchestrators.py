@@ -3350,6 +3350,46 @@ def _release_awaited_unit_once_others_are_restarted(fleet_dir, state_path, await
                 raise AssertionError(f"the awaited unit's release raised: {errors!r}")
 
 
+@contextlib.contextmanager
+def _release_unit_once_restarts_have_begun(fleet_dir, state_path, unit, begun):
+    """Rewrite *unit*'s heartbeat to drained once the fake's overlap ledger
+    records a `begin` for every unit in *begun*.
+
+    Keyed on the fake's overlap ledger, never a clock: *unit*'s gate cannot
+    clear until each unit in *begun* really holds a restart slot. An exception
+    on the watcher thread is surfaced on exit, as in _rewrites_on_gate_polls.
+    """
+    errors = []
+    stop = threading.Event()
+
+    def _watch():
+        try:
+            while not stop.is_set():
+                started = {
+                    u for event, u, _ in _restart_events(_load_state(state_path)) if event == "begin"
+                }
+                if set(begun) <= started:
+                    _write_heartbeat(fleet_dir, unit, **_hb_drain([]))
+                    return
+                stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
+        except Exception as exc:  # collected, not raised -- see docstring
+            errors.append(exc)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+        if errors:
+            in_flight = sys.exc_info()[1]
+            if in_flight is not None:
+                in_flight.add_note(f"ALSO: {unit}'s release raised: {errors!r}")
+            else:
+                raise AssertionError(f"{unit}'s release raised: {errors!r}")
+
+
 class _AwaitedUnitSweep(NamedTuple):
     result: subprocess.CompletedProcess
     state: dict
@@ -3461,14 +3501,21 @@ def test_the_lease_names_every_unit_in_flight(tmp_path):
 def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
     """ORCH_RESTART_CONCURRENCY (default 2) restarts run at once, never more:
     UNIT_R's and UNIT_S's restarts each hold until two are in flight, so a
-    sweep that restarts one at a time cannot reach two. They then hold until
+    sweep that restarts one at a time cannot reach two. They take the two
+    slots: a plain sweep dispatches them first, and on --drain UNIT_C's gate
+    is held verifying until their restarts have begun. They then hold until
     UNIT_C is ready (at once on a plain sweep; on --drain, once its idle poll
     is in the trace) and a second more, so a third restart started past the
     cap would be in flight beside them. dark-factory's restart begins only
     after every other unit's has ended."""
-    units = [UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
-        tmp_path, {unit: _hb_drain([]) for unit in units},
+        tmp_path,
+        {
+            UNIT_R: _hb_drain([]),
+            UNIT_S: _hb_drain([]),
+            UNIT_C: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+            UNIT_SELF: _hb_drain([]),
+        },
     )
     state = _load_state(state_path)
     for unit in (UNIT_R, UNIT_S):
@@ -3477,14 +3524,18 @@ def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
             state["units"][unit]["restart_hold_until_line"] = [str(trace_path), f"idle\t{UNIT_C}"]
     state_path.write_text(json.dumps(state))
 
-    result = _run_sweep_while_progressing(
-        bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
-    )
+    with _release_unit_once_restarts_have_begun(fleet_dir, state_path, UNIT_C, [UNIT_R, UNIT_S]):
+        result = _run_sweep_while_progressing(
+            bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
+        )
 
     state = _load_state(state_path)
     events = _restart_events(state)
     context = f"events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
+    assert sorted([unit for event, unit, _ in events if event == "begin"][:2]) == sorted(
+        [UNIT_R, UNIT_S]
+    ), f"R and S must take the first two slots, or the cap is never tested. {context}"
     assert _max_restarts_in_flight(state) == 2, context
     self_begin = events.index(("begin", UNIT_SELF, 1))
     assert all(
