@@ -36,7 +36,6 @@ from _workflow_helpers import (
 )
 from shared.transcript import read_transcript_records
 
-from orchestrator.agent_pytest_runs import ingest_record_dir
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.git_ops import GitOps
@@ -432,11 +431,9 @@ class TestProducerHookIsUncancellable:
         every other test here would still pass — while quietly restoring the
         cancellation point that loses the transcript. Making
         ``asyncio.to_thread`` explode proves archival does not route through it.
-        Three offloads are let through, all off-loop by design: the MCP
-        registration check's transcript read (task 4175), the markup-outbox
-        delivery, which files through the door's blocking entry (task 9810),
-        and the agent pytest ingest, which writes the outcome store after the
-        archive hook (task 12334).
+        Two offloads are let through, both off-loop by design: the MCP
+        registration check's transcript read (task 4175), and the markup-outbox
+        delivery, which files through the door's blocking entry (task 9810).
         """
         config = _config(git_repo)
         workflow, cwd = await _make_transcript_workflow(config, git_ops, task_assignment)
@@ -444,11 +441,7 @@ class TestProducerHookIsUncancellable:
         real_to_thread = asyncio.to_thread
 
         async def _explode(fn, *args, **kwargs):
-            if (
-                fn is read_transcript_records
-                or fn is ingest_record_dir
-                or getattr(fn, '__name__', None) == '_deliver_markup_outboxes'
-            ):
+            if fn is read_transcript_records or getattr(fn, '__name__', None) == '_deliver_markup_outboxes':
                 return await real_to_thread(fn, *args, **kwargs)
             raise AssertionError('archival must not be offloaded to a thread')
 
