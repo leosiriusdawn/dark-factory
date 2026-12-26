@@ -3802,6 +3802,8 @@ class TaskWorkflow:
                     f'Task {self.task_id}: using provided plan '
                     f'({len(self.plan.get("steps", []))} steps)'
                 )
+                if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
+                    return requeued
             else:
                 self._enter_phase(WorkflowState.PLAN)
                 plan_outcome = await self._plan()
@@ -6036,7 +6038,7 @@ class TaskWorkflow:
         return expansion
 
     async def _reconcile_plan_scope(self, plan_files: list[str]) -> BlastRadiusResult:
-        """The plan boundary's scope reconcile, for ``_plan()``, ``_revalidate_on_branch_growth()`` (task 5732), ``_apply_revalidation_skip()`` and ``_run_single_session()``.
+        """The plan boundary's scope reconcile, for ``_plan()``, ``_revalidate_on_branch_growth()`` (task 5732), ``_apply_revalidation_skip()``, ``_run_single_session()`` and the adopted initial plan (``_reconcile_adopted_plan_scope()``, task 15529).
 
         The first two reach it through :meth:`_settle_architect_plan`. The
         growth revalidation is the one caller that runs mid-EXECUTE, where a
@@ -6446,7 +6448,8 @@ class TaskWorkflow:
         ``_plan()`` and ``_revalidate_on_branch_growth()``'s growth
         revalidation, task 5732), ``_apply_revalidation_skip()``'s
         skip-path reconcile (task 6119), ``_run_single_session()``'s
-        scope refinement, the escalation-resume scope-grant path, and
+        scope refinement, ``_reconcile_adopted_plan_scope()``'s adopted
+        initial plan (task 15529), the escalation-resume scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
         just the delta) — the missing locks are re-derived from it here so
@@ -7756,6 +7759,17 @@ class TaskWorkflow:
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
         return True
+
+    async def _reconcile_adopted_plan_scope(self) -> WorkflowOutcome | None:
+        """The adopted plan's scope reconcile, like every plan boundary's; REQUEUED on a lock conflict, else None (task 15529)."""
+        plan_files = list(self.plan.get('files', []))
+        if not plan_files:
+            return None
+        if (scope := await self._reconcile_plan_scope(plan_files)).applied:
+            return None
+        return await self._requeue_on_lock_conflict(
+            scope, plan_files, 'plan_blast_radius_lock_conflict', 'Adopted plan expansion',
+        )
 
     async def _recovered_plan_awaits_rulings(self, plan: Plan) -> bool:
         """Whether rulings resolved after the recovered *plan* was confirmed send it to ``_plan()`` (task 7708).
