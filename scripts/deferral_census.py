@@ -123,7 +123,7 @@ def _verdict(
         task_id=row.task_id,
         title=row.title,
         held=_held(record),
-        needs_human=needs_human(record, now, carrier_status, holder),
+        needs_human=needs_human(record, now, carrier_status, holder, escalation=None),
         deflake_owner=_is_deflake_owner(row),
         invalid_detail=record.detail if isinstance(record, InvalidRecord) else None,
     )

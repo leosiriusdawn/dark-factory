@@ -31,6 +31,7 @@ from shared.task_deferral import (
     LegacyUnknownDeferral,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
     lapse_cause,
     parse_record,
     record_to_json,
@@ -129,7 +130,12 @@ def decide(
             return Hold() if cause is None else Flip(cause)
         case HeldBySessionDeferral():
             return _held_by_session(record, now, liveness, dead_since, merge_in_flight)
-        case CarriedByDeferral() | PlanningDeferral() | LegacyUnknownDeferral():
+        case (
+            CarriedByDeferral()
+            | PlanningDeferral()
+            | LegacyUnknownDeferral()
+            | UntilEscalationDeferral()
+        ):
             return Hold()
 
 

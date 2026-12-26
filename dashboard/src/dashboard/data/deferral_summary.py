@@ -36,6 +36,7 @@ from shared.task_deferral import (
     NeedsHumanReason,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
     needs_human,
     parse_record,
 )
@@ -85,6 +86,15 @@ _CARRIER_QUALIFIERS: Final[Mapping[NeedsHumanReason | None, str]] = {
     NeedsHumanReason.CARRIER_MISSING: ' (carrier missing)',
 }
 _CARRIER_NOT_READ_QUALIFIER: Final = ' (carrier status unknown)'
+_ESCALATION_QUALIFIERS: Final[Mapping[NeedsHumanReason | None, str]] = {
+    None: '',
+    NeedsHumanReason.ESCALATION_RULED: ' (closable)',
+    NeedsHumanReason.ESCALATION_MISSING: ' (orphaned)',
+    NeedsHumanReason.ESCALATION_UNKNOWN: ' (escalation status unknown)',
+}
+_UNREAD_REFERENT_VERDICTS: Final = frozenset(
+    {NeedsHumanReason.LIVENESS_UNKNOWN, NeedsHumanReason.ESCALATION_UNKNOWN}
+)
 _LIVENESS_WORDS: Final[Mapping[Liveness | None, str]] = {
     Liveness.ALIVE: 'live',
     Liveness.DEAD: 'lost, releasing',
@@ -195,12 +205,14 @@ def _verdict(
 ) -> NeedsHumanReason | None:
     if referents.carrier_status is _CARRIER_NOT_READ:
         return None
-    return needs_human(record, now, referents.carrier_status, referents.liveness)
+    return needs_human(
+        record, now, referents.carrier_status, referents.liveness, escalation=None
+    )
 
 
 def _state(verdict: NeedsHumanReason | None, referents: _Referents) -> HoldState:
-    holder_unread = verdict is NeedsHumanReason.LIVENESS_UNKNOWN
-    if referents.carrier_status is _CARRIER_NOT_READ or holder_unread:
+    referent_unread = verdict in _UNREAD_REFERENT_VERDICTS
+    if referents.carrier_status is _CARRIER_NOT_READ or referent_unread:
         return HoldState.UNKNOWN
     return HoldState.HELD if verdict is None else HoldState.NEEDS_HUMAN
 
@@ -230,6 +242,8 @@ def _label(
             return f'parked until {record.condition}{_lapse_clause(record)}'
         case HeldBySessionDeferral():
             return f'held by session {record.holder.pid} ({_LIVENESS_WORDS[referents.liveness]})'
+        case UntilEscalationDeferral():
+            return f'parked until {record.escalation_id} is ruled{_ESCALATION_QUALIFIERS[verdict]}'
         case PlanningDeferral():
             return 'planning batch'
         case LegacyUnknownDeferral():

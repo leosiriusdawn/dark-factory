@@ -206,7 +206,9 @@ def carrier_reason(plan: RowPlan, carrier_statuses: Mapping[int, TaskStatus], *,
     if not isinstance(request, CarriedByRequest):
         return None
     record = stamp(request, stamped_at=now, stamped_by=MIGRATION_AGENT_ID, deferred_at=None)
-    return needs_human(record, now, carrier_statuses.get(request.carrier_task_id), None)
+    return needs_human(
+        record, now, carrier_statuses.get(request.carrier_task_id), None, escalation=None
+    )
 
 
 class MigrationExit(IntEnum):

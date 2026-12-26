@@ -5,6 +5,7 @@ Contract: plans/deferral-flip-condition-prd.md §5.1 and decisions 1, 2, 5, 9 an
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -24,12 +25,14 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails, PydanticCustomError
 
+from shared.escalation_layout import TERMINAL_STATUS_NAMES
 from shared.process_identity import Liveness, ProcessIdentity
 from shared.task_statuses import TaskStatus
 
 __all__ = [
     'CALLER_KINDS',
     'CONDITION_MAX_CHARS',
+    'ESCALATION_ID_MAX_CHARS',
     'DEFAULT_GRACE_SECS',
     'DEFAULT_SWEEP_INTERVAL_SECS',
     'GRACE_BOUNDS',
@@ -47,6 +50,7 @@ __all__ = [
     'DeferralRecord',
     'DeferralRefusalCode',
     'DeferralRequest',
+    'EscalationState',
     'HeldBySessionDeferral',
     'HeldBySessionRequest',
     'InvalidRecord',
@@ -57,6 +61,9 @@ __all__ = [
     'PlanningDeferral',
     'UntilConditionDeferral',
     'UntilConditionRequest',
+    'UntilEscalationDeferral',
+    'UntilEscalationRequest',
+    'escalation_state_of',
     'lapse_cause',
     'needs_human',
     'parse_record',
@@ -74,10 +81,16 @@ class DeferralKind(StrEnum):
     HELD_BY_SESSION = 'held_by_session'
     PLANNING = 'planning'
     LEGACY_UNKNOWN = 'legacy_unknown'
+    UNTIL_ESCALATION = 'until_escalation'
 
 
 CALLER_KINDS: Final = frozenset(
-    {DeferralKind.CARRIED_BY, DeferralKind.UNTIL_CONDITION, DeferralKind.HELD_BY_SESSION}
+    {
+        DeferralKind.CARRIED_BY,
+        DeferralKind.UNTIL_CONDITION,
+        DeferralKind.HELD_BY_SESSION,
+        DeferralKind.UNTIL_ESCALATION,
+    }
 )
 MIGRATION_ONLY_KINDS: Final = frozenset({DeferralKind.LEGACY_UNKNOWN})
 _SERVER_ONLY_KINDS: Final = frozenset(DeferralKind) - CALLER_KINDS - MIGRATION_ONLY_KINDS
@@ -95,6 +108,8 @@ class DeferralInvalidReason(StrEnum):
     HOLDER_UNVERIFIABLE = 'holder_unverifiable'
     CARRIER_NOT_FOUND = 'carrier_not_found'
     CARRIER_IS_SELF = 'carrier_is_self'
+    ESCALATION_NOT_FOUND = 'escalation_not_found'
+    ESCALATION_NOT_PENDING = 'escalation_not_pending'
     EXPIRES_AT_NOT_FUTURE = 'expires_at_not_future'
     GRACE_OUT_OF_RANGE = 'grace_out_of_range'
     TEXT_TOO_LONG = 'text_too_long'
@@ -131,6 +146,22 @@ class NeedsHumanReason(StrEnum):
     HOLDER_DEAD = 'holder_dead'
     HOLDER_OTHER_HOST = 'holder_other_host'
     LIVENESS_UNKNOWN = 'liveness_unknown'
+    ESCALATION_RULED = 'escalation_ruled'
+    ESCALATION_MISSING = 'escalation_missing'
+    ESCALATION_UNKNOWN = 'escalation_unknown'
+
+
+class EscalationState(StrEnum):
+    """What an until_escalation hold's escalation reads as: still a live question, or not."""
+
+    PENDING = 'pending'
+    RULED = 'ruled'
+    NOT_FOUND = 'not_found'
+
+
+def escalation_state_of(status: str) -> EscalationState:
+    """An escalation record's status as a hold reads it: ruled iff the status is terminal."""
+    return EscalationState.RULED if status in TERMINAL_STATUS_NAMES else EscalationState.PENDING
 
 
 DEFAULT_GRACE_SECS: Final = 7200
@@ -141,6 +172,8 @@ DEFAULT_SWEEP_INTERVAL_SECS: Final = 60
 LAPSE_OVERDUE_AFTER_SECS: Final = 2 * DEFAULT_SWEEP_INTERVAL_SECS
 CONDITION_MAX_CHARS: Final = 500
 REASON_MAX_CHARS: Final = 2000
+ESCALATION_ID_MAX_CHARS: Final = 200
+_ESCALATION_ID_SHAPE: Final = re.compile(r'esc-[^/\\\s]+')
 
 
 def parse_utc_timestamp(value: str | datetime) -> datetime:
@@ -163,6 +196,14 @@ def _utc_timestamp_field(value: Any) -> datetime:
 def _non_blank(text: str) -> str:
     if not text.strip():
         raise PydanticCustomError('missing_field', 'must not be blank')
+    return text
+
+
+def _escalation_id_shaped(text: str) -> str:
+    if _ESCALATION_ID_SHAPE.fullmatch(text) is None:
+        raise PydanticCustomError(
+            'invalid_value', 'must be esc- followed by no path separator or whitespace'
+        )
     return text
 
 
@@ -201,6 +242,12 @@ ConditionText = Annotated[
     str, StringConstraints(max_length=CONDITION_MAX_CHARS), AfterValidator(_non_blank)
 ]
 ReasonText = Annotated[str, StringConstraints(max_length=REASON_MAX_CHARS)]
+EscalationId = Annotated[
+    str,
+    StringConstraints(max_length=ESCALATION_ID_MAX_CHARS),
+    AfterValidator(_non_blank),
+    AfterValidator(_escalation_id_shaped),
+]
 GraceSecs = Annotated[int, Field(strict=True), AfterValidator(_within_grace_bounds)]
 PositiveId = Annotated[int, Field(strict=True, gt=0)]
 TaskId = Annotated[PositiveId, BeforeValidator(_decimal_text_as_int)]
@@ -230,12 +277,21 @@ class HeldBySessionRequest(_DeferralRequestBase):
     grace_secs: GraceSecs = DEFAULT_GRACE_SECS
 
 
+class UntilEscalationRequest(_DeferralRequestBase):
+    kind: Literal[DeferralKind.UNTIL_ESCALATION] = DeferralKind.UNTIL_ESCALATION
+    escalation_id: EscalationId
+
+
 class LegacyUnknownRequest(_DeferralRequestBase):
     kind: Literal[DeferralKind.LEGACY_UNKNOWN] = DeferralKind.LEGACY_UNKNOWN
 
 
 DeferralRequest = Annotated[
-    CarriedByRequest | UntilConditionRequest | HeldBySessionRequest | LegacyUnknownRequest,
+    CarriedByRequest
+    | UntilConditionRequest
+    | HeldBySessionRequest
+    | UntilEscalationRequest
+    | LegacyUnknownRequest,
     Field(discriminator='kind'),
 ]
 _REQUEST_ADAPTER: Final = TypeAdapter(DeferralRequest)
@@ -322,6 +378,11 @@ class HeldBySessionDeferral(_DeferralRecordBase):
     grace_secs: GraceSecs = DEFAULT_GRACE_SECS
 
 
+class UntilEscalationDeferral(_DeferralRecordBase):
+    kind: Literal[DeferralKind.UNTIL_ESCALATION] = DeferralKind.UNTIL_ESCALATION
+    escalation_id: EscalationId
+
+
 class PlanningDeferral(_DeferralRecordBase):
     kind: Literal[DeferralKind.PLANNING] = DeferralKind.PLANNING
 
@@ -334,6 +395,7 @@ _DeferralVariant = (
     CarriedByDeferral
     | UntilConditionDeferral
     | HeldBySessionDeferral
+    | UntilEscalationDeferral
     | PlanningDeferral
     | LegacyUnknownDeferral
 )
@@ -395,6 +457,8 @@ def stamp(
             return HeldBySessionDeferral(
                 holder=_required_holder(request, holder), grace_secs=request.grace_secs, **stamped
             )
+        case UntilEscalationRequest():
+            return UntilEscalationDeferral(escalation_id=request.escalation_id, **stamped)
         case LegacyUnknownRequest():
             return LegacyUnknownDeferral(**stamped)
 
@@ -454,6 +518,12 @@ _HOLDER_LIVENESS_REASONS: Final[Mapping[Liveness | None, NeedsHumanReason | None
     Liveness.OTHER_HOST: NeedsHumanReason.HOLDER_OTHER_HOST,
     Liveness.ALIVE: None,
 }
+_ESCALATION_STATE_REASONS: Final[Mapping[EscalationState | None, NeedsHumanReason | None]] = {
+    None: NeedsHumanReason.ESCALATION_UNKNOWN,
+    EscalationState.PENDING: None,
+    EscalationState.RULED: NeedsHumanReason.ESCALATION_RULED,
+    EscalationState.NOT_FOUND: NeedsHumanReason.ESCALATION_MISSING,
+}
 
 
 def _older_than(moment: datetime, now: datetime, secs: int) -> bool:
@@ -475,11 +545,14 @@ def needs_human(
     now: datetime,
     carrier_status: TaskStatus | None,
     liveness: Liveness | None,
+    *,
+    escalation: EscalationState | None,
 ) -> NeedsHumanReason | None:
     """Why this hold needs a human (decision 10), or None.
 
-    carrier_status None means no carrier row was found; liveness None means not read.
-    Each kind ignores the argument that is not about it.
+    carrier_status None means no carrier row was found; liveness None means not read;
+    escalation None means the hold's escalation was not read.
+    Each kind ignores the arguments that are not about it.
     """
     match record:
         case None:
@@ -497,3 +570,5 @@ def needs_human(
             return _until_condition_reason(record, now)
         case HeldBySessionDeferral():
             return _HOLDER_LIVENESS_REASONS[liveness]
+        case UntilEscalationDeferral():
+            return _ESCALATION_STATE_REASONS[escalation]

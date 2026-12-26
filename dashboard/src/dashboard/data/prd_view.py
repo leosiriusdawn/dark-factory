@@ -1144,6 +1144,9 @@ NEEDS_HUMAN_TEXT: MappingProxyType[NeedsHumanReason, str] = MappingProxyType({
     NeedsHumanReason.HOLDER_DEAD: 'holder dead',
     NeedsHumanReason.HOLDER_OTHER_HOST: 'holder on another host',
     NeedsHumanReason.LIVENESS_UNKNOWN: 'holder liveness unknown',
+    NeedsHumanReason.ESCALATION_RULED: 'escalation ruled',
+    NeedsHumanReason.ESCALATION_MISSING: 'escalation missing',
+    NeedsHumanReason.ESCALATION_UNKNOWN: 'escalation status unknown',
 })
 
 _RECORD_AGAIN = frozenset({NeedsHumanReason.INVALID_RECORD, NeedsHumanReason.LEGACY_UNKNOWN})
@@ -1354,6 +1357,7 @@ def _deferral_hold(
         context.now,
         _carrier_status(record, context.status_map),
         context.liveness.get(task_id),
+        escalation=None,
     )
     if verdict is not None:
         return verdict

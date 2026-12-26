@@ -225,6 +225,10 @@ def expected_needs_human(
             continue
         record = parse_record(row.record_json)
         verdicts[row.task_id] = needs_human(
-            record, now, _carrier_status(record, statuses), _holder_liveness(record)
+            record,
+            now,
+            _carrier_status(record, statuses),
+            _holder_liveness(record),
+            escalation=None,
         )
     return verdicts
