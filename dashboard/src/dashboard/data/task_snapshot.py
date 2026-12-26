@@ -52,13 +52,14 @@ from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Generic, TypeVar
+from typing import Any, Final, Generic, TypeVar
 
 import httpx
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
 from shared.gate_declaration import GATE_DECLARATION_METADATA_KEYS
 from shared.process_identity import Liveness
 from shared.streak import KeyedStreaks
+from shared.task_deferral import EscalationState
 from shared.task_statuses import ACTIVE, TERMINAL, TaskStatus
 
 from dashboard.config import DashboardConfig
@@ -69,7 +70,14 @@ from dashboard.data.census import (
     census_from_counts,
 )
 from dashboard.data.datum import Datum, DatumState, aged_at, unknown_datum, validate_datum
-from dashboard.data.deferral_summary import carrier_ids, read_liveness, session_holders
+from dashboard.data.deferral_summary import (
+    carrier_ids,
+    escalation_ids,
+    escalation_states,
+    read_liveness,
+    session_holders,
+)
+from dashboard.data.escalation_corpus import corpus_queues, escalation_statuses, serve_corpus
 from dashboard.data.prd_attribution import LINEAGE_METADATA_KEYS
 from dashboard.data.tasks import (
     SHAPED_ROW_FIELDS,
@@ -336,6 +344,10 @@ class TaskSnapshot:
             ``referenced_statuses``, not part of the wire shape. Empty when
             the unit read none, which every reader takes as "not read", never
             as "live".
+        hold_escalations: Each deferred until_escalation hold's escalation,
+            by escalation id, read once per unit from the escalation corpus.
+            RAW MATERIAL like ``holder_liveness``, not part of the wire shape.
+            An absent id or ``None`` means the escalation was not read.
     """
 
     census: Datum[TaskCensus]
@@ -346,6 +358,7 @@ class TaskSnapshot:
     referenced_statuses: Mapping[int, str] | None
     failure: SnapshotFailure
     holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({})
+    hold_escalations: Mapping[str, EscalationState | None] = MappingProxyType({})
 
     def to_wire(self) -> dict[str, object]:
         """Render the five contract keys; the raw material stops here."""
@@ -553,6 +566,7 @@ def _assemble(
     now: datetime,
     project_root: str,
     holder_liveness: Mapping[int, Liveness | None] = MappingProxyType({}),
+    hold_escalations: Mapping[str, EscalationState | None] = MappingProxyType({}),
 ) -> TaskSnapshot:
     """Turn a rows ``Datum`` and a count outcome into one stamped, contract-checked unit.
 
@@ -584,6 +598,7 @@ def _assemble(
         ),
         failure=failure,
         holder_liveness=MappingProxyType(dict(holder_liveness)),
+        hold_escalations=MappingProxyType(dict(hold_escalations)),
     )
     # Check the contract HERE, where the producer still has the context to
     # name what it built, rather than letting a break surface as a shaping
@@ -629,14 +644,15 @@ async def _read_unit(
     )
     root = str(project_root)
     rows = _datum(rows_half, now=now, project_root=root, name='rows')
-    referenced_statuses, holder_liveness = await asyncio.gather(
+    referenced_statuses, holder_liveness, hold_escalations = await asyncio.gather(
         _read_referenced(client, config, project_root, rows_half),
         _read_holder_liveness(rows),
+        _read_hold_escalations(config, root, rows, now=now),
     )
     return _assemble(
         rows, counts_half, referenced_statuses=referenced_statuses,
         failure=rows_half.failure, now=now, project_root=root,
-        holder_liveness=holder_liveness,
+        holder_liveness=holder_liveness, hold_escalations=hold_escalations,
     )
 
 
@@ -706,6 +722,26 @@ async def _read_holder_liveness(rows: Datum[list[dict]]) -> Mapping[int, Livenes
     if not holders:
         return {}
     return await asyncio.to_thread(read_liveness, holders)
+
+
+HOLD_ESCALATIONS_WAIT_SECONDS: Final = 2.0
+"""How long a unit waits on the escalation corpus; ``api/prds.py``'s REQUEST_READS_WAIT_SECONDS."""
+
+
+async def _read_hold_escalations(
+    config: DashboardConfig, project_root: str, rows: Datum[list[dict]], *, now: datetime,
+) -> Mapping[str, EscalationState | None]:
+    """Each deferred until_escalation hold's escalation in *project_root*'s queue.
+
+    A unit with no such hold reads no corpus.
+    """
+    ids = escalation_ids(rows.value or [])
+    if not ids:
+        return {}
+    corpus = await serve_corpus(
+        corpus_queues(config), now=now, wait_seconds=HOLD_ESCALATIONS_WAIT_SECONDS,
+    )
+    return escalation_states(ids, escalation_statuses(corpus, project_root, ids))
 
 
 def unmeasured_snapshot(

@@ -399,6 +399,46 @@ def pending_escalation_ids(
     return PendingEscalations(_pending_ids_by(scan, lambda escalation: escalation.task_id))
 
 
+@dataclass(frozen=True, slots=True)
+class StatusLookup:
+    """The statuses of named escalations in one queue, and whether an absent id is truly absent.
+
+    Attributes:
+        found: Each named escalation the walk found, by id, with its status.
+        complete: Every file at that queue's root and archive was read, so an
+            id absent from ``found`` is in neither tier.
+    """
+
+    found: Mapping[str, str]
+    complete: bool
+
+
+def _statuses_by_id(scan: QueueScan, ids: frozenset[str]) -> dict[str, str]:
+    """Each id's status in *scan*: a root record's wins over any archive copy."""
+    found: dict[str, str] = {}
+    for record in sorted(scan.records, key=lambda record: record.location is Location.ROOT):
+        if record.escalation.id in ids:
+            found[record.escalation.id] = record.escalation.status
+    return found
+
+
+def escalation_statuses(
+    corpus_datum: Datum[EscalationCorpus], queue_id: str, ids: Iterable[str],
+) -> StatusLookup | None:
+    """The statuses of *ids* in the queue *queue_id*; None when the corpus or queue was not read."""
+    corpus = corpus_datum.value
+    if corpus is None:
+        return None
+    try:
+        scan = corpus.scan(queue_id)
+    except KeyError:
+        return None
+    return StatusLookup(
+        found=MappingProxyType(_statuses_by_id(scan, frozenset(ids))),
+        complete=scan.reached and not scan.unreadable,
+    )
+
+
 class MissKind(enum.StrEnum):
     """Why no escalation record was served: the record is not there, or the queue was not read."""
 
