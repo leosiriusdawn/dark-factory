@@ -423,7 +423,9 @@ def _text(value: object, where: str) -> str:
 POLL_SECONDS: Final = 0.05
 #: How often a serving collector asks whether the session's process tree is still alive.
 ALIVE_CHECK_SECONDS: Final = 5.0
-#: How long after a unit's end, as the collector first saw it, its tracer may keep its lock.
+#: How long after a unit's end, as the collector first saw it, its tracer may keep its lock while
+#: the unit's trace names a process still running; a tracer with nothing left to trace is waited
+#: for until it lets go.
 FINAL_WAIT_SECONDS: Final = DEFAULT_FINAL_WAIT_SECONDS
 _LOCK_ATTEMPTS: Final = 20
 _LOCK_RETRY_SECONDS: Final = 0.005
@@ -497,6 +499,12 @@ def _stat_after_name(process: Path) -> list[str] | None:
     return text[text.rfind(')') + 2:].split()
 
 
+def tree_running(data: bytes, cwd: PurePosixPath, running: Callable[[int], bool]) -> bool:
+    """Whether some process the trace *data* names, on a line of its own or as a clone's result,
+    and does not show ending is *running*; *cwd* is the directory the traced tree started in."""
+    return any(running(pid) for pid in read_unit_trace(data, cwd).unended)
+
+
 def checkout_from_conf(session_dir: Path, policy_key: str) -> Checkout:
     """The checkout a session's conf for *policy_key* names, as git sees it now."""
     conf = read_client_conf(session_dir / journal.CLIENT_DIR / policy_key)
@@ -560,7 +568,9 @@ class Collector:
 
     def sweep(self) -> Swept:
         """Collects every ended unit whose trace is final, or whose tracer kept its lock
-        FINAL_WAIT_SECONDS past the end; then deletes its trace and its temporary directory."""
+        FINAL_WAIT_SECONDS past the end while its trace names a process still running, then deletes
+        its trace and its temporary directory. A tracer with nothing left to trace is waited for
+        until it lets go."""
         self._read()
         collected = pending = 0
         for unit_dir, ended in self._ended.items():
@@ -644,10 +654,23 @@ class Collector:
             atomic_write_text(self._session_dir / journal.DRAIN_DONE, str(requested))
 
     def _waiting(self, entered: journal.Entered, directory: Path) -> bool:
+        """Whether the unit's tracer still holds its lock and may yet let go of a final trace:
+        within FINAL_WAIT_SECONDS of the end as this collector first saw it, or past that for as
+        long as no process its trace names still runs."""
         first_seen = self._first_seen.setdefault(entered.unit_dir, self._seams.clock())
         tracing = entered.traced and not (directory / journal.UNTRACED_MARK).exists()
-        return (tracing and not lock_released(directory / journal.TRACE_LOCK)
-                and self._seams.clock() - first_seen < FINAL_WAIT_SECONDS)
+        if not tracing or lock_released(directory / journal.TRACE_LOCK):
+            return False
+        return self._seams.clock() - first_seen < FINAL_WAIT_SECONDS or not self._tree_running(entered, directory)
+
+    def _tree_running(self, entered: journal.Entered, directory: Path) -> bool:
+        """Whether some process the unit's trace names still runs; a trace that cannot be read
+        answers yes, so FINAL_WAIT_SECONDS bounds the wait as for a live process."""
+        try:
+            return tree_running((directory / journal.TRACE).read_bytes(), PurePosixPath(entered.cwd),
+                                self._seams.running)
+        except _UNIT_FAULTS:
+            return True
 
     def _collect(self, entered: journal.Entered, ended: journal.Ended) -> CollectedUnit:
         checkout = self._checkouts.get(entered.policy_key)
