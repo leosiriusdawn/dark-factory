@@ -7,6 +7,8 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 from __future__ import annotations
 
 import os
+import shutil
+import sys
 import threading
 import time
 from contextlib import ExitStack
@@ -529,3 +531,30 @@ class TestSessionAlive:
         (tmp_path / 'self').mkdir()
 
         assert not collector.session_alive(4000, proc=tmp_path)
+
+
+class TestThePassesPrograms:
+    def test_a_unit_executing_a_program_an_opened_pass_names_observes_it_by_content_identity(
+        self, scene: _Scene,
+    ) -> None:
+        program = scene.root / 'target' / 'debug' / 'app'
+        program.parent.mkdir(parents=True)
+        shutil.copyfile(os.path.realpath(sys.executable), program)
+        journal.append(scene.session_dir, journal.Opened(NOW, 'debug.json', (str(program),)))
+        trace = ended_trace(f'execve("{program}", ["app"], 0x7ffe /* 3 vars */) = 0')
+        _ended_unit_with(scene, trace)
+
+        collector.Collector(scene.session_dir, _seams(scene)).sweep()
+
+        [unit] = collector.load_collected(scene.session_dir)
+        assert [(item.kind, item.path) for item in unit.observations] == [
+            (docs.ObservationKind.PROGRAM, 'target/debug/app'),
+        ]
+
+
+def _ended_unit_with(scene: _Scene, trace: bytes) -> journal.Entered:
+    entered, _ = write_unit(
+        scene.session_dir, UnitSpec(trace=trace), started_ns=scene.started_ns, cwd=scene.root,
+        unit_temp=scene.unit_temp,
+    )
+    return entered

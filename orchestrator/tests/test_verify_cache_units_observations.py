@@ -8,9 +8,12 @@ written in the test, so no git is needed.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import py_compile
+import shutil
 import stat
+import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -21,7 +24,7 @@ from df_access_classes import Connection, PathAccessKind, TrackedTree
 from df_child_trace import GivenAccess, GivenConnection, GivenSocket
 from df_child_trace_writes import UnitTrace, Write
 
-from orchestrator.verify_cache.units import observations
+from orchestrator.verify_cache.units import content_identity, observations
 from orchestrator.verify_cache.units.documents import (
     NotRecordedReason,
     Observation,
@@ -700,3 +703,103 @@ class TestTheTrace:
 
         assert forward.observations == backward.observations
         assert len(forward.observations) == len(set(forward.observations)) == 4
+
+
+def _a_real_program() -> Path:
+    """An ELF64 program of this host: the interpreter running the tests."""
+    return Path(os.path.realpath(sys.executable))
+
+
+class TestProgram:
+    def test_two_copies_of_one_program_answer_alike_and_another_program_differently(self, tmp_path: Path) -> None:
+        first, second = tmp_path / 'a' / 'app', tmp_path / 'b' / 'app'
+        for copy in (first, second):
+            copy.parent.mkdir()
+            shutil.copyfile(_a_real_program(), copy)
+        other = tmp_path / 'c' / 'app'
+        other.parent.mkdir()
+        shutil.copyfile(os.path.realpath(shutil.which('sh') or '/bin/sh'), other)
+        roots = _roots(tmp_path)
+
+        answer = _answer(K.PROGRAM, first, roots)
+
+        assert answer == _answer(K.PROGRAM, second, roots)
+        assert content_identity.content_identity(first).digest in answer
+        assert _answer(K.PROGRAM, other, roots) != answer
+
+    def test_a_file_that_is_no_elf64_program_answers_an_error_equal_to_no_identity(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh', b'#!/bin/sh\n', 0o755)
+        program = tmp_path / 'app'
+        shutil.copyfile(_a_real_program(), program)
+        roots = _roots(tmp_path)
+
+        answer = _asked(K.PROGRAM, script, roots)
+
+        assert 'error' in answer.answer and answer.changed_at_ns is None
+        assert answer.answer != _answer(K.PROGRAM, program, roots)
+        assert _answer(K.PROGRAM, tmp_path / 'missing', roots) != answer.answer
+
+
+class TestTree:
+    def test_a_tree_answers_every_entry_beneath_it_by_relative_name_and_type_sorted(self, tmp_path: Path) -> None:
+        _file(tmp_path / 'src' / 'lib.rs', b'fn a() {}\n')
+        _file(tmp_path / 'src' / 'b' / 'mod.rs', b'')
+        os.symlink('lib.rs', tmp_path / 'src' / 'link')
+
+        answer = _answer(K.TREE, tmp_path / 'src', _roots(tmp_path))
+
+        assert json.loads(answer) == {'tree': [['b', 'directory'], ['b/mod.rs', 'file'], ['lib.rs', 'file'],
+                                               ['link', 'symlink']]}
+
+    def test_a_file_added_two_levels_down_changes_the_answer_and_content_does_not(self, tmp_path: Path) -> None:
+        lib = _file(tmp_path / 'src' / 'lib.rs', b'fn a() {}\n')
+        (tmp_path / 'src' / 'b' / 'c').mkdir(parents=True)
+        roots = _roots(tmp_path)
+        before = _answer(K.TREE, tmp_path / 'src', roots)
+
+        lib.write_bytes(b'fn b() {}\n')
+        same = _answer(K.TREE, tmp_path / 'src', roots)
+        _file(tmp_path / 'src' / 'b' / 'c' / 'new.rs', b'')
+
+        assert same == before
+        assert _answer(K.TREE, tmp_path / 'src', roots) != before
+
+    def test_a_tree_is_never_followed_through_a_symlink_beneath_it(self, tmp_path: Path) -> None:
+        _file(tmp_path / 'elsewhere' / 'big.rs', b'')
+        (tmp_path / 'src').mkdir()
+        os.symlink(tmp_path / 'elsewhere', tmp_path / 'src' / 'away')
+
+        answer = _answer(K.TREE, tmp_path / 'src', _roots(tmp_path))
+
+        assert json.loads(answer) == {'tree': [['away', 'symlink']]}
+
+
+class TestAskedAgain:
+    def test_a_stored_path_is_asked_where_it_lies(self, tmp_path: Path) -> None:
+        roots = _roots(tmp_path / 'w')
+
+        assert roots.asked('.') == str(tmp_path / 'w')
+        assert roots.asked('sub/a.txt') == str(tmp_path / 'w' / 'sub' / 'a.txt')
+        assert roots.asked('/usr/bin/sh') == '/usr/bin/sh'
+        for path in (str(tmp_path / 'w'), str(tmp_path / 'w' / 'sub' / 'a.txt'), '/usr/bin/sh'):
+            assert roots.asked(roots.stored(path)) == path
+
+
+class TestObservedPrograms:
+    def test_a_read_or_execution_of_a_named_program_is_its_content_identity(self, scene: _Scene) -> None:
+        program = scene.root / 'target' / 'debug' / 'app'
+        program.parent.mkdir()
+        shutil.copyfile(_a_real_program(), program)
+        named = frozenset({PurePosixPath(program)})
+
+        observed = _observe(scene, _trace(_read(program), _read(scene.host / 'tool')), programs=named)
+
+        assert _stored(observed) == [(K.FILE, str(scene.host / 'tool')), (K.PROGRAM, 'target/debug/app')]
+        [stored] = [item for item in observed.observations if item.kind is K.PROGRAM]
+        assert stored.answer == _answer(K.PROGRAM, program, _roots(scene.root))
+
+    def test_an_executed_file_no_pass_names_stays_a_file(self, scene: _Scene) -> None:
+        observed = _observe(scene, _trace(_read(scene.root / 'target' / 'out.bin')),
+                            programs=frozenset({PurePosixPath(scene.root / 'target' / 'other')}))
+
+        assert _stored(observed) == [(K.FILE, 'target/out.bin')]
