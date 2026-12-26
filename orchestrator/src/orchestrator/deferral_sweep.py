@@ -41,7 +41,7 @@ from orchestrator.deferral_notices import (
     SWEEP_AGENT_ID,
     HeldTask,
     HolderNotice,
-    file_flip_stuck_alarm,
+    ensure_flip_stuck_alarm,
     file_holder_notice,
     holder_sentinel,
     notice_exists,
@@ -171,16 +171,26 @@ class SweepContext:
     filing_claimant_run_id: str | None
 
 
+@dataclass(frozen=True)
+class FlipStreak:
+    """One task's consecutive failed releases of the record stamped *stamped_at*.
+
+    alarmed is True once the task's stuck-flip alarm is on file; only then does
+    the sweep stop retrying it.
+    """
+
+    stamped_at: str
+    failures: int
+    alarmed: bool = False
+
+
 @dataclass
 class SweepMemory:
-    """What the sweep remembers between passes, owned by its one registration.
-
-    streaks maps a task id to (the stamped_at it failed on, consecutive failures).
-    """
+    """What the sweep remembers between passes, owned by its one registration."""
 
     dead_since: dict[ProcessIdentity, datetime] = field(default_factory=dict)
     notified: set[str] = field(default_factory=set)
-    streaks: dict[str, tuple[str, int]] = field(default_factory=dict)
+    streaks: dict[str, FlipStreak] = field(default_factory=dict)
     last_surfaced: frozenset[str] = frozenset()
 
 
@@ -331,7 +341,6 @@ class _SweepPass:
 
     def plan(self, row: _Row) -> Decision | None:
         """The row's decision, or None when a live claimant holds it."""
-        self.tally.evaluated += 1
         if has_live_claimant(row.task, self.now, self.ctx.claimant_ttl):
             return None
         holder = row.holder
@@ -420,31 +429,30 @@ class _SweepPass:
                 self.memory.streaks.pop(row.task_id, None)
 
     def _stuck(self, row: _Row) -> bool:
-        """Whether the row's flips tripped the failure streak on the record it still carries."""
+        """Whether the row's stuck-flip alarm is on file for the record it still carries."""
         streak = self.memory.streaks.get(row.task_id)
         if streak is None:
             return False
-        stamped_at, failures = streak
-        if stamped_at != row.stamped_at:
+        if streak.stamped_at != row.stamped_at:
             del self.memory.streaks[row.task_id]
             return False
-        return failures >= self.ctx.flip_failure_streak
+        return streak.alarmed
 
     async def _count_failure(self, row: _Row, error: str) -> None:
+        """Count a failed release; from the streak's threshold on, retry the alarm until it is on file."""
         self.tally.failed += 1
-        _, failures = self.memory.streaks.get(row.task_id, (row.stamped_at, 0))
-        failures += 1
-        self.memory.streaks[row.task_id] = (row.stamped_at, failures)
-        if failures == self.ctx.flip_failure_streak:
-            await asyncio.to_thread(
-                file_flip_stuck_alarm,
-                self.ctx.queue,
-                task_id=row.task_id,
-                failures=failures,
-                last_error=error,
-                event_store=self.ctx.events,
-                filing_claimant_run_id=self.ctx.filing_claimant_run_id,
-            )
+        streak = self.memory.streaks.get(row.task_id)
+        failures = 1 if streak is None else streak.failures + 1
+        alarmed = failures >= self.ctx.flip_failure_streak and await asyncio.to_thread(
+            ensure_flip_stuck_alarm,
+            self.ctx.queue,
+            task_id=row.task_id,
+            failures=failures,
+            last_error=error,
+            event_store=self.ctx.events,
+            filing_claimant_run_id=self.ctx.filing_claimant_run_id,
+        )
+        self.memory.streaks[row.task_id] = FlipStreak(row.stamped_at, failures, alarmed)
 
     async def _write_pending(self, row: _Row) -> _FlipResult:
         stamped_at = row.stamped_at
@@ -506,8 +514,8 @@ def _emit_pass_event(ctx: SweepContext, report: PassReport) -> None:
     })
 
 
-def _surfaced_changed(memory: SweepMemory, report: PassReport) -> bool:
-    """Record this pass's surfaced ids; True when they differ from the last pass's."""
+def _remember_surfaced(memory: SweepMemory, report: PassReport) -> bool:
+    """Replace the remembered surfaced ids with this pass's, warning of new ones; True when they changed."""
     surfaced = frozenset(report.surfaced)
     newly: dict[SurfaceReason, list[str]] = {}
     for task_id, reason in report.surfaced.items():
@@ -546,13 +554,15 @@ async def run_deferral_sweep_pass(
     _forget_absent_streaks(memory, rows)
     sweep = _SweepPass(
         memory, ctx, now, _merge_custody(ctx), liveness, paused=ctx.tasks.is_paused,
+        tally=_Tally(evaluated=len(rows)),
     )
     planned = [(row, sweep.plan(row)) for row in rows]
     await sweep.notify_holders(planned)
     for row, decision in planned:
         await sweep.act(row, decision)
     report = sweep.tally.report()
+    surfaced_changed = _remember_surfaced(memory, report)
     active = report.flipped or report.would_flip or report.notified or report.failed
-    if _surfaced_changed(memory, report) or active:
+    if surfaced_changed or active:
         _emit_pass_event(ctx, report)
     return report

@@ -5,6 +5,7 @@ Contract: plans/deferral-flip-condition-prd.md decision 7, "Notices" and "Storm 
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
+
+logger = logging.getLogger(__name__)
 
 SWEEP_AGENT_ID: Final = 'orchestrator-deferral-sweep'
 NOTICE_ID_KEY: Final = 'deferral-holder'
@@ -109,7 +112,7 @@ def notice_exists(queue: EscalationQueue, sentinel: str) -> bool:
     return bool(queue.get_by_task(sentinel, agent_role=SWEEP_AGENT_ID))
 
 
-def file_flip_stuck_alarm(
+def ensure_flip_stuck_alarm(
     queue: EscalationQueue | None,
     *,
     task_id: str,
@@ -117,11 +120,17 @@ def file_flip_stuck_alarm(
     last_error: str,
     event_store: EventStore | None,
     filing_claimant_run_id: str | None,
-) -> Escalation | None:
-    """File the born-at-L2 for a task whose release has failed *failures* passes in a row.
+) -> bool:
+    """Put the born-at-L2 for a task whose release has failed *failures* passes in a row on file.
 
-    Fail-soft, and one pending alarm per task: born_at_l2.py::file_deduped_born_at_l2.
+    True when that alarm is pending once the call returns: filed now, or already
+    pending, since there is one pending alarm per task
+    (born_at_l2.py::file_deduped_born_at_l2). False when there is no queue or the
+    queue failed; that is logged, never raised.
     """
+    if queue is None:
+        logger.warning('deferral sweep: no escalation queue for the stuck flip of task %s', task_id)
+        return False
     alarm = BornAtL2Alarm(
         root_cause=f'deferral-flip-stuck:{task_id}',
         task_id=f'deferral-flip:{task_id}',
@@ -130,7 +139,7 @@ def file_flip_stuck_alarm(
         suggested_action='find why the write to pending is refused, then release or re-stamp',
         created_reason='deferral-flip-stuck',
     )
-    return file_deduped_born_at_l2(
+    filed = file_deduped_born_at_l2(
         queue,
         alarm,
         summary=(
@@ -146,3 +155,13 @@ def file_flip_stuck_alarm(
         event_store=event_store,
         filing_claimant_run_id=filing_claimant_run_id,
     )
+    if filed is not None:
+        return True
+    try:
+        return queue.find_pending_l2_by_root_cause(alarm.root_cause) is not None
+    except Exception:
+        logger.warning(
+            'deferral sweep: whether task %s has a stuck-flip alarm is unreadable', task_id,
+            exc_info=True,
+        )
+        return False

@@ -3223,8 +3223,10 @@ grace.
 **A release that keeps failing.** When the write to `pending` fails on
 `deferral_flip_failure_streak` passes in a row against the same record, the
 sweep files one born-at-L2 `urgent` record, category `deferral_flip_stuck`,
-task id `deferral-flip:<task id>`. It then stops retrying that task until the
-task's deferral record changes.
+task id `deferral-flip:<task id>`. Once that record is on file, it stops
+retrying that task until the task's deferral record changes. Until then (no
+escalation queue, or a filing that failed) it keeps retrying both the release
+and the filing on every pass.
 
 **Keys** (restart-only: read once when the service registers, so a
 `reload_config` edit takes effect only after a restart):

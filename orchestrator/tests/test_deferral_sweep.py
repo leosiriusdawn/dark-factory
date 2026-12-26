@@ -382,7 +382,7 @@ class PreDeferralServer(RecordingTasks):
 
 def _streak_of(memory: SweepMemory, task_id: str) -> int:
     streak = memory.streaks.get(task_id)
-    return 0 if streak is None else streak[1]
+    return 0 if streak is None else streak.failures
 
 
 @pytest.mark.asyncio
@@ -417,11 +417,12 @@ class TestExpiry:
     async def test_a_restamp_racing_the_flip_wins_and_is_a_benign_skip(self, rig: SweepRig):
         task_id, record = await rig.until_condition('races', expires_in=timedelta(hours=1))
         restamp = until_condition_request(datetime.now(UTC) + timedelta(days=2), 'a new condition')
-        rig.tasks = RestampingAfterRead(rig, task_id, restamp)
+        rig.tasks = racing = RestampingAfterRead(rig, task_id, restamp)
         rig.pass_expiry(record)
 
         report = await rig.sweep()
 
+        assert [write['expected_stamped_at'] for write in racing.writes] == [record['stamped_at']]
         task = await rig.task(task_id)
         assert task['status'] == 'deferred'
         assert task['metadata']['deferral']['condition'] == 'a new condition'
@@ -811,6 +812,33 @@ class TestStormAndEvents:
 
         assert refusing.writes_for(task_id) == streak + 1
         assert report.failed == 1
+        assert len(rig.queue.get_pending()) == 1
+
+    async def test_an_alarm_not_on_file_keeps_the_release_and_the_alarm_retried(
+        self, rig: SweepRig,
+    ):
+        task_id, record = await rig.until_condition('refused', expires_in=timedelta(hours=1))
+        rig.tasks = refusing = RefusingOneFlip(rig.scheduler, task_id)
+        rig.pass_expiry(record)
+        streak = rig.scheduler.config.deferral_flip_failure_streak
+        rig.with_queue = False
+
+        for _ in range(streak + 1):
+            report = await rig.sweep()
+            assert report.failed == 1
+        assert refusing.writes_for(task_id) == streak + 1
+
+        rig.with_queue = True
+        report = await rig.sweep()
+
+        [alarm] = rig.queue.get_pending()
+        assert alarm.category == 'deferral_flip_stuck'
+        assert refusing.writes_for(task_id) == streak + 2
+
+        report = await rig.sweep()
+
+        assert (report.evaluated, report.failed) == (1, 0)
+        assert refusing.writes_for(task_id) == streak + 2
         assert len(rig.queue.get_pending()) == 1
 
     async def test_the_pass_event_fires_only_when_something_changed(self, rig: SweepRig):
