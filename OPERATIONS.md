@@ -8702,8 +8702,9 @@ non-zero and naming the earliest resume time, until the demotion is that old.
 the reverse-import index when main moves, attempting at most once per
 `index_refresh_secs`; a failed attempt also waits that long, so a build that
 keeps failing logs one WARNING per interval. To build one now, run
-`uv run --project orchestrator orchestrator task-selector index --project-root <root> --commit main`.
-It runs niced. Its output names the stored file and the counts, and the newest
+`nice -n 10 uv run --project orchestrator orchestrator task-selector index --project-root <root> --commit main`.
+The `nice` prefix makes a hand build yield to verifies and agents, as the
+service's build does. Its output names the stored file and the counts, and the newest
 three indexes are kept. Without a readable index no would-be leg narrows: each
 records `graph_unavailable`, or an earlier reason, in `full_reasons`.
 
