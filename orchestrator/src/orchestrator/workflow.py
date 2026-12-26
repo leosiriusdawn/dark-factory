@@ -63,6 +63,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
+from shared.declared_files import declared_files, declared_paths
 from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
@@ -201,7 +202,6 @@ from orchestrator.config import (
 )
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
-from orchestrator.declared_files import declared_files
 from orchestrator.declared_scope_outcome import declared_scope_outcome
 from orchestrator.defect_record_writes import send_defect_events
 from orchestrator.defect_records import awaits_a_ruling
@@ -1173,7 +1173,7 @@ def _normalize_cause_hint(hint: str | None) -> str:
 
 
 def _scope_basis(
-    declared: list[str] | None, landed: list[str],
+    declared: Sequence[str] | None, landed: list[str],
 ) -> dict[str, list[str]] | None:
     """One ``landed_scope_diff`` basis: a declaration and its coverage of *landed*.
 
@@ -2899,7 +2899,7 @@ class TaskWorkflow:
         union_modules: list[str] = list(self.modules)
         seen_modules: set[str] = set(union_modules)
         for member in members:
-            member_files: list[str] = ((member.get('metadata') or {}).get('files')) or []
+            member_files = declared_files(member.get('metadata'))
             for f in member_files:
                 if f not in seen_files:
                     seen_files.add(f)
@@ -3149,7 +3149,7 @@ class TaskWorkflow:
         Returns the persisted list, or None (logged at WARNING with the
         failure's reason) when the write did not land.
         """
-        chosen = (merged.get('files') or []) if files is None else files
+        chosen = declared_files(merged) if files is None else files
         sanitized = strip_directory_locks(chosen)
         try:
             await self.scheduler.update_task(
@@ -3165,7 +3165,7 @@ class TaskWorkflow:
         return sanitized
 
     def _stamp_landed_scope(
-        self, landed: list[str], *, recorded: list[str] | None,
+        self, landed: list[str], *, recorded: Sequence[str] | None,
     ) -> None:
         """Emit ``landed_scope_diff``: *landed* against plan.files and *recorded*.
 
@@ -3177,7 +3177,7 @@ class TaskWorkflow:
         if self.event_store is None:
             return
         plan_declared = (
-            declared_files(self.plan)
+            declared_paths(self.plan['files'])
             if isinstance(self.plan.get('files'), list) else None
         )
         self.event_store.emit(
@@ -3192,7 +3192,7 @@ class TaskWorkflow:
         )
 
     async def _stamp_declared_scope_outcome(
-        self, landed: list[str], metadata: Mapping[str, Any], recorded: list[str] | None,
+        self, landed: list[str], metadata: Mapping[str, Any], recorded: Sequence[str] | None,
     ) -> None:
         """Emit ``declared_scope_outcome``: *metadata*'s declared scope against *landed*."""
         if self.event_store is None or self._merge_sha is None:
@@ -6074,7 +6074,7 @@ class TaskWorkflow:
         """
         lock_depth = self.config.lock_depth
         plan_modules = derive_modules(plan_files, lock_depth, task_id=self.task_id)
-        recorded = (self.task.get('metadata') or {}).get('files') or []
+        recorded = list(declared_files(self.task.get('metadata')))
         recorded_modules = derive_modules(recorded, lock_depth, task_id=self.task_id)
         if set(recorded_modules) == set(plan_modules):
             return
@@ -8128,7 +8128,7 @@ class TaskWorkflow:
                 'reason': selection.reason.value,
                 'trial_arm': selection.trial_arm.value if selection.trial_arm is not None else None,
                 'declared_execution_path': declared_execution_path(metadata),
-                'declared_files': list(metadata.get('files') or []),
+                'declared_files': list(declared_files(metadata)),
             },
         )
 
@@ -8280,9 +8280,7 @@ class TaskWorkflow:
                     'reason': f'architect_skipped_{path.value}',
                     'classifier_signals': {
                         'title': str(self.task.get('title') or ''),
-                        'files': list(
-                            (self.task.get('metadata') or {}).get('files') or []
-                        ),
+                        'files': list(declared_files(self.task.get('metadata'))),
                         'priority': str(self.task.get('priority') or ''),
                     },
                     'plan_files': plan_files,
@@ -10088,7 +10086,7 @@ class TaskWorkflow:
             return DependencySkip(dep_id, DependencySkipReason.no_landing_sha, status)
         metadata = dependency.get('metadata') or {}
         return DependencyLanding(
-            dep_id, landing, tuple(declared_files(metadata)), declared_checks(metadata).checks,
+            dep_id, landing, declared_files(metadata), declared_checks(metadata).checks,
         )
 
     async def _hold_unattributed_already_done(
@@ -17627,7 +17625,7 @@ class TaskWorkflow:
             write_set = compute_write_set(
                 cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
                 declared_files=(
-                    (self._task_files or task_metadata.get('files')) if role.edits_files
+                    (self._task_files or list(declared_files(task_metadata))) if role.edits_files
                     else None
                 ),
                 backend=parse_backend(backend_val),
@@ -20159,7 +20157,7 @@ class TaskWorkflow:
                 return
             metadata = fresh_task.get('metadata') or {}
         plan_files = strip_directory_locks(self.plan.get('files', []))
-        metadata_files = list(metadata.get('files') or [])
+        metadata_files = list(declared_files(metadata))
         plan_modules = set(files_to_modules(plan_files, self.config.lock_depth))
         metadata_modules = set(
             files_to_modules(metadata_files, self.config.lock_depth)
