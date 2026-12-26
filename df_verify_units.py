@@ -1,13 +1,14 @@
-"""The test-unit cache's entry: the calls of plans/verify-result-cache-prd-a8-recorded-runs.md A8.4
-that leaf B delivers, each handed over to the module under orchestrator/verify_cache/units/ that
-owns it.
+"""The test-unit cache's entry: the calls of plans/verify-result-cache-prd-a8-recorded-runs.md A8.4,
+each handed over to the module under orchestrator/verify_cache/units/ that owns it.
 
 $DF_VERIFY_UNITS is the compiled client df_verify_units_client.c, which ``--build DIR`` makes. The
 client runs ``run`` itself, so no interpreter starts for each test, and it execs every other call to
 this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
-session's detached collector (units/collector.py). ``open`` decides every unit of a built pass and
-prints the build answer (units/open_pass.py); a document it cannot read exits 1, and the caller then
-builds and runs everything. ``decide`` decides one unit of a class decided at run and writes its
+session's detached collector (units/collector.py). ``begin`` answers, before a pass's build,
+which of its programs to build (units/begin.py), and with ``--show`` why for each; a late collector
+exits 1 as an unreadable document does. ``open`` decides every unit of a built pass and prints the
+build answer (units/open_pass.py); a document it cannot read exits 1, and the caller then builds and
+runs everything. ``decide`` decides one unit of a class decided at run and writes its
 decision (units/decide.py::decide_at_run); the client calls it once before such a unit's first
 attempt, and runs the unit when it fails. ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture; new_session is that call for a caller in Python.
@@ -41,6 +42,7 @@ from typing import Final, NoReturn
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
 from orchestrator.verify_cache.units import (
+    begin,
     client_setup,
     collector,
     decide,
@@ -51,6 +53,7 @@ from orchestrator.verify_cache.units import (
 from orchestrator.verify_cache.units import session as session_report
 from orchestrator.verify_cache.units.documents import (
     SESSION_VARIABLE_PREFIX,
+    BuildAnswer,
     ClassState,
     DivergenceKind,
     DocumentError,
@@ -182,14 +185,14 @@ def main(argv: Sequence[str], *, seams: Seams = REAL_SEAMS) -> int:
     if arguments.build is not None:
         return _build(arguments.build)
     calls: dict[str, Callable[[argparse.Namespace, Seams], int]] = {
-        'session': _session, 'prepare': _prepare, 'collect': _collect, 'open': _open, 'decide': _decide,
-        'close': _close,
+        'session': _session, 'prepare': _prepare, 'collect': _collect, 'begin': _begin, 'open': _open,
+        'decide': _decide, 'close': _close,
     }
     return calls[arguments.call](arguments, seams)
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='df_verify_units.py', description='The test-unit cache (A8 leaf B).')
+    parser = argparse.ArgumentParser(prog='df_verify_units.py', description='The test-unit cache (A8.4 The calls).')
     parser.add_argument('--build', type=Path, metavar='DIR', help='compile the client and shim into DIR and print the client')
     calls = parser.add_subparsers(dest='call')
     session = calls.add_parser('session', help='prepare a session on a private store and print its exports')
@@ -204,11 +207,10 @@ def _parser() -> argparse.ArgumentParser:
     prepare.add_argument('--shim', type=Path, required=True, metavar='FILE')
     collect = calls.add_parser('collect', help="serve as the session's collector (prepare starts it)")
     collect.add_argument('--session', type=Path, required=True, metavar='DIR')
-    opened = calls.add_parser('open', help="decide every unit of a built pass and print the build answer")
-    opened.add_argument('--programs', type=Path, required=True, metavar='FILE')
-    opened.add_argument('--policy', type=Path, required=True, metavar='FILE')
-    opened.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
-    opened.add_argument('--shim', type=Path, metavar='FILE', help=f'default: the shim built beside ${CLIENT_VARIABLE}')
+    begun = calls.add_parser('begin', help="answer which programs a pass has to build, before its build")
+    _pass_arguments(begun)
+    begun.add_argument('--show', action='store_true', help='also print, on stderr, why each program is built')
+    _pass_arguments(calls.add_parser('open', help="decide every unit of a built pass and print the build answer"))
     decided = calls.add_parser('decide', help='decide one unit of a class decided at run (the client calls this)')
     decided.add_argument('--session', type=Path, required=True, metavar='DIR')
     decided.add_argument('--class', dest='unit_class', required=True,
@@ -219,6 +221,14 @@ def _parser() -> argparse.ArgumentParser:
     close.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
     close.add_argument('--show', action='store_true', help='also print every observation, write and live item')
     return parser
+
+
+def _pass_arguments(call: argparse.ArgumentParser) -> None:
+    """The arguments of a call made once per pass, begin's and open's."""
+    call.add_argument('--programs', type=Path, required=True, metavar='FILE')
+    call.add_argument('--policy', type=Path, required=True, metavar='FILE')
+    call.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
+    call.add_argument('--shim', type=Path, metavar='FILE', help=f'default: the shim built beside ${CLIENT_VARIABLE}')
 
 
 def _build(directory: Path) -> int:
@@ -309,18 +319,72 @@ def _collect(arguments: argparse.Namespace, seams: Seams) -> int:
     return 0
 
 
-def _open(arguments: argparse.Namespace, seams: Seams) -> int:
+def _begin(arguments: argparse.Namespace, seams: Seams) -> int:
+    located = _pass_session(arguments)
+    if located is None:
+        return 2
+    session_dir, shim = located
+
+    def prepare(session: Path, policy: Path) -> Path:
+        return client_setup.prepare(
+            session, policy, shim=shim, probe=seams.probe, spawn_collector=seams.spawn_collector, host=seams.host(),
+            clock=seams.clock, top_level=seams.top_level,
+        )
+
+    try:
+        begun = begin.begin_pass(
+            session_dir, arguments.programs, arguments.policy, begin.Seams(prepare, seams.collector), environ=os.environ,
+        )
+    except (client_setup.PolicyRefused, DocumentError, OSError, subprocess.CalledProcessError) as exc:
+        print(f'begin {arguments.programs}: {exc}', file=sys.stderr)
+        return 1
+    if isinstance(begun, collector.Late):
+        print(f'begin: the collector was late: {begun.reason}', file=sys.stderr)
+        return 1
+    if arguments.show:
+        for verdict in begun.verdicts:
+            print(_verdict_line(verdict, begun.answer), file=sys.stderr)
+    print(dump_build_answer(begun.answer))
+    return 0
+
+
+def _verdict_line(verdict: begin.Verdict, answer: BuildAnswer) -> str:
+    if isinstance(verdict, begin.LeftOut):
+        how = 'left out' if verdict.program not in answer.build else 'would be left out'
+        return f'begin: {verdict.program} {how}, {len(verdict.units)} tests'
+    line = f'begin: {verdict.program} built: {verdict.reason.value}'
+    if verdict.unit is not None:
+        line += f' {verdict.unit}'
+    if verdict.unit_reason is not None:
+        line += f' {verdict.unit_reason.value}'
+    if verdict.differed:
+        line += ', the launch differs in ' + ' '.join(verdict.differed)
+    return line
+
+
+def _pass_session(arguments: argparse.Namespace) -> tuple[Path, Path] | None:
+    """The session directory and shim a call made once per pass names; None, said on stderr, when
+    it names either nowhere."""
     named = arguments.session or os.environ.get(SESSION_VARIABLE)
     shim = arguments.shim or _shim_beside_client()
     if not named or shim is None:
-        print(f'open needs --session or ${SESSION_VARIABLE}, and --shim or a built ${CLIENT_VARIABLE}', file=sys.stderr)
+        print(f'{arguments.call} needs --session or ${SESSION_VARIABLE}, and --shim or a built ${CLIENT_VARIABLE}',
+              file=sys.stderr)
+        return None
+    return Path(named), shim
+
+
+def _open(arguments: argparse.Namespace, seams: Seams) -> int:
+    located = _pass_session(arguments)
+    if located is None:
         return 2
+    session_dir, shim = located
     open_seams = open_pass.Seams(
         shim=shim, probe=seams.probe, spawn_collector=seams.spawn_collector, host=seams.host(), clock=seams.clock,
         top_level=seams.top_level,
     )
     try:
-        answer = open_pass.open_pass(Path(named), arguments.programs, arguments.policy, open_seams)
+        answer = open_pass.open_pass(session_dir, arguments.programs, arguments.policy, open_seams)
     except (client_setup.PolicyRefused, DocumentError, OSError) as exc:
         print(f'open {arguments.programs}: {exc}', file=sys.stderr)
         return 1

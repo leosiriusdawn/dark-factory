@@ -477,6 +477,7 @@ def _call(scene: _Scene, *extra: str, seams: df_verify_units.Seams | None = None
 
 class TestBeginCall:
     def test_it_prints_the_build_answer(self, scene: _Scene, capsys: pytest.CaptureFixture[str]) -> None:
+        scene.environ = dict(os.environ)
         scene.holding(classes=_RUST_ON)
 
         code = _call(scene)
