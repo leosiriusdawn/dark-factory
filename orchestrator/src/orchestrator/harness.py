@@ -59,6 +59,7 @@ from shared.cli_invoke import (
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.declared_checks import SUBSTRATE, check_role
+from shared.declared_files import declared_files
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.fleet_coordination import (
@@ -12381,7 +12382,7 @@ class Harness:
             'routing': {
                 'routing_tier': RoutingState.from_metadata(task_metadata).routing_tier + 1,
             },
-            'files': strip_directory_locks(task_metadata.get('files') or []),
+            'files': strip_directory_locks(declared_files(task_metadata)),
         }
 
         submit_text = redo_submit_text(
