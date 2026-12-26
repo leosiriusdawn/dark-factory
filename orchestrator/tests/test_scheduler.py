@@ -12663,6 +12663,8 @@ class TestExternalDepEscalationSurvivesTransientAbsence:
         assert call.kwargs['category'] == 'infra_issue'
 
 
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
 class TestSetTaskStatusDeferral:
     """A deferral refusal maps to DeferralRejection; the sweep's arguments reach the wire; success returns the payload.
 
@@ -12764,7 +12766,12 @@ class TestSetTaskStatusDeferral:
         with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
             scheduler = self._scheduler(tmp_path, server)
             try:
-                await scheduler.set_task_status('42', TaskStatus.PENDING, **self._SWEEP_ARGUMENTS)
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
             finally:
                 await scheduler.aclose()
             [sent] = server.tool_call_arguments('set_task_status')
@@ -12778,7 +12785,12 @@ class TestSetTaskStatusDeferral:
         with StubMcpServer(stateful=False, tools=lambda name, arguments: next(replies)) as server:
             scheduler = self._scheduler(tmp_path, server)
             try:
-                await scheduler.set_task_status('42', TaskStatus.PENDING, **self._SWEEP_ARGUMENTS)
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
             finally:
                 await scheduler.aclose()
             attempts = server.tool_call_arguments('set_task_status')
