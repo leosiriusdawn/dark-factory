@@ -392,6 +392,27 @@ class TestProcesses:
         assert (PathAccess(P('/etc/hostname'), READ, True), '/bin/cat') in parsed.accesses
         assert parsed.unparsed == ()
 
+    @pytest.mark.parametrize(('trace', 'cloned'), [
+        (SHELL_RUN, {204641, 204663, 204727, 204750, 204755, 204789, 204794}),
+        (PYTHON_FORK, {543877}),
+        (THREAD_EXEC, {236993}),
+    ], ids=['vfork-and-clone', 'fork', 'clone3'])
+    def test_cloned_names_each_pid_a_successful_clone_returned(self, trace: bytes, cloned: set[int]) -> None:
+        assert read_given(trace, REPO).cloned == frozenset(cloned)
+
+    def test_a_failed_clone_returns_no_pid(self) -> None:
+        failed = (
+            b'7 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, '
+            b'child_tidptr=0x7ee60f314a10) = -1 EAGAIN (Resource temporarily unavailable)\n'
+            b'7 exit_group(1)                        = ?\n'
+            b'7 +++ exited with 1 +++\n'
+        )
+
+        given = read_given(failed, REPO)
+
+        assert given.cloned == frozenset()
+        assert given.unparsed == ()
+
 
 class TestUnreadable:
     def test_a_truncated_string_is_kept_unparsed_and_never_guessed(self) -> None:
