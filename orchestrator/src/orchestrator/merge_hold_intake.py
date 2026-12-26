@@ -22,15 +22,15 @@ hold once that outcome is routed.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from shared.branch_names import QueuedBranch
+from shared.declared_files import declared_files
 from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.task_submit import looks_like_task_id
 
-from orchestrator.declared_files import declared_files
 from orchestrator.merge_lane import HeldElsewhere, MergeHold, MergeRequest
 from orchestrator.recovered_merge_owner import ScheduleCoro
 
@@ -76,12 +76,6 @@ class RequestOwner(Protocol):
     """Owns the outcome of a request no workflow awaits; ``recovered_merge_owner.py::RecoveredMergeOwner`` is one."""
 
     def adopt(self, requests: Iterable[MergeRequest], *, schedule: ScheduleCoro) -> None: ...
-
-
-def _task_declared_files(task: Mapping[str, Any]) -> list[str]:
-    """*task*'s declared ``metadata.files``; empty when its metadata is not a mapping."""
-    metadata = task.get('metadata')
-    return declared_files(metadata) if isinstance(metadata, Mapping) else []
 
 
 @dataclass(frozen=True)
@@ -191,13 +185,13 @@ class MergeHoldIntake:
             logger.info('Merge of %s: task %s does not exist, no file hold', branch.full_name, tid)
             return None
         if isinstance(read, TaskFound):
-            declared = _task_declared_files(read.task)
+            declared = declared_files(read.task.get('metadata'))
         else:
             logger.warning(
                 'Merge of %s: task %s could not be read (%s); holding its changed files only',
                 branch.full_name, tid, read.reason,
             )
-            declared = []
+            declared = ()
         if not self.holds.may_take_for_merge(tid):
             return None
         changed, error = await self.branch_files.get_branch_changed_files(branch.full_name)
