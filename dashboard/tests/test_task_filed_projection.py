@@ -85,16 +85,28 @@ def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
 
 
 class TestTheTasksRouteServesFilingTime:
-    @pytest.mark.large
     def test_the_tasks_rows_carry_the_served_pair(self, client, tmp_path):
+        """The pairs off the row default are served verbatim on the compact wire."""
+        with _served(client, _substrate(), tmp_path):
+            body = _get(client)
+
+        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
+        assert rows['state'] == 'fresh', rows['reason']
+        by_uid = _rows_by_uid(rows['value'])
+        for task_id in (PENDING, UNBACKFILLED):
+            row = by_uid[task_uid(ROOT, task_id)]
+            assert (row['created_at'], row['created_at_source']) == SERVED_PAIRS[task_id]
+
+    @pytest.mark.large
+    def test_a_tasks_row_at_the_default_source_lands_with_its_pair(self, client, tmp_path):
+        """A ``stamped`` source is the row default, so only the expanded row the client holds carries it."""
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
         rows = _held_rows(body)
         assert rows['state'] == 'fresh', rows['reason']
         served = _pairs_by_uid(rows['value'])
-        for task_id in (IN_PROGRESS, PENDING, UNBACKFILLED):
-            assert served[task_uid(ROOT, task_id)] == SERVED_PAIRS[task_id]
+        assert served[task_uid(ROOT, IN_PROGRESS)] == SERVED_PAIRS[IN_PROGRESS]
 
     def test_the_terminal_window_carries_the_served_pair(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
@@ -104,12 +116,11 @@ class TestTheTasksRouteServesFilingTime:
         assert window['value'], window['reason']
         assert _pairs_by_uid(window['value'])[task_uid(ROOT, DONE)] == SERVED_PAIRS[DONE]
 
-    @pytest.mark.large
     def test_a_tasks_row_without_the_pair_serves_none_with_the_keys_present(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
-        rows = _held_rows(body)
+        rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
         assert rows['state'] == 'fresh', rows['reason']
         _assert_pair_absent_as_none(_rows_by_uid(rows['value'])[task_uid(ROOT, UNFILED_ACTIVE)])
 
