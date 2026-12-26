@@ -120,6 +120,13 @@ def decide(
     return Decided(test_unit, unit_class, decision, DecisionReason.HELD, held)
 
 
+def faulted(unit_class: TestUnitClass, test_unit: str, session: Session) -> Decided:
+    """The decision of a unit whose recordings or code could not be read: it runs, for the first
+    reason that runs it whatever its recordings, or else as a fault."""
+    reason = _ran_because(unit_class, test_unit, session) or DecisionReason.FAULT
+    return Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
+
+
 def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) -> DecisionReason | None:
     """Why the session runs *test_unit* whatever its recordings, if it does."""
     if session.retry:
@@ -193,8 +200,7 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     try:
         recordings = load_recordings(Path(session.recordings).read_bytes())
     except (OSError, DocumentError):
-        reason = _ran_because(unit_class, test_unit, session) or DecisionReason.FAULT
-        decided = Decided(test_unit, unit_class, TestUnitDecision.RUN, reason, None)
+        decided = faulted(unit_class, test_unit, session)
     else:
         ask = real_ask(checkout, Asker(object_format=checkout.object_format))
         decided = decide(unit_class, test_unit, session, recordings.runs_of(test_unit), lambda run: holds(run, (), ask))
