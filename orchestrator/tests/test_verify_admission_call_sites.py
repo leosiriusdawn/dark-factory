@@ -15,7 +15,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
@@ -26,12 +26,10 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from shared.cli_invoke import AllAccountsCappedException
 
-from orchestrator import verify as verify_module
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.harness import Harness
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
@@ -148,14 +146,6 @@ class _StopMergePhase(Exception):
     """Raised by the merge-phase re-verify spy to unwind before the merge submit."""
 
 
-def _sweep_harness(tmp_path: Path, event_store: _RecordingEventStore) -> Harness:
-    harness = Harness(OrchestratorConfig(project_root=tmp_path))
-    harness.git_ops = MagicMock()
-    harness.git_ops.get_main_sha = AsyncMock(return_value='b' * 40)
-    harness.event_store = cast(EventStore, event_store)
-    return harness
-
-
 @pytest.mark.asyncio
 async def test_review_checkpoint_verifies_as_background_on_its_event_store(monkeypatch):
     store = _RecordingEventStore()
@@ -245,18 +235,3 @@ async def test_default_merge_phase_records_no_admission_plan(tmp_path, monkeypat
 
     assert store.fetch_events_by_type(EventType.verify_admission_plan) == []
     assert _awaited_kwargs(submit)['pre_rebased'] is True
-
-
-@pytest.mark.asyncio
-async def test_main_tip_sweep_records_on_the_harness_event_store(tmp_path):
-    store = _RecordingEventStore()
-    harness = _sweep_harness(tmp_path, store)
-
-    async def _passing_sweep(config, git_ops, *, main_sha, **kwargs):
-        return (main_sha, _PASSED)
-
-    sweep = AsyncMock(side_effect=_passing_sweep)
-    with patch.object(verify_module, 'run_main_tip_sweep', new=sweep):
-        await harness._run_main_tip_sweep()
-
-    assert _awaited_kwargs(sweep)['event_store'] is store

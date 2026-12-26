@@ -907,9 +907,9 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         ),
         # BD-2-completeness-only row (task 2147/θ, verify-plan PRD). Raised by
         # GitOps.ephemeral_worktree() when `git worktree add` fails on every
-        # retry — but both verify.py probe call sites
-        # (verify_failure_is_preexisting_on_main, run_main_tip_sweep) catch it
-        # locally and fail safe, so it never reaches _drive()/classify_failure().
+        # retry — but its verify.py probe call site
+        # (verify_failure_is_preexisting_on_main) catches it locally and
+        # fails safe, so it never reaches _drive()/classify_failure().
         # Mirrors MergeParkError's halt-and-escalate shape (both are
         # safety/retry-exhaustion conditions caught close to their raise site).
         EphemeralWorktreeError: BlockDisposition(

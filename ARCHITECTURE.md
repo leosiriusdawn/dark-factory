@@ -65,7 +65,7 @@ flowchart TB
         ESC["Escalation + merge-queue<br/>FastMCP/uvicorn server<br/>(in-process, port 8100/8102)"]
         WSUP["Watcher supervisor<br/>(spawns L1 rotations)"]
         OFFL["Offline lane<br/>(heavy tests, off hot path)"]
-        SWEEPS["Background sweeps<br/>(stranded-reconcile, main-tip-sweep,<br/>no-landings-breaker, orphan-l0-reaper, ...)"]
+        SWEEPS["Background sweeps<br/>(stranded-reconcile,<br/>no-landings-breaker, orphan-l0-reaper, ...)"]
         RESTART["StaleServiceRestartCoordinator"]
     end
 
@@ -249,7 +249,9 @@ orchestrators can run concurrently without colliding.
 Every in-progress task gets its own git worktree under
 `.worktrees/<task-id>/` on branch `task/<id>` (`GitConfig.worktree_dir`,
 default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
-(`_merge-<uuid>`, `_mainprobe-<hex>`, `_mainsweep-<hex>`). Warm lanes
+(`_merge-<uuid>`, `_mainprobe-<hex>`). `_mainsweep-<hex>` is a retired band:
+the main-tip sweep that minted it was removed by task 12492, and the prefix
+stays protected so leaked trees are left for task 5584 to reclaim. Warm lanes
 (pre-created, reused worktrees) exist in code (`warm_lane_pool.py`) but
 default off and are not enabled for this project.
 

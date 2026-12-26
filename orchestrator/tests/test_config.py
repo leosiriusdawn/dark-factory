@@ -46,6 +46,7 @@ from orchestrator.config import (
     VerifyRunnerConfig,
     _deep_merge,
     apply_reload,
+    census_config_keys,
     coerce_tier,
     default_price_table,
     diff_config,
@@ -4583,73 +4584,46 @@ class TestSessionResumeConfig:
 
 
 # ---------------------------------------------------------------------------
-# task 3095: main_tip_sweep_isolated_prefilter_enabled
+# task 12492: stale main_tip_sweep_* lines load, and the census reports them
 # ---------------------------------------------------------------------------
 
+_RETIRED_MAIN_TIP_SWEEP_KEYS = {
+    'main_tip_sweep_enabled': False,
+    'main_tip_sweep_interval_secs': 1800,
+    'main_tip_sweep_cold_interval_secs': 86400,
+    'main_tip_sweep_rerun_confirm_enabled': True,
+    'main_tip_sweep_isolated_prefilter_enabled': True,
+}
 
-class TestMainTipSweepIsolatedPrefilterEnabled:
-    """task 3095: operator kill-switch for the sweep's isolated PRE-FILTER.
 
-    ``run_main_tip_sweep`` gates its expensive full-suite retry behind a cheap
-    scoped+serial isolated re-run of the first-pass failing node-ids. The one
-    observable behavior delta is that a test which only passes as part of the
-    full suite is no longer rescued by a full-retry green and instead reaches
-    the harness's fresh-worktree confirm gate — so the loud-over-silent norm
-    calls for an operator revert path, mirroring
-    ``main_tip_sweep_rerun_confirm_enabled``.
+class TestRetiredMainTipSweepKeys:
+    """A project yaml may still set the five main_tip_sweep_* keys.
+
+    OrchestratorConfig ignores an unknown key, so such a yaml still loads. The
+    unknown-key census reports each one, which files the born-at-L2 that tells
+    the operator to delete the stale line.
     """
 
-    @pytest.mark.usefixtures("code_default_config")
-    def test_defaults_to_true(self):
-        """Default-on, matching the rest of the main_tip_sweep family."""
-        assert OrchestratorConfig().main_tip_sweep_isolated_prefilter_enabled is True
+    def test_a_project_yaml_still_setting_them_loads(self, tmp_path: Path) -> None:
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump(
+            {**_RETIRED_MAIN_TIP_SWEEP_KEYS, 'max_concurrent_tasks': 7},
+        ))
 
-    def test_false_round_trips(self):
-        """Explicit False round-trips — setting it restores byte-identical
-        pre-3095 behavior (the pre-filter is never invoked)."""
-        config = OrchestratorConfig(main_tip_sweep_isolated_prefilter_enabled=False)
-        assert config.main_tip_sweep_isolated_prefilter_enabled is False
+        config = load_config(project_cfg)
 
-    def test_not_in_reloadable_fields(self):
-        """Restart-only, pinning the tier chosen to match its sibling.
+        assert config.max_concurrent_tasks == 7
+        assert not any(hasattr(config, key) for key in _RETIRED_MAIN_TIP_SWEEP_KEYS)
 
-        No ``main_tip_sweep`` leaf is a member of RELOADABLE_FIELDS — in
-        particular ``main_tip_sweep_rerun_confirm_enabled`` is absent — so
-        adding this one would invent a new reload tier for the family. A
-        future edit must revisit that rationale rather than silently promoting
-        the leaf.
-        """
-        assert 'main_tip_sweep_rerun_confirm_enabled' not in RELOADABLE_FIELDS, (
-            'fixture precondition: the sibling whose tier this field matches '
-            'is expected to be restart-only'
-        )
-        assert 'main_tip_sweep_isolated_prefilter_enabled' not in RELOADABLE_FIELDS, (
-            'main_tip_sweep_isolated_prefilter_enabled is deliberately '
-            'restart-only (same tier as the rest of the main_tip_sweep '
-            'family) and must NOT be in RELOADABLE_FIELDS'
-        )
+    def test_a_project_yaml_still_setting_them_reports_each_as_unknown(
+        self, tmp_path: Path,
+    ) -> None:
+        project_cfg = tmp_path / 'orchestrator.yaml'
+        project_cfg.write_text(yaml.dump(_RETIRED_MAIN_TIP_SWEEP_KEYS))
 
+        paths = [uk.path for uk in census_config_keys(project_cfg).unknown]
 
-class TestMainTipSweepColdIntervalSecs:
-    """task 5812: the main-tip sweep builds warm by default, and at most once
-    per this many seconds runs a COLD control sweep as ground truth."""
-
-    @pytest.mark.usefixtures('code_default_config')
-    def test_defaults_to_one_day(self):
-        assert OrchestratorConfig().main_tip_sweep_cold_interval_secs == 86400.0
-
-    def test_zero_round_trips(self):
-        """Zero means every sweep cold — the pre-5812 behaviour."""
-        config = OrchestratorConfig(main_tip_sweep_cold_interval_secs=0)
-        assert config.main_tip_sweep_cold_interval_secs == 0
-
-    def test_negative_rejected(self):
-        with pytest.raises(ValidationError):
-            OrchestratorConfig(main_tip_sweep_cold_interval_secs=-1)
-
-    def test_not_in_reloadable_fields(self):
-        """Restart-only, the same tier as the rest of the main_tip_sweep family."""
-        assert 'main_tip_sweep_cold_interval_secs' not in RELOADABLE_FIELDS
+        assert sorted(paths) == sorted(_RETIRED_MAIN_TIP_SWEEP_KEYS), paths
 
 
 # ---------------------------------------------------------------------------

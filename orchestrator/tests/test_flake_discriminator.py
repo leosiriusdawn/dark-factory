@@ -199,9 +199,8 @@ def _failing_result(
 
 
 # ---------------------------------------------------------------------------
-# S1: the 3-valued isolated-rerun outcome that `_run_isolated_confirm_group`
-# currently destroys by collapsing "genuinely failed" and "could not be
-# re-run" into one False.
+# S1: the 3-valued isolated-rerun outcome: "genuinely failed" and "could not
+# be re-run" are distinct answers, never one False.
 # ---------------------------------------------------------------------------
 
 #: A category in INFRA_TRANSIENT_CATEGORIES — never trusted as confirmation
@@ -255,7 +254,7 @@ class TestRunIsolatedConfirmGroupOutcome:
         self, tmp_path: Path,
     ) -> None:
         """Every attempt returns an ordinary red -> `failed`, and the full
-        `_SWEEP_CONFIRM_MAX_ATTEMPTS` budget is spent."""
+        `_ISOLATED_RERUN_MAX_ATTEMPTS` budget is spent."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
@@ -264,7 +263,7 @@ class TestRunIsolatedConfirmGroupOutcome:
             outcome = self._run(verify_module, config, tmp_path)
 
         assert outcome is verify_module._RerunOutcome.failed, outcome
-        assert rv.await_count == verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS, (
+        assert rv.await_count == verify_module._ISOLATED_RERUN_MAX_ATTEMPTS, (
             rv.await_count
         )
 
@@ -286,7 +285,7 @@ class TestRunIsolatedConfirmGroupOutcome:
         self, tmp_path: Path,
     ) -> None:
         """Category-first, deliberately independent of the passed flag —
-        mirrors run_main_tip_sweep's own INFRA_TRANSIENT_CATEGORIES branch."""
+        an INFRA_TRANSIENT_CATEGORIES result is never a verdict about the code."""
         from orchestrator import verify as verify_module
 
         config = _make_config(tmp_path)
@@ -342,7 +341,7 @@ class TestRunIsolatedConfirmGroupOutcome:
             outcome = self._run(verify_module, config, tmp_path)
 
         assert outcome is verify_module._RerunOutcome.unconfirmable, outcome
-        assert rv.await_count == verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS, (
+        assert rv.await_count == verify_module._ISOLATED_RERUN_MAX_ATTEMPTS, (
             rv.await_count
         )
 
@@ -377,74 +376,6 @@ class TestRunIsolatedConfirmGroupOutcome:
             outcome = self._run(verify_module, config, tmp_path)
 
         assert outcome is verify_module._RerunOutcome.passed, outcome
-
-
-class TestRunIsolatedConfirmGroupBackCompat:
-    """`_run_isolated_confirm_group` still returns a plain `bool`.
-
-    Its ONE remaining caller, `confirm_main_tip_failure_is_real`, must not
-    observe the S2 refactor at all: True iff `passed`, False for BOTH `failed`
-    and `unconfirmable`. (The merge gate and the main probe were the other two
-    callers before they became thin wrappers over the discriminator, which
-    consumes the observation directly.)
-    """
-
-    def _run(self, verify_module, config, tmp_path):
-        return asyncio.run(
-            verify_module._run_isolated_confirm_group(
-                tmp_path, config, _module_config('orchestrator'),
-            )
-        )
-
-    def test_pass_returns_true(self, tmp_path: Path) -> None:
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        with patch.object(
-            verify_module, 'run_verification', AsyncMock(return_value=_result(True)),
-        ):
-            got = self._run(verify_module, config, tmp_path)
-
-        assert got is True, got
-
-    def test_ordinary_failure_returns_false(self, tmp_path: Path) -> None:
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        with patch.object(
-            verify_module, 'run_verification', AsyncMock(return_value=_result(False)),
-        ):
-            got = self._run(verify_module, config, tmp_path)
-
-        assert got is False, got
-
-    def test_infra_sentinel_returns_false_not_true(self, tmp_path: Path) -> None:
-        """`unconfirmable` must NOT leak out of the bool shim as a pass — that
-        would newly suppress reds at the legacy call site."""
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        with patch.object(
-            verify_module,
-            'run_verification',
-            AsyncMock(return_value=_result(False, category=_INFRA_CATEGORY)),
-        ):
-            got = self._run(verify_module, config, tmp_path)
-
-        assert got is False, got
-
-    def test_raising_attempts_return_false_and_never_propagate(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        with patch.object(
-            verify_module, 'run_verification', AsyncMock(side_effect=RuntimeError('boom')),
-        ):
-            got = self._run(verify_module, config, tmp_path)
-
-        assert got is False, got
 
 
 # ---------------------------------------------------------------------------
@@ -1459,7 +1390,7 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
             )
 
         assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
-        assert rv.await_count == verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS, (
+        assert rv.await_count == verify_module._ISOLATED_RERUN_MAX_ATTEMPTS, (
             f'The main probe uses the BOUNDED multi-attempt engine, not the '
             f'merge gate single shot; got {rv.await_count} awaits'
         )

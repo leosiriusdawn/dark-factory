@@ -259,8 +259,10 @@ class TestEveryHarnessFilingSiteIsStamped:
         # construction into orchestrator/l0_promotion.py::promote_l0_to_l1,
         # which is counted at its call like file_or_refresh.  Lowered 27 -> 23
         # by task 8826, which moved the four born-at-L2 copies onto
-        # born_at_l2.py's single construction, scanned below.
-        floors = {_HARNESS_SRC_PATH: 23, _BORN_AT_L2_SRC_PATH: 1}
+        # born_at_l2.py's single construction, scanned below.  Lowered
+        # 23 -> 22 by task 12492, which deleted the main-tip sweep and its
+        # L1 filing site with it.
+        floors = {_HARNESS_SRC_PATH: 22, _BORN_AT_L2_SRC_PATH: 1}
         for path, floor in floors.items():
             calls = _filing_call_sites(path)
             assert len(calls) >= floor, (
@@ -308,8 +310,9 @@ class TestEveryHarnessEscalationStatesItsLevel:
         # l0_promotion.py behind escalation.filing: it constructs no
         # Escalation, and the filing door stamps its level (FilingPolicy.none's
         # level=1, or 2 under the door's born-at-L2 rule), so it is no longer
-        # scanned.
-        floors = {_HARNESS_SRC_PATH: 21, _BORN_AT_L2_SRC_PATH: 1}
+        # scanned.  Task 12492 deleted the main-tip sweep and its L1
+        # construction, so harness.py's floor dropped 21 -> 20.
+        floors = {_HARNESS_SRC_PATH: 20, _BORN_AT_L2_SRC_PATH: 1}
         for path, floor in floors.items():
             calls = _filing_call_sites(path, frozenset({'Escalation'}))
             assert len(calls) >= floor, (

@@ -993,11 +993,15 @@ class WorktreeKind(Enum):
     """
 
     MAIN_PROBE = '_mainprobe-'
-    MAIN_SWEEP = '_mainsweep-'
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
     CULPRIT_SCAN = '_culpritscan-'
     SUBSET_REPLAY = '_subsetreplay-'
+
+
+#: The retired main-tip sweep's band (task 12492): nothing mints it, but leaked
+#: trees stay protected until task 5584 reclaims them.
+RETIRED_MAIN_SWEEP_PREFIX = '_mainsweep-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1005,7 +1009,6 @@ class WorktreeKind(Enum):
 #: that module must not import this one.
 _WARM_SEED_SITES: Mapping[WorktreeKind, ColdFallbackSite] = {
     WorktreeKind.MAIN_PROBE: ColdFallbackSite.MAIN_PROBE_SEED,
-    WorktreeKind.MAIN_SWEEP: ColdFallbackSite.MAIN_SWEEP_SEED,
 }
 
 
@@ -1070,7 +1073,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     # keyed by WorktreeKind.*.value so this registry cannot drift from the
     # CM's own naming (task θ).
     WorktreeKind.MAIN_PROBE.value: 'verify-main-probe',
-    WorktreeKind.MAIN_SWEEP.value: 'verify-main-sweep',
+    RETIRED_MAIN_SWEEP_PREFIX: 'verify-main-sweep',
     WorktreeKind.DRIFT_CHECK.value: 'merge-drift-check',
     ScreenLane.MERGER.value: 'merge-screen-lane',
     ScreenLane.CHAIN.value: 'merge-screen-lane',
@@ -3588,10 +3591,8 @@ class GitOps:
         """Mint a throwaway detached worktree pinned at *sha*, with
         GUARANTEED scoped cleanup on exit (task θ, verify-plan PRD).
 
-        Single extraction point for the main-tip probes' (
-        ``verify_failure_is_preexisting_on_main``, ``run_main_tip_sweep`` —
-        both in verify.py) previously copy-pasted worktree lifecycle: mint
-        ``worktree_base/<kind.value><hex>`` (*kind*'s value IS both the
+        Single extraction point for the ephemeral-verify worktree lifecycle:
+        mint ``worktree_base/<kind.value><hex>`` (*kind*'s value IS both the
         directory-name prefix and its :data:`PROTECTED_PREFIXES` registry
         key — see :class:`WorktreeKind`), retry ``git worktree add
         --detach`` up to :data:`_WORKTREE_ADD_MAX_ATTEMPTS` times with
@@ -3640,14 +3641,12 @@ class GitOps:
                 broad ``except Exception`` so this holds even if an
                 unexpected exception escapes those helpers. A
                 non-resolvable base (ABSENT/INDETERMINATE) skips the seed
-                subprocess. Every cold fallback is logged with its reason,
-                at INFO for a ``MAIN_SWEEP`` (its warm/cold mode is a
-                verdict input) and DEBUG for a hot-path ``MAIN_PROBE``.
-                While :meth:`pool_in_use`, a cold fallback is also reported
-                (``cold_fallback.py``); with no pool in use the cold build is
-                deliberate.  Only ``MAIN_PROBE`` and ``MAIN_SWEEP`` may pass
-                True: any other kind raises ``ValueError`` before anything
-                is minted.  Default ``False``: cold.
+                subprocess. Every cold fallback is logged at DEBUG with its
+                reason. While :meth:`pool_in_use`, a cold fallback is also
+                reported (``cold_fallback.py``); with no pool in use the cold
+                build is deliberate.  Only ``MAIN_PROBE`` may pass True: any
+                other kind raises ``ValueError`` before anything is minted.
+                Default ``False``: cold.
 
         Yields:
             The minted worktree path, already checked out at *sha*.
@@ -3800,14 +3799,13 @@ class GitOps:
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
 
-        At INFO for a ``MAIN_SWEEP``, whose warm/cold mode is a verdict input,
-        and DEBUG for the hot-path ``MAIN_PROBE``.  While :meth:`pool_in_use`,
-        the fallback is also reported; with no pool in use it is deliberate.
+        At DEBUG: its one caller, the main probe, is on a hot path.  While
+        :meth:`pool_in_use`, the fallback is also reported; with no pool in
+        use it is deliberate.
         """
         shortfall = await self._attempt_warm_seed(path)
         if shortfall is not None:
-            logger.log(
-                {WorktreeKind.MAIN_SWEEP: logging.INFO}.get(kind, logging.DEBUG),
+            logger.debug(
                 'ephemeral_worktree(%s): %s for %s — proceeding COLD (fail-soft)',
                 kind.name, shortfall.detail, path,
             )

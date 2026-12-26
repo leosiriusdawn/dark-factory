@@ -852,13 +852,6 @@ CREATE INDEX IF NOT EXISTS idx_task_results_project
 
 CREATE TABLE IF NOT EXISTS scheduler_state """ + _SCHEDULER_STATE_BODY + """;
 
--- Task 5812: the last COLD main-tip sweep that reached a verdict.
-CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
-    project_id  TEXT PRIMARY KEY,
-    verdict_at  TEXT NOT NULL,
-    swept_sha   TEXT NOT NULL
-);
-
 -- Task 8560: the end of the last digest window, so the first digest after a
 -- restart opens where the previous one closed (plans/instruments-honesty-prd.md decision 6).
 CREATE TABLE IF NOT EXISTS digest_window (
@@ -1494,46 +1487,6 @@ class RunStore:
             conn.commit()
         finally:
             conn.close()
-
-    # ------------------------------------------------------------------ #
-    # Main-tip sweep cold-control cadence (task 5812)                     #
-    # ------------------------------------------------------------------ #
-
-    def save_main_sweep_cold_verdict(
-        self, project_id: str, *, verdict_at: datetime, swept_sha: str,
-    ) -> None:
-        """Persist (last wins) when *project_id*'s last COLD sweep reached a verdict.
-
-        Stored here so the cold-control cadence survives an orchestrator restart;
-        the consumer is ``orchestrator/main_tip_sweep_cadence.py::MainSweepColdControl``.
-        """
-        conn = self._connect()
-        try:
-            conn.execute(
-                'INSERT OR REPLACE INTO main_sweep_cold_control '
-                '(project_id, verdict_at, swept_sha) VALUES (?, ?, ?)',
-                (project_id, verdict_at.isoformat(), swept_sha),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def load_main_sweep_last_cold_verdict(self, project_id: str) -> datetime | None:
-        """The aware-UTC time of *project_id*'s last cold sweep verdict, or ``None``."""
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                'SELECT verdict_at FROM main_sweep_cold_control WHERE project_id = ?',
-                (project_id,),
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return None
-        verdict_at = datetime.fromisoformat(row[0])
-        if verdict_at.tzinfo is None:
-            return verdict_at.replace(tzinfo=UTC)
-        return verdict_at
 
     # ------------------------------------------------------------------ #
     # Digest window (task 8560)                                           #

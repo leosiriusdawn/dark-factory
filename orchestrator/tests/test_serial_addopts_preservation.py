@@ -37,12 +37,10 @@ from _serial_recovery_helpers import (
     ROOT_SHAPED_PYPROJECT,
     addopts_values,
     effective_worker_count,
-    pyproject_with_addopts,
     xdist_offenders,
 )
 from _verify_config_corpus import DF_CONFIG_PATH, REPO_ROOT, load_config_scalar
 from test_verify_env_transient import _XDIST_VANISHED_OUTPUT
-from test_verify_main_tip_sweep import MAIN_SHA, _make_confirm_fake_run, _make_git_ops
 from test_verify_merge_flake_suppression import _failing, _make_config, _result
 
 from orchestrator import verify, verify_plan
@@ -361,45 +359,11 @@ class TestEnvTransientRecoveryWiring:
 
 
 class TestScopedConfirmSitesWiring:
-    """The sweep prefilter, main-tip confirm and flake engine each resolve the scoped command's config.
+    """The merge flake engine resolves the scoped command's config.
 
-    ``sub``'s config runs xdist, so a site that resolved it pins zero workers;
+    ``sub``'s config runs xdist, so an engine that resolved it pins zero workers;
     one that resolved no config would fall back to ``-p no:xdist``.
     """
-
-    @staticmethod
-    def _sweep_prefilter_command(worktree: Path) -> str:
-        rv = AsyncMock(return_value=_result(True))
-        with patch.object(verify, 'run_verification', rv):
-            asyncio.run(verify._sweep_failure_reproduces_in_isolation(
-                worktree, _make_config(worktree), _failing_on_the_sub_node(),
-            ))
-        rv.assert_awaited_once()
-        return rv.call_args.args[2].test_command
-
-    def test_the_sweep_prefilter(self, tmp_path):
-        worktree = _write_tree(tmp_path, _TREE_LAYOUT)
-        _assert_pins_zero_workers(self._sweep_prefilter_command(worktree))
-
-    def test_the_sweep_prefilter_keeps_the_recovery_form_where_no_xdist_is_configured(self, tmp_path):
-        layout = {**_TREE_LAYOUT, 'sub/pyproject.toml': pyproject_with_addopts(('-m', 'not warm_lane_bash'))}
-        worktree = _write_tree(tmp_path, layout)
-        _assert_carries_sub_config(self._sweep_prefilter_command(worktree))
-
-    def test_the_main_tip_confirm(self, tmp_path):
-        config = _make_config(tmp_path)
-        rv = AsyncMock(return_value=_result(True))
-        fake_run = _make_confirm_fake_run([], _TREE_LAYOUT)
-        with (
-            patch('orchestrator.git_ops._run', side_effect=fake_run),
-            patch('orchestrator.verify.run_in_worktree_triple', side_effect=fake_run),
-            patch.object(verify, 'run_verification', rv),
-        ):
-            asyncio.run(verify.confirm_main_tip_failure_is_real(
-                config, _make_git_ops(tmp_path), _failing_on_the_sub_node(), main_sha=MAIN_SHA,
-            ))
-        rv.assert_awaited_once()
-        _assert_pins_zero_workers(rv.call_args.args[2].test_command)
 
     def test_the_merge_flake_engine(self, tmp_path):
         worktree = _write_tree(tmp_path, _TREE_LAYOUT)

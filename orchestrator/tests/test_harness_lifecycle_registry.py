@@ -98,7 +98,7 @@ pytestmark = pytest.mark.medium
 # service's whole life and stops last (task 7366); then escalation-server and
 # merge-worker (the recovery block needs the escalation server live and the
 # merge worker constructed, not running; task 8268); the remaining bespoke adapter (offline-lane)
-# and the nine BackgroundService sweeps follow, then the always-on services
+# and the eight BackgroundService sweeps follow, then the always-on services
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
@@ -130,7 +130,6 @@ _CANONICAL_ORDER = [
     'stranded-reconcile',
     'deferral-sweep',
     'rejoin-wait',
-    'main-tip-sweep',
     'no-landings-breaker',
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',

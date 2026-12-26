@@ -953,7 +953,7 @@ would have got wrong: main was blamed, yet no other task failed alike within
 ### Reading a task-verify admission wait
 
 Before a gated verify leg (role `task`, a task's own verify, or role
-`background`, the main-tip sweep and the review checkpoint) takes its
+`background`, the review checkpoint) takes its
 cross-process flock slot in `shared.verify_admission`, it queues in an
 in-process admission gate (`orchestrator/src/orchestrator/verify_admission_gate.py`).
 The gate decides whose turn it is. The flock stays behind it as the
@@ -4318,7 +4318,7 @@ cleanup. What bounds each class:
 | `df-verify-*.scope` on a remote host | a verify controller that died while its scope ran | nothing automatic: this tool, or a reboot. 2829's `orchestrator/src/orchestrator/verify.py::reap_leftover_verify_scopes` sweeps only the orchestrator's own host (follow-up ticket `tkt_0RX7YZB882KPFAWE04DKAKQ81X`) |
 | gate checkouts under `dark-factory-gate/` | one per gate sha | 6565's `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.launch_remote_reapers`, 7 days idle. A reaped sha's `.build-<sha>.lock` is unlinked with it, under that lock, and a failed ensure unlinks its own (task 8519). Only an ensure killed before its clone creates the sha dir leaves an orphan lock; the protocol is in the header of `orchestrator/src/orchestrator/remote_gate/reap-gates.sh`. |
 | reify `_merge-verify/target` | reify merge verifies | the 7042 trim timer (reify-owned) |
-| `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
+| `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps (retired, code removed by task 12492: only leaked trees remain, and the band stays protected) and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
 | numeric task worktrees from 2026-03..04 | one-time residue; no orchestrator runs on the laptop | this tool; no live generator. The tool refuses any repo holding a task store, so it cannot reach a live orchestrator's task worktrees; `--class verify-scope` alone still runs on an orchestrator host |
 
 The tool never touches a checkout's untracked paths (SETUP.md §12), which

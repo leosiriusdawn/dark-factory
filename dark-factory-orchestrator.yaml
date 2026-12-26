@@ -311,8 +311,8 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # target carry a finding. That matters because verify.run_full_verification
 # asyncio-gathers over ALL module_configs.values(), not just those a diff
 # touches, and this file sets merge_verify_breadth: "full" — so a red
-# lint_command here blocks every merge, review checkpoint and main-tip sweep
-# repo-wide, on branches with no defect.
+# lint_command here blocks every merge and review checkpoint repo-wide, on
+# branches with no defect.
 #
 # RULE-SET / LANDING-ORDER NOTE. The measurement above passes the members'
 # rule set as EXPLICIT --select flags because task 3457's root [tool.ruff]
@@ -455,7 +455,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # verify.run_full_verification asyncio-gathers over module_configs.values().
 #
 # So skills/**/*.py ruff cleanliness is ALREADY enforced on every review
-# checkpoint, run_main_tip_sweep and merge full-verify — through a module
+# checkpoint and merge full-verify — through a module
 # config's test_command, NOT through any lint_command. The "strictly stronger
 # gate" 3485 said registering would buy is therefore ALREADY HELD. Registering
 # would buy a redundant second ruff pass, and pay for it twice over: (i) a
@@ -508,7 +508,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 #   tests/scripts/test_merge_marker_search_snippets.py — EXECUTES every
 #       merge-marker search in skills/**/*.md against a shadowed fixture history (task 5774).
 # So the union includes orchestrator/tests/ — the fleet's largest suite —
-# duplicated on every review checkpoint, main-tip sweep and merge full-verify.
+# duplicated on every review checkpoint and merge full-verify.
 # That is far worse than the single-suite duplication 3485 assumed, and it
 # kills option (b) on cost alone. Naming the individual files instead avoids
 # the bulk cost but is NOT MONOTONE in the diff — it would replace the fleet

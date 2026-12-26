@@ -1784,8 +1784,8 @@ class TestMainProbeIsolatedFlakeConfirmGate:
     def test_fails_in_isolation_when_isolated_rerun_still_fails(self, tmp_path: Path) -> None:
         """(a) Isolated re-run FAILS on every attempt -> fails_in_isolation
         (fail-safe: the caller keeps today's preexisting verdict), and run_verification was
-        awaited exactly _SWEEP_CONFIRM_MAX_ATTEMPTS times — the bounded retry
-        from _run_isolated_confirm_group."""
+        awaited exactly _ISOLATED_RERUN_MAX_ATTEMPTS times — the bounded retry
+        from _run_isolated_confirm_group_observation."""
         from orchestrator import verify as verify_module
         from orchestrator.config import ModuleConfig
 
@@ -1824,8 +1824,8 @@ class TestMainProbeIsolatedFlakeConfirmGate:
             )
 
         assert result.verdict is FlakeVerdict.fails_in_isolation, result
-        assert rv.await_count == verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS, (
-            f'Expected exactly {verify_module._SWEEP_CONFIRM_MAX_ATTEMPTS} attempts, '
+        assert rv.await_count == verify_module._ISOLATED_RERUN_MAX_ATTEMPTS, (
+            f'Expected exactly {verify_module._ISOLATED_RERUN_MAX_ATTEMPTS} attempts, '
             f'got {rv.await_count}'
         )
 
@@ -2232,8 +2232,7 @@ class TestPreexistingVerdictDowngradedByIsolatedRerun:
         <path> <sha>`` (path at cmd[4] — the exact argv
         GitOps.ephemeral_worktree issues), materializes an ``orchestrator/``
         subproject layout under <path> so _group_node_ids_by_subproject can
-        map PROBE_NODE_ID. Mirrors test_verify_main_tip_sweep.py's
-        _make_confirm_fake_run for the MAIN_PROBE kind."""
+        map PROBE_NODE_ID."""
         from orchestrator.config import ModuleConfig
 
         config = _make_config(tmp_path)

@@ -2,7 +2,7 @@
 
 Single source of truth for every category ``verify_classify.classify_failure``
 can return. Replaces 4 hand-synced registries in verify.py (``_ARCHIVE_DENY_LIST``,
-``_CATEGORY_PRIORITY``, ``PREEXISTING_BREAK_SKIP_CATEGORIES``, the sweep
+``_CATEGORY_PRIORITY``, ``PREEXISTING_BREAK_SKIP_CATEGORIES``, an
 infra-sentinel set) plus the ``endswith('_error')`` archive heuristic with one
 table: ``CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy]``.
 
@@ -340,20 +340,14 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
         retry_kind=RetryKind.NONE,
         incomplete_cause=None,
     ),
-    # archive=True (task 3683): the standing rationale for archive=False was
-    # "the sweep already retries this category, so archiving it would create
-    # spurious human-triage artifacts". That describes exactly one arm — the
-    # FIRST-PASS main-tip sweep (verify.py:7062/:7141), which returns a None
-    # sentinel, retries next tick indefinitely and never escalates. It is an
-    # ADDITIONAL path, not an exemption from the three bounded windows that
-    # terminate in front of a human: workflow.py:9020 (default 5 attempts,
-    # then escalate_to_human=True → blocking L1 at :14791),
-    # merge_queue.py:2761/:3134, and the isolated-confirm gate at
-    # verify.py:7255 (an infra-transient hit CONSUMES one of
-    # _SWEEP_CONFIRM_MAX_ATTEMPTS; two convert the result into a red-main L1
-    # at harness.py:11325). All three test flat INFRA_TRANSIENT_CATEGORIES
-    # membership with no per-category branch, so this row cannot be
-    # structurally exempt from any of them. Enforced by
+    # archive=True (task 3683): every path that retries this category does
+    # so inside a bounded window that terminates in front of a human: the
+    # task workflow's verify retry (default 5 attempts, then
+    # escalate_to_human=True → blocking L1), the merge queue's, and the
+    # isolated re-run engine (an infra-transient hit CONSUMES
+    # one of _ISOLATED_RERUN_MAX_ATTEMPTS). All of them test flat
+    # INFRA_TRANSIENT_CATEGORIES membership with no per-category branch, so
+    # this row cannot be structurally exempt from any of them. Enforced by
     # ``_assert_infra_transient_rows_archive``.
     #
     # verdict_indeterminate=False DESPITE is_infra_transient=True: retrying an
@@ -580,8 +574,8 @@ PREEXISTING_BREAK_SKIP_CATEGORIES: frozenset[FailureCategory] = frozenset(
     c for c, p in CATEGORY_POLICY.items() if not p.preexisting_probe
 )
 
-# Categories treated as infra-transient by the main-tip sweep (retried rather
-# than reported as drift). Derived from CategoryPolicy.is_infra_transient.
+# Categories treated as infra-transient (retried rather than reported as a
+# verdict about the code). Derived from CategoryPolicy.is_infra_transient.
 INFRA_TRANSIENT_CATEGORIES: frozenset[FailureCategory] = frozenset(
     c for c, p in CATEGORY_POLICY.items() if p.is_infra_transient
 )

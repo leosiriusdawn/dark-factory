@@ -105,7 +105,6 @@ from shared.usage_gate import UsageGate
 
 from orchestrator import (
     abandon_cascade,
-    critical_gate,
     cross_repo_gate,
     delivered_check_flip_report,
     delivered_check_owner,
@@ -242,7 +241,6 @@ from orchestrator.lane_record_divergence import (
     file_persistent_divergence_alarm,
 )
 from orchestrator.main_health_fix_owner import MainFixTaskFiler, ensure_fix_owner_for_escalation
-from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
@@ -482,7 +480,6 @@ from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.watcher_rotation_exit import (
@@ -797,12 +794,12 @@ def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
     return None
 
 
-# Fixed quiescent gap after a failed background-loop pass (seconds). Shared by
-# the main-tip sweep and no-landings breaker loops. Guarantees neither loop can
-# tight-spin on a pass that fails immediately, even if the configured interval
-# is non-numeric (task 1907). Derives from background_service.DEFAULT_BACKOFF_SECS
-# (task 2241 amendment) rather than duplicating the literal, so the two
-# constants cannot drift apart.
+# Fixed quiescent gap after a failed background-loop pass (seconds). Backs the
+# one BackoffPolicy every BackgroundService sweep in _build_lifecycle_registry
+# shares, so no sweep can tight-spin on a pass that fails immediately, even if
+# its configured interval is non-numeric (task 1907). Derives from
+# background_service.DEFAULT_BACKOFF_SECS rather than duplicating the literal,
+# so the two constants cannot drift apart.
 _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 
 # LifecycleRegistry stop-bound constants (task 2241, W10-η — PRD §5.3 LR-2).
@@ -855,11 +852,6 @@ _DETERMINISTIC_ESCALATION_SENTINEL_ROLES: frozenset[str] = frozenset({
     'orchestrator-deterministic',
     'harness-deterministic-recon-sweep',
 })
-
-# resolved_by sentinel for the main-tip-sweep self-heal (task 2114): closes a
-# pending orchestrator-main-sweep escalation once a later full-verify PASS
-# supersedes its (now-fixed) swept SHA.
-_MAIN_TIP_SWEEP_SELFHEAL_ROLE: str = 'harness-main-tip-sweep-selfheal'
 
 # Bound on the thread-off load_config() call inside reload_config() (PRD
 # plans/config-hot-reload-prd.md Open Q3). load_config() runs
@@ -2470,11 +2462,6 @@ class Harness:
         # ('watcher_misconfigured' vs 'watcher_crashloop') is unambiguous.
         self._watcher_degenerate_clean_exits: deque[float] = deque()
 
-        # Last main SHA successfully swept; used to skip the expensive full
-        # verify when main has not advanced since the previous pass.
-        self._last_swept_main_sha: str | None = None
-        # Bound on the first sweep tick, once run() has opened runs.db (task 5812).
-        self._main_sweep_cold_control: MainSweepColdControl | None = None
         self._admission_watch = AdmissionWatch()
 
         # Deterministic-strand reconciliation sweep — task 2074.
@@ -2493,7 +2480,7 @@ class Harness:
         # No-landings circuit-breaker — θ=1893, PRD §5.5.
         # Pure detection logic lives in merge_queue.NoLandingsCircuitBreaker;
         # I/O wiring (disk-stat, halt/resume, escalation file/resolve) lives
-        # here, in a periodic loop mirroring the main-tip-sweep lifecycle.
+        # here, in a periodic BackgroundService pass like the other sweeps.
         self._no_landings_breaker: NoLandingsCircuitBreaker = NoLandingsCircuitBreaker(
             window_samples=config.no_landings_breaker_window_samples,
             disk_free_floor_bytes=config.no_landings_breaker_disk_free_floor_bytes,
@@ -2840,7 +2827,7 @@ class Harness:
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
-        watcher-supervisor, stranded-reconcile, deferral-sweep, rejoin-wait, main-tip-sweep,
+        watcher-supervisor, stranded-reconcile, deferral-sweep, rejoin-wait,
         no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
         warm-lane-gc, ptodo-liveness-sweep, landing-test-probe,
         deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
@@ -2979,16 +2966,6 @@ class Harness:
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             streak_port=streak_port,
         ))
-        if self.config.main_tip_sweep_enabled:
-            registry.register(BackgroundService(
-                name='main-tip-sweep',
-                pass_fn=self._run_main_tip_sweep,
-                interval_secs=self.config.main_tip_sweep_interval_secs,
-                backoff=sweep_backoff,
-                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
-                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
-                streak_port=streak_port,
-            ))
         if self.config.no_landings_breaker_enabled:
             registry.register(BackgroundService(
                 name='no-landings-breaker',
@@ -9963,7 +9940,7 @@ class Harness:
         No-op when ``_merge_worker`` is None (bare harness / unit tests).
         Fail-open on ``OSError`` from ``shutil.disk_usage`` so a transient
         stat failure (or not-yet-created ``worktree_base``) never halts dispatch.
-        Mirrors ``_run_main_tip_sweep`` as the single-pass testable entry point.
+        The single-pass testable entry point of the no-landings-breaker service.
 
         **Reconciliation (suggestion 2):** if the breaker thinks it is tripped
         but its NO_LANDINGS hold is gone (an operator or another path released
@@ -17904,288 +17881,6 @@ class Harness:
                     await self._force_release_wedged_slot(task_id, status, count)
 
         return cancelled
-
-    def _main_sweep_cold_control_for_tick(self) -> MainSweepColdControl:
-        """The sweep's cold-control cadence, bound on first use.
-
-        Lazy because run() opens the RunStore after __init__, and the sweep
-        BackgroundService only ticks after that.  With no RunStore the cadence
-        is in-memory only, so a restart runs the next sweep cold.
-        """
-        if self._main_sweep_cold_control is None:
-            self._main_sweep_cold_control = MainSweepColdControl(
-                self._run_store, self.config.fused_memory.project_id,
-            )
-        return self._main_sweep_cold_control
-
-    async def _run_main_tip_sweep(self) -> None:
-        """Single testable pass of the main-tip integrity sweep.
-
-        Resolves the current main SHA, runs a full unscoped verification against
-        a throwaway detached worktree at that SHA, and files a level-1 infra_issue
-        escalation when the sweep finds a failure on main.
-
-        SHA dedup (``_last_swept_main_sha``) skips the expensive full verify
-        when main has not advanced — N merges within one interval cost one sweep.
-        When ``_escalation_queue`` is None the drift is logged but not submitted.
-        Registered as a ``BackgroundService`` pass_fn (task 2241, W10-η) —
-        see ``Harness._build_lifecycle_registry`` for the periodic invocation
-        context.
-
-        On a PASS (task 2114) of EITHER seed mode, warm passes included, also
-        self-heals: calls ``_close_superseded_main_sweep_escalations`` with
-        the just-verified clean SHA to auto-close any prior main-sweep
-        escalation whose swept SHA this clean tip has superseded.  Never
-        called on the failure path.  The accepted risk of closing on a warm
-        pass is stated on ``_close_superseded_main_sweep_escalations``.
-
-        Before filing, a drifting result is passed through
-        ``verify.confirm_main_tip_failure_is_real`` (task 2370): a fresh
-        isolated re-run of just the named failing tests at ``swept_sha`` that
-        catches load-induced xdist flakes the same-worktree full-suite retry
-        above cannot.  Confirmed-flake (``False``) suppresses the alarm
-        without self-healing; confirmed-real (``True``) files it exactly as
-        before.
-
-        Each sweep's seed mode comes from ``MainSweepColdControl`` (task 5812):
-        warm by default, cold at most once per
-        ``main_tip_sweep_cold_interval_secs``, persisted in runs.db.  Only a
-        cold sweep that reached a verdict resets that clock; a timed-out sweep
-        reached none.  SHA dedup still gates every sweep, so a due cold control
-        waits for main to advance.
-
-        A timed-out sweep names no failing test, so the confirm gate has nothing
-        to re-run and the harness files it, failing closed as CATEGORY_POLICY
-        does for a timeout; only the tip-advanced arm suppresses it.
-        """
-        main_sha: str = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
-        if not main_sha:
-            return
-
-        # SHA dedup: skip the expensive full verify when main has not advanced.
-        # This is the batching gate — N merges within one interval cost one sweep.
-        if main_sha == self._last_swept_main_sha:
-            return
-
-        control = self._main_sweep_cold_control_for_tick()
-        seed_mode: SweepSeedMode = control.seed_mode(
-            self.config.main_tip_sweep_cold_interval_secs
-        )
-        logger.info(
-            'Main-tip integrity sweep: verifying %s with a %s build '
-            '(last cold verdict: %s)',
-            main_sha[:12], seed_mode, control.last_cold_verdict_at or 'never',
-        )
-
-        # Pass the already-resolved SHA so verify skips a second git rev-parse
-        # and both the dedup gate and the worktree pin use the same value
-        # (closes the TOCTOU window — suggestion 2 from the code review).
-        outcome = await verify_mod.run_main_tip_sweep(
-            self.config, self.git_ops, main_sha=main_sha, seed_mode=seed_mode,
-            event_store=self.event_store,
-        )
-        if outcome is None:
-            # Infra failure in the sweep itself — retry next tick, don't mark swept.
-            return
-
-        swept_sha, vr = outcome
-        self._last_swept_main_sha = swept_sha
-        if vr.category != FailureCategory.INFRA_TIMEOUT:
-            # A timeout is no verdict on the tree, so it cannot be the cold control.
-            control.record_verdict(seed_mode, swept_sha)
-        logger.info(
-            'Main-tip integrity sweep: %s build of %s %s (%s)',
-            seed_mode, swept_sha[:12], 'passed' if vr.passed else 'failed',
-            vr.category,
-        )
-
-        if vr.passed:
-            await self._close_superseded_main_sweep_escalations(swept_sha)
-            return
-
-        # Drift detected: file one L1 escalation per distinct bad SHA.
-        if not self._escalation_queue:
-            logger.warning(
-                'Main-tip integrity sweep: drift detected at %s (%s) but no escalation '
-                'queue attached — skipping L1 file',
-                swept_sha[:12], vr.category,
-            )
-            return
-
-        task_id = f'main-sweep-{swept_sha[:12]}'
-        # Dedup against a surviving L1 from a prior run: _last_swept_main_sha
-        # resets to None on every restart, so without this guard a main that
-        # stays broken would re-file a fresh duplicate each boot.  Matches the
-        # convention in every other L1-filing path in this file
-        # (_file_restored_pause_escalation, _mark_blocked, scheduler-pause, etc.).
-        if self._escalation_queue.has_open_l1(task_id):
-            return
-
-        # Confirm-before-alarm gate (task 2370): the full-suite retry above ran
-        # in the SAME contended worktree, so a load-induced xdist flake can
-        # fail both passes and still reach here as "drift" — the false-alarm
-        # source behind esc-main-sweep-ea2bd3c95e33-2 and the 2026-07-09
-        # park_stop/symlink-loop incidents. Re-run just the named failing
-        # tests, in isolation, in a FRESH probe worktree pinned at swept_sha.
-        # A confirmed flake (False) is deliberately NOT self-healed: that
-        # requires a genuine full-verify PASS (see vr.passed branch above),
-        # and an isolated subset re-run is weaker evidence than that.
-        subset_confirmed = await verify_mod.confirm_main_tip_failure_is_real(
-            self.config, self.git_ops, vr, main_sha=swept_sha
-        )
-
-        # Current-tip re-confirmation arm (task 2558), COMPOSED with 2370's
-        # subset re-run above — NOT a second full sweep.  The full verify +
-        # subset re-run take minutes, during which main can advance past the
-        # observed bad SHA; filing then would recommend a destructive
-        # intervention against a SHA that is no longer the tip — the survey
-        # §1.7 "last-green rewind named a commit that also failed / evidence
-        # since mutated" precedent.  So re-resolve the current tip cheaply and
-        # require it still equal swept_sha.  Filing requires BOTH the subset
-        # confirm AND the tip being unchanged.  The default-on
-        # main_tip_sweep_rerun_confirm_enabled kill-switch toggles ONLY this
-        # tip arm; disabled forces tip_unchanged=True (byte-identical post-2370).
-        if self.config.main_tip_sweep_rerun_confirm_enabled:
-            current_sha = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
-            tip_unchanged = bool(current_sha) and current_sha == swept_sha
-        else:
-            tip_unchanged = True
-        rerun_confirmed = subset_confirmed and tip_unchanged
-        if not critical_gate.critical_filing_gate(rerun_confirmed=rerun_confirmed):
-            # Not corroborated on the current tip: either the subset re-run
-            # flaked (2370) OR main advanced past the observed bad SHA (2558).
-            # Suppress — a stale/transient red must not fire a destructive alarm.
-            logger.info(
-                'Main-tip integrity sweep: failure at %s unconfirmed on current tip '
-                '(subset_confirmed=%s tip_unchanged=%s) — not filing (stale/transient)',
-                swept_sha[:12], subset_confirmed, tip_unchanged,
-            )
-            return
-
-        summary = clip_summary(f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}')
-        detail = (
-            f'Full verification of main at {swept_sha} failed.\n'
-            f'Category: {vr.category}\n'
-            f'Cause: {vr.cause_hint or "(no hint)"}\n'
-            f'Summary: {vr.summary}'
-        )
-        esc = Escalation(
-            id=self._escalation_queue.make_id(task_id),
-            task_id=task_id,
-            agent_role='orchestrator-main-sweep',
-            severity='blocking',
-            category='infra_issue',
-            summary=summary,
-            detail=detail,
-            suggested_action='manual_intervention',
-            level=1,
-            filing_claimant_run_id=self._filing_claimant_run_id,
-        )
-        self._escalation_queue.submit(esc)
-        logger.warning(
-            'Main-tip integrity sweep: filed L1 escalation %s for SHA %s (%s)',
-            esc.id, swept_sha[:12], vr.category,
-        )
-
-    async def _close_superseded_main_sweep_escalations(self, clean_sha: str) -> None:
-        """Self-heal: close any main-sweep escalation superseded by a clean PASS (task 2114).
-
-        ``_run_main_tip_sweep`` never closed its own stale failing escalation
-        once a LATER pass verified main clean — this is the pile-up gap.  The
-        accepted positive evidence that the cited defect is actually fixed is
-        a full-verify PASS, from a warm (CoW-seeded) or a cold build, at a SHA
-        that is a STRICT descendant of the failed swept SHA (main advanced and
-        now verifies clean).  A bare ``is_ancestor(cited_sha, main)`` is unsafe: the
-        failing SHA is itself an ancestor of an un-advanced (still-broken)
-        main, and ``git merge-base --is-ancestor`` is reflexive (a commit is
-        trivially an ancestor of itself) — so an escalation whose swept SHA
-        equals *clean_sha* at 12-hex precision is explicitly guarded rather
-        than auto-closed, even though ``is_ancestor`` would return True.
-
-        Accepting a warm pass is a ruling (Leo 2026-10-09, esc-5812-4 option
-        C) with a known residual risk.  SHA dedup (``_last_swept_main_sha``)
-        stops the cold control (``main_tip_sweep_cold_interval_secs``, daily
-        by default) from re-checking a SHA a warm pass already cleared, so a
-        wrong warm pass, e.g. from a poisoned warm base, can close a real
-        red-main escalation and mask a red main for up to about 24 h, until a
-        cold sweep of a later tip.  Pinned by
-        ``orchestrator/tests/test_harness_escalation_revalidation_sweep.py::TestMainTipSweepSelfHealWiring``.
-
-        Enumerates every pending escalation and closes (``close_only``, via
-        ``resolve(dismiss=True)`` — never resumed/re-pended) each
-        ``orchestrator-main-sweep`` one whose swept SHA — parsed from its
-        ``main-sweep-<sha12>`` task_id — is a strict ancestor of *clean_sha*.
-        Level-agnostic (acts on an L1 or an auto-watcher-promoted L2 alike),
-        since ``_run_main_tip_sweep`` files at L1 but the auto-watcher may
-        have since promoted it.
-
-        Fail-soft at two layers: a method-level try/except around the whole
-        enumeration (an unconfigured/erroring ``get_pending()`` degrades to a
-        no-op) and a per-item try/except inside the loop (one bad escalation
-        — e.g. a git_ops failure — never blocks the rest of the pass).  This
-        is what keeps the existing main-tip-sweep suite's bare-MagicMock
-        harness inert: called only from the ``vr.passed`` branch, after
-        ``_last_swept_main_sha`` has already been updated.
-        """
-        if not self.config.escalation_revalidation_enabled:
-            return
-        if self._escalation_queue is None:
-            return
-        if not clean_sha:
-            return
-
-        try:
-            for esc in self._escalation_queue.get_pending():
-                try:
-                    if esc.agent_role != 'orchestrator-main-sweep' or esc.status != 'pending':
-                        continue
-                    swept = esc.task_id.removeprefix('main-sweep-')
-                    if not swept or swept == esc.task_id:
-                        continue
-                    if swept == clean_sha[:len(swept)]:
-                        # Equal-sha guard: is_ancestor(X, X) is trivially True
-                        # (reflexive) — a still-broken main re-verified at the
-                        # exact same commit must not be treated as fixed.
-                        continue
-                    if not await self.git_ops.is_ancestor(swept, clean_sha):  # type: ignore[union-attr]
-                        continue
-
-                    resolution = (
-                        f'main-tip-sweep self-heal: main advanced to {clean_sha[:12]} '
-                        f'which verifies clean; swept SHA {swept} failure is '
-                        f'superseded — auto-closed (close_only).'
-                    )
-                    self._escalation_queue.resolve(
-                        esc.id, resolution, dismiss=True,
-                        resolved_by=_MAIN_TIP_SWEEP_SELFHEAL_ROLE,
-                        resolution_class='benign',
-                    )
-                    if self.event_store:
-                        self.event_store.emit(
-                            EventType.escalation_resolved,
-                            task_id=esc.task_id,
-                            data={
-                                'escalation_id': esc.id,
-                                'swept_sha': swept,
-                                'clean_sha': clean_sha[:12],
-                                'reason': 'main-tip-sweep-superseded',
-                            },
-                        )
-                    logger.info(
-                        'Main-tip-sweep self-heal: closed %s — swept SHA %s '
-                        'superseded by clean tip %s',
-                        esc.id, swept, clean_sha[:12],
-                    )
-                except Exception as exc:
-                    logger.error(
-                        'Main-tip-sweep self-heal: failed for escalation %s: %s: %s',
-                        getattr(esc, 'id', '?'), type(exc).__name__, exc,
-                    )
-        except Exception as exc:
-            logger.error(
-                'Main-tip-sweep self-heal: enumeration failed: %s: %s',
-                type(exc).__name__, exc,
-            )
 
     # ------------------------------------------------------------------
     # Deterministic-strand reconciliation sweep (task 2074)

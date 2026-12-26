@@ -145,7 +145,6 @@ from orchestrator.main_probe_record import (
     TipSeeded,
     probe_cpu_secs,
 )
-from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.merge_test_schedule.record import ScheduledDispatch
 from orchestrator.merge_test_schedule.wire import ScheduleReport
 from orchestrator.narrow_gate_class import (
@@ -164,7 +163,6 @@ from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 from orchestrator.task_selector import TaskSelectorInput
-from orchestrator.tree_removal import remove_tree
 from orchestrator.uv_run_sync_flags import peel_uv_run_sync_flags
 from orchestrator.verify_admission_gate import (
     AdmissionGate,
@@ -271,11 +269,11 @@ from orchestrator.xdist_mode import resolve_xdist_mode
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Suppressed-flake audit registry (run_main_tip_sweep retry-on-flake)
+# Suppressed-flake audit registry
 # ---------------------------------------------------------------------------
 
-#: In-process registry of flakes suppressed by run_main_tip_sweep's retry-on-
-#: flake mechanism.  Each entry is a dict with keys ``sha`` (full hex),
+#: In-process registry of flakes suppressed by the main probe's isolated re-run.
+#: Each entry is a dict with keys ``sha`` (full hex),
 #: ``first_pass_category``, and ``first_pass_cause_hint``.  Accumulates for
 #: the lifetime of the process, making suppressed-but-possibly-real failures
 #: observable from tests and from any operator inspecting the live object graph
@@ -1327,8 +1325,8 @@ def _leg_aborted_without_verdict(tool: ToolKind, rc: int, output: str) -> bool:
     return is_shell_reported_external_kill(rc) and output_proves_no_finding(tool, output)
 
 
-# Pytest node-id extraction for the main-tip-sweep isolated-rerun confirm gate
-# (task 2370). Three failure surfaces produce a recoverable node-id:
+# Pytest node-id extraction for the isolated re-runs of the main probe and the
+# merge-gate flake engine (task 2370). Three failure surfaces produce a recoverable node-id:
 #   1. A genuine assertion/collection-level test failure: the ``FAILED
 #      <nodeid>`` summary line pytest prints per failing test (optionally
 #      followed by a trailing `` - <reason>``, e.g. `` - AssertionError:
@@ -1596,9 +1594,9 @@ def reproduced_failures(
 def _extract_failing_test_ids(test_output: str) -> list[str]:
     """Node-ids of failing/errored/crashed tests in first-seen order, de-duplicated.
 
-    ``[]`` when *test_output* is falsy or names no recoverable node-id; the
-    caller (``confirm_main_tip_failure_is_real``) treats that as "unconfirmable"
-    and fails safe to alarm.  Byte-identical to the pre-typed-parse scan.
+    ``[]`` when *test_output* is falsy or names no recoverable node-id; an
+    isolated re-run caller (``confirm_isolated_rerun_verdict``) treats that as
+    "unconfirmable" and fails safe.  Byte-identical to the pre-typed-parse scan.
     """
     return list(dict.fromkeys(match.node_id for match in _failure_matches(test_output)))
 
@@ -2467,9 +2465,8 @@ async def _on_main_probe_worktree(
 
     warm_seed=True: the probe shares the rolling warm-lane CoW base with the
     ordinary task verifies it adjudicates, so any warm-base artifact bias is
-    common-mode across both sides of the comparison; the COLD ground truth is
-    the main-tip sweep's periodic cold control plus the '_mainsweepconfirm-'
-    confirm worktree (task 5812, superseding the 2026-08-12 ruling).
+    common-mode across both sides of the comparison (task 5812, superseding
+    the 2026-08-12 ruling).
     """
     from orchestrator.git_ops import EphemeralWorktreeError, WorktreeKind
 
@@ -10336,18 +10333,17 @@ async def run_full_verification(
     (both the per-subproject fan-out and the no-subproject global-fallback
     branch).  Defaults to ``'task'``, which keeps the primary production
     caller ``review_checkpoint.py`` (and every other existing caller)
-    byte-identical.  ``run_main_tip_sweep`` passes ``role='background'`` so
-    the sweep's fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
+    byte-identical.  ``review_checkpoint.py`` passes ``role='background'`` so
+    its fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
     however, comes from the SHARED task pool (``verify_admission_task_slots``
     — no dedicated background pool exists), so at the default single slot a
-    sweep leg can add latency to task verifies while it holds the slot.
+    background leg can add latency to task verifies while it holds the slot.
     Accepted trade-off (operator ruling 2026-08-12, task-2391 suggestion):
     one pool is the admission gate's entire point — a single bound on total
     concurrent pytest — and the inversion is per-leg-bounded and latency-only.
 
     *max_retries* overrides ``config.verify_timeout_retries`` for every
-    internal :func:`run_verification`; ``None`` keeps the config default, and
-    ``run_main_tip_sweep`` passes ``0`` (task 5812).
+    internal :func:`run_verification`; ``None`` keeps the config default.
 
     A gated *role* verifies its subprojects as ONE admission plan, recorded on
     *event_store* as a ``verify_admission_plan`` event (task 5628), and each
@@ -11839,9 +11835,8 @@ async def _run_scoped_verification_body(
                 # was always a merge-time escape, never a task-role dev-loop
                 # gap. Gating on role=='merge' leaves per-task verify
                 # latency for every orchestrator-source task unchanged; a
-                # task-role diff still gets its normal coverage plus the
-                # whole-tree main-tip sweep and hooks/project-checks'
-                # pyright reverse-dep backstops.
+                # task-role diff still gets its normal coverage plus
+                # hooks/project-checks' pyright reverse-dep backstop.
                 #
                 # `task_files` — the RAW, pre-existence-filter list, NOT
                 # `existing_files` — drives the trigger gate (amendment,
@@ -12860,10 +12855,8 @@ async def _signature_probe_verdict(
     # warm base exists — see ephemeral_worktree's warm_seed docstring.
     # Sharing the warm base with ordinary task verification means any
     # stale-artifact bias is common-mode across the "preexisting on
-    # main?" comparison; the COLD ground truth is the main-tip sweep's
-    # periodic cold control plus the cold '_mainsweepconfirm-' confirm
-    # worktree (task 5812, superseding 2026-08-12 — cold here would
-    # cost 30-45min per probe on the contagion-guard hot path).
+    # main?" comparison (task 5812, superseding 2026-08-12 — cold here
+    # would cost 30-45min per probe on the contagion-guard hot path).
     started = time.monotonic()
     async with _provisioned_ephemeral_worktree(
         config, git_ops, WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True, role=role,
@@ -13149,390 +13142,11 @@ async def _probe_merge_units_on_main(
     return tuple(collected), run
 
 
-async def run_main_tip_sweep(
-    config: 'OrchestratorConfig',
-    git_ops: 'GitOps',
-    *,
-    main_sha: str | None = None,
-    seed_mode: SweepSeedMode = SweepSeedMode.COLD,
-    event_store: 'EventStore | None' = None,
-) -> 'tuple[str, VerifyResult] | None':
-    """Run a full unscoped verification sweep against the current main-tip SHA.
-
-    Creates a throwaway detached worktree pinned at *main_sha* under
-    ``git_ops.worktree_base`` (``_mainsweep-<hex>`` prefix — distinct from
-    ``_merge-``/``_mainprobe-`` so the disk-pressure prune never reclaims it
-    mid-run).  Runs ``run_full_verification`` (all subprojects: test + lint +
-    typecheck in parallel) and returns ``(main_sha, result)``.
-
-    Args:
-        config: Orchestrator configuration.
-        git_ops: GitOps instance (needs ``get_main_sha``, ``worktree_base``).
-        main_sha: Optional pre-resolved SHA.  When provided the internal
-            ``git_ops.get_main_sha()`` call is skipped, eliminating a redundant
-            subprocess and closing the TOCTOU window between the harness
-            SHA-dedup gate and the worktree pin.  Callers that already resolved
-            the SHA (e.g. ``_run_main_tip_sweep`` in harness.py) should pass it.
-        seed_mode: Chosen per sweep by the harness's ``MainSweepColdControl``.
-            ``COLD`` (the default) builds from nothing: the ground truth.
-            ``WARM`` CoW-seeds ``target/`` from the warm-lane base as a
-            read-only consumer, failing soft to cold.  The
-            ``_mainsweepconfirm-`` confirm worktree always stays cold.
-            Either mode provisions the worktree first
-            (``_provision_main_tip_worktree``), as a merge verify does; the
-            seed mode governs only ``target/``.
-
-    Returns:
-        ``(main_sha, VerifyResult)`` on success (result.passed may be False).
-        ``None`` (fail-safe) when:
-          - ``get_main_sha()`` raises or returns an empty string.
-          - ``git worktree add --detach`` fails after retries.
-          - Any unexpected exception during sweep setup.
-          - ``run_full_verification`` returns ``category`` in
-            ``{'pytest_internalerror', 'env_transient'}`` on either the first
-            pass or the retry (infra crash / shared-venv-mutation transient,
-            not drift).
-        The harness treats ``None`` as "no signal — retry next tick" and does
-        NOT mark the SHA as swept, so the same tip is retried on the next interval.
-
-    Isolated PRE-FILTER (task 3095, gated by
-    ``config.main_tip_sweep_isolated_prefilter_enabled``, default on): when the
-    first pass fails, ``_sweep_failure_reproduces_in_isolation`` re-runs JUST
-    the named failing node-ids — scoped, forced-serial, generous-timeout — in
-    this same pinned worktree BEFORE the full retry is paid for.  Only a
-    deterministic reproduction (``True``) short-circuits: the full retry is
-    skipped and the FIRST-PASS failing result is returned.  ``False``
-    (did-not-reproduce) and ``None`` (unconfirmable) both fall through to the
-    unchanged full retry below.  Setting the flag False restores
-    byte-identical pre-3095 behavior.
-
-    This is a COST gate, never a verdict.  The pre-filter can shorten the path
-    to a failing return but can never produce a passing one, so the sweep
-    NEVER returns a ``passed=True`` result derived from subset-only evidence —
-    which is what keeps the harness's self-heal precondition intact
-    (``_close_superseded_main_sweep_escalations`` fires on a passing sweep
-    result, and that must mean a genuine full-verify PASS; an isolated subset
-    re-run is weaker evidence than that).  Both error directions are safe:
-    a residue-induced false ``True`` only hands a FAILING result to the
-    harness, which still re-runs the node-ids in a FRESH worktree via
-    ``confirm_main_tip_failure_is_real`` — the sole suppression authority —
-    before filing anything; a false ``False`` merely pays for the retry as
-    before.
-
-    Retry-on-flake: when the first ``run_full_verification`` call fails (and its
-    category is NOT one of the infra sentinels above, NOT ``INFRA_TIMEOUT``, and
-    the pre-filter did not short-circuit), the function re-runs it ONCE in the
-    same pinned worktree (idempotent; no second ``git worktree add``).  **The
-    retry reuses first-pass worktree state by design** — no cleanup of temp
-    files, partially-written DBs, or caches is performed before the re-run.  This is intentional: the
-    purpose is a fast flake-vs-drift heuristic, not a hermetic isolation
-    guarantee.  A first run that fails partway may leave residue that makes the
-    retry non-representative in either direction; the single-retry bound and the
-    two-failure-escalates rule limit the blast radius.  Host CPU is the
-    throughput bottleneck (task 5812), so both passes run with
-    ``max_retries=0`` and an ``INFRA_TIMEOUT`` first pass is returned as-is,
-    never retried in full.  It names no failing test, so the harness's confirm
-    gate cannot check it: the harness files it unless main has moved on, and
-    does not count it as a cold verdict.
-
-    - Retry PASSES → emit a WARNING, append a record to
-      ``verify._suppressed_flake_records`` (durable in-process audit trail), and
-      return ``(main_sha, retry_result)`` so the harness files no drift
-      escalation.  NOTE: this suppresses the flake but **MAY MASK a real
-      intermittent regression** introduced by a merge.  Since task 3095 that
-      masking window is NARROWER but not closed: it is now reachable only when
-      the pre-filter did NOT see the named tests reproduce, i.e. the failure
-      already looks load-induced — and a genuine FULL green is still required
-      to reach it.  A deterministic failure no longer gets a second lottery
-      ticket at being masked.
-    - Retry FAILS → return ``(main_sha, retry_result)`` so deterministic drift
-      still escalates.
-    - Retry hits pytest INTERNALERROR or env_transient → return ``None``
-      (infra, retry next tick).
-
-    Cleanup: scoped ``git worktree remove --force <tmp_path>`` + ``remove_tree``
-    always runs in a ``finally`` block.  NO broad ``git worktree prune`` (DD5
-    guarantee: a broad prune would deregister concurrently-active sibling
-    probe/merge worktrees).
-    """
-    from orchestrator.git_ops import (  # lazy, mirrors verify_failure_is_preexisting_on_main
-        EphemeralWorktreeError,
-        WorktreeKind,
-    )
-
-    try:
-        # Resolve the current main SHA unless the caller pre-resolved it.
-        # Accepting a pre-resolved value eliminates a redundant git rev-parse
-        # subprocess and closes the TOCTOU window between the harness SHA-dedup
-        # gate and the worktree pin (both now use the same resolved value).
-        if main_sha is None:
-            try:
-                main_sha = await git_ops.get_main_sha()
-            except Exception:
-                logger.debug('run_main_tip_sweep: get_main_sha failed', exc_info=True)
-                return None
-        if not main_sha:
-            return None
-
-        # Sweep worktree lifecycle (mint under worktree_base with the
-        # '_mainsweep-' band, retry-on-lock-contention add, GUARANTEED scoped
-        # cleanup on exit — never a broad 'git worktree prune', DD5) is owned
-        # by GitOps.ephemeral_worktree; see its docstring for the full
-        # contract. _provisioned_ephemeral_worktree provisions it before the
-        # body runs.
-        async with _provisioned_ephemeral_worktree(
-            config, git_ops, WorktreeKind.MAIN_SWEEP, main_sha,
-            warm_seed=seed_mode is SweepSeedMode.WARM, role='background',
-        ) as sweep_tree:
-            tmp_path = sweep_tree.path
-            own_roots = (str(tmp_path), *filter(None, [config.build_canon.root]))
-
-            def _enoent_on_self(r: 'VerifyResult') -> bool:
-                """SECONDARY backstop (task 2507): True iff *r* is a
-                not-passed result whose cause_hint names an ENOENT ('No
-                such file or directory' / '[Errno 2]') referencing THIS
-                sweep's own tmp_path — i.e. the worktree vanished mid-run.
-
-                Narrowly scoped to this sweep's own path — deliberately
-                NOT a blanket 'unknown_test_failure' addition to
-                INFRA_TRANSIENT_CATEGORIES, which would silently swallow
-                genuine main-tip drift under that broad category. This is
-                defense-in-depth behind the PRIMARY fix (
-                GitOps.ephemeral_worktree's flock-liveness guard, which
-                stops the warm-lane-GC race that used to cause exactly
-                this ENOENT); it backstops residual worktree-vanish causes
-                (disk fault, a manual ``rm``) after the flock closes the
-                GC race. Compiler errors name CANON (build_canon.root), not
-                tmp_path, for a leg that ran there (PRD C8).
-                """
-                if r.passed or not r.cause_hint:
-                    return False
-                hint_lower = r.cause_hint.lower()
-                return (
-                    ('no such file or directory' in hint_lower or '[errno 2]' in hint_lower)
-                    and any(root in r.cause_hint for root in own_roots)
-                )
-
-            # Run full (unscoped) verification — all discovered subprojects, no scope filter.
-            # role='background' (lowest nice tier — task 2391/PRD T3): the sweep is a
-            # background asyncio.Task with no dispatch/merge/deploy path awaiting it, so
-            # its fan-out should never contend with real task/merge lane verifies.
-            # max_retries=0 (task 5812): no pure-timeout re-runs on either pass.
-            result = await run_full_verification(
-                tmp_path, config, role='background', max_retries=0, event_store=event_store,
-            )
-
-            # pytest INTERNALERROR means the test infrastructure itself crashed (e.g. an
-            # xdist worker was killed by os._exit).  env_transient means a concurrent
-            # `uv sync` elsewhere transiently mutated the shared venv mid-run (vanished
-            # xdist/pip).  Both are infra failures, not drift — return the None sentinel
-            # so the harness retries next tick and files no false-positive drift L1.
-            # The CM's guaranteed cleanup still runs on the way out.
-            if result.category in INFRA_TRANSIENT_CATEGORIES:
-                logger.warning(
-                    'run_main_tip_sweep: %s in first-pass sweep — '
-                    'treating as infra crash, not drift (retrying next tick); '
-                    'cause_hint=%r',
-                    'pytest INTERNALERROR' if result.category == 'pytest_internalerror'
-                    else 'environmental shared-venv transient (env_transient)',
-                    result.cause_hint,
-                )
-                return None
-
-            if _enoent_on_self(result):
-                logger.warning(
-                    'run_main_tip_sweep: sweep worktree %s vanished mid-run '
-                    '(cause_hint=%r) — treating as infra transient, not '
-                    'drift (retrying next tick)',
-                    tmp_path, result.cause_hint,
-                )
-                return None
-
-            if not result.passed:
-                _sha_prefix = main_sha[:12] if main_sha else '?'
-                if result.category == FailureCategory.INFRA_TIMEOUT:
-                    logger.warning(
-                        'run_main_tip_sweep: first-pass sweep timed out at %s '
-                        '(cause_hint=%r) — returning the timeout verdict '
-                        'without a full-suite retry (task 5812)',
-                        _sha_prefix, result.cause_hint,
-                    )
-                    return (main_sha, result)
-                # First pass failed (not an INTERNALERROR).  Re-run once in the same
-                # pinned worktree to distinguish a transient load-sensitive flake from
-                # deterministic drift.  A second worktree add is NOT needed — the
-                # worktree is already pinned at main_sha, so re-running is idempotent.
-                # NOTE: worktree state (temp files, partially-written DBs, caches) from
-                # the first run is NOT reset before the retry — this is intentional (fast
-                # heuristic, not hermetic isolation; see docstring for tradeoff discussion).
-                logger.warning(
-                    'run_main_tip_sweep: first-pass verification failed at %s '
-                    '(category=%r, cause_hint=%r) — retrying once in the same '
-                    'worktree to distinguish transient flake from deterministic drift',
-                    _sha_prefix, result.category, result.cause_hint,
-                )
-
-                # COST pre-filter (task 3095): before paying for a whole
-                # second full-suite run, re-run just the named failing
-                # node-ids in isolation.  A deterministic reproduction means
-                # the full retry is near-certainly wasted work AND that the
-                # sweep would otherwise keep adding minutes of background load
-                # during a red-main investigation.  Only True short-circuits;
-                # False/None both fall through to the unchanged full retry, so
-                # a passing sweep result still requires a genuine FULL green.
-                #
-                # Defense-in-depth: the helper already wraps its own body, so
-                # in practice it cannot raise — but a raise escaping HERE would
-                # hit run_main_tip_sweep's outer `except Exception` and
-                # silently collapse a REAL red-main signal into the None
-                # "no signal" sentinel, dropping the drift on the floor. That
-                # failure mode is severe and silent enough to be worth pinning
-                # against a future edit to the helper, so the call is caught
-                # locally and degraded to "did not short-circuit".
-                _reproduced: bool | None = None
-                if config.main_tip_sweep_isolated_prefilter_enabled:
-                    try:
-                        _reproduced = await _sweep_failure_reproduces_in_isolation(
-                            tmp_path, config, result,
-                        )
-                    except Exception:
-                        logger.warning(
-                            'run_main_tip_sweep: isolated pre-filter raised at '
-                            '%s — falling through to the full-suite retry',
-                            _sha_prefix, exc_info=True,
-                        )
-                if _reproduced is True:
-                    logger.warning(
-                        'run_main_tip_sweep: first-pass failure at %s '
-                        'reproduced deterministically in isolation '
-                        '(category=%r, cause_hint=%r) — skipping the '
-                        'full-suite retry and returning the first-pass '
-                        'failure; the harness confirm gate still adjudicates '
-                        'before any escalation is filed',
-                        _sha_prefix, result.category, result.cause_hint,
-                    )
-                    return (main_sha, result)
-
-                retry = await run_full_verification(
-                    tmp_path, config, role='background', max_retries=0, event_store=event_store,
-                )
-
-                if retry.category in INFRA_TRANSIENT_CATEGORIES:
-                    logger.warning(
-                        'run_main_tip_sweep: retry at %s hit %s — '
-                        'treating as infra crash, not drift (retrying next tick); '
-                        'cause_hint=%r',
-                        _sha_prefix,
-                        'pytest INTERNALERROR' if retry.category == 'pytest_internalerror'
-                        else 'an environmental shared-venv transient (env_transient)',
-                        retry.cause_hint,
-                    )
-                    return None
-
-                if _enoent_on_self(retry):
-                    logger.warning(
-                        'run_main_tip_sweep: sweep worktree %s vanished '
-                        'mid-run on retry (cause_hint=%r) — treating as '
-                        'infra transient, not drift (retrying next tick)',
-                        tmp_path, retry.cause_hint,
-                    )
-                    return None
-
-                if retry.passed:
-                    logger.warning(
-                        'run_main_tip_sweep: first-pass failure at %s did NOT '
-                        'reproduce on retry (first-pass category=%r, '
-                        'cause_hint=%r) — treating as transient flake and '
-                        'suppressing drift escalation. '
-                        'NOTE: retry-on-flake MAY MASK a real intermittent '
-                        'regression introduced by a recent merge.',
-                        _sha_prefix, result.category, result.cause_hint,
-                    )
-                    # Append to the in-process audit registry so suppressed flakes
-                    # remain observable beyond the log stream (tests can inspect
-                    # verify._suppressed_flake_records; operators can too via the
-                    # live object graph).
-                    _suppressed_flake_records.append({
-                        'sha': main_sha,
-                        'first_pass_category': result.category,
-                        'first_pass_cause_hint': result.cause_hint,
-                    })
-                else:
-                    # DETERMINISTIC DRIFT — the exit that used to be silent.
-                    # Before this line the failing-retry return logged NOTHING,
-                    # so from outside the process a confirmed red main and the
-                    # outer `except Exception` swallow below (which also
-                    # returns "nothing") were indistinguishable: the last thing
-                    # the journal held was the first-pass WARNING above, and
-                    # the retry itself can run for hours (5h16m on 2026-09-22).
-                    # An operator watching a red main could not tell "detected,
-                    # handed to the harness" from "dropped on the floor".
-                    logger.warning(
-                        'run_main_tip_sweep: first-pass failure at %s '
-                        'REPRODUCED on retry (category=%r, cause_hint=%r) — '
-                        'deterministic drift confirmed; returning the failing '
-                        'result to the harness, which adjudicates it through '
-                        'confirm_main_tip_failure_is_real and files the '
-                        'red-main L1 unless that gate suppresses it',
-                        _sha_prefix, retry.category, retry.cause_hint,
-                    )
-
-                # Return the retry result: passing (flake suppressed) or failing
-                # (deterministic drift — harness files L1 escalation as usual).
-                return (main_sha, retry)
-
-            return (main_sha, result)
-
-    except EphemeralWorktreeError as e:
-        logger.warning(
-            'run_main_tip_sweep: %s — sweep skipped for this tick', e,
-        )
-        return None
-    except Exception:
-        # THE SWALLOW.  Anything reaching here collapses a possibly-REAL
-        # red-main signal into the None "no signal" sentinel: the harness does
-        # not mark the SHA as swept and files nothing, so a genuine drift is
-        # dropped on the floor until the tip moves.  At DEBUG — below the
-        # journal's effective level — that drop was completely invisible, and
-        # indistinguishable from the (correct) deterministic-drift return
-        # above.  ERROR, with the sha and the phase, so it can never again be
-        # silent.  Control flow is deliberately UNCHANGED (still the sentinel):
-        # raising here would turn a swallowed sweep into a background-service
-        # pass failure, a behaviour change well outside this fix.
-        logger.error(
-            'run_main_tip_sweep: unexpected error during the main-tip sweep '
-            'at %s (phase=sweep-body) — returning the "no signal" sentinel, '
-            'so any red-main drift at this SHA is NOT reported and will be '
-            're-attempted only when the tip advances or the next tick '
-            'resolves a different SHA',
-            (main_sha[:12] if main_sha else '<unresolved>'),
-            exc_info=True,
-        )
-        return None
-
-
-# Bound on isolated-rerun attempts per confirm-gate subproject group (task
-# 2370). A PASS on ANY attempt within this bound is treated as a confirmed
-# flake for that group — mirrors run_main_tip_sweep's single-retry heuristic,
-# widened slightly since this re-run is already scoped to just the named
-# tests (cheap) and serial (verify_cmd.py::serial_confirm_pytest).
-# No config flag: the gate is a strict fail-safe
-# improvement over the status quo (a bare, unconfirmed alarm), so it is
-# always-on.
-_SWEEP_CONFIRM_MAX_ATTEMPTS = 2
-
-#: Generous per-test timeout (seconds) injected into the main-tip-sweep
-#: CONFIRM gate's isolated re-run command via ``_with_pytest_timeout_str``.
-#: Same rationale as ``_MERGE_FLAKE_CONFIRM_TIMEOUT_SECS`` /
-#: ``_SWEEP_PREFILTER_TIMEOUT_SECS``: the
-#: ``[tool.pytest.ini_options] timeout`` default is its own ini key, which
-#: addopts never carries, so without this
-#: explicit override a still-loaded host can starve the isolated confirm
-#: run into a false "still fails" verdict — and unlike the merge gate
-#: (which only holds a merge), a false verdict HERE files a red-main L1.
-#: Kept as a SEPARATE constant from the pre-filter's and the merge gate's
-#: so the three are retuned on their own signals.
-_SWEEP_CONFIRM_TIMEOUT_SECS: int = 300
+# Bound on isolated-rerun attempts per node-id group (task 2370). A PASS on
+# ANY attempt within this bound is treated as a confirmed flake for that
+# group. The re-run is already scoped to just the named tests (cheap) and
+# serial (verify_cmd.py::serial_confirm_pytest).
+_ISOLATED_RERUN_MAX_ATTEMPTS = 2
 
 
 class _RerunOutcome(StrEnum):
@@ -13540,11 +13154,10 @@ class _RerunOutcome(StrEnum):
     engine vocabulary, deliberately distinct from the wire-facing
     :class:`orchestrator.flake_ledger.FlakeVerdict`.
 
-    Exists because ``bool`` cannot say the third thing. ``_run_isolated_confirm_group``'s
-    own log line has always said ``'unconfirmable, not counted as a pass'`` for an
-    infra-sentinel attempt, while its return type collapsed that into the same
-    ``False`` a genuine red produces — the fact lived in a variable and died in a
-    log (INV-2, structured-facts-at-failure). ``confirm_isolated_rerun_verdict``
+    Exists because ``bool`` cannot say the third thing: a bool return
+    collapses an infra-sentinel attempt (unconfirmable, not a pass) into the
+    same ``False`` a genuine red produces, so the fact would live in a variable
+    and die in a log (INV-2, structured-facts-at-failure). ``confirm_isolated_rerun_verdict``
     needs the distinction to map an infra-sentinel re-run to
     ``FlakeVerdict.unconfirmable`` rather than mislabelling it as a real red.
 
@@ -13646,8 +13259,7 @@ def _classify_rerun_result(
     Both call-site engines classify every attempt here. Category-FIRST,
     deliberately independent of the ``passed`` flag: a non-verdict category is
     never trusted as confirmation EITHER WAY, even in the (normally
-    impossible) case it were paired with ``passed=True``, the same rule
-    ``run_main_tip_sweep`` applies.
+    impossible) case it were paired with ``passed=True``.
     """
     if result.category in _RERUN_NON_VERDICT_CATEGORIES:
         cause = (
@@ -13723,14 +13335,12 @@ async def _run_isolated_confirm_group_observation(
     role: CallerVerifyRole,
 ) -> _RerunObservation:
     """Run *module_config* (already scoped + forced-serial) up to
-    ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` times against *worktree*, preserving WHAT
+    ``_ISOLATED_RERUN_MAX_ATTEMPTS`` times against *worktree*, preserving WHAT
     was observed, each attempt judged against *original* by
     ``_classify_rerun_result``.
 
-    The source of truth for this family; ``_run_isolated_confirm_group`` is the
-    one lossier shim over it, kept only because its single legacy caller wants
-    a bool. This is also the ``main_probe`` call-site engine
-    (``_CALL_SITE_POLICY``).
+    The source of truth for this family, and the ``main_probe`` call-site
+    engine (``_CALL_SITE_POLICY``).
 
     Reports ``passed`` as soon as any attempt PASSES (that group is a confirmed
     flake). Otherwise ``failed`` if any attempt produced a genuine red — a real
@@ -13746,16 +13356,16 @@ async def _run_isolated_confirm_group_observation(
     genuine_red: _RerunObservation | None = None
     reproduced: frozenset[str] = frozenset()
     uninformative = _NO_ATTEMPT_OBSERVED
-    for attempt in range(_SWEEP_CONFIRM_MAX_ATTEMPTS):
+    for attempt in range(_ISOLATED_RERUN_MAX_ATTEMPTS):
         try:
             result = await run_verification(
                 worktree, config, module_config, max_retries=0, role=role,
             )
         except Exception:
             logger.debug(
-                'confirm_main_tip_failure_is_real: isolated re-run raised '
+                'isolated re-run raised '
                 '(attempt %d/%d) for %r',
-                attempt + 1, _SWEEP_CONFIRM_MAX_ATTEMPTS, module_config.test_command,
+                attempt + 1, _ISOLATED_RERUN_MAX_ATTEMPTS, module_config.test_command,
                 exc_info=True,
             )
             continue
@@ -13767,43 +13377,13 @@ async def _run_isolated_confirm_group_observation(
             genuine_red = replace(observation, failed_again=reproduced)
             continue
         logger.debug(
-            'confirm_main_tip_failure_is_real: isolated re-run hit %s '
+            'isolated re-run hit %s '
             '(attempt %d/%d) for %r — unconfirmable, not counted as a pass',
             _unconfirmable_rerun_reason(observation), attempt + 1,
-            _SWEEP_CONFIRM_MAX_ATTEMPTS, module_config.test_command,
+            _ISOLATED_RERUN_MAX_ATTEMPTS, module_config.test_command,
         )
         uninformative = observation
     return genuine_red if genuine_red is not None else uninformative
-
-
-async def _run_isolated_confirm_group(
-    worktree: Path,
-    config: 'OrchestratorConfig',
-    module_config: ModuleConfig,
-) -> bool:
-    """Run *module_config* (already scoped + forced-serial) up to
-    ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` times against *worktree*.
-
-    Returns ``True`` as soon as any attempt PASSES (that group is a confirmed
-    flake). Returns ``False`` if every attempt exhausts without a pass —
-    covers a genuine failure, a timeout (``VerifyResult.timed_out`` with
-    ``passed=False``), a ``_RERUN_NON_VERDICT_CATEGORIES`` member (an infra
-    sentinel, or a rejected argv — never trusted as confirmation either way),
-    and a raised exception (caught here so a transient error on one attempt
-    doesn't abort the remaining attempts).
-    Never raises.
-
-    A lossy shim over ``_run_isolated_confirm_group_observation``, which is the
-    outcome-preserving source of truth: both ``failed`` and ``unconfirmable``
-    flatten to ``False`` here, deliberately, so the ONE remaining caller —
-    ``confirm_main_tip_failure_is_real`` — observes no behaviour change at all.
-    (The merge gate and the main probe were the other two callers before they
-    became thin wrappers over ``confirm_isolated_rerun_verdict``, which consumes
-    the observation directly and must NOT lose the distinction.)
-    """
-    return (await _run_isolated_confirm_group_observation(
-        worktree, config, module_config, role='task',
-    )).outcome is _RerunOutcome.passed
 
 
 def node_id_module_candidates(
@@ -13840,15 +13420,11 @@ def _group_node_ids_by_subproject(
     """Map each pytest node-id in *node_ids* to its owning subproject prefix.
 
     PURE (no I/O beyond ``Path.exists`` probes against the on-disk
-    *worktree*), sync, never raises on ordinary input. Extracted from
-    ``confirm_main_tip_failure_is_real`` so the main-tip-sweep isolated
-    pre-filter reuses it rather than the tree gaining a THIRD copy of this
-    block (task 3095). All THREE call sites now share this one implementation
-    — ``confirm_main_tip_failure_is_real``,
-    ``_sweep_failure_reproduces_in_isolation``, and the merge gate
-    ``confirm_merge_verify_flake_suppressible`` (task 3290, which folded in
-    the last inline copy; it passes ``{mc.prefix: mc for mc in
-    module_configs}`` built from its list-shaped parameter).
+    *worktree*), sync, never raises on ordinary input. Extracted so every
+    isolated re-run shares one copy of this block (task 3095); the merge gate
+    ``confirm_merge_verify_flake_suppressible`` folded in the last inline copy
+    (task 3290; it passes ``{mc.prefix: mc for mc in module_configs}`` built
+    from its list-shaped parameter).
 
     For each node-id, the file component (``node_id.split('::', 1)[0]``) is
     probed against EVERY discovered subproject — not just the first match —
@@ -14517,312 +14093,6 @@ async def run_leg_alone(
     return LegAloneRun(LegVerdict.PASSED if result.passed else LegVerdict.FAILED, result)
 
 
-#: Generous per-test timeout (seconds) injected into the main-tip-sweep
-#: isolated PRE-FILTER's re-run command via ``_with_pytest_timeout_str``.
-#: Same rationale as ``_MERGE_FLAKE_CONFIRM_TIMEOUT_SECS``: the
-#: ``[tool.pytest.ini_options] timeout`` default is its own ini key, which
-#: addopts never carries, so without this explicit
-#: override a still-loaded host could starve the isolated run into a false
-#: "reproduces" verdict. Kept as a SEPARATE constant from the merge gate's so
-#: sweep tuning is not coupled to merge-gate tuning (they are retuned on
-#: different signals).
-_SWEEP_PREFILTER_TIMEOUT_SECS: int = 300
-
-
-async def _sweep_failure_reproduces_in_isolation(
-    worktree: Path,
-    config: 'OrchestratorConfig',
-    failing_result: VerifyResult,
-) -> bool | None:
-    """Does *failing_result*'s named failing test set reproduce in ISOLATION?
-
-    A COST pre-filter for ``run_main_tip_sweep``'s expensive full-suite retry
-    — **never a suppression verdict** (task 3095). The sole suppression
-    authority remains the harness's fresh-worktree
-    ``confirm_main_tip_failure_is_real`` gate; this helper only decides
-    whether paying for a second full ``run_full_verification`` is worthwhile.
-
-    Re-runs just the originally-failing node-ids, scoped + forced-serial +
-    generous-timeout, in the sweep's OWN already-pinned *worktree* (no second
-    ``git worktree add``). First-pass residue in that reused tree is
-    deliberately accepted: both error directions are safe by construction (see
-    Returns), so hermetic isolation would buy no precision here.
-
-    Returns:
-        ``True`` — REPRODUCES: at least one named test still fails in
-        isolation, so the failure is deterministic and the full retry is
-        near-certainly wasted work. A spurious True (residue-induced) only
-        skips the retry and hands a FAILING result to the harness, which still
-        re-runs the node-ids in a FRESH worktree before filing — so this
-        direction can never manufacture a false alarm.
-
-        ``False`` — DOES NOT REPRODUCE: every named test passed in isolation,
-        i.e. a suspected contention flake. The caller must run the full retry
-        as before, so a genuine FULL green is still required for the harness's
-        self-heal precondition.
-
-        ``None`` — UNCONFIRMABLE: no recoverable node-id (a lint/type failure
-        or an unparseable crash notice), a node-id owned by no discovered
-        subproject, an infra-sentinel re-run category
-        (``INFRA_TRANSIENT_CATEGORIES`` — never trusted as evidence either
-        way, independent of the ``passed`` flag), or ANY raised exception. The
-        caller falls through to byte-identical pre-3095 behavior.
-
-    Never raises: the whole body is wrapped, and the handler logs at WARNING
-    (not debug) — a pre-filter that keeps silently degrading to the expensive
-    path must be visible in the log stream.
-    """
-    try:
-        # Cheap early-out: nothing named means nothing to re-run — pay no
-        # subprocess at all.
-        node_ids = _extract_failing_test_ids(failing_result.test_output)
-        if not node_ids:
-            return None
-
-        # Discover module configs on the SWEEP worktree (never config's
-        # snapshot — that is for a different worktree/SHA).
-        module_configs = discover_module_configs(worktree)
-
-        groups = _group_node_ids_by_subproject(
-            worktree, module_configs, node_ids,
-            log_label='run_main_tip_sweep prefilter',
-        )
-        # None = an unmapped node-id. An empty dict is unreachable here (the
-        # empty-node_ids early-out above already returned), but `not groups`
-        # keeps a hypothetical {} from being mistaken for "all groups clean"
-        # -> False, which would assert a not-reproduced verdict on zero
-        # evidence.
-        if not groups:
-            return None
-
-        for prefix, group_node_ids in groups.items():
-            scoped_mc = _node_id_test_config(
-                module_configs[prefix], group_node_ids,
-                tree=worktree, timeout_secs=_SWEEP_PREFILTER_TIMEOUT_SECS,
-            )
-            result = await run_verification(
-                worktree, config, scoped_mc, max_retries=0, role='background',
-            )
-            # Category-first, independent of the passed flag (mirrors
-            # run_main_tip_sweep / _run_isolated_confirm_group): an infra
-            # sentinel is evidence of nothing, so it maps to UNCONFIRMABLE
-            # rather than to either verdict.
-            if result.category in INFRA_TRANSIENT_CATEGORIES:
-                logger.info(
-                    'run_main_tip_sweep prefilter: isolated re-run for %s hit '
-                    '%s — unconfirmable, falling through to the full retry',
-                    prefix, result.category,
-                )
-                return None
-            if not result.passed:
-                logger.info(
-                    'run_main_tip_sweep prefilter: %s still failed in '
-                    'isolation (category=%r) — deterministic reproduction',
-                    group_node_ids, result.category,
-                )
-                return True
-
-        return False
-
-    except Exception:
-        logger.warning(
-            'run_main_tip_sweep prefilter: unexpected error — unconfirmable, '
-            'falling through to the full-suite retry',
-            exc_info=True,
-        )
-        return None
-
-
-async def confirm_main_tip_failure_is_real(
-    config: 'OrchestratorConfig',
-    git_ops: object,
-    failing_result: VerifyResult,
-    *,
-    main_sha: str,
-) -> bool:
-    """Confirm a main-tip-sweep failure is real before the harness files an alarm.
-
-    ``run_main_tip_sweep``'s own full-suite retry runs in the SAME contended
-    worktree, so a load-induced xdist flake reliably fails twice and still
-    reaches the harness as "drift" — the false-positive source behind
-    esc-main-sweep-ea2bd3c95e33-2 and the 2026-07-09 park_stop/symlink-loop
-    incidents. This function is the harness's confirm-before-alarm gate: it
-    extracts the named failing pytest node-ids from *failing_result*, and
-    re-runs JUST those tests, in ISOLATION (scoped + serial in the confirm
-    form, ``verify_cmd.py::serial_confirm_pytest``, plus an explicit generous
-    ``--timeout``), in a FRESH probe worktree pinned at *main_sha* — never
-    the sweep's own contended worktree.
-
-    The ``--timeout`` (``_SWEEP_CONFIRM_TIMEOUT_SECS``, task 3290) is not
-    cosmetic: pyproject's ``[tool.pytest.ini_options] timeout`` default is
-    its own ini key, which addopts never carries, so without the
-    override a still-loaded host could starve this confirmation into a
-    false "still fails" verdict — which here means filing a red-main L1
-    escalation for a flake, the exact false positive this gate exists to
-    prevent.
-
-    Returns:
-        ``False`` (suppress the alarm) ONLY when every named failing test
-        demonstrably PASSES on isolated re-run (within
-        ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` attempts per owning subproject). On
-        suppress, logs a non-blocking INFO note and appends an entry to
-        ``_suppressed_flake_records`` (``'suppressed_via': 'isolated_rerun'``)
-        so the flake stays observable for de-flaking.
-
-        ``True`` (file the alarm) for every other path — the hard "never
-        mask a REAL red" constraint:
-          - *failing_result* has no recoverable node-id (a non-test failure
-            such as a lint/type error, or an unparseable worker-crash notice).
-          - A node-id doesn't map to any subproject discovered in the probe
-            worktree.
-          - ``git worktree add --detach`` fails after retries.
-          - Module discovery, the isolated re-run, or any other step raises,
-            times out, or comes back with an infra-sentinel category
-            (``pytest_internalerror``/``env_transient``) on every attempt.
-          - Any unexpected exception during confirmation.
-
-    The probe worktree is created under ``git_ops.worktree_base`` with a
-    ``_mainsweepconfirm-<hex>`` prefix — distinct from ``_mainsweep-``/
-    ``_mainprobe-``/``_merge-`` so the disk-pressure prune never reclaims it
-    mid-run, and distinct from the sweep's own worktree so this confirmation
-    is never contended by the same load that produced the original flake.
-    Cleanup (scoped ``git worktree remove --force`` + ``remove_tree``)
-    always runs in a ``finally`` block; no broad ``git worktree prune`` (DD5
-    guarantee — mirrors ``run_main_tip_sweep``/
-    ``verify_failure_is_preexisting_on_main``). Before the re-runs it is
-    provisioned like the sweep's worktree (``_provision_main_tip_worktree``),
-    so a failure that only an unprovisioned environment produces is never
-    confirmed; it stays unseeded (cold).
-
-    Node-id -> subproject mapping: module configs are freshly re-discovered
-    on the probe worktree (never reused from *config* — that snapshot is for
-    a different worktree/SHA). Each node-id's file component is checked for
-    existence as ``<worktree>/<mc.prefix>/<relpath>`` (subproject-relative
-    node-id, the common case for the sweep's aggregated per-subproject
-    output) or ``<worktree>/<relpath>`` (already worktree-root-relative /
-    prefix-qualified). Node-ids owned by the same subproject are grouped into
-    one scoped+serial re-run. If a node-id's relative path happens to exist
-    under more than one discovered subproject, the first (by module-config
-    discovery order) is used and a WARNING is logged — this is a low-
-    likelihood, non-fatal ambiguity, not a fail-safe-to-alarm path.
-    """
-
-    _sha_prefix = main_sha[:12] if main_sha else '?'
-
-    # Cheap early-out: no recoverable node-id means nothing to confirm — pay
-    # no worktree-add cost at all.
-    node_ids = _extract_failing_test_ids(failing_result.test_output)
-    if not node_ids:
-        logger.info(
-            'confirm_main_tip_failure_is_real: no recoverable node-id in '
-            'failure output at %s (category=%r) — unconfirmable, filing alarm',
-            _sha_prefix, failing_result.category,
-        )
-        return True
-
-    tmp_path: Path | None = None
-    worktree_added: bool = False
-    try:
-        base: Path = git_ops.worktree_base  # type: ignore[union-attr]
-        base.mkdir(parents=True, exist_ok=True)
-        tmp_path = base / f'_mainsweepconfirm-{uuid.uuid4().hex[:8]}'
-
-        # Retry worktree add on transient git lock contention, mirroring
-        # run_main_tip_sweep / verify_failure_is_preexisting_on_main.
-        _MAX_ADD_RETRIES = 3
-        rc, _, err = 1, '', 'not attempted'
-        for _attempt in range(_MAX_ADD_RETRIES):
-            rc, _, err = await run_in_worktree_triple(
-                ['git', 'worktree', 'add', '--detach', str(tmp_path), main_sha],
-                cwd=config.project_root,  # type: ignore[union-attr]
-            )
-            if rc == 0:
-                worktree_added = True
-                break
-            if _attempt < _MAX_ADD_RETRIES - 1:
-                await asyncio.sleep(0.5 * (_attempt + 1))
-        if not worktree_added:
-            logger.warning(
-                'confirm_main_tip_failure_is_real: worktree add failed after '
-                '%d retries (rc=%d): %s — cannot confirm, filing alarm',
-                _MAX_ADD_RETRIES, rc, err,
-            )
-            return True
-
-        try:
-            module_configs = discover_module_configs(tmp_path)
-        except Exception:
-            logger.debug(
-                'confirm_main_tip_failure_is_real: module discovery raised',
-                exc_info=True,
-            )
-            return True
-
-        # Map each node-id to its owning subproject via the shared helper
-        # (see its docstring for the probe rules). Any unmapped node-id
-        # returns None and fails safe to alarm — no guessing which subproject
-        # a node-id belongs to.
-        groups = _group_node_ids_by_subproject(
-            tmp_path, module_configs, node_ids,
-            log_label='confirm_main_tip_failure_is_real',
-        )
-        if groups is None:
-            logger.info(
-                'confirm_main_tip_failure_is_real: an extracted node-id did '
-                'not map to a discovered subproject at %s — unconfirmable, '
-                'filing alarm',
-                _sha_prefix,
-            )
-            return True
-
-        await _provision_main_tip_worktree(tmp_path, config, role='task')
-
-        # Each subproject group gets its own scoped + forced-serial isolated
-        # re-run. ALL groups must confirm green to suppress.
-        for prefix, group_node_ids in groups.items():
-            scoped_mc = _node_id_test_config(
-                module_configs[prefix], group_node_ids,
-                tree=tmp_path, timeout_secs=_SWEEP_CONFIRM_TIMEOUT_SECS,
-            )
-            if not await _run_isolated_confirm_group(tmp_path, config, scoped_mc):
-                return True
-
-        logger.info(
-            'confirm_main_tip_failure_is_real: sweep flake suppressed: %s '
-            'failed under load, passed on isolated re-run at %s',
-            node_ids, _sha_prefix,
-        )
-        _suppressed_flake_records.append({
-            'sha': main_sha,
-            'node_ids': node_ids,
-            'first_pass_category': failing_result.category,
-            'first_pass_cause_hint': failing_result.cause_hint,
-            'suppressed_via': 'isolated_rerun',
-        })
-        return False
-
-    except Exception:
-        logger.debug('confirm_main_tip_failure_is_real: unexpected error', exc_info=True)
-        return True
-    finally:
-        # Scoped cleanup: remove only this specific probe worktree.
-        # INTENTIONALLY NO 'git worktree prune' (DD5 guarantee).
-        if worktree_added and tmp_path is not None:
-            try:
-                await run_in_worktree_triple(
-                    ['git', 'worktree', 'remove', '--force', str(tmp_path)],
-                    cwd=config.project_root,  # type: ignore[union-attr]
-                )
-            except Exception:
-                logger.debug(
-                    'confirm_main_tip_failure_is_real: worktree remove failed',
-                    exc_info=True,
-                )
-        if tmp_path is not None:
-            with contextlib.suppress(Exception):
-                await remove_tree(tmp_path, ignore_errors=True)
-
-
 # ---------------------------------------------------------------------------
 # Merge-gate single flake-retry (PRD task α, cpu-load-robust-verify-prd.md)
 # ---------------------------------------------------------------------------
@@ -14838,9 +14108,8 @@ _MERGE_FLAKE_CONFIRM_TIMEOUT_SECS = 300
 
 #: Generous per-test timeout (seconds) injected into the main-probe confirm
 #: gate's isolated re-run command via ``_with_pytest_timeout_str``. A
-#: SEPARATE constant from ``_SWEEP_CONFIRM_TIMEOUT_SECS`` /
-#: ``_MERGE_FLAKE_CONFIRM_TIMEOUT_SECS`` so the three are retuned on their own
-#: signals. Same rationale as both: the ``[tool.pytest.ini_options] timeout``
+#: SEPARATE constant from ``_MERGE_FLAKE_CONFIRM_TIMEOUT_SECS`` so the two are
+#: retuned on their own signals. Same rationale: the ``[tool.pytest.ini_options] timeout``
 #: default is its own ini key, which addopts never carries,
 #: so without this explicit override a still-loaded host can starve the
 #: isolated confirm run into a false "still fails" verdict — and here that
@@ -15477,8 +14746,7 @@ async def confirm_isolated_rerun_verdict(
 
     Node-id -> subproject mapping DELEGATES to
     ``_group_node_ids_by_subproject`` over ``{mc.prefix: mc for mc in
-    module_configs}`` — the same shared helper ``confirm_main_tip_failure_is_real``
-    and the sweep pre-filter use. The list -> dict conversion is
+    module_configs}`` — the same shared helper the main probe uses. The list -> dict conversion is
     order-preserving on a prefix-deduped list, so candidate iteration and
     first-wins ambiguity resolution are unchanged. The mapping runs over the
     GIVEN *module_configs* + *worktree*, never re-discovered. With no
@@ -15795,7 +15063,7 @@ _CALL_SITE_POLICY: dict[FlakeCallSite, _RerunPolicy] = {
         refuses_partially_measured_sessions=False,
         unmapped_log_tail='keeping the preexisting verdict',
         error_log_tail='keeping the preexisting verdict',
-        # The BOUNDED _SWEEP_CONFIRM_MAX_ATTEMPTS loop, at max_retries=0 and the
+        # The BOUNDED _ISOLATED_RERUN_MAX_ATTEMPTS loop, at max_retries=0 and the
         # probe caller's role; no is_merge_verify.
         engine=_run_isolated_confirm_group_observation,
         log_success=_log_main_probe_success,
@@ -15836,7 +15104,7 @@ async def confirm_merge_verify_flake_suppressible(
     on a scoped + forced-serial + generous-timeout isolated re-run in the GIVEN
     merge *worktree* at the merge SHA (INV-3: the exact tree being gated; no
     ``git worktree add``/``remove``, no cleanup ``finally``). Single-shot per
-    node-id group (PRD §5.1), not the sweep's 2-attempt loop — the merge_gate
+    node-id group (PRD §5.1), not the main probe's 2-attempt loop — the merge_gate
     policy's engine.
 
     The verdict is returned WHOLE (task ε). β mapped every non-suppressing
@@ -15928,7 +15196,7 @@ async def _main_probe_failure_is_isolated_flake(
     and returns its observation UNCHANGED, as
     :func:`confirm_merge_verify_flake_suppressible` does for the merge gate
     (task 15275). The main_probe entry in ``_CALL_SITE_POLICY`` carries this site's
-    calibration — the bounded ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` re-run engine,
+    calibration — the bounded ``_ISOLATED_RERUN_MAX_ATTEMPTS`` re-run engine,
     ``_MAIN_PROBE_CONFIRM_TIMEOUT_SECS`` (a constant SEPARATE from the merge
     gate's by design; the two are retuned on different signals), and no
     partially-measured-session refusal. The "another leg is not clean"
@@ -15957,7 +15225,7 @@ async def _main_probe_failure_is_isolated_flake(
         node-id that maps to no discovered subproject (nor, with *module_configs*
         empty, to the root fallback), and an infra-sentinel re-run category
         (``INFRA_TRANSIENT_CATEGORIES`` — never trusted as confirmation) after
-        ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` attempts. Any unexpected exception
+        ``_ISOLATED_RERUN_MAX_ATTEMPTS`` attempts. Any unexpected exception
         becomes ``fails_in_isolation`` naming nothing inside the discriminator
         (INV-1: it never raises).
 
@@ -15968,10 +15236,8 @@ async def _main_probe_failure_is_isolated_flake(
     *module_configs* SOURCE (reviewer_comprehensive finding 5): this is the
     CALLER's snapshot — discovered on the task branch's worktree by
     ``verify_failure_is_preexisting_on_main``'s own caller — reused as-is
-    rather than re-discovered on *probe_worktree*, unlike
-    ``confirm_main_tip_failure_is_real`` (which re-runs
-    ``discover_module_configs`` against its own fresh probe tree). This is
-    consistent with, not a new departure from,
+    rather than re-discovered on *probe_worktree*. This is consistent with,
+    not a new departure from,
     ``verify_failure_is_preexisting_on_main``'s own PRE-EXISTING behaviour:
     it already runs ``run_scoped_verification(tmp_path, config,
     module_configs, ...)`` — the same branch-side *module_configs* — against

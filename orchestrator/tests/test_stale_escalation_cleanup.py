@@ -130,11 +130,11 @@ def harness(tmp_path: Path, mock_orch_config) -> Harness:
     # background task is spawned inside a unit test.  Mirrors the _neutralise
     # idiom in test_harness_park_stop.py.
     h._start_merge_worker = AsyncMock()
-    # The periodic main-tip sweep (task 1832) and no-landings circuit-breaker
-    # (task θ/1893) loops are neutralised at the config level — mock_orch_config
-    # sets main_tip_sweep_enabled/no_landings_breaker_enabled to False, so
-    # _build_lifecycle_registry() never registers their BackgroundService and
-    # run() spawns no real asyncio.Task for either (task 2241, W10-η).
+    # The no-landings circuit-breaker (task θ/1893) loop is neutralised at the
+    # config level — mock_orch_config sets no_landings_breaker_enabled to
+    # False, so _build_lifecycle_registry() never registers its
+    # BackgroundService and run() spawns no real asyncio.Task for it
+    # (task 2241, W10-η).
 
     return h
 
