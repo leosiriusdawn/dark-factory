@@ -101,6 +101,7 @@ class _Ports:
     halt_after_nth: int = 1
     calls: list[tuple[Any, ...]] = dataclasses.field(default_factory=list)
     merges: list[DocsMerge] = dataclasses.field(default_factory=list)
+    spent: list[int] = dataclasses.field(default_factory=list)
 
     def names(self) -> list[str]:
         return [call[0] for call in self.calls]
@@ -165,6 +166,9 @@ class _Ports:
 
     def abandoned(self, req: MergeRequest) -> bool:
         return self.abandon
+
+    def retry_spent(self, req: MergeRequest, total: int) -> None:
+        self.spent.append(total)
 
     def halted(self) -> bool:
         return self.halt_after is not None and self.names().count(self.halt_after) >= self.halt_after_nth
@@ -382,6 +386,50 @@ class TestItsOwnCasLoop:
         assert result == DocsAbandoned()
         assert 'advance' not in ports.names()
         assert 'discard' in ports.names() and ports.names()[-1] == 'release_host'
+
+
+class TestItsRetriesResumeFromWhatWasSpent:
+
+    async def test_each_lost_cas_reports_the_new_total(self, scene: _Scene) -> None:
+        ports = scene.ports()
+        ports.advances = [ports.lost_cas(), ports.lost_cas()]
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'done'
+        assert ports.spent == [1, 2]
+
+    async def test_a_landing_started_part_spent_gets_only_the_rest(self, scene: _Scene) -> None:
+        ports = scene.ports()
+        ports.advances = [ports.lost_cas() for _ in range(3)]
+
+        result = await land_docs_request(
+            ports, scene.request(), max_cas_retries=2, retries_already_spent=1,
+        )
+
+        assert ports.names().count('advance') == 2
+        assert ports.spent == [2]
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'blocked'
+        assert 'after 2 retries' in (result.outcome.reason or '')
+
+    async def test_a_rebase_that_re_verifies_green_reports_its_spend(self, scene: _Scene) -> None:
+        ports = scene.ports()
+        ports.advances = [ports.rebase_after_main_moves({'docs/n.md': 'n\n'})]
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'done'
+        assert ports.spent == [1]
+
+    async def test_without_the_keyword_it_starts_from_nothing_spent(self, scene: _Scene) -> None:
+        ports = scene.ports()
+        ports.advances = [ports.lost_cas() for _ in range(3)]
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=2)
+
+        assert ports.names().count('advance') == 3
+        assert ports.spent == [1, 2]
+        assert isinstance(result, DocsSettled) and 'after 2 retries' in (result.outcome.reason or '')
 
 
 class TestALandingThatRaisesDiscardsItsMerge:

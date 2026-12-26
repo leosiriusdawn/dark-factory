@@ -43,11 +43,16 @@ from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.cas_loop import cas_exhausted_reason
 from orchestrator.merge_lane.durable_state import BudgetKind, LaneDurableState
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltState, OperatorHalt
-from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.intake import MERGE_LANES, enqueue_merge_request
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.types import MergeBounceRegistry, MergeOutcome, MergeRequest
 from orchestrator.merge_lane.worker import ABANDONED_REASON_PREFIX
 from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.narrow_gate_config import (
+    NarrowCommandSet,
+    NarrowGlobalCommands,
+    NarrowMergeGateConfig,
+)
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -77,6 +82,9 @@ class Advance(enum.Enum):
 
     HOLD = 'hold'
     """Hold until the process dies."""
+
+    REAL = 'real'
+    """Advance main for real."""
 
 
 class ScriptedAdvanceGitOps(GitOps):
@@ -111,6 +119,10 @@ class ScriptedAdvanceGitOps(GitOps):
         if step is Advance.HOLD:
             self.held.set()
             await asyncio.Event().wait()
+        if step is Advance.REAL:
+            return await super().advance_main(
+                merge_sha, merge_worktree, branch, max_attempts, expected_main, reverify_on_rebase,
+            )
         return AdvanceOutcome('cas_failed')
 
 
@@ -252,6 +264,66 @@ class TestRetryBudgetsSurviveARestart:
         assert git_ops.calls == 2
         assert outcome.status == 'blocked'
         assert outcome.reason == cas_exhausted_reason('race', 2)
+
+
+DOCS_LANE = NarrowMergeGateConfig(
+    enabled=True, docs_paths=['*.md'],
+    global_commands=NarrowGlobalCommands(docs=NarrowCommandSet(test_command='true')),
+)
+"""The narrow gate on, with a docs command set, so a ``*.md``-only request lands inline on the docs gate."""
+
+
+class TestDocsLandingRetriesSurviveARestart:
+    """The docs lane's inline landing (``docs_landing.py``) spends the same per-request landing budget."""
+
+    async def test_a_docs_landing_keeps_the_retries_it_spent_before_a_kill(
+        self, tmp_path: Path,
+    ) -> None:
+        git_ops = ScriptedAdvanceGitOps(seed_repo(tmp_path / 'repo', README_SEED))
+        scene = _scene(tmp_path, git_ops, narrow_merge_gate=DOCS_LANE)
+        request = await branch_merge_request(git_ops, scene.config, 'readme', filename='README.md')
+
+        git_ops.next_process(Advance.LOSE, then=Advance.HOLD)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        first = scene.lane(queue, run_id='first')
+        first.MAX_CAS_RETRIES = 2
+        run = asyncio.create_task(first.run())
+        await enqueue_merge_request(queue, request, None)
+        try:
+            await LaneRun(run).reaches(
+                git_ops.held, label='the second docs advance held', unresolved=[request],
+            )
+        finally:
+            await killed(first, run)
+        first_calls = git_ops.calls
+
+        git_ops.next_process(then=Advance.LOSE)
+        second, _, recovered = await scene.restarted(run_id='second')
+        second.MAX_CAS_RETRIES = 2
+        async with running_lane(second) as run_two:
+            exhausted = await run_two.outcome(recovered[0])
+        second_calls = git_ops.calls
+
+        git_ops.next_process(Advance.LOSE, then=Advance.REAL)
+        third, third_queue, left_over = await scene.restarted(run_id='third')
+        third.MAX_CAS_RETRIES = 2
+        control = await branch_merge_request(git_ops, scene.config, 'control', filename='control.md')
+        async with running_lane(third) as run_three:
+            await enqueue_merge_request(third_queue, control, None)
+            landed = await run_three.outcome(control)
+        kept = LaneDurableState.for_project(git_ops.project_root).counters(BudgetKind.LANDING_RETRY)
+
+        assert request.lane == 'docs'
+        assert first_calls == 2
+        assert [(r.request_id, r.lane) for r in recovered] == [(request.request_id, 'docs')]
+        assert second_calls == 2
+        assert exhausted.status == 'blocked'
+        assert 'did not settle after 2 retries' in (exhausted.reason or '')
+        assert left_over == []
+        assert control.lane == 'docs'
+        assert landed.status == 'done'
+        assert git_ops.calls == 2
+        assert dict(kept) == {}
 
 
 T0 = datetime(2026, 12, 26, 9, 0, tzinfo=UTC)
