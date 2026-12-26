@@ -1347,12 +1347,15 @@ class TestCheckScopeInvariant:
             'lock-module granularity, not file granularity'
         )
 
+    @pytest.mark.parametrize(('plan_files', 'metadata_files'), [
+        pytest.param(['a.py', 'b.py'], ['a.py', 'b.py'], id='equal-lists'),
+        pytest.param(['pkg_a/mod/x.py'], 'pkg_a/mod/x.py', id='plain-string-files'),
+    ])
     async def test_consistent_plan_and_metadata_files_no_escalation(
-        self, config, git_ops, task_assignment, tmp_path,
+        self, config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
     ):
         workflow, scheduler, queue = self._arrange(
-            config, git_ops, task_assignment, tmp_path,
-            ['a.py', 'b.py'], ['a.py', 'b.py'],
+            config, git_ops, task_assignment, tmp_path, plan_files, metadata_files,
         )
 
         await workflow._check_scope_invariant()

@@ -3265,56 +3265,34 @@ class TestUnionTrainScopeAlphaStrip:
         assert 'crates' in union_files
         assert 'crates/reify-eval/src/lib.rs' in union_files
 
-    def test_file_level_member_files_behaviour_preserved(self, tmp_path: Path):
-        """Non-regression: an all-file-level metadata.files list derives the
-        same module set as before the migration (no dirs to strip)."""
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.plan = {'files': []}
-        wf._resolve_module_configs = lambda modules=None: modules  # type: ignore[method-assign,return-value]
-
-        members = [
-            {'metadata': {'files': ['crates/reify-compiler/src/foo.rs']}},
-        ]
-
-        _union_files, union_modules = wf._union_train_scope(members)
-
-        assert union_modules == ['mod_a', 'crates/reify-compiler']
-
-    def test_plain_string_member_files_is_one_path_and_the_retired_key_is_unread(
-        self, tmp_path: Path,
+    @pytest.mark.parametrize('member_metadata', [
+        pytest.param(
+            {'files': ['crates/reify-compiler/src/foo.rs']}, id='file-level-list',
+        ),
+        pytest.param(
+            {
+                'files': 'crates/reify-compiler/src/foo.rs',
+                'files_to_modify': ['other/pkg/b.py'],
+            },
+            id='plain-string-files-and-retired-key',
+        ),
+    ])
+    def test_file_level_member_files_behaviour_preserved(
+        self, tmp_path: Path, member_metadata: dict,
     ):
-        """A member's str metadata.files is one declared path (PRD
+        """Non-regression: an all-file-level metadata.files list derives the
+        same module set as before the migration (no dirs to strip).
+
+        A member's str metadata.files is one declared path (PRD
         review-all-s10 C4), never walked character by character, and its
         retired files_to_modify contributes neither files nor locks."""
         wf = _make_workflow(tmp_path=tmp_path)
         wf.plan = {'files': []}
         wf._resolve_module_configs = lambda modules=None: modules  # type: ignore[method-assign,return-value]
 
-        members = [
-            {'metadata': {
-                'files': 'crates/reify-compiler/src/foo.rs',
-                'files_to_modify': ['other/pkg/b.py'],
-            }},
-        ]
+        members = [{'metadata': member_metadata}]
 
         union_files, union_modules = wf._union_train_scope(members)
 
         assert union_files == ['crates/reify-compiler/src/foo.rs']
         assert union_modules == ['mod_a', 'crates/reify-compiler']
-
-
-@pytest.mark.asyncio
-class TestScopeInvariantReadsDeclaredFiles:
-    """The merge-entry tripwire reads metadata.files through
-    shared.declared_files: a str value is one path."""
-
-    async def test_plain_string_metadata_files_covering_the_plan_is_no_divergence(
-        self, tmp_path: Path,
-    ):
-        wf = _make_workflow(tmp_path=tmp_path)
-        wf.plan = {'files': ['pkg_a/mod/x.py']}
-        wf.escalation_queue = EscalationQueue(tmp_path / 'queue')
-
-        await wf._check_scope_invariant(backend_metadata={'files': 'pkg_a/mod/x.py'})
-
-        assert wf.escalation_queue.get_by_task(wf.task_id, status='pending') == []
