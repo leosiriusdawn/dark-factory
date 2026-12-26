@@ -3,7 +3,8 @@ takes requests in (task 9935).
 
 Every recorded key is additive: ``merge_queued`` names the request, its lane, tier, pin,
 head and age; ``merge_dequeued`` names the pick and everything still waiting at
-that instant; ``merge_verify`` names the requests the verify covered. Each
+that instant; ``merge_verify`` names the requests the verify covered and,
+when its chain build stopped short, where and why (task 7259). Each
 scene drives a real lane over a real tmp repo and reads the rows a real
 ``EventStore`` wrote. Recording must never change what the lane does, so the
 scenes without a lookup, or with a raising one, must land exactly as the
@@ -112,7 +113,16 @@ class _Scene:
         worktree = (await self.git_ops.create_worktree(task_id)).path
         (worktree / (filename or f'{task_id}.py')).write_text(content or f'v_{task_id} = 1\n')
         await self.git_ops.commit(worktree, f'{task_id}: own work')
-        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+        head = await _head_of(worktree)
+        return self._queued(task_id, worktree, snapshot_tip=head if snapshot_tip else None)
+
+    async def request_at_tip_of(self, task_id: str, other: MergeRequest) -> MergeRequest:
+        """A request whose branch sits at *other*'s branch tip, adding no commit of its own."""
+        worktree = (await self.git_ops.create_worktree(task_id)).path
+        await _run(['git', 'reset', '--hard', await _head_of(other.worktree)], cwd=worktree)
+        return self._queued(task_id, worktree, snapshot_tip=None)
+
+    def _queued(self, task_id: str, worktree: Path, *, snapshot_tip: str | None) -> MergeRequest:
         return MergeRequest(
             task_id=task_id,
             branch=QueuedBranch.parse(f'task/{task_id}', _GIT.branch_prefix),
@@ -123,7 +133,7 @@ class _Scene:
             config=self.config,
             result=asyncio.get_running_loop().create_future(),
             merge_first_enqueued_at=_FIRST_SUBMITTED,
-            snapshot_tip=head.strip() if snapshot_tip else None,
+            snapshot_tip=snapshot_tip,
         )
 
     async def submit(self, req: MergeRequest, task_priority: TaskPriorityLookup | None) -> None:
@@ -141,6 +151,11 @@ class _Scene:
 
     def data_of(self, event_type: str, task_id: str) -> list[dict[str, Any]]:
         return [data for tid, data in self.rows(event_type) if tid == task_id]
+
+
+async def _head_of(worktree: Path) -> str:
+    _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+    return head.strip()
 
 
 def _raising(task_id: str) -> TaskPriority:
@@ -373,56 +388,123 @@ class TestWaitingSetAtThePick:
         assert first['waiting_dropped'] == 0
 
 
+async def _held_head_burst(
+    scene: _Scene, head: MergeRequest, followers: list[MergeRequest],
+) -> dict[str, MergeOutcome]:
+    """*head*, whose verify is held, then *followers* arriving in one burst; every outcome."""
+    follower_ids = {req.task_id for req in followers}
+    release, entered = asyncio.Event(), asyncio.Event()
+    verifier = FakeVerifier(sequence=[hangs_until(release, entered=entered)])
+    async with running_lane(scene.lane(verifier, None)):
+        try:
+            await scene.submit(head, None)
+            await wait_responsive(entered.wait(), label='head verify entry')
+            for req in followers:
+                await scene.submit(req, None)
+            await poll_responsive(
+                lambda: any(t in follower_ids for t, _ in scene.rows('merge_dequeued')),
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
+            )
+        finally:
+            release.set()
+        return await _outcomes([head, *followers])
+
+
+def _verify_rows(scene: _Scene) -> list[dict[str, Any]]:
+    rows = [row for _, row in scene.rows('merge_verify')]
+    for row in rows:
+        assert len(row['chain_request_ids']) == len(row['chain_task_ids']) == row['chain_items']
+    return rows
+
+
+def _statuses(outcomes: dict[str, MergeOutcome]) -> dict[str, str]:
+    return {t: o.status for t, o in outcomes.items()}
+
+
 class TestBatchMembersOnMergeVerify:
 
-    async def _burst(self, root: Path, *, chain_cap: int) -> tuple[_Scene, list[MergeRequest]]:
+    async def _burst(self, root: Path, *, chain_cap: int) -> tuple[_Scene, list[MergeRequest], dict[str, MergeOutcome]]:
         """A head whose verify is held, then three followers arriving in one burst."""
         scene = _Scene(root, chain_cap=chain_cap)
         head = await scene.request('bh')
         followers = [await scene.request(t) for t in ('b1', 'b2', 'b3')]
-        release, entered = asyncio.Event(), asyncio.Event()
-        verifier = FakeVerifier(sequence=[hangs_until(release, entered=entered)])
-        async with running_lane(scene.lane(verifier, None)):
-            try:
-                await scene.submit(head, None)
-                await wait_responsive(entered.wait(), label='head verify entry')
-                for req in followers:
-                    await scene.submit(req, None)
-                await poll_responsive(
-                    lambda: any(t in {'b1', 'b2', 'b3'} for t, _ in scene.rows('merge_dequeued')),
-                    timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label='a follower to be dequeued',
-                )
-            finally:
-                release.set()
-            outcomes = await _outcomes([head, *followers])
-        assert {t: o.status for t, o in outcomes.items()} == dict.fromkeys(
-            ('bh', 'b1', 'b2', 'b3'), 'done',
-        )
-        return scene, followers
-
-    @staticmethod
-    def _verify_rows(scene: _Scene) -> list[dict[str, Any]]:
-        rows = [row for _, row in scene.rows('merge_verify')]
-        for row in rows:
-            assert len(row['chain_request_ids']) == len(row['chain_task_ids']) == row['chain_items']
-        return rows
+        return scene, followers, await _held_head_burst(scene, head, followers)
 
     async def test_a_chain_of_three_lists_its_members_as_built(self, tmp_path: Path) -> None:
-        scene, followers = await self._burst(tmp_path, chain_cap=6)
+        scene, followers, outcomes = await self._burst(tmp_path, chain_cap=6)
 
-        (deep,) = [row for row in self._verify_rows(scene) if row['chain_items'] > 1]
+        assert _statuses(outcomes) == dict.fromkeys(('bh', 'b1', 'b2', 'b3'), 'done')
+        (deep,) = [row for row in _verify_rows(scene) if row['chain_items'] > 1]
         assert deep['chain_items'] == 3
         assert deep['chain_request_ids'] == [req.request_id for req in followers]
         assert deep['chain_task_ids'] == ['b1', 'b2', 'b3']
+        assert deep['chain_truncated_reason'] is None
+        assert deep['chain_truncated_at'] is None
 
     async def test_chain_cap_zero_verifies_one_request_at_a_time(self, tmp_path: Path) -> None:
-        scene, _ = await self._burst(tmp_path, chain_cap=0)
+        scene, _, outcomes = await self._burst(tmp_path, chain_cap=0)
 
-        rows = self._verify_rows(scene)
+        assert _statuses(outcomes) == dict.fromkeys(('bh', 'b1', 'b2', 'b3'), 'done')
+        rows = _verify_rows(scene)
         assert {tid for tid, _ in scene.rows('merge_verify')} == {'bh', 'b1', 'b2', 'b3'}
         for (task_id, _), row in zip(scene.rows('merge_verify'), rows, strict=True):
             assert row['chain_items'] == 1
             assert row['chain_task_ids'] == [task_id]
+            assert row['chain_truncated_reason'] is None
+            assert row['chain_truncated_at'] is None
+
+
+class TestChainTruncationOnMergeVerify:
+    """A burst behind a held head whose last follower stops the chain build:
+    the chain-arm row says why, and names that follower."""
+
+    @staticmethod
+    def _assert_truncated_at_b3(scene: _Scene, reason: str) -> None:
+        rows = _verify_rows(scene)
+        (deep,) = [row for row in rows if row['chain_items'] > 1]
+        assert deep['chain_task_ids'] == ['b1', 'b2']
+        assert deep['chain_truncated_reason'] == reason
+        assert deep['chain_truncated_at'] == 'b3'
+        for row in rows:
+            if row is not deep:
+                assert row['chain_truncated_reason'] is None, row
+                assert row['chain_truncated_at'] is None, row
+
+    async def test_a_conflicting_last_follower_truncates_as_conflict(self, tmp_path: Path) -> None:
+        scene = _Scene(tmp_path, chain_cap=6)
+        await scene.commit_shared()
+        head = await scene.request('bh')
+        followers = [
+            await scene.request('b1'),
+            await scene.request(
+                'b2', filename='shared.txt', content=_SHARED.replace('line5\n', 'from-b2\n'),
+            ),
+            await scene.request(
+                'b3', filename='shared.txt', content=_SHARED.replace('line5\n', 'from-b3\n'),
+            ),
+        ]
+
+        outcomes = await _held_head_burst(scene, head, followers)
+
+        statuses = _statuses(outcomes)
+        assert statuses.pop('b3') != 'done', 'b3 conflicts with landed b2'
+        assert statuses == dict.fromkeys(('bh', 'b1', 'b2'), 'done')
+        self._assert_truncated_at_b3(scene, 'conflict')
+
+    async def test_a_last_follower_already_in_the_chain_truncates_as_already_merged(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _Scene(tmp_path, chain_cap=6)
+        head = await scene.request('bh')
+        b1, b2 = await scene.request('b1'), await scene.request('b2')
+        followers = [b1, b2, await scene.request_at_tip_of('b3', b2)]
+
+        outcomes = await _held_head_burst(scene, head, followers)
+
+        statuses = _statuses(outcomes)
+        assert 'b3' in statuses
+        assert {t: statuses[t] for t in ('bh', 'b1', 'b2')} == dict.fromkeys(('bh', 'b1', 'b2'), 'done')
+        self._assert_truncated_at_b3(scene, 'already_merged')
 
 
 class TestTheLaneReadsThePoolOrder:
