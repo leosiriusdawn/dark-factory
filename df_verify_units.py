@@ -6,10 +6,10 @@ $DF_VERIFY_UNITS is the compiled client df_verify_units_client.c, which ``--buil
 client runs ``run`` itself, so no interpreter starts for each test, and it execs every other call to
 this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
 session's detached collector (units/collector.py). ``session --store`` prepares a session on a
-private store, for use by hand or by a fixture. ``close`` stops the collector and prints each
-collected unit, and with ``--show`` everything it observed and wrote; it names on stderr each
-journal Fault, and each journal line that is no record, for which it exits 1. ``run`` given to this
-file execs the client, so both answer the same calls.
+private store, for use by hand or by a fixture; new_session is that call for a caller in Python.
+``close`` stops the collector and prints each collected unit, and with ``--show`` everything it
+observed and wrote; it names on stderr each journal Fault, and each journal line that is no record,
+for which it exits 1. ``run`` given to this file execs the client, so both answer the same calls.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import shlex
 import socket
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -192,14 +192,35 @@ def _session(arguments: argparse.Namespace, seams: Seams) -> int:
             print(built.reason, file=sys.stderr)
             return 1
         client = str(built.path)
+    on = frozenset(member for member in TestUnitClass if member.value in arguments.on)
+    prepared = new_session(store, client, on=on, role=_role(arguments.role), seams=seams)
+    for name, value in prepared.exports.items():
+        print(f'export {name}={shlex.quote(value)}')
+    return 0
+
+
+@dataclass(frozen=True)
+class PreparedSession:
+    """A session prepared on a private store: its directory, and the variables it hands a command,
+    in the order they are printed."""
+
+    directory: Path
+    exports: Mapping[str, str]
+
+
+def new_session(
+    store: Path, client: str, *, on: frozenset[TestUnitClass], role: VerifyRole, seams: Seams = REAL_SEAMS,
+) -> PreparedSession:
+    """A new session directory under *store*, its session.json written: the classes in *on* are on and
+    every other in log, the store's pins pinned, nothing else known (no retry, no warm base, no flake
+    debt, no spot check, no canary), lasting SESSION_LIFETIME. *client* is the built client it names."""
     pins = asyncio.run(TestUnitStore(store / STORE_FILE).pins())
     now = seams.clock()
     sessions = store / SESSIONS_DIR
     sessions.mkdir(parents=True, exist_ok=True)
     session_dir = Path(tempfile.mkdtemp(prefix=f'{now:%Y%m%dT%H%M%S}-', dir=sessions)).absolute()
-    on = [member for member in TestUnitClass if member.value in arguments.on]
     session = Session(
-        role=_role(arguments.role), retry=False, warm_base=False,
+        role=role, retry=False, warm_base=False,
         classes=MappingProxyType({
             member: ClassState.ON if member in on else ClassState.LOG for member in TestUnitClass
         }),
@@ -209,11 +230,10 @@ def _session(arguments: argparse.Namespace, seams: Seams) -> int:
         canary_due=False, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
     )
     (session_dir / journal.SESSION_FILE).write_text(dump_session(session))
-    exports = ((CLIENT_VARIABLE, client), (SESSION_VARIABLE, str(session_dir)),
-               (ON_VARIABLE, ','.join(member.value for member in on)))
-    for name, value in exports:
-        print(f'export {name}={shlex.quote(value)}')
-    return 0
+    return PreparedSession(session_dir, MappingProxyType({
+        CLIENT_VARIABLE: client, SESSION_VARIABLE: str(session_dir),
+        ON_VARIABLE: ','.join(member.value for member in TestUnitClass if member in on),
+    }))
 
 
 def _role(text: str) -> VerifyRole:
