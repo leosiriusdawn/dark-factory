@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -32,6 +33,10 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+
+_TRAIN_AWAIT_BOUND_S = 10.0
+"""A hang guard, not a deadline under test: each awaited step completes as
+soon as the cancel or the enqueue it follows has run."""
 
 
 def _config(tmp_path: Path) -> OrchestratorConfig:
@@ -161,7 +166,7 @@ async def test_an_operator_cancel_of_a_declared_train_blocks_the_tip_and_files_a
     request_id = await _enqueued_request_id(lane)
 
     verdict = lane.cancel_request(request_id)
-    outcome = await asyncio.wait_for(enqueue, 10.0)
+    outcome = await asyncio.wait_for(enqueue, _TRAIN_AWAIT_BOUND_S)
 
     assert verdict.cancelled
     assert verdict.awaited_by_workflow is True, 'the tip workflow awaits its train'
@@ -172,8 +177,9 @@ async def test_an_operator_cancel_of_a_declared_train_blocks_the_tip_and_files_a
     assert request_id in escalation.summary
     assert 'cancelled by an operator' in escalation.summary
     assert escalations.get_by_task('41') == []
+    set_task_status = cast(AsyncMock, workflow.scheduler.set_task_status)
     peer_writes = [
-        call for call in workflow.scheduler.set_task_status.await_args_list
+        call for call in set_task_status.await_args_list
         if call.args and call.args[0] == '41'
     ]
     assert peer_writes == [], 'the peer stays merge-deferred for the tip to re-fire'
@@ -185,10 +191,10 @@ async def test_a_train_cancel_without_an_operator_still_propagates(tmp_path: Pat
     queue: asyncio.Queue = asyncio.Queue()
     workflow.merge_queue = queue
     enqueue = asyncio.create_task(workflow._maybe_enqueue_group_merge())
-    request = await asyncio.wait_for(queue.get(), 10.0)
+    request = await asyncio.wait_for(queue.get(), _TRAIN_AWAIT_BOUND_S)
 
     request.result.cancel()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(enqueue, 10.0)
+        await asyncio.wait_for(enqueue, _TRAIN_AWAIT_BOUND_S)
     assert escalations.get_by_task('42') == []
