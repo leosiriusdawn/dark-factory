@@ -179,6 +179,7 @@ from orchestrator.config import (
     config_unknown_keys_signature,
     load_config,
 )
+from orchestrator.deferral_sweep import SweepContext, SweepMemory, run_deferral_sweep_pass
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS, run_recovery_pass
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -2834,7 +2835,7 @@ class Harness:
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
-        watcher-supervisor, stranded-reconcile, rejoin-wait, main-tip-sweep,
+        watcher-supervisor, stranded-reconcile, deferral-sweep, rejoin-wait, main-tip-sweep,
         no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
         warm-lane-gc, ptodo-liveness-sweep, landing-test-probe,
         deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
@@ -2855,7 +2856,8 @@ class Harness:
         requests still queued at shutdown (task 10941). Each sweep
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796; so does
-        landing-test-probe's, task 12338) — ``BackgroundService`` itself has no
+        landing-test-probe's, task 12338; deferral-sweep's defaults on, task
+        6526) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. deferred-suggestion-recovery always runs,
         with no enable gate (task 12181). The last eight always run: they must keep
@@ -2948,6 +2950,16 @@ class Harness:
                 name='stranded-reconcile',
                 pass_fn=self._run_stranded_reconcile_pass,
                 interval_secs=self.config.stranded_reconcile_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
+            ))
+        if self.config.deferral_sweep_enabled:
+            registry.register(BackgroundService(
+                name='deferral-sweep',
+                pass_fn=functools.partial(self._run_deferral_sweep_pass, SweepMemory()),
+                interval_secs=self.config.deferral_sweep_interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3405,6 +3417,22 @@ class Harness:
         requires an ``Awaitable[None]`` pass_fn (task 2241, W10-η).
         """
         await self._scan_for_terminal_active_tasks()
+
+    async def _run_deferral_sweep_pass(self, memory: SweepMemory) -> None:
+        """The deferral-sweep ``pass_fn``; it reads its collaborators per pass, so a halted scheduler still sweeps."""
+        await run_deferral_sweep_pass(memory, SweepContext(
+            tasks=self.scheduler,
+            queue=self._escalation_queue,
+            events=self.event_store,
+            merge_held=self._merge_lane_held_task_ids,
+            project_id=self.config.fused_memory.project_id,
+            claimant_ttl=timedelta(seconds=self.config.claimant_liveness_ttl_secs),
+            flip_failure_streak=self.config.deferral_flip_failure_streak,
+            worktree_base=self.git_ops.worktree_base,
+            branch_prefix=self.config.git.branch_prefix,
+            session_root=None,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ), now=datetime.now(UTC))
 
     async def _run_rejoin_wait_pass(self) -> None:
         """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
