@@ -34,6 +34,7 @@ from shared.task_deferral import (
     DeferralInvalidReason,
     DeferralKind,
     DeferralRecord,
+    EscalationState,
     HeldBySessionDeferral,
     HeldBySessionRequest,
     InvalidRecord,
@@ -44,6 +45,9 @@ from shared.task_deferral import (
     PlanningDeferral,
     UntilConditionDeferral,
     UntilConditionRequest,
+    UntilEscalationDeferral,
+    UntilEscalationRequest,
+    escalation_state_of,
     lapse_cause,
     needs_human,
     parse_record,
@@ -64,6 +68,7 @@ _MINIMAL_REQUEST_FIELDS = {
     DeferralKind.CARRIED_BY: {'carrier_task_id': 6524},
     DeferralKind.UNTIL_CONDITION: {'condition': 'x'},
     DeferralKind.HELD_BY_SESSION: {'holder_pid': 1234},
+    DeferralKind.UNTIL_ESCALATION: {'escalation_id': 'esc-4681-3'},
     DeferralKind.LEGACY_UNKNOWN: {},
 }
 
@@ -78,6 +83,10 @@ def _held(**fields: object) -> dict[str, object]:
 
 def _carried(**fields: object) -> dict[str, object]:
     return {'kind': 'carried_by', 'carrier_task_id': 6524, **fields}
+
+
+def _escalation(**fields: object) -> dict[str, object]:
+    return {'kind': 'until_escalation', 'escalation_id': 'esc-4681-3', **fields}
 
 
 def _until_request(**fields: object) -> UntilConditionRequest:
@@ -95,13 +104,14 @@ def _held_request(**fields: object) -> HeldBySessionRequest:
 # --- vocabulary --------------------------------------------------------------
 
 
-def test_caller_kinds_are_the_three_kinds_a_caller_may_choose():
+def test_caller_kinds_are_the_four_kinds_a_caller_may_choose():
     caller_kinds = CALLER_KINDS
 
     assert caller_kinds == {
         DeferralKind.CARRIED_BY,
         DeferralKind.UNTIL_CONDITION,
         DeferralKind.HELD_BY_SESSION,
+        DeferralKind.UNTIL_ESCALATION,
     }
     assert isinstance(caller_kinds, frozenset)
     assert caller_kinds <= set(DeferralKind)
@@ -149,6 +159,31 @@ def test_held_by_session_defaults_its_grace():
     assert isinstance(request, HeldBySessionRequest)
     assert request.holder_pid == 1234
     assert request.grace_secs == DEFAULT_GRACE_SECS == 7200
+
+
+def test_until_escalation_names_the_escalation_it_waits_on():
+    request = parse_request(_escalation(reason='Leo rules it'), now=NOW)
+
+    assert isinstance(request, UntilEscalationRequest)
+    assert request.kind is DeferralKind.UNTIL_ESCALATION
+    assert request.escalation_id == 'esc-4681-3'
+    assert request.reason == 'Leo rules it'
+
+
+def test_until_escalation_is_no_server_only_kind():
+    server_only = set(DeferralKind) - CALLER_KINDS - MIGRATION_ONLY_KINDS
+
+    assert DeferralKind.UNTIL_ESCALATION not in server_only
+
+
+def test_escalation_id_at_its_limit_is_accepted():
+    escalation_id = 'esc-' + '9' * 196
+
+    request = parse_request(_escalation(escalation_id=escalation_id), now=NOW)
+
+    assert isinstance(request, UntilEscalationRequest)
+    assert request.escalation_id == escalation_id
+    assert len(escalation_id) == 200
 
 
 def test_legacy_unknown_parses_because_its_row_shape_rule_is_the_gates():
@@ -267,6 +302,40 @@ _REFUSALS = [
     ),
     pytest.param(
         _until(expires_at=_PAST), _R.EXPIRES_AT_NOT_FUTURE, 'expires_at', _PAST, id='past'
+    ),
+    pytest.param(
+        {'kind': 'until_escalation'}, _R.MISSING_FIELD, 'escalation_id', None, id='no-escalation'
+    ),
+    pytest.param(
+        _escalation(escalation_id='  '),
+        _R.MISSING_FIELD,
+        'escalation_id',
+        '  ',
+        id='escalation-blank',
+    ),
+    *(
+        pytest.param(
+            _escalation(escalation_id=escalation_id),
+            _R.INVALID_VALUE,
+            'escalation_id',
+            escalation_id,
+            id=f'escalation-{escalation_id!r}',
+        )
+        for escalation_id in ('esc-1/../x', 'esc 1', 'x-1', 'esc-', 'esc-1\\x')
+    ),
+    pytest.param(
+        _escalation(escalation_id='esc-' + '9' * 197),
+        _R.TEXT_TOO_LONG,
+        'escalation_id',
+        'esc-' + '9' * 197,
+        id='escalation-too-long',
+    ),
+    pytest.param(
+        _escalation(carrier_task_id=6524),
+        _R.FIELD_NOT_ALLOWED,
+        'carrier_task_id',
+        6524,
+        id='escalation-foreign-field',
     ),
     pytest.param([], _R.INVALID_VALUE, 'deferral', [], id='list'),
     pytest.param('carried_by', _R.INVALID_VALUE, 'deferral', 'carried_by', id='str'),
@@ -407,6 +476,16 @@ def test_stamped_held_by_session_keeps_a_custom_grace():
     assert _held_record(grace_secs=900).grace_secs == 900
 
 
+def test_stamped_until_escalation_keeps_the_escalation_and_the_reason():
+    record = _stamped(_escalation(reason='Leo rules it'))
+
+    assert isinstance(record, UntilEscalationDeferral)
+    assert record.kind is DeferralKind.UNTIL_ESCALATION
+    assert record.escalation_id == 'esc-4681-3'
+    assert record.reason == 'Leo rules it'
+    assert record.stamped_by == _AGENT
+
+
 def test_legacy_unknown_may_be_unattributed_with_no_known_entry_time():
     record = _stamped({'kind': 'legacy_unknown'}, deferred_at=None, stamped_by=None)
 
@@ -422,6 +501,9 @@ def test_legacy_unknown_may_be_unattributed_with_no_known_entry_time():
         pytest.param(_held(holder_pid=1234), HOLDER, ['1234', '4242'], id='other-pid'),
         pytest.param(_carried(), HOLDER, ['carried_by', '4242'], id='carried-by'),
         pytest.param(_until(), HOLDER, ['until_condition', '4242'], id='until-condition'),
+        pytest.param(
+            _escalation(), HOLDER, ['until_escalation', '4242'], id='until-escalation'
+        ),
     ],
 )
 def test_stamp_refuses_a_holder_that_does_not_fit_the_kind(raw, holder, named):
@@ -441,6 +523,7 @@ _EVERY_KIND_OF_RECORD = [
     _stamped(_until()),
     _stamped(_held(holder_pid=HOLDER.pid, grace_secs=900), holder=HOLDER),
     _stamped({'kind': 'legacy_unknown'}, deferred_at=None, stamped_by=None),
+    _stamped(_escalation(reason='Leo rules it')),
     PlanningDeferral(deferred_at=STAMPED_AT, stamped_at=STAMPED_AT, stamped_by='orchestrator'),
 ]
 
@@ -589,6 +672,7 @@ _TRIAGED_YESTERDAY = _stamped(_until(), stamped_at=NOW - timedelta(days=1), defe
 _FAR_EXPIRY_STAMPED_LONG_AGO = _stamped(
     _until(expires_at=(NOW + timedelta(days=1)).isoformat()), stamped_at=NOW - timedelta(days=60)
 )
+_ESCALATION_HOLD = _stamped(_escalation(), stamped_at=NOW)
 _LONG_DEAD = NOW - timedelta(days=1)
 
 _LAPSE_CASES = [
@@ -617,12 +701,27 @@ _LAPSE_CASES = [
     pytest.param(_CARRIED, NOW + timedelta(days=365), _LONG_DEAD, None, id='carried-by'),
     pytest.param(_PLANNING, NOW + timedelta(days=365), _LONG_DEAD, None, id='planning'),
     pytest.param(_LEGACY, NOW + timedelta(days=365), _LONG_DEAD, None, id='legacy-unknown'),
+    pytest.param(
+        _ESCALATION_HOLD, NOW + timedelta(days=365), _LONG_DEAD, None, id='until-escalation'
+    ),
 ]
 
 
 @pytest.mark.parametrize(('record', 'now', 'dead_since', 'expected'), _LAPSE_CASES)
 def test_lapse_cause(record, now, dead_since, expected):
     assert lapse_cause(record, now, dead_since) is expected
+
+
+@pytest.mark.parametrize(
+    ('status', 'expected'),
+    [
+        ('pending', EscalationState.PENDING),
+        ('resolved', EscalationState.RULED),
+        ('dismissed', EscalationState.RULED),
+    ],
+)
+def test_escalation_state_of_reads_a_terminal_status_as_ruled(status, expected):
+    assert escalation_state_of(status) is expected
 
 
 def test_lapse_cases_cover_every_cause():
@@ -632,89 +731,173 @@ def test_lapse_cases_cover_every_cause():
 
 
 _NEEDS_HUMAN_CASES = [
-    pytest.param(None, NOW, None, None, NeedsHumanReason.MISSING_RECORD, id='missing'),
-    pytest.param(InvalidRecord('x'), NOW, None, None, NeedsHumanReason.INVALID_RECORD, id='bad'),
-    pytest.param(_LEGACY, NOW, None, None, NeedsHumanReason.LEGACY_UNKNOWN, id='legacy'),
+    pytest.param(None, NOW, None, None, None, NeedsHumanReason.MISSING_RECORD, id='missing'),
     pytest.param(
-        _CARRIED, NOW, TaskStatus.DONE, None, NeedsHumanReason.CLOSABLE, id='carrier-done'
+        InvalidRecord('x'), NOW, None, None, None, NeedsHumanReason.INVALID_RECORD, id='bad'
+    ),
+    pytest.param(_LEGACY, NOW, None, None, None, NeedsHumanReason.LEGACY_UNKNOWN, id='legacy'),
+    pytest.param(
+        _CARRIED, NOW, TaskStatus.DONE, None, None, NeedsHumanReason.CLOSABLE, id='carrier-done'
     ),
     pytest.param(
         _CARRIED,
         NOW,
         TaskStatus.CANCELLED,
         None,
+        None,
         NeedsHumanReason.ORPHANED,
         id='carrier-cancelled',
     ),
     *(
-        pytest.param(_CARRIED, NOW, status, None, None, id=f'carrier-{status}')
+        pytest.param(_CARRIED, NOW, status, None, None, None, id=f'carrier-{status}')
         for status in TaskStatus
         if status not in TERMINAL
     ),
     pytest.param(
-        _CARRIED, NOW, None, None, NeedsHumanReason.CARRIER_MISSING, id='carrier-missing'
+        _CARRIED, NOW, None, None, None, NeedsHumanReason.CARRIER_MISSING, id='carrier-missing'
     ),
-    pytest.param(_PLANNING, NOW + _STALE_PLANNING, None, None, None, id='planning-at-limit'),
+    pytest.param(_PLANNING, NOW + _STALE_PLANNING, None, None, None, None, id='planning-at-limit'),
     pytest.param(
         _PLANNING,
         NOW + _STALE_PLANNING + _US,
         None,
         None,
+        None,
         NeedsHumanReason.STALE_PLANNING,
         id='planning-stale',
     ),
-    pytest.param(_OPEN_ENDED, NOW + _STALE_CONDITION, None, None, None, id='condition-at-limit'),
+    pytest.param(
+        _OPEN_ENDED, NOW + _STALE_CONDITION, None, None, None, None, id='condition-at-limit'
+    ),
     pytest.param(
         _OPEN_ENDED,
         NOW + _STALE_CONDITION + _US,
         None,
         None,
+        None,
         NeedsHumanReason.STALE_CONDITION,
         id='condition-stale',
     ),
-    pytest.param(_TRIAGED_YESTERDAY, NOW, None, None, None, id='condition-triaged-yesterday'),
-    pytest.param(_EXPIRING, _EXPIRES_AT + _OVERDUE, None, None, None, id='expiry-at-limit'),
+    pytest.param(_TRIAGED_YESTERDAY, NOW, None, None, None, None, id='condition-triaged-yesterday'),
+    pytest.param(_EXPIRING, _EXPIRES_AT + _OVERDUE, None, None, None, None, id='expiry-at-limit'),
     pytest.param(
         _EXPIRING,
         _EXPIRES_AT + _OVERDUE + _US,
         None,
         None,
+        None,
         NeedsHumanReason.EXPIRY_OVERDUE,
         id='expiry-overdue',
     ),
-    pytest.param(_FAR_EXPIRY_STAMPED_LONG_AGO, NOW, None, None, None, id='expiry-ahead-old-stamp'),
     pytest.param(
-        _HELD_DEFAULT, NOW, None, None, NeedsHumanReason.LIVENESS_UNKNOWN, id='holder-unknown'
+        _FAR_EXPIRY_STAMPED_LONG_AGO, NOW, None, None, None, None, id='expiry-ahead-old-stamp'
     ),
     pytest.param(
-        _HELD_DEFAULT, NOW, None, Liveness.DEAD, NeedsHumanReason.HOLDER_DEAD, id='holder-dead'
+        _HELD_DEFAULT, NOW, None, None, None, NeedsHumanReason.LIVENESS_UNKNOWN, id='holder-unknown'
+    ),
+    pytest.param(
+        _HELD_DEFAULT,
+        NOW,
+        None,
+        Liveness.DEAD,
+        None,
+        NeedsHumanReason.HOLDER_DEAD,
+        id='holder-dead',
     ),
     pytest.param(
         _HELD_DEFAULT,
         NOW,
         None,
         Liveness.OTHER_HOST,
+        None,
         NeedsHumanReason.HOLDER_OTHER_HOST,
         id='holder-other-host',
     ),
     pytest.param(
-        _HELD_DEFAULT, NOW + timedelta(days=7), None, Liveness.ALIVE, None, id='alive-a-week'
+        _HELD_DEFAULT, NOW + timedelta(days=7), None, Liveness.ALIVE, None, None, id='alive-a-week'
     ),
     pytest.param(
-        _HELD_DEFAULT, NOW + timedelta(days=365), None, Liveness.ALIVE, None, id='alive-a-year'
+        _HELD_DEFAULT,
+        NOW + timedelta(days=365),
+        None,
+        Liveness.ALIVE,
+        None,
+        None,
+        id='alive-a-year',
     ),
-    pytest.param(_OPEN_ENDED, NOW, None, None, None, id='condition-ignores-liveness'),
+    pytest.param(_OPEN_ENDED, NOW, None, None, None, None, id='condition-ignores-liveness'),
     pytest.param(
-        _CARRIED, NOW, TaskStatus.PENDING, Liveness.DEAD, None, id='carried-ignores-liveness'
+        _CARRIED, NOW, TaskStatus.PENDING, Liveness.DEAD, None, None, id='carried-ignores-liveness'
     ),
+    pytest.param(
+        _ESCALATION_HOLD, NOW, None, None, EscalationState.PENDING, None, id='escalation-pending'
+    ),
+    pytest.param(
+        _ESCALATION_HOLD,
+        NOW + timedelta(days=60),
+        None,
+        None,
+        EscalationState.PENDING,
+        None,
+        id='escalation-pending-60-days',
+    ),
+    pytest.param(
+        _ESCALATION_HOLD,
+        NOW,
+        None,
+        None,
+        EscalationState.RULED,
+        NeedsHumanReason.ESCALATION_RULED,
+        id='escalation-ruled',
+    ),
+    pytest.param(
+        _ESCALATION_HOLD,
+        NOW,
+        None,
+        None,
+        EscalationState.NOT_FOUND,
+        NeedsHumanReason.ESCALATION_MISSING,
+        id='escalation-missing',
+    ),
+    pytest.param(
+        _ESCALATION_HOLD,
+        NOW,
+        None,
+        None,
+        None,
+        NeedsHumanReason.ESCALATION_UNKNOWN,
+        id='escalation-unread',
+    ),
+    pytest.param(
+        _CARRIED,
+        NOW,
+        TaskStatus.PENDING,
+        None,
+        EscalationState.RULED,
+        None,
+        id='carried-ignores-escalation',
+    ),
+    pytest.param(
+        _HELD_DEFAULT,
+        NOW,
+        None,
+        Liveness.ALIVE,
+        EscalationState.NOT_FOUND,
+        None,
+        id='held-ignores-escalation',
+    )
 ]
 
 
 @pytest.mark.parametrize(
-    ('record', 'now', 'carrier_status', 'holder_liveness', 'expected'), _NEEDS_HUMAN_CASES
+    ('record', 'now', 'carrier_status', 'holder_liveness', 'escalation', 'expected'),
+    _NEEDS_HUMAN_CASES,
 )
-def test_needs_human(record, now, carrier_status, holder_liveness, expected):
-    assert needs_human(record, now, carrier_status, holder_liveness) is expected
+def test_needs_human(record, now, carrier_status, holder_liveness, escalation, expected):
+    assert (
+        needs_human(record, now, carrier_status, holder_liveness, escalation=escalation)
+        is expected
+    )
 
 
 def test_needs_human_cases_cover_every_reason():
@@ -752,11 +935,11 @@ def test_a_live_holder_is_silent_and_a_killed_one_needs_a_human(sleeping_child):
     record = _stamped(_held(holder_pid=identity.pid), holder=identity, stamped_at=NOW)
     a_week_later = NOW + timedelta(days=7)
 
-    assert needs_human(record, a_week_later, None, liveness(identity)) is None
+    assert needs_human(record, a_week_later, None, liveness(identity), escalation=None) is None
 
     sleeping_child.kill()
     sleeping_child.wait()
 
-    assert needs_human(record, a_week_later, None, liveness(identity)) is (
+    assert needs_human(record, a_week_later, None, liveness(identity), escalation=None) is (
         NeedsHumanReason.HOLDER_DEAD
     )

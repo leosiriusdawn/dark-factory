@@ -28,6 +28,7 @@ from shared.task_deferral import (
     LegacyUnknownDeferral,
     PlanningDeferral,
     UntilConditionDeferral,
+    UntilEscalationDeferral,
     needs_human,
     parse_record,
     parse_utc_timestamp,
@@ -75,6 +76,9 @@ _ONE_RECORD_PER_KIND = {
     DeferralKind.HELD_BY_SESSION: _held(),
     DeferralKind.PLANNING: PlanningDeferral(deferred_at=STAMPED, stamped_at=STAMPED),
     DeferralKind.LEGACY_UNKNOWN: LegacyUnknownDeferral(deferred_at=None, stamped_at=STAMPED),
+    DeferralKind.UNTIL_ESCALATION: UntilEscalationDeferral(
+        escalation_id='esc-1-1', deferred_at=STAMPED, stamped_at=STAMPED,
+    ),
 }
 
 
@@ -148,11 +152,21 @@ class TestDecide:
 
     @pytest.mark.parametrize(
         'kind',
-        [DeferralKind.CARRIED_BY, DeferralKind.PLANNING, DeferralKind.LEGACY_UNKNOWN],
+        [
+            DeferralKind.CARRIED_BY,
+            DeferralKind.PLANNING,
+            DeferralKind.LEGACY_UNKNOWN,
+            DeferralKind.UNTIL_ESCALATION,
+        ],
         ids=lambda k: k.value,
     )
     def test_a_hold_the_sweep_never_ends_holds_quietly(self, kind):
         assert _decide(_ONE_RECORD_PER_KIND[kind]) == Hold()
+
+    def test_an_escalation_hold_still_holds_quietly_two_months_on(self):
+        record = _ONE_RECORD_PER_KIND[DeferralKind.UNTIL_ESCALATION]
+        later = NOW + timedelta(days=60)
+        assert decide(record, later, None, None, False) == Hold()
 
 
 # --- The live rig --------------------------------------------------------------
@@ -611,7 +625,9 @@ class TestHolders:
             assert (await rig.task(held))['status'] == 'deferred'
         assert rig.queue.get_pending() == []
         assert rig.queue.get_by_task(_sentinel(record)) == []
-        assert needs_human(parse_record(record), rig.clock(), None, Liveness.ALIVE) is None
+        assert needs_human(
+            parse_record(record), rig.clock(), None, Liveness.ALIVE, escalation=None,
+        ) is None
 
     async def test_a_restarted_sweep_files_no_second_notice_and_restarts_the_grace(
         self, rig: SweepRig, claude_holder: ClaudeHolder,
