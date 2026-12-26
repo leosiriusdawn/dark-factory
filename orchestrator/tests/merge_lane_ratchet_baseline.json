@@ -223,7 +223,7 @@
     "orchestrator/src/orchestrator/merge_lane/verify_host_low_disk.py": {"cognitive": 10, "function_local_imports": 0, "lines": 203, "prose_lines": 41, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/vouching_verdict.py": {"cognitive": 9, "function_local_imports": 0, "lines": 98, "prose_lines": 26, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/wire.py": {"cognitive": 18, "function_local_imports": 0, "lines": 68, "prose_lines": 8, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/worker.py": {"cognitive": 1540, "function_local_imports": 0, "lines": 17037, "prose_lines": 8217, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/worker.py": {"cognitive": 1540, "function_local_imports": 0, "lines": 17039, "prose_lines": 8219, "reexport_names": 0},
     "orchestrator/src/orchestrator/offline_lane.py": {"cognitive": 34, "function_local_imports": 0, "lines": 424, "prose_lines": 185, "reexport_names": 0},
     "orchestrator/src/orchestrator/recover_main.py": {"cognitive": 3, "function_local_imports": 0, "lines": 79, "prose_lines": 25, "reexport_names": 0},
     "orchestrator/src/orchestrator/warm_lane_pool.py": {"cognitive": 74, "function_local_imports": 0, "lines": 949, "prose_lines": 502, "reexport_names": 0},
