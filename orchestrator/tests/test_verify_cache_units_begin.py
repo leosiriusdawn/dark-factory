@@ -17,6 +17,7 @@ from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
 from df_access_classes import tracked_tree_from_ls_files
@@ -457,3 +458,78 @@ class TestTheCollector:
         late = scene.begin(collector_seams=collector.Seams(clock=lambda: float(next(ticks)), pause=lambda _s: None))
 
         assert isinstance(late, collector.Late)
+
+
+def _cli_seams(collector_seams: collector.Seams = collector.REAL_SEAMS) -> df_verify_units.Seams:
+    return df_verify_units.Seams(
+        clock=lambda: NOW, host=lambda: 'ws', probe=lambda _shim: _NO_TRACER, spawn_collector=lambda _dir: None,
+        collector=collector_seams,
+    )
+
+
+def _call(scene: _Scene, *extra: str, seams: df_verify_units.Seams | None = None) -> int:
+    return df_verify_units.main(
+        ['begin', '--session', str(scene.session_dir), '--programs', str(scene.programs), '--policy', str(scene.policy),
+         '--shim', 'shim.so', *extra],
+        seams=_cli_seams() if seams is None else seams,
+    )
+
+
+class TestBeginCall:
+    def test_it_prints_the_build_answer(self, scene: _Scene, capsys: pytest.CaptureFixture[str]) -> None:
+        scene.holding(classes=_RUST_ON)
+
+        code = _call(scene)
+
+        assert code == 0
+        assert docs.load_build_answer(capsys.readouterr().out) == docs.BuildAnswer((), _left_out(_PROGRAM, _OTHER), ())
+
+    def test_it_takes_the_session_from_the_variable_the_session_hands_its_command(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.start([], [])
+        monkeypatch.setenv(df_verify_units.SESSION_VARIABLE, str(scene.session_dir))
+
+        code = df_verify_units.main(
+            ['begin', '--programs', str(scene.programs), '--policy', str(scene.policy), '--shim', 'shim.so'],
+            seams=_cli_seams(),
+        )
+
+        assert code == 0
+        assert docs.load_build_answer(capsys.readouterr().out).build == (_PROGRAM, _OTHER)
+
+    def test_a_document_naming_what_only_open_is_told_exits_1_naming_the_field(
+        self, scene: _Scene, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.start([], [])
+        scene.programs.write_text(json.dumps(_programs_document(path=_OWN_PROGRAM)))
+
+        code = _call(scene)
+
+        captured = capsys.readouterr()
+        assert (code, captured.out) == (1, '')
+        assert 'path' in captured.err
+
+    def test_a_late_collector_exits_1_naming_it_and_answers_nothing(
+        self, scene: _Scene, lock_held: None, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.holding(classes=_RUST_ON)
+        ticks = itertools.count(step=begin.DRAIN_SECONDS)
+
+        code = _call(scene, seams=_cli_seams(collector.Seams(clock=lambda: float(next(ticks)), pause=lambda _s: None)))
+
+        captured = capsys.readouterr()
+        assert (code, captured.out) == (1, '')
+        assert 'collector' in captured.err
+
+    def test_show_names_each_program_and_why_it_is_built(self, scene: _Scene, capsys: pytest.CaptureFixture[str]) -> None:
+        scene.holding()
+        _write(scene.root / 'src/lib.rs', 'pub fn one() -> u32 { 2 }\n')
+
+        code = _call(scene, '--show')
+
+        lines = capsys.readouterr().err.splitlines()
+        assert code == 0
+        built = [line for line in lines if _PROGRAM in line]
+        assert len(built) == 1 and begin.BuildReason.INPUTS_CHANGED.value in built[0]
+        assert len([line for line in lines if _OTHER in line]) == 1
