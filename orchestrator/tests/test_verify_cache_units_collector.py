@@ -333,6 +333,27 @@ class TestSweep:
         [unit] = collector.load_collected(scene.session_dir)
         assert docs.NotRecordedReason.INCOMPLETE in unit.reasons
 
+    def test_a_trace_that_grows_past_final_wait_to_name_a_process_still_running_is_then_incomplete(
+        self, scene: _Scene,
+    ) -> None:
+        entered = _ended_unit(scene)
+        unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
+        clock = _Clock()
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock, running=lambda pid: pid == 300))
+
+        with held(unit / journal.TRACE_LOCK):
+            sweeping.sweep()
+            clock.now += collector.FINAL_WAIT_SECONDS
+            waiting = sweeping.sweep()
+            with open(unit / journal.TRACE, 'ab') as trace:
+                trace.write(b'300 execve("/bin/sleep", ["sleep", "100"], 0x7ffe /* 3 vars */) = 0\n')
+            late = sweeping.sweep()
+
+        assert waiting == collector.Swept(collected=0, pending=1)
+        assert late == collector.Swept(collected=1, pending=0)
+        [collected] = collector.load_collected(scene.session_dir)
+        assert docs.NotRecordedReason.INCOMPLETE in collected.reasons
+
     def test_a_journal_line_that_is_no_record_is_skipped_and_the_units_around_it_are_collected(
         self, scene: _Scene,
     ) -> None:

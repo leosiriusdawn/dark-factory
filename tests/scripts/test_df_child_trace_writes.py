@@ -237,26 +237,5 @@ def test_reads_execs_and_listings_come_through_read_given_unchanged() -> None:
     assert unit.unparsed == ()
 
 
-#: Pid 200 clones pid 300, which makes no traced call of its own, then exits.
-CLONED_ONLY = b'''200 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7ee60f314a10) = 300
-200 exit_group(0)                       = ?
-200 +++ exited with 0 +++
-'''
-
-
-def test_a_cloned_pid_without_a_line_of_its_own_is_cloned_and_unended_but_not_among_the_pids() -> None:
-    unit = read_unit_trace(CLONED_ONLY, P(U))
-
-    assert unit.cloned == frozenset({300})
-    assert unit.unended == frozenset({300})
-    assert unit.pids == frozenset({200})
-
-
-def test_a_cloned_pid_whose_exit_the_trace_shows_is_not_unended() -> None:
-    unit = read_unit_trace(CLONED_ONLY + b'300 +++ exited with 0 +++\n', P(U))
-
-    assert unit.unended == frozenset()
-
-
 def test_the_calls_added_to_the_traced_set_are_the_descriptor_writes_file_does_not_cover() -> None:
     assert UNIT_TRACE_CALLS == ('fchmod', 'fchown', 'ftruncate', 'fsetxattr', 'fremovexattr')

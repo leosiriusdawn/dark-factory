@@ -40,7 +40,7 @@ from typing import Any, Final
 
 from df_access_classes import TrackedTree, tracked_tree_from_ls_files
 from df_child_trace import FINAL_WAIT_SECONDS as DEFAULT_FINAL_WAIT_SECONDS
-from df_child_trace import lock_released, read_tracer_cpu
+from df_child_trace import lock_released, read_given, read_tracer_cpu
 from df_child_trace_writes import read_unit_trace
 from shared.safe_io import atomic_write_text
 
@@ -499,12 +499,6 @@ def _stat_after_name(process: Path) -> list[str] | None:
     return text[text.rfind(')') + 2:].split()
 
 
-def tree_running(data: bytes, cwd: PurePosixPath, running: Callable[[int], bool]) -> bool:
-    """Whether some process the trace *data* names, on a line of its own or as a clone's result,
-    and does not show ending is *running*; *cwd* is the directory the traced tree started in."""
-    return any(running(pid) for pid in read_unit_trace(data, cwd).unended)
-
-
 def checkout_from_conf(session_dir: Path, policy_key: str) -> Checkout:
     """The checkout a session's conf for *policy_key* names, as git sees it now."""
     conf = read_client_conf(session_dir / journal.CLIENT_DIR / policy_key)
@@ -541,6 +535,14 @@ class Seams:
 REAL_SEAMS: Final = Seams()
 
 
+@dataclass(frozen=True)
+class _Unended:
+    """The pids a unit's trace leaves unended, as read from its first *size* bytes."""
+
+    size: int
+    pids: frozenset[int]
+
+
 class Collector:
     """One session's collector: it reads the journal as it grows and collects each ended unit once
     its trace is final, keeping each policy's checkout and each object format's asker for its life."""
@@ -557,6 +559,7 @@ class Collector:
         self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
+        self._unended: dict[str, _Unended] = {}
         self._done: set[str] = set()
         self._checkouts: dict[str, Checkout | str] = {}
         self._askers: dict[str, Asker] = {}
@@ -587,6 +590,7 @@ class Collector:
             dump_collected(self._session_dir, self._collect(entered, ended))
             _clear(directory, entered)
             self._done.add(unit_dir)
+            self._unended.pop(unit_dir, None)
             collected += 1
         return Swept(collected, pending)
 
@@ -664,13 +668,23 @@ class Collector:
         return self._seams.clock() - first_seen < FINAL_WAIT_SECONDS or not self._tree_running(entered, directory)
 
     def _tree_running(self, entered: journal.Entered, directory: Path) -> bool:
-        """Whether some process the unit's trace names still runs; a trace that cannot be read
-        answers yes, so FINAL_WAIT_SECONDS bounds the wait as for a live process."""
+        """Whether some process the unit's trace names, on a line of its own or as a clone's result,
+        and does not show ending still runs; a trace that cannot be read answers yes, so
+        FINAL_WAIT_SECONDS bounds the wait as for a live process."""
         try:
-            return tree_running((directory / journal.TRACE).read_bytes(), PurePosixPath(entered.cwd),
-                                self._seams.running)
+            unended = self._unended_in(entered.unit_dir, directory / journal.TRACE, PurePosixPath(entered.cwd))
         except _UNIT_FAULTS:
             return True
+        return any(self._seams.running(pid) for pid in unended)
+
+    def _unended_in(self, unit_dir: str, trace: Path, cwd: PurePosixPath) -> frozenset[int]:
+        """The pids *trace* leaves unended, *cwd* being where its tree started; read again only once
+        the trace has grown since this collector last read it."""
+        known = self._unended.get(unit_dir)
+        if known is None or known.size != trace.stat().st_size:
+            data = trace.read_bytes()
+            known = self._unended[unit_dir] = _Unended(len(data), read_given(data, cwd).unended)
+        return known.pids
 
     def _collect(self, entered: journal.Entered, ended: journal.Ended) -> CollectedUnit:
         checkout = self._checkouts.get(entered.policy_key)

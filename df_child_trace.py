@@ -241,6 +241,12 @@ class GivenTrace:
     unparsed: tuple[str, ...]
     cloned: frozenset[int] = frozenset()
 
+    @property
+    def unended(self) -> frozenset[int]:
+        """The pids the trace names, on a line of their own or as a clone's result, that it does
+        not show ending."""
+        return (self.pids | self.cloned) - self.ended
+
 
 @dataclass
 class _Process:
