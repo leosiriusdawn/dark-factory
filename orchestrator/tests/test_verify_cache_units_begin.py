@@ -20,7 +20,7 @@ from typing import Any
 import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
-from _verify_cache_units_fixture_project import FixtureProject, begin_answer
+from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, begin_answer
 from df_access_classes import tracked_tree_from_ls_files
 from df_child_trace import NotTracing
 
@@ -393,6 +393,37 @@ class TestTheUnits:
 
         assert _built(scene).reason is begin.BuildReason.WRITABLE_CONTENT
 
+    def test_a_unit_that_read_a_file_under_the_tmpdir_begin_is_given_builds_its_program_though_it_holds(
+        self, scene: _Scene,
+    ) -> None:
+        another_units = _write(Path(scene.environ['TMPDIR']) / 'df-unit-7/written.txt', 'made by another unit\n')
+        written = scene.observed(ObservationKind.FILE, os.path.realpath(another_units))
+        scene.start([scene.unit('tests::one'), scene.unit('tests::two', extra=(written,))], [scene.build()],
+                    classes=_RUST_ON)
+
+        built = _built(scene)
+
+        assert (built.reason, built.unit) == (
+            begin.BuildReason.WRITABLE_CONTENT, docs.rust_unit_id(_PROGRAM, 'tests::two'),
+        )
+
+
+class TestTheVerdict:
+    @pytest.mark.parametrize('fields', [
+        {'reason': begin.BuildReason.NO_BUILD, 'unit': docs.rust_unit_id(_PROGRAM, 'tests::one')},
+        {'reason': begin.BuildReason.WRITABLE_CONTENT},
+        {'reason': begin.BuildReason.UNIT_RUNS, 'unit': docs.rust_unit_id(_PROGRAM, 'tests::one')},
+        {'reason': begin.BuildReason.WRITABLE_CONTENT, 'unit': docs.rust_unit_id(_PROGRAM, 'tests::one'),
+         'unit_reason': DecisionReason.NOT_HELD},
+        {'reason': begin.BuildReason.WRITABLE_CONTENT, 'unit': docs.rust_unit_id(_PROGRAM, 'tests::one'),
+         'differed': ('TZ',)},
+    ])
+    def test_a_built_program_names_a_unit_only_for_a_reason_about_one_and_its_reason_only_when_it_runs(
+        self, fields: dict[str, Any],
+    ) -> None:
+        with pytest.raises(ValueError, match=fields['reason'].value):
+            begin.Built(_PROGRAM, **fields)
+
 
 class TestTheLaunch:
     def test_a_variable_the_policy_does_not_name_builds_the_program_naming_it(self, scene: _Scene) -> None:
@@ -476,9 +507,18 @@ def _call(scene: _Scene, *extra: str, seams: df_verify_units.Seams | None = None
     )
 
 
+def _recorded_as_the_call_starts(scene: _Scene, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Has *scene* record under the environment the call computes its launch from, its own, in which
+    the build's input variable is unset as the build recorded it."""
+    monkeypatch.delenv('RUSTFLAGS', raising=False)
+    scene.environ = dict(os.environ)
+
+
 class TestBeginCall:
-    def test_it_prints_the_build_answer(self, scene: _Scene, capsys: pytest.CaptureFixture[str]) -> None:
-        scene.environ = dict(os.environ)
+    def test_it_prints_the_build_answer(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _recorded_as_the_call_starts(scene, monkeypatch)
         scene.holding(classes=_RUST_ON)
 
         code = _call(scene)
@@ -524,7 +564,10 @@ class TestBeginCall:
         assert (code, captured.out) == (1, '')
         assert 'collector' in captured.err
 
-    def test_show_names_each_program_and_why_it_is_built(self, scene: _Scene, capsys: pytest.CaptureFixture[str]) -> None:
+    def test_show_names_each_program_and_why_it_is_built(
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        _recorded_as_the_call_starts(scene, monkeypatch)
         scene.holding()
         _write(scene.root / 'src/lib.rs', 'pub fn one() -> u32 { 2 }\n')
 
@@ -534,15 +577,8 @@ class TestBeginCall:
         assert code == 0
         built = [line for line in lines if _PROGRAM in line]
         assert len(built) == 1 and begin.BuildReason.INPUTS_CHANGED.value in built[0]
-        assert len([line for line in lines if _OTHER in line]) == 1
-
-
-#: The fixture project's programs and each one's tests.
-_FIXTURE_TESTS: Mapping[str, tuple[str, ...]] = {
-    'fixture-core::reads_data@debug': ('reads_greeting',),
-    'fixture-core@debug': ('tests::adds',),
-    'fixture-tools@debug': ('tests::doubles',),
-}
+        held = [line for line in lines if _OTHER in line]
+        assert len(held) == 1 and 'would be left out' in held[0], held
 
 
 @pytest.fixture
@@ -566,14 +602,14 @@ def _begun_in_verify(project: FixtureProject, on: frozenset[TestUnitClass] = fro
 
 
 def _fixture_tests(*programs: str) -> list[tuple[str, tuple[str, ...]]]:
-    return sorted((program, _FIXTURE_TESTS[program]) for program in programs)
+    return sorted((program, FIXTURE_TESTS[program]) for program in programs)
 
 
 @pytest.mark.host
 def test_on_the_fixture_begin_builds_all_in_log_naming_what_on_leaves_out_and_with_on_what_an_edit_reaches(
     fixture_project: FixtureProject,
 ) -> None:
-    every = sorted(_FIXTURE_TESTS)
+    every = sorted(FIXTURE_TESTS)
     assert _begun_in_verify(fixture_project) == (every, [], [])
     assert _begun_in_verify(fixture_project) == (every, [], _fixture_tests(*every))
 

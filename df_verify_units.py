@@ -319,6 +319,11 @@ def _collect(arguments: argparse.Namespace, seams: Seams) -> int:
     return 0
 
 
+#: The faults a call made once per pass reports on one line and exits 1 on: a refused policy, a
+#: document that cannot be read, a file it cannot reach, and git failing on the checkout.
+_PASS_FAULTS: Final = (client_setup.PolicyRefused, DocumentError, OSError, subprocess.CalledProcessError)
+
+
 def _begin(arguments: argparse.Namespace, seams: Seams) -> int:
     located = _pass_session(arguments)
     if located is None:
@@ -335,7 +340,7 @@ def _begin(arguments: argparse.Namespace, seams: Seams) -> int:
         begun = begin.begin_pass(
             session_dir, arguments.programs, arguments.policy, begin.Seams(prepare, seams.collector), environ=os.environ,
         )
-    except (client_setup.PolicyRefused, DocumentError, OSError, subprocess.CalledProcessError) as exc:
+    except _PASS_FAULTS as exc:
         print(f'begin {arguments.programs}: {exc}', file=sys.stderr)
         return 1
     if isinstance(begun, collector.Late):
@@ -385,7 +390,7 @@ def _open(arguments: argparse.Namespace, seams: Seams) -> int:
     )
     try:
         answer = open_pass.open_pass(session_dir, arguments.programs, arguments.policy, open_seams)
-    except (client_setup.PolicyRefused, DocumentError, OSError) as exc:
+    except _PASS_FAULTS as exc:
         print(f'open {arguments.programs}: {exc}', file=sys.stderr)
         return 1
     print(dump_build_answer(answer))

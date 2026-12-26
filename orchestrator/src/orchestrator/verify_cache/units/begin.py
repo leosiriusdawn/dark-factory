@@ -32,7 +32,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
-from orchestrator.verify_cache.units import collector, decide, journal, shared_paths
+from orchestrator.verify_cache.units import collector, decide, journal, open_pass, shared_paths
 from orchestrator.verify_cache.units.decide import Decided
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,
@@ -65,8 +65,8 @@ from orchestrator.verify_cache.units.observations import (
     program_answer,
 )
 
-#: How long begin waits for the collector, half of the CALL_DEADLINE_SECONDS a caller gives begin.
-DRAIN_SECONDS: Final = 60
+#: How long begin waits for the collector: half of the time a caller gives begin to answer.
+DRAIN_SECONDS: Final = open_pass.CALL_DEADLINE_SECONDS // 2
 #: The kinds of observation that read a file's content.
 _CONTENT: Final = frozenset({ObservationKind.FILE, ObservationKind.BYTECODE})
 
@@ -91,6 +91,10 @@ class BuildReason(StrEnum):
     """A unit's held recording read another test program, or content a verify can write."""
 
 
+#: The reasons that name the unit they are about.
+_NAMES_A_UNIT: Final = frozenset({BuildReason.UNIT_RUNS, BuildReason.WRITABLE_CONTENT})
+
+
 @dataclass(frozen=True)
 class Built:
     """A program begin builds, and why: for UNIT_RUNS the unit that would run and its reason, with
@@ -102,6 +106,16 @@ class Built:
     unit: str | None = None
     unit_reason: DecisionReason | None = None
     differed: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (self.unit is not None) != (self.reason in _NAMES_A_UNIT):
+            raise ValueError(f'built {self.program!r}: reason {self.reason.value} with unit {self.unit!r}; '
+                             f'a unit is named exactly for {sorted(reason.value for reason in _NAMES_A_UNIT)}')
+        runs = self.reason is BuildReason.UNIT_RUNS
+        if runs != (self.unit_reason is not None) or (self.differed and not runs):
+            raise ValueError(f'built {self.program!r}: reason {self.reason.value} with unit reason '
+                             f'{self.unit_reason!r} and differed {list(self.differed)}; a unit reason is given '
+                             f'exactly for {BuildReason.UNIT_RUNS.value}, and differed only for it')
 
 
 @dataclass(frozen=True)
@@ -179,7 +193,7 @@ def _judge(
     for cited in recordings.builds:
         builds.setdefault(cited.build.program, []).append(cited)
     return tuple(
-        _judged(entry, programs.unit_class, session, recordings, builds.get(entry.program, []), now)
+        _verdict_on(entry, programs.unit_class, session, recordings, builds.get(entry.program, []), now)
         for entry in programs.programs
     )
 
@@ -201,26 +215,47 @@ def _every_program_built(session: Session) -> BuildReason:
     return BuildReason.RETRY if session.retry else BuildReason.NO_RECORDINGS
 
 
-def _judged(
+def _verdict_on(
     entry: ProgramEntry, unit_class: TestUnitClass, session: Session, recordings: SessionRecordings,
     builds: Sequence[CitedBuild], now: _Now,
 ) -> Verdict:
-    program = entry.program
+    """The verdict on *entry*'s program: built unless a build recording of it holds and so does
+    every unit of that build."""
+    held = _held_build(entry, unit_class, builds, now)
+    if isinstance(held, Built):
+        return held
+    return _units_verdict(entry.program, held, unit_class, session, recordings, now)
+
+
+def _held_build(
+    entry: ProgramEntry, unit_class: TestUnitClass, builds: Sequence[CitedBuild], now: _Now,
+) -> CitedBuild | Built:
+    """The most recent build recording of *entry*'s program under this class, selection and facts
+    that holds, when those that hold agree and hold a test; otherwise why the program is built."""
     candidates = [
         cited for cited in builds
         if cited.build.unit_class is unit_class and cited.build.selection == entry.selection
         and dict(cited.build.facts) == dict(entry.facts)
     ]
     if not candidates:
-        return Built(program, BuildReason.NO_BUILD)
+        return Built(entry.program, BuildReason.NO_BUILD)
     holding = [cited for cited in candidates if _build_holds(cited, now)]
     if not holding:
-        return Built(program, BuildReason.INPUTS_CHANGED)
+        return Built(entry.program, BuildReason.INPUTS_CHANGED)
     if len({(cited.build.identity, cited.build.tests) for cited in holding}) > 1:
-        return Built(program, BuildReason.UNSTABLE_BUILD)
+        return Built(entry.program, BuildReason.UNSTABLE_BUILD)
     held = max(holding, key=lambda cited: cited.build.built_at)
     if not held.build.tests:
-        return Built(program, BuildReason.NO_TESTS)
+        return Built(entry.program, BuildReason.NO_TESTS)
+    return held
+
+
+def _units_verdict(
+    program: str, held: CitedBuild, unit_class: TestUnitClass, session: Session, recordings: SessionRecordings,
+    now: _Now,
+) -> Verdict:
+    """*program* left out with the decision of each test of *held*, unless one of those units runs
+    or its held recording read content a verify can write."""
     identity = held.build.identity
     units: list[Decided] = []
     for test in held.build.tests:

@@ -16,7 +16,7 @@ from typing import Any
 import df_verify_units
 import pytest
 from _verify_cache_test_units import NOW, run, session
-from _verify_cache_units_fixture_project import FixtureProject, read_report
+from _verify_cache_units_fixture_project import FIXTURE_TESTS, FixtureProject, read_report
 from df_child_trace import NotTracing
 
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal, open_pass
@@ -243,10 +243,28 @@ class TestOpenCall:
         assert 'selection' in capsys.readouterr().err
         assert not (scene.session_dir / journal.DECIDED_DIR).exists()
 
+    def test_git_failing_on_the_checkout_exits_1_naming_the_document(
+        self, scene: _Scene, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        scene.start()
 
-_READS = 'fixture-core::reads_data@debug$reads_greeting'
-_RUST_UNITS = (_READS, 'fixture-core@debug$tests::adds', 'fixture-tools@debug$tests::doubles')
-_RUST_PROGRAMS = ('fixture-core::reads_data@debug', 'fixture-core@debug', 'fixture-tools@debug')
+        def no_checkout(directory: Path) -> Path:
+            raise subprocess.CalledProcessError(128, ['git', '-C', str(directory), 'rev-parse', '--show-toplevel'])
+
+        code = df_verify_units.main(
+            ['open', '--session', str(scene.session_dir), '--programs', str(scene.programs),
+             '--policy', str(scene.policy), '--shim', 'shim.so'],
+            seams=replace(_cli_seams(), top_level=no_checkout),
+        )
+
+        captured = capsys.readouterr()
+        assert (code, captured.out) == (1, '')
+        assert captured.err.startswith(f'open {scene.programs}: '), captured.err
+
+
+_READS = docs.rust_unit_id('fixture-core::reads_data@debug', 'reads_greeting')
+_RUST_UNITS = tuple(docs.rust_unit_id(program, test) for program, tests in FIXTURE_TESTS.items() for test in tests)
+_RUST_PROGRAMS = tuple(FIXTURE_TESTS)
 
 
 @pytest.fixture

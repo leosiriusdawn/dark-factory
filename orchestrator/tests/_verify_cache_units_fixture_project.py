@@ -8,7 +8,10 @@ import os
 import shutil
 import subprocess
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Final
 
 import df_verify_units
 from df_child_trace import NotCompiled
@@ -19,6 +22,12 @@ from orchestrator.verify_cache.units.documents import TestUnitClass
 from orchestrator.verify_cache.units.store import BuildRecording, TestUnitRecording, TestUnitStore
 
 FIXTURE = Path(__file__).with_name('_verify_units_fixture')
+#: The fixture's test programs, as begin and open name them, and each one's tests.
+FIXTURE_TESTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
+    'fixture-core::reads_data@debug': ('reads_greeting',),
+    'fixture-core@debug': ('tests::adds',),
+    'fixture-tools@debug': ('tests::doubles',),
+})
 #: The variables the fixture's verify inherits, so one unit is started alike in every session.
 INHERITED = ('PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME')
 #: How long one verify of the fixture may take: a cold cargo build, then three traced units.
