@@ -129,3 +129,19 @@ async def test_no_spawn_carries_it_unasked(variant: str, worktree: Path, tmp_pat
     for call in runner.calls:
         assert RECORD_DIR_ENV not in call.env
         assert str(RECORDER_DIR) not in _pythonpath_entries(call.env)
+
+
+@pytest.mark.parametrize('variant', _VARIANTS)
+async def test_recording_changes_nothing_but_the_env(variant: str, worktree: Path, tmp_path: Path) -> None:
+    recorded = _runner(variant)
+    unrecorded = _runner(variant)
+
+    await _invoke(variant, worktree, tmp_path, recorded, pytest_record_dir=tmp_path / 'record')
+    await _invoke(variant, worktree, tmp_path, unrecorded)
+
+    assert len(recorded.calls) == len(unrecorded.calls)
+    for with_recording, without_recording in zip(recorded.calls, unrecorded.calls, strict=True):
+        assert set(with_recording.kw) == set(without_recording.kw)
+        for name in ('backend', 'model'):
+            assert with_recording.kw[name] == without_recording.kw[name]
+        assert with_recording.kw.get('timeout_seconds') == without_recording.kw.get('timeout_seconds')
