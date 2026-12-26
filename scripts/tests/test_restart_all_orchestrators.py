@@ -1644,6 +1644,60 @@ _REWRITE_WATCH_INTERVAL_SECS = 0.02
 
 
 @contextlib.contextmanager
+def _watcher_thread(watch, *, label):
+    """Run `watch(stop)` on a daemon thread for the duration of the with-body.
+
+    `watch` polls whatever ledger it keys on, waiting between reads with
+    `stop.wait(_REWRITE_WATCH_INTERVAL_SECS)`, and returns once it has acted
+    or `stop` is set. On exit `stop` is set and the thread joined.
+
+    An exception on the watcher thread is collected and surfaced on exit, so
+    a failed watcher can never masquerade as a passing test: as an
+    AssertionError naming `label`, or, if the with-body raised too (the stall
+    `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`, say), as
+    a note on that exception, which is the more diagnostic of the two and
+    stays primary.
+    """
+    stop = threading.Event()
+    errors = []
+
+    def _run():
+        try:
+            watch(stop)
+        except Exception as exc:  # collected, not raised -- see docstring
+            errors.append(exc)
+
+    watcher = threading.Thread(target=_run, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+        if errors:
+            in_flight = sys.exc_info()[1]
+            if in_flight is not None:
+                in_flight.add_note(f"ALSO: {label} raised: {errors!r}")
+            else:
+                raise AssertionError(f"{label} raised: {errors!r}")
+
+
+def _act_once_when(predicate, action, *, label):
+    """Call `action()` once, the first time `predicate()` holds, while the
+    with-body runs. A predicate that never holds is not an error; errors
+    surface as in _watcher_thread."""
+
+    def _watch(stop):
+        while not stop.is_set():
+            if predicate():
+                action()
+                return
+            stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
+
+    return _watcher_thread(_watch, label=label)
+
+
+@contextlib.contextmanager
 def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     """Apply `rewrites` to <fleet_dir>/<unit>.json in order, each once the
     drain gate has polled the verdict it waits for, while the script runs.
@@ -1671,12 +1725,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
 
     A rewrite whose trigger never arrives is not an error: a trap rewrite
     must never fire on correct code, and the callers' ledger assertions
-    report everything else. An exception on the watcher thread is collected
-    and surfaced on exit, so a failed rewrite can never masquerade as a
-    passing test: as an AssertionError, or, if the with-body raised too (the
-    stall `subprocess.TimeoutExpired` from `_run_sweep_while_progressing`,
-    say), as a note on that exception, which is the more diagnostic of the
-    two and stays primary.
+    report everything else. An exception on the watcher thread is surfaced
+    on exit, as in _watcher_thread.
 
     Rewriting real heartbeat JSON, rather than shimming a fake `python3` onto
     PATH to script drain_check.py's own output, is deliberate: this module's
@@ -1687,10 +1737,8 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
     `#!/usr/bin/env python3`: bin_dir is already first on PATH, so a fake
     `python3` placed there would shadow it too.
     """
-    stop = threading.Event()
-    errors = []
 
-    def _position_once_triggered(rewrite, since):
+    def _position_once_triggered(stop, rewrite, since):
         while True:
             records = read_drain_poll_trace(trace_path, complete_only=True)
             if records[since:].count((rewrite.after, unit)) >= rewrite.polls:
@@ -1698,33 +1746,19 @@ def _rewrites_on_gate_polls(fleet_dir, unit, trace_path, rewrites):
             if stop.wait(_REWRITE_WATCH_INTERVAL_SECS):
                 return None
 
-    def _watch():
-        try:
-            position = 0
-            for rewrite in rewrites:
-                position = _position_once_triggered(rewrite, position)
-                if position is None:
-                    return
-                if rewrite.to is None:
-                    (Path(fleet_dir) / f"{unit}.json").unlink(missing_ok=True)
-                else:
-                    _write_heartbeat(fleet_dir, unit, **rewrite.to)
-        except Exception as exc:  # collected, not raised -- see docstring
-            errors.append(exc)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
-        if errors:
-            in_flight = sys.exc_info()[1]
-            if in_flight is not None:
-                in_flight.add_note(f"ALSO: heartbeat rewrite(s) raised: {errors!r}")
+    def _watch(stop):
+        position = 0
+        for rewrite in rewrites:
+            position = _position_once_triggered(stop, rewrite, position)
+            if position is None:
+                return
+            if rewrite.to is None:
+                (Path(fleet_dir) / f"{unit}.json").unlink(missing_ok=True)
             else:
-                raise AssertionError(f"heartbeat rewrite(s) raised: {errors!r}")
+                _write_heartbeat(fleet_dir, unit, **rewrite.to)
+
+    with _watcher_thread(_watch, label="heartbeat rewrite(s)"):
+        yield
 
 
 def _run_busy_unit_through(
@@ -3262,22 +3296,12 @@ def _drain_requests_seen_at_gate_poll(fleet_dir, trace_path, poll):
     unit's gate -- see _rewrites_on_gate_polls for why the ledger, not a clock.
     """
     seen = []
-    stop = threading.Event()
-
-    def _watch():
-        while not stop.is_set():
-            if poll in read_drain_poll_trace(trace_path, complete_only=True):
-                seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
-                return
-            stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
-
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
+    with _act_once_when(
+        lambda: poll in read_drain_poll_trace(trace_path, complete_only=True),
+        lambda: seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json"))),
+        label=f"the drain-request snapshot at {poll!r}",
+    ):
         yield seen
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
 
 
 def _drain_sweep_scene(tmp_path, heartbeats):
@@ -3315,39 +3339,22 @@ def _release_awaited_unit_once_others_are_restarted(fleet_dir, state_path, await
     Keyed on ledgers (the fake's calls and the request files), never a clock:
     the rewrite can only land once the later units really were restarted while
     *awaited* was still being awaited. An exception on the watcher thread is
-    surfaced on exit, as in _rewrites_on_gate_polls.
+    surfaced on exit, as in _watcher_thread.
     """
     seen = []
-    errors = []
-    stop = threading.Event()
 
-    def _watch():
-        try:
-            while not stop.is_set():
-                restarted = {call[-1] for call in _restart_calls(state_path)}
-                if set(others) <= restarted and not any(
-                    (Path(fleet_dir) / f"{unit}.drain.json").exists() for unit in others
-                ):
-                    seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
-                    _write_heartbeat(fleet_dir, awaited, **_hb_drain([]))
-                    return
-                stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
-        except Exception as exc:  # collected, not raised -- see docstring
-            errors.append(exc)
+    def _others_restarted():
+        restarted = {call[-1] for call in _restart_calls(state_path)}
+        return set(others) <= restarted and not any(
+            (Path(fleet_dir) / f"{unit}.drain.json").exists() for unit in others
+        )
 
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
+    def _release():
+        seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
+        _write_heartbeat(fleet_dir, awaited, **_hb_drain([]))
+
+    with _act_once_when(_others_restarted, _release, label="the awaited unit's release"):
         yield seen
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
-        if errors:
-            in_flight = sys.exc_info()[1]
-            if in_flight is not None:
-                in_flight.add_note(f"ALSO: the awaited unit's release raised: {errors!r}")
-            else:
-                raise AssertionError(f"the awaited unit's release raised: {errors!r}")
 
 
 @contextlib.contextmanager
@@ -3357,37 +3364,19 @@ def _release_unit_once_restarts_have_begun(fleet_dir, state_path, unit, begun):
 
     Keyed on the fake's overlap ledger, never a clock: *unit*'s gate cannot
     clear until each unit in *begun* really holds a restart slot. An exception
-    on the watcher thread is surfaced on exit, as in _rewrites_on_gate_polls.
+    on the watcher thread is surfaced on exit, as in _watcher_thread.
     """
-    errors = []
-    stop = threading.Event()
 
-    def _watch():
-        try:
-            while not stop.is_set():
-                started = {
-                    u for event, u, _ in _restart_events(_load_state(state_path)) if event == "begin"
-                }
-                if set(begun) <= started:
-                    _write_heartbeat(fleet_dir, unit, **_hb_drain([]))
-                    return
-                stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
-        except Exception as exc:  # collected, not raised -- see docstring
-            errors.append(exc)
+    def _all_begun():
+        events = _restart_events(_load_state(state_path))
+        return set(begun) <= {u for event, u, _ in events if event == "begin"}
 
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
+    with _act_once_when(
+        _all_begun,
+        lambda: _write_heartbeat(fleet_dir, unit, **_hb_drain([])),
+        label=f"{unit}'s release",
+    ):
         yield
-    finally:
-        stop.set()
-        watcher.join(timeout=5)
-        if errors:
-            in_flight = sys.exc_info()[1]
-            if in_flight is not None:
-                in_flight.add_note(f"ALSO: {unit}'s release raised: {errors!r}")
-            else:
-                raise AssertionError(f"{unit}'s release raised: {errors!r}")
 
 
 class _AwaitedUnitSweep(NamedTuple):
