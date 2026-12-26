@@ -279,7 +279,11 @@ def _sidecar(directory: Path | None, name: str) -> Path | None:
 class LaneDurableState:
     """The merge lane's restart-durable state under one directory (None: in memory).
 
-    *now* stamps every row and measures every age bound.
+    *now* (default: the UTC wall clock) stamps every row and measures every
+    age bound.  It is deliberately not the worker's ``ClockPort``: the stamps
+    outlive the process and are aged by the next process's clock, so a fake
+    worker clock does not move them.  A test that needs to age the state
+    injects *now*.
     """
 
     def __init__(
