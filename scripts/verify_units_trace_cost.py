@@ -35,6 +35,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -42,7 +43,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import IO, Any, Final
+from typing import IO, Any, Final, TypeVar
 
 import _checkout as _checkout
 import _repo_root as _repo_root
@@ -103,9 +104,8 @@ _POLL_SECONDS: Final = 0.01
 #: The call a diagnostic trace adds, and the reasons a first attempt was not traced after all.
 _PTRACE: Final = 'ptrace'
 _NOT_TRACED: Final = frozenset({NotRecordedReason.UNTRACED, NotRecordedReason.NEVER_TRACE})
-_ENDINGS: Final = MappingProxyType({
-    TestUnitEnding.PASSED: 'passed', TestUnitEnding.FAILED: 'failed', TestUnitEnding.STOPPED: 'stopped',
-})
+
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True)
@@ -200,7 +200,7 @@ def units_from_nextest(listing: str, build_pass: str, where: str) -> UnitsDocume
         raise DocumentError(f'{where}: {exc}') from exc
 
 
-def _member(raw: object, key: str, kind: type[Any], where: str) -> Any:
+def _member(raw: object, key: str, kind: type[_T], where: str) -> _T:
     """*raw*[*key*] when *raw* is an object holding a *kind* there: nextest's listing grows keys, so
     only the ones read are checked."""
     value = raw.get(key) if isinstance(raw, dict) else None
@@ -225,10 +225,16 @@ class Ending(StrEnum):
     NOT_MEASURED = 'not_measured'
 
 
+_ENDINGS: Final = MappingProxyType({
+    TestUnitEnding.PASSED: Ending.PASSED, TestUnitEnding.FAILED: Ending.FAILED, TestUnitEnding.STOPPED: Ending.STOPPED,
+})
+
+
 @dataclass(frozen=True)
 class Run:
     """One run of a unit: its ending and exit status, the test's CPU and the tracer's, its wall time,
-    and, when it gave no measurement, why."""
+    and, when it gave no measurement, why. A run not measured has a note and no numbers; a measured
+    run has no note."""
 
     ending: Ending
     exit_code: int | None
@@ -237,6 +243,18 @@ class Run:
     tracer_cpu_seconds: float | None
     wall_seconds: float | None
     note: str | None
+
+    def __post_init__(self) -> None:
+        numbers = (self.exit_code, self.signal, self.cpu_seconds, self.tracer_cpu_seconds, self.wall_seconds)
+        if self.measured and self.note is not None:
+            raise ValueError(f'a run that ended {self.ending.value} has no note, got {self.note!r}')
+        if not self.measured and (self.note is None or any(number is not None for number in numbers)):
+            raise ValueError(f'a run not measured has a note and no numbers, got note {self.note!r} and '
+                             f'exit code, signal, cpu, tracer cpu and wall {numbers}')
+
+    @classmethod
+    def not_measured(cls, note: str) -> Run:
+        return cls(Ending.NOT_MEASURED, None, None, None, None, None, note)
 
     @property
     def measured(self) -> bool:
@@ -283,14 +301,18 @@ def change_of(traced: Run, untraced: Run) -> Change:
 
 @dataclass(frozen=True)
 class UnitMeasurement:
+    """One unit measured both ways, what tracing did to its outcome, and, for a change the diagnostic
+    trace could not explain either way, why."""
+
     unit: str
     traced: Run
     untraced: Run
     change: Change
+    note: str | None = None
 
     def to_wire(self) -> dict[str, Any]:
         return {'unit': self.unit, 'traced': self.traced.to_wire(), 'untraced': self.untraced.to_wire(),
-                'change': self.change.value}
+                'change': self.change.value, 'note': self.note}
 
 
 @dataclass(frozen=True)
@@ -342,6 +364,11 @@ class ClassMeasurement:
     def named(self, *changes: Change) -> list[str]:
         return [unit.unit for unit in self.units if unit.change in changes]
 
+    def tracer_cpu_unknown(self) -> list[str]:
+        """The units measured both ways whose traced run reported no tracer CPU: the totals count it as
+        none, so they understate tracing's cost by whatever those runs spent."""
+        return [unit.unit for unit in self.measured() if unit.traced.tracer_cpu_seconds is None]
+
     def to_wire(self) -> dict[str, Any]:
         return {
             'schema': REPORT_SCHEMA, 'class': self.unit_class.value,
@@ -349,7 +376,7 @@ class ClassMeasurement:
             'totals': {
                 'units': len(self.units), 'measured': len(self.measured()),
                 'changed': self.named(*_CHANGED), 'uses_ptrace': self.named(Change.USES_PTRACE),
-                'not_measured': self.named(Change.NOT_MEASURED),
+                'not_measured': self.named(Change.NOT_MEASURED), 'tracer_cpu_unknown': self.tracer_cpu_unknown(),
                 'traced': self.traced_totals().to_wire(), 'untraced': self.untraced_totals().to_wire(),
                 'wall_overhead': self.wall_overhead(), 'cpu_overhead': self.cpu_overhead(),
             },
@@ -375,7 +402,7 @@ def render_measurement(measurement: ClassMeasurement) -> str:
     rows = [
         (unit.unit, unit.traced.describe(), unit.untraced.describe(), _seconds(unit.traced.cpu_seconds),
          _seconds(unit.traced.tracer_cpu_seconds), _seconds(unit.untraced.cpu_seconds),
-         _seconds(unit.traced.wall_seconds), _seconds(unit.untraced.wall_seconds), unit.change.value)
+         _seconds(unit.traced.wall_seconds), _seconds(unit.untraced.wall_seconds), _change(unit))
         for unit in measurement.units
     ]
     header = ('unit', 'traced', 'untraced', 'cpu traced', 'tracer cpu', 'cpu untraced', 'wall traced',
@@ -383,6 +410,7 @@ def render_measurement(measurement: ClassMeasurement) -> str:
     traced, untraced = measurement.traced_totals(), measurement.untraced_totals()
     changed = [f'{unit.unit} (uses ptrace)' if unit.change is Change.USES_PTRACE else unit.unit
                for unit in measurement.units if unit.change in _CHANGED]
+    unknown = len(measurement.tracer_cpu_unknown())
     return '\n'.join([
         *_table(header, rows),
         '',
@@ -390,9 +418,13 @@ def render_measurement(measurement: ClassMeasurement) -> str:
         f'measured both ways; cpu {traced.cpu_seconds:.3f}s and tracer cpu {traced.tracer_cpu_seconds:.3f}s traced '
         f'against {untraced.cpu_seconds:.3f}s untraced ({_percent(measurement.cpu_overhead())}); wall '
         f'{traced.wall_seconds:.3f}s traced against {untraced.wall_seconds:.3f}s untraced '
-        f'({_percent(measurement.wall_overhead())})',
+        f'({_percent(measurement.wall_overhead())}); tracer cpu unknown for {unknown} units',
         f'changed under tracing: {", ".join(changed) or "none"}',
     ]) + '\n'
+
+
+def _change(unit: UnitMeasurement) -> str:
+    return unit.change.value if unit.note is None else f'{unit.change.value}: {unit.note}'
 
 
 class HarnessError(RuntimeError):
@@ -419,20 +451,37 @@ class _Ran:
     timed_out: bool
 
 
+@dataclass(frozen=True)
+class _NotStarted:
+    """A call the harness could not start, and why: its working directory is missing, say."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class _Undiagnosed:
+    """Why a diagnostic trace cannot say whether a unit calls ptrace."""
+
+    reason: str
+
+
 def measure(document: UnitsDocument, measuring: Measuring) -> ClassMeasurement:
-    """Every unit of *document*, traced then untraced through the client in one session."""
+    """Every unit of *document*, traced then untraced through the client in one session. The session's
+    collector is stopped whatever happens while the units run."""
     tracer = _tracer(measuring.work / 'bin')
     built = df_verify_units.build(measuring.work / 'bin')
     if isinstance(built, NotCompiled):
         raise HarnessError(f'the client did not build: {built.reason}')
     session = df_verify_units.new_session(measuring.work / 'store', str(built.path), on=frozenset(), role='task')
     base = _unit_environment(os.environ, measuring.work / 'tmp')
-    ran = {
-        (unit.unit, attempt): _run_client(built.path, document.unit_class, unit, attempt, measuring,
-                                          {**base, **session.exports})
-        for unit in document.units for attempt in (TRACED_ATTEMPT, UNTRACED_ATTEMPT)
-    }
-    stopped = collector.stop(session.directory, collector.REAL_SEAMS.clock() + COLLECT_WAIT_SECONDS)
+    try:
+        ran = {
+            (unit.unit, attempt): _run_client(built.path, document.unit_class, unit, attempt, measuring,
+                                              {**base, **session.exports})
+            for unit in document.units for attempt in (TRACED_ATTEMPT, UNTRACED_ATTEMPT)
+        }
+    finally:
+        stopped = collector.stop(session.directory, collector.REAL_SEAMS.clock() + COLLECT_WAIT_SECONDS)
     if isinstance(stopped, collector.Late):
         print(f'measure: {stopped.reason}; units it had not collected are not measured', file=sys.stderr)
     collected = {(unit.test_unit, unit.attempt): unit for unit in collector.load_collected(session.directory)}
@@ -443,11 +492,19 @@ def measure(document: UnitsDocument, measuring: Measuring) -> ClassMeasurement:
             _run_of(collected.get((unit.unit, attempt)), ran[unit.unit, attempt], faults.get(unit.unit))
             for attempt in (TRACED_ATTEMPT, UNTRACED_ATTEMPT)
         )
-        change = change_of(traced, untraced)
-        if change is Change.CHANGED and _uses_ptrace(unit, tracer, base, measuring):
-            change = Change.USES_PTRACE
-        measured.append(UnitMeasurement(unit.unit, traced, untraced, change))
+        measured.append(_compared_runs(unit, traced, untraced, tracer, base, measuring))
     return ClassMeasurement(document.unit_class, tuple(measured))
+
+
+def _compared_runs(unit: HarnessUnit, traced: Run, untraced: Run, tracer: Tracer, base: Mapping[str, str],
+                   measuring: Measuring) -> UnitMeasurement:
+    change = change_of(traced, untraced)
+    if change is not Change.CHANGED:
+        return UnitMeasurement(unit.unit, traced, untraced, change)
+    uses = _uses_ptrace(unit, tracer, base, measuring)
+    if isinstance(uses, _Undiagnosed):
+        return UnitMeasurement(unit.unit, traced, untraced, change, f'not diagnosed: {uses.reason}')
+    return UnitMeasurement(unit.unit, traced, untraced, Change.USES_PTRACE if uses else change)
 
 
 def _tracer(directory: Path) -> Tracer:
@@ -474,11 +531,14 @@ def _cwd(unit: HarnessUnit, checkout: Path) -> Path:
 
 
 def _run_client(client: Path, unit_class: TestUnitClass, unit: HarnessUnit, attempt: int, measuring: Measuring,
-                env: Mapping[str, str]) -> _Ran:
+                env: Mapping[str, str]) -> _Ran | _NotStarted:
     argv = [str(client), 'run', '--class', unit_class.value, '--unit', unit.unit, '--attempt', str(attempt),
             '--policy', str(measuring.policy), '--', *unit.argv]
-    with _output(measuring.logs, unit, attempt) as output:
-        return _bounded(argv, _cwd(unit, measuring.checkout), {**env, **unit.env}, output, measuring.limit_seconds)
+    try:
+        with _output(measuring.logs, unit, attempt) as output:
+            return _bounded(argv, _cwd(unit, measuring.checkout), {**env, **unit.env}, output, measuring.limit_seconds)
+    except OSError as exc:
+        return _NotStarted(f'the run could not start its output: {exc}')
 
 
 @contextmanager
@@ -493,20 +553,32 @@ def _output(logs: Path | None, unit: HarnessUnit, attempt: int) -> Iterator[IO[b
 
 
 def _bounded(argv: Sequence[str | bytes], cwd: Path, env: Mapping[str, str] | Mapping[bytes, bytes],
-             output: IO[bytes] | int, limit: float) -> _Ran:
-    """Runs *argv* in a process group of its own; past *limit* the group is sent SIGTERM, which the
-    client passes on to its test, and SIGKILL STOP_GRACE_SECONDS later."""
-    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                               stderr=subprocess.STDOUT, process_group=0)
+             output: IO[bytes] | int, limit: float) -> _Ran | _NotStarted:
+    """Runs *argv* in a process group of its own; past *limit*, or when the harness itself is
+    interrupted, the group is stopped (_stop_group)."""
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                   stderr=subprocess.STDOUT, process_group=0)
+    except OSError as exc:
+        return _NotStarted(f'the run did not start: {exc}')
     try:
         return _Ran(process.wait(timeout=limit), timed_out=False)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            return _Ran(process.wait(timeout=STOP_GRACE_SECONDS), timed_out=True)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            return _Ran(process.wait(), timed_out=True)
+        return _Ran(_stop_group(process), timed_out=True)
+    except BaseException:
+        _stop_group(process)
+        raise
+
+
+def _stop_group(process: subprocess.Popen[bytes]) -> int:
+    """Sends the process group SIGTERM, which the client passes on to its test, and SIGKILL
+    STOP_GRACE_SECONDS later; the exit status."""
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        return process.wait(timeout=STOP_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        return process.wait()
 
 
 def _faults(session_dir: Path) -> dict[str, str]:
@@ -518,24 +590,28 @@ def _faults(session_dir: Path) -> dict[str, str]:
     return {unit: '; '.join(reasons) for unit, reasons in faults.items()}
 
 
-def _run_of(collected: collector.CollectedUnit | None, ran: _Ran, fault: str | None) -> Run:
+def _run_of(collected: collector.CollectedUnit | None, ran: _Ran | _NotStarted, fault: str | None) -> Run:
     """One run as the collector read it from the journal and the unit's files; not measured when it
-    left no end there, or when a first attempt ran untraced after all."""
+    did not start, when it left no end there, or when a first attempt ran untraced after all."""
+    if isinstance(ran, _NotStarted):
+        return Run.not_measured(ran.reason)
     if collected is None:
         stopped = 'stopped at the time limit; ' if ran.timed_out else ''
         why = f'{stopped}no end in the journal, the client exited {ran.returncode}'
-        return Run(Ending.NOT_MEASURED, None, None, None, None, None, why if fault is None else f'{why}: {fault}')
+        return Run.not_measured(why if fault is None else f'{why}: {fault}')
     untraced = collected.reasons & _NOT_TRACED if collected.attempt == TRACED_ATTEMPT else frozenset()
-    if untraced or collected.ended not in _ENDINGS:
+    ending = _ENDINGS.get(collected.ended)
+    if untraced or ending is None:
         why = ', '.join(sorted(reason.value for reason in untraced)) or collected.ended.value
-        return Run(Ending.NOT_MEASURED, None, None, None, None, None, f'ran {why}')
-    return Run(Ending(_ENDINGS[collected.ended]), collected.exit_code, collected.signal, collected.cpu_seconds,
-               collected.tracer_cpu_seconds, collected.wall_seconds, None)
+        return Run.not_measured(f'ran {why}')
+    return Run(ending, collected.exit_code, collected.signal, collected.cpu_seconds, collected.tracer_cpu_seconds,
+               collected.wall_seconds, None)
 
 
-def _uses_ptrace(unit: HarnessUnit, tracer: Tracer, base: Mapping[str, str], measuring: Measuring) -> bool:
+def _uses_ptrace(unit: HarnessUnit, tracer: Tracer, base: Mapping[str, str],
+                 measuring: Measuring) -> bool | _Undiagnosed:
     """Whether *unit*'s own processes call ptrace, read from one more run of it under the production
-    trace with ptrace added."""
+    trace with ptrace added; _Undiagnosed when that run left no trace to read."""
     scratch = Path(tempfile.mkdtemp(prefix='ptrace-', dir=measuring.work))
     paths = TracePaths(scratch / 'trace', scratch / 'lock')
     env = {**base, **unit.env, 'TMPDIR': str(scratch)}
@@ -545,17 +621,28 @@ def _uses_ptrace(unit: HarnessUnit, tracer: Tracer, base: Mapping[str, str], mea
         preload=None if preload is None else os.fsencode(preload), also_trace=(*UNIT_TRACE_CALLS, _PTRACE),
     )
     cwd = _cwd(unit, measuring.checkout)
-    _bounded(argv, cwd, {**{os.fsencode(name): os.fsencode(value) for name, value in env.items()}, **added},
-             subprocess.DEVNULL, measuring.limit_seconds)
-    deadline = time.monotonic() + TRACER_WAIT_SECONDS
-    while not lock_released(paths.lock) and time.monotonic() < deadline:
-        time.sleep(_POLL_SECONDS)
+    ran = _bounded(argv, cwd, {**{os.fsencode(name): os.fsencode(value) for name, value in env.items()}, **added},
+                   subprocess.DEVNULL, measuring.limit_seconds)
+    if isinstance(ran, _NotStarted):
+        return _Undiagnosed(ran.reason)
+    if not _tracer_finished(paths.lock, time.monotonic() + TRACER_WAIT_SECONDS):
+        return _Undiagnosed(f'the diagnostic tracer still held {paths.lock} after {TRACER_WAIT_SECONDS:.0f}s')
     try:
         trace = paths.trace.read_bytes()
     except FileNotFoundError:
-        return False
+        return _Undiagnosed(f'the diagnostic trace left no trace file, its tracer exited {ran.returncode}')
     given = read_given(trace, PurePosixPath(cwd), also=frozenset({_PTRACE}))
     return any(traced.call.name == _PTRACE for traced in given.other_calls)
+
+
+def _tracer_finished(lock: Path, deadline: float) -> bool:
+    """Whether the diagnostic tracer is gone by *deadline*, once the traced command has been reaped: at
+    once when it never created its lock, else when the lock is free."""
+    while lock.exists() and not lock_released(lock):
+        if time.monotonic() >= deadline:
+            return False
+        threading.Event().wait(_POLL_SECONDS)
+    return True
 
 
 @dataclass(frozen=True)
@@ -726,9 +813,9 @@ def _measure(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> 
     if not policy.is_file():
         parser.error(f'the policy {policy} is not a file')
     work = Path(tempfile.mkdtemp(prefix='df-trace-cost-')) if arguments.work is None else arguments.work.absolute()
-    if work.resolve().is_relative_to(checkout.resolve()):
-        parser.error(f'the work directory {work} lies in the checkout {checkout}; units would see it')
     try:
+        if work.resolve().is_relative_to(checkout.resolve()):
+            parser.error(f'the work directory {work} lies in the checkout {checkout}; units would see it')
         measured = measure(document, Measuring(checkout, policy, work, arguments.limit, arguments.logs))
     finally:
         if arguments.work is None:

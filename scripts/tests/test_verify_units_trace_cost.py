@@ -21,8 +21,11 @@ from typing import Any
 
 import pytest
 import verify_units_trace_cost as harness
+from orchestrator.verify_cache.units import journal
 from orchestrator.verify_cache.units.content_identity import ContentIdentity, SectionDigest
 from orchestrator.verify_cache.units.documents import DocumentError, TestUnitClass
+
+import df_verify_units
 
 pytestmark = pytest.mark.whole_tree_guard
 
@@ -60,7 +63,7 @@ def _run(ending: harness.Ending = harness.Ending.PASSED, *, exit_code: int | Non
     return harness.Run(ending, exit_code, signal, cpu, tracer, wall, None)
 
 
-NOT_MEASURED = harness.Run(harness.Ending.NOT_MEASURED, None, None, None, None, None, 'no end in the journal')
+NOT_MEASURED = harness.Run.not_measured('no end in the journal')
 
 
 class TestUnitsDocument:
@@ -138,19 +141,25 @@ class TestComparingRuns:
         failed = _run(harness.Ending.FAILED, exit_code=101)
         assert harness.change_of(failed, failed) is harness.Change.SAME
 
-    @pytest.mark.parametrize('untraced', [
-        _run(harness.Ending.FAILED, exit_code=1),
-        _run(harness.Ending.FAILED, exit_code=2),
-        _run(harness.Ending.FAILED, exit_code=None, signal=9),
+    @pytest.mark.parametrize(('traced', 'untraced'), [
+        (_run(), _run(harness.Ending.FAILED, exit_code=1)),
+        (_run(harness.Ending.FAILED, exit_code=1), _run(harness.Ending.FAILED, exit_code=2)),
+        (_run(), _run(harness.Ending.FAILED, exit_code=None, signal=9)),
     ], ids=['passed_then_failed', 'other_exit_status', 'signal'])
-    def test_a_different_ending_or_status_is_a_change(self, untraced: harness.Run) -> None:
-        traced = _run(harness.Ending.FAILED, exit_code=1) if untraced.exit_code == 2 else _run()
-
+    def test_a_different_ending_or_status_is_a_change(self, traced: harness.Run, untraced: harness.Run) -> None:
         assert harness.change_of(traced, untraced) is harness.Change.CHANGED
 
     def test_a_run_that_was_not_measured_is_not_a_change(self) -> None:
         assert harness.change_of(NOT_MEASURED, _run()) is harness.Change.NOT_MEASURED
         assert harness.change_of(_run(), NOT_MEASURED) is harness.Change.NOT_MEASURED
+
+    def test_a_run_not_measured_has_a_note_and_no_numbers_and_a_measured_run_no_note(self) -> None:
+        with pytest.raises(ValueError, match='not measured has a note and no numbers'):
+            harness.Run(harness.Ending.NOT_MEASURED, 0, None, None, None, None, 'exited')
+        with pytest.raises(ValueError, match='not measured has a note'):
+            harness.Run(harness.Ending.NOT_MEASURED, None, None, None, None, None, None)
+        with pytest.raises(ValueError, match="ended passed has no note, got 'odd'"):
+            harness.Run(harness.Ending.PASSED, 0, None, 1.0, None, 1.0, 'odd')
 
 
 def _measurement() -> harness.ClassMeasurement:
@@ -182,11 +191,13 @@ class TestClassTotals:
         assert wire['totals']['uses_ptrace'] == ['scripts/strace.sh']
         assert wire['totals']['not_measured'] == ['scripts/gone.sh']
         assert wire['totals']['measured'] == 3
+        assert wire['totals']['tracer_cpu_unknown'] == ['scripts/odd.sh']
         assert wire['totals']['wall_overhead'] == pytest.approx(0.9)
         [first, *_] = wire['units']
         assert first['traced'] == {'ending': 'passed', 'exit_code': 0, 'signal': None, 'cpu_seconds': 1.0,
                                    'tracer_cpu_seconds': 2.0, 'wall_seconds': 3.0, 'note': None}
         assert first['change'] == 'same'
+        assert first['note'] is None
 
     def test_the_table_has_a_row_per_unit_and_names_the_changes(self) -> None:
         table = harness.render_measurement(_measurement())
@@ -197,7 +208,17 @@ class TestClassTotals:
         assert any(line.startswith('scripts/gone.sh ') and 'not measured: no end in the journal' in line
                    for line in lines)
         assert 'changed under tracing: scripts/strace.sh (uses ptrace), scripts/odd.sh' in lines
-        assert any(line.startswith('class infra: 4 units, 3 measured both ways') for line in lines)
+        assert any(line.startswith('class infra: 4 units, 3 measured both ways')
+                   and line.endswith('tracer cpu unknown for 1 units') for line in lines)
+
+    def test_a_change_the_diagnostic_trace_could_not_explain_carries_its_note(self) -> None:
+        unit = harness.UnitMeasurement('scripts/odd.sh', _run(harness.Ending.FAILED, exit_code=1, tracer=0.1),
+                                       _run(), harness.Change.CHANGED, 'not diagnosed: no trace file')
+        measurement = harness.ClassMeasurement(TestUnitClass.INFRA, (unit,))
+
+        assert measurement.to_wire()['units'][0]['note'] == 'not diagnosed: no trace file'
+        assert any(line.startswith('scripts/odd.sh ') and line.endswith('changed: not diagnosed: no trace file')
+                   for line in harness.render_measurement(measurement).splitlines())
 
 
 def _identity(digest: str, **sections: str) -> ContentIdentity:
@@ -279,6 +300,28 @@ class TestComparingBuilds:
         assert 'contents differ: none' in printed.getvalue().splitlines()
 
 
+class TestMeasureRefuses:
+    def test_a_policy_that_is_not_a_file(self, tmp_path: Path) -> None:
+        units = tmp_path / 'units.json'
+        units.write_text(_units_text())
+        with pytest.raises(SystemExit) as exited:
+            harness.main(['measure', '--units', str(units), '--policy', str(tmp_path / 'absent.toml'),
+                          '--checkout', str(tmp_path)])
+
+        assert exited.value.code == 2
+
+    def test_a_work_directory_in_the_checkout(self, tmp_path: Path) -> None:
+        units, policy = tmp_path / 'units.json', tmp_path / 'policy.toml'
+        units.write_text(_units_text())
+        policy.write_text('schema = "df.verify-policy/1"\n')
+        with pytest.raises(SystemExit) as exited:
+            harness.main(['measure', '--units', str(units), '--policy', str(policy), '--checkout', str(tmp_path),
+                          '--work', str(tmp_path / 'work')])
+
+        assert exited.value.code == 2
+        assert not (tmp_path / 'work').exists()
+
+
 HARNESS = Path(harness.__file__).resolve()
 FIXTURE = HARNESS.parents[1] / 'orchestrator' / 'tests' / '_verify_units_fixture'
 SCRIPTS = ('scripts/reads_tracked.sh', 'scripts/lists_and_probes.sh', 'scripts/traces_itself.sh')
@@ -313,11 +356,12 @@ def _harness(arguments: list[str], cwd: Path, env: dict[str, str]) -> subprocess
     return _command([sys.executable, str(HARNESS), *arguments], cwd, env)
 
 
-def _measured(tmp_path: Path, checkout: Path, units: str, env: dict[str, str]) -> tuple[dict[str, Any], str]:
+def _measured(tmp_path: Path, checkout: Path, units: str, env: dict[str, str], *, policy: str = 'policy.toml',
+              more: tuple[str, ...] = ()) -> tuple[dict[str, Any], str]:
     document = tmp_path / 'units.json'
     document.write_text(units)
     report = tmp_path / 'report.json'
-    measured = _harness(['measure', '--units', str(document), '--policy', 'policy.toml', '--json', str(report)],
+    measured = _harness(['measure', '--units', str(document), '--policy', policy, '--json', str(report), *more],
                         checkout, env)
     assert measured.returncode == 0, measured.stderr
     return json.loads(report.read_text()), measured.stdout
@@ -349,6 +393,45 @@ def test_measure_on_the_fixture_scripts_reports_both_ways_and_names_the_script_t
     lines = table.splitlines()
     assert 'changed under tracing: scripts/traces_itself.sh (uses ptrace)' in lines
     assert any(line.startswith('class infra: 3 units, 3 measured both ways') for line in lines), table
+
+
+NEVER_TRACED_POLICY = '''schema = "df.verify-policy/1"
+
+[[never_trace]]
+unit = "scripts/lists_and_probes.sh"
+reason = "the harness reports a unit the client never traces as not measured"
+owner = { task = 15446 }
+'''
+
+
+@pytest.mark.host
+def test_measure_reports_a_never_traced_unit_and_one_that_cannot_start_as_not_measured_and_the_rest_as_usual(
+    tmp_path: Path,
+) -> None:
+    checkout, env = _fixture_checkout(tmp_path), _env(tmp_path)
+    (checkout / 'never-traced.toml').write_text(NEVER_TRACED_POLICY)
+    subprocess.run(['git', 'add', 'never-traced.toml'], cwd=checkout, check=True, capture_output=True)
+    units = {'schema': harness.UNITS_SCHEMA, 'class': 'infra', 'units': [
+        {'unit': script, 'argv': ['sh', script], 'cwd': '.', 'env': {}}
+        for script in ('scripts/reads_tracked.sh', 'scripts/lists_and_probes.sh')
+    ] + [{'unit': 'scripts/nowhere.sh', 'argv': ['sh', 'scripts/nowhere.sh'], 'cwd': 'nowhere', 'env': {}}]}
+    work = tmp_path / 'work'
+
+    report, table = _measured(tmp_path, checkout, json.dumps(units), env, policy='never-traced.toml',
+                              more=('--work', str(work)))
+
+    by_unit = {unit['unit']: unit for unit in report['units']}
+    assert by_unit['scripts/reads_tracked.sh']['change'] == 'same'
+    never = by_unit['scripts/lists_and_probes.sh']
+    assert (never['traced']['ending'], never['traced']['note']) == ('not_measured', 'ran never_trace')
+    assert (never['untraced']['ending'], never['change']) == ('passed', 'not_measured')
+    for way in ('traced', 'untraced'):
+        run = by_unit['scripts/nowhere.sh'][way]
+        assert run['ending'] == 'not_measured' and 'did not start' in run['note'] and 'nowhere' in run['note'], run
+    assert report['totals']['not_measured'] == ['scripts/lists_and_probes.sh', 'scripts/nowhere.sh']
+    assert any(line.startswith('class infra: 3 units, 1 measured both ways') for line in table.splitlines()), table
+    sessions = list((work / 'store' / df_verify_units.SESSIONS_DIR).iterdir())
+    assert sessions and not any(journal.collector_running(session) for session in sessions), sessions
 
 
 def _nextest_listing(checkout: Path, env: dict[str, str]) -> str:
