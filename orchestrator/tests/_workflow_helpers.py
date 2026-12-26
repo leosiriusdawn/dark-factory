@@ -33,7 +33,7 @@ from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.defects import PlanCheck
-from shared.locking import normalize_lock
+from shared.locking import normalize_lock, strip_directory_locks
 from shared.task_metadata_wire import MetadataMode, write_modes
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
@@ -57,7 +57,6 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.module_charter import sanitize_files_for_persist
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
@@ -348,7 +347,7 @@ class FakeMetadataBackend:
       ``scheduler.py::Scheduler.handle_blast_radius_expansion(persist_files=...)``
       performs via ``scheduler.py::Scheduler._persist_files_metadata``, whose
       merge-mode ``{'files': honest}`` (where
-      ``honest = sanitize_files_for_persist(files)``) is reached from BOTH the
+      ``honest = strip_directory_locks(files)``) is reached from BOTH the
       successful-refinement branch and the lock-conflict/requeue branch
       (task 2868) of ``handle_blast_radius_expansion``.  The only non-persist
       path is the no-op early return when the depth-normalised module set is
@@ -462,7 +461,7 @@ class FakeMetadataBackend:
         if persist_files is not None:
             self.blob = {
                 **self.blob,
-                'files': sanitize_files_for_persist(persist_files),
+                'files': strip_directory_locks(persist_files),
             }
         return self.blast_radius_result
 

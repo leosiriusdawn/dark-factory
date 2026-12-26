@@ -71,10 +71,8 @@ from typing import Any, NamedTuple
 import _checkout as _checkout
 from _task_db_scan import resolve_project_roots
 
-# WHY `shared.locking` AND NOT `orchestrator.module_charter.
-# sanitize_files_for_persist`: that function's ENTIRE body is
-# `return strip_directory_locks(files)`. So this IS the charter predicate, one
-# indirection lower — and it is the same module the server-side gate,
+# `strip_directory_locks` is the one sanctioned metadata.files sanitizer (PRD
+# review-all-s10 D5), from the same module the server-side gate,
 # `_reject_directory_locks_in_update_metadata`, calls `directory_locks` from.
 # `directory_locks` itself is imported for the drop branch's pre-write check:
 # that branch re-sends a task's PRE-EXISTING `files` verbatim, which the copy

@@ -67,6 +67,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
 from shared.execution_path import ExecutionPath, declared_execution_path
+from shared.locking import strip_directory_locks
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.memory_hints import executed_hint_queries
@@ -354,7 +355,7 @@ from orchestrator.merge_rejoin import (
     merge_entry,
 )
 from orchestrator.merger_failure import merger_failure_report
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.own_work_replay import OwnWorkReplay
 from orchestrator.plan_descope import (
@@ -3079,7 +3080,7 @@ class TaskWorkflow:
 
         Directory-shaped entries from the merge diff (extension-less files like
         ``Dockerfile``, or non-allowlisted dotfiles like ``.gitignore``) are
-        stripped via ``sanitize_files_for_persist`` before persisting, so
+        stripped via ``strip_directory_locks`` before persisting, so
         ``metadata.files`` stays file-level and the done-reconcile
         ``update_task`` is not rejected by the lock-charter guard (changes #2/#3).
         The strip can only shrink the declared set (a file-level subset of what
@@ -3141,7 +3142,7 @@ class TaskWorkflow:
         ``files=None`` fallback ("uncomputable here; keep what the backend
         has") and the in-memory mirror; it is not the payload, which is a
         narrow merge of ``files`` alone.  The chosen list is sanitized to
-        file-level paths (``sanitize_files_for_persist``).
+        file-level paths (``strip_directory_locks``).
         ``self.task['metadata']`` mirrors the write only once it lands, so
         in-session reads never see a record the backend refused.  Any other
         exception propagates: each caller owns its failure policy.
@@ -3149,7 +3150,7 @@ class TaskWorkflow:
         failure's reason) when the write did not land.
         """
         chosen = (merged.get('files') or []) if files is None else files
-        sanitized = sanitize_files_for_persist(chosen)
+        sanitized = strip_directory_locks(chosen)
         try:
             await self.scheduler.update_task(
                 self.task_id, {'files': sanitized}, metadata_mode='merge',
@@ -20157,7 +20158,7 @@ class TaskWorkflow:
             if fresh_task is None:
                 return
             metadata = fresh_task.get('metadata') or {}
-        plan_files = sanitize_files_for_persist(self.plan.get('files', []))
+        plan_files = strip_directory_locks(self.plan.get('files', []))
         metadata_files = list(metadata.get('files') or [])
         plan_modules = set(files_to_modules(plan_files, self.config.lock_depth))
         metadata_modules = set(
@@ -20170,7 +20171,7 @@ class TaskWorkflow:
             # regardless of what metadata_modules holds, so it cannot tell
             # "the plan genuinely needs nothing" apart from "plan.files was
             # lost, never populated, or every entry was directory-shaped and
-            # alpha-stripped by sanitize_files_for_persist" (review
+            # alpha-stripped by strip_directory_locks" (review
             # amendment, task 3429). Escalate rather than silently logging
             # this as the benign-superset case below —
             # loud-over-silent-degradation.
@@ -20249,7 +20250,7 @@ class TaskWorkflow:
                 f'metadata.files holds, so this looks identical to a '
                 f'lost/never-populated plan.files (or one whose entries were '
                 f'all directory-shaped and stripped by '
-                f'sanitize_files_for_persist). Escalating rather than '
+                f'strip_directory_locks). Escalating rather than '
                 f'silently treating this as benign (task 3429 amendment).'
             )
         logger.error(f'Task {self.task_id}: {summary}')

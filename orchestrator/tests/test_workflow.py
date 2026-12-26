@@ -41,6 +41,7 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from escalation.queue import EscalationQueue
+from shared.locking import strip_directory_locks
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
@@ -50,7 +51,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import WorktreeConflictError
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.merge_lane.worker import InFlightMergeRegistry, MergeOutcome, MergeRequest
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.rebase_drops import DroppedCommit
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -151,7 +152,7 @@ def _wire_scope_backend(
     if for_module is not None:
         cast(MagicMock, wf.config).for_module.side_effect = for_module
     wf._module_configs = wf._resolve_module_configs()
-    wf.task['metadata'] = {'files': sanitize_files_for_persist(files)}
+    wf.task['metadata'] = {'files': strip_directory_locks(files)}
     backend = FakeMetadataBackend(lock_depth=wf.config.lock_depth)
     wire_metadata_backend(
         cast(MagicMock, wf.scheduler), backend,
@@ -196,7 +197,7 @@ async def _assert_declined_pass_left_scope_untouched(
     assert wf.artifacts.read_plan()['files'] == pre
     assert backend.blast_radius_calls == []
     assert backend.update_task_calls == []
-    assert backend.blob['files'] == sanitize_files_for_persist(pre)
+    assert backend.blob['files'] == strip_directory_locks(pre)
     assert wf.escalation_queue is not None
     await wf._check_scope_invariant()
     assert wf.escalation_queue.get_by_task(wf.task_id, status='pending') == []
