@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from shared.agent_pytest_recording import write_recorder_dist_info
+
 from orchestrator.junit_executions import failure_summary
 from orchestrator.verify_evidence import GLOBAL_MODULE
 from orchestrator.verify_outcome_store import (
@@ -49,7 +51,9 @@ def open_record_dir(worktree: Path) -> Path | None:
     record_dir = worktree.joinpath(*_RECORD_ROOT, uuid.uuid4().hex)
     try:
         record_dir.mkdir(parents=True)
+        write_recorder_dist_info(record_dir)
     except OSError:
+        shutil.rmtree(record_dir, ignore_errors=True)
         logger.warning('agent_pytest_runs: cannot create record dir %s', record_dir, exc_info=True)
         return None
     return record_dir

@@ -1,13 +1,13 @@
 """The pytest plugin that records an agent's own pytest sessions in its task worktree.
 
-It loads through the pytest11 entry point of the dist-info directory beside it,
-when that directory is on ``PYTHONPATH`` (``shared/src/shared/agent_pytest_recording.py``),
-and imports the standard library and pytest only, so it loads under any
+It loads through the pytest11 entry point of the dist-info that
+``shared/src/shared/agent_pytest_recording.py`` writes into the record dir, when
+both the record dir and this module's directory are on ``PYTHONPATH``, and imports the standard library and pytest only, so it loads under any
 interpreter the agent runs pytest with. It needs pytest 7 or later.
 
 At configure, every session that loads this module first removes the
-recorder's own env from ``os.environ`` (``DF_AGENT_PYTEST_RECORD_DIR`` and this
-directory's ``PYTHONPATH`` entry, the rule of
+recorder's own env from ``os.environ`` (``DF_AGENT_PYTEST_RECORD_DIR`` and the
+``PYTHONPATH`` entries of this directory and the record dir, the rule of
 ``shared.agent_pytest_recording.without_agent_pytest_recording``), so the tests
 see the env of an unrecorded run and no child process records. A session then
 records only when that env named a record dir, the process is not an xdist
@@ -58,19 +58,19 @@ _GIT_TIMEOUT_SECONDS = 10
 
 def pytest_configure(config: Any) -> None:
     record_dir = os.environ.pop(_RECORD_DIR_ENV, None)
-    _drop_own_pythonpath_entry()
+    _drop_recorder_pythonpath_entries(record_dir)
     if not record_dir or hasattr(config, 'workerinput') or 'PYTEST_CURRENT_TEST' in os.environ:
         return
     config.pluginmanager.register(_SessionRecorder(config, record_dir), _RECORDER_NAME)
 
 
-def _drop_own_pythonpath_entry() -> None:
+def _drop_recorder_pythonpath_entries(record_dir: str | None) -> None:
     pythonpath = os.environ.get('PYTHONPATH')
     if not pythonpath:
         return
     entries = pythonpath.split(os.pathsep)
-    own = os.path.dirname(os.path.abspath(__file__))
-    kept = [entry for entry in entries if entry != own]
+    dropped = {os.path.dirname(os.path.abspath(__file__)), record_dir}
+    kept = [entry for entry in entries if entry not in dropped]
     if kept == entries:
         return
     if kept:
