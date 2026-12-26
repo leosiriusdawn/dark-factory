@@ -26,6 +26,7 @@ from shared.task_deferral import (
     LegacyUnknownDeferral,
     PlanningDeferral,
     UntilConditionDeferral,
+    parse_utc_timestamp,
 )
 from shared.task_statuses import TaskStatus
 
@@ -238,6 +239,11 @@ class SweepRig:
         record = await self.defer(task_id, until_condition_request(datetime.now(UTC) + expires_in))
         return task_id, record
 
+    def pass_expiry(self, *records: dict[str, Any]) -> None:
+        """Set the clock one second past the latest of *records*' expires_at."""
+        latest = max(parse_utc_timestamp(record['expires_at']) for record in records)
+        self.clock.set(latest + timedelta(seconds=1))
+
     def expired_events(self) -> list[dict]:
         return self.events.fetch_events_by_type(EventType.deferral_expired)
 
@@ -374,7 +380,7 @@ class TestExpiry:
     async def test_an_expired_condition_is_released_to_pending_with_one_event(self, rig: SweepRig):
         task_id, record = await rig.until_condition('expires', expires_in=timedelta(hours=1))
         rig.tasks = recording = RecordingTasks(rig.scheduler)
-        rig.clock.advance(3601)
+        rig.pass_expiry(record)
 
         report = await rig.sweep()
 
@@ -394,10 +400,10 @@ class TestExpiry:
         assert write['expected_stamped_at'] == record['stamped_at']
 
     async def test_a_restamp_racing_the_flip_wins_and_is_a_benign_skip(self, rig: SweepRig):
-        task_id, _ = await rig.until_condition('races', expires_in=timedelta(hours=1))
+        task_id, record = await rig.until_condition('races', expires_in=timedelta(hours=1))
         restamp = until_condition_request(datetime.now(UTC) + timedelta(days=2), 'a new condition')
         rig.tasks = RestampingAfterRead(rig, task_id, restamp)
-        rig.clock.advance(3601)
+        rig.pass_expiry(record)
 
         report = await rig.sweep()
 
@@ -409,8 +415,8 @@ class TestExpiry:
         assert _streak_of(rig.memory, task_id) == 0
 
     async def test_a_row_with_a_live_claimant_is_held(self, rig: SweepRig):
-        task_id, _ = await rig.until_condition('claimed', expires_in=timedelta(hours=1))
-        rig.clock.advance(3601)
+        task_id, record = await rig.until_condition('claimed', expires_in=timedelta(hours=1))
+        rig.pass_expiry(record)
         await rig.scheduler.set_task_claimant(
             task_id, claimant_run_id='run-live', heartbeat_at=rig.clock().isoformat(),
         )
@@ -421,8 +427,8 @@ class TestExpiry:
         assert report.flipped == 0
 
     async def test_a_row_whose_claimant_heartbeat_is_stale_is_released(self, rig: SweepRig):
-        task_id, _ = await rig.until_condition('stale claim', expires_in=timedelta(hours=1))
-        rig.clock.advance(3601)
+        task_id, record = await rig.until_condition('stale claim', expires_in=timedelta(hours=1))
+        rig.pass_expiry(record)
         ttl = timedelta(seconds=rig.scheduler.config.claimant_liveness_ttl_secs)
         await rig.scheduler.set_task_claimant(
             task_id, claimant_run_id='run-dead',
@@ -435,9 +441,9 @@ class TestExpiry:
         assert report.flipped == 1
 
     async def test_a_failed_read_counts_failed_and_writes_nothing(self, rig: SweepRig):
-        task_id, _ = await rig.until_condition('unread', expires_in=timedelta(hours=1))
+        task_id, record = await rig.until_condition('unread', expires_in=timedelta(hours=1))
         rig.tasks = unreadable = UnreadableTasks(rig.scheduler)
-        rig.clock.advance(3601)
+        rig.pass_expiry(record)
 
         report = await rig.sweep()
 
@@ -446,10 +452,10 @@ class TestExpiry:
         assert (await rig.task(task_id))['status'] == 'deferred'
 
     async def test_a_server_without_the_echo_stops_the_passs_flips(self, rig: SweepRig):
-        first, _ = await rig.until_condition('first', expires_in=timedelta(hours=1))
-        second, _ = await rig.until_condition('second', expires_in=timedelta(hours=1))
+        first, first_record = await rig.until_condition('first', expires_in=timedelta(hours=1))
+        second, second_record = await rig.until_condition('second', expires_in=timedelta(hours=1))
         rig.tasks = stale = PreDeferralServer(rig.scheduler)
-        rig.clock.advance(3601)
+        rig.pass_expiry(first_record, second_record)
 
         report = await rig.sweep()
 
