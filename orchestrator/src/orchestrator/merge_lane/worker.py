@@ -3111,7 +3111,7 @@ class _TrainCasPorts:
             gate_clearance=gate_clearance,
         )
 
-    def spent(self, cursor: CasCursor) -> None:
+    def retry_spent(self, cursor: CasCursor) -> None:
         """Nothing to keep: a train lands inline in one call, and after a
         restart its members recover as separate requests."""
 
@@ -3171,7 +3171,7 @@ class _LandingCasPorts:
             gate_clearance=gate_clearance,
         )
 
-    def spent(self, cursor: CasCursor) -> None:
+    def retry_spent(self, cursor: CasCursor) -> None:
         self.worker._landing_retries_spent[self.req.request_id] = cursor.spent
 
 
@@ -5405,7 +5405,7 @@ class SpeculativeMergeWorker:
         # bare worker keeps them in memory.
         durable = LaneDurableState(None) if durable_state is None else durable_state
         # Retries a single-branch landing has spent (lost CASes and gate
-        # rebases, CasCursor.spent), per request id: _LandingCasPorts.spent
+        # rebases, CasCursor.spent), per request id: _LandingCasPorts.retry_spent
         # writes each new total, and a restarted landing resumes from it.
         self._landing_retries_spent: MutableMapping[str, int] = durable.counters(
             BudgetKind.LANDING_RETRY,

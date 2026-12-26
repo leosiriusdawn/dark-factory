@@ -47,7 +47,7 @@ class _ScriptedPorts:
     ) -> None:
         self.rows.append((kind, attempt, gate_clearance))
 
-    def spent(self, cursor: CasCursor) -> None:
+    def retry_spent(self, cursor: CasCursor) -> None:
         self.spends.append(cursor.spent)
 
 
@@ -137,7 +137,7 @@ def test_the_exhaustion_reason_names_the_budget_and_the_task() -> None:
 
 
 class TestEachSpentRetryIsReported:
-    """Every retry the loop spends reaches ``CasLoopPorts.spent`` with the new
+    """Every retry the loop spends reaches ``CasLoopPorts.retry_spent`` with the new
     total, so a landing can keep its budget across a restart (task 11061)."""
 
     @pytest.mark.asyncio

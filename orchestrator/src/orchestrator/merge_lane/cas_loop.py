@@ -45,7 +45,7 @@ class CasLoopPorts(Protocol):
         """Emit one ``merge_attempt`` row for this landing."""
         ...
 
-    def spent(self, cursor: CasCursor) -> None:
+    def retry_spent(self, cursor: CasCursor) -> None:
         """A retry was spent: *cursor* carries the new total."""
         ...
 
@@ -111,5 +111,5 @@ def _spend_or_exhaust(
     if isinstance(spent, CasExhausted):
         ports.record(OutcomeKind.cas_exhausted, attempt=spent.attempt)
     else:
-        ports.spent(spent)
+        ports.retry_spent(spent)
     return spent
