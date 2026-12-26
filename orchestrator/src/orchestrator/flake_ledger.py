@@ -76,7 +76,9 @@ from shared.elision import elide_middle_at_word, elision_marker
 from shared.project_layout import runs_db
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+from shared.task_deferral import parse_record, planning_commit_releases
 from shared.task_metadata import DoneProvenance, parse_metadata
+from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TERMINAL, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
@@ -1898,6 +1900,36 @@ class OwnerRead:
         return None if self.task is None else self.task.get('status')
 
 
+def _read_of_this_owner(owner_read: OwnerRead | None, owner_task_id: str) -> OwnerRead | None:
+    """*owner_read* when it is a read of *owner_task_id*; ``None`` when there was no read
+    or a concurrent lane has re-pointed the row since it was made."""
+    if owner_read is not None and owner_read.owner_task_id == owner_task_id:
+        return owner_read
+    return None
+
+
+def deferred_owner_is_held(owner_task: Mapping[str, Any]) -> bool:
+    """Whether *owner_task*, read ``deferred``, is parked by a hold that
+    ``commit_planning`` may not release: someone deferred it on purpose, or its record
+    cannot say why it is parked.  Such an owner still answers for its debt.  Otherwise
+    it is a half-completed filing that ``commit_planning`` finishes.
+
+    The commit scope is ``shared.task_deferral.planning_commit_releases``, the rule the
+    server's deferral gate enforces, read off the same ``metadata.deferral`` slice.
+    """
+    metadata = coerce_task_metadata(owner_task.get('metadata')) or {}
+    return not planning_commit_releases(parse_record(metadata.get('deferral')))
+
+
+def _deferred_owner_is_held_or_unread(owner_read: OwnerRead | None, owner_task_id: str) -> bool:
+    """:func:`deferred_owner_is_held` for the ``deferred`` owner *owner_task_id*, when
+    the lazy close read it.  Without that read only the ``get_statuses`` fallback's word
+    ``deferred`` is known, so the owner counts as held: committing nothing is the
+    fail-safe direction, and the next suppression reads it again."""
+    read = _read_of_this_owner(owner_read, owner_task_id)
+    return read is None or read.task is None or deferred_owner_is_held(read.task)
+
+
 class _OwnerClaimLost(RuntimeError):
     """The conditional owner UPDATE matched no row — another lane won the claim, or the
     row is gone.  Raised by :func:`_write_owner_task_id` so the filed task is reported as
@@ -1991,8 +2023,9 @@ async def _owner_status(
     one returning a non-tuple that the unpack rejects, raises instead, and that is
     caught here.
     """
-    if owner_read is not None and owner_read.owner_task_id == owner_task_id:
-        return owner_read.status, None
+    read = _read_of_this_owner(owner_read, owner_task_id)
+    if read is not None:
+        return read.status, None
     try:
         statuses, error = await task_client.get_statuses([owner_task_id])
     except Exception as exc:
@@ -2131,7 +2164,9 @@ async def _ensure_owner_task(
     but will never be dispatched.  A boolean "open" predicate classifies that as not
     open, so every subsequent suppression of the same test would file another orphan —
     a duplicate-generating loop that gets worse the more the test flakes.  The
-    ``deferred`` branch finishes the half-done filing instead.
+    ``deferred`` branch finishes the half-done filing instead, unless the owner is HELD
+    by its deferral (:func:`deferred_owner_is_held`): then it is kept as the owner and
+    nothing is committed, since only a planning hold is the filing's own.
 
     ``done`` is split out of ``closed`` (task η) because its correct action differs.
     With a ``task_client`` wired, :func:`open_debt`'s lazy close resolves a done owner's
@@ -2208,6 +2243,15 @@ async def _ensure_owner_task(
             )
             return row
         if liveness == 'deferred':
+            if _deferred_owner_is_held_or_unread(owner_read, row.owner_task_id):
+                logger.info(
+                    'flake_ledger: de-flake task %s owning test_id=%s is deferred and held '
+                    'by its deferral, or its record was not read — KEEPING it as the owner '
+                    'and committing nothing',
+                    row.owner_task_id,
+                    row.test_id,
+                )
+                return row
             # A half-completed initial filing, not a closed one.  Finish it — filing a
             # SECOND task here is the duplicate-generating loop the deferred
             # verdict exists to prevent.  Completing the initial filing is explicitly exempted from

@@ -62,6 +62,7 @@ __all__ = [
     'parse_record',
     'parse_request',
     'parse_utc_timestamp',
+    'planning_commit_releases',
     'record_to_json',
     'stamp',
 ]
@@ -422,6 +423,11 @@ def parse_record(raw: object) -> Deferral | InvalidRecord | None:
 def record_to_json(record: Deferral) -> dict[str, Any]:
     """The one serialization of a record into metadata.deferral."""
     return DeferralRecord(record).model_dump(mode='json')
+
+
+def planning_commit_releases(record: Deferral | InvalidRecord | None) -> bool:
+    """Whether commit_planning may release a task holding *record*: no record, or a planning one."""
+    return record is None or isinstance(record, PlanningDeferral)
 
 
 def _grace_spent(record: HeldBySessionDeferral, now: datetime, dead_since: datetime | None) -> bool:
