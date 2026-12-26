@@ -8,12 +8,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.process_identity import ProcessIdentity
+
+from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
+
+if TYPE_CHECKING:
+    from orchestrator.event_store import EventStore
 
 SWEEP_AGENT_ID: Final = 'orchestrator-deferral-sweep'
 NOTICE_ID_KEY: Final = 'deferral-holder'
@@ -102,3 +107,42 @@ def file_holder_notice(
 def notice_exists(queue: EscalationQueue, sentinel: str) -> bool:
     """Whether the holder behind *sentinel* already has a notice, in any status."""
     return bool(queue.get_by_task(sentinel, agent_role=SWEEP_AGENT_ID))
+
+
+def file_flip_stuck_alarm(
+    queue: EscalationQueue | None,
+    *,
+    task_id: str,
+    failures: int,
+    last_error: str,
+    event_store: EventStore | None,
+    filing_claimant_run_id: str | None,
+) -> Escalation | None:
+    """File the born-at-L2 for a task whose release has failed *failures* passes in a row.
+
+    Fail-soft, and one pending alarm per task: born_at_l2.py::file_deduped_born_at_l2.
+    """
+    alarm = BornAtL2Alarm(
+        root_cause=f'deferral-flip-stuck:{task_id}',
+        task_id=f'deferral-flip:{task_id}',
+        role=SWEEP_AGENT_ID,
+        category=EscalationCategory.DEFERRAL_FLIP_STUCK,
+        suggested_action='find why the write to pending is refused, then release or re-stamp',
+        created_reason='deferral-flip-stuck',
+    )
+    return file_deduped_born_at_l2(
+        queue,
+        alarm,
+        summary=(
+            f'Deferral sweep cannot release task {task_id}: {failures} flips to pending '
+            'failed in a row'
+        ),
+        detail=(
+            f'The deferral sweep found the hold on task {task_id} lapsed, but its write to '
+            f'pending failed {failures} passes in a row. The last failure: {last_error}\n\n'
+            'The sweep has stopped retrying this task until its deferral record changes. '
+            'The task stays deferred.'
+        ),
+        event_store=event_store,
+        filing_claimant_run_id=filing_claimant_run_id,
+    )

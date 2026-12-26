@@ -41,6 +41,7 @@ from orchestrator.deferral_notices import (
     SWEEP_AGENT_ID,
     HeldTask,
     HolderNotice,
+    file_flip_stuck_alarm,
     file_holder_notice,
     holder_sentinel,
     notice_exists,
@@ -224,6 +225,12 @@ class _FlipOutcome(StrEnum):
     ECHO_MISSING = 'echo_missing'
 
 
+@dataclass(frozen=True)
+class _FlipResult:
+    outcome: _FlipOutcome
+    error: str = ''
+
+
 @dataclass
 class _Tally:
     evaluated: int = 0
@@ -314,6 +321,7 @@ class _SweepPass:
     now: datetime
     custody: frozenset[str] | None
     liveness: HolderLiveness
+    paused: bool
     tally: _Tally = field(default_factory=_Tally)
     flipping: bool = True
     unnoticed: set[ProcessIdentity] = field(default_factory=set)
@@ -366,7 +374,7 @@ class _SweepPass:
             slug=None,
             held=tuple(_held_task(self.ctx, task_id, record, first_dead) for task_id, record in held),
             noticed_at=self.now,
-            paused=self.ctx.tasks.is_paused,
+            paused=self.paused,
         )
         try:
             filed = await asyncio.to_thread(_ensure_notice, queue, self.ctx, notice)
@@ -392,22 +400,53 @@ class _SweepPass:
                 pass
 
     async def flip(self, row: _Row, decision: Flip) -> None:
-        if not self.flipping:
+        if not self.flipping or self._stuck(row):
             return
-        outcome = await self._write_pending(row)
-        match outcome:
+        if self.paused:
+            self.tally.would_flip += 1
+            return
+        result = await self._write_pending(row)
+        match result.outcome:
             case _FlipOutcome.FLIPPED:
+                self.memory.streaks.pop(row.task_id, None)
                 self.tally.flipped += 1
                 self._emit_expired(row, decision)
             case _FlipOutcome.FAILED:
-                self.tally.failed += 1
+                await self._count_failure(row, result.error)
             case _FlipOutcome.ECHO_MISSING:
                 self.tally.surfaced[row.task_id] = SurfaceReason.ECHO_MISSING
                 self.flipping = False
             case _FlipOutcome.RACED:
-                pass
+                self.memory.streaks.pop(row.task_id, None)
 
-    async def _write_pending(self, row: _Row) -> _FlipOutcome:
+    def _stuck(self, row: _Row) -> bool:
+        """Whether the row's flips tripped the failure streak on the record it still carries."""
+        streak = self.memory.streaks.get(row.task_id)
+        if streak is None:
+            return False
+        stamped_at, failures = streak
+        if stamped_at != row.stamped_at:
+            del self.memory.streaks[row.task_id]
+            return False
+        return failures >= self.ctx.flip_failure_streak
+
+    async def _count_failure(self, row: _Row, error: str) -> None:
+        self.tally.failed += 1
+        _, failures = self.memory.streaks.get(row.task_id, (row.stamped_at, 0))
+        failures += 1
+        self.memory.streaks[row.task_id] = (row.stamped_at, failures)
+        if failures == self.ctx.flip_failure_streak:
+            await asyncio.to_thread(
+                file_flip_stuck_alarm,
+                self.ctx.queue,
+                task_id=row.task_id,
+                failures=failures,
+                last_error=error,
+                event_store=self.ctx.events,
+                filing_claimant_run_id=self.ctx.filing_claimant_run_id,
+            )
+
+    async def _write_pending(self, row: _Row) -> _FlipResult:
         stamped_at = row.stamped_at
         try:
             response = await self.ctx.tasks.set_task_status(
@@ -420,33 +459,73 @@ class _SweepPass:
         except DeferralRejection as exc:
             if exc.refusal is DeferralRefusalCode.CHANGED:
                 logger.info('deferral sweep: task %s was re-stamped before its flip', row.task_id)
-                return _FlipOutcome.RACED
+                return _FlipResult(_FlipOutcome.RACED)
             logger.warning('deferral sweep: flipping task %s was refused: %s', row.task_id, exc)
-            return _FlipOutcome.FAILED
-        except Exception:
+            return _FlipResult(_FlipOutcome.FAILED, str(exc))
+        except Exception as exc:
             logger.warning('deferral sweep: flipping task %s failed', row.task_id, exc_info=True)
-            return _FlipOutcome.FAILED
+            return _FlipResult(_FlipOutcome.FAILED, repr(exc))
         if not isinstance(response, Mapping) or 'deferral_cleared' not in response:
             logger.warning(
                 'deferral sweep: the write for task %s echoed no deferral_cleared, so the '
                 'server predates the deferral gate; no more flips this pass', row.task_id,
             )
-            return _FlipOutcome.ECHO_MISSING
-        return _FlipOutcome.FLIPPED
+            return _FlipResult(_FlipOutcome.ECHO_MISSING)
+        return _FlipResult(_FlipOutcome.FLIPPED)
 
     def _emit_expired(self, row: _Row, decision: Flip) -> None:
-        if self.ctx.events is None or row.record is None or isinstance(row.record, InvalidRecord):
+        if row.record is None or isinstance(row.record, InvalidRecord):
             return
-        self.ctx.events.emit(
-            EventType.deferral_expired,
-            task_id=row.task_id,
-            data={
-                'task_id': row.task_id,
-                'kind': row.record.kind.value,
-                'cause': decision.cause.value,
-                'record': record_to_json(row.record),
-            },
-        )
+        _emit(self.ctx.events, EventType.deferral_expired, task_id=row.task_id, data={
+            'task_id': row.task_id,
+            'kind': row.record.kind.value,
+            'cause': decision.cause.value,
+            'record': record_to_json(row.record),
+        })
+
+
+def _emit(
+    events: EventStore | None, event_type: EventType, *, task_id: str | None, data: dict[str, Any],
+) -> None:
+    if events is None:
+        return
+    try:
+        events.emit(event_type, task_id=task_id, data=data)
+    except Exception:
+        logger.warning('deferral sweep: emitting %s failed', event_type, exc_info=True)
+
+
+def _emit_pass_event(ctx: SweepContext, report: PassReport) -> None:
+    _emit(ctx.events, EventType.deferral_sweep_pass, task_id=None, data={
+        'evaluated': report.evaluated,
+        'flipped': report.flipped,
+        'would_flip': report.would_flip,
+        'notified': report.notified,
+        'surfaced': len(report.surfaced),
+        'failed': report.failed,
+    })
+
+
+def _surfaced_changed(memory: SweepMemory, report: PassReport) -> bool:
+    """Record this pass's surfaced ids; True when they differ from the last pass's."""
+    surfaced = frozenset(report.surfaced)
+    newly: dict[SurfaceReason, list[str]] = {}
+    for task_id, reason in report.surfaced.items():
+        if task_id not in memory.last_surfaced:
+            newly.setdefault(reason, []).append(task_id)
+    if newly:
+        logger.warning('deferral sweep: newly surfaced holds: %s', '; '.join(
+            f'{reason.value}: {", ".join(task_ids)}' for reason, task_ids in newly.items()
+        ))
+    changed = surfaced != memory.last_surfaced
+    memory.last_surfaced = surfaced
+    return changed
+
+
+def _forget_absent_streaks(memory: SweepMemory, rows: Sequence[_Row]) -> None:
+    present = {row.task_id for row in rows}
+    for task_id in memory.streaks.keys() - present:
+        del memory.streaks[task_id]
 
 
 async def run_deferral_sweep_pass(
@@ -458,13 +537,22 @@ async def run_deferral_sweep_pass(
     )
     if tasks is None:
         logger.warning('deferral sweep: the deferred rows could not be read this pass')
-        return PassReport(failed=1)
+        report = PassReport(failed=1)
+        _emit_pass_event(ctx, report)
+        return report
     rows = [_Row.of(task) for task in tasks]
     liveness = await _holder_liveness(rows)
     _remember_deaths(memory, liveness, now)
-    sweep = _SweepPass(memory, ctx, now, _merge_custody(ctx), liveness)
+    _forget_absent_streaks(memory, rows)
+    sweep = _SweepPass(
+        memory, ctx, now, _merge_custody(ctx), liveness, paused=ctx.tasks.is_paused,
+    )
     planned = [(row, sweep.plan(row)) for row in rows]
     await sweep.notify_holders(planned)
     for row, decision in planned:
         await sweep.act(row, decision)
-    return sweep.tally.report()
+    report = sweep.tally.report()
+    active = report.flipped or report.would_flip or report.notified or report.failed
+    if _surfaced_changed(memory, report) or active:
+        _emit_pass_event(ctx, report)
+    return report
