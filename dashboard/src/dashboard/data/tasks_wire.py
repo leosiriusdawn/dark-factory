@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Any
 
@@ -66,14 +67,9 @@ def snapshot_entry(label: str, snapshot: TaskSnapshot) -> dict[str, object]:
         ValueError: If a row lacks a defaulted key, which it would otherwise
             decode as holding the default.
     """
-    entry = snapshot.to_wire()
     rows = snapshot.rows.value
     if not isinstance(rows, list):
-        return entry
+        return snapshot.to_wire()
     defaults = {**ROW_DEFAULTS, 'project': label}
-    entry['rows'] = {
-        **snapshot.rows.to_wire(),
-        'value': [_compact_row(label, row, defaults) for row in rows],
-    }
-    entry['row_defaults'] = copy.deepcopy(defaults)
-    return entry
+    compact_rows = replace(snapshot.rows, value=[_compact_row(label, row, defaults) for row in rows])
+    return {**replace(snapshot, rows=compact_rows).to_wire(), 'row_defaults': copy.deepcopy(defaults)}
