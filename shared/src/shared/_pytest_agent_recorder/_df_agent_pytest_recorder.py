@@ -47,7 +47,12 @@ import os
 import subprocess
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import pytest
 
 _RECORD_DIR_ENV = 'DF_AGENT_PYTEST_RECORD_DIR'
 _WRITE_ERRORS = 'write-errors.jsonl'
@@ -58,7 +63,7 @@ _DETAIL_MAX_CHARS = 4000
 _GIT_TIMEOUT_SECONDS = 10
 
 
-def pytest_configure(config: Any) -> None:
+def pytest_configure(config: pytest.Config) -> None:
     record_dir = os.environ.pop(_RECORD_DIR_ENV, None)
     _drop_recorder_pythonpath_entries(record_dir)
     if not record_dir or hasattr(config, 'workerinput') or 'PYTEST_CURRENT_TEST' in os.environ:
@@ -82,7 +87,7 @@ def _drop_recorder_pythonpath_entries(record_dir: str | None) -> None:
 
 
 class _SessionRecorder:
-    def __init__(self, config: Any, record_dir: str) -> None:
+    def __init__(self, config: pytest.Config, record_dir: str) -> None:
         self._config = config
         self._record_dir = record_dir
         self._run_key: str | None = None
@@ -91,21 +96,21 @@ class _SessionRecorder:
         self._pending: dict[str, dict[str, Any]] = {}
         self._collect_errors: set[str] = set()
 
-    def pytest_sessionstart(self, session: Any) -> None:
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
         del session
         self._guarded(self._start)
 
-    def pytest_runtest_logreport(self, report: Any) -> None:
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         self._guarded(self._on_test_report, report)
 
-    def pytest_collectreport(self, report: Any) -> None:
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         self._guarded(self._on_collect_report, report)
 
-    def pytest_sessionfinish(self, session: Any, exitstatus: Any) -> None:
+    def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int | pytest.ExitCode) -> None:
         del session
         self._guarded(self._append, {'kind': 'finish', 'exitstatus': int(exitstatus)})
 
-    def _guarded(self, hook: Any, *args: Any) -> None:
+    def _guarded(self, hook: Callable[..., None], *args: object) -> None:
         if self._stopped:
             return
         try:
@@ -132,7 +137,7 @@ class _SessionRecorder:
             'dirty_files': None if toplevel is None else _dirty_files(toplevel),
         })
 
-    def _on_test_report(self, report: Any) -> None:
+    def _on_test_report(self, report: pytest.TestReport) -> None:
         state = self._pending.setdefault(report.nodeid, {'outcome': 'pass', 'seconds': 0.0, 'detail': None})
         outcome = _phase_outcome(report)
         state['seconds'] += float(getattr(report, 'duration', 0.0) or 0.0)
@@ -143,7 +148,7 @@ class _SessionRecorder:
             del self._pending[report.nodeid]
             self._append({'kind': 'test', 'nodeid': report.nodeid, **state})
 
-    def _on_collect_report(self, report: Any) -> None:
+    def _on_collect_report(self, report: pytest.CollectReport) -> None:
         if not report.failed or not report.nodeid or report.nodeid in self._collect_errors:
             return
         self._collect_errors.add(report.nodeid)
@@ -170,7 +175,7 @@ def _note_write_error(record_dir: str, run_key: str | None, exc: Exception) -> N
         pass
 
 
-def _phase_outcome(report: Any) -> str:
+def _phase_outcome(report: pytest.TestReport) -> str:
     if report.failed:
         return 'fail' if report.when == 'call' else 'error'
     if report.skipped:
@@ -178,7 +183,7 @@ def _phase_outcome(report: Any) -> str:
     return 'pass'
 
 
-def _detail(report: Any) -> str:
+def _detail(report: pytest.TestReport | pytest.CollectReport) -> str:
     text = report.longreprtext or ''
     crash = getattr(getattr(report, 'longrepr', None), 'reprcrash', None)
     crash_line = getattr(crash, 'message', None) or text.partition('\n')[0]
