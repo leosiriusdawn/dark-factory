@@ -367,6 +367,38 @@ class TestClose:
             'scripts/kept.sh',
         }
 
+    def test_close_marks_in_the_private_store_a_recording_whose_command_differed_under_its_launch(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        program, program_path = 'fixture::units@debug', '/w/target/debug/deps/units-0123'
+        unit = docs.rust_unit_id(program, 'tests::one')
+        launch = docs.RecordedLaunch(START, files={}, facts={'nextest': '1'})
+        held = replace(_recording(unit), unit_class=docs.TestUnitClass.RUST, code=('identity-1',), launch=launch)
+        session_dir = _session_dir(tmp_path, capsys)
+        [admitted] = asyncio.run(_store(session_dir).record_runs([held], host='h1', evidence_event_id=1, run_id='s0'))
+        saved = docs.SavedPass(docs.TestUnitClass.RUST, launch, (
+            docs.SavedProgram(program, program_path, 'identity-1', ('tests::one',), None),
+        ))
+        (session_dir / journal.PASSES_DIR).mkdir()
+        (session_dir / journal.PASSES_DIR / 'pass-1').write_text(docs.dump_pass(saved))
+        journal.append(session_dir, journal.Opened(NOW, 'pass-1', (program_path,)))
+        decide.write_decision(session_dir, decide.Decided(
+            unit, docs.TestUnitClass.RUST, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD,
+            docs.CitedRun(admitted.citation, held),
+        ))
+        differing = replace(_command(unit), start=replace(START, env={**START.env, 'DF_NEW': 'x'}))
+        _with_collected(session_dir, _collected(
+            'u-000004', unit, unit_class=docs.TestUnitClass.RUST, ended=docs.TestUnitEnding.FAILED, exit_code=1,
+            command=differing, reasons=frozenset({R.FAILED}),
+        ), command_matched=False)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        [reported] = docs.load_report((session_dir / journal.REPORT).read_bytes()).units
+        assert (reported.reason, reported.of_no_use_to_begin) == (docs.DecisionReason.COMMAND_DIFFERS, True)
+        [cited] = asyncio.run(_store(session_dir).snapshot()).runs_of(unit)
+        assert (cited.cites, cited.run, cited.of_no_use_to_begin) == (admitted.citation, held, True)
+
     def test_a_report_close_cannot_build_exits_1_naming_why(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:
