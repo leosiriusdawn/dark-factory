@@ -3577,9 +3577,13 @@ free-text `reason` (≤ 2,000 chars) that nothing parses.
 | `carried_by` | `{'kind': 'carried_by', 'carrier_task_id': 4711}` | a human closes or re-pends the row once the carrier is terminal |
 | `until_condition` | `{'kind': 'until_condition', 'condition': 'reify 812 lands', 'expires_at': '2026-11-01T00:00:00Z'}` | a human judges the condition (≤ 500 chars); an optional future `expires_at` bounds it (the sweep below) |
 | `held_by_session` | `{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>, 'grace_secs': 7200}` | the holding session lands or releases it (the lease rule below) |
+| `until_escalation` | `{'kind': 'until_escalation', 'escalation_id': 'esc-4681-3'}` | the human or L2 watcher who rules that escalation releases it while carrying out the ruling; listed closable once the escalation leaves `pending`, orphaned if it is missing, never released automatically |
 
 The server checks that a `carried_by` carrier exists and is not the task
-itself, and that `holder_pid` is a live `claude` process on its own host.
+itself, that `holder_pid` is a live `claude` process on its own host, and
+that an `until_escalation` escalation exists in this project's queue and is
+`pending` (`escalation_not_found` / `escalation_not_pending`); it may belong
+to another task, since one question can hold several.
 `planning` is stamped only by the server, on every `planning_mode` birth;
 `legacy_unknown` is written only by the migration, as a guarded re-stamp of
 an unrecorded row. Either from a caller is refused `server_only_kind`.

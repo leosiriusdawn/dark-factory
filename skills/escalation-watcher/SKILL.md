@@ -1326,21 +1326,30 @@ switches on and off. Three behavioural shifts:
        pins (`escalation/src/escalation/pins.py::classify_pins`; intended, Leo 2026-10-09). The sweep
        re-pends a parked task within a tick, as with esc-5708-3, reify esc-7881-5 and
        esc-4681-3 (16 s). Leave the escalation pending and **defer** the task:
-       1. `set_task_status(id, status='deferred', deferral={'kind': 'until_condition',
-          'condition': 'Leo rules <esc-id>', 'reason': '<one line>'})`, and confirm the response
-          echoes `deferral`. No echo means the fused-memory server predates the deferral gate
-          and the hold is unrecorded: fall back to `update_task(id, metadata={'x_deferral':
-          {'escalation_id': '<esc-id>', 'until_condition': 'Leo rules <esc-id>', 'reason':
-          '<one line>'}}, metadata_mode='merge')`, which the deferral migration maps, and
+       1. `set_task_status(id, status='deferred', deferral={'kind': 'until_escalation',
+          'escalation_id': '<esc-id>', 'reason': '<one line>'})`, and confirm the response
+          echoes `deferral`. The server refuses with `deferral_invalid` when the hold cannot be
+          recorded; read its `reason_code`:
+          - `escalation_not_pending`: the escalation was ruled meanwhile. Carry out the ruling
+            instead of holding.
+          - `unknown_kind`: the fused-memory server predates task 6579. Hold with
+            `deferral={'kind': 'until_condition', 'condition': 'Leo rules <esc-id>', 'reason':
+            '<one line>'}` and re-stamp with `until_escalation` after fused-memory restarts.
+
+          No echo at all means the server predates the deferral gate and the hold is
+          unrecorded: fall back to `update_task(id, metadata={'x_deferral': {'escalation_id':
+          '<esc-id>', 'until_condition': 'Leo rules <esc-id>', 'reason': '<one line>'}},
+          metadata_mode='merge')`, which the deferral migration maps to `until_escalation`, and
           re-stamp with the call above after fused-memory restarts;
        2. confirm with `get_task` about 30 s later that the task is `deferred` with its record.
 
        A deferral keeps a not-yet-running task out of dispatch. It does not stop a live run, and
        an info filer was told to keep driving, so leave an `in-progress` task alone (leave
-       pending + digest). When the ruling lands, carry it out, then re-pend the task with
+       pending + digest). The hold is never released automatically: once the escalation leaves
+       `pending`, the census and the dashboard list it as closable (or orphaned if the
+       escalation is missing). When the ruling lands, carry it out, then re-pend the task with
        `set_task_status(id, status='pending')` unless the ruling says otherwise; that removes the
-       record. Task 6579 makes this hold the typed `until_escalation` kind. Recipe:
-       `docs/task-authoring.md` §9 "Deferring a task". And
+       record. Recipe: `docs/task-authoring.md` §9 "Deferring a task". And
    - File a DecisionRecord via `write-decision` (see "Filing Parked Decisions to the Cockpit
      Registry" below) — IN ADDITION to the follow-up task, so the parked decision surfaces in the
      cockpit decision queue.
