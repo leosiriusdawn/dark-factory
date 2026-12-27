@@ -450,6 +450,33 @@ class TestOfferMode:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('riders', [SHADOW, OFFER], ids=['shadow', 'offer'])
+@pytest.mark.parametrize('left', ['{not json', '[]', '{"files": 7}'], ids=['no-json', 'no-object', 'no-file-list'])
+async def test_a_pass_that_leaves_an_unreadable_plan_is_discarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, riders: RidersConfig, left: str,
+) -> None:
+    def scribble(artifacts: TaskArtifacts) -> AgentResult:
+        _accept(artifacts, R1)
+        artifacts.artifact_path('plan.json').write_text(left)
+        return RIDER_PASS_SUCCESS
+
+    f = _scene(tmp_path, monkeypatch, riders=riders, rider_pass=scribble)
+    before = _plans_before_the_pass(f, monkeypatch)
+
+    assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+    mode = riders.mode.value
+    assert [_host_plan(f.plan())] == [_host_plan(plan) for plan in before]
+    assert f.wf.plan == f.plan()
+    assert RIDER_OFFERS_KEY not in f.plan()
+    assert f.events_of(EventType.rider_pass_failed) == [{'host': HOST, 'reason': 'invocation_error'}]
+    assert f.events_of(EventType.rider_verdict) == _invalid_rows(mode)
+    assert f.events_of(EventType.rider_pass) == [_pass_row(0, 2, mode=mode)]
+    [call] = f.apply_calls()
+    assert {offer['reason'] for offer in call['offers']} == {'pass_invalid'}
+
+
+@pytest.mark.asyncio
 class TestThePassEnds:
     """However a pass ends, the offers it opened end with it, so no later architect session can answer them."""
 

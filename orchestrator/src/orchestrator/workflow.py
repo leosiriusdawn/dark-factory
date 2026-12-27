@@ -7154,11 +7154,7 @@ class TaskWorkflow:
         try:
             self._restore_plan(began)
             result = await self._invoke_rider_pass(offers)
-            settlement = settle_pass(
-                began, self.artifacts.read_plan(),
-                invoked=result is not None and result.success,
-                holds_host_locks=self._holds_exactly_the_locks_of,
-            )
+            settlement = self._settle_rider_pass(began, invoked=result is not None and result.success)
             self._restore_plan(settlement.plan if carries else host_plan)
             applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
         except BaseException:
@@ -7169,6 +7165,20 @@ class TaskWorkflow:
             settlement = await self._carry_riders(began, settlement, applied)
         self._emit_rider_offers(host_id, offers, applied, mode)
         self._emit_rider_settlement(host_id, settlement, result, mode, carried=carries)
+
+    def _settle_rider_pass(self, began: dict[str, Any], *, invoked: bool) -> RiderSettlement:
+        """What the pass that opened as *began* came to; a plan it left that cannot be read discards it."""
+        assert self.artifacts is not None
+        try:
+            return settle_pass(
+                began, self.artifacts.read_plan(), invoked=invoked, holds_host_locks=self._holds_exactly_the_locks_of,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s: the rider pass left an unreadable plan; its plan edits are discarded',
+                self.task_id, exc_info=True,
+            )
+            return invalid_pass(began, RiderPassFault.INVOCATION_ERROR)
 
     async def _carry_riders(
         self, began: dict[str, Any], settlement: RiderSettlement, applied: RiderApplyResult | None,
