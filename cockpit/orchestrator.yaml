@@ -81,8 +81,7 @@ type_check_command: "uv run --directory cockpit pyright src/ tests/"
 # tests/scripts/orchestrator.yaml's then-declared value, so the floor is
 # precedent rather than a fresh guess. The gated floor is min_budget(W) = 200.
 #
-# (3) WHAT THIS ACTUALLY BUYS — AND IT BUYS MORE HERE THAN ON ANY SIBLING: a
-# narrowing from the repo-root warm ceiling
+# (3) WHAT THIS ACTUALLY BUYS: a narrowing from the repo-root warm ceiling
 # (dark-factory-orchestrator.yaml::verify_command_timeout_secs) to the 600
 # below. As on every sibling, it is the OUTER of two bounds; see (5a).
 #
