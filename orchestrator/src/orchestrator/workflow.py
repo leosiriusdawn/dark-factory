@@ -372,6 +372,7 @@ from orchestrator.plan_descope import (
     done_step_records,
 )
 from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.queued_work_launch import QueuedWorkLaunch, QueuedWorkStartAbandoned
 from orchestrator.queued_work_settle import (
     Blocked,
@@ -8288,7 +8289,7 @@ class TaskWorkflow:
         # architect path take over to avoid handing a half-built plan to
         # _execute_iterations.
         any_done = any(
-            isinstance(s, dict) and s.get('status') == 'done'
+            isinstance(s, dict) and s.get('status') == StepStatus.DONE
             for col in ('prerequisites', 'steps')
             for s in plan.get(col, [])
         )
@@ -11608,7 +11609,7 @@ class TaskWorkflow:
                 if isinstance(s, dict)
             ]
             done_step_ids = [
-                str(s.get('id')) for s in items if s.get('status') == 'done'
+                str(s.get('id')) for s in items if s.get('status') == StepStatus.DONE
             ]
             # Provenance evidence for the durable work entry below. `status ==
             # 'done'` alone is NOT evidence: mark_step_committed's authoring
@@ -11644,7 +11645,7 @@ class TaskWorkflow:
             committed_step_ids = [
                 str(s.get('id'))
                 for s in items
-                if s.get('status') == 'done' and _is_plausible_sha(s.get('commit'))
+                if s.get('status') == StepStatus.DONE and _is_plausible_sha(s.get('commit'))
                 and any(
                     str(s['commit']).startswith(sha) or sha.startswith(str(s['commit']))
                     for sha in beyond_base
@@ -11860,7 +11861,7 @@ class TaskWorkflow:
                 s['id']
                 for col in ('prerequisites', 'steps')
                 for s in self.plan.get(col, [])
-                if isinstance(s, dict) and s.get('status') == 'done'
+                if isinstance(s, dict) and s.get('status') == StepStatus.DONE
             }
 
             # The lifecycle the per-iteration re-stamp puts back if the
@@ -11897,7 +11898,7 @@ class TaskWorkflow:
                 s['id']
                 for col in ('prerequisites', 'steps')
                 for s in self.plan.get(col, [])
-                if isinstance(s, dict) and s.get('status') == 'done'
+                if isinstance(s, dict) and s.get('status') == StepStatus.DONE
             }
             newly_completed = sorted(completed_after - completed_before)
 
@@ -12867,7 +12868,7 @@ class TaskWorkflow:
                 s['commit']
                 for col in ('prerequisites', 'steps')
                 for s in plan.get(col, [])
-                if isinstance(s, dict) and s.get('status') == 'done' and s.get('commit')
+                if isinstance(s, dict) and s.get('status') == StepStatus.DONE and s.get('commit')
             }
             # Prefix-match rather than exact-match: the prompt shows an
             # abbreviated 12-char SHA (see build_implementer_prompt's
@@ -13087,7 +13088,7 @@ class TaskWorkflow:
                 for item in plan.get(collection, []):
                     if not isinstance(item, dict):
                         continue
-                    if item.get('status') == 'pending' and item.get('id') in completed_ids:
+                    if item.get('status') == StepStatus.PENDING and item.get('id') in completed_ids:
                         step_id = item['id']
                         # task 3651 — resolve THIS step's own commit rather
                         # than stamping the one post-rebase HEAD on all of
@@ -21621,7 +21622,7 @@ class TaskWorkflow:
             parts.append(f"Key decisions: {decision_text}")
 
         steps = self.plan.get('steps', [])
-        done_count = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == 'done')
+        done_count = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == StepStatus.DONE)
         parts.append(f"Steps completed: {done_count}/{len(steps)}")
 
         if self.modules:

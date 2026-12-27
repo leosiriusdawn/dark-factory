@@ -5,6 +5,8 @@ import dataclasses
 from collections.abc import Iterable, Mapping
 from enum import StrEnum
 
+from orchestrator.plan_step_vocabulary import StepStatus
+
 __all__ = [
     'DESCOPED_STEPS_KEY',
     'DESCOPE_DISPOSITIONS',
@@ -152,7 +154,7 @@ def done_step_items(plan: Mapping) -> list[dict]:
         item
         for column in ('prerequisites', 'steps')
         for item in plan.get(column) or []
-        if isinstance(item, dict) and item.get('status') == 'done' and item.get('commit')
+        if isinstance(item, dict) and item.get('status') == StepStatus.DONE and item.get('commit')
     ]
 
 

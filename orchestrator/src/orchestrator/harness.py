@@ -320,6 +320,7 @@ from orchestrator.pause_policy import (
     classes_released_by_pause_escalation,
     policy_for,
 )
+from orchestrator.plan_step_vocabulary import StepStatus as PlanStepStatus
 from orchestrator.proc_supervision import EscalationSpec
 from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
 from orchestrator.project_slice_weight import ensure_project_slice_weight
@@ -5298,7 +5299,7 @@ class Harness:
                             rec_completed = [
                                 s for col in ('prerequisites', 'steps')
                                 for s in rec_plan.get(col, [])
-                                if isinstance(s, dict) and s.get('status') == 'done'
+                                if isinstance(s, dict) and s.get('status') == PlanStepStatus.DONE
                             ]
                             if rec_completed:
                                 self._recovered_plans[rec.task_id] = rec_plan
@@ -5518,7 +5519,7 @@ class Harness:
         completed = [
             s for col in ('prerequisites', 'steps')
             for s in plan.get(col, [])
-            if isinstance(s, dict) and s.get('status') == 'done'
+            if isinstance(s, dict) and s.get('status') == PlanStepStatus.DONE
         ]
 
         if not completed:
