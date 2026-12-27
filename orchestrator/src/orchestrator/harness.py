@@ -256,6 +256,7 @@ from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
 from orchestrator.merge_lane.known_red_brief import compose_brief
 from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
+from orchestrator.merge_lane.landed_disposition import LandedDisposition
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
@@ -15271,7 +15272,7 @@ class Harness:
             **self._landed_reconcile_guards(),
         )
 
-    async def _reconcile_landing(self, task_id: str) -> str | None:
+    async def _reconcile_landing(self, task_id: str) -> LandedDisposition | None:
         """Drive *task_id*'s landed-outbox done-write; its row's disposition, None with no row.
 
         The disposition is

@@ -41,6 +41,7 @@ from orchestrator.merge_lane import (
     MergeRoute,
     is_merge_worker_shutdown,
 )
+from orchestrator.merge_lane.landed_disposition import LandedDisposition
 from orchestrator.merge_rejoin import (
     RejoinStampUnwritten,
     RejoinStep,
@@ -78,12 +79,6 @@ __all__ = [
 AGENT_ROLE = 'harness-recovered-merge-owner'
 
 LANDED_MERGE_STATUSES: frozenset[str] = frozenset({'done', 'already_merged'})
-
-# The ``merge_lane/worker.py::reconcile_landed_row`` dispositions that leave the
-# task done, or resting in a status its steward owns.
-_LANDING_RECONCILED: frozenset[str] = frozenset({
-    'marked_done', 'already_done_pruned', 'skipped_parked',
-})
 
 _BLOCKABLE_STATUSES: frozenset[str] = frozenset({
     TaskStatus.IN_PROGRESS, TaskStatus.PENDING,
@@ -220,7 +215,7 @@ class RecoveredMergeOwner:
 
     tasks: OutcomeTasks
     escalations: EscalationQueue | None
-    reconcile_landing: Callable[[str], Awaitable[str | None]]
+    reconcile_landing: Callable[[str], Awaitable[LandedDisposition | None]]
     merge_halt: MergeHaltControl | None
     in_flight: InFlightEntries
     event_store: EventStore | None = None
@@ -429,14 +424,14 @@ class RecoveredMergeOwner:
 
     async def _reconcile_landing(self, tid: str) -> Settled:
         disposition = await self.reconcile_landing(tid)
-        if disposition in _LANDING_RECONCILED:
-            return Settled.LANDED
         if disposition is None:
             logger.info(
                 'Task %s landed with no outbox row; the stranded sweep marks it '
                 'done from main once the request is out of flight', tid,
             )
             return Settled.LANDING_UNRECORDED
+        if disposition.settles_landing:
+            return Settled.LANDED
         logger.warning(
             'Task %s landed, but the landed-outbox reconcile left it not done (%s); '
             'the stranded sweep re-checks it once the request is out of flight',
