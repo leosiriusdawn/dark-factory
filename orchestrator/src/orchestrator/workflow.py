@@ -10640,10 +10640,9 @@ class TaskWorkflow:
         found_on_main reconciler, which is itself guarded by the same shared
         decision, so this degradation closes a loop rather than opening one.
         """
-        merge_result = outcome.status
         landed = outcome.merge_sha
-        if merge_result in SUCCESS_TRANSIENT_MERGE_STATUSES:
-            if merge_result == 'done' and landed:
+        if outcome.status in SUCCESS_TRANSIENT_MERGE_STATUSES:
+            if outcome.status == 'done' and landed:
                 block = await self._delivered_checks_block(
                     self.task_id, (self.task.get('metadata') or {}),
                     site='architect-desync-merge-landed',
@@ -10683,23 +10682,23 @@ class TaskWorkflow:
             logger.info(
                 'Task %s: architect-desync merge outcome %r — no-op (task '
                 'stays blocked; a later sweep re-drives)',
-                self.task_id, merge_result,
+                self.task_id, outcome.status,
             )
             return
 
-        if merge_result not in DURABLE_MERGE_FAILURE_STATUSES:
+        if outcome.status not in DURABLE_MERGE_FAILURE_STATUSES:
             logger.error(
                 'Task %s: architect-desync merge returned UNCLASSIFIED status '
                 '%r — treating as a durable failure (classify it into '
                 'DURABLE_MERGE_FAILURE_STATUSES or '
                 'SUCCESS_TRANSIENT_MERGE_STATUSES)',
-                self.task_id, merge_result,
+                self.task_id, outcome.status,
             )
         else:
             logger.warning(
                 'Task %s: architect-desync merge failed durably (%s) — task '
                 'stays blocked',
-                self.task_id, merge_result,
+                self.task_id, outcome.status,
             )
         if self.event_store:
             self.event_store.emit(
@@ -10708,10 +10707,10 @@ class TaskWorkflow:
                 phase='merge',
                 data={
                     'decision': 'merge_failed',
-                    'status': merge_result,
+                    'status': outcome.status,
                     'tip': tip,
                     'reason': outcome.reason,
-                    'classified': merge_result in DURABLE_MERGE_FAILURE_STATUSES,
+                    'classified': outcome.status in DURABLE_MERGE_FAILURE_STATUSES,
                 },
             )
         self._file_architect_merge_failed(outcome, tip=tip)
