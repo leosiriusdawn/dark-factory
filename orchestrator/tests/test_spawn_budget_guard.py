@@ -766,9 +766,9 @@ class TestDeepLandingSceneBudget:
         Both inputs are the constants above, so neither literal can drift from
         what it was derived from.  The ini default is the never-narrow floor
         :meth:`test_the_timeout_never_narrows_the_ini_default` holds the
-        constant to.  Once task 15546 raised it past the derivation (1860
-        against 1080), "equals its derivation" and "never below the ini
-        default" could not both hold, so the expected value is the larger of
+        constant to.  Once task 15546 first raised it past the 1080 derivation,
+        "equals its derivation" and "never
+        below the ini default" could not both hold, so the expected value is the larger of
         the two and the failure names which one binds.
 
         Sized against the BUDGET and not against the raw measurement, which is
@@ -833,8 +833,8 @@ class TestDeepLandingSceneBudget:
         and, in the same breath, recorded a LATENT GAP where it had not been
         applied -- ``HEAVY_BARRIER_TEST_TIMEOUT`` stayed at 300, below the
         default it used to equal, until task 5572 closed it by re-deriving the
-        constant to 540.  Since task 15546 raised the ini default to 1860,
-        past the 1080 the spawn derivation prices, this floor is the one that
+        constant to 540.  Since task 15546 first raised the ini default
+        (PYPROJECT_DEFAULT_TIMEOUT) past the 1080 the spawn derivation prices, this floor is the one that
         sets the constant (see
         :meth:`test_the_timeout_is_the_budget_priced_and_rounded_to_the_grid`);
         it also stops a re-derivation landing between the verify edge and the

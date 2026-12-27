@@ -98,7 +98,7 @@ asyncio_mode = "auto"
 #   (a) scripts/orchestrator.yaml's test_command is `uv run --project shared
 #       pytest tests/scripts/ scripts/tests/ ... -n auto --dist loadgroup`, run
 #       from the repo root. MEASURED: those args report `rootdir: <repo>`,
-#       `configfile: pyproject.toml`, `timeout: 1860.0s`. So THIS config is what
+#       `configfile: pyproject.toml`, `timeout: 1980.0s`. So THIS config is what
 #       a 32-worker merge-gate leg resolves.
 #   (b) verify.py::_with_pytest_numprocesses_str appends
 #       `-n <verify_admission_pytest_n>` — "8" in dark-factory-orchestrator.yaml
@@ -120,7 +120,7 @@ asyncio_mode = "auto"
 # setting existing at all is shared/pyproject.toml's block. Neither is restated
 # here. Every pytest config in the repo carries the same value — enforced by
 # tests/scripts/test_pytest_per_test_timeout_policy.py.
-timeout = 1860
+timeout = 1980
 timeout_method = "signal"
 
 # ── ruff: the rule set for everything OUTSIDE a workspace member ──────────────

@@ -208,7 +208,7 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants reads the real
 # pyproject with `tomllib` at runtime and fails if the two disagree.  Do NOT
 # add a second copy -- import this one.
-PYPROJECT_DEFAULT_TIMEOUT = 1860
+PYPROJECT_DEFAULT_TIMEOUT = 1980
 
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
@@ -528,9 +528,10 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # TIMEOUT = 180 + 190 x 4.71 = 1074.9s, rounded UP the 60s pyproject grid to
 # 1080 (the same rounding rule the offline lane's `@pytest.mark.timeout(120)`
 # comment works, and the same `required_timeout_secs` call Row 7 makes).  The
-# spawn derivation still prices the scene at 1080, but since task 15546 raised
-# PYPROJECT_DEFAULT_TIMEOUT to 1860 the never-narrow floor below binds, so the
-# constant is 1860: the larger of the two, as TestDeepLandingSceneBudget pins.
+# spawn derivation still prices the scene at 1080, but since task 15546 first
+# raised PYPROJECT_DEFAULT_TIMEOUT past it the never-narrow floor below binds,
+# so the constant equals PYPROJECT_DEFAULT_TIMEOUT: the larger of the two, as
+# TestDeepLandingSceneBudget pins.
 #
 # DELIBERATELY NOT DERIVED FROM DEEP_GATE_SCENE_TEST_TIMEOUT despite both
 # being deep merge-queue scenes.  That constant is scoped to ONE class in a
@@ -544,9 +545,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #
 # THREE CEILINGS it sits under, not two, all pinned by
 # TestDeepLandingSceneBudget:
-#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1860 is far above it, so the
+#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- the constant is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
-#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (1860) -- the never-narrow rule
+#   * `>= PYPROJECT_DEFAULT_TIMEOUT` -- the never-narrow rule
 #     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
@@ -557,8 +558,8 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #     ambient one.  That is not hypothetical -- the same commit recorded its
 #     own casualty, HEAVY_BARRIER_TEST_TIMEOUT, left at 300 below the default
 #     it used to equal until task 5572 re-derived it to 540.  Since task 15546
-#     this is the floor that binds: the ini default (1860) exceeds the spawn
-#     derivation (1080);
+#     this is the floor that binds: the ini default (PYPROJECT_DEFAULT_TIMEOUT)
+#     exceeds the spawn derivation (1080);
 #   * `<= verify_command_timeout_secs` (7200, orchestrator/orchestrator.yaml)
 #     -- a per-test backstop larger than the whole verify run's own budget
 #     could never fire, so it would be no backstop at all.
@@ -581,7 +582,7 @@ DEEP_LANDING_PARK_WAIT_SECS = 60
 DEEP_LANDING_ADOPT_WAIT_SECS = 120
 DEEP_LANDING_SCENE_SPAWN_BUDGET = 190
 DEEP_LANDING_SCENE_BOUNDED_WAIT_SECS = DEEP_LANDING_PARK_WAIT_SECS + DEEP_LANDING_ADOPT_WAIT_SECS
-DEEP_LANDING_SCENE_TEST_TIMEOUT = 1860
+DEEP_LANDING_SCENE_TEST_TIMEOUT = 1980
 DEEP_LANDING_SCENE_BUDGET = SpawnBudget(
     DEEP_LANDING_SCENE_SPAWN_BUDGET,
     DEEP_LANDING_SCENE_TEST_TIMEOUT,

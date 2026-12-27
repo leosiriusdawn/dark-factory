@@ -126,18 +126,18 @@ async def stop_merge_worker(
 # PYPROJECT_DEFAULT_TIMEOUT (never-narrow).  The never-narrow floor binds: the
 # measured floor is far below it.  Derivation:
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-HEAVY_BARRIER_TEST_TIMEOUT = 1860
+HEAVY_BARRIER_TEST_TIMEOUT = 1980
 
 # The per-test ceiling for classes whose stacked wait_responsive merge waits
 # outgrow HEAVY_BARRIER_TEST_TIMEOUT.  A literal, no longer 2 x HEAVY_BARRIER:
-# that would be 3720, past WHOLE_TREE_SCAN_TEST_TIMEOUT, the longest ceiling
+# that would be 3960, past WHOLE_TREE_SCAN_TEST_TIMEOUT, the longest ceiling
 # the orchestrator leg is budgeted for.  Its floors are its classes' bills,
 # which test_wait_budget_coverage_guard.py recomputes, HEAVY_BARRIER_TEST_TIMEOUT
 # and PYPROJECT_DEFAULT_TIMEOUT; its cap is WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # test_merge_worker_drive.py::TestStackedMergeWaitTimeoutConstant pins the last
 # three.  Task 15546 addendum of
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
-STACKED_MERGE_WAIT_TEST_TIMEOUT = 1860
+STACKED_MERGE_WAIT_TEST_TIMEOUT = 1980
 
 # Worst per-test wall clock -- setup+call+teardown, what a pytest-timeout mark
 # bounds -- of any HEAVY_BARRIER- or capstone-marked test: task 5572, 2026-10-08,

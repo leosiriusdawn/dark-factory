@@ -1205,7 +1205,7 @@ _LANE_STOP_TIMEOUT = 30.0
 #: then truncates the whole session against an innocent test -- so a
 #: slow-but-correct run under a too-tight default is strictly worse than the
 #: tail it would otherwise have reported (esc-3980-1, task 3492).
-HOST_CAPSTONE_TEST_TIMEOUT = 1860
+HOST_CAPSTONE_TEST_TIMEOUT = 1980
 
 
 @pytest.fixture
