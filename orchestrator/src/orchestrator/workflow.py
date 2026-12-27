@@ -379,6 +379,7 @@ from orchestrator.plan_riders import (
     RiderSettlement,
     RiderVerdict,
     apply_outcomes,
+    closed_pass,
     invalid_pass,
     only_rider_steps,
     opened_pass,
@@ -7132,25 +7133,34 @@ class TaskWorkflow:
         ``orchestrator/src/orchestrator/plan_riders.py`` decides what the pass came to. Whatever
         that is, the host's dispatch goes on: a discarded pass leaves the plan it began with.
         Shadow mode always puts that plan back and only records the verdicts. Offer mode keeps the
-        settled plan and has the store carry the accepted riders. No path here writes
-        ``metadata.files`` or a lock: an accepted rider's lock keys are inside the host's. A
-        dispatch runs one pass, because ``_plan``, the only caller above this, runs once per dispatch.
+        settled plan and has the store carry the accepted riders. In both, the offers leave
+        plan.json when the pass ends. A pass cancelled before the store answers puts the host's plan
+        back and drops its session sidecar, or the next architect dispatch would resume this pass.
+        No path here writes ``metadata.files`` or a lock: an accepted rider's lock keys are inside
+        the host's. A dispatch runs one pass, because ``_plan``, the only caller above this, runs
+        once per dispatch.
         """
         assert self.artifacts is not None
         host_id = int(host.task_id)
-        began = opened_pass(
-            self.artifacts.read_plan(), offers, host_keys=host.keys, host_item_count=host_item_count(self.task),
-        )
-        self._restore_plan(began)
-        result = await self._invoke_rider_pass(offers, began)
-        settlement = settle_pass(
-            began, self.artifacts.read_plan(),
-            invoked=result is not None and result.success,
-            holds_host_locks=self._holds_exactly_the_locks_of,
-        )
         carries = mode is RiderMode.OFFER
-        self._restore_plan(settlement.plan if carries else began)
-        applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
+        host_plan = self.artifacts.read_plan()
+        began = opened_pass(
+            host_plan, offers, host_keys=host.keys, host_item_count=host_item_count(self.task),
+        )
+        try:
+            self._restore_plan(began)
+            result = await self._invoke_rider_pass(offers)
+            settlement = settle_pass(
+                began, self.artifacts.read_plan(),
+                invoked=result is not None and result.success,
+                holds_host_locks=self._holds_exactly_the_locks_of,
+            )
+            self._restore_plan(settlement.plan if carries else host_plan)
+            applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
+        except BaseException:
+            self._restore_plan_under_exception(host_plan)
+            self.artifacts.clear_agent_session()
+            raise
         if carries:
             settlement = await self._carry_riders(began, settlement, applied)
         self._emit_rider_offers(host_id, offers, applied, mode)
@@ -7162,14 +7172,15 @@ class TaskWorkflow:
         """Bring the settled plan and ``self.task`` in line with what the store *applied*; None is a failed call.
 
         A failed call discards the pass: its riders are still in the pool, so doing their steps
-        here would do that work twice.
+        here would do that work twice. The store has answered by now, so the closed plan is
+        written before anything here awaits: a cancellation cannot lose a rider the store carries.
         """
         if applied is None:
             if settlement.fault is None:
                 settlement = invalid_pass(began, RiderPassFault.APPLY_FAILED)
         else:
             settlement = apply_outcomes(settlement, applied_outcomes(applied))
-        self._restore_plan(settlement.plan)
+        self._restore_plan(closed_pass(settlement.plan))
         if applied is not None and applied.host is not None:
             await self._take_carried_host(applied.host)
         return settlement
@@ -7193,11 +7204,10 @@ class TaskWorkflow:
         self.plan = stamped.to_json()
         await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
 
-    async def _invoke_rider_pass(self, offers: Sequence[RiderOffer], began: dict[str, Any]) -> AgentResult | None:
+    async def _invoke_rider_pass(self, offers: Sequence[RiderOffer]) -> AgentResult | None:
         """Run the architect once over *offers*; None when the run raised.
 
-        Its exit reports are discarded: they would judge a task whose plan is already settled. A
-        cancellation puts *began* back before it propagates.
+        Its exit reports are discarded: they would judge a task whose plan is already settled.
         """
         assert self.artifacts is not None
         assert self.worktree is not None
@@ -7214,9 +7224,6 @@ class TaskWorkflow:
         except Exception:
             logger.warning('Task %s: the rider pass raised; its plan edits are discarded', self.task_id, exc_info=True)
             return None
-        except BaseException:
-            self._restore_plan_under_exception(began)
-            raise
         finally:
             discard_reports_written_since(self.artifacts, reports_before)
 

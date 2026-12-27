@@ -7,6 +7,9 @@ document and returns a new one, and does no I/O: ``mcp/plan_tools.py`` and ``wor
 write plan.json around these calls. The store's half of the rules is
 fused-memory/src/fused_memory/middleware/rider_carry.py.
 
+The offers are on disk only while a pass runs: however it ends, its last plan write is a plan
+without them (:func:`closed_pass`), so no later session can answer one.
+
 A pass is judged whole by :func:`settle_pass`: it may only add steps tagged for a rider, and files an
 accepted rider declares. Anything else is a :class:`RiderPassFault`, and the plan it began with stands.
 
@@ -55,6 +58,7 @@ __all__ = [
     'RiderVerdictRefused',
     'accept_offer',
     'apply_outcomes',
+    'closed_pass',
     'decline_offer',
     'invalid_pass',
     'only_rider_steps',
@@ -291,6 +295,11 @@ def opened_pass(
     return _with_verdicts(document, [v for v in rider_verdicts(plan) if v.rider_id not in offered])
 
 
+def closed_pass(plan: Mapping[str, Any]) -> PlanDocument:
+    """*plan* offering nothing any more, its verdicts as they stand."""
+    return {key: value for key, value in _copied(plan).items() if key != RIDER_OFFERS_KEY}
+
+
 def accept_offer(plan: Mapping[str, Any], rider_id: int, step_ids: Sequence[str]) -> PlanDocument:
     """*plan* with *rider_id*'s offer accepted for *step_ids*, its missing files declared.
 
@@ -333,7 +342,10 @@ def decline_offer(plan: Mapping[str, Any], rider_id: int, reason: str, note: str
 
 @dataclass(frozen=True)
 class RiderSettlement:
-    """What a pass came to: the plan to keep, and the fault that discarded the pass, if any."""
+    """What a pass came to: the plan to keep, and the fault that discarded the pass, if any.
+
+    ``plan`` still holds the offers, because :attr:`verdicts` and :func:`apply_outcomes` read them.
+    """
 
     plan: PlanDocument
     fault: RiderPassFault | None = None
