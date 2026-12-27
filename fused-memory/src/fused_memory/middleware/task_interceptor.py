@@ -52,7 +52,14 @@ from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
 from shared.project_layout import escalation_queue_dir
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
-from shared.rider_ledger import OfferedRider, RiderApplyResult, RiderMode
+from shared.rider_ledger import (
+    RIDER_LEDGER_METADATA_KEY,
+    RIDER_OF_METADATA_KEY,
+    OfferedRider,
+    RiderApplyResult,
+    RiderMode,
+    changed_rider_keys,
+)
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import (
     METADATA_MODES,
@@ -88,6 +95,7 @@ from fused_memory.backends.task_backend_errors import (
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     PinnedPriorityRefusedError,
+    RiderWriteAuthorityError,
     TaskmasterError,
     refuse_pinned_priority,
 )
@@ -4934,6 +4942,8 @@ class TaskInterceptor:
             return refusal.to_error_dict()
         if (violation := stamp_violation({}, incoming_metadata or {}, replace=False)) is not None:
             return DeclaredScopeWriteAuthorityError(None, violation).to_error_dict()
+        if rider_keys := changed_rider_keys({}, incoming_metadata or {}, replace=False):
+            return RiderWriteAuthorityError(None, rider_keys).to_error_dict()
         # Before the planning_mode split, so both creation paths refuse
         # synchronously, before a ticket or a row is written.
         try:
@@ -6710,10 +6720,14 @@ class TaskInterceptor:
            ``DeclaredScopeWriteAuthorityError.to_error_dict()``. It is here, not in the
            backend floor, to leave room for the ``basis='combine'`` re-stamp that task
            8415 adds in ``_execute_combine``, which writes through the backend directly.
-        6. ``_holder_update_refusal`` — refuses a write that would ungate the follow-up
-           holder, with ``FollowupHolderProtectedError.to_error_dict()``. It and step 5
+        6. ``_rider_key_refusal`` — refuses any add, alter or removal of ``metadata.rider_of``
+           or ``metadata.rider_ledger`` (an unchanged echo passes) with
+           ``RiderWriteAuthorityError.to_error_dict()``. Their one writer, ``rider_carry.py``,
+           writes through the backend directly.
+        7. ``_holder_update_refusal`` — refuses a write that would ungate the follow-up
+           holder, with ``FollowupHolderProtectedError.to_error_dict()``. It and steps 5 and 6
            judge one ``_guarded_metadata_write``, so the stored row is read at most once.
-        7. ``_deterministic_update_refusal`` — when the delta touches a key in
+        8. ``_deterministic_update_refusal`` — when the delta touches a key in
            ``deterministic_task_guard.GUARDED_METADATA_KEYS``, refuses with the guard's
            error dict for the first invariant the metadata the write leaves behind
            breaks among those reading a key the delta touches; an invariant the stored
@@ -6978,6 +6992,8 @@ class TaskInterceptor:
         )
         if guarded is not None:
             if err := _declared_scope_refusal(task_id, guarded):
+                return err
+            if err := _rider_key_refusal(task_id, guarded):
                 return err
             if err := await self._holder_update_refusal(tm, task_id, project_root, guarded):
                 return err
@@ -7820,7 +7836,10 @@ async def _repair_done_provenance_same_status(
 
 def _guarded_metadata_keys(markers: frozenset[str]) -> frozenset[str]:
     """The metadata keys some ``update_task`` guard judges, under the holder *markers* in force."""
-    return frozenset({DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, *holder_gate_keys(markers)})
+    return frozenset({
+        DECLARED_SCOPE_METADATA_KEY, FOLLOWUP_HOLD_METADATA_KEY, RIDER_OF_METADATA_KEY, RIDER_LEDGER_METADATA_KEY,
+        *holder_gate_keys(markers),
+    })
 
 
 def update_metadata_payload(task_id: str, metadata: object) -> dict[str, Any] | None:
@@ -7977,6 +7996,14 @@ def _declared_scope_refusal(task_id: str, guarded: _GuardedMetadataWrite) -> dic
     return DeclaredScopeWriteAuthorityError(
         task_id, violation, stored.get(DECLARED_SCOPE_METADATA_KEY),
     ).to_error_dict()
+
+
+def _rider_key_refusal(task_id: str, guarded: _GuardedMetadataWrite) -> dict[str, Any] | None:
+    """The refusal for an update that would add, alter or remove ``rider_of`` or ``rider_ledger``."""
+    keys = changed_rider_keys(
+        coerce_task_metadata(guarded.stored) or {}, guarded.payload, replace=guarded.replace,
+    )
+    return RiderWriteAuthorityError(task_id, keys).to_error_dict() if keys else None
 
 
 def _reject_directory_locks_in_update_metadata(
