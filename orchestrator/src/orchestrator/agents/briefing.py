@@ -76,7 +76,9 @@ from orchestrator.escalation_rulings import (
 )
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant, is_one_step
 from orchestrator.plan_descope import DESCOPE_DISPOSITIONS, DoneStepIntegrityVerdict
+from orchestrator.plan_riders import ARCHITECT_DECLINE_REASONS, STEP_RIDER_KEY
 from orchestrator.review_lineage import RetiredReview
+from orchestrator.riders import RiderOffer
 from orchestrator.scope_drift import ScopeDriftReport
 from orchestrator.superseded_plan import SupersededPlan, render_superseded_plan_section
 
@@ -561,6 +563,29 @@ def _format_followup_items(raw: object) -> str:
     return _FOLLOWUP_ITEMS_BLOCK.render(raw, parse_item, _numbered_followup_items)
 
 
+def _format_paths(paths: Iterable[str]) -> str:
+    return ', '.join(f'`{path}`' for path in paths)
+
+
+def _format_plan_step(step: Mapping[str, Any]) -> str:
+    """One plan step on one line, a rider's tagged with the task it is done for."""
+    rider_id = step.get(STEP_RIDER_KEY)
+    tag = '' if rider_id is None else f'[rider {rider_id}] '
+    return f'- {step.get("id")} ({step.get("type")}, {step.get("status")}): {tag}{step.get("description")}'
+
+
+def _format_rider_offer(offer: RiderOffer) -> str:
+    """One offered task as the rider pass shows it: what it asks for, its files, and its history."""
+    items = _format_followup_items([item.model_dump(mode='json') for item in offer.items]) if offer.items else ''
+    facts = '\n'.join((
+        f'- Declared files: {_format_paths(offer.files)}',
+        f'- Relation to this task: {offer.relation}',
+        f'- Declines so far: {offer.declines}',
+    ))
+    title = f'### Rider {offer.rider_id}: {offer.title}'
+    return '\n\n'.join(part for part in (title, offer.description.strip(), items.strip(), facts) if part)
+
+
 def caller_agent_id(task_id: str | None, role: str) -> str:
     """The agent-id a dispatch is known by: in its prompt, in the journal, to the escalation server.
 
@@ -996,6 +1021,70 @@ to start over from nothing.
    not advance.
 4. Keep the `files` list exhaustive — it drives concurrency locks. Do NOT
    remove or replace steps with status "done".
+"""
+
+    async def build_rider_offer_prompt(
+        self,
+        task: dict,
+        plan: dict,
+        offers: Sequence[RiderOffer],
+        context: str | None = None,
+    ) -> str:
+        """The rider pass: the architect answers each held follow-up task offered to its finished plan.
+
+        Contract: plans/followup-riders-prd.md §4.3. The task's own ``metadata.files`` stay hidden
+        (C-A1), as in the fresh briefing, while the plan's files and steps are shown. It never says
+        how the answers will be used, so an answer cannot depend on it. What discards the whole pass
+        is judged by ``orchestrator/src/orchestrator/plan_riders.py::settle_pass``.
+        """
+        preamble = await self._task_preamble(task, 'architect', context, include_files=False)
+        plan_files = '\n'.join(f'- `{path}`' for path in plan.get('files') or [])
+        plan_steps = '\n'.join(_format_plan_step(step) for step in plan.get('steps') or [])
+        offered = '\n\n'.join(_format_rider_offer(offer) for offer in offers)
+        reasons = ', '.join(f'`{reason}`' for reason in ARCHITECT_DECLINE_REASONS)
+        return f"""\
+{preamble}
+
+# Rider Pass — Follow-Ups This Plan Could Carry
+
+Your plan for this task is finished. Each task below is a small follow-up
+that waits for a task already changing its files. For each one, decide
+whether this plan should also do its work.
+
+## Current plan files
+
+{plan_files}
+
+## Current plan steps
+
+{plan_steps}
+
+## Offered riders
+
+{offered}
+
+## Action
+
+Answer every rider, once each:
+
+1. **Accept** a rider only when both hold: it has the same intent as an area
+   this plan already changes, and its files are inside the plan's. First add
+   the steps that do its work with `add_plan_step(...)`, passing its rider id,
+   then call `accept_rider(...)` naming those steps.
+2. **Decline** every other rider with `decline_rider(...)`, one reason from
+   {reasons}, and a one-line note.
+
+An answer does not have to be yes: a rider you decline is offered again to a
+better host. When every rider is answered, call `confirm_plan()`.
+
+## Forbidden for this pass
+
+Any of these discards the whole pass, answers included:
+
+- changing, removing or reordering the plan's existing steps or prerequisites,
+  or adding a step without a rider id;
+- changing the plan's `files` yourself (accepting a rider adds its files);
+- `create_plan`, and every `report_*` exit: the plan for this task is settled.
 """
 
     async def build_plan_tightening_prompt(
