@@ -190,8 +190,8 @@ class RiderPlanScene:
     def apply_calls(self) -> list[dict[str, Any]]:
         return [arguments for name, arguments in self.scheduler.dispatch_tool_calls if name == 'apply_rider_verdicts']
 
-    def stage_stamped_plan(self) -> None:
-        """A prior session's confirmed, stamped plan whose files exist: the Lever-B skip applies."""
+    def stage_stamped_plan(self, **changes: Any) -> None:
+        """A prior session's confirmed, stamped plan whose files exist: the Lever-B skip applies. *changes* replace top-level keys."""
         stamped_at = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         for path in (A, B):
             full = self.artifacts.worktree / path
@@ -200,7 +200,7 @@ class RiderPlanScene:
         self.artifacts.artifact_path('plan.json').write_text(json.dumps(plan_body(
             _session_id='prior-session', _created_at=stamped_at, _finalized_at=stamped_at,
             _schema_version=PLAN_SCHEMA_VERSION, **{PLAN_BASE_COMMIT_KEY: 'oldbase'},
-        )))
+        ) | changes))
 
 
 def make_scene(

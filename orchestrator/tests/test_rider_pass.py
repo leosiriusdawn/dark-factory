@@ -14,23 +14,33 @@ from typing import Any
 
 import pytest
 from _rider_plan_scene import (
+    CARRIED_DETAILS,
     HOST,
+    PACKAGE_DEPTH,
     R1,
     R2,
+    R3,
     RIDER_PASS_SUCCESS,
+    A,
+    B,
+    C,
+    RiderPlanScene,
+    host_reply,
+    item_of,
     make_scene,
     offer_row,
 )
 from shared.cli_result import AgentResult
-from shared.rider_ledger import RiderMode
+from shared.rider_ledger import RiderApplied, RiderMode, RiderOutcome, RiderSkip, RiderVerdictKind
+from shared.task_text_fingerprint import TaskTextDrift, task_text_drift, task_text_fingerprint
 
 from orchestrator.architect_phase_verdict import read_exit_reports
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import PlanState, TaskArtifacts
 from orchestrator.branch_growth import GrowthFiring
 from orchestrator.config import RidersConfig
 from orchestrator.event_store import EventType
 from orchestrator.mcp import plan_tools
-from orchestrator.plan_riders import RIDERS_KEY
+from orchestrator.plan_riders import RIDERS_KEY, RiderAuthority, RiderVerdict, rider_verdicts
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -219,3 +229,250 @@ class TestShadowMode:
         first, second = (call.args[1]['analysis'] for call in f.briefing.build_rider_offer_prompt.await_args_list)
         assert second == f'{first} retried'
         assert [offer.rider_id for offer in f.briefing.build_rider_offer_prompt.await_args.args[2]] == [R1, R2]
+
+
+OFFER = RidersConfig(enabled=True, mode=RiderMode.OFFER)
+
+
+def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: Any) -> RiderPlanScene:
+    """An offer-mode scene whose architect accepts R1 and declines R2, unless *changes* say otherwise."""
+    return make_scene(tmp_path, monkeypatch, **{'riders': OFFER, 'rider_pass': accept_r1_decline_r2, **changes})
+
+
+def _step_ids(f: RiderPlanScene) -> list[str]:
+    return [step['id'] for step in f.plan()['steps']]
+
+
+def _accept_r3(artifacts: TaskArtifacts) -> AgentResult:
+    """R3 brings file C, which the plan does not declare."""
+    _accept(artifacts, R3)
+    _done(plan_tools._confirm_plan(artifacts))
+    return RIDER_PASS_SUCCESS
+
+
+@pytest.mark.asyncio
+class TestOfferMode:
+    async def test_row_2_the_plan_keeps_the_accepted_rider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.invoke.await_count == 2
+        assert [(step['id'], step.get('rider_id')) for step in f.plan()['steps']] == [
+            ('step-1', None), ('step-2', None), (f'rider-{R1}', R1),
+        ]
+        accepted, declined = rider_verdicts(f.plan())
+        assert (accepted.rider_id, accepted.accepted, accepted.merged_keys) == (R1, True, (f'k{R1}',))
+        assert (declined.rider_id, declined.reason) == (R2, 'different_intent')
+        [call] = f.apply_calls()
+        assert (call['mode'], call['offers']) == ('offer', [
+            {'rider_id': R1, 'rank': 1, 'verdict': 'accept'},
+            {'rider_id': R2, 'rank': 2, 'verdict': 'decline', 'reason': 'different_intent'},
+        ])
+        assert f.offered() == [offer_row(R1, 1, mode='offer'), offer_row(R2, 2, mode='offer')]
+        assert f.events_of(EventType.rider_verdict) == [
+            _verdict_row(R1, 'accept', '', 'architect', mode='offer'),
+            _verdict_row(R2, 'decline', 'different_intent', 'architect', mode='offer'),
+        ]
+        assert f.events_of(EventType.rider_carried) == [{'host': HOST, 'rider': R1}]
+        assert f.events_of(EventType.rider_pass) == [_pass_row(1, 1, mode='offer')]
+        plan = f.artifacts.read_plan_model()
+        assert plan is not None and plan.state is PlanState.STAMPED
+        assert plan.lifecycle.session_id == f.wf.session_id
+        assert f.wf.plan == f.plan()
+
+    async def test_row_3_unanswered_offers_are_the_harness_s_declines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, rider_pass=lambda _artifacts: RIDER_PASS_SUCCESS)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert [(v.reason, v.authority.value) for v in rider_verdicts(f.plan())] == [('no_verdict', 'harness')] * 2
+        assert {offer['reason'] for offer in f.apply_calls()[0]['offers']} == {'no_verdict'}
+        assert f.events_of(EventType.rider_verdict) == [
+            _verdict_row(rider, 'decline', 'no_verdict', 'harness', mode='offer') for rider in (R1, R2)
+        ]
+        assert f.events_of(EventType.rider_pass) == [_pass_row(0, 2, mode='offer')]
+        assert f.events_of(EventType.rider_pass_failed) == f.events_of(EventType.rider_carried) == []
+
+    @pytest.mark.parametrize(
+        'outcome',
+        [
+            RiderOutcome(rider_id=R3, applied=RiderApplied.STALE_OFFER),
+            RiderOutcome(rider_id=R3, applied=RiderApplied.SKIPPED, reason=RiderSkip.NOT_FOUND),
+        ],
+        ids=['stale', 'skipped'],
+    )
+    async def test_row_6_an_accept_the_store_refused_leaves_the_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: RiderOutcome,
+    ) -> None:
+        def refusing(arguments: dict[str, Any]) -> dict[str, Any]:
+            assert C in f.plan()['files'], 'the settled plan is on disk before the store is asked'
+            declines = [RiderOutcome(rider_id=rider, applied=RiderApplied.DECLINED) for rider in (R1, R2)]
+            return host_reply(arguments['host_id'], [*declines, outcome])
+
+        f = _scene(
+            tmp_path, monkeypatch, lock_depth=PACKAGE_DEPTH, rider_pass=_accept_r3, reply=refusing,
+        )
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert _step_ids(f) == ['step-1', 'step-2']
+        assert f.plan()['files'] == [A, B]
+        assert [v.reason for v in rider_verdicts(f.plan()) if v.rider_id == R3] == ['stale_offer']
+        assert f.events_of(EventType.rider_verdict)[-1] == _verdict_row(
+            R3, 'decline', 'stale_offer', 'harness', mode='offer',
+        )
+        assert f.events_of(EventType.rider_carried) == []
+
+    @pytest.mark.parametrize(
+        ('meddle', 'confirms', 'reason'),
+        [
+            (lambda a: plan_tools._drop_plan_file(a, B, 'the rider needs only a'), True, 'modules_changed'),
+            (lambda a: plan_tools._replace_plan_step(a, 'step-1', 'impl', 'rewritten'), True, 'host_plan_changed'),
+            (lambda a: {'status': 'ok'}, False, 'plan_unconfirmed'),
+        ],
+        ids=['row-7-dropped-file', 'altered-host-step', 'never-confirmed'],
+    )
+    async def test_a_pass_that_changed_the_host_is_discarded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        meddle: Callable[[TaskArtifacts], dict[str, Any]], confirms: bool, reason: str,
+    ) -> None:
+        began: list[dict[str, Any]] = []
+
+        def meddling(artifacts: TaskArtifacts) -> AgentResult:
+            began.append(copy.deepcopy(artifacts.read_plan()))
+            _accept(artifacts, R1)
+            _done(meddle(artifacts))
+            if confirms:
+                _done(plan_tools._confirm_plan(artifacts))
+            return RIDER_PASS_SUCCESS
+
+        f = _scene(tmp_path, monkeypatch, rider_pass=meddling)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert _host_plan(f.plan()) == _host_plan(began[0])
+        assert [v.reason for v in rider_verdicts(f.plan())] == ['pass_invalid', 'pass_invalid']
+        assert f.events_of(EventType.rider_pass_failed) == [{'host': HOST, 'reason': reason}]
+        assert f.events_of(EventType.rider_verdict) == _invalid_rows('offer')
+        assert f.scheduler.blast_radius_calls == []
+
+    async def test_row_7b_an_accept_widens_no_lock_and_no_declared_scope(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, lock_depth=PACKAGE_DEPTH, rider_pass=_accept_r3)
+        modules = list(f.wf.modules)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.plan()['files'] == [A, B, C]
+        assert f.wf.modules == modules
+        assert f.scheduler.blast_radius_calls == []
+        assert f.wf.task['metadata']['files'] == [A, B]
+        assert f.scheduler.task_data[str(HOST)]['metadata']['files'] == [A, B]
+
+    @pytest.mark.parametrize('failure', ['error-reply', 'raises'])
+    async def test_a_failed_apply_discards_the_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+    ) -> None:
+        def failing(_arguments: dict[str, Any]) -> dict[str, Any]:
+            if failure == 'raises':
+                raise ConnectionError('fused-memory unreachable')
+            return {'error': 'store is down', 'error_type': 'TaskmasterError'}
+
+        f = _scene(tmp_path, monkeypatch, reply=failing)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert _step_ids(f) == ['step-1', 'step-2']
+        assert [v.reason for v in rider_verdicts(f.plan())] == ['pass_invalid', 'pass_invalid']
+        assert [(row['host'], row['reason']) for row in f.skipped()] == [(HOST, 'ledger_write_failed')]
+        assert f.events_of(EventType.rider_pass_failed) == [{'host': HOST, 'reason': 'apply_failed'}]
+        assert f.events_of(EventType.rider_verdict) == _invalid_rows('offer')
+        assert f.offered() == f.events_of(EventType.rider_carried) == []
+
+
+@pytest.mark.asyncio
+class TestTheCarriedHost:
+    async def test_the_dispatch_takes_the_hosts_new_text_and_items(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch)
+
+        await f.wf._plan()
+
+        assert f.wf.task['details'] == CARRIED_DETAILS
+        assert f.wf.task['metadata']['followup_items'] == [item_of(R1).model_dump(mode='json')]
+
+    async def test_a_plan_written_for_the_text_before_the_carry_follows_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch)
+
+        await f.wf._plan()
+
+        carried_fp = task_text_fingerprint(f.wf.task['description'], CARRIED_DETAILS)
+        assert task_text_drift(f.plan()['_task_text_fp'], carried_fp) is TaskTextDrift.CURRENT
+        assert f.wf.task['metadata']['plan_text_fp'] == carried_fp
+
+    async def test_an_edit_made_while_planning_stays_visible_as_drift(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def edited_meanwhile(arguments: dict[str, Any]) -> dict[str, Any]:
+            outcomes = [
+                RiderOutcome(rider_id=R1, applied=RiderApplied.CARRIED, merged_keys=('k',)),
+                RiderOutcome(rider_id=R2, applied=RiderApplied.DECLINED),
+            ]
+            return host_reply(arguments['host_id'], outcomes, host_details='an operator edited this')
+
+        f = _scene(tmp_path, monkeypatch, reply=edited_meanwhile)
+
+        await f.wf._plan()
+
+        carried_fp = task_text_fingerprint(f.wf.task['description'], CARRIED_DETAILS)
+        assert f.plan()['_task_text_fp'] == task_text_fingerprint('d', None)
+        assert task_text_drift(f.plan()['_task_text_fp'], carried_fp) is TaskTextDrift.AMENDED
+        assert f.wf.task['metadata']['plan_text_fp'] == f.plan()['_task_text_fp']
+
+    @pytest.mark.parametrize('skips_revalidation', [False, True], ids=['fresh-plan', 'revalidation-skip'])
+    async def test_the_host_plans_base_and_confirmation_are_unmoved(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skips_revalidation: bool,
+    ) -> None:
+        began: list[dict[str, Any]] = []
+
+        def answer(artifacts: TaskArtifacts) -> AgentResult:
+            began.append(copy.deepcopy(artifacts.read_plan()))
+            return accept_r1_decline_r2(artifacts)
+
+        f = _scene(tmp_path, monkeypatch, rider_pass=answer, revalidation_skip_enabled=skips_revalidation)
+        if skips_revalidation:
+            f.stage_stamped_plan()
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert len(f.events_of(EventType.rider_carried)) == 1
+        for marker in ('_base_commit', '_finalized_at', '_confirmed_by', '_revalidated_at'):
+            assert f.plan().get(marker) == began[0].get(marker), marker
+
+    async def test_a_re_dispatch_keeps_an_earlier_carried_rider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, revalidation_skip_enabled=True)
+        earlier = RiderVerdict(
+            rider_id=8599, verdict=RiderVerdictKind.ACCEPT, step_ids=('rider-8599',), merged_keys=('k8599',),
+            authority=RiderAuthority.ARCHITECT,
+        )
+        host_step = {'id': 'step-1', 'type': 'impl', 'description': 'd', 'status': 'pending', 'commit': None}
+        f.stage_stamped_plan(
+            steps=[host_step, {**host_step, 'id': 'rider-8599', 'rider_id': 8599}], _riders=[earlier.to_dict()],
+        )
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert _step_ids(f) == ['step-1', 'rider-8599', f'rider-{R1}']
+        assert [v.rider_id for v in rider_verdicts(f.plan())] == [8599, R1, R2]
+        assert rider_verdicts(f.plan())[0] == earlier
