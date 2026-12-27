@@ -76,9 +76,6 @@ class BudgetKind(enum.StrEnum):
     VERIFY_FULL_DISK = 'verify_full_disk'
     """Full-disk verify retries, per task id."""
 
-    VERIFY_NARROWED_RETRY = 'verify_narrowed_retry'
-    """Narrowed post-merge verify retries, per task id."""
-
     CHAIN_GENERATION = 'chain_generation'
     """Auto-chained generations, per branch."""
 

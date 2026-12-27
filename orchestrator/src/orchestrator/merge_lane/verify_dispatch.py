@@ -381,11 +381,8 @@ class VerifyDispatcher:
         Only a call carrying *known_red* can end in a ``MainRedRelease`` (task 12439).
         """
         context = self._lane_context
-        budgets = context.retry_budgets()
         return run_post_merge_verify(
             git_ops, req, merge_wt, known_red=known_red,
-            max_narrowed=budgets.max_narrowed,
-            narrowed_retries=budgets.narrowed_retries,
             event_store=context.event_store(),
             quarantine_divergent=context.quarantine_divergent,
             escalation_queue=context.escalation_queue(),

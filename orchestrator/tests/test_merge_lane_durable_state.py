@@ -137,11 +137,11 @@ class TestBudgetCounters:
     ) -> None:
         monkeypatch.chdir(tmp_path)
         state = LaneDurableState(None, now=_at(_T0))
-        state.counters(BudgetKind.VERIFY_NARROWED_RETRY)['591'] = 1
+        state.counters(BudgetKind.VERIFY_FULL_DISK)['591'] = 1
         state.probe_history(window=3).record(True)
         state.operator_halt.save(OperatorHalt('maint', None, 1.0))
 
-        assert state.counters(BudgetKind.VERIFY_NARROWED_RETRY)['591'] == 1
+        assert state.counters(BudgetKind.VERIFY_FULL_DISK)['591'] == 1
         assert list(tmp_path.iterdir()) == []
 
 

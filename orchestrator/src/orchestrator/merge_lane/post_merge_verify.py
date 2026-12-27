@@ -199,8 +199,6 @@ async def run_post_merge_verify(
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -238,8 +236,6 @@ async def run_post_merge_verify(
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -276,8 +272,6 @@ async def run_post_merge_verify(
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: MutableMapping[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
@@ -317,17 +311,6 @@ async def run_post_merge_verify(
             Required: the worker passes its own (``PRODUCTION_VERIFIER`` in
             production), so a verifier's cross-check and dry-run always run
             through that same verifier.
-        max_narrowed: Budget for the classified-infra-transient retry loop
-            (task 2835) when this call's failed-only retry was actually
-            NARROWED — the D2 producer built a payload from attempt-0's own
-            result and merged ``retry_env``.  A non-narrowed retry (flag off,
-            a payload that could not be built or corroborated, or a remote
-            dispatch) always uses ``max_enospc`` instead.
-        narrowed_retries: Per-task counter dict for the narrowed budget
-            above, mirroring ``enospc_retries`` but DECOUPLED from it (an
-            earlier ENOSPC event never starves a narrowed retry, and vice
-            versa).  ``None`` (default) is normalized to a fresh, throwaway
-            ``{}`` local to this call.
         on_result: Optional callback invoked with the final
             :class:`~orchestrator.verify.VerifyResult` BEFORE the pass/fail
             branch.  Used by :class:`SpeculativeMergeWorker` to capture warm
@@ -459,8 +442,6 @@ async def run_post_merge_verify(
         effective_module_configs=effective_module_configs,
         timeouts=timeouts, enospc_retries=enospc_retries,
         max_timeouts=max_timeouts, max_enospc=max_enospc, verifier=verifier,
-        max_narrowed=max_narrowed,
-        narrowed_retries={} if narrowed_retries is None else narrowed_retries,
         event_store=event_store, merge_sha=merge_sha, on_result=on_result,
         verdict_sink=verdict_sink,
         quarantine_divergent=quarantine_divergent, keep_worktrees=keep_worktrees,
@@ -488,8 +469,6 @@ class _PostMergeVerify:
     max_timeouts: int
     max_enospc: int
     verifier: VerifyPort
-    max_narrowed: int
-    narrowed_retries: MutableMapping[str, int]
     event_store: EventStore | None
     merge_sha: str
     on_result: Callable[[VerifyResult], None] | None

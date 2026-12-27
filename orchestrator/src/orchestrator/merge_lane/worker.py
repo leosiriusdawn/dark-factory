@@ -1397,17 +1397,11 @@ class _TrainMergeHost(_GateHost, Protocol):
     _screen: ScreenPort | None
 
     # ── Per-task counters (mutated by shared helpers) ─────────────────────
-    # Per-task NARROWED (failed-only) classified-infra-transient retry
-    # counter (task 2835) — decoupled from _post_merge_verify_enospc_retries
-    # above so an unrelated prior ENOSPC event never starves a narrowed
-    # retry's separate, larger budget.
-    _post_merge_verify_narrowed_retries: MutableMapping[str, int]
     _cas_retries: dict[str, int]
     # The declared train whose CAS is in progress (task 7309).
     _train_landing: TrainLandingWindow
 
     # ── Class-level thresholds ────────────────────────────────────────────
-    MAX_POST_MERGE_VERIFY_NARROWED_RETRIES: int
     MAX_CAS_RETRIES: int
 
     # ── WIP halt / abandon helpers ────────────────────────────────────────
@@ -3439,8 +3433,6 @@ def _worker_post_merge_verify(
         enospc_retries=worker._post_merge_verify_enospc_retries,
         max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
         max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-        max_narrowed=worker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
-        narrowed_retries=worker._post_merge_verify_narrowed_retries,
         event_store=worker._event_store,
         quarantine_divergent=worker._host_quarantine.quarantine_divergent,
         halt_hook=worker.operator_halt,
@@ -5162,19 +5154,6 @@ class SpeculativeMergeWorker:
     # escalating as transient infra.  Kept as a class attribute so tests can
     # monkeypatch it.
     MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int = 1
-    # Budget for the SEPARATE, narrowed (failed-only) classified-infra-
-    # transient retry loop (task 2835) — decoupled from the ENOSPC budget
-    # above so it is affordable to make larger: a narrowed retry re-runs only
-    # the did-not-pass subset (cheap per retry), unlike the ENOSPC budget
-    # which bounds a full re-verify.  LIVE in production (task 3059): the
-    # retry payload is built in-process from attempt-0's OWN VerifyResult
-    # (build_attempt0_payload), so a retry_failed_only=True request that
-    # corroborates its tree OID gets this budget, not the small
-    # MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES one.  A request whose payload
-    # cannot be built or corroborated still falls back to the ENOSPC budget —
-    # the gate is ACTUAL narrowing, never the raw flag.
-    # Kept as a class attribute so tests can monkeypatch it.
-    MAX_POST_MERGE_VERIFY_NARROWED_RETRIES: int = 2
     # Rationale: merge_lane/finalize_head_liveness.py::PhantomHeadMonitor.
     PHANTOM_FINALIZE_HEAD_CONFIRM_SECS: float = 600.0
     # task 3003 amend (reviewer_comprehensive, robustness): what makes the
@@ -5521,13 +5500,6 @@ class SpeculativeMergeWorker:
         # submissions and restarts, reset on a successful CAS advance.
         self._post_merge_verify_enospc_retries: MutableMapping[str, int] = durable.counters(
             BudgetKind.VERIFY_FULL_DISK,
-        )
-        # Per-task NARROWED (failed-only) classified-infra-transient retry
-        # counter (task 2835) — separate budget from the ENOSPC counter
-        # above, decoupled so an earlier unrelated ENOSPC event never
-        # starves it; see MAX_POST_MERGE_VERIFY_NARROWED_RETRIES.  Restart-durable.
-        self._post_merge_verify_narrowed_retries: MutableMapping[str, int] = durable.counters(
-            BudgetKind.VERIFY_NARROWED_RETRY,
         )
         # γ2 per-branch generation auto-chain counter, bounded by the
         # module-level MAX_AUTO_CHAINED_GENERATIONS.  Incremented on each
@@ -6860,10 +6832,8 @@ class SpeculativeMergeWorker:
                 retry_budgets=lambda: VerifyRetryBudgets(
                     timeouts=self._post_merge_verify_timeouts,
                     enospc_retries=self._post_merge_verify_enospc_retries,
-                    narrowed_retries=self._post_merge_verify_narrowed_retries,
                     max_timeouts=self.MAX_POST_MERGE_VERIFY_TIMEOUTS,
                     max_enospc=self.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-                    max_narrowed=self.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
                 ),
                 event_store=lambda: self._event_store,
                 escalation_queue=lambda: self._escalation_queue,

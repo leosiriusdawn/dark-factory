@@ -374,7 +374,7 @@ ENTRIES: Entries = (
     *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_timeouts',), _lane_budget('verify timeouts', RestartTest(
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_tasks_verify_timeouts_carry_into_the_next_process'))),
     *_held('worker.py', 'SpeculativeMergeWorker', (
-        '_post_merge_verify_enospc_retries', '_post_merge_verify_narrowed_retries', '_generation_chain_counts'),
+        '_post_merge_verify_enospc_retries', '_generation_chain_counts'),
         _lane_budget('its budget kind', LANE_STATE_ROWS)),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_probe_history',), PROBE_WINDOW),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_coalesce_derailed_task_ids',), Restored('coalesce_derailed_task_ids.json', RestartTest(
