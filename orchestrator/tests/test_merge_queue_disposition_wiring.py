@@ -987,16 +987,14 @@ def _guard_landing_repo(repo: Path) -> tuple[str, str]:
 
 class TestClassifyDispositionForOutcomeObservedEvidence:
     """The wrapper returns the GATHERED bundle as its 4th element — the one the
-    emit needs on BOTH paths — while still feeding the ADJUDICATED bundle to
-    ``render_skew_surfaces`` (so only INTEGRATION_SKEW renders the directive)."""
+    emit needs on BOTH paths. ``render_skew_surfaces`` gates on the
+    disposition, so only INTEGRATION_SKEW renders the directive."""
 
     def test_i7_degraded_indeterminate_still_returns_the_gathered_bundle(
         self, tmp_path: Path,
     ) -> None:
-        """The new capability, and the reason the wrapper hands back
-        ``observed_evidence`` rather than the adjudicated ``evidence``: an I7
-        degrade cited real landings, and that is exactly what the census needs
-        to be able to read."""
+        """An I7 degrade cited real landings, and that bundle is exactly what
+        the census needs to be able to read, though no directive renders."""
         from orchestrator.merge_lane.verify_failure_outcome import _classify_disposition_for_outcome
 
         repo = tmp_path / 'repo'
@@ -1020,8 +1018,8 @@ class TestClassifyDispositionForOutcomeObservedEvidence:
 
         disposition, diag, reason_suffix, observed = asyncio.run(_run())
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        # No directive and no diagnostic — render_skew_surfaces saw the
-        # adjudicated (None) bundle, so its contract is untouched.
+        # No directive and no diagnostic — render_skew_surfaces gates on the
+        # INDETERMINATE disposition, whatever bundle was gathered.
         assert diag is None
         assert reason_suffix == ''
         # ...but the gathered bundle IS handed back, with the honest signature

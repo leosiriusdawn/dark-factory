@@ -33,6 +33,8 @@ from pathlib import Path
 import pytest
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
@@ -65,6 +67,13 @@ def _commit_file(root: Path, rel_path: str, content: str, message: str) -> str:
     return subprocess.run(
         ['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True, check=True,
     ).stdout.strip()
+
+
+def _assert_renders_no_directive(
+    disposition: MergeFailureDisposition, observed: SkewEvidence | None,
+) -> None:
+    """Only INTEGRATION_SKEW renders a directive, whatever bundle was gathered."""
+    assert render_skew_surfaces(disposition, observed) == ('', None)
 
 
 ANY_VERIFY_RESULT = VerifyResult(
@@ -205,9 +214,9 @@ class TestMainRedShortCircuit:
             main_sha='main111',
             preexisting=True,
         ))
-        # (disposition, evidence, observed_evidence) — MAIN_RED short-circuits
-        # before any evidence is gathered, so both bundles are None.
-        assert result == (MergeFailureDisposition.MAIN_RED, None, None)
+        # (disposition, observed_evidence) — MAIN_RED short-circuits before
+        # any evidence is gathered.
+        assert result == (MergeFailureDisposition.MAIN_RED, None)
 
     def test_preexisting_true_never_reprobes_verify_failure_is_preexisting_on_main(
         self, monkeypatch: pytest.MonkeyPatch,
@@ -237,9 +246,9 @@ class TestMainRedShortCircuit:
             main_sha='main111',
             preexisting=True,
         ))
-        # (disposition, evidence, observed_evidence) — MAIN_RED short-circuits
-        # before any evidence is gathered, so both bundles are None.
-        assert result == (MergeFailureDisposition.MAIN_RED, None, None)
+        # (disposition, observed_evidence) — MAIN_RED short-circuits before
+        # any evidence is gathered.
+        assert result == (MergeFailureDisposition.MAIN_RED, None)
 
 
 # ---------------------------------------------------------------------------
@@ -861,7 +870,7 @@ class TestClassifyIntegrationSkew:
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
         head_before = _head_sha(repo)
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -873,10 +882,10 @@ class TestClassifyIntegrationSkew:
         ))
 
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing_sha in evidence.implicated_commits
-        assert 'src/x.py' in evidence.overlap_files
-        assert 'src/x.py::test_bar' in evidence.failing_tests
+        assert isinstance(observed, SkewEvidence)
+        assert landing_sha in observed.implicated_commits
+        assert 'src/x.py' in observed.overlap_files
+        assert 'src/x.py::test_bar' in observed.failing_tests
         # I2 read-only: the classifier never mutated the repo.
         assert _head_sha(repo) == head_before
         assert subprocess.run(
@@ -924,7 +933,7 @@ class TestClassifyIntegrationSkewCrossRun:
         # classify runs in a fresh post-restart run with NO green of its own.
         store_now = EventStore(db_path, run_id='run-now')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -936,7 +945,7 @@ class TestClassifyIntegrationSkewCrossRun:
         ))
 
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
+        assert isinstance(observed, SkewEvidence)
 
 
 class TestClassifyBranchBug:
@@ -960,7 +969,7 @@ class TestClassifyBranchBug:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -972,7 +981,7 @@ class TestClassifyBranchBug:
         ))
 
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 class TestClassifyIndeterminate:
@@ -1000,7 +1009,7 @@ class TestClassifyIndeterminate:
         repo, merge_base_sha, landing_sha = self._repo_with_implicated_landing(tmp_path)
         store = _make_event_store(tmp_path)  # empty: no workflow_verify rows
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1011,7 +1020,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_implicated_landing_but_workflow_verify_failed_is_indeterminate(
         self, tmp_path: Path,
@@ -1025,7 +1034,7 @@ class TestClassifyIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=False, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1036,7 +1045,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_repo_root_none_is_indeterminate(self, tmp_path: Path):
         """No repo to search -> evidence unavailable -> INDETERMINATE (never
@@ -1049,7 +1058,7 @@ class TestClassifyIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True)
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha='base',
@@ -1060,7 +1069,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_unextractable_failure_is_indeterminate(self, tmp_path: Path):
         """No candidate file could be identified from the failure (ambiguity)
@@ -1083,7 +1092,7 @@ class TestClassifyIndeterminate:
             cause_hint='',
             category='unknown',
         )
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=opaque,
             branch='task/2381',
             merge_base_sha=merge_base_sha,
@@ -1094,7 +1103,7 @@ class TestClassifyIndeterminate:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 class TestClassifyFailOpen:
@@ -1114,7 +1123,7 @@ class TestClassifyFailOpen:
 
         monkeypatch.setattr(md, '_extract_failing_tests_and_candidate_files', _boom)
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha='base',
@@ -1125,7 +1134,7 @@ class TestClassifyFailOpen:
             event_store=None,
         ))
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
 
 # ---------------------------------------------------------------------------
@@ -1157,7 +1166,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1172,7 +1181,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         # ancestor filter the orphan is pruned -> empty implicated set falls
         # through to the honest BRANCH_BUG.
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_genuine_landing_plus_green_still_integration_skew(self, tmp_path: Path):
         from orchestrator.merge_lane.disposition import (
@@ -1192,7 +1201,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1204,8 +1213,8 @@ class TestClassifyOrphanSpeculativeNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
 
     def test_real_main_head_none_fails_open_to_integration_skew(self, tmp_path: Path):
         """An unresolved real-main (real_main_head_sha=None) degrades to today's
@@ -1223,7 +1232,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1235,7 +1244,7 @@ class TestClassifyOrphanSpeculativeNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert evidence is not None
+        assert observed is not None
 
 
 # ---------------------------------------------------------------------------
@@ -1301,7 +1310,7 @@ class TestClassifyHarnessRatchetNotSkew:
             category='test_failure',
         )
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=kloc_cap_failure,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1316,7 +1325,7 @@ class TestClassifyHarnessRatchetNotSkew:
         # INTEGRATION_SKEW today; zero parsed failing-test ids (I7) degrades
         # it to the honest INDETERMINATE instead.
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_baseline_manifest_grandfathering_with_genuine_landing_is_indeterminate_not_skew(
         self, tmp_path: Path,
@@ -1351,7 +1360,7 @@ class TestClassifyHarnessRatchetNotSkew:
             category='test_failure',
         )
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=baseline_failure,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1365,7 +1374,7 @@ class TestClassifyHarnessRatchetNotSkew:
         # Same shape as the kLOC-cap case, over a SOURCE-file overlap: the
         # fix covers the whole guard/ratchet class, not just one guard.
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
 
     def test_minimal_pair_genuine_failing_test_id_still_integration_skew(
         self, tmp_path: Path,
@@ -1392,7 +1401,7 @@ class TestClassifyHarnessRatchetNotSkew:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, _observed = asyncio.run(classify_merge_failure_disposition(
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
             verify_result=_XPY_FAILURE,
             branch='task/2381',
             merge_base_sha=merge_base,
@@ -1404,8 +1413,8 @@ class TestClassifyHarnessRatchetNotSkew:
             event_store=store,
         ))
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
 
 
 # ---------------------------------------------------------------------------
@@ -1422,9 +1431,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
     honest INDETERMINATE.
 
     Each degrade case also asserts ``ClassificationResult.observed_evidence`` —
-    the GATHERED bundle, non-None regardless of verdict — stays distinct from
-    the adjudicated ``evidence``, which keeps its "non-None iff
-    INTEGRATION_SKEW" meaning."""
+    the GATHERED bundle, non-None regardless of verdict — and that it renders
+    no directive: only ``disposition`` says whether it IS a skew."""
 
     @staticmethod
     def _guard_landing_repo(repo: Path, guard_filename: str) -> tuple[str, str, str]:
@@ -1481,7 +1489,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         with caplog.at_level(
             logging.WARNING, logger='orchestrator.merge_lane',
         ):
-            disposition, evidence, observed = asyncio.run(
+            disposition, observed = asyncio.run(
                 classify_merge_failure_disposition(
                     verify_result=guard_failure,
                     branch='task/2381',
@@ -1500,8 +1508,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         assert disposition == MergeFailureDisposition.INDETERMINATE, (
             f'reify {reify_task}: guard name must not promote to skew'
         )
-        # The adjudicated slot stays narrow — non-None iff INTEGRATION_SKEW.
-        assert evidence is None
+        # A gathered bundle is not a skew verdict: no directive renders.
+        _assert_renders_no_directive(disposition, observed)
         # ...but the GATHERED bundle escapes, so a census can read out of
         # runs.db WHY the gate bit: landings were cited, zero node-shaped ids.
         assert observed is not None
@@ -1576,7 +1584,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         with caplog.at_level(
             logging.WARNING, logger='orchestrator.merge_lane',
         ):
-            disposition, evidence, observed = asyncio.run(
+            disposition, observed = asyncio.run(
                 classify_merge_failure_disposition(
                     verify_result=node_shaped_failure,
                     branch='task/2381',
@@ -1591,7 +1599,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             )
 
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
         assert observed is not None
         assert observed.failing_tests == ('tests/test_foo.py::test_bar',)
         assert landing in observed.implicated_commits
@@ -1613,8 +1621,8 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         """reify 5187 — the ONE true skew in the 07-24..07-28 population. Same
         repo/landing/green shape as the degrade cases above but over a source
         file with a Rust-shaped failing-test id. This is the must-not-
-        over-correct boundary: on the PROMOTED path the gathered bundle and the
-        adjudicated bundle coincide."""
+        over-correct boundary: the PROMOTED path carries the same gathered
+        bundle as the degrade cases, now with an INTEGRATION_SKEW verdict."""
         from orchestrator.merge_lane.disposition import (
             MergeFailureDisposition,
             SkewEvidence,
@@ -1647,7 +1655,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             category='test_failure',
         )
 
-        disposition, evidence, observed = asyncio.run(
+        disposition, observed = asyncio.run(
             classify_merge_failure_disposition(
                 verify_result=rust_failure,
                 branch='task/2381',
@@ -1661,18 +1669,16 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             ),
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
-        assert isinstance(evidence, SkewEvidence)
-        assert landing in evidence.implicated_commits
-        assert 'objective_inheritance_e2e::inherits_from_parent' in evidence.failing_tests
-        # On the promoted path the gathered bundle IS the adjudicated bundle.
-        assert observed == evidence
+        assert isinstance(observed, SkewEvidence)
+        assert landing in observed.implicated_commits
+        assert 'objective_inheritance_e2e::inherits_from_parent' in observed.failing_tests
 
     def test_no_landings_control_is_branch_bug_with_no_observed_bundle(
         self, tmp_path: Path,
     ):
         """A shell-guard cause_hint whose file token matches NOTHING on main:
-        no landings implicated means there is no bundle to persist, so BOTH
-        elements are None. That is what keeps the BRANCH_BUG merge_attempt
+        no landings implicated means there is no bundle to persist, so
+        observed_evidence is None. That is what keeps the BRANCH_BUG merge_attempt
         row's payload byte-identical when step-10 widens the emit guard."""
         from orchestrator.merge_lane.disposition import (
             MergeFailureDisposition,
@@ -1689,7 +1695,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         store = _make_event_store(tmp_path)
         _emit_workflow_verify(store, '2381', passed=True, branch='task/2381')
 
-        disposition, evidence, observed = asyncio.run(
+        disposition, observed = asyncio.run(
             classify_merge_failure_disposition(
                 # 'test_verify_scope.sh' is nowhere in this repo's history.
                 verify_result=_guard_failure('FAILED test_verify_scope.sh'),
@@ -1704,5 +1710,5 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             ),
         )
         assert disposition == MergeFailureDisposition.BRANCH_BUG
-        assert evidence is None
+        _assert_renders_no_directive(disposition, observed)
         assert observed is None
