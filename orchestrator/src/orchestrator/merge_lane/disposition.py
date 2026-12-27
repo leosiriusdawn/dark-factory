@@ -109,7 +109,7 @@ from orchestrator.verify import strip_xdist_group_suffix
 from orchestrator.verify_evidence import counts_as_branch_verdict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
     from orchestrator.event_store import EventStore
     from orchestrator.verify import VerifyResult
@@ -373,17 +373,33 @@ def _text_weak_reasons(
     return frozenset(reasons)
 
 
+class _ImplicatedLandings(NamedTuple):
+    """What ``_implicated_landings`` found. ``real_main_ancestry`` holds the
+    ancestor filter's verdict for each surviving commit, and is empty when the
+    filter did not run."""
+
+    commits: tuple[str, ...]
+    overlap_files: tuple[str, ...]
+    real_main_ancestry: Mapping[str, bool | None]
+
+
+_NO_LANDINGS = _ImplicatedLandings((), (), {})
+
+
 async def _citations_confirmed_on_main(
     repo_root: Path,
-    commits: tuple[str, ...],
+    landings: _ImplicatedLandings,
     real_main_head_sha: str | None,
 ) -> bool:
     """True only when real main's HEAD is known and EVERY cited commit is
-    positively its ancestor; an uncertain answer is not a confirmation."""
+    positively its ancestor; an uncertain answer is not a confirmation. A
+    commit the ancestor filter already confirmed is not asked again."""
     if not real_main_head_sha:
         return False
-    for commit in commits:
-        if await _is_commit_ancestor_of(repo_root, commit, real_main_head_sha) is not True:
+    for commit in landings.commits:
+        if landings.real_main_ancestry.get(commit) is not True and (
+            await _is_commit_ancestor_of(repo_root, commit, real_main_head_sha) is not True
+        ):
             return False
     return True
 
@@ -394,7 +410,7 @@ async def _implicated_landings(
     main_sha: str,
     candidate_files: Iterable[str],
     real_main_head_sha: str | None = None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> _ImplicatedLandings:
     """Read-only ``git log --name-only`` over ``merge_base_sha..main_sha``,
     restricted to *candidate_files*, to find landings on main that touched a
     file implicated by the branch's failing tests.
@@ -429,7 +445,7 @@ async def _implicated_landings(
     opposite failure mode from the false-INTEGRATION_SKEW this filter targets.
     See the SHA-identity note at the filter site below for the full rationale.
 
-    Returns ``(implicated_commits, overlap_files)`` — empty tuples when
+    Returns ``(commits, overlap_files, real_main_ancestry)`` — empty when
     *candidate_files* is empty, on any git error (non-zero exit, missing/
     non-git *repo_root*), or on any exception (fail-safe: never raises).
     ``overlap_files`` is rebuilt from the SURVIVING commits only, so the
@@ -437,7 +453,7 @@ async def _implicated_landings(
     """
     candidate_files = tuple(candidate_files)
     if not candidate_files:
-        return (), ()
+        return _NO_LANDINGS
 
     try:
         rc, stdout, _stderr = await run_in_worktree_triple(
@@ -448,7 +464,7 @@ async def _implicated_landings(
             cwd=repo_root,
         )
         if rc != 0:
-            return (), ()
+            return _NO_LANDINGS
 
         candidate_set = set(candidate_files)
         # Parse the git-log output into ORDERED per-commit groups: each %H SHA
@@ -498,6 +514,7 @@ async def _implicated_landings(
         # classification once the advance/read catches up. A rebased-under-a-new-
         # SHA landing is therefore INTENTIONALLY treated as BRANCH_BUG rather
         # than risk re-citing a dangling SHA.
+        real_main_ancestry: dict[str, bool | None] = {}
         if real_main_head_sha and real_main_head_sha != main_sha:
             surviving: list[tuple[str, set[str]]] = []
             for sha, files in groups:
@@ -507,6 +524,7 @@ async def _implicated_landings(
                 if is_ancestor is False:
                     continue  # definitively not on real main -> orphan, prune
                 surviving.append((sha, files))
+                real_main_ancestry[sha] = is_ancestor
             groups = surviving
 
         # Rebuild implicated_commits (ordered, deduped) and overlap_files
@@ -518,7 +536,9 @@ async def _implicated_landings(
                 implicated_commits.append(sha)
             overlap_files.update(files)
 
-        return tuple(implicated_commits), tuple(sorted(overlap_files))
+        return _ImplicatedLandings(
+            tuple(implicated_commits), tuple(sorted(overlap_files)), real_main_ancestry,
+        )
     except Exception:
         logger.warning(
             '_implicated_landings: git log failed for repo_root=%s '
@@ -527,7 +547,7 @@ async def _implicated_landings(
             repo_root, merge_base_sha, main_sha,
             exc_info=True,
         )
-        return (), ()
+        return _NO_LANDINGS
 
 
 def _branch_pre_merge_verify_green(
@@ -682,10 +702,11 @@ async def classify_merge_failure_disposition(
         # re-derived here). I6 (task 2869): implicated landings are filtered to
         # ancestors of the CURRENT real main HEAD, so an orphaned speculative
         # main_sha train tip never cites its dangling commits.
-        implicated_commits, overlap_files = await _implicated_landings(
+        landings = await _implicated_landings(
             repo_root, merge_base_sha, main_sha, candidate_files,
             real_main_head_sha=real_main_head_sha,
         )
+        implicated_commits, overlap_files = landings.commits, landings.overlap_files
 
         # Searched, and nothing on main touching a failing file is implicated
         # -> the failure is the branch's own. (workflow_verify presence is
@@ -743,9 +764,7 @@ async def classify_merge_failure_disposition(
         # observed_evidence on BOTH the promoted and the degraded path (see
         # ClassificationResult).
         weak_reasons = _text_weak_reasons(failing_tests, candidate_files, overlap_files)
-        if not await _citations_confirmed_on_main(
-            repo_root, implicated_commits, real_main_head_sha,
-        ):
+        if not await _citations_confirmed_on_main(repo_root, landings, real_main_head_sha):
             weak_reasons |= {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN}
         observed = SkewEvidence(
             implicated_commits=implicated_commits,

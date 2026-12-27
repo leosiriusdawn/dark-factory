@@ -548,7 +548,7 @@ class TestImplicatedLandings:
         merge_base_sha = _commit_file(repo, 'src/x.py', 'v1', 'init x')
         landing_sha = _commit_file(repo, 'src/x.py', 'v2', 'edit x on main')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(repo, merge_base_sha, landing_sha, {'src/x.py'}),
         )
         assert landing_sha in implicated_commits
@@ -563,7 +563,7 @@ class TestImplicatedLandings:
         merge_base_sha = _commit_file(repo, 'src/x.py', 'v1', 'init x')
         main_sha = _commit_file(repo, 'src/y.py', 'v1', 'add y on main')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(repo, merge_base_sha, main_sha, {'src/x.py'}),
         )
         assert implicated_commits == ()
@@ -578,7 +578,7 @@ class TestImplicatedLandings:
         non_git_dir = tmp_path / 'not_a_repo'
         non_git_dir.mkdir()
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(non_git_dir, 'deadbeef', 'cafef00d', {'src/x.py'}),
         )
         assert implicated_commits == ()
@@ -636,7 +636,7 @@ class TestImplicatedLandingsAncestorFilter:
         merge_base, real_main_head, orphan_tip = _build_orphan_repo(repo)
 
         head_before = _head_sha(repo)
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha=real_main_head,
@@ -666,7 +666,7 @@ class TestImplicatedLandingsAncestorFilter:
         # the landing remains an ancestor of the new real main HEAD.
         real_main_head = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, landing, {'src/x.py'},
                 real_main_head_sha=real_main_head,
@@ -684,7 +684,7 @@ class TestImplicatedLandingsAncestorFilter:
         repo.mkdir()
         merge_base, _real_main_head, orphan_tip = _build_orphan_repo(repo)
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha=None,
@@ -701,7 +701,7 @@ class TestImplicatedLandingsAncestorFilter:
         repo.mkdir()
         merge_base, _real_main_head, orphan_tip = _build_orphan_repo(repo)
 
-        implicated_commits, overlap_files = asyncio.run(
+        implicated_commits, overlap_files, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, orphan_tip, {'src/x.py'},
                 real_main_head_sha='0' * 40,  # a 40-hex SHA absent from the repo
@@ -1569,7 +1569,7 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
             guard_failure,
         )
         assert guard_filename in candidate_files
-        implicated_commits, _overlap = asyncio.run(
+        implicated_commits, _overlap, _ancestry = asyncio.run(
             _implicated_landings(
                 repo, merge_base, landing, candidate_files,
                 real_main_head_sha=real_main_head,
@@ -1856,6 +1856,30 @@ class TestSkewEvidenceWeakReasons:
         assert observed.weak_reasons == frozenset(
             {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN},
         )
+
+    def test_confirmation_reuses_the_ancestor_filter_verdicts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """When real main's HEAD differs from main_sha, the ancestor filter has
+        already asked ``git merge-base --is-ancestor`` of every cited SHA, so
+        the confirmation reuses those verdicts: one spawn per SHA, not two."""
+        from orchestrator.merge_lane import disposition as disposition_module
+
+        checked: list[tuple[str, str]] = []
+        real_check = disposition_module._is_commit_ancestor_of
+
+        async def counting_check(repo_root: Path, commit: str, ancestor_ref: str):
+            checked.append((commit, ancestor_ref))
+            return await real_check(repo_root, commit, ancestor_ref)
+
+        monkeypatch.setattr(disposition_module, '_is_commit_ancestor_of', counting_check)
+        disposition, observed, landing = _classify_landing(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.weak_reasons == frozenset()
+        assert [commit for commit, _ref in checked] == [landing]
 
     def test_mixed_guard_output_is_weak_but_still_skew(self, tmp_path: Path):
         mixed = dataclasses.replace(
