@@ -57,10 +57,11 @@ __all__ = [
     'apply_outcomes',
     'decline_offer',
     'invalid_pass',
-    'may_tag_step',
     'only_rider_steps',
     'opened_pass',
+    'parse_rider_id',
     'pass_mode',
+    'require_taggable',
     'rider_record_of',
     'rider_verdicts',
     'settle_pass',
@@ -262,6 +263,13 @@ class _Offers:
         return offer
 
 
+def parse_rider_id(text: str) -> int:
+    """The task id a plan tool was given as text; anything else names no offered rider."""
+    if not text.strip().isdecimal():
+        raise RiderVerdictRefused(AcceptRefusal.NOT_OFFERED, f'{text!r} is not a task id, so no offered rider has it')
+    return int(text)
+
+
 def opened_pass(
     plan: Mapping[str, Any], offers: Iterable[OfferFacts], *, host_keys: Collection[str], host_item_count: int,
 ) -> PlanDocument:
@@ -410,10 +418,11 @@ def only_rider_steps(pending: Sequence[Mapping[str, Any]]) -> bool:
     return bool(pending) and all(_rider_of(step) is not None for step in pending)
 
 
-def may_tag_step(plan: Mapping[str, Any], rider_id: int) -> bool:
-    """Whether a step may be added for *rider_id*: it is offered now, or already accepted."""
-    accepted = {verdict.rider_id for verdict in rider_verdicts(plan) if verdict.accepted}
-    return rider_id in _Offers.of(plan).by_rider or rider_id in accepted
+def require_taggable(plan: Mapping[str, Any], rider_id: int) -> None:
+    """Refuse a step for *rider_id*, typed ``not_offered``, unless it is offered now or already accepted."""
+    verdict = _verdict_on(plan, rider_id)
+    if verdict is None or not verdict.accepted:
+        _Offers.of(plan).offered(rider_id)
 
 
 def with_step_placed(steps: Sequence[Mapping[str, Any]], step: Mapping[str, Any]) -> list[Mapping[str, Any]]:

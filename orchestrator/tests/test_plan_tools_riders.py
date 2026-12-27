@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _markup_helpers import INVOKE_CLOSER, closer
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -84,7 +85,7 @@ class PlanTools:
         assert added['status'] == 'ok', added
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def tools(tmp_path: Path) -> PlanTools:
     """The seeded host plan, offering R1 (files A and C) and R2 (file B)."""
     built = PlanTools(tmp_path)
