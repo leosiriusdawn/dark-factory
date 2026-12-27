@@ -16,7 +16,7 @@ import pytest_asyncio
 from _markup_helpers import INVOKE_CLOSER, closer
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from shared.followup_items import MAX_FOLLOWUP_ITEMS
+from shared.followup_items import MAX_FOLLOWUP_ITEMS, FollowupItem
 
 from orchestrator.artifacts import PlanState, TaskArtifacts
 from orchestrator.mcp import plan_markup_stamp, plan_tools
@@ -39,8 +39,12 @@ def _clear_pending_refusals() -> Iterator[None]:
 
 def _offer(rider_id: int, *files: str, item_count: int = 1) -> RiderOffer:
     return RiderOffer(
-        rider_id=rider_id, rank=1, keys=frozenset({'pkg'}), files=files, item_count=item_count,
-        relation='none', declines=0,
+        rider_id=rider_id, rank=1, keys=frozenset({'pkg'}), files=files, relation='none', declines=0,
+        title=f'Rider {rider_id}', description='',
+        items=tuple(
+            FollowupItem(key=f'{rider_id}-{index}', summary='s', files=files, origin_task='501')
+            for index in range(item_count)
+        ),
     )
 
 

@@ -476,9 +476,10 @@ from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.riders import (
     RiderOffer,
     SkipReason,
+    applied_outcomes,
+    apply_result,
     host_view,
     may_take_riders,
-    recorded_rider_ids,
     select_rider_offers,
 )
 from orchestrator.routing import (
@@ -7098,7 +7099,7 @@ class TaskWorkflow:
         if not offers:
             return
         try:
-            recorded = recorded_rider_ids(await self.scheduler.dispatch_tool(
+            recorded = applied_outcomes(apply_result(await self.scheduler.dispatch_tool(
                 'apply_rider_verdicts',
                 {
                     'project_root': str(self.config.project_root),
@@ -7112,7 +7113,7 @@ class TaskWorkflow:
                     'mode': riders.mode.value,
                 },
                 timeout=15,
-            ))
+            )))
         except Exception as exc:
             logger.warning('Task %s: rider offers not recorded: %s', self.task_id, exc)
             self._emit_rider_offers_skipped(host_id, SkipReason.LEDGER_WRITE_FAILED, exc)

@@ -9,7 +9,7 @@ This module is also the one home of that writer's wire vocabulary, request and r
 sides import it: ``OfferedRider`` is one entry of the offer list the orchestrator sends, with the
 architect's or the harness's answer to it, and ``RiderApplyResult`` (its ``RiderOutcome`` entries,
 their ``RiderApplied`` and ``RiderSkip`` values, and the ``CarriedHost`` record) is the reply
-rider_carry.py returns and orchestrator/src/orchestrator/riders.py::recorded_rider_ids validates.
+rider_carry.py returns and orchestrator/src/orchestrator/riders.py::apply_result validates.
 
 This module does not import ``shared.task_metadata``: that module imports ``RiderLedger``
 downward for its SLICES row.

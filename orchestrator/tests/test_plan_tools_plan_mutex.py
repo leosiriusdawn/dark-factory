@@ -60,7 +60,8 @@ _REJECTIONS = plan_markup_stamp.PLAN_MARKUP_REJECTIONS_KEY
 _UNBLOCKED_WRITER_BOUND_SECS = 10.0
 _RIDER = 8601
 _RIDER_OFFER = RiderOffer(
-    rider_id=_RIDER, rank=1, keys=frozenset({'pkg'}), files=('b.py',), item_count=1, relation='none', declines=0,
+    rider_id=_RIDER, rank=1, keys=frozenset({'pkg'}), files=('b.py',), relation='none', declines=0,
+    title='Rider', description='', items=(),
 )
 
 

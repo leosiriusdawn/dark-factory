@@ -32,13 +32,20 @@ from shared.followup_hold_records import (
     FOLLOWUP_HOLDER_METADATA_KEY,
     FollowupHold,
 )
-from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInvalid, task_items
+from shared.followup_items import (
+    FOLLOWUP_ITEMS_METADATA_KEY,
+    MAX_FOLLOWUP_ITEMS,
+    FollowupBundleInvalid,
+    FollowupItem,
+    task_items,
+)
 from shared.mcp_envelope import parse_tool_result, tool_write_failure
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     RIDER_OF_METADATA_KEY,
     RiderApplied,
     RiderApplyResult,
+    RiderOutcome,
     read_rider_ledger,
 )
 from shared.spawned_from import spawned_from_id
@@ -56,11 +63,13 @@ __all__ = [
     'RiderOffer',
     'RiderRelation',
     'SkipReason',
+    'applied_outcomes',
+    'apply_result',
+    'host_item_count',
     'host_view',
     'may_take_riders',
     'offerable',
     'pending_host_views',
-    'recorded_rider_ids',
     'select_rider_offers',
 ]
 
@@ -118,9 +127,16 @@ class RiderOffer:
     rank: int
     keys: frozenset[str]
     files: tuple[str, ...]
-    item_count: int
     relation: RiderRelation
     declines: int
+    title: str
+    description: str
+    items: tuple[FollowupItem, ...]
+
+    @property
+    def item_count(self) -> int:
+        """How many observations the rider stands for; one when it names none."""
+        return max(1, len(self.items))
 
 
 @dataclass(frozen=True)
@@ -128,8 +144,10 @@ class _HeldRider:
     """A row :func:`offerable` accepted, with the records it parsed to accept it, so no rule parses them twice."""
 
     rider_id: int
+    title: str
+    description: str
     files: tuple[str, ...]
-    item_count: int
+    items: tuple[FollowupItem, ...]
     declines: int
     spawned_from: str | None
     pending_since: datetime
@@ -233,14 +251,21 @@ def select_rider_offers(
     return tuple(replace(candidate.offer, rank=rank) for rank, candidate in enumerate(ranked, start=1))
 
 
-def recorded_rider_ids(body: object) -> frozenset[int]:
-    """The riders whose offer the ``apply_rider_verdicts`` JSON-RPC *body* says it recorded.
+def host_item_count(task: Mapping[str, Any]) -> int:
+    """How many follow-up items *task* stands for itself; a bundle that does not parse reads as full, so nothing joins it."""
+    metadata = coerce_task_metadata(task.get('metadata')) or {}
+    try:
+        return len(task_items(title=_text_field(task, 'title'), files=declared_files(metadata), metadata=metadata))
+    except FollowupBundleInvalid as exc:
+        _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
+        return MAX_FOLLOWUP_ITEMS
 
-    The reply is validated through its one shared model,
-    ``shared/src/shared/rider_ledger.py::RiderApplyResult``, and an offer counts as recorded when
-    its outcome is ``RiderApplied.OFFERED``. Raises :class:`RiderLedgerWriteFailed` when *body*
-    is not a successful reply or the reply does not validate, so an outcome this build does not
-    know is a recorded write failure, never a silently empty set.
+
+def apply_result(body: object) -> RiderApplyResult:
+    """The ``apply_rider_verdicts`` reply in the JSON-RPC *body*, validated through its one shared model.
+
+    Raises :class:`RiderLedgerWriteFailed` when *body* is not a successful reply or the reply does
+    not validate, so an outcome this build does not know is a recorded write failure.
     """
     failure = tool_write_failure(body)
     if failure is not None:
@@ -249,10 +274,16 @@ def recorded_rider_ids(body: object) -> frozenset[int]:
     if envelope_error is not None or reply is None:
         raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no result: {envelope_error!r}')
     try:
-        result = RiderApplyResult.model_validate(reply)
+        return RiderApplyResult.model_validate(reply)
     except ValidationError as exc:
         raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied off its model: {exc}') from exc
-    return frozenset(outcome.rider_id for outcome in result.outcomes if outcome.applied is RiderApplied.OFFERED)
+
+
+def applied_outcomes(result: RiderApplyResult) -> dict[int, RiderOutcome]:
+    """The outcomes the store wrote, by rider id: every one but the SKIPPED."""
+    return {
+        outcome.rider_id: outcome for outcome in result.outcomes if outcome.applied is not RiderApplied.SKIPPED
+    }
 
 
 def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider | None:
@@ -271,7 +302,7 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
     if not files:
         return None
     try:
-        items = task_items(title=_title(task), files=files, metadata=metadata)
+        items = task_items(title=_text_field(task, 'title'), files=files, metadata=metadata)
     except (FollowupBundleInvalid, ValidationError) as exc:
         _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
         return None
@@ -282,8 +313,10 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
         return None
     return _HeldRider(
         rider_id=rider_id,
+        title=_text_field(task, 'title'),
+        description=_text_field(task, 'description'),
         files=files,
-        item_count=max(1, len(items)),
+        items=items,
         declines=ledger.declines,
         spawned_from=spawned_from_id(metadata.get(_SPAWNED_FROM_KEY)),
         pending_since=_pending_since(metadata),
@@ -300,9 +333,11 @@ def _candidate(held: _HeldRider, host: HostView, *, lock_depth: int) -> _Candida
         rank=0,
         keys=keys,
         files=held.files,
-        item_count=held.item_count,
         relation=_relation(held.spawned_from, host),
         declines=held.declines,
+        title=held.title,
+        description=held.description,
+        items=held.items,
     )
     return _Candidate(offer=offer, pending_since=held.pending_since)
 
@@ -374,6 +409,6 @@ def _int_id(task: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _title(task: Mapping[str, Any]) -> str:
-    title = task.get('title')
-    return title if isinstance(title, str) else ''
+def _text_field(task: Mapping[str, Any], field: str) -> str:
+    text = task.get(field)
+    return text if isinstance(text, str) else ''
