@@ -136,11 +136,17 @@ class TestFullGateRecord:
 
     def test_a_run_all_marker_alone_is_run_class(self) -> None:
         record = _record(_red(
-            test_output='=== FAILED: test_a.sh test_b.sh ===\nFAILED test_a.sh test_b.sh\n',
-            failing_leg_categories=['test_failure'],
+            run_all_failed_members=['test_a.sh', 'test_b.sh'], failing_leg_categories=['test_failure'],
         ))
         assert record['red_class'] == 'run_class'
         assert record['run_all_failures'] == ['test_a.sh', 'test_b.sh']
+
+    def test_a_text_failed_marker_without_a_channel_names_no_run_all_members(self) -> None:
+        record = _record(_red(
+            test_output='FAILED test_a.sh\n', run_all_failed_members=None, failing_leg_categories=['test_failure'],
+        ))
+        assert record['run_all_failures'] == []
+        assert record['red_class'] == 'undetermined'
 
     def test_the_run_all_channel_wins_over_an_empty_output(self) -> None:
         record = _record(_red(
@@ -159,13 +165,12 @@ class TestFullGateRecord:
     def test_run_all_members_beside_an_unfinished_or_non_test_red_are_undetermined(
         self, overrides: dict[str, object],
     ) -> None:
-        record = _record(_red(test_output='FAILED test_a.sh\n', **overrides))
+        record = _record(_red(run_all_failed_members=['test_a.sh'], **overrides))
         assert record['red_class'] == 'undetermined'
         assert record['run_all_failures'] == ['test_a.sh']
 
     def test_nextest_failures_beside_run_all_members_are_skipped_class(self) -> None:
-        output = f"{_nextest_line('FAIL', 'some::test')}\nFAILED test_a.sh\n"
-        record = _record(_red(test_output=output))
+        record = _record(_red(test_output=_nextest_line('FAIL', 'some::test'), run_all_failed_members=['test_a.sh']))
         assert record['red_class'] == 'skipped_class'
         assert record['run_all_failures'] == ['test_a.sh']
 
@@ -173,7 +178,7 @@ class TestFullGateRecord:
         reds = [
             _red(lint_output='clippy: error', category='lint_failure'),
             _red(timed_out=True, category='timeout'),
-            _red(test_output='FAILED a.sh (partial)\n'),
+            _red(run_all_failed_members=[]),
         ]
         for verdict in reds:
             record = _record(verdict)
