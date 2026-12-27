@@ -9,9 +9,9 @@ catches, and why `timeout_method` and `--max-worker-restart=0` are deliberately
 left alone — is `shared/pyproject.toml`'s `timeout` block and is not restated
 here.
 
-**Superseded by the task 15546 addendum: the value is now 1860.** The 540 derived
+**Superseded by the task 15558 addendum: the value is now 1980.** The 540 derived
 below is history, and so is the 420 of "Re-derivation addendum (task 5581,
-2026-10-09)"; see "Task 15546 addendum (2026-12-27)" at the end.
+2026-10-09)"; see "Task 15558 addendum (2026-12-27)" at the end.
 
 ## What this replaces
 
@@ -258,7 +258,7 @@ this repo's existing convention for exactly this reason.
 
 ## THE RESULT: 540 seconds. The measurement RAISES the value; it does not validate it.
 
-**Superseded by the task 15546 addendum: the value is now 1860.**
+**Superseded by the task 15558 addendum: the value is now 1980.**
 
 300 was too small. It is only 4.9x the worst unmarked wall clock this sweep
 measured, against the 8x the repo's own worker-death evidence demands, and a
@@ -1969,7 +1969,8 @@ worse rows of the same population:
 - 247.334 s, dashboard `test_payload_budget_sweep`, local (task 14174
   addendum, 2026-12-16).
 
-Anchored on, they would need 2040 (253.96 and 248.789) or 1980 (247.334). The
+Anchored on, they would need 2040 (253.96 and 248.789) or 1980 (247.334).
+**Superseded by the task 15558 addendum: the 247.334 s row carries forward and the value is 1980.** The
 ruling is to stay at 1860: each of these rows predates a change to the code
 that sets its cost.
 
@@ -2121,3 +2122,114 @@ consults no escalation store. Verbatim:
   Its line, verbatim:
 
       leg orchestrator: budget 7200s, W 5193.15s (local) of 1083 judged green runs, 40 retired before 2026-12-14T23:11:58+00:00 (tasks 13878-13883 (orchestrator-suite trim programme), registered by 13848), holds whole_tree_scan 2520s, needs 7800: breach
+
+## Task 15558 addendum (2026-12-27): ini_default re-sized to 1980 on the carried-forward 247.334 s row
+
+### The question
+
+esc-15546-2 asked for a ruling on the three worse rows that the task 15546
+addendum lists under "Rows the archive no longer holds". That addendum rules to
+stay at 1860 because each row predates a change to the code that sets its
+cost. This addendum rules on each row separately, by measurement.
+
+### Client-feed 253.96 s and 248.789 s: retired, not carried
+
+Both rows come from verifies before task 11079 (`bce9dbed88`,
+2026-12-05T04:03Z), which gave the end-to-end test's nested pytest a private
+`--basetemp`, replacing the mechanism that set their cost. Task 8398
+(`5a5a6aa0b2`, 2026-12-05T12:10Z) then marked the test `large`, which
+client-feed's addopts deselect. The archive holds no row of that test. No
+`RetiredMeasurement` is registered, because no archived row is left for one to
+exclude.
+
+### Payload sweep 247.334 s: carried forward, by measurement
+
+The sweep's cost is the module-scoped payload-fleet build, paid by the
+module's first test. A probe listed each dashboard-leg junit run's worst
+`test_payload_budget_sweep` row in main's `data/verify-logs` (host
+leo-MS-7C35, 2026-12-27T06:42Z; 95 non-drift runs, 2026-12-17T10:55Z to
+2026-12-27T05:18Z). Runs are bucketed by junit stamp at the main merges of
+task 9802 (`27b66b6e7c`, 2026-12-22T02:42Z), task 9816 (`c963df33b2`,
+08:27Z) and task 15515 (`484451370b`, 2026-12-26T08:29Z). p90 is nearest-rank.
+
+| bucket | n | median | p90 | max |
+|---|---|---|---|---|
+| before 9802 | 33 | 24.6 | 59.2 | 128.603 (task 7942) |
+| 9802 to 9816 | 3 | 11.8 | 20.8 | 20.819 |
+| 9816 to 15515 | 54 | 23.2 | 51.0 | 227.837 (task 14871), then 127.897 (task 14768) |
+| after 15515 | 5 | 22.4 | 29.9 | 29.888 (all task 6579) |
+
+The 19 drift re-verifies leave the picture unchanged (114 runs; worst before
+9802 136.011 s, task 7528). The 2026-12-22 changes did not move the build's
+cost; the tails are load, on both sides of them. Five runs from one task are
+too few to judge task 15515. So the 247.334 s row is a tail of the same
+population and carries forward: "the worst run is kept, never the freshest",
+as task 5572 carried its prose-only 51.87 forward.
+
+"Rows on replaced code do not compete" is not the rule. Read by file date it
+retires the anchor's own 227.837 s row too, because task 15515 changed
+`_payload_fleet.py` after it, and then no row remains. A change retires a row
+when it replaces the mechanism that set the row's cost, the
+`registered_retirements()` criterion, which the client-feed rows meet and the
+payload rows do not.
+
+### Anchors
+
+- `INI_DEFAULT_MEASURED_WORST_SECS` 227.84 -> 247.34.
+- `required_ceiling_secs(247.34)` = ceil(1978.72 / 60) x 60 = 1980 (the same
+  for 247.334). Admissible 247.5 s, a 0.166 s margin over the row. All nine
+  configs, `PYPROJECT_DEFAULT_TIMEOUT` and CONTRIBUTING.md's mirror span move
+  1860 -> 1980.
+
+### The never-narrow cascade
+
+| constant | before | after |
+|---|---|---|
+| `HEAVY_BARRIER_TEST_TIMEOUT` | 1860 | 1980 |
+| `STACKED_MERGE_WAIT_TEST_TIMEOUT` | 1860 | 1980 |
+| `HOST_CAPSTONE_TEST_TIMEOUT` | 1860 | 1980 |
+| `DEEP_LANDING_SCENE_TEST_TIMEOUT` | 1860 | 1980 |
+| `_sanctioned_timeout_names.py` HEAVY mirror | 1860.0 | 1980.0 |
+
+STACKED stays a literal: 2 x 1980 = 3960 is past the 2520 s
+`whole_tree_scan` ceiling. All four stay <= 2520 and <= the 7200 s verify run
+budget. The ini default and the marks move in one commit, so no commit leaves
+a never-narrow pin red.
+
+### The evidence floor
+
+`evidence_floor_secs` rises 227.84 -> 247.34. Remote runners ship, and the
+self-check keeps, only rows at or above it.
+
+### The cost
+
+- A genuinely hung unmarked test in a bare local or agent run surfaces after
+  33 minutes. Under verify it still surfaces at 300 s.
+- The cascade's 74 mark sites (51 `HEAVY_BARRIER`, 18 `DEEP_LANDING_SCENE`,
+  4 `STACKED_MERGE_WAIT`, 1 `HOST_CAPSTONE`; re-counted with git grep) each
+  run up to 1980 s under verify. The orchestrator leg's 57600 worker-seconds
+  hold 29 hangs at 1980 s. At W 5193.15 s the room per worker is about
+  2007 s: still one 1980 s hang per worker, with about 27 s to spare.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-27, launched 06:42:27Z and finished 06:44:56Z at load
+71-81 (1-, 5- and 15-minute averages at launch), by
+`scripts/timeout_headroom_selfcheck.py --project-root
+/home/leo/src/dark-factory --dry-run`, exit 0. It ran with this branch's code:
+main's `.venv` interpreter (CPython 3.13.9), with `scripts`, `shared/src` and
+`orchestrator/src` imported from the task 15558 worktree. It read main's
+archive and yamls; main was at 20be30c24a at launch. Verbatim:
+
+    anchor whole_tree_scan: ceiling 2520s admits 315.0s; 0 members, no member (per runner: none), 0 censored, 0 timed out, 0 retired: ok
+    anchor bare_magicmock_repo_scan: ceiling 2280s admits 285.0s; 3 members, worst 281.813s (tests.test_check_bare_magicmock_config.TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan) (per runner: local 279.379s, laptop 281.813s), 0 censored, 0 timed out, 0 retired: ok
+    anchor ini_default: ceiling 1980.0s admits 247.5s; 0 members, no member (per runner: none), 0 censored, 1 timed out, 0 retired: ok
+    read 10391 junit runs (0 unreadable), kept 7 rows at >= 247.34s, 0 unresolved; remote runs: laptop 904, verify-trial 8044, 0 cut coarser than the read floor
+    filed: []; skipped (slot has history): []
+
+- `ini_default` now admits 247.5 s, and no kept member row reaches it.
+- Legs: every leg the run judged is ok or holds no anchored ceiling, except
+  the orchestrator `leg_budget`, still a breach and untouched by this task.
+  Its line, verbatim:
+
+      leg orchestrator: budget 7200s, W 5193.15s (local) of 1059 judged green runs, 40 retired before 2026-12-14T23:11:58+00:00 (tasks 13878-13883 (orchestrator-suite trim programme), registered by 13848), holds whole_tree_scan 2520s, needs 7800: breach
