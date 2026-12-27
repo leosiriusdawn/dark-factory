@@ -947,13 +947,19 @@ class TestEmitMergeAttemptSkewEvidence:
                 # The whole point: zero node-shaped ids DESPITE cited landings.
                 failing_tests=(),
                 overlap_files=('test_reify_audit_ptodo.sh',),
-                weak_reasons=frozenset(),
+                weak_reasons=frozenset({
+                    WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+                    WeakEvidenceReason.GUARD_CLASS_FAILURE,
+                }),
             ),
         )
         assert data['disposition'] == 'indeterminate'
         assert data['failing_tests'] == []
         assert data['implicated_commits'] == ['b' * 40]
         assert data['overlap_files'] == ['test_reify_audit_ptodo.sh']
+        assert data['weak_evidence_reasons'] == [
+            'guard_class_failure', 'no_node_shaped_test_id',
+        ]
 
     def test_lists_are_bounded_and_truncation_records_the_true_total(
         self, tmp_path: Path,
@@ -1089,7 +1095,10 @@ class TestMergeOutcomeSkewEvidenceField:
     def test_accepts_a_bundle(self) -> None:
         evidence = SkewEvidence(
             implicated_commits=('a' * 40,), failing_tests=(), overlap_files=('g.sh',),
-            weak_reasons=frozenset(),
+            weak_reasons=frozenset({
+                WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+                WeakEvidenceReason.GUARD_CLASS_FAILURE,
+            }),
         )
         assert MergeOutcome('blocked', reason='x', skew_evidence=evidence).skew_evidence \
             is evidence

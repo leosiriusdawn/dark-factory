@@ -180,6 +180,12 @@ class SkewEvidence:
     def strength(self) -> EvidenceStrength:
         return EvidenceStrength.WEAK if self.weak_reasons else EvidenceStrength.STRONG
 
+    @property
+    def weak_reason_values(self) -> tuple[str, ...]:
+        """The weak reasons as their sorted values: the one spelling every
+        surface (directive, diagnostic, merge_attempt row) writes."""
+        return tuple(sorted(map(str, self.weak_reasons)))
+
 
 class ClassificationResult(NamedTuple):
     """What ``classify_merge_failure_disposition`` returns.

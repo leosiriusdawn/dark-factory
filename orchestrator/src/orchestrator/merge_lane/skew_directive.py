@@ -18,10 +18,6 @@ PORT_LANDED_CHANGE = 'port_landed_change'
 VERIFY_SKEW_CAUSALITY = 'verify_skew_causality'
 
 
-def _weak_reason_values(evidence: SkewEvidence) -> str:
-    return ','.join(sorted(reason.value for reason in evidence.weak_reasons))
-
-
 def _strong_suffix(commits: str, files: str) -> str:
     return (
         f'integration_skew: port landed commit(s) {commits} touching {files} — '
@@ -60,7 +56,7 @@ def render_skew_surfaces(
         return '', None
     commits = ', '.join(evidence.implicated_commits)
     files = ', '.join(evidence.overlap_files)
-    reasons = _weak_reason_values(evidence)
+    reasons = ','.join(evidence.weak_reason_values)
     if evidence.strength is EvidenceStrength.STRONG:
         reason_suffix = _strong_suffix(commits, files)
     else:

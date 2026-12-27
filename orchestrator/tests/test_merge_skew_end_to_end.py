@@ -776,6 +776,8 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
         assert topology['landing_sha'] in data.get('implicated_commits', []), data
         assert data.get('implicated_commits'), data
         assert _SHELL_GUARD_NAME in data.get('overlap_files', []), data
+        assert 'guard_class_failure' in data.get('weak_evidence_reasons', []), data
+        assert 'no_node_shaped_test_id' in data.get('weak_evidence_reasons', []), data
         _assert_evidence_bounded(data)
 
     def test_reify_5321_sweep_guard_degrades_and_is_measurable(

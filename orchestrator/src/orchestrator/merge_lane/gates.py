@@ -375,7 +375,7 @@ def _emit_merge_attempt(
                 # Recorded unconditionally: a reader never has to know the cap
                 # to tell a short citation from a truncated one.
                 data[f'{key}_total'] = len(items)
-            data['weak_evidence_reasons'] = sorted(map(str, skew_evidence.weak_reasons))
+            data['weak_evidence_reasons'] = list(skew_evidence.weak_reason_values)
         data.update(conflict_event_payload(conflict_evidence))
         event_store.emit(
             EventType.merge_attempt, task_id=task_id, phase='merge',

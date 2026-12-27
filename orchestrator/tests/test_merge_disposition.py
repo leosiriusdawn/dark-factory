@@ -1866,7 +1866,7 @@ class TestSkewEvidenceWeakReasons:
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
         assert observed is not None
-        assert WeakEvidenceReason.GUARD_CLASS_FAILURE in observed.weak_reasons
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.GUARD_CLASS_FAILURE})
 
     def test_registry_only_overlap_is_weak(self, tmp_path: Path):
         disposition, observed, _landing = _classify_landing(
