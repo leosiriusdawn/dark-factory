@@ -378,9 +378,11 @@ from orchestrator.plan_riders import (
     RiderPassFault,
     RiderSettlement,
     RiderVerdict,
+    abandoned_pass,
     apply_outcomes,
     closed_pass,
     invalid_pass,
+    offered_riders,
     only_rider_steps,
     opened_pass,
     pass_mode,
@@ -6867,6 +6869,8 @@ class TaskWorkflow:
             if stale is not None and stale.state is PlanState.SHELL:
                 self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
+        self._abandon_unfinished_rider_pass()
+
         # A replan ruling resolved after the plan's confirmation retires it
         # before the state dispatch reads it, so `case _:` plans fresh (task 7708).
         superseded = await self._retire_superseded_plan()
@@ -7184,6 +7188,24 @@ class TaskWorkflow:
         if applied is not None and applied.host is not None:
             await self._take_carried_host(applied.host)
         return settlement
+
+    def _abandon_unfinished_rider_pass(self) -> None:
+        """Undo the rider pass an earlier process died in, before this dispatch reads its plan.
+
+        The plan still offers its riders then, and may hold one the store never carried. The pending
+        resume is that pass's own session, so it goes too.
+        """
+        assert self.artifacts is not None
+        plan = self.artifacts.peek_plan()
+        undone = abandoned_pass(plan)
+        if undone == plan:
+            return
+        self.artifacts.write_plan(undone)
+        self._clear_pending_resume()
+        logger.warning(
+            'Task %s: an earlier process died in its rider pass; rolled back its offers to riders %s',
+            self.task_id, list(offered_riders(plan)),
+        )
 
     async def _take_carried_host(self, host: CarriedHost) -> None:
         """Take the host text and items a carry wrote, and move the plan's text fingerprint with them.
@@ -8049,6 +8071,7 @@ class TaskWorkflow:
         """
         assert self.artifacts is not None and self.initial_plan is not None
         self.artifacts.write_plan(self.initial_plan)
+        self._abandon_unfinished_rider_pass()
         if self.initial_plan_origin == 'injected':
             self.artifacts.confirm_injected_plan()
         plan = self.artifacts.read_plan_model()

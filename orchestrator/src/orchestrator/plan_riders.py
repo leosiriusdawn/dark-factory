@@ -8,7 +8,8 @@ write plan.json around these calls. The store's half of the rules is
 fused-memory/src/fused_memory/middleware/rider_carry.py.
 
 The offers are on disk only while a pass runs: however it ends, its last plan write is a plan
-without them (:func:`closed_pass`), so no later session can answer one.
+without them (:func:`closed_pass`), so no later session can answer one. Offers found on disk when no
+pass runs are therefore those of a process that died in its pass, and :func:`abandoned_pass` undoes it.
 
 A pass is judged whole by :func:`settle_pass`: it may only add steps tagged for a rider, and files an
 accepted rider declares. Anything else is a :class:`RiderPassFault`, and the plan it began with stands.
@@ -56,11 +57,13 @@ __all__ = [
     'RiderSettlement',
     'RiderVerdict',
     'RiderVerdictRefused',
+    'abandoned_pass',
     'accept_offer',
     'apply_outcomes',
     'closed_pass',
     'decline_offer',
     'invalid_pass',
+    'offered_riders',
     'only_rider_steps',
     'opened_pass',
     'parse_rider_id',
@@ -295,9 +298,26 @@ def opened_pass(
     return _with_verdicts(document, [v for v in rider_verdicts(plan) if v.rider_id not in offered])
 
 
+def offered_riders(plan: Mapping[str, Any]) -> tuple[int, ...]:
+    """The riders *plan*'s open pass offers, in offer order; none when no pass is open."""
+    return tuple(_Offers.of(plan).by_rider)
+
+
 def closed_pass(plan: Mapping[str, Any]) -> PlanDocument:
     """*plan* offering nothing any more, its verdicts as they stand."""
     return {key: value for key, value in _copied(plan).items() if key != RIDER_OFFERS_KEY}
+
+
+def abandoned_pass(plan: Mapping[str, Any]) -> PlanDocument:
+    """*plan* with its unfinished pass undone; a plan with no open pass comes back equal.
+
+    Each rider the pass offers loses its verdict, its pending steps and the files it added. The host's
+    own plan stays, and so does a rider carried before that pass.
+    """
+    document = _copied(plan)
+    for rider_id in offered_riders(plan):
+        document = _without_pending_steps(_without_verdict(document, rider_id), rider_id)
+    return closed_pass(document)
 
 
 def accept_offer(plan: Mapping[str, Any], rider_id: int, step_ids: Sequence[str]) -> PlanDocument:
@@ -354,7 +374,7 @@ class RiderSettlement:
     def verdicts(self) -> tuple[RiderVerdict, ...]:
         """The one verdict on each offer of this pass, in offer order."""
         by_rider = {verdict.rider_id: verdict for verdict in rider_verdicts(self.plan)}
-        return tuple(by_rider[rider_id] for rider_id in _Offers.of(self.plan).by_rider)
+        return tuple(by_rider[rider_id] for rider_id in offered_riders(self.plan))
 
 
 def settle_pass(
@@ -376,7 +396,7 @@ def settle_pass(
         return invalid_pass(before, fault)
     document = _copied(after)
     document[RIDER_OFFERS_KEY] = _copied(before)[RIDER_OFFERS_KEY]
-    for rider_id in _Offers.of(before).by_rider:
+    for rider_id in offered_riders(before):
         document = _with_settled_offer(document, rider_id)
     brought = {path for verdict in rider_verdicts(document) for path in verdict.added_files}
     declared = {*(before.get('files') or []), *brought}
@@ -388,7 +408,7 @@ def settle_pass(
 def invalid_pass(before: Mapping[str, Any], fault: RiderPassFault) -> RiderSettlement:
     """The settlement of a discarded pass: *before*, every offer in it declined ``pass_invalid``."""
     document = _copied(before)
-    for rider_id in _Offers.of(before).by_rider:
+    for rider_id in offered_riders(before):
         document = _with_verdict(document, _harness_decline(rider_id, RiderDecline.PASS_INVALID))
     return RiderSettlement(plan=document, fault=fault)
 
