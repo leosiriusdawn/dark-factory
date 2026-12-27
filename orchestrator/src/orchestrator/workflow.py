@@ -108,6 +108,12 @@ from shared.wait_ledger import TimeLedger
 
 from orchestrator import premise_correction
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
+from orchestrator.agent_pytest_runs import (
+    discard_record_dir,
+    ingest_record_dir,
+    open_record_dir,
+    records_exist,
+)
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext, caller_agent_id
@@ -18016,6 +18022,7 @@ class TaskWorkflow:
         started_at = datetime.now(UTC).isoformat()
         placement = self.agent_cgroups.placement_for(task_id=str(self.task_id), role=role.name)
         cancelled = False
+        pytest_record_dir = open_record_dir(cwd) if self.config.record_agent_pytest_runs else None
         try:
             async with self.git_ops.lane_in_use(cwd):
                 system_prompt = self._resolve_role_system_prompt(role, model)
@@ -18093,6 +18100,7 @@ class TaskWorkflow:
                     # independent of env_overrides (None by default for
                     # merger/judge/reviewer); spawn_env is built for every role.
                     spawn_env=self._build_spawn_env(role),
+                    pytest_record_dir=pytest_record_dir,
                     work_class=task_work_class(
                         project_id=self.config.fused_memory.project_id,
                         task_id=str(self.task_id),
@@ -18178,9 +18186,20 @@ class TaskWorkflow:
                             'session_id': archived_session_id,
                         },
                     )
-            # Last, so the archive hook above keeps its no-await guarantee.
+            # After the archive hook, so it keeps its no-await guarantee, and
+            # ahead of the pytest ingest: that await is not shielded, and a
+            # cancellation landing on it must not skip this delivery.
             if self._has_markup_outbox():
                 await asyncio.shield(asyncio.to_thread(self._deliver_markup_outboxes))
+            if pytest_record_dir is not None:
+                if records_exist(pytest_record_dir):
+                    await asyncio.to_thread(
+                        ingest_record_dir, pytest_record_dir, worktree=cwd, task_id=str(self.task_id),
+                        agent_session_id=archived_session_id, agent_role=role.name,
+                        db_path=verify_outcomes_db(self.config.project_root),
+                    )
+                else:
+                    discard_record_dir(pytest_record_dir)
         completed_at = datetime.now(UTC).isoformat()
         if sandbox_modules is not None:
             # The marker its sandboxed git could not delete; see stale_pick_markers.py.

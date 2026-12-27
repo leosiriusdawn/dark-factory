@@ -6916,6 +6916,16 @@ class OrchestratorConfig(BaseSettings):
     # archive root against project_root (not the worktree).
     transcript_archive: TranscriptArchiveConfig = Field(default_factory=TranscriptArchiveConfig)
 
+    record_agent_pytest_runs: bool = Field(
+        default=True,
+        description=(
+            'Agent sessions dispatched by TaskWorkflow record their own pytest runs into '
+            'the verify outcome store as stage worktree (task 12334, '
+            'orchestrator/src/orchestrator/agent_pytest_runs.py). False is the kill switch. '
+            'Read at each invocation, so green tier.'
+        ),
+    )
+
     # Value/h scheduler scoring (P2/P3 — age boost, CPM weighting).
     age_alpha: float = Field(
         default=10.0,
@@ -8815,6 +8825,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Agent pytest recording (task 12334): read by TaskWorkflow._invoke at
+        # each invocation, so its kill switch applies from the next one.
+        'record_agent_pytest_runs',
         # Read per review off the shared live config
         # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
         # live kill switch for the blocker severity check (task 12182).

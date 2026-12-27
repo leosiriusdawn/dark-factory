@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
     from orchestrator.git_ops import GitOps, WorktreeKind
 
+from shared.agent_pytest_recording import without_agent_pytest_recording
 from shared.asyncio_tasks import gather_unwound
 from shared.cgroup_slice import project_slice_name
 from shared.defect_plugin_location import pythonpath_with_defect_plugin
@@ -6743,10 +6744,17 @@ def _target_subprocess_env(
     assigned: appended last, once, so a caller's own ``PYTHONPATH`` survives, and
     the directory holds only the plugin module, so it shadows nothing
     (plans/defect-tests-prd.md decision 19, B21).
+
+    The agent pytest recording env (``shared.agent_pytest_recording``) is
+    scrubbed with the rest, so a verify spawned from an agent's env (the
+    ``orchestrator verify`` CLI run in an agent shell) does not record as the
+    agent.
     """
     env = {
         k: v
-        for k, v in without_secret_env(without_python_env_selection(os.environ)).items()
+        for k, v in without_agent_pytest_recording(
+            without_secret_env(without_python_env_selection(os.environ))
+        ).items()
         if not k.startswith(_ORCH_ENV_PREFIX) and k != TEST_COUNTS_ENV
     }
     env['PYTHONUNBUFFERED'] = '1'

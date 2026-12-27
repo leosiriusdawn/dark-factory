@@ -1238,6 +1238,7 @@ class AgentStub:
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        pytest_record_dir: Path | None = None,
         canon_root: str = '',
         codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:

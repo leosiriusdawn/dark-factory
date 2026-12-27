@@ -19,6 +19,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from shared.agent_pytest_recording import with_agent_pytest_recording
 from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
@@ -198,6 +199,7 @@ async def invoke_agent(
     *,
     setting_sources: list[str] | None = None,
     claude_md_in_system_prompt: bool = False,
+    pytest_record_dir: Path | None = None,
     server_error_startup_grace_secs: float | None = None,
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner = run_cli_subprocess,
@@ -256,6 +258,10 @@ async def invoke_agent(
     login (``agents/codex_login.py``); the default ``ANY`` keeps them.
     *runner* spawns every backend's CLI; tests inject one in place of
     ``run_cli_subprocess``.
+    *pytest_record_dir*, when set, makes every pytest session the agent runs
+    record into that dir (``shared.agent_pytest_recording``), whatever the
+    backend: each spawn's final env goes through
+    ``with_agent_pytest_recording``.
     *canon_root*, when set, is the canonical build path a sandboxed session
     sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
     launch ignores it.
@@ -268,6 +274,8 @@ async def invoke_agent(
     appended once here, so no caller has to list them; see
     ``_deny_uncalled_builtins`` for the claude-only '*' passthrough.
     """
+    if pytest_record_dir is not None:
+        runner = _recording_runner(runner, pytest_record_dir)
     disallowed_tools = _deny_uncalled_builtins(disallowed_tools, backend)
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
@@ -358,6 +366,13 @@ async def invoke_agent(
         )
     else:
         raise ValueError(f'Unknown backend: {backend!r}')
+
+
+def _recording_runner(runner: CliRunner, record_dir: Path) -> CliRunner:
+    async def run(cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any) -> SubprocessResult:
+        return await runner(cmd, cwd, with_agent_pytest_recording(env, record_dir), **kwargs)
+
+    return run
 
 
 def _sandbox_wrap(
