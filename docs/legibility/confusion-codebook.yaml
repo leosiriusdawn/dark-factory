@@ -7541,6 +7541,13 @@ entries:
     manifested_phase: unknown
     note: The Read tool's 256KB cap blocked a whole-file read of a 1.5MB review file. The digest does not show the reader as an architect, so the phase is unknown.
     evidence_quote: File content (1.5MB) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 43a2bb82-3f0e-47eb-a91b-6da94abac8ef
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A Read call on a 3.1MB task output file was rejected by the Read tool's 256KB cap, matching the cap-blocks-whole-file-reads mechanism. The digest does not establish the phase or whether the target was a source module.
+    evidence_quote: File content (3.1MB) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file.
 - id: entry-cand-20260722-12
   title: Reconciliation write_journal double-logs each mutation as an uninformative generic entry plus a specific one
   severity: medium
@@ -27590,6 +27597,13 @@ entries:
     manifested_phase: recon
     note: The agent waited on a background task's output by running a foreground Bash sleep chained with cat and ps polling, instead of using a blocking wait primitive. The harness blocked the call and pointed to Monitor or run_in_background.
     evidence_quote: 'Blocked: sleep 60 followed by: cat /tmp/claude-1000/-home-leo-src-dark-factory/*/tasks/bmzre9o90.output ps -o pid,etime,cmd -u leo grep "grep -l -m1" grep -v ps head -3. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 2bd8b507-6528-49a8-87bb-87291adf2595
+    origin_phase: verify
+    manifested_phase: verify
+    note: The agent waited on a background verification run by repeatedly polling log tails in foreground Bash, including a pgrep-based wait that failed with an invalid PID, instead of using a blocking wait primitive.
+    evidence_quote: 'Bash({"command": "timeout 1500 tail --pid=$(pgrep -f ''[u]ntil grep -q .pyright rc='' | head -1) -f /dev/null; echo waited rc=$?; tail -3 /tmp/t5041/run2.log; tail -3 /tmp/t5041/run_fm.log; tail -4 /tmp/t504...'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -31949,6 +31963,13 @@ entries:
     manifested_phase: unknown
     note: The guard-trip detector counted a line of source code (a docstring mentioning DarkFactoryPathScopeViolation, with a file line-number prefix) as a guard trip. It was not an actual refusal.
     evidence_quote: '(record 352) [darkfactorypathscopeviolation] 3781:          created; the caller receives the ``DarkFactoryPathScopeViolation``'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 2a3038ed-6809-4d20-b4d3-13fb2aa7d079
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The guard-trip detector counted a source-file docstring that names an error code as a live guard trip. The title names ''blocked:'' as the trigger token, and this digest uses a different token, but the mechanism is the same: source text is counted as a guard trip.'
+    evidence_quote: "- (record 317) [done_gate_missing_files] 465\t    Raised when fused-memory returns ``error == 'done_gate_missing_files'``."
   filed_tickets:
   - ticket: tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ
     project_root: /home/leo/src/dark-factory
@@ -33066,6 +33087,41 @@ entries:
     manifested_phase: unknown
     note: The not_found signal fired on the phrase 'does not exist' inside a recon record's prose describing a producer step, not on a failed lookup or command. The digest's own not_found entry is quoted documentation text, which is the mechanism this entry names.
     evidence_quote: '- (record 40) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies \"does not exist today\": the strand_converted event, the metadata stamp naming pinning records, the conversion playbook row, and the missing escalation-watcher-auto playbook row for category workflow_exit_contract (...'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 2a3038ed-6809-4d20-b4d3-13fb2aa7d079
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The not_found signal fired on ''No such file or directory'' text that appears in a code comment, not on a failed command. The title''s mechanism is the same: not_found fires on quoted documentation or prose.'
+    evidence_quote: '- (record 954) [no such file or directory] # produces bare forms like "[Errno 2] No such file or directory"'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 47b7d583-cfbd-484b-9b12-2f1c302bfc94
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on source-code and docstring text that was read or quoted, not on a failed command. The digest shows three not_found hits, all quoted prose such as 'raises TaskNotFoundError when it does not exist', so the detector is matching text rather than an actual failed command. The phase cannot be determined from the digest.
+    evidence_quote: "(record 47) [does not exist] 529\t-    carrier row and raises TaskNotFoundError when it does not exist."
+  - date: '2026-12-26'
+    project: dark_factory
+    session: b309439d-147d-41d3-b4b3-606a149d68c1
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Both not_found signals are quoted prose or code comments (a docstring-style sentence and a code comment), not failed commands, so the digest's not_found count of 2 is a false positive.
+    evidence_quote: '- (record 72) [does not exist] -    carrier row and raises TaskNotFoundError when it does not exist.'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: 122af5c4-2900-4655-9a5c-e5d35d333b66
+    origin_phase: unknown
+    manifested_phase: recon
+    note: The not_found signal fired on the phrase 'does not exist' inside a recon record's prose, which quotes a producer step's verification text. No failed command or missing-file lookup appears, so the signal is triggered by quoted prose rather than an actual failure.
+    evidence_quote: (record 45) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies \"does not exist today\"
+  - date: '2026-12-26'
+    project: dark_factory
+    session: cb4a3908-e6c8-48c6-8436-3b34ea1cc95d
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'The not_found signal fired on text inside a retrieved mem0 record that says a capability does not exist, not on a failed command. This is the same mechanism the entry names: the signal counts quoted prose as a real not-found event.'
+    evidence_quote: (record 48) [does not exist] ...asked to \"register a flake signature in the ledger\" must know this capability does not exist yet.
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -33154,6 +33210,13 @@ entries:
     manifested_phase: implement
     note: The path-scope guard refusal packs its recovery options into one prose line (resubmit to suggested_project, or follow a hint that says when to correct metadata.files versus when routing_override_reason applies), leaving the refused agent to choose the remedy. The digest truncates the reply, so origin phase is not supported by the evidence.
     evidence_quote: 'A task whose metadata.files belong to another project is refused with DarkFactoryPathScopeViolation: resubmit it to the reply''s suggested_project, or follow the reply''s hint, which says when to correct metadata.files instead and when the audited TOP-LEVEL routing_override_reason applies.'
+  - date: '2026-12-26'
+    project: dark_factory
+    session: afb3a943-b42f-45e4-8e77-d739c40464df
+    origin_phase: unknown
+    manifested_phase: merge
+    note: The path-scope guard's refusal text packs several conditional remedies into one prose sentence, so the refused agent must choose its own recovery path.
+    evidence_quote: The DarkFactoryPathScopeViolation reply tells the agent to resubmit to suggested_project, or to follow a hint that says when to correct metadata.files instead and when the audited top-level routing_override_reason applies.
   filed_tickets:
   - ticket: tkt_0RYBD5H2VGV5J95NDSX2236PQK
     project_root: /home/leo/src/dark-factory
@@ -53061,6 +53124,19 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: I re-recorded the premise corrections, but an earlier wording of the chain-fallback correction stayed alongside the revised one and I have no tool to remove it. It says fallbacks are decoded by `read_merge_observation`, which is no longer the plan.
+- id: cand-20261226-1
+  title: Task-to-branch ref mapping double-prefixes slash-named tasks, so merge resolves no ref and falls back to worktree HEAD
+  cause: Ref construction prepends 'task/' to a name that already carries the namespace (e.g. 'docs/x' becomes 'task/docs/x'), so the ref does not exist. merge_to_main then falls back to the worktree HEAD and writes the merge subject for 'task/task/docs/x'. The intake already_merged fast path and snapshot_tip also miss, so the wrong ref is used silently.
+  area: merge lane / branch naming
+  first_seen: '2026-12-26'
+  disposition: pending
+  sightings:
+  - date: '2026-12-26'
+    project: dark_factory
+    session: afb3a943-b42f-45e4-8e77-d739c40464df
+    origin_phase: merge
+    manifested_phase: merge
+    evidence_quote: s outside the task/ namespace (e.g. 'docs/x' becomes 'task/docs/x'), a ref that does not exist. merge_to_main then resolves nothing, falls back to the worktree HEAD, and writes the merge subject for 'task/task/docs/x'. The intake already_merged fast path and snapshot_tip also miss, so the wron
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
