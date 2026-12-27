@@ -4828,6 +4828,10 @@ class TaskWorkflow:
         * A rev-parse or probe FAILURE does NOT clear — an error is a
           non-verdict, so the durable obligation is preserved for a later
           dispatch rather than silently discarded on a transient fault.
+        * A lock conflict at the plan-scope reconcile
+          (:meth:`_reconcile_adopted_plan_scope`, task 3263) requeues and does
+          NOT clear — it too is a non-verdict, and the next dispatch acquires
+          the full lock set.
 
         Clear-on-consume is idempotent and loop-safe: if the resumed merge
         re-blocks and the steward resolves again, ``_requeue`` re-stamps a fresh
@@ -4921,6 +4925,8 @@ class TaskWorkflow:
             await self._clear_merge_retry_pending()
             return None
         self.plan = plan
+        if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
+            return requeued
         logger.info(
             'Task %s: merge_retry_pending HEAD match (%s) — resuming straight to '
             'merge phase, skipping plan/execute/verify/review (plan.files=%s)',
@@ -4941,7 +4947,12 @@ class TaskWorkflow:
         merge phase (a red verify's recorded failure is repaired first,
         ``merge_rejoin.py::merge_entry``), or, without its work or plan, runs
         the full pipeline (returns None); the ``task_rejoined_merge`` event
-        names which (plans/one-merge-request-per-task-prd.md D18).
+        names which (plans/one-merge-request-per-task-prd.md D18). Before
+        that event, a lock conflict at the plan-scope reconcile
+        (:meth:`_reconcile_adopted_plan_scope`, task 3263) requeues as
+        ``RequeueCause.MODULE_LOCK_CONFLICT`` and emits no merge-entry step;
+        the stamp is already consumed, so the next dispatch runs the full
+        pipeline.
         """
         record = self._merge_rejoin_record()
         if record is None or record.stamp is None:
@@ -4968,11 +4979,13 @@ class TaskWorkflow:
                 'running the full pipeline', self.task_id, record.stamp.request_id, cause.value,
             )
             return None
+        self.plan = plan
+        if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
+            return requeued
         entry = merge_entry(record.stamp)
         emit_task_rejoined_merge(
             self.event_store, task_id=self.task_id, stamp=record.stamp, step=entry.step,
         )
-        self.plan = plan
         return await self._merge_and_finalise(
             branch_name,
             repair_first=(
@@ -6030,7 +6043,9 @@ class TaskWorkflow:
         """Shared blast-radius-expansion + ``self.modules``/``_module_configs``
         sync — the scope-reconciliation choke point (task 2505) used by every
         path that (re)establishes plan.files against the scheduler's file-lock
-        set: the plan boundary (:meth:`_reconcile_plan_scope`) and
+        set: the plan boundary (:meth:`_reconcile_plan_scope`, which the
+        merge-resume fast paths ``_resume_merge_retry_if_pending()`` and
+        ``_resume_rejoin_if_stamped()`` also cross, task 3263) and
         ``_set_task_scope()`` (which ``_try_narrow_plan`` calls).
 
         Derives the module set from *plan_files*; if it already matches
@@ -6072,7 +6087,7 @@ class TaskWorkflow:
         return expansion
 
     async def _reconcile_plan_scope(self, plan_files: list[str]) -> BlastRadiusResult:
-        """The plan boundary's scope reconcile, for ``_plan()``, ``_revalidate_on_branch_growth()`` (task 5732), ``_apply_revalidation_skip()``, ``_run_single_session()`` and the adopted initial plan (``_reconcile_adopted_plan_scope()``, task 15529).
+        """The plan boundary's scope reconcile, for ``_plan()``, ``_revalidate_on_branch_growth()`` (task 5732), ``_apply_revalidation_skip()``, ``_run_single_session()``, and, through ``_reconcile_adopted_plan_scope()``, the adopted initial plan (task 15529) and the merge-resume fast paths (task 3263).
 
         The first two reach it through :meth:`_settle_architect_plan`. The
         growth revalidation is the one caller that runs mid-EXECUTE, where a
@@ -6483,7 +6498,10 @@ class TaskWorkflow:
         revalidation, task 5732), ``_apply_revalidation_skip()``'s
         skip-path reconcile (task 6119), ``_run_single_session()``'s
         scope refinement, ``_reconcile_adopted_plan_scope()``'s adopted
-        initial plan (task 15529), the escalation-resume scope-grant path, and
+        initial plan (task 15529) and merge-resume fast paths
+        (``_resume_merge_retry_if_pending()`` and
+        ``_resume_rejoin_if_stamped()``, task 3263), the escalation-resume
+        scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
         just the delta) — the missing locks are re-derived from it here so
@@ -7795,7 +7813,7 @@ class TaskWorkflow:
         return True
 
     async def _reconcile_adopted_plan_scope(self) -> WorkflowOutcome | None:
-        """The adopted plan's scope reconcile, like every plan boundary's; REQUEUED on a lock conflict, else None (task 15529)."""
+        """The adopted plan's scope reconcile, like every plan boundary's, for the adopted initial plan (task 15529) and the two merge-resume fast paths (task 3263); REQUEUED on a lock conflict, else None."""
         plan_files = list(self.plan.get('files', []))
         if not plan_files:
             return None
@@ -20136,7 +20154,10 @@ class TaskWorkflow:
         ``_set_task_scope``) keeps ``plan.files`` and ``metadata.files`` in
         lockstep on the paths routed through it (listed on
         ``_reconcile_scope_locks``; the merge-gate narrowing pass
-        ``_try_narrow_plan`` joined them in task 3580). This surfaces a genuine
+        ``_try_narrow_plan`` joined them in task 3580, and the merge-resume
+        fast paths ``workflow.py::TaskWorkflow._resume_merge_retry_if_pending``
+        and ``workflow.py::TaskWorkflow._resume_rejoin_if_stamped`` in task
+        3263, so every route to MERGE crosses one reconcile). This surfaces a genuine
         divergence loudly (the project's loud-over-silent-degradation norm)
         rather than letting scope drift ship silently into a merge.
 

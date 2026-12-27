@@ -101,6 +101,10 @@ __all__ = [
 # (test_every_tracked_extension_is_allowlisted) once plans/evidence/
 # scheduler-scoring-2026-08-06/*.csv landed on dark-factory main (e1c51efa8d).
 # Drift guard: shared/tests/test_locking.py::TestFileExtensionsDriftGuard
+# Changing this set reclassifies already-persisted metadata.files; each task's
+# own workflow re-derives it from plan.files before the MERGE-entry tripwire
+# (orchestrator/src/orchestrator/workflow.py::TaskWorkflow._reconcile_plan_scope,
+# task 3263), so an allowlist change needs no migration sweep.
 # ---------------------------------------------------------------------------
 
 FILE_EXTENSIONS: frozenset[str] = frozenset(

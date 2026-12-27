@@ -32,6 +32,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeOutcome
+from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import WorkflowOutcome
 
 MERGE_SHA = 'c' * 40
@@ -81,6 +82,7 @@ class RejoinWorkflowRig:
             task_id=self.task_id, branch_on_main=False, steward_factory=self.steward_factory,
         )
         wf = self.f.wf
+        wf.modules = derive_modules(self.task_files, wf.config.lock_depth, task_id=wf.task_id)
         wf.worktree = None
         if self.real_git_ops is None:
             wf.git_ops.create_worktree = AsyncMock(return_value=SimpleNamespace(

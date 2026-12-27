@@ -21,12 +21,14 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _allowlist_widening import WIDENED_ENTRY, widen_allowlist
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeScheduler
+from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeScheduler, agent_side_artifacts
 from _workflow_run import WorkflowRun
 from escalation.classify import SCOPE_DIVERGENCE_SUGGESTED_ACTION
 from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
+from shared.locking import strip_directory_locks
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
@@ -322,3 +324,55 @@ class TestAnAdoptedRecoveredPlanReconcilesItsScope:
         assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert run.stub.implementer_scopes == []
         assert 'pending' in run.scheduler.statuses[_RUN_TASK_ID]
+
+
+_WIDENED_PLAN_FILES = [*PLAN['files'], WIDENED_ENTRY]
+
+
+class _WidenedPlanStub(_ScopeRecordingStub):
+    """The architect plans the shared PLAN plus an entry only a widened allowlist classifies as a file, which the implementer creates."""
+
+    async def _architect(self, cwd: Path) -> AgentResult:
+        result = await super()._architect(cwd)
+        artifacts = agent_side_artifacts(cwd)
+        artifacts.write_plan({**artifacts.read_plan(), 'files': list(_WIDENED_PLAN_FILES)})
+        return result
+
+    async def _implementer(self, cwd: Path) -> AgentResult:
+        widened = cwd / WIDENED_ENTRY
+        widened.parent.mkdir(parents=True, exist_ok=True)
+        widened.write_text('widened\n')
+        return await super()._implementer(cwd)
+
+
+@pytest.mark.asyncio
+async def test_a_record_an_allowlist_widening_made_stale_heals_at_the_plan_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Task 3263: the record and the held locks omit an entry the old allowlist classified as a directory."""
+    stale = strip_directory_locks(_WIDENED_PLAN_FILES)
+    stub = _WidenedPlanStub()
+    assignment = TaskAssignment(
+        task_id=_RUN_TASK_ID,
+        task={
+            'id': _RUN_TASK_ID, 'title': 'X', 'description': 'Y', 'status': 'pending',
+            'metadata': {'files': stale}, 'dependencies': [],
+        },
+        modules=stale,
+    )
+    run = WorkflowRun(
+        tmp_path, monkeypatch, stub, FakeBriefing(), assignment,
+        briefing=ReviewBriefing.DIFF_ONLY, router_enabled=False,
+    )
+    stub.workflow = run.workflow
+    depth = run.workflow.config.lock_depth
+    assert derive_modules(stale, depth, task_id=_RUN_TASK_ID) == stale, 'root-level files are their own lock keys'
+    widen_allowlist(monkeypatch)
+    plan_modules = derive_modules(_WIDENED_PLAN_FILES, depth, task_id=_RUN_TASK_ID)
+
+    outcome = await run.run()
+
+    assert outcome == WorkflowOutcome.DONE
+    assert run.scheduler.blast_radius_calls == [(stale, plan_modules, _WIDENED_PLAN_FILES)]
+    first_locks, _files = stub.implementer_scopes[0]
+    assert first_locks == sorted(plan_modules)
