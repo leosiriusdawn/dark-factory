@@ -256,7 +256,7 @@ from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
 from orchestrator.merge_lane.known_red_brief import compose_brief
 from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
-from orchestrator.merge_lane.landed_disposition import LandedDisposition
+from orchestrator.merge_lane.landed_disposition import LandedDisposition, format_landed_counts
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
@@ -15198,21 +15198,8 @@ class Harness:
         )
         now = time.time()
         logger.info(
-            '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
-            'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d '
-            'skipped_parked=%d parked_ages=%s',
-            report.counts.get('pruned_not_landed', 0),
-            report.counts.get('marked_done', 0),
-            report.counts.get('already_done_pruned', 0),
-            report.counts.get('skipped', 0),
-            report.counts.get('stale_conflict', 0),
-            # .get(..., 0) like its siblings: a report dict from an older or
-            # foreign reconciler must not abort startup over a telemetry field.
-            report.counts.get('pruned_stale_evidence', 0),
-            report.counts.get('delivered_checks_withheld', 0),
-            report.counts.get('errors', 0),
-            report.counts.get('skipped_parked', 0),
+            '_reconcile_landed_outbox: %s parked_ages=%s',
+            format_landed_counts(report.counts),
             parked_row_ages(report.parked, now=now),
         )
         sync_parked_rows_l1(
@@ -15255,12 +15242,10 @@ class Harness:
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
         callers must stay in lockstep or the guard would apply on the startup
-        sweep but not the hot dispatch consult. Note the asymmetry with
-        ``'stale_conflict'`` above: a ``'delivered_checks_withheld'``
-        disposition maps to ``False`` (DO dispatch). The done-write was
-        refused precisely because the declared capability is not on main, so
-        dispatching is the recovery — gating would wedge the task forever and
-        turn a would-be misattribution into a permanent strand.
+        sweep but not the hot dispatch consult. Whether a disposition such as
+        ``'delivered_checks_withheld'`` gates dispatch, and why, is stated on
+        its member of
+        :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`.
         """
         if self._merge_worker is None or self._merge_worker._landed_outbox is None:
             return False
