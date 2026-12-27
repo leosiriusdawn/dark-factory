@@ -15570,7 +15570,7 @@ class TaskWorkflow:
         # tagged ``integration_skew`` (not the steward — porting a landed
         # diff requires human/architect judgement, not a retry) so the
         # implicated sha + overlap files carried in *result.reason* by
-        # ``_render_skew_surfaces`` are never buried in a generic task-fault
+        # ``render_skew_surfaces`` are never buried in a generic task-fault
         # escalation.  Checked AFTER the MAIN_HEALTH_RED short-circuit
         # (mutually exclusive: MAIN_RED is stamped only when
         # preexisting=True, INTEGRATION_SKEW only when preexisting=False)

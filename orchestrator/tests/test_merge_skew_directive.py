@@ -11,7 +11,6 @@ from orchestrator.merge_lane.disposition import (
 )
 from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 
-
 # ---------------------------------------------------------------------------
 # Step-3/4 [I4 surfacing content] — render_skew_surfaces pure helper
 # ---------------------------------------------------------------------------

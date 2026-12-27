@@ -60,6 +60,7 @@ from orchestrator.merge_lane.main_health_probe import (
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory, StaleCandidate
 from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.root_control import FileCheck, red_test_modules
+from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 from orchestrator.merge_lane.stale_candidate import overtaken_candidate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.unblock_types import BlockClass
@@ -386,41 +387,6 @@ def spawn_merge_verify_dry_run(
         )
 
 
-def _render_skew_surfaces(
-    disposition: MergeFailureDisposition,
-    evidence: SkewEvidence | None,
-) -> tuple[str, dict[str, str] | None]:
-    """Render the I4 reason_suffix + failure_diagnostic surfaces for a
-    merge-skew attribution verdict (task 2383 β, M2 of
-    plans/merge-skew-attribution-prd.md).
-
-    Pure, no I/O.  Only ``INTEGRATION_SKEW`` with non-``None`` *evidence*
-    yields a non-empty ``reason_suffix`` — appended to the task-fault reason
-    so the debugger's dry-run context reads "port landed commit <sha>
-    touching <files> — do not hunt your own diff" — and a
-    ``failure_diagnostic`` ``dict[str, str]`` surfaced verbatim via
-    ``merge_status`` (I4).  Every other ``(disposition, evidence)``
-    combination — ``MAIN_RED`` / ``BRANCH_BUG`` / ``INDETERMINATE``, or
-    ``evidence=None`` — returns ``('', None)``.
-    """
-    if disposition is not MergeFailureDisposition.INTEGRATION_SKEW or evidence is None:
-        return '', None
-    commits = ', '.join(evidence.implicated_commits)
-    files = ', '.join(evidence.overlap_files)
-    tests = ', '.join(evidence.failing_tests)
-    reason_suffix = (
-        f'integration_skew: port landed commit(s) {commits} touching '
-        f'{files} — do not hunt your own diff'
-    )
-    failure_diagnostic = {
-        'disposition': disposition.value,
-        'implicated_commits': commits,
-        'overlap_files': files,
-        'failing_tests': tests,
-    }
-    return reason_suffix, failure_diagnostic
-
-
 _SkewAttribution = tuple[
     MergeFailureDisposition, dict[str, str] | None, str, SkewEvidence | None,
 ]
@@ -442,7 +408,7 @@ async def _classify_disposition_for_outcome(
     Thin async wrapper: calls ``classify_merge_failure_disposition`` (with
     ``preexisting=False`` — I1: this is only ever reached on the non-
     preexisting bucket) and threads the result through
-    ``_render_skew_surfaces``.
+    ``render_skew_surfaces``.
 
     *real_main_head_sha* (task 2869, I6): the CURRENT real published main HEAD,
     forwarded into the classifier's orphan/ancestor filter so an orphaned
@@ -459,7 +425,7 @@ async def _classify_disposition_for_outcome(
     (``ClassificationResult.observed_evidence``), NOT its adjudicated
     ``evidence``: it is the one the step-18 ``merge_attempt`` emit needs, because
     that emit now persists evidence on the ADJUDICATED-INDETERMINATE path too.
-    ``_render_skew_surfaces`` keeps receiving the ADJUDICATED bundle, so only
+    ``render_skew_surfaces`` keeps receiving the ADJUDICATED bundle, so only
     INTEGRATION_SKEW ever renders the "port the landed commit" directive — that
     contract is untouched.
     """
@@ -478,7 +444,7 @@ async def _classify_disposition_for_outcome(
         # Read the two evidence slots BY NAME (ClassificationResult): the
         # ADJUDICATED bundle goes to the renderer (only INTEGRATION_SKEW gets a
         # directive), the OBSERVED/gathered one out to the caller (task 3178).
-        reason_suffix, failure_diagnostic = _render_skew_surfaces(
+        reason_suffix, failure_diagnostic = render_skew_surfaces(
             result.disposition, result.evidence,
         )
         return (
