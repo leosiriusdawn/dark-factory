@@ -24,6 +24,7 @@ from itertools import islice
 from shared.declared_checks import declared_checks
 from shared.task_fields import dependency_ids
 from shared.task_metadata import parse_metadata
+from shared.task_statuses import TaskStatus
 
 from orchestrator.deploy_state import awaits_scheduled_restart
 from orchestrator.task_status import TERMINAL_STATUSES
@@ -340,7 +341,7 @@ def _is_unfinished(
     dep_status = status_map.get(dep_id, 'unknown')
     if dep_status in TERMINAL_STATUSES:
         return False
-    if dep_status != 'merge-deferred' or dependent_train_id is None or tasks_by_id is None:
+    if dep_status != TaskStatus.MERGE_DEFERRED or dependent_train_id is None or tasks_by_id is None:
         return True
     dep_task = tasks_by_id.get(dep_id)
     return dep_task is None or _train_id(dep_task) != dependent_train_id
@@ -470,7 +471,7 @@ def _external_verdict(
             )
             return DepsVerdict.unknown(DepKind.EXTERNAL)
         ext_status = external_status_cache.get(ext_dep)
-        if ext_status == 'done':
+        if ext_status == TaskStatus.DONE:
             continue
         logger.debug(
             'Task %s blocked: external dep %r has status %r, '

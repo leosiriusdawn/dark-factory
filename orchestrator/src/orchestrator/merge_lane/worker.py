@@ -48,6 +48,7 @@ from shared.asyncio_tasks import CancelRounds, cancel_all_within_rounds
 from shared.branch_names import QueuedBranch, queued_branch_ref_candidates
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.merge_evidence import Evidence
+from shared.task_statuses import TaskStatus
 
 from orchestrator.branch_stack import UnstackOutcome
 from orchestrator.delivered_checks import gate_mark_done_on_delivered_checks
@@ -3673,7 +3674,7 @@ async def _do_train_merge(
     incomplete = [
         (mid, statuses.get(mid, '<missing>'))
         for mid in req.member_task_ids
-        if statuses.get(mid) != 'merge-deferred'
+        if statuses.get(mid) != TaskStatus.MERGE_DEFERRED
     ]
     if incomplete:
         # Emit train_member_deferred for each incomplete member (retryable, NOT a derail).

@@ -79,7 +79,7 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.task_deferral import parse_record, planning_commit_releases
 from shared.task_metadata import DoneProvenance, parse_metadata
 from shared.task_metadata_wire import coerce_task_metadata
-from shared.task_statuses import TERMINAL, owner_liveness
+from shared.task_statuses import TERMINAL, TaskStatus, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
 from orchestrator.failing_test_owner import (
@@ -2067,7 +2067,7 @@ def _owner_from_submission(outcome: SubmitOutcome) -> _SubmittedOwner | _FailedF
             )
         case SubmittedTask(task_id=task_id, status=status):
             return _SubmittedOwner(
-                task_id, needs_commit_planning=status == 'deferred', combined=True,
+                task_id, needs_commit_planning=status == TaskStatus.DEFERRED, combined=True,
             )
         case SubmittedTicket(ticket_id=ticket_id):
             return _FailedFiling(
@@ -2833,7 +2833,7 @@ def _finished_task(owner: OwnerRead, test_id: str) -> dict | None:
             test_id,
         )
         return None
-    if owner.status != 'done':
+    if owner.status != TaskStatus.DONE:
         logger.debug(
             'flake_ledger: owner %s of test_id=%s is %r, not done — the cycle stays open',
             owner.owner_task_id,
