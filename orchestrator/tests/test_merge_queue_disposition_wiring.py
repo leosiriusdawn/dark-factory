@@ -38,6 +38,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.disposition import (
     MergeFailureDisposition,
     SkewEvidence,
+    WeakEvidenceReason,
 )
 from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
 from orchestrator.merge_lane.main_health_probe import (
@@ -903,7 +904,10 @@ class TestEmitMergeAttemptSkewEvidence:
                 implicated_commits=('a' * 40,),
                 failing_tests=('src/x.py::test_bar',),
                 overlap_files=('src/x.py',),
-                weak_reasons=frozenset(),
+                weak_reasons=frozenset({
+                    WeakEvidenceReason.GUARD_CLASS_FAILURE,
+                    WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN,
+                }),
             ),
         )
         assert data['disposition'] == 'integration_skew'
@@ -911,6 +915,22 @@ class TestEmitMergeAttemptSkewEvidence:
         assert data['failing_tests'] == ['src/x.py::test_bar']
         assert data['implicated_commits'] == ['a' * 40]
         assert data['overlap_files'] == ['src/x.py']
+        assert data['weak_evidence_reasons'] == [
+            'citation_not_confirmed_on_main', 'guard_class_failure',
+        ]
+
+    def test_strong_bundle_records_no_weak_reasons(self, tmp_path: Path):
+        data = self._emit_and_read(
+            tmp_path,
+            disposition=MergeFailureDisposition.INTEGRATION_SKEW,
+            skew_evidence=SkewEvidence(
+                implicated_commits=('a' * 40,),
+                failing_tests=('src/x.py::test_bar',),
+                overlap_files=('src/x.py',),
+                weak_reasons=frozenset(),
+            ),
+        )
+        assert data['weak_evidence_reasons'] == []
 
     def test_evidence_keys_written_on_adjudicated_indeterminate_row(
         self, tmp_path: Path,
