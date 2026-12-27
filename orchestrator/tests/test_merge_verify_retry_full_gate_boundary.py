@@ -3,10 +3,13 @@
 Boundary row 14 of the S7 PRD's boundary-test sketch: a real lane over a
 seeded repo sends a verify to a remote host that answers attempt 0 with an
 infra-transient red and every later attempt green. The retry re-runs the
-full gate with attempt 0's environment, it is charged to the
-``max_enospc`` budget, its ``merge_verify`` rows carry no retry-scope
-keys, and no client can ask for a failed-only retry through the
-``merge_request`` tool.
+full gate, it is charged to the ``max_enospc`` budget, its
+``merge_verify`` rows carry no retry-scope keys, and no client can ask for
+a failed-only retry through the ``merge_request`` tool.
+
+The retry's ``verify_env`` matching attempt 0's is a characterisation, not
+a guard: the deleted narrowing only ever rewrote a local verify's env, so
+this remote scene could not have observed it.
 """
 from __future__ import annotations
 
@@ -82,6 +85,7 @@ async def _merge_on_flaky_host(tmp_path: Path) -> tuple[MergeOutcome, _InfraRedO
 
 
 async def test_an_infra_transient_red_gets_one_full_retry_with_attempt_0s_env(tmp_path: Path) -> None:
+    """The env equality characterises the remote seam; the discriminating checks are the row keys."""
     outcome, host, rows = await _merge_on_flaky_host(tmp_path)
 
     assert outcome.status == 'done', outcome
@@ -100,7 +104,8 @@ async def test_the_retry_is_charged_to_the_max_enospc_budget(
 
     outcome, host, rows = await _merge_on_flaky_host(tmp_path)
 
-    assert outcome.status != 'done', outcome
+    assert outcome.status == 'blocked', outcome
+    assert 'classified infra-transient' in outcome.reason
     assert len(host.specs) == 1
     assert [row['data']['attempt'] for row in rows] == [0]
 
