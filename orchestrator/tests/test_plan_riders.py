@@ -124,15 +124,17 @@ class TestRiderVerdict:
         }
 
     def test_it_is_frozen(self) -> None:
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            accepted(R1, 's1').note = 'edited'  # type: ignore[misc]
+        verdict = accepted(R1, 's1')
+        for field in dataclasses.fields(verdict):
+            with pytest.raises(dataclasses.FrozenInstanceError):
+                setattr(verdict, field.name, None)
 
     @pytest.mark.parametrize(
         ('changes', 'field', 'named'),
         [
             ({'verdict': 'accept', 'step_ids': []}, 'step_ids', '()'),
             ({'verdict': 'accept', 'step_ids': ['s1'], 'reason': 'too_large'}, 'reason', 'too_large'),
-            ({'verdict': 'accept', 'step_ids': ['s1'], 'authority': 'harness'}, 'authority', 'harness'),
+            ({'verdict': 'accept', 'step_ids': ['s1'], 'reason': '', 'authority': 'harness'}, 'authority', 'harness'),
             ({'verdict': 'accept', 'step_ids': ['s1', '  ']}, 'step_ids', '  '),
             ({'verdict': 'accept', 'step_ids': ['s1'], 'added_files': ['']}, 'added_files', "''"),
             ({'reason': 'out_of_scope'}, 'reason', 'out_of_scope'),
