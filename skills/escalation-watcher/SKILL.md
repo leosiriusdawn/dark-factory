@@ -1631,7 +1631,7 @@ just its conclusion (see "Reading a triage-ack annotation" above). A conclusion-
 returning human, or the next rotation, to re-derive the disposition from scratch instead of
 re-checking a named, machine-checkable predicate.
 
-## Merge-failure disposition vocabulary (skew ⇒ port, don't debug)
+## Merge-failure disposition vocabulary (integration_skew: two evidence tiers)
 
 Merge-gate verify failures now carry a **disposition** — a classification of whose
 fault the failure is, orthogonal to the failure's `category` (`plans/merge-skew-attribution-prd.md`,
@@ -1640,29 +1640,43 @@ task β, `orchestrator/src/orchestrator/merge_lane/disposition.py`). It is a **c
 | Disposition | Meaning |
 |---|---|
 | `main_red` | The failure already reproduces on main tip (preexisting-main-break probe fired) — reported through the existing "fix main:" dedup path, not new. |
-| `integration_skew` | The branch's own pre-merge verify was green, but a commit landed on main since the branch's merge-base that touches the files the failing test(s) depend on. The branch is *semantically stale* against that landing — nothing is wrong with the branch's own diff. |
+| `integration_skew` | The branch's own pre-merge verify was green, but a commit landed on main since the branch's merge-base touches a file the failure names. The attribution is by **file overlap**, not causal proof: the landing may have broken the branch, or the overlap may be coincidental. Its evidence tier says how much to trust it. |
 | `branch_bug` | No landed commit is implicated — the failure is the branch's own bug. |
 | `indeterminate` | The classifier couldn't reach a verdict (evidence inconclusive, or an internal error — fail-open). Treat exactly like today's undifferentiated failure. |
 
 **Where it surfaces:** `integration_skew` **does** get its own escalation
 category: the workflow layer files the block with `category='integration_skew'`
-and `suggested_action='port_landed_change'` (workflow.py, INTEGRATION_SKEW
-disposition branch). The task's block reason also carries an appended suffix of
-the form `integration_skew: port landed commit(s) <sha[, sha...]>
-touching <files> — do not hunt your own diff`, and the same disposition +
-implicated commits + overlap files are available verbatim in `merge_status`'s
-`failure_diagnostic` field. Look for that category/suffix/field before you (or a
-spawned `/unblock` session) start reading the branch's own diff for a bug that
-isn't there.
+(workflow.py, INTEGRATION_SKEW disposition branch). Every surface carries the
+evidence tier. The exact wording and the action mapping live in
+`orchestrator/src/orchestrator/merge_lane/skew_directive.py::render_skew_surfaces`
+and `::skew_suggested_action`; the four weak-evidence conditions live in
+`orchestrator/src/orchestrator/merge_lane/disposition.py::SkewEvidence`.
+
+- **Block reason suffix.** A strong bundle's suffix opens `integration_skew:`; a
+  weak one's opens `integration_skew (weak evidence: <reasons>):`, naming each
+  condition that holds.
+- **`merge_status.failure_diagnostic`.** The disposition, implicated commits,
+  overlap files and failing tests, plus `evidence_strength` (`strong`/`weak`) and
+  `weak_evidence_reasons` (comma-joined; empty when strong).
+- **Escalation `suggested_action`.** `port_landed_change` for strong evidence,
+  `verify_skew_causality` for weak.
+- **runs.db `merge_attempt` row.** `weak_evidence_reasons` as a sorted list; an
+  empty list means the bundle met every strong-tier condition.
 
 **Triage rule — the load-bearing part:**
 
-- **`integration_skew` ⇒ PORT the named landed commit(s) into the branch.** The fix
-  is an agent edit that brings the branch's content in line with what already
-  landed on main — cherry-pick, reapply, or hand-port the relevant hunks of the
-  named sha(s) into the files the diagnostic lists. Do **not** debug the branch's
-  own diff; the branch's logic was fine when it was cut, and re-running verify or
-  hunting for a regression in the branch's own change is wasted effort.
+- **Strong `integration_skew` ⇒ porting the cited commit(s) is the likely fix, but
+  confirm a causal path first.** Trace how the landing reaches the failing check
+  before cherry-picking, reapplying or hand-porting its hunks into the files the
+  diagnostic lists.
+- **Weak `integration_skew` ⇒ check the branch's own diff first.** Look for a new
+  standalone test the branch added against a baseline manifest, the branch's own
+  key in a shared registry or census file, or another file the branch added that
+  the failing check flags. Port the cited commit(s) only if a causal path from
+  them to the failing check exists.
+- **Neither tier forbids examining the branch's own diff** (Leo's ruling,
+  2026-07-29): in reify 5566 the investigator disbelieved the cited landings but
+  still kept the old directive's "don't look at your own diff" frame.
 - **Skew is NOT a flake, and must not be auto-filed into flake stats.** It reads
   superficially like a transient failure (retry-after-rebase would make it pass),
   but it has a deterministic, name-able cause. Any flake-tracking/auto-file path
@@ -2165,9 +2179,9 @@ If the low-risk auto-unblock gate applies — see [Low-risk auto-unblock gate (B
 Merge conflicts, verification failures, build breaks. The task agent is stopped and waiting.
 
 Before investigating, check the block reason / `merge_status.failure_diagnostic` for a
-`disposition` — see [Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-skew--port-dont-debug)
-above. If it reads `integration_skew`, the fix is porting the named landed commit(s), not
-debugging the branch's own diff, and it must not be counted as a flake.
+`disposition` — see [Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-integration_skew-two-evidence-tiers)
+above. If it reads `integration_skew`, follow its evidence tier (strong: port after confirming
+a causal path; weak: check the branch's own diff first), and never count it as a flake.
 
 **Spawn an interactive `/unblock` session** so the human can investigate and resolve it: invoke `/spawn` with `prompt="/unblock <task_id> (esc <escalation_id>, task_failure, <severity>: <summary>)"`, `terminal_title="unblock:<project>#<task_id> <short-slug>"` (e.g. `unblock:df#2085 routing-mechanism`; abbreviate the project token per the emergent convention), `cwd=<project_root>`, `skip_permissions=true`. Leave the escalation pending — the `/unblock` skill resolves it when the human finishes. Track the spawned session so you can report its status if asked. The trailing `(esc ...)` context is additive only (see the additive-context convention note above).
 
@@ -2187,9 +2201,9 @@ Three flavours:
 
 As with `task_failure`, check for a `disposition` in the block reason / `failure_diagnostic`
 before assuming this is a raw conflict to resolve mechanically — see
-[Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-skew--port-dont-debug)
-above. `integration_skew` still needs a port of the named landed commit(s), not just conflict
-resolution, and is never a flake.
+[Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-integration_skew-two-evidence-tiers)
+above. A strong `integration_skew` may still need a port of the cited commit(s) beyond conflict
+resolution, a weak one needs the branch's own diff checked first, and neither is a flake.
 
 **Never auto-resolve** — `manual_intervention` is authoritative. The human has to inspect `project_root`:
 - For `wip_conflict`: recovery branch named in the detail preserves the user's WIP; they may need to cherry-pick or reapply before resolving.
