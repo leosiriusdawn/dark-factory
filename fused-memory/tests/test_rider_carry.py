@@ -19,9 +19,11 @@ from shared.rider_ledger import (
     OfferedRider,
     RiderApplied,
     RiderApplyResult,
+    RiderDecline,
     RiderMode,
     RiderOutcome,
     RiderSkip,
+    RiderVerdictKind,
 )
 from shared.task_metadata import parse_metadata
 from shared.task_metadata_wire import coerce_task_metadata
@@ -30,6 +32,14 @@ from fused_memory.middleware.rider_carry import RiderModeNotDelivered
 from fused_memory.server.tools import create_mcp_server
 
 HOST = 4242
+
+
+def _accept(rider_id: int, rank: int = 1) -> OfferedRider:
+    return OfferedRider(rider_id=rider_id, rank=rank, verdict=RiderVerdictKind.ACCEPT)
+
+
+def _decline(rider_id: int, rank: int = 1, reason: RiderDecline = RiderDecline.DIFFERENT_INTENT) -> OfferedRider:
+    return OfferedRider(rider_id=rider_id, rank=rank, verdict=RiderVerdictKind.DECLINE, reason=reason)
 
 
 @pytest.fixture(autouse=True)
@@ -128,15 +138,48 @@ async def test_a_malformed_ledger_is_skipped_and_left_alone(tmp_path: Path) -> N
         assert await world.row(r1) == before
 
 
+def _without_ledger(row: dict[str, Any]) -> dict[str, Any]:
+    """*row* without its ``rider_ledger`` and the write time every write moves."""
+    metadata = coerce_task_metadata(row.get('metadata')) or {}
+    kept = {key: value for key, value in metadata.items() if key != 'rider_ledger'}
+    return {**{key: value for key, value in row.items() if key != 'updatedAt'}, 'metadata': kept}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', [RiderMode.SHADOW, RiderMode.OFFER])
-async def test_an_undelivered_mode_is_refused_and_writes_nothing(tmp_path: Path, mode: RiderMode) -> None:
+async def test_a_shadow_verdict_counts_the_offer_and_nothing_else(tmp_path: Path) -> None:
+    async with sweep_world(tmp_path) as world:
+        host = await world.seed('Host', parent=9, files=('pr/host.py',), priority='high')
+        r1, r2 = await _seed_riders(world, {'rider_ledger': {'declines': 3}}, {})
+        before = {task_id: await world.row(task_id) for task_id in (host, r1, r2)}
+
+        result = await world.interceptor.apply_rider_verdicts(
+            world.root, host_id=host, mode=RiderMode.SHADOW,
+            offers=[_accept(r1), _decline(r2, 2), _decline(999999, 3, RiderDecline.NO_VERDICT)],
+        )
+
+        assert result == RiderApplyResult(host_id=host, outcomes=(
+            RiderOutcome(rider_id=r1, applied=RiderApplied.SHADOW),
+            RiderOutcome(rider_id=r2, applied=RiderApplied.SHADOW),
+            RiderOutcome(rider_id=999999, applied=RiderApplied.SKIPPED, reason=RiderSkip.NOT_FOUND),
+        ))
+        assert await world.row(host) == before[host]
+        for rider, declines in ((r1, 3), (r2, 0)):
+            after = await world.row(rider)
+            assert _without_ledger(after) == _without_ledger(before[rider])
+            ledger = (await _metadata(world, rider))['rider_ledger']
+            assert (ledger['offers'], ledger['declines'], ledger['last_host']) == (1, declines, host)
+            assert datetime.fromisoformat(ledger['last_offered_at']).utcoffset() is not None
+            assert 'last_decline_reason' not in ledger
+
+
+@pytest.mark.asyncio
+async def test_an_undelivered_mode_is_refused_and_writes_nothing(tmp_path: Path) -> None:
     async with sweep_world(tmp_path) as world:
         (r1,) = await _seed_riders(world, {})
         before = await world.row_hash()
 
         with pytest.raises(RiderModeNotDelivered, match='8439'):
-            await _apply(world, [OfferedRider(rider_id=r1, rank=1)], mode=mode)
+            await _apply(world, [OfferedRider(rider_id=r1, rank=1)], mode=RiderMode.OFFER)
 
         assert await world.row_hash() == before
 
