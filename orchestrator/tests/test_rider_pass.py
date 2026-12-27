@@ -44,18 +44,22 @@ from orchestrator.event_store import EventType
 from orchestrator.mcp import plan_tools
 from orchestrator.plan_riders import (
     RIDER_OFFERS_KEY,
+    RIDER_PLAN_KEYS,
     RIDERS_KEY,
     AcceptRefusal,
     RiderAuthority,
     RiderVerdict,
+    opened_pass,
     rider_verdicts,
 )
+from orchestrator.riders import RiderOffer
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
 GROWTH = GrowthFiring(branch_commits=25, reviewed_at_commits=0, threshold=20)
 SHADOW = RidersConfig(enabled=True, mode=RiderMode.SHADOW, shadow_sample=1.0)
+RIDER_SESSION = {'session_id': 'rider-pass-session', 'role': 'architect'}
 
 
 def _done(answer: dict[str, Any]) -> None:
@@ -83,7 +87,7 @@ def accept_r1_decline_r2(artifacts: TaskArtifacts) -> AgentResult:
 def _cancelled_run(artifacts: TaskArtifacts) -> AgentResult:
     """The architect's run cancelled after accepting R1, leaving the session sidecar ``_invoke`` keeps on a cancel."""
     _accept(artifacts, R1)
-    artifacts.write_agent_session('rider-pass-session', 'architect', HELD_AT)
+    artifacts.write_agent_session(RIDER_SESSION['session_id'], RIDER_SESSION['role'], HELD_AT)
     raise asyncio.CancelledError
 
 
@@ -518,6 +522,85 @@ class TestThePassEnds:
             await f.wf._plan()
 
         assert f.artifacts.read_agent_session() is None
+
+
+def _dead_pass_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> RiderPlanScene:
+    """A host re-dispatched with an earlier process's plan and session; riders are off, so no new pass runs."""
+    return make_scene(
+        tmp_path, monkeypatch, riders=RidersConfig(enabled=False), lock_depth=PACKAGE_DEPTH,
+        revalidation_skip_enabled=True, resume_session_id=RIDER_SESSION,
+    )
+
+
+def _open_pass_accepting_r1(f: RiderPlanScene) -> None:
+    """Open a pass over the staged plan and accept R1, which brings file C and one step; then the process dies."""
+    offers = [
+        RiderOffer(
+            rider_id=rider_id, rank=rank, keys=frozenset(f.wf.modules), files=files, relation='none', declines=0,
+            title=f'Follow-up {rider_id}', description='', items=(),
+        )
+        for rank, (rider_id, files) in enumerate([(R1, (A, C)), (R2, (A, B))], start=1)
+    ]
+    f.artifacts.write_plan(opened_pass(f.plan(), offers, host_keys=f.wf.modules, host_item_count=0))
+    _accept(f.artifacts, R1)
+    assert f.plan()['files'] == [A, B, C]
+
+
+def _assert_rolled_back(plan: dict[str, Any]) -> None:
+    assert [step['id'] for step in plan['steps']] == ['step-1', 'step-2']
+    assert plan['files'] == [A, B]
+    assert not set(RIDER_PLAN_KEYS) & set(plan)
+
+
+@pytest.mark.asyncio
+class TestAPassItsProcessDiedIn:
+    """No handler ran, so the next dispatch finds the offers still open and rolls the pass back before it reads the plan."""
+
+    async def test_a_confirmed_plan_is_the_hosts_own_again(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _dead_pass_scene(tmp_path, monkeypatch)
+        f.stage_stamped_plan()
+        _open_pass_accepting_r1(f)
+        _done(plan_tools._confirm_plan(f.artifacts))
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.invoke.await_count == 0
+        _assert_rolled_back(f.plan())
+
+    async def test_an_unconfirmed_plan_is_completed_without_its_riders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _dead_pass_scene(tmp_path, monkeypatch)
+        f.stage_stamped_plan()
+        _open_pass_accepting_r1(f)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert f.invoke.await_count == 1
+        _assert_rolled_back(f.briefing.build_plan_completion_prompt.await_args.args[1])
+        assert f.wf._pending_resume_session_id is None
+
+    @pytest.mark.parametrize('open_pass', [True, False], ids=['open', 'control'])
+    async def test_a_recovered_plan_is_adopted_without_its_riders(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, open_pass: bool,
+    ) -> None:
+        f = _dead_pass_scene(tmp_path, monkeypatch)
+        pending = {'id': 'step-2', 'type': 'impl', 'description': 'd', 'status': 'pending', 'commit': None}
+        done = {**pending, 'id': 'step-1', 'status': 'done', 'commit': 'c0ffee1'}
+        f.stage_stamped_plan(steps=[done, pending])
+        if open_pass:
+            _open_pass_accepting_r1(f)
+            _done(plan_tools._confirm_plan(f.artifacts))
+        f.wf.initial_plan, f.wf.initial_plan_origin = f.plan(), 'recovered'
+
+        assert await f.wf._adopt_initial_plan()
+
+        assert f.wf.plan == f.plan()
+        _assert_rolled_back(f.plan())
+        assert f.plan()['steps'] == [done, pending]
+        assert f.wf._pending_resume_session_id == (None if open_pass else RIDER_SESSION['session_id'])
 
 
 @pytest.mark.asyncio

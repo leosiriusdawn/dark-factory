@@ -35,6 +35,7 @@ from orchestrator.plan_riders import (
     RiderSettlement,
     RiderVerdict,
     RiderVerdictRefused,
+    abandoned_pass,
     accept_offer,
     apply_outcomes,
     closed_pass,
@@ -346,6 +347,25 @@ class TestClosedPass:
 
         require_taggable(closed, R1)
         _assert_refused(AcceptRefusal.NOT_OFFERED, lambda plan: require_taggable(plan, R2), closed)
+
+
+class TestAbandonedPass:
+    def test_it_takes_back_what_the_offered_riders_brought_and_nothing_else(self) -> None:
+        carried_before = accepted(R3, 'r3', added=(D,))
+        host = plan(step('s1'), step('r3', rider=R3), files=(A, B, D), _riders=[carried_before.to_dict()])
+        began = opened_pass(host, [Offer(R1, (A, C)), Offer(R2, (B,))], host_keys=HOST_KEYS, host_item_count=1)
+        began['steps'] += [step('r1', rider=R1), step('r2', rider=R2)]
+        document = accept_offer(began, R1, ['r1'])
+        assert document['files'] == [A, B, D, C]
+        before = copy.deepcopy(document)
+
+        assert abandoned_pass(document) == host
+        assert document == before
+
+    def test_a_plan_with_no_open_pass_comes_back_equal(self) -> None:
+        closed = closed_pass(_r1_accepted())
+
+        assert abandoned_pass(closed) == closed
 
 
 class TestStepPlacement:

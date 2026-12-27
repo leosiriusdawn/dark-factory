@@ -215,8 +215,12 @@ def make_scene(
     lock_depth: int = LOCK_DEPTH,
     revalidation_skip_enabled: bool = False,
     dispatched_files: tuple[str, ...] = (A, B),
+    resume_session_id: dict[str, Any] | None = None,
 ) -> RiderPlanScene:
-    """A host dispatched holding *dispatched_files*' keys, whose architect plans files A and B; a PRD task when *prd_host*."""
+    """A host dispatched holding *dispatched_files*' keys, whose architect plans files A and B; a PRD task when *prd_host*.
+
+    *resume_session_id* is the session sidecar crash recovery hands the workflow.
+    """
     pool = pool_rows(priority, prd_host=prd_host)
     config = OrchestratorConfig(
         project_root=tmp_path / 'proj',
@@ -250,12 +254,14 @@ def make_scene(
     briefing = MagicMock()
     briefing.build_architect_prompt = AsyncMock(return_value='ARCHITECT PROMPT')
     briefing.build_revalidation_prompt = AsyncMock(return_value='REVALIDATION PROMPT')
+    briefing.build_plan_completion_prompt = AsyncMock(return_value='COMPLETION PROMPT')
     briefing.build_rider_offer_prompt = AsyncMock(return_value='RIDER OFFER PROMPT')
 
     events = EventStore(tmp_path / 'events.db', 'run-1')
     wf = TaskWorkflow(
         assignment=assignment, config=config, git_ops=git_ops, scheduler=scheduler,
         briefing=briefing, mcp=MagicMock(), escalation_queue=escalation_queue, event_store=events, run_id='run-1',
+        resume_session_id=resume_session_id,
     )
     worktree = tmp_path / 'wt'
     worktree.mkdir(parents=True)
