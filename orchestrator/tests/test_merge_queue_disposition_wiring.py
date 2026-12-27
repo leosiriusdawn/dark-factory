@@ -879,6 +879,7 @@ class TestEmitMergeAttemptSkewEvidence:
                 implicated_commits=('a' * 40,),
                 failing_tests=('src/x.py::test_bar',),
                 overlap_files=('src/x.py',),
+                weak_reasons=frozenset(),
             ),
         )
         assert data['disposition'] == 'integration_skew'
@@ -902,6 +903,7 @@ class TestEmitMergeAttemptSkewEvidence:
                 # The whole point: zero node-shaped ids DESPITE cited landings.
                 failing_tests=(),
                 overlap_files=('test_reify_audit_ptodo.sh',),
+                weak_reasons=frozenset(),
             ),
         )
         assert data['disposition'] == 'indeterminate'
@@ -928,6 +930,7 @@ class TestEmitMergeAttemptSkewEvidence:
             disposition=MergeFailureDisposition.INTEGRATION_SKEW,
             skew_evidence=SkewEvidence(
                 implicated_commits=shas, failing_tests=tests, overlap_files=files,
+                weak_reasons=frozenset(),
             ),
         )
         cap = _MAX_EVENT_EVIDENCE_ITEMS
@@ -1042,6 +1045,7 @@ class TestMergeOutcomeSkewEvidenceField:
     def test_accepts_a_bundle(self) -> None:
         evidence = SkewEvidence(
             implicated_commits=('a' * 40,), failing_tests=(), overlap_files=('g.sh',),
+            weak_reasons=frozenset(),
         )
         assert MergeOutcome('blocked', reason='x', skew_evidence=evidence).skew_evidence \
             is evidence

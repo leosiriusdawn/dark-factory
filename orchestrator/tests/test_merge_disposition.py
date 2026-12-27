@@ -33,7 +33,13 @@ from pathlib import Path
 import pytest
 
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
+from orchestrator.merge_lane.disposition import (
+    EvidenceStrength,
+    MergeFailureDisposition,
+    SkewEvidence,
+    WeakEvidenceReason,
+    classify_merge_failure_disposition,
+)
 from orchestrator.merge_lane.skew_directive import render_skew_surfaces
 from orchestrator.verify import VerifyResult
 
@@ -127,6 +133,7 @@ class TestSkewEvidenceFrozenDataclass:
             implicated_commits=('abc123',),
             failing_tests=('test_foo',),
             overlap_files=('src/foo.py',),
+            weak_reasons=frozenset(),
         )
         assert evidence.implicated_commits == ('abc123',)
         assert evidence.failing_tests == ('test_foo',)
@@ -138,9 +145,27 @@ class TestSkewEvidenceFrozenDataclass:
             implicated_commits=('abc123',),
             failing_tests=('test_foo',),
             overlap_files=('src/foo.py',),
+            weak_reasons=frozenset(),
         )
         with pytest.raises(dataclasses.FrozenInstanceError):
             evidence.implicated_commits = ('def456',)  # type: ignore[misc]
+
+    @pytest.mark.parametrize(('weak_reasons', 'strength'), [
+        (frozenset(), EvidenceStrength.STRONG),
+        (frozenset({WeakEvidenceReason.GUARD_CLASS_FAILURE}), EvidenceStrength.WEAK),
+    ])
+    def test_strength_is_strong_only_without_weak_reasons(
+        self,
+        weak_reasons: frozenset[WeakEvidenceReason],
+        strength: EvidenceStrength,
+    ):
+        evidence = SkewEvidence(
+            implicated_commits=('abc123',),
+            failing_tests=('src/foo.py::test_foo',),
+            overlap_files=('src/foo.py',),
+            weak_reasons=weak_reasons,
+        )
+        assert evidence.strength is strength
 
 
 class TestMergeOutcomeDispositionField:
@@ -1712,3 +1737,154 @@ class TestShellGuardNameWithGenuineLandingIsIndeterminate:
         assert disposition == MergeFailureDisposition.BRANCH_BUG
         _assert_renders_no_directive(disposition, observed)
         assert observed is None
+
+
+# ---------------------------------------------------------------------------
+# task 5289 — every gathered bundle is assessed for weak-evidence conditions
+# ---------------------------------------------------------------------------
+
+_REGISTRY_FILE = 'fused-memory/scripts/check_bare_magicmock_config.py'
+
+# Modelled on esc-4926-5: a node-shaped id whose assertion names a per-path
+# registry file and an unrelated key path inside it.
+_REGISTRY_FAILURE = VerifyResult(
+    passed=False,
+    test_output=(
+        'FAILED fused-memory/tests/test_bare_magicmock_config.py::test_registry_current'
+        f" - AssertionError: {_REGISTRY_FILE}: lower "
+        "_WALL_CLOCK_DEADLINE_DEBT['orchestrator/tests/test_merge_queue.py'] "
+        'from 317 to 309'
+    ),
+    lint_output='',
+    type_output='',
+    summary='1 failed',
+    cause_hint='',
+    category='test_failure',
+)
+
+
+class TestSkewEvidenceWeakReasons:
+    """The classifier assesses every gathered bundle (promoted and degraded)
+    for the conditions that make a file-overlap citation weak evidence. The
+    disposition decision itself is untouched by the assessment."""
+
+    @staticmethod
+    def _classify(
+        tmp_path: Path,
+        verify_result: VerifyResult,
+        landing_files: dict[str, str],
+        *,
+        confirm_on_main: bool = True,
+        real_main_head: str | None = None,
+    ) -> tuple[MergeFailureDisposition, SkewEvidence | None, str]:
+        """merge-base -> one landing touching *landing_files* -> a later
+        unrelated main tip. With *confirm_on_main* that tip is the real main
+        HEAD, so the landing is a confirmed ancestor; without it
+        *real_main_head* is passed through verbatim."""
+        repo = tmp_path / 'repo'
+        repo.mkdir()
+        _init_git_repo(repo)
+        for rel in landing_files:
+            merge_base = _commit_file(repo, rel, 'v1', f'init {rel}')
+        for rel, content in landing_files.items():
+            (repo / rel).write_text(content)
+            subprocess.run(['git', 'add', rel], cwd=repo, check=True, capture_output=True)
+        subprocess.run(
+            ['git', 'commit', '-q', '-m', 'landing on main'],
+            cwd=repo, check=True, capture_output=True,
+        )
+        landing = _head_sha(repo)
+        tip = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
+        head = tip if confirm_on_main else real_main_head
+
+        store = _make_event_store(tmp_path)
+        _emit_workflow_verify(store, '5289', passed=True, branch='task/5289')
+        disposition, observed = asyncio.run(classify_merge_failure_disposition(
+            verify_result=verify_result,
+            branch='task/5289',
+            merge_base_sha=merge_base,
+            main_sha=landing,
+            real_main_head_sha=head,
+            preexisting=False,
+            task_id='5289',
+            repo_root=repo,
+            event_store=store,
+        ))
+        return disposition, observed, landing
+
+    def test_confirmed_node_shaped_source_overlap_is_strong(self, tmp_path: Path):
+        disposition, observed, landing = self._classify(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert landing in observed.implicated_commits
+        assert observed.weak_reasons == frozenset()
+        assert observed.strength is EvidenceStrength.STRONG
+
+    @pytest.mark.parametrize('real_main_head', [None, 'f' * 40], ids=['absent', 'unknown-sha'])
+    def test_unconfirmed_citation_is_weak_but_still_skew(
+        self, tmp_path: Path, real_main_head: str | None,
+    ):
+        disposition, observed, _landing = self._classify(
+            tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
+            confirm_on_main=False, real_main_head=real_main_head,
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.weak_reasons == frozenset(
+            {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN},
+        )
+
+    def test_mixed_guard_output_is_weak_but_still_skew(self, tmp_path: Path):
+        mixed = dataclasses.replace(
+            _XPY_FAILURE, cause_hint='FAILED test_harness_kloc_cap.sh',
+        )
+        disposition, observed, _landing = self._classify(
+            tmp_path, mixed, {'src/x.py': 'v2', 'test_harness_kloc_cap.sh': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert WeakEvidenceReason.GUARD_CLASS_FAILURE in observed.weak_reasons
+
+    def test_registry_only_overlap_is_weak(self, tmp_path: Path):
+        disposition, observed, _landing = self._classify(
+            tmp_path, _REGISTRY_FAILURE, {_REGISTRY_FILE: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.overlap_files == (_REGISTRY_FILE,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
+
+    def test_registry_plus_named_source_overlap_is_not_registry_only(self, tmp_path: Path):
+        disposition, observed, _landing = self._classify(
+            tmp_path, _REGISTRY_FAILURE,
+            {_REGISTRY_FILE: 'v2', 'orchestrator/tests/test_merge_queue.py': 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert 'orchestrator/tests/test_merge_queue.py' in observed.overlap_files
+        assert WeakEvidenceReason.REGISTRY_ONLY_OVERLAP not in observed.weak_reasons
+
+    def test_degraded_guard_only_bundle_is_assessed_too(self, tmp_path: Path):
+        cause_hint, guard_filename, _reify_task = _LIVE_SHELL_GUARD_CAUSE_HINTS[0]
+        disposition, observed, _landing = self._classify(
+            tmp_path, _guard_failure(cause_hint), {guard_filename: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INDETERMINATE
+        assert observed is not None
+        assert {
+            WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+            WeakEvidenceReason.GUARD_CLASS_FAILURE,
+        } <= observed.weak_reasons
+
+    def test_xdist_group_suffix_is_stripped_from_failing_ids(self, tmp_path: Path):
+        grouped = dataclasses.replace(
+            _XPY_FAILURE,
+            test_output='FAILED src/x.py::test_bar@merge_lane_ratchet - AssertionError',
+        )
+        _disposition, observed, _landing = self._classify(
+            tmp_path, grouped, {'src/x.py': 'v2'},
+        )
+        assert observed is not None
+        assert observed.failing_tests == ('src/x.py::test_bar',)

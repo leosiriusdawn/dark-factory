@@ -27,6 +27,7 @@ class TestRenderSkewSurfaces:
             implicated_commits=('abc123deadbeef',),
             failing_tests=('tests/test_foo.py::test_bar',),
             overlap_files=('a/b.py',),
+            weak_reasons=frozenset(),
         )
         reason_suffix, failure_diagnostic = render_skew_surfaces(
             MergeFailureDisposition.INTEGRATION_SKEW, evidence,
@@ -60,6 +61,7 @@ class TestRenderSkewSurfaces:
             implicated_commits=('abc123',),
             failing_tests=('t',),
             overlap_files=('f.py',),
+            weak_reasons=frozenset(),
         )
         assert render_skew_surfaces(disposition, evidence) == ('', None)
 
