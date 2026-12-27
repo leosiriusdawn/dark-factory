@@ -671,7 +671,7 @@ For a worktree run, `seconds` sums the setup, call and teardown report
 durations pytest gave the recorder, not junit time.
 A file-run is green when no leg of that run failed or errored it. That green
 covers only the tests the run executed: tests the per-test verify cache
-replayed, and tests a failed-only retry or a narrow merge gate left out, are
+replayed, and tests a narrow merge gate left out, are
 absent from the run, not passed in it. Compare `test_file_run.executions`
 across runs to spot a partial one.
 
@@ -2977,7 +2977,7 @@ The cross-check divergence halt ("suspected red main",
 record with holder null: it is also kept, reads as `operator` after a restart,
 and lifts the same way. The lane's budgets sit in
 `data/orchestrator/guards/merge_lane/lane_state.json`: the per-task verify
-timeout, full-disk and narrowed-retry counters, the per-request landing
+timeout and full-disk counters, the per-request landing
 retries (lost CASes and gate re-verifies, docs-lane landings included), and
 the per-branch conflict bounces and chain generations. They keep today's
 clear points (a requeue still starts a request's landing retries afresh) and

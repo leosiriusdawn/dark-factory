@@ -975,8 +975,8 @@ shrinking, auto-resuming once a clean landing happens or disk recovers.
 branch (preferring a snapshot-tip comparison to avoid false negatives),
 performs the merge, and applies a drop-guard. `_run_post_merge_verify` then
 re-runs the verify suite against the new `main` tip through the same
-`VerifyRunnerPool`, bounded by retry budgets for timeouts, disk-full, and
-narrowed-scope retries. `merge_verify_breadth` defaults to `full` (every
+`VerifyRunnerPool`, bounded by retry budgets for timeouts and for disk-full
+or infra-transient reds, each retry running the full gate. `merge_verify_breadth` defaults to `full` (every
 registered module's full suite at merge); `scoped` (touched modules only) is
 the per-project opt-down, and task verify stays scoped by policy. The paired
 policy is stated in the `merge_verify_breadth` comment of
