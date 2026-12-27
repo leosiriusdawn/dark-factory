@@ -207,7 +207,7 @@ ENTRIES: Entries = (
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
     *_held('inflight_verify.py', 'InflightVerifyCounters', ('_dead_verify_aborts', '_verify_attempts'), VERIFY_COUNTS),
     *_held('inflight_verify.py', 'InflightVerifyRun', (
-        '_attempt0_shadow', '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_item_wt_dropped',
+        '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_item_wt_dropped',
         '_chain_items', '_chain_lane_released', '_dispatch_facts', '_final_result', '_is_warm_path', '_item', '_lane',
         '_lease', '_merge_commit', '_merge_wt', '_req', '_ru_owned_by_handler', '_slot', '_spec_warm', '_verdicts',
         '_verify_task', '_verify_wt', '_verify_wt_handed_on', '_warm_capture'), CALL),

@@ -415,18 +415,6 @@ class MergeVerifySpec:
                           project's own dark-factory-orchestrator.yaml — its single
                           home (INV-9), and the file to read before assuming what a
                           key here means.
-                          The failed-only retry env from
-                          orchestrator/src/orchestrator/merge_lane/retry_verify_env.py::_build_retry_verify_env
-                          has path-valued keys that cannot resolve remotely:
-                          its nextest filter files are UNTRACKED files in the
-                          dispatching host's merge_wt, which the git-pushed merge
-                          SHA does not carry. That env is therefore never shipped:
-                          merge_lane/post_merge_verify.py::run_post_merge_verify builds it
-                          only for a LOCAL dispatch (runner is None), so a REMOTE
-                          retry runs FULL and is charged to the legacy (full)
-                          retry budget, not the narrowed one. Pinned by
-                          orchestrator/tests/test_merge_queue_verify_retry.py::test_remote_dispatch_retry_runs_full_and_writes_nothing_on_the_dispatcher
-                          (and ..._is_charged_to_the_legacy_budget).
     cold_timeout_secs   : merge_verify_cold cascade timeout
     is_merge_verify     : always True for merge-path specs (default)
     merge_verify_workspace : force-workspace profile of the merge gate (fix a,

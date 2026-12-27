@@ -2995,7 +2995,7 @@ class TestAdoptedHeadLandsWithThePostVerifyWorktree:
 
         NOTE on the map: an adopted head's per-test ``warm_results`` map is
         legitimately EMPTY — its verify was torn down mid-flight, so
-        ``build_warm_shadow_results`` never ran and there is nothing truthful to
+        ``InflightVerifyRun._warm_shadow_results`` never ran and there is nothing truthful to
         thread.  That is the MAP-LESS population task 2886 deliberately kept
         samplable (it routes to the COARSE compare instead of being dropped),
         so what has to hold is that the scheduler is still CALLED, for the
