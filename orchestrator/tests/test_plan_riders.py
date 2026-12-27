@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from shared.followup_items import MAX_FOLLOWUP_ITEMS
-from shared.rider_ledger import RiderDecline, RiderVerdictKind
+from shared.rider_ledger import RiderApplied, RiderDecline, RiderMode, RiderOutcome, RiderSkip, RiderVerdictKind
 
 from orchestrator.plan_riders import (
     ARCHITECT_DECLINE_REASONS,
@@ -24,12 +24,19 @@ from orchestrator.plan_riders import (
     AcceptRefusal,
     InvalidRiderRecord,
     RiderAuthority,
+    RiderPassFault,
+    RiderSettlement,
     RiderVerdict,
     RiderVerdictRefused,
     accept_offer,
+    apply_outcomes,
     decline_offer,
+    invalid_pass,
+    only_rider_steps,
     opened_pass,
+    pass_mode,
     rider_verdicts,
+    settle_pass,
     with_step_placed,
 )
 
@@ -322,3 +329,247 @@ class TestStepPlacement:
         placed = with_step_placed([step('s1'), step('r1', rider=R1)], step('r2', rider=R2))
 
         assert [item['id'] for item in placed] == ['s1', 'r1', 'r2']
+
+
+_BEFORE_MARKERS = {
+    '_session_id': 'session-1', '_created_at': '2026-12-20T00:00:00+00:00', '_task_text_fp': 'tfp:1',
+    '_base_commit': 'base-1', '_finalized_at': '2026-12-20T00:00:00+00:00', '_confirmed_by': 'architect',
+    '_revalidated_at': '2026-12-21T00:00:00+00:00',
+}
+_PASS_MARKERS = {
+    **_BEFORE_MARKERS, '_finalized_at': '2026-12-22T00:00:00+00:00', '_revalidated_at': '2026-12-22T00:00:00+00:00',
+}
+
+
+def _began(*steps: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    """The confirmed host plan a pass starts from, offering R1 and R2."""
+    return opened(*(steps or (step('s1'), step('s2'))), **_BEFORE_MARKERS, **extra)
+
+
+def _ended(began: dict[str, Any], *rider_steps: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """*began* after a pass that added *rider_steps* and confirmed again."""
+    return {**copy.deepcopy(began), **_PASS_MARKERS, 'steps': [*began['steps'], *rider_steps], **changes}
+
+
+def _settle(began: dict[str, Any], ended: dict[str, Any], **changes: Any) -> RiderSettlement:
+    return settle_pass(began, ended, **{'invoked': True, 'holds_host_locks': lambda _files: True, **changes})
+
+
+def _step_ids(plan: dict[str, Any]) -> list[str]:
+    return [item['id'] for item in plan['steps']]
+
+
+class TestSettlePass:
+    def test_an_answered_pass_keeps_its_steps_files_and_verdicts(self) -> None:
+        began = _began()
+        ended = decline_offer(
+            accept_offer(_ended(began, step('r1', rider=R1)), R1, ['r1']), R2, 'too_large', 'five modules',
+        )
+
+        settled = _settle(began, ended)
+
+        assert settled.fault is None
+        assert settled.verdicts == (accepted(R1, 'r1', added=(C,)), declined(R2))
+        assert _step_ids(settled.plan) == ['s1', 's2', 'r1']
+        assert settled.plan['files'] == [A, B, C]
+        assert rider_verdicts(settled.plan) == settled.verdicts
+
+    def test_the_settled_plan_carries_the_lifecycle_it_began_with(self) -> None:
+        began = _began()
+
+        settled = _settle(began, _ended(began))
+
+        assert {key: settled.plan.get(key) for key in _BEFORE_MARKERS} == _BEFORE_MARKERS
+
+    def test_row_3_an_unanswered_offer_is_a_harness_no_verdict(self) -> None:
+        began = _began()
+
+        settled = _settle(began, _ended(began))
+
+        assert settled.verdicts == (declined(R1, 'no_verdict'), declined(R2, 'no_verdict'))
+
+    def test_the_verdicts_follow_the_offer_order(self) -> None:
+        began = _began()
+        ended = decline_offer(began, R2, 'too_large', 'five modules')
+
+        assert [verdict.rider_id for verdict in _settle(began, ended).verdicts] == [R1, R2]
+
+    def test_an_accept_whose_steps_are_gone_is_unanswered(self) -> None:
+        began = _began()
+        ended = accept_offer(_ended(began, step('r1', rider=R1)), R1, ['r1'])
+        ended['steps'] = [item for item in ended['steps'] if item['id'] != 'r1']
+
+        settled = _settle(began, ended)
+
+        assert settled.verdicts[0] == declined(R1, 'no_verdict')
+        assert settled.plan['files'] == [A, B]
+
+    def test_an_accept_names_every_step_tagged_for_its_rider(self) -> None:
+        began = _began()
+        ended = accept_offer(_ended(began, step('r1', rider=R1)), R1, ['r1'])
+        ended['steps'].append(step('r1b', rider=R1))
+
+        assert _settle(began, ended).verdicts[0].step_ids == ('r1', 'r1b')
+
+    def test_pending_steps_of_a_rider_that_was_not_accepted_go(self) -> None:
+        began = _began()
+        ended = decline_offer(_ended(began, step('r1', rider=R1), step('r2', rider=R2)), R1, 'too_large', 'five modules')
+
+        assert _step_ids(_settle(began, ended).plan) == ['s1', 's2']
+
+    def test_a_file_no_accepted_rider_brought_is_taken_back(self) -> None:
+        began = _began()
+
+        assert _settle(began, _ended(began, files=[A, B, D])).plan['files'] == [A, B]
+
+    def test_an_earlier_carried_rider_keeps_its_verdict_and_steps(self) -> None:
+        carried = accepted(R3, 'r3')
+        began = _began(step('s1'), step('r3', rider=R3), _riders=[carried.to_dict()])
+
+        settled = _settle(began, _ended(began))
+
+        assert rider_verdicts(settled.plan)[0] == carried
+        assert [verdict.rider_id for verdict in settled.verdicts] == [R1, R2]
+        assert _step_ids(settled.plan) == ['s1', 'r3']
+
+
+class TestPassFaults:
+    def _assert_fault(self, settled: RiderSettlement, began: dict[str, Any], fault: RiderPassFault) -> None:
+        assert settled.fault is fault
+        assert settled.verdicts == (declined(R1, 'pass_invalid'), declined(R2, 'pass_invalid'))
+        assert {key: value for key, value in settled.plan.items() if key != RIDERS_KEY} == began
+
+    def test_the_faults(self) -> None:
+        assert {fault.value for fault in RiderPassFault} == {
+            'invocation_error', 'modules_changed', 'host_plan_changed', 'plan_unconfirmed', 'apply_failed',
+        }
+
+    def test_a_failed_run(self) -> None:
+        began = _began()
+        ended = accept_offer(_ended(began, step('r1', rider=R1)), R1, ['r1'])
+
+        settled = _settle(began, ended, invoked=False, holds_host_locks=lambda _files: False)
+
+        self._assert_fault(settled, began, RiderPassFault.INVOCATION_ERROR)
+
+    def test_row_7_changed_lock_modules(self) -> None:
+        began = _began()
+        ended = _ended(began, step('x1'), files=[A])
+        asked: list[list[str]] = []
+
+        def holds(files: Any) -> bool:
+            asked.append(list(files))
+            return False
+
+        self._assert_fault(_settle(began, ended, holds_host_locks=holds), began, RiderPassFault.MODULES_CHANGED)
+        assert asked == [[A]]
+
+    @pytest.mark.parametrize(
+        'changes',
+        [
+            {'steps': [{**step('s1'), 'description': 'rewritten'}, step('s2')]},
+            {'steps': [step('s1')]},
+            {'steps': [step('s2'), step('s1')]},
+            {'steps': [step('s1'), step('s2'), step('s3')]},
+            {'prerequisites': [{'id': 'pre-1', 'description': 'new', 'status': 'pending'}]},
+            {'files': [A]},
+            {'steps': []},
+        ],
+        ids=['altered', 'removed', 'moved', 'untagged-added', 'prerequisite-added', 'file-dropped', 'recreated'],
+    )
+    def test_a_changed_host_plan(self, changes: dict[str, Any]) -> None:
+        began = _began()
+
+        self._assert_fault(_settle(began, _ended(began, **changes)), began, RiderPassFault.HOST_PLAN_CHANGED)
+
+    def test_an_unconfirmed_plan(self) -> None:
+        began = _began()
+        ended = _ended(began, step('r1', rider=R1))
+        del ended['_finalized_at']
+
+        self._assert_fault(_settle(began, ended), began, RiderPassFault.PLAN_UNCONFIRMED)
+
+    def test_a_fault_the_caller_found(self) -> None:
+        began = _began()
+
+        self._assert_fault(invalid_pass(began, RiderPassFault.APPLY_FAILED), began, RiderPassFault.APPLY_FAILED)
+
+
+class TestApplyOutcomes:
+    def _settled(self) -> RiderSettlement:
+        began = opened(
+            step('s1'), offers=(Offer(R1, (C, D)), Offer(R2, (B, C)), Offer(R3, (A,))), **_BEFORE_MARKERS,
+        )
+        ended = accept_offer(_ended(began, step('r1', rider=R1), step('r2', rider=R2)), R1, ['r1'])
+        ended = decline_offer(accept_offer(ended, R2, ['r2']), R3, 'too_large', 'five modules')
+        settled = _settle(began, ended)
+        assert settled.plan['files'] == [A, B, C, D]
+        return settled
+
+    def test_a_carried_rider_gains_its_merged_keys(self) -> None:
+        settled = self._settled()
+
+        applied = apply_outcomes(settled, {
+            R1: RiderOutcome(rider_id=R1, applied=RiderApplied.CARRIED, merged_keys=('k1',)),
+            R2: RiderOutcome(rider_id=R2, applied=RiderApplied.CARRIED, merged_keys=()),
+            R3: RiderOutcome(rider_id=R3, applied=RiderApplied.DECLINED),
+        })
+
+        assert applied.verdicts == (
+            dataclasses.replace(settled.verdicts[0], merged_keys=('k1',)), *settled.verdicts[1:],
+        )
+        assert _step_ids(applied.plan) == _step_ids(settled.plan)
+        assert applied.plan['files'] == settled.plan['files']
+
+    @pytest.mark.parametrize(
+        'outcome',
+        [
+            RiderOutcome(rider_id=R1, applied=RiderApplied.STALE_OFFER),
+            RiderOutcome(rider_id=R1, applied=RiderApplied.SKIPPED, reason=RiderSkip.NOT_FOUND),
+            None,
+        ],
+        ids=['stale', 'skipped', 'missing'],
+    )
+    def test_row_6_an_accept_the_store_did_not_carry_is_demoted(self, outcome: RiderOutcome | None) -> None:
+        carried = RiderOutcome(rider_id=R2, applied=RiderApplied.CARRIED)
+
+        applied = apply_outcomes(self._settled(), {R2: carried, **({R1: outcome} if outcome else {})})
+
+        assert applied.verdicts == (declined(R1, 'stale_offer'), accepted(R2, 'r2', added=(C,)), declined(R3))
+        assert _step_ids(applied.plan) == ['s1', 'r2']
+        assert applied.plan['files'] == [A, B, C]
+
+
+class TestPassMode:
+    @pytest.mark.parametrize('mode', [RiderMode.OBSERVE, RiderMode.OFFER])
+    def test_only_shadow_mode_samples(self, mode: RiderMode) -> None:
+        assert {pass_mode(mode, run_id=f'run-{i}', host_id=8500, sample=0.5) for i in range(20)} == {mode}
+
+    def test_the_bounds(self) -> None:
+        runs = [f'run-{i}' for i in range(50)]
+
+        assert {pass_mode(RiderMode.SHADOW, run_id=run, host_id=8500, sample=0.0) for run in runs} == {RiderMode.OBSERVE}
+        assert {pass_mode(RiderMode.SHADOW, run_id=run, host_id=8500, sample=1.0) for run in runs} == {RiderMode.SHADOW}
+
+    def test_the_draw_is_a_digest_of_the_run_and_the_host(self) -> None:
+        """Pinned draws: run-1 is 0.4308 for host 8500 and 0.9630 for 8501, whatever PYTHONHASHSEED is."""
+        def mode(host_id: int, sample: float) -> RiderMode:
+            return pass_mode(RiderMode.SHADOW, run_id='run-1', host_id=host_id, sample=sample)
+
+        assert [mode(8500, 0.4298), mode(8500, 0.4318)] == [RiderMode.OBSERVE, RiderMode.SHADOW]
+        assert [mode(8501, 0.9620), mode(8501, 0.9640)] == [RiderMode.OBSERVE, RiderMode.SHADOW]
+
+
+class TestOnlyRiderSteps:
+    @pytest.mark.parametrize(
+        ('pending', 'only'),
+        [
+            ([], False),
+            ([step('r1', rider=R1)], True),
+            ([step('r1', rider=R1), step('r2', rider=R2)], True),
+            ([step('s1'), step('r1', rider=R1)], False),
+        ],
+        ids=['none', 'one', 'two', 'a-host-step-too'],
+    )
+    def test_it_wants_a_non_empty_all_rider_list(self, pending: list[dict[str, Any]], only: bool) -> None:
+        assert only_rider_steps(pending) is only
