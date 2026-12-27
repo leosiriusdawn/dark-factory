@@ -6992,6 +6992,8 @@ class TaskWorkflow:
         ):
             return outcome
 
+        await self._offer_riders()
+
         logger.info(
             f'Task {self.task_id}: plan created with '
             f'{len(self.plan.get("prerequisites", []))} prerequisites, '
@@ -7058,8 +7060,6 @@ class TaskWorkflow:
             )
         # self.modules/_module_configs already updated by
         # _reconcile_plan_scope on success (unchanged if the module set is).
-        await self._offer_riders()
-
         await self._write_decisions_to_memory()
         return None
 
@@ -7070,7 +7070,8 @@ class TaskWorkflow:
         recorded on each rider's ledger first, then one ``rider_offered`` row is emitted per offer
         the ledger recorded, so runs.db and the ledgers agree. Total: every failure is one
         ``rider_offers_skipped`` row, and the plan outcome never changes. A host that may not
-        take riders reads no pool.
+        take riders reads no pool. Only ``_plan`` calls this, never ``_settle_architect_plan``:
+        an EXECUTE growth revalidation also runs that tail and would offer the same dispatch twice.
         """
         riders = self.config.riders
         if riders.enabled is not True:
