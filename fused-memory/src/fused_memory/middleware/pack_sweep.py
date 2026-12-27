@@ -21,6 +21,7 @@ from shared.declared_files import DECLARED_FILES_KEY, declared_files
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
 from shared.followup_items import FollowupBundleInvalid, FollowupItem, merge_items, task_items
+from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RIDER_OF_METADATA_KEY
 from shared.task_statuses import ACTIVE, TaskStatus
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, PackSweepConfig
@@ -96,8 +97,8 @@ _MEMBER_METADATA_KEYS: Final = (
     'branch_base_sha',
     'plan_authored_at',
     DEDUPE_SKIPPED_KEY,
-    'rider_of',
-    'rider_ledger',
+    RIDER_OF_METADATA_KEY,
+    RIDER_LEDGER_METADATA_KEY,
 )
 _MEMBER_FIELDS: Final = (
     'id', 'title', 'description', 'details', 'status', 'dependencies', 'priority', 'claimant_run_id',
@@ -195,7 +196,7 @@ def _pending_since(metadata: Mapping[str, Any]) -> datetime | None:
 
 def _rider_ledger(metadata: Mapping[str, Any]) -> tuple[int, str | None]:
     """Decision 13's read contract: ``int(declines)``, 0 when absent, and the last decline's reason."""
-    ledger = metadata.get('rider_ledger')
+    ledger = metadata.get(RIDER_LEDGER_METADATA_KEY)
     if not isinstance(ledger, Mapping):
         return 0, None
     try:
@@ -256,7 +257,7 @@ def _held_task(
         has_branch=_non_blank(metadata.get('branch_base_sha')),
         has_plan=_non_blank(metadata.get('plan_authored_at')),
         dedupe_skipped=DEDUPE_SKIPPED_KEY in metadata,
-        rider_of=_task_id(metadata.get('rider_of')),
+        rider_of=_task_id(metadata.get(RIDER_OF_METADATA_KEY)),
         rider_declines=declines,
         rider_last_decline_reason=decline_reason,
     )

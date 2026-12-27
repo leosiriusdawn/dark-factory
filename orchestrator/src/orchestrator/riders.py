@@ -36,6 +36,7 @@ from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInv
 from shared.mcp_envelope import parse_tool_result, tool_write_failure
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
+    RIDER_OF_METADATA_KEY,
     RiderApplied,
     RiderApplyResult,
     read_rider_ledger,
@@ -72,7 +73,6 @@ _HOST_TIERS: Final = frozenset({PriorityTier.CRITICAL.value, PriorityTier.HIGH.v
 _RELATION_RANK: Final[Mapping[RiderRelation, int]] = {'sibling': 0, 'child': 1, 'none': 2}
 #: An absent, naive or unparseable ``pending_since`` sorts as oldest, as fused-memory's packer reads it.
 _OLDEST: Final = datetime.min.replace(tzinfo=UTC)
-_RIDER_OF_KEY: Final = 'rider_of'
 _PRD_PATH_KEY: Final = 'prd_path'
 _PENDING_SINCE_KEY: Final = 'pending_since'
 _SPAWNED_FROM_KEY: Final = 'spawned_from'
@@ -263,7 +263,7 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
     metadata = coerce_task_metadata(task.get('metadata'))
     if not metadata:
         return None
-    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(_RIDER_OF_KEY) is not None:
+    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(RIDER_OF_METADATA_KEY) is not None:
         return None
     if str(task.get('id')) in depended_on or not _held_now(task, metadata):
         return None

@@ -7104,7 +7104,10 @@ class TaskWorkflow:
                     'project_root': str(self.config.project_root),
                     'host_id': host_id,
                     'offers': [
-                        OfferedRider(rider_id=offer.rider_id, rank=offer.rank).model_dump() for offer in offers
+                        OfferedRider(rider_id=offer.rider_id, rank=offer.rank).model_dump(
+                            mode='json', exclude_none=True,
+                        )
+                        for offer in offers
                     ],
                     'mode': riders.mode.value,
                 },

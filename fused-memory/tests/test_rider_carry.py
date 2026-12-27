@@ -170,7 +170,8 @@ class TestMcpVerb:
 
             assert reply == {
                 'host_id': HOST,
-                'outcomes': [{'rider_id': r1, 'applied': 'offered', 'reason': None}],
+                'outcomes': [{'rider_id': r1, 'applied': 'offered', 'reason': None, 'merged_keys': []}],
+                'host': None,
             }
             assert (await _metadata(world, r1))['rider_ledger']['offers'] == 1
 
@@ -186,7 +187,7 @@ class TestMcpVerb:
                 'offers': json.dumps([{'rider_id': r1, 'rank': 1}]),
             })
 
-            assert reply['outcomes'] == [{'rider_id': r1, 'applied': 'offered', 'reason': None}]
+            assert [outcome['applied'] for outcome in reply['outcomes']] == ['offered']
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

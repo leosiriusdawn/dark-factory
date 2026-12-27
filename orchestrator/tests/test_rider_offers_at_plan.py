@@ -158,13 +158,13 @@ class TestOffersAtThePlanBoundary:
         assert f.skipped() == []
 
     async def test_a_reply_outside_the_outcome_model_is_a_write_failure(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-        def carried(arguments: dict[str, Any]) -> dict[str, Any]:
+        def promoted(arguments: dict[str, Any]) -> dict[str, Any]:
             return {
                 'host_id': arguments['host_id'],
-                'outcomes': [{'rider_id': R1, 'applied': 'carried', 'reason': None}],
+                'outcomes': [{'rider_id': R1, 'applied': 'promoted', 'reason': None}],
             }
 
-        f = make_scene(tmp_path, monkeypatch, reply=carried)
+        f = make_scene(tmp_path, monkeypatch, reply=promoted)
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 

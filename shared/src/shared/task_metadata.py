@@ -65,7 +65,7 @@ from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
-from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RiderLedger
+from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RIDER_OF_METADATA_KEY, RiderLedger
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
@@ -1343,6 +1343,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'related_memory_ids',
         'related_tasks',
         'review_suggestions_not_filed',
+        RIDER_OF_METADATA_KEY,
         'source',
         'source_finding_id',
         'spawn_context',
