@@ -3169,6 +3169,7 @@
     "orchestrator/tests/test_known_red_red_path.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_known_red_release_lane.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_known_red_store.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_landed_disposition.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_landed_outbox.py": {"patch_targets": [], "private_reads": 7},
     "orchestrator/tests/test_landed_question.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_landed_sha_searches.py": {"patch_targets": [], "private_reads": 0},
