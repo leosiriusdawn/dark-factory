@@ -9,8 +9,9 @@ catches, and why `timeout_method` and `--max-worker-restart=0` are deliberately
 left alone — is `shared/pyproject.toml`'s `timeout` block and is not restated
 here.
 
-**Superseded by the task 5581 addendum: the value is now 420.** The 540 derived
-below is history; see "Re-derivation addendum (task 5581, 2026-10-09)" at the end.
+**Superseded by the task 15546 addendum: the value is now 1860.** The 540 derived
+below is history, and so is the 420 of "Re-derivation addendum (task 5581,
+2026-10-09)"; see "Task 15546 addendum (2026-12-27)" at the end.
 
 ## What this replaces
 
@@ -257,7 +258,7 @@ this repo's existing convention for exactly this reason.
 
 ## THE RESULT: 540 seconds. The measurement RAISES the value; it does not validate it.
 
-**Superseded by the task 5581 addendum: the value is now 420.**
+**Superseded by the task 15546 addendum: the value is now 1860.**
 
 300 was too small. It is only 4.9x the worst unmarked wall clock this sweep
 measured, against the 8x the repo's own worker-death evidence demands, and a
@@ -1919,3 +1920,204 @@ legs, so the next re-size may register one retirement per leg in
 Hypothesis, not a measurement: the laptop worst becomes about
 307.709 x (21.96 / 38.69) = 174.7 s. Wall time under four-leg load need not
 scale with CPU.
+
+## Task 15546 addendum (2026-12-27): ini_default re-anchored at 1860
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:ini_default:420-2` asked for 1860 s.
+Its row: 227.837 s, passed, dashboard
+`tests.test_payload_budget_sweep::test_request_is_within_its_budget[/api/v2/dashboard/tasks]@payload_fleet`,
+task 14871 attempt-1, local, dashboard leg, 2026-12-23T10:45Z, tree
+`head_fallback` (ff0f62e156). The test is the module's first, so it pays the
+module-scoped payload-fleet build (`open_fleet_client()`). The slot's earlier
+filing, `-1`, was filed 2026-11-26 and pruned 2026-12-26 untouched. Every
+addendum since task 9396 records `ini_default` in breach and untouched. Until
+now the recorded worst was 45.48 s (task 5581 addendum).
+
+### The rows
+
+The task's architect read main's archive on 2026-12-27 at 01:46-01:49Z (main
+ff0f62e156), replaying `timeout_headroom_selfcheck.measure`'s read path and
+listing the `ini_default` population: 10847 junit runs, 3443 rows at
+>= 45.48 s, 127 unresolved. The worst unmarked rows:
+
+| seconds | test | runner |
+|---|---|---|
+| 227.837 | dashboard `test_payload_budget_sweep`, the filing's row | local |
+| 176.996 | orchestrator `test_merge_evidence_readout.TestRulePlanFigures` (shadow_14533, 2026-12-18) | local |
+| 141.807 | orchestrator `test_merge_evidence_readout.TestCulpritsAndClearedLater` | local |
+| 128.603 | dashboard `test_payload_budget_sweep` | local |
+| 127.929 | `test_reopen_sticks_e2e` | local |
+| 127.897 | dashboard `test_payload_budget_sweep` | local |
+| 115.755 | tests/scripts `test_hook_pyright_packages_drift` | laptop |
+| 108.137 | escalation `test_category_census` (85 of its 129 rows exceed 52.5 s) | laptop |
+
+- About 100 unmarked (leg, module or class) groups have rows above the 52.5 s
+  that 420 admits, across orchestrator, fused-memory, escalation, scripts,
+  tests/scripts, tests/repo_guards and dashboard.
+- One timed-out member row, fused-memory `test_billing_exhaustion_e2e` at
+  300.019 s (verify-trial), carries no duration. It is listed, not judged.
+
+Rows the archive no longer holds. Earlier dry runs recorded in this file saw
+worse rows of the same population:
+
+- 253.96 s, client-feed `test_cli_criteria_results`, task 11543, local (task
+  12918 addendum, run 2026-12-06T02:21Z, no remote rows then).
+- 248.789 s, client-feed `test_cli_criteria_results`, task 11825 (task 13082
+  and 13236 addenda, 2026-12-07 and 2026-12-08).
+- 247.334 s, dashboard `test_payload_budget_sweep`, local (task 14174
+  addendum, 2026-12-16).
+
+Anchored on, they would need 2040 (253.96 and 248.789) or 1980 (247.334). The
+ruling is to stay at 1860: each of these rows predates a change to the code
+that sets its cost.
+
+- The client-feed rows come from the verifies of tasks 11543 and 11825, which
+  merged 2026-11-26 and 2026-11-27. Task 11079 then changed
+  `client-feed/tests/test_cli_criteria_results.py` itself (merged 2026-12-05:
+  its nested pytest got a private basetemp).
+- The payload sweep's cost is the module-scoped payload-fleet build. Its code
+  is in `dashboard/tests/_payload_fleet.py` and `dashboard/tests/conftest.py`,
+  not the test module, so the test module's last change (2026-12-03, task 8398)
+  dates nothing. The 247.334 s row was read on 2026-12-16. After that, tasks
+  9802 and 9852 changed `_payload_fleet.py`, and task 9816 gave `conftest.py`
+  the app-scoped CacheRegistry, all merged 2026-12-22. The filing's 227.837 s
+  row ran on task 14871's tip (`deaa728ddf`, per its attempt-1 dispatch
+  record), which holds all three. Task 15515 (merged 2026-12-26) has since
+  changed `_payload_fleet.py` again: it re-seeded each root's pending count
+  from live's on 2026-12-26 (dark-factory's 3,346 became 6,412), and
+  `/tasks`, the anchored parametrization's endpoint, now serves the compact
+  wire. That change postdates both payload rows, and its effect on the
+  build's cost is not measured here.
+
+No retirement is registered for these rows, because the archive no longer
+holds them and a retirement would exclude nothing. On 2026-12-27 main's
+`data/verify-logs/11543/` and `data/verify-logs/11825/` hold no files, and the
+post-change run below kept no `ini_default` member at >= 227.84 s. Both
+modules are still unmarked. The anchor comment's "the worst run is kept, never
+the freshest" ranks rows measured on the code that sets the cost today. Rows
+on replaced code do not compete. If a row above the 232.5 s that 1860 admits
+recurs, the nightly files the `ini_default:1860` slot.
+
+### Why re-size, not cheaper
+
+- The breach is systemic: about 100 groups, not one test.
+- Without the payload sweep the worst row is 176.996 s, which needs 1440. A
+  cheaper payload-fleet build, or a payload-sweep anchor of its own, leaves
+  `ini_default` in breach.
+- The slot re-arms only on a re-size, so leaving 420 would blind the nightly
+  to every later unmarked breach.
+
+### Anchors
+
+- `INI_DEFAULT_MEASURED_WORST_SECS` 45.48 -> 227.84.
+- `required_ceiling_secs(227.84)` = ceil(227.84 x 8 / 60) x 60 = 1860 (the
+  same for 227.837), so `[tool.pytest.ini_options].timeout` rises 420 -> 1860
+  in all nine configs: shared, client-feed, cockpit, dashboard, escalation,
+  fused-memory, orchestrator, sampler and the repo root. Admissible 232.5 s.
+- Mirrors moved with it: `orchestrator/tests/_orch_helpers.py::PYPROJECT_DEFAULT_TIMEOUT`
+  and CONTRIBUTING.md's `pytest-timeout-mirror` span.
+
+### The never-narrow cascade
+
+A timeout mark replaces the ambient budget rather than flooring it, so a mark
+meant to loosen must be >= the ini default. Task 5442 raised the ini 300 -> 540
+and task 5572 then raised `HEAVY_BARRIER_TEST_TIMEOUT` for this rule. Here
+four marks rise to 1860, each a literal:
+
+| constant | home | before | after |
+|---|---|---|---|
+| `HEAVY_BARRIER_TEST_TIMEOUT` | `orchestrator/tests/_merge_worker_drive.py` | 540 | 1860 |
+| `STACKED_MERGE_WAIT_TEST_TIMEOUT` | `orchestrator/tests/_merge_worker_drive.py` (was `test_merge_queue.py`) | 2 x HEAVY = 1080 | 1860 |
+| `HOST_CAPSTONE_TEST_TIMEOUT` | `orchestrator/tests/test_multihost_verify_integration.py` | 600 | 1860 |
+| `DEEP_LANDING_SCENE_TEST_TIMEOUT` | `orchestrator/tests/_orch_helpers.py` | 1080 | 1860 |
+
+- STACKED stops being 2 x HEAVY. That would be 3720 s, past the 2520 s
+  `whole_tree_scan` ceiling the orchestrator leg is budgeted for. That leg's
+  ceiling floor already equals its D17-capped 7200 s (task 14174 addendum), so
+  a late hang under a longer mark would surface as an unattributed
+  `infra_timeout` (task 8402). `TestStackedMergeWaitTimeoutConstant` pins it
+  >= HEAVY, >= the ini default and <= `WHOLE_TREE_SCAN_TEST_TIMEOUT`.
+- DEEP_LANDING's equality pin became a max. Its spawn derivation still prices
+  the scene at 1080, and one pin held the constant equal to that while another
+  held it >= the ini default. At 1860 no literal satisfies both, so
+  `TestDeepLandingSceneBudget` now expects the larger of the two and names
+  which binds.
+- The `_sanctioned_timeout_names.py` mirror of HEAVY moved 540 -> 1860.
+
+### cockpit's --timeout=300
+
+cockpit's verify `test_command` was the only leg passing no `--timeout`, so
+under verify its per-test cap was the ini default. At 1860 that cap would
+outlast cockpit's 600 s leg budget, so a hung test would be killed by the leg,
+unattributed. The leg now passes `--timeout=300` like its siblings, and
+`tests/scripts/test_fallback_verify_config.py` drops its `TIMEOUT_GUARD_EXCLUSIONS`
+carve-out, whose own deletion condition this met. This landed before the ini
+moved, so no commit leaves cockpit unbounded.
+
+### What does not move
+
+- Every verify leg passes `--timeout=300`, which overrides the ini, so no
+  verify-leg budget changes. The leg gate
+  (`tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry`)
+  reads only registered spelled-through anchors, and none is added.
+- `DEEP_GATE_SCENE_TEST_TIMEOUT` (1260, a spawn derivation) and
+  `PYTEST_TIMEOUT` (960, a subprocess derivation) are not under the
+  never-narrow rule and stay.
+
+### The evidence floor
+
+`evidence_floor_secs(registered_anchors())` is the least of each anchor's
+min(recorded, admissible): 307.71 (`whole_tree_scan`), 280.12
+(`bare_magicmock_repo_scan`) and now 227.84 (`ini_default`). It rises
+45.48 -> 227.84. Remote runners ship only rows at or above it
+(`orchestrator/src/orchestrator/leg_timings.py::case_timings_of`), and the
+self-check keeps only those. By the function's contract a row below it can
+neither breach an anchor nor raise a recorded worst, so no judging evidence is
+lost. What is lost is diagnostic volume: an anchor line below now reads
+"0 members, no member" when every member row is under 227.84 s, which does not
+mean the population is empty. A later distribution probe that needs those rows
+must read the local junit, not the shipped timings. The filing's own 227.837 s
+row falls under the two-decimal floor.
+
+### The cost
+
+- A genuinely hung unmarked test in a bare local or agent run now surfaces
+  after 31 minutes, not 7. Under verify it still surfaces at 300 s.
+- A mark overrides verify's `--timeout=300` too, so the cascade's 74 mark
+  sites each now run up to 1860 s under verify before pytest-timeout fires:
+  51 `HEAVY_BARRIER` (was 540), 18 `DEEP_LANDING_SCENE` (was 1080), 4
+  `STACKED_MERGE_WAIT` (was 1080) and 1 `HOST_CAPSTONE` (was 600). Eight
+  workers (`-n 8`) give the 7200 s orchestrator leg 57600 worker-seconds.
+  Spent on nothing but hangs, that is 30 hangs at 1860 s, against 106 at
+  540 s. The leg's green work leaves far less: at W 5193.15 s (below), about
+  2007 s per worker, room for one 1860 s hang per worker against three at
+  540 s. A merge-lane regression that hangs more of them than that turns
+  per-test failures, each attributed, into one unattributed `infra_timeout`
+  (task 8402). `min_leg_budget_for_ceiling` provisions for one late hang, not
+  many. This is the price of the never-narrow rule, and it is accepted here.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-27, launched 04:34:00Z and finished 04:36:58Z at load
+98-115, by `scripts/timeout_headroom_selfcheck.py --project-root
+/home/leo/src/dark-factory --dry-run`, exit 0. It ran with this branch's code:
+main's `.venv` interpreter (CPython 3.13.9), with `scripts`, `shared/src` and
+`orchestrator/src` imported from the task 15546 worktree. It read main's
+archive and yamls; main was at 28bebeb50c at launch and at the end. A dry run
+consults no escalation store. Verbatim:
+
+    anchor whole_tree_scan: ceiling 2520s admits 315.0s; 0 members, no member (per runner: none), 0 censored, 0 timed out, 0 retired: ok
+    anchor bare_magicmock_repo_scan: ceiling 2280s admits 285.0s; 4 members, worst 281.813s (tests.test_check_bare_magicmock_config.TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan) (per runner: local 279.379s, laptop 281.813s), 0 censored, 0 timed out, 0 retired: ok
+    anchor ini_default: ceiling 1860.0s admits 232.5s; 0 members, no member (per runner: none), 0 censored, 1 timed out, 0 retired: ok
+    read 10586 junit runs (0 unreadable), kept 8 rows at >= 227.84s, 0 unresolved; remote runs: laptop 919, verify-trial 8221, 0 cut coarser than the read floor
+    filed: []; skipped (slot has history): []
+
+- `bare_magicmock_repo_scan` is unchanged by this task. Its worst, 281.813 s
+  (laptop), sits 3.19 s under its 285.0 s admissible.
+- Legs: every leg the run judged is ok or holds no anchored ceiling, except
+  the orchestrator `leg_budget`, still a breach and untouched by this task.
+  Its line, verbatim:
+
+      leg orchestrator: budget 7200s, W 5193.15s (local) of 1083 judged green runs, 40 retired before 2026-12-14T23:11:58+00:00 (tasks 13878-13883 (orchestrator-suite trim programme), registered by 13848), holds whole_tree_scan 2520s, needs 7800: breach

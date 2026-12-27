@@ -42,7 +42,7 @@ from _merge_lane_fakes import (
 )
 from _merge_pool_fixtures import drain_picks
 from _merge_queue_harness import drive_verify_and_advance
-from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT, stop_merge_worker
+from _merge_worker_drive import STACKED_MERGE_WAIT_TEST_TIMEOUT, stop_merge_worker
 from _orch_helpers import (
     MERGE_GATE_BARRIER_TIMEOUT,
     MERGE_RESULT_TIMEOUT,
@@ -129,11 +129,6 @@ from orchestrator.warm_base_pin_alarm import WARM_BASE_PIN_FAILED_SENTINEL, Warm
 from orchestrator.warm_base_promote import PromoteDecision, PromoteReason
 
 pytestmark = pytest.mark.medium
-
-# Per-test ceiling for classes whose stacked wait_responsive merge waits outgrow
-# HEAVY_BARRIER_TEST_TIMEOUT; test_wait_budget_coverage_guard.py recomputes every
-# bill it must clear.
-STACKED_MERGE_WAIT_TEST_TIMEOUT = 2 * HEAVY_BARRIER_TEST_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # Fixtures

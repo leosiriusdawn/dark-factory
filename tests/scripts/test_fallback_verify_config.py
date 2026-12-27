@@ -78,15 +78,6 @@ KNOWN_PER_MODULE_CONFIG_NAMES = frozenset(
     }
 )
 
-# Documented, temporary carve-out: a discovered config known to lack the
-# --timeout override AND lying outside task 2769's module locks, so it can't
-# be fixed in this change. ``cockpit/orchestrator.yaml`` landed on main after
-# task 2769 was scoped and still inherits the flaky 60s default; it is
-# surfaced for a follow-up fix via an escalate_info observation. DELETE the
-# entry here once cockpit's test_command carries ``--timeout>=300`` — at
-# which point dynamic discovery covers it automatically with no further edit.
-TIMEOUT_GUARD_EXCLUSIONS = frozenset({"cockpit"})
-
 
 def _fleet_test_command() -> str:
     return yaml.safe_load(DF_CONFIG_PATH.read_text(encoding="utf-8"))["test_command"]
@@ -372,9 +363,7 @@ def test_per_module_merge_verify_raises_per_test_timeout() -> None:
     silently regress to the 60s default — the exact class of drift this
     guard exists to prevent. Task 3350 widened that discovery from an
     immediate-subdir glob to the production walk, so configs at ANY depth
-    (e.g. ``tests/scripts``) are covered too. See
-    ``TIMEOUT_GUARD_EXCLUSIONS`` for the single documented, out-of-scope
-    carve-out.
+    (e.g. ``tests/scripts``) are covered too.
     """
     discovered = _discover_per_module_configs()
 
@@ -390,9 +379,6 @@ def test_per_module_merge_verify_raises_per_test_timeout() -> None:
     )
 
     for prefix, module_config in sorted(discovered.items()):
-        if prefix in TIMEOUT_GUARD_EXCLUSIONS:
-            # Documented out-of-scope carve-out (see TIMEOUT_GUARD_EXCLUSIONS).
-            continue
         cmd = module_config.test_command
         # Non-None by construction: _discover_per_module_configs filters on
         # ``mc.test_command``. Asserted so the narrowing is checkable rather

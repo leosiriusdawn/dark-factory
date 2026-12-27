@@ -10,6 +10,7 @@ from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _merge_worker_drive import (
     HEAVY_BARRIER_MEASURED_UNDER_LOAD_WORST_CASE,
     HEAVY_BARRIER_TEST_TIMEOUT,
+    STACKED_MERGE_WAIT_TEST_TIMEOUT,
     make_merge_request,
     make_real_merge_item,
     stop_merge_worker,
@@ -20,6 +21,7 @@ from _orch_helpers import (
 )
 from _wait_budget_audit import item_wait_budgets
 from _wait_hygiene_scan import unguarded_worker_teardown_items
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
 from orchestrator.config import GitConfig
@@ -172,4 +174,45 @@ class TestHeavyBarrierTimeoutConstant:
             '_orch_helpers.VERIFY_CLI_PER_TEST_TIMEOUT), so below the ini default '
             'the merge-barrier classes carrying this mark run TIGHTER than every '
             'unmarked test on a bare local or agent run. Raise the constant.'
+        )
+
+
+class TestStackedMergeWaitTimeoutConstant:
+    """STACKED_MERGE_WAIT_TEST_TIMEOUT is a literal held between three bounds.
+
+    Whether each marked test's waits fit under it is checked per item by
+    test_wait_budget_coverage_guard.py, not here.
+    """
+
+    def test_never_falls_below_the_heavy_barrier(self) -> None:
+        """Its classes' stacked merge waits outgrow the heavy barrier's single one."""
+        assert STACKED_MERGE_WAIT_TEST_TIMEOUT >= HEAVY_BARRIER_TEST_TIMEOUT, (
+            f'STACKED_MERGE_WAIT_TEST_TIMEOUT ({STACKED_MERGE_WAIT_TEST_TIMEOUT}s) is '
+            f'below HEAVY_BARRIER_TEST_TIMEOUT ({HEAVY_BARRIER_TEST_TIMEOUT}s). The '
+            'classes carrying it stack the wait_responsive merge waits a heavy-barrier '
+            'class makes once, so it must never bound them tighter. Raise the constant.'
+        )
+
+    def test_never_narrows_the_ini_default(self) -> None:
+        """The constant never falls below PYPROJECT_DEFAULT_TIMEOUT."""
+        assert STACKED_MERGE_WAIT_TEST_TIMEOUT >= PYPROJECT_DEFAULT_TIMEOUT, (
+            f'STACKED_MERGE_WAIT_TEST_TIMEOUT ({STACKED_MERGE_WAIT_TEST_TIMEOUT}s) is '
+            f'below the pyproject default ({PYPROJECT_DEFAULT_TIMEOUT}s). A timeout mark '
+            'REPLACES the ambient budget rather than flooring it (see '
+            '_orch_helpers.VERIFY_CLI_PER_TEST_TIMEOUT), so below the ini default the '
+            'classes carrying this mark run TIGHTER than every unmarked test on a bare '
+            'local or agent run. Raise the constant.'
+        )
+
+    def test_never_outlasts_the_orchestrator_legs_longest_ceiling(self) -> None:
+        """The constant never exceeds WHOLE_TREE_SCAN_TEST_TIMEOUT, the longest ceiling the leg budgets for."""
+        assert STACKED_MERGE_WAIT_TEST_TIMEOUT <= WHOLE_TREE_SCAN_TEST_TIMEOUT, (
+            f'STACKED_MERGE_WAIT_TEST_TIMEOUT ({STACKED_MERGE_WAIT_TEST_TIMEOUT}s) '
+            f'exceeds WHOLE_TREE_SCAN_TEST_TIMEOUT ({WHOLE_TREE_SCAN_TEST_TIMEOUT}s), the '
+            'longest per-test ceiling the orchestrator verify leg is budgeted for. That '
+            "leg's ceiling floor already equals its D17-capped 7200s budget (task 14174 "
+            'addendum of plans/pytest-per-test-timeout-measurement-2026-09-17.md), and the '
+            'leg gate reads only registered anchors, so a hang under this mark late in the '
+            'leg would be killed by the leg as an unattributed infra_timeout (task 8402), '
+            'not by pytest-timeout. Lower the constant.'
         )

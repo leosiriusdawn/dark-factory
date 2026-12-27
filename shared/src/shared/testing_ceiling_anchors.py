@@ -102,11 +102,16 @@ WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 307.71
 MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 2280
 MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 280.12
 
-# Unmarked tests, which run under [tool.pytest.ini_options].timeout:
-# orchestrator/tests/test_hard_v2_fixture_pool.py::TestMintedPool::
-# test_reference_unavailable_only_when_no_landing_merge_exists, root-bound,
-# across every suite and both inifile-resolution modes.  Task 5581 addendum.
-INI_DEFAULT_MEASURED_WORST_SECS = 45.48
+# Unmarked tests, which run under [tool.pytest.ini_options].timeout.  The worst
+# row, the figure the nightly self-check judges: dashboard
+# tests.test_payload_budget_sweep::test_request_is_within_its_budget[/api/v2/dashboard/tasks]@payload_fleet,
+# the module's first test, which pays the module-scoped payload-fleet build,
+# task 14871 attempt-1, local (dashboard leg), 2026-12-23T10:45Z.
+# The next worst unmarked row is 176.996 (orchestrator
+# test_merge_evidence_readout, local).  The worst run is kept, never the
+# freshest.  227.84 x 8 = 1822.72, rounded up to a whole minute.  Task 15546
+# addendum of the corpus.
+INI_DEFAULT_MEASURED_WORST_SECS = 227.84
 
 _SHARED_PYPROJECT = Path(__file__).resolve().parents[2] / 'pyproject.toml'
 _THIS_MODULE = 'shared/src/shared/testing_ceiling_anchors.py'
