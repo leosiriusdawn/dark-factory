@@ -34,6 +34,7 @@ from orchestrator.branch_growth import BranchTouched, GrowthFiring
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.plan_descope import DoneStepIntegrityVerdict
 from orchestrator.review_lineage import RetiredReview
+from orchestrator.riders import RiderOffer
 from orchestrator.superseded_plan import SupersededPlan
 
 _RECIPE_CONTRACT = SpliceContract(
@@ -162,6 +163,11 @@ def _dispatch(builder: str, *args: object, **options: object) -> _ArchitectDispa
 
 _SPOT_DEFECT_REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
 
+_SPOT_RIDER_OFFER = RiderOffer(
+    rider_id=8601, rank=1, keys=frozenset({'a.py'}), files=('a.py',), relation='none', declines=0,
+    title='Tidy a', description='What a needs.', items=(),
+)
+
 _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
     'fresh': _dispatch('build_architect_prompt', _SPOT_TASK),
     'fresh_with_optional_sections': _dispatch(
@@ -190,6 +196,7 @@ _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
     'completion_with_optional_sections': _dispatch(
         'build_plan_completion_prompt', _SPOT_TASK, _SPOT_PLAN, rulings=_SPOT_RULINGS,
     ),
+    'rider_offer': _dispatch('build_rider_offer_prompt', _SPOT_TASK, _SPOT_PLAN, (_SPOT_RIDER_OFFER,)),
     'tightening': _dispatch('build_plan_tightening_prompt', _SPOT_TASK, _SPOT_PLAN, ['a.py']),
     'schema_repair': _dispatch('build_plan_schema_repair_prompt', _SPOT_TASK),
     'defect_plan_repair': _dispatch(
