@@ -69,7 +69,6 @@ from fused_memory.middleware.followup_hold import (
     PromotionDeferredError,
 )
 from fused_memory.middleware.path_hold import PathHoldUnavailableError
-from fused_memory.middleware.rider_carry import RiderModeNotDelivered
 
 WIRE_CODES: dict[type[BaseException], str] = {
     TaskmasterError: 'TaskmasterError',
@@ -112,8 +111,6 @@ WIRE_CODES: dict[type[BaseException], str] = {
     PromotionDeferredError: 'PromotionDeferredError',
     # middleware/path_hold.py
     PathHoldUnavailableError: 'PathHoldUnavailableError',
-    # middleware/rider_carry.py
-    RiderModeNotDelivered: 'RiderModeNotDelivered',
     # shared/task_metadata_wire.py
     WriteModeError: 'WriteModeError',
     # shared/declared_files.py
