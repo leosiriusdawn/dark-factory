@@ -26,6 +26,7 @@ from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.grant_edits import UnmadeGrantEdit, append_grant_steps
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
+    _accept_rider,
     _add_design_decision,
     _add_plan_step,
     _add_prerequisite,
@@ -35,6 +36,7 @@ from orchestrator.mcp.plan_tools import (
     _create_plan,
     _declare_not_reproducible,
     _declare_withdrawn,
+    _decline_rider,
     _drop_plan_file,
     _mark_step_committed,
     _mark_step_done,
@@ -47,6 +49,8 @@ from orchestrator.mcp.plan_tools import (
     _supersede_design_decision,
     _update_plan_metadata,
 )
+from orchestrator.plan_riders import opened_pass
+from orchestrator.riders import RiderOffer
 
 pytestmark = pytest.mark.medium
 
@@ -54,6 +58,10 @@ _DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('m.py', 'x = 1\n')), message='Initial')
 _REJECTIONS = plan_markup_stamp.PLAN_MARKUP_REJECTIONS_KEY
 _UNBLOCKED_WRITER_BOUND_SECS = 10.0
+_RIDER = 8601
+_RIDER_OFFER = RiderOffer(
+    rider_id=_RIDER, rank=1, keys=frozenset({'pkg'}), files=('b.py',), item_count=1, relation='none', declines=0,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +88,7 @@ def lane(tmp_path: Path) -> _Lane:
     _create_plan(artifacts, 'test-1', 'T', 'A', ['a.py', 'b.py'])
     _add_plan_step(artifacts, 'step-1', 'test', 'first')
     _add_plan_step(artifacts, 'step-2', 'impl', 'second')
+    artifacts.write_plan(opened_pass(artifacts.read_plan(), [_RIDER_OFFER], host_keys={'pkg'}, host_item_count=0))
     return _Lane(artifacts, head)
 
 
@@ -103,6 +112,15 @@ def _stamp_one_rejection(plan: dict) -> None:
 
 def _one_rejection_carried(plan: dict) -> bool:
     return plan.get(_REJECTIONS, {}).get('count') == 1
+
+
+def _accept_with_a_new_step(artifacts: TaskArtifacts) -> dict[str, Any]:
+    _add_plan_step(artifacts, 'rider-1', 'impl', 'rider work', rider_id=str(_RIDER))
+    return _accept_rider(artifacts, str(_RIDER), 'rider-1')
+
+
+def _rider_answers(plan: dict) -> list[tuple[int, str]]:
+    return [(verdict['rider_id'], verdict['verdict']) for verdict in plan.get('_riders', [])]
 
 
 def _declared_refs(plan: dict) -> list[str]:
@@ -273,6 +291,16 @@ _CENSUS = [
         landed=lambda plan, head: _declared_refs(plan) == [_DEFECT_REF],
         after_stamped=PlanState.STAMPED,
     ), id='retire_defect_test'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _decline_rider(ta, str(_RIDER), 'too_large', 'five modules'),
+        landed=lambda plan, head: _rider_answers(plan) == [(_RIDER, 'decline')],
+        after_stamped=PlanState.STAMPED,
+    ), id='decline_rider'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _accept_with_a_new_step(ta),
+        landed=lambda plan, head: _rider_answers(plan) == [(_RIDER, 'accept')],
+        after_stamped=PlanState.PARTIAL,
+    ), id='accept_rider'),
 ]
 
 
