@@ -6029,8 +6029,8 @@ class VerifyResult:
     # `[]` = "no failing legs" (a pass), which is likewise not a licence.
     failing_leg_categories: list[str] | None = None
     # Task 6856: the TEST leg channel's C3 rule-3 failed run_all members. None =
-    # the channel is absent or no run_all reported into it, so the text parse
-    # governs; [] = the channel cannot vouch for a complete set, i.e. the full suite.
+    # the channel is absent or no run_all reported into it, and DF names no
+    # members; [] = the channel cannot vouch for a complete set (an interrupted run).
     run_all_failed_members: list[str] | None = None
     # Task 11000: IncompleteRunCause values. None = not recorded; [] = the run
     # completed or passed; non-empty = it failed and EVERY failing leg ended
