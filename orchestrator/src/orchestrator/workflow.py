@@ -380,6 +380,7 @@ from orchestrator.plan_riders import (
     RiderVerdict,
     apply_outcomes,
     invalid_pass,
+    only_rider_steps,
     opened_pass,
     pass_mode,
     settle_pass,
@@ -12002,6 +12003,13 @@ class TaskWorkflow:
                 self.metrics.execute_iterations - self.metrics.progress_resume_total
                 >= iteration_cap
             ):
+                undone = self.artifacts.get_pending_steps()
+                if only_rider_steps(undone):
+                    logger.info(
+                        'Task %s: EXECUTE ends at its iteration cap with only rider steps undone: %s',
+                        self.task_id, [step.get('id') for step in undone],
+                    )
+                    return await self._finish_execute()
                 # Iteration cap reached (progress-resumes excluded from the
                 # count — see progress_resume_total above).  If the most-recent
                 # batch of iterations were all zero-output timeouts
