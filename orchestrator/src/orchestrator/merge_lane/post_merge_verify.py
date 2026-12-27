@@ -846,7 +846,7 @@ class _PostMergeVerify:
     ) -> list[VerifyResult]:
         """The bounded retry of a classified infra-transient red (task ν, verify-scope-inversion-prd.md).
 
-        Every retry re-runs the full gate on the legacy
+        Every retry re-runs the full gate on the
         enospc_retries/max_enospc budget.  reverify_member_solo's budget is
         pinned by
         orchestrator/tests/test_merge_queue_train_attribution.py::TestReverifyMemberSoloContract::test_persistent_infra_transient_red_earns_one_full_retry

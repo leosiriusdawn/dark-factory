@@ -6030,7 +6030,8 @@ class VerifyResult:
     failing_leg_categories: list[str] | None = None
     # Task 6856: the TEST leg channel's C3 rule-3 failed run_all members. None =
     # the channel is absent or no run_all reported into it, and DF names no
-    # members; [] = the channel cannot vouch for a complete set (an interrupted run).
+    # members; [] names no member, from an interrupted run or from a complete
+    # one that recorded no failure.
     run_all_failed_members: list[str] | None = None
     # Task 11000: IncompleteRunCause values. None = not recorded; [] = the run
     # completed or passed; non-empty = it failed and EVERY failing leg ended

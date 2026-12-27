@@ -5149,10 +5149,10 @@ class SpeculativeMergeWorker:
     # task, the merge queue stops trying and returns an 'abandoned' blocked
     # outcome.  Kept as a class attribute so tests can monkeypatch it.
     MAX_POST_MERGE_VERIFY_TIMEOUTS: int = 2
-    # After a post-merge verify fails with an ENOSPC signature, prune stale
-    # _merge-* worktrees and retry the verify at most this many times before
-    # escalating as transient infra.  Kept as a class attribute so tests can
-    # monkeypatch it.
+    # The one budget for full-gate retries of a classified infra-transient
+    # post-merge verify red (an ENOSPC red first prunes stale _merge-*
+    # worktrees) before escalating as transient infra.  Kept as a class
+    # attribute so tests can monkeypatch it.
     MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES: int = 1
     # Rationale: merge_lane/finalize_head_liveness.py::PhantomHeadMonitor.
     PHANTOM_FINALIZE_HEAD_CONFIRM_SECS: float = 600.0
