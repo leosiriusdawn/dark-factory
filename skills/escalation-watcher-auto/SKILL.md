@@ -1297,15 +1297,21 @@ The task is blocked. The `/unblock-auto` hook runs dry-run proposals at block ti
 **Check for a merge-skew disposition first.** Merge-gate failures carry a closed
 `disposition` — `main_red` | `integration_skew` | `branch_bug` | `indeterminate`
 (`plans/merge-skew-attribution-prd.md`, task β) — surfaced in the task's block
-reason (a trailing `integration_skew: port landed commit(s) <sha...> touching
-<files> — do not hunt your own diff` suffix) and in `merge_status.failure_diagnostic`
-(`disposition`/`implicated_commits`/`overlap_files`/`failing_tests`). It rides the
-same `task_failure`/`wip_conflict` category — it is not a distinct escalation
-category. If `disposition == "integration_skew"`:
-- Carry the `failure_diagnostic` (implicated commits + overlap files) verbatim into
-  the L2 `evidence` and reference it in `options` — the correct fix is porting the
-  named landed commit(s) into the branch, not "investigate and fix manually" the
-  branch's own diff.
+reason (a trailing `integration_skew` suffix) and in `merge_status.failure_diagnostic`.
+A skew block on the workflow path is filed with its own
+`category='integration_skew'`; a skew found while triaging a `task_failure` or
+`wip_conflict` record is read the same way. The attribution is by file overlap, in
+one of two evidence tiers: see `skills/escalation-watcher/SKILL.md`
+§"Merge-failure disposition vocabulary (integration_skew: two evidence tiers)" for
+the suffix openings, the `failure_diagnostic` keys and the suggested actions. If
+`disposition == "integration_skew"`:
+- Carry the `failure_diagnostic` verbatim into the L2 `evidence`, including
+  `evidence_strength` and `weak_evidence_reasons`.
+- Lead the `options` by tier. Strong evidence: port the cited commit(s) once a
+  causal path from them to the failing check is confirmed. Weak evidence: check
+  the branch's own diff first (a new standalone test vs a baseline manifest, the
+  branch's own key in a shared registry or census file), and port only if a
+  causal path exists. No option may forbid examining the branch's own diff.
 - **Never treat it as a flake and never let it feed flake statistics/auto-filing**
   (reify 5142 / DF 2358's flaky ledger filters on this label) — a skew failure has a
   deterministic, name-able cause even though a naive retry-after-rebase would make

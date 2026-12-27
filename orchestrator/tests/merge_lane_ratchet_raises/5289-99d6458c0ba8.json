@@ -1,0 +1,48 @@
+{
+  "task_id": "5289",
+  "reason": "Review suggestion 4 (amendment pass): the citation confirmation reuses the ancestor filter's per-SHA verdicts so each cited SHA spawns git merge-base --is-ancestor once, not twice. The reuse branch adds one boolean condition to _citations_confirmed_on_main, and the test pinning one spawn per SHA must observe the spawns, which needs one monkeypatch of _is_commit_ancestor_of. Net-additive, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/disposition.py",
+      "baseline": 67,
+      "current": 68
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/disposition.py::_citations_confirmed_on_main",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "patch_targets",
+      "key": "orchestrator/tests/test_merge_disposition.py",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_merge_disposition.py",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7404,
+      "current": 7405
+    },
+    {
+      "measure": "total:patch_targets",
+      "key": "<cluster>",
+      "baseline": 58,
+      "current": 59
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6180,
+      "current": 6181
+    }
+  ]
+}

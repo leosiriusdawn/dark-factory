@@ -313,8 +313,10 @@ def _emit_merge_attempt(
     json-serialisable lists, each BOUNDED at ``_MAX_EVENT_EVIDENCE_ITEMS`` with
     the true length recorded under ``<key>_total`` — a silent cap would let a
     reader infer "3 commits were cited" from a truncated row, so the truncation
-    is made self-describing. When omitted or None (every pre-3178 call site), no
-    key is added — existing callers' payloads stay byte-identical.
+    is made self-describing. Its ``weak_reasons`` are written as the sorted list
+    ``weak_evidence_reasons`` (task 5289); an empty list means the bundle met
+    every strong-tier condition. When omitted or None (every pre-3178 call
+    site), no key is added — existing callers' payloads stay byte-identical.
 
     *gate_clearance* is why a rebased tree cleared
     :func:`_reverify_rebased_tree` (task 6647), written under
@@ -373,6 +375,7 @@ def _emit_merge_attempt(
                 # Recorded unconditionally: a reader never has to know the cap
                 # to tell a short citation from a truncated one.
                 data[f'{key}_total'] = len(items)
+            data['weak_evidence_reasons'] = list(skew_evidence.weak_reason_values)
         data.update(conflict_event_payload(conflict_evidence))
         event_store.emit(
             EventType.merge_attempt, task_id=task_id, phase='merge',
