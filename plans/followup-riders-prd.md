@@ -1002,6 +1002,17 @@ they need the same rule.
   land, the plan has no record of it, which is γ's `records_lost` release.
 - An accept the store does not carry leaves the plan again, with its pending steps and the files it
   brought. A file another accepted rider also declares stays, and moves to that verdict's `added_files`.
+- `_rider_offers` is on disk only while a pass runs. Shadow mode and a cancelled pass put back the plan
+  as it was before the offers were written. Offer mode drops the record in its last plan write, after
+  the store has answered. So outside a pass, `accept_rider`, `decline_rider` and a step for a rider not
+  accepted all answer `not_offered`.
+- A cancellation during the store call is treated as `apply_failed` is: the plan goes back, and a rider
+  the store did carry is again a `records_lost` release.
+- An open `_rider_offers` record found when a dispatch starts means the earlier process died in its
+  pass. The pass is rolled back before anything reads the plan
+  (`orchestrator/src/orchestrator/plan_riders.py::abandoned_pass`).
+- An interrupted pass is never resumed. A resumed session is sent a continuation instead of the new
+  pass's prompt, so it would stand in for a revalidation it was never briefed on.
 - There is no `_rider_pass_done` flag. `_plan`, the only caller, runs once per dispatch, and a
   re-dispatch is meant to offer again.
 - A shadow host outside the sample is recorded through the observe arm, and its events say
