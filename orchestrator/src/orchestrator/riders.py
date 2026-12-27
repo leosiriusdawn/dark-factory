@@ -43,8 +43,10 @@ from shared.mcp_envelope import parse_tool_result, tool_write_failure
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     RIDER_OF_METADATA_KEY,
+    OfferedRider,
     RiderApplied,
     RiderApplyResult,
+    RiderDecline,
     RiderOutcome,
     read_rider_ledger,
 )
@@ -56,6 +58,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.config import coerce_tier
 from orchestrator.module_charter import derive_modules
+from orchestrator.plan_riders import RiderVerdict
 
 __all__ = [
     'HostView',
@@ -71,6 +74,7 @@ __all__ = [
     'offerable',
     'pending_host_views',
     'select_rider_offers',
+    'wire_offers',
 ]
 
 logger = logging.getLogger(__name__)
@@ -259,6 +263,22 @@ def host_item_count(task: Mapping[str, Any]) -> int:
     except FollowupBundleInvalid as exc:
         _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
         return MAX_FOLLOWUP_ITEMS
+
+
+def wire_offers(offers: Iterable[RiderOffer], verdicts: Iterable[RiderVerdict] = ()) -> list[dict[str, Any]]:
+    """The ``offers`` argument of ``apply_rider_verdicts``: each of *offers* with its one of *verdicts*, if any."""
+    answers = {verdict.rider_id: verdict for verdict in verdicts}
+    return [_wire_offer(offer, answers.get(offer.rider_id)) for offer in offers]
+
+
+def _wire_offer(offer: RiderOffer, answer: RiderVerdict | None) -> dict[str, Any]:
+    offered = OfferedRider(
+        rider_id=offer.rider_id,
+        rank=offer.rank,
+        verdict=None if answer is None else answer.verdict,
+        reason=None if answer is None or answer.accepted else RiderDecline(answer.reason),
+    )
+    return offered.model_dump(mode='json', exclude_none=True)
 
 
 def apply_result(body: object) -> RiderApplyResult:

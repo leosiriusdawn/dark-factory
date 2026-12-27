@@ -34,6 +34,7 @@ class SpawnSite(StrEnum):
     ARCHITECT_DEFECT_PLAN_REPAIR = 'architect_defect_plan_repair'
     ARCHITECT_SCHEMA_REPAIR = 'architect_schema_repair'
     ARCHITECT_PLAN_NARROWING = 'architect_plan_narrowing'
+    ARCHITECT_RIDER_PASS = 'architect_rider_pass'
     SIMPLE_TASK = 'simple_task'
     LEAF_OWNER = 'leaf_owner'
     IMPLEMENTER_ITERATION = 'implementer_iteration'
@@ -69,6 +70,7 @@ _CARRIED_SITES = (
     SpawnSite.ARCHITECT_DEFECT_PLAN_REPAIR,
     SpawnSite.ARCHITECT_SCHEMA_REPAIR,
     SpawnSite.ARCHITECT_PLAN_NARROWING,
+    SpawnSite.ARCHITECT_RIDER_PASS,
     SpawnSite.SIMPLE_TASK,
     SpawnSite.LEAF_OWNER,
     SpawnSite.IMPLEMENTER_ITERATION,

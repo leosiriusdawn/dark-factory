@@ -1658,7 +1658,7 @@ class EventType(StrEnum):
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
 
     # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer:
-    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders,
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders and its pass,
     # phase 'plan', at a pipeline host's plan boundary.
     # rider_offered — one held task offered to the host and recorded on its
     # rider_ledger.  Payload: {host: int, rider: int, rank: int (1-based),
@@ -1671,6 +1671,25 @@ class EventType(StrEnum):
     # Payload: {host: int, reason, error: str}; reason is an
     # orchestrator/src/orchestrator/riders.py::SkipReason value.
     rider_offers_skipped = 'rider_offers_skipped'
+    # rider_pass — one architect pass answered a host's offers. mode is the mode
+    # the pass ran in, so a shadow host outside the sample emits none.  Payload:
+    # {mode: 'shadow' | 'offer', host: int, offers: int, accepted: int,
+    # declined: int, cost_usd: float, duration_ms: int, turns: int}; the counts
+    # are the final verdicts, and the last three are 0 when the run raised.
+    rider_pass = 'rider_pass'
+    # rider_pass_failed — the pass was discarded and the host's plan stands as
+    # it was; every offer of it is declined pass_invalid.  Payload:
+    # {host: int, reason}; reason is an
+    # orchestrator/src/orchestrator/plan_riders.py::RiderPassFault value.
+    rider_pass_failed = 'rider_pass_failed'
+    # rider_verdict — the one final answer to one offer of a pass.  Payload:
+    # {mode, host: int, rider: int, verdict: 'accept' | 'decline', reason: ''
+    # on an accept else a shared/src/shared/rider_ledger.py::RiderDecline value,
+    # authority: 'architect' | 'harness'}.
+    rider_verdict = 'rider_verdict'
+    # rider_carried — the store made the host carry an accepted rider (offer
+    # mode only).  Payload: {host: int, rider: int}.
+    rider_carried = 'rider_carried'
 
 
 IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({

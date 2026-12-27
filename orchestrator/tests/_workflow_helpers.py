@@ -62,6 +62,7 @@ from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, Merge
 from orchestrator.module_charter import derive_modules
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.review_lineage import RetiredReview
+from orchestrator.riders import RiderOffer
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
@@ -735,6 +736,11 @@ class FakeBriefing:
         worktree=None, context: str | None = None,
     ) -> str:
         return f'Tighten plan for: {task.get("title", "")}'
+
+    async def build_rider_offer_prompt(
+        self, task: dict, plan: dict, offers: Sequence[RiderOffer], context: str | None = None,
+    ) -> str:
+        return f'Rider offers for: {task.get("title", "")}'
 
     async def build_plan_schema_repair_prompt(
         self, task: dict, context: str | None = None,

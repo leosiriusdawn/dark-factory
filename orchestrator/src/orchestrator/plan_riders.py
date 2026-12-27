@@ -363,6 +363,7 @@ def settle_pass(
     if fault is not None:
         return invalid_pass(before, fault)
     document = _copied(after)
+    document[RIDER_OFFERS_KEY] = _copied(before)[RIDER_OFFERS_KEY]
     for rider_id in _Offers.of(before).by_rider:
         document = _with_settled_offer(document, rider_id)
     brought = {path for verdict in rider_verdicts(document) for path in verdict.added_files}
