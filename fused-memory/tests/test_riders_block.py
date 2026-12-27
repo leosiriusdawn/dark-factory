@@ -94,3 +94,9 @@ def test_a_hostile_title_stays_on_one_line_and_cannot_mark(title: str, shown: st
 
     assert _rider_lines(rendered) == [f'- rider 7: {shown} — items k1', _LINE_12]
     assert with_riders_block(rendered, []) == 'host'
+
+
+def test_a_rider_with_no_item_says_so() -> None:
+    assert _rider_lines(with_riders_block('host', [CarriedRider(rider_id=7, title='Tidy a', item_keys=())])) == [
+        '- rider 7: Tidy a — items none',
+    ]
