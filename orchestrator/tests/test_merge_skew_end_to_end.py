@@ -452,7 +452,9 @@ class TestFirstAttemptSkewFailureDiagnostic:
         assert topology['landing_sha'] in diag_joined, diag_joined
         assert 'src/x.py' in diag_joined, diag_joined
 
-        assert 'port landed commit' in outcome.reason, outcome.reason
+        # Tier-neutral: get_main_sha is deliberately unresolvable here, so the
+        # citation is unconfirmed and the weak tier renders.
+        assert 'integration_skew' in outcome.reason, outcome.reason
         assert topology['landing_sha'] in outcome.reason, outcome.reason
         assert 'src/x.py' in outcome.reason, outcome.reason
 
@@ -737,7 +739,6 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None, outcome.failure_diagnostic
-        assert 'port landed commit' not in outcome.reason, outcome.reason
         assert 'integration_skew' not in outcome.reason, outcome.reason
 
     def test_reify_5566_shell_guard_degrades_and_is_measurable(
@@ -755,7 +756,6 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None, outcome.failure_diagnostic
-        assert 'port landed commit' not in outcome.reason, outcome.reason
         assert 'integration_skew' not in outcome.reason, outcome.reason
 
         # --- observability half (steps 9/10) ------------------------------
@@ -791,7 +791,7 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
         assert outcome is not None
         assert outcome.disposition == MergeFailureDisposition.INDETERMINATE
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason, outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         data = self._only_row_data(rows)
         assert data.get('disposition') == 'indeterminate', data
         assert data.get('failing_tests') == [], data

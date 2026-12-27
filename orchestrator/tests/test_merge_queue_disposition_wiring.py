@@ -459,9 +459,14 @@ class TestRunPostMergeVerifyDispositionWiring:
     to the returned MergeOutcome.  Absent base facts (default None) skips
     classification entirely — byte-identical to today (I3)."""
 
-    def test_base_facts_supplied_with_implicated_landing_yields_integration_skew(
-        self, tmp_path: Path,
-    ) -> None:
+    @staticmethod
+    def _drive_skew_scene(
+        tmp_path: Path, *, confirm_landing_on_main: bool,
+    ) -> tuple[MergeOutcome | None, str]:
+        """A landing on src/x.py between merge-base and main, with the branch
+        green pre-merge. With *confirm_landing_on_main* real main's HEAD is the
+        landing, so the citation is confirmed; otherwise it stays the
+        unresolvable MAIN_SHA."""
         repo = tmp_path / 'repo'
         repo.mkdir()
         _init_git_repo(repo)
@@ -470,6 +475,8 @@ class TestRunPostMergeVerifyDispositionWiring:
 
         config = _make_config(repo)
         git_ops = _make_git_ops(repo)
+        if confirm_landing_on_main:
+            git_ops.get_main_sha = AsyncMock(return_value=landing_sha)
         merge_wt = tmp_path / 'merge-wt'
         merge_wt.mkdir()
         task_wt = tmp_path / 'task-wt'
@@ -488,6 +495,12 @@ class TestRunPostMergeVerifyDispositionWiring:
             merge_base_sha=merge_base_sha,
             main_sha=landing_sha,
         ))
+        return outcome, landing_sha
+
+    def test_base_facts_supplied_with_implicated_landing_yields_integration_skew(
+        self, tmp_path: Path,
+    ) -> None:
+        outcome, landing_sha = self._drive_skew_scene(tmp_path, confirm_landing_on_main=True)
         assert outcome is not None
         assert outcome.disposition == MergeFailureDisposition.INTEGRATION_SKEW, (
             f'Expected INTEGRATION_SKEW; got {outcome.disposition!r}'
@@ -499,8 +512,20 @@ class TestRunPostMergeVerifyDispositionWiring:
         assert 'src/x.py' in outcome.failure_diagnostic.get('overlap_files', ''), (
             outcome.failure_diagnostic
         )
+        assert outcome.failure_diagnostic['evidence_strength'] == 'strong'
         assert 'port landed commit' in outcome.reason, outcome.reason
         assert landing_sha in outcome.reason
+
+    def test_unconfirmed_landing_renders_the_weak_tier(self, tmp_path: Path) -> None:
+        outcome, landing_sha = self._drive_skew_scene(tmp_path, confirm_landing_on_main=False)
+        assert outcome is not None
+        assert outcome.disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert 'integration_skew (weak evidence' in outcome.reason, outcome.reason
+        assert 'citation_not_confirmed_on_main' in outcome.reason, outcome.reason
+        assert 'port landed commit' not in outcome.reason, outcome.reason
+        assert landing_sha in outcome.reason
+        assert outcome.failure_diagnostic is not None
+        assert outcome.failure_diagnostic['evidence_strength'] == 'weak'
 
     def test_base_facts_supplied_no_implicated_landing_yields_branch_bug(
         self, tmp_path: Path,
@@ -537,7 +562,7 @@ class TestRunPostMergeVerifyDispositionWiring:
             f'Expected BRANCH_BUG; got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
     def test_base_facts_supplied_timed_out_verify_stays_indeterminate(
@@ -570,7 +595,7 @@ class TestRunPostMergeVerifyDispositionWiring:
             f'candidate files; got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
     def test_base_facts_absent_skips_classification_byte_identical(
@@ -597,7 +622,7 @@ class TestRunPostMergeVerifyDispositionWiring:
         )
         assert outcome.failure_diagnostic is None
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
 
 
 # ---------------------------------------------------------------------------
@@ -836,8 +861,7 @@ class TestRunPostMergeVerifyRealMainHeadFilter:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason, outcome.reason
-        assert 'do not hunt your own diff' not in outcome.reason, outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
 
