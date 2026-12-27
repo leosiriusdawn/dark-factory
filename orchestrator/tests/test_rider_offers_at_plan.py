@@ -23,6 +23,7 @@ from _workflow_helpers import FakeScheduler
 from shared.cli_result import AgentResult
 
 from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, PLAN_SCHEMA_VERSION, TaskArtifacts
+from orchestrator.branch_growth import GrowthFiring
 from orchestrator.config import GitConfig, OrchestratorConfig, RidersConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.module_charter import derive_modules
@@ -41,6 +42,7 @@ C = 'pkg/src/pkg/c.py'
 _HELD_AT = '2026-12-20T10:00:00+00:00'
 _CONFIRMED_AT = '2026-12-22T09:00:00+00:00'
 _ARCHITECT_SUCCESS = AgentResult(success=True, output='done', cost_usd=1.0, duration_ms=1000, turns=3)
+_GROWTH = GrowthFiring(branch_commits=25, reviewed_at_commits=0, threshold=20)
 
 Reply = dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -419,5 +421,37 @@ class TestOffersAtTheRevalidationSkip:
 
         assert f.invoke.await_count == 0
         assert f.scheduler.read_tasks_calls == []
+        assert f.offered() == []
+        assert f.skipped() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:8438:7ad691738267')
+class TestNoOffersAtAGrowthRevalidation:
+    """A growth revalidation (task 5732) runs at an EXECUTE iteration head, past the plan boundary, so it offers nothing."""
+
+    async def test_the_dispatchs_own_offers_are_not_repeated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        f = _make(tmp_path, monkeypatch)
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+        assert await f.wf._revalidate_on_branch_growth(_GROWTH) is None
+
+        assert f.invoke.await_count == 2
+        assert [row['data']['trigger'] for row in f.rows(EventType.plan_revalidated)] == ['growth']
+        assert f.scheduler.read_tasks_calls == [['pending']]
+        assert len(f.apply_calls()) == 1
+        assert f.offered() == [_offer_row(R1, 1), _offer_row(R2, 2)]
+        assert f.skipped() == []
+
+    async def test_a_host_whose_plan_phase_made_no_offers_gets_none(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        """A single-session or adopted-plan host reaches the growth pass this way (sketch row 20)."""
+        f = _make(tmp_path, monkeypatch)
+        f.stage_stamped_plan()
+
+        assert await f.wf._revalidate_on_branch_growth(_GROWTH) is None
+
+        assert [row['data']['trigger'] for row in f.rows(EventType.plan_revalidated)] == ['growth']
+        assert f.scheduler.read_tasks_calls == []
+        assert f.apply_calls() == []
         assert f.offered() == []
         assert f.skipped() == []
