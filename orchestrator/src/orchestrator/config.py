@@ -47,6 +47,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
+from shared.rider_ledger import RiderMode
 from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
 from shared.secret_env import redact_secret_env_values
 from shared.task_claimant import (
@@ -4728,6 +4729,36 @@ class ShadowEvalConfig(BaseModel):
         return self
 
 
+class RidersConfig(BaseModel):
+    """Follow-up riders (plans/followup-riders-prd.md §4.1, §3 decision 14), under ``riders:``.
+
+    A medium-or-higher host is offered held follow-ups whose lock keys fit inside its own at its
+    plan boundary. Task 8438 delivers ``observe`` only: the offers are recorded and nothing rides.
+    """
+
+    enabled: bool = Field(default=False, description='Master switch; off reads no pool and records no offer.')
+    mode: RiderMode = Field(
+        default=RiderMode.OBSERVE,
+        description='observe records offers only; shadow and offer need the rider pass of task 8439.',
+    )
+    shadow_sample: _SampleRate = Field(
+        default=0.2, description='The share of hosts whose rider pass runs in shadow mode.',
+    )
+    exclude_prd_hosts: bool = Field(
+        default=False, description='When true, a PRD host (metadata.prd_path) is offered no riders.',
+    )
+    max_offers: int = Field(default=5, ge=1, description='The most riders one host is offered.')
+
+    @field_validator('mode')
+    @classmethod
+    def _delivered_modes_only(cls, mode: RiderMode) -> RiderMode:
+        if mode is not RiderMode.OBSERVE:
+            raise ValueError(
+                f'riders.mode={mode.value} needs the rider pass of task 8439; only observe is delivered'
+            )
+        return mode
+
+
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
 
 
@@ -5750,6 +5781,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
+    riders: RidersConfig = Field(default_factory=RidersConfig)
 
     # Worktree identity guard (Fix C) — on crash-recovery / worktree reuse,
     # compare the worktree's stored title against the live DB task's title and
@@ -8500,6 +8532,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
     # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
+    # Read at each dispatch's plan boundary (workflow.py::TaskWorkflow._offer_riders), so green tier.
+    _submodel_leaf_paths('riders', RidersConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
     # which is why the old age_alpha / cpm_beta constants were never tuned.

@@ -26,6 +26,7 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'add_episode': 6750,
         'add_memory': 4750,
         'add_system_record': 2250,
+        'apply_rider_verdicts': 1000,
         'cancel_ticket': 1000,
         'clear_task_priority_override': 500,
         'commit_planning': 2500,

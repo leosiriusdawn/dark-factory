@@ -17,7 +17,7 @@ from shared.task_text_fingerprint import task_text_fingerprint
 
 from orchestrator.agents.roles import ROLES, SIMPLE_TASK, AgentRole
 from orchestrator.artifacts import PlanConfirmation, TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, RidersConfig
 from orchestrator.defect_tests import PlanCheckSite
 from orchestrator.event_store import EventType
 from orchestrator.execution_path import SelectionReason
@@ -1009,3 +1009,27 @@ async def test_the_pipeline_is_not_a_single_session_path(tmp_path: Path):
     with pytest.raises(ValueError, match='pipeline'):
         await f.wf._run_single_session(ExecutionPath.PIPELINE)
     assert f.invoked_roles == []
+
+
+# --- Rider offers (task 8438, plans/followup-riders-prd.md sketch row 20) ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', [ExecutionPath.SIMPLE_TASK, ExecutionPath.LEAF_OWNER])
+async def test_a_single_session_host_is_offered_no_riders(tmp_path: Path, path: ExecutionPath):
+    """Riders ride the pipeline's plan boundary only: a single-session host never reads the pool."""
+    f = _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', plan_to_write=_good_plan(),
+        task_metadata=_LEAF if path is ExecutionPath.LEAF_OWNER else None,
+    )
+    f.wf.config.riders = RidersConfig(enabled=True)
+    read_tasks = AsyncMock(return_value=[])
+    f.wf.scheduler.read_tasks = read_tasks
+    f.wf._check_plan = AsyncMock(return_value=None)
+
+    outcome = await f.wf._run_single_session(path)
+
+    assert outcome == WorkflowOutcome.PLANNED
+    read_tasks.assert_not_awaited()
+    rider_events = {EventType.rider_offered, EventType.rider_offers_skipped}
+    assert [c for c in f.event_emit.call_args_list if c.args and c.args[0] in rider_events] == []

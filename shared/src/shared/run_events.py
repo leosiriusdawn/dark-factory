@@ -1657,6 +1657,21 @@ class EventType(StrEnum):
     # main: sha}, the tip and main of the verdict lifted.
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
 
+    # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders,
+    # phase 'plan', at a pipeline host's plan boundary.
+    # rider_offered — one held task offered to the host and recorded on its
+    # rider_ledger.  Payload: {host: int, rider: int, rank: int (1-based),
+    # relation: 'sibling' | 'child' | 'none', mode: 'observe' | 'shadow' | 'offer'}.
+    rider_offered = 'rider_offered'
+    # rider_offers_skipped — the offer step failed for this host, which recorded
+    # no offers; reason names the failed step (pool read, selection, ledger
+    # write). A host that simply had no fitting rider, or that may not host,
+    # emits nothing, so these rows are not the count of hosts offered nothing.
+    # Payload: {host: int, reason, error: str}; reason is an
+    # orchestrator/src/orchestrator/riders.py::SkipReason value.
+    rider_offers_skipped = 'rider_offers_skipped'
+
 
 IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({
     EventType.task_pinned,

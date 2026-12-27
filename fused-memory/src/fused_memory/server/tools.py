@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, TypeAdapter
 from shared.agent_identity import AgentIdentity, parse_agent_identity
 from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
@@ -30,6 +30,7 @@ from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.pin_vocab import PinActor
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.rider_ledger import OfferedRider, RiderMode
 from shared.scheduler_overrides import (
     OverrideStore,
     OverrideValidationError,
@@ -1168,6 +1169,18 @@ def _maybe_kwargs(sentinel: object, **pairs: object) -> dict:
     (JSON cannot carry Python's ``_UNSET`` object across the wire).
     """
     return {k: v for k, v in pairs.items() if v is not sentinel}
+
+
+_RIDER_OFFERS: TypeAdapter[list[OfferedRider]] = TypeAdapter(list[OfferedRider])
+
+
+def _parse_rider_offers(offers: object) -> list[OfferedRider]:
+    """The ``apply_rider_verdicts`` offer list: a JSON list, or a str holding one.
+
+    Raises ``ValueError`` (pydantic's ``ValidationError`` or ``json.JSONDecodeError``) on any
+    other shape, which the tool's ``mcp_tool_errors`` turns into an ``{error, error_type}`` reply.
+    """
+    return _RIDER_OFFERS.validate_python(json.loads(offers) if isinstance(offers, str) else offers)
 
 
 # Cap on the un-paginated full-population get_statuses response (task 3064).
@@ -10455,6 +10468,44 @@ def create_mcp_server(
             tag=tag,
             **claimant_kwargs,
         )
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def apply_rider_verdicts(
+        project_root: ProjectRoot,
+        host_id: int,
+        # `Any`, not `list[dict] | str`, on purpose: the get_tasks(statuses: Any) precedent. A
+        # narrower annotation lets pydantic refuse a malformed payload as a raw ToolError before
+        # this tool can answer it with an {error, error_type} reply.
+        offers: Any,
+        mode: str = RiderMode.OBSERVE.value,
+    ) -> dict[str, Any]:
+        """Record a host's rider offers on each rider's metadata.rider_ledger (plans/followup-riders-prd.md §4.4).
+
+        The orchestrator harness is the one caller, at a host's plan boundary; recon stages are
+        denied it. Only the observe arm is delivered: each offer adds one to rider_ledger.offers
+        and stamps last_host and last_offered_at. Nothing else changes; metadata.files is never
+        written. mode 'shadow' and 'offer' are refused (RiderModeNotDelivered, task 8439).
+
+        Args:
+        - project_root: absolute path of the project root. host_id: the host task.
+        - offers: a list of {rider_id, rank} (rank 1-based), or a JSON string of one.
+        - mode: 'observe' (default).
+
+        Reply: {host_id, outcomes: [{rider_id, applied, reason}]}, one per offer in order.
+        applied is 'offered', or 'skipped' with reason 'not_found' or 'ledger_malformed' (left
+        as stored). A malformed payload or mode is an {error, error_type} reply.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        result = await task_interceptor.apply_rider_verdicts(
+            _normalized,
+            host_id=host_id,
+            offers=_parse_rider_offers(offers),
+            mode=RiderMode(mode),
+        )
+        return result.model_dump(mode='json')
 
     @mcp.tool()
     @mcp_tool_errors()
