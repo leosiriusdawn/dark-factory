@@ -80,7 +80,12 @@ def opened(
     *steps: dict[str, Any], offers: tuple[Offer, ...] = (Offer(R1, (A, C)), Offer(R2, (B,))), host_items: int = 0,
     host_keys: frozenset[str] = HOST_KEYS, **extra: Any,
 ) -> dict[str, Any]:
-    return opened_pass(plan(*steps, **extra), offers, host_keys=host_keys, host_item_count=host_items)
+    """A pass under way: opened over the host's plan, and *steps* tagged for an offered rider added in it."""
+    offered = {offer.rider_id for offer in offers}
+    host_steps = [item for item in steps if item.get(STEP_RIDER_KEY) not in offered]
+    document = opened_pass(plan(*host_steps, **extra), offers, host_keys=host_keys, host_item_count=host_items)
+    document['steps'] = list(steps)
+    return document
 
 
 def accepted(rider_id: int, *step_ids: str, added: tuple[str, ...] = ()) -> RiderVerdict:
@@ -366,6 +371,60 @@ class TestAbandonedPass:
         closed = closed_pass(_r1_accepted())
 
         assert abandoned_pass(closed) == closed
+
+
+class TestARiderOfferedAgain:
+    """An earlier dispatch accepted R1, the store has since released it, and this pass offers it again."""
+
+    def _host_plan(self) -> dict[str, Any]:
+        """The host's own plan with R3, which it still carries, and nothing of R1's."""
+        return plan(
+            step('s1'), step('r3', rider=R3), files=(A, B, D), **_BEFORE_MARKERS,
+            _riders=[accepted(R3, 'r3', added=(D,)).to_dict()],
+        )
+
+    def _began(self) -> dict[str, Any]:
+        """The pass opened over a plan that still holds R1's accept, file C and pending step r1."""
+        held = self._host_plan()
+        held['files'].append(C)
+        held['steps'].append(step('r1', rider=R1))
+        held[RIDERS_KEY].append(accepted(R1, 'r1', added=(C,)).to_dict())
+        return opened_pass(held, [Offer(R1, (A, C))], host_keys=HOST_KEYS, host_item_count=1)
+
+    def test_the_pass_opens_without_what_the_rider_brought(self) -> None:
+        assert closed_pass(self._began()) == self._host_plan()
+
+    def test_a_step_already_done_for_it_stays(self) -> None:
+        held = plan(step('s1'), step('r1', rider=R1, status='done'), _riders=[accepted(R1, 'r1').to_dict()])
+
+        began = opened_pass(held, [Offer(R1, (A, C))], host_keys=HOST_KEYS, host_item_count=0)
+
+        assert began['steps'] == held['steps']
+        assert rider_verdicts(began) == ()
+
+    @pytest.mark.parametrize(
+        ('invoked', 'reason', 'note'), [(True, 'too_large', 'five modules'), (False, 'pass_invalid', '')],
+        ids=['declined', 'failed-run'],
+    )
+    def test_an_answer_that_is_no_accept_leaves_nothing_of_it(self, invoked: bool, reason: str, note: str) -> None:
+        began = self._began()
+        ended = decline_offer(_ended(began), R1, 'too_large', 'five modules')
+
+        settled = _settle(began, ended, invoked=invoked).plan
+
+        assert _step_ids(settled) == ['s1', 'r3']
+        assert settled['files'] == [A, B, D]
+        assert rider_verdicts(settled) == (accepted(R3, 'r3', added=(D,)), declined(R1, reason, note))
+
+    def test_a_new_accept_owns_the_files_it_brings(self) -> None:
+        began = self._began()
+        ended = accept_offer(_ended(began, step('r1b', rider=R1)), R1, ['r1b'])
+
+        settled = _settle(began, ended)
+
+        assert settled.fault is None
+        assert settled.verdicts == (accepted(R1, 'r1b', added=(C,)),)
+        assert settled.plan['files'] == [A, B, D, C]
 
 
 class TestStepPlacement:

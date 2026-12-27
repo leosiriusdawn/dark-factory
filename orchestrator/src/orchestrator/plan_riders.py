@@ -109,7 +109,10 @@ class AcceptRefusal(StrEnum):
 
 
 class RiderPassFault(StrEnum):
-    """Why a whole pass is discarded: ``rider_pass_failed.reason``. Every offer of it is declined ``pass_invalid``."""
+    """Why a whole pass is discarded: ``rider_pass_failed.reason``. Every offer of it is declined ``pass_invalid``.
+
+    INVOCATION_ERROR is a run that failed or left a plan nothing can read.
+    """
 
     INVOCATION_ERROR = 'invocation_error'
     MODULES_CHANGED = 'modules_changed'
@@ -280,7 +283,11 @@ def parse_rider_id(text: str) -> int:
 def opened_pass(
     plan: Mapping[str, Any], offers: Iterable[OfferFacts], *, host_keys: Collection[str], host_item_count: int,
 ) -> PlanDocument:
-    """*plan* offering *offers*, with no verdict yet on any of them; verdicts on other riders stay."""
+    """*plan* offering *offers*, with no verdict yet on any of them; every other rider keeps what it has.
+
+    A rider offered again was accepted by an earlier dispatch and has left its host since, so its
+    pending steps and the files it added go too: they are this pass's to bring back.
+    """
     recorded = [
         {
             'rider_id': offer.rider_id,
@@ -291,11 +298,12 @@ def opened_pass(
         for offer in offers
     ]
     document = _copied(plan)
+    for entry in recorded:
+        document = _without_rider(document, entry['rider_id'])
     document[RIDER_OFFERS_KEY] = {
         'host_keys': sorted(host_keys), 'host_item_count': host_item_count, 'offers': recorded,
     }
-    offered = {entry['rider_id'] for entry in recorded}
-    return _with_verdicts(document, [v for v in rider_verdicts(plan) if v.rider_id not in offered])
+    return document
 
 
 def offered_riders(plan: Mapping[str, Any]) -> tuple[int, ...]:
@@ -316,7 +324,7 @@ def abandoned_pass(plan: Mapping[str, Any]) -> PlanDocument:
     """
     document = _copied(plan)
     for rider_id in offered_riders(plan):
-        document = _without_pending_steps(_without_verdict(document, rider_id), rider_id)
+        document = _without_rider(document, rider_id)
     return closed_pass(document)
 
 
@@ -425,8 +433,9 @@ def apply_outcomes(settlement: RiderSettlement, outcomes: Mapping[int, RiderOutc
     for rider_id in accepted:
         outcome = outcomes.get(rider_id)
         if outcome is None or outcome.applied is not RiderApplied.CARRIED:
-            document = _without_pending_steps(_without_verdict(document, rider_id), rider_id)
-            document = _with_verdict(document, _harness_decline(rider_id, RiderDecline.STALE_OFFER))
+            document = _with_verdict(
+                _without_rider(document, rider_id), _harness_decline(rider_id, RiderDecline.STALE_OFFER),
+            )
         else:
             verdict = _verdict_on(document, rider_id)
             assert verdict is not None
@@ -564,6 +573,11 @@ def _require_item_room(plan: Mapping[str, Any], offers: _Offers, offer: _Offer) 
             f'rider {offer.rider_id} brings {offer.item_count} item(s) and the host would hold {total}; '
             f'at most {MAX_FOLLOWUP_ITEMS} are allowed',
         )
+
+
+def _without_rider(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
+    """*plan* without *rider_id*'s verdict, the files it added and its pending steps; a step already done stays."""
+    return _without_pending_steps(_without_verdict(plan, rider_id), rider_id)
 
 
 def _without_verdict(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
