@@ -4947,7 +4947,12 @@ class TaskWorkflow:
         merge phase (a red verify's recorded failure is repaired first,
         ``merge_rejoin.py::merge_entry``), or, without its work or plan, runs
         the full pipeline (returns None); the ``task_rejoined_merge`` event
-        names which (plans/one-merge-request-per-task-prd.md D18).
+        names which (plans/one-merge-request-per-task-prd.md D18). Before
+        that event, a lock conflict at the plan-scope reconcile
+        (:meth:`_reconcile_adopted_plan_scope`, task 3263) requeues as
+        ``RequeueCause.MODULE_LOCK_CONFLICT`` and emits no merge-entry step;
+        the stamp is already consumed, so the next dispatch runs the full
+        pipeline.
         """
         record = self._merge_rejoin_record()
         if record is None or record.stamp is None:
@@ -4974,13 +4979,13 @@ class TaskWorkflow:
                 'running the full pipeline', self.task_id, record.stamp.request_id, cause.value,
             )
             return None
+        self.plan = plan
+        if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
+            return requeued
         entry = merge_entry(record.stamp)
         emit_task_rejoined_merge(
             self.event_store, task_id=self.task_id, stamp=record.stamp, step=entry.step,
         )
-        self.plan = plan
-        if (requeued := await self._reconcile_adopted_plan_scope()) is not None:
-            return requeued
         return await self._merge_and_finalise(
             branch_name,
             repair_first=(
@@ -6493,7 +6498,10 @@ class TaskWorkflow:
         revalidation, task 5732), ``_apply_revalidation_skip()``'s
         skip-path reconcile (task 6119), ``_run_single_session()``'s
         scope refinement, ``_reconcile_adopted_plan_scope()``'s adopted
-        initial plan (task 15529), the escalation-resume scope-grant path, and
+        initial plan (task 15529) and merge-resume fast paths
+        (``_resume_merge_retry_if_pending()`` and
+        ``_resume_rejoin_if_stamped()``, task 3263), the escalation-resume
+        scope-grant path, and
         ``_execute_verify_review_loop()``'s post-replan reconcile. *files*
         is the full target file set the caller wanted scope to cover (not
         just the delta) — the missing locks are re-derived from it here so

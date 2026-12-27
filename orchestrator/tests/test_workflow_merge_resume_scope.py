@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-import shared.locking
+from _allowlist_widening import WIDENED_ENTRY, WIDENED_MODULE, widen_allowlist
 from _rejoin_workflow_rig import RejoinWorkflowRig
 from _workflow_helpers import FakeMetadataBackend, _init_git_repo, wire_metadata_backend
 from shared.locking import is_file_path, strip_directory_locks
@@ -33,9 +33,6 @@ from orchestrator.workflow import WorkflowOutcome
 pytestmark = pytest.mark.medium
 
 LOCK_DEPTH = 2
-WIDENED_EXTENSION = 'widened'
-WIDENED_ENTRY = 'tests/infra/run-all-classification.widened'
-WIDENED_MODULE = 'tests/infra'
 PLAN_FILES = ['pkg/src/pkg/mod.py', WIDENED_ENTRY]
 DIVERGENCE = 'plan.files/metadata.files divergence detected'
 
@@ -59,13 +56,6 @@ ENTRIES = [
     pytest.param(merge_retry_entry, id='merge_retry_pending'),
     pytest.param(rejoin_entry, id='merge_rejoin'),
 ]
-
-
-def widen_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        shared.locking, 'FILE_EXTENSIONS', shared.locking.FILE_EXTENSIONS | {WIDENED_EXTENSION},
-    )
-    assert is_file_path(WIDENED_ENTRY)
 
 
 class _Scene(RejoinWorkflowRig):
@@ -155,6 +145,7 @@ class TestARecordAnAllowlistWideningMadeStale:
         assert outcome == WorkflowOutcome.REQUEUED
         assert scene.report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert scene.requests == []
+        assert scene.rejoin_events() == []
 
 
 @pytest.mark.asyncio
@@ -164,6 +155,8 @@ async def test_a_lock_conflict_keeps_the_merge_retry_obligation(
     scene = _Scene(tmp_path, monkeypatch, entry=merge_retry_entry, grants=False)
     widen_allowlist(monkeypatch)
 
-    await scene.run()
+    outcome = await scene.run()
 
+    assert outcome == WorkflowOutcome.REQUEUED
+    assert scene.report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
     assert scene.backend.blob.get(MERGE_RETRY_PENDING_KEY) == scene.entry[MERGE_RETRY_PENDING_KEY]
