@@ -7,6 +7,9 @@ document and returns a new one, and does no I/O: ``mcp/plan_tools.py`` and ``wor
 write plan.json around these calls. The store's half of the rules is
 fused-memory/src/fused_memory/middleware/rider_carry.py.
 
+A pass is judged whole by :func:`settle_pass`: it may only add steps tagged for a rider, and files an
+accepted rider declares. Anything else is a :class:`RiderPassFault`, and the plan it began with stands.
+
 A plan file a rider added is in the ``added_files`` of exactly one accepted verdict, so ending that
 rider's carry can take back exactly the files it brought.
 """
@@ -15,15 +18,24 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import logging
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Protocol, TypeVar
 
 from shared.followup_items import MAX_FOLLOWUP_ITEMS
-from shared.rider_ledger import RiderDecline, RiderVerdictKind
+from shared.rider_ledger import (
+    RiderApplied,
+    RiderDecline,
+    RiderMode,
+    RiderOutcome,
+    RiderVerdictKind,
+)
 
+from orchestrator.architect_phase_verdict import is_confirmed
+from orchestrator.artifacts import Plan
 from orchestrator.plan_step_vocabulary import StepStatus
 
 __all__ = [
@@ -37,14 +49,21 @@ __all__ = [
     'InvalidRiderRecord',
     'OfferFacts',
     'RiderAuthority',
+    'RiderPassFault',
+    'RiderSettlement',
     'RiderVerdict',
     'RiderVerdictRefused',
     'accept_offer',
+    'apply_outcomes',
     'decline_offer',
+    'invalid_pass',
     'may_tag_step',
+    'only_rider_steps',
     'opened_pass',
+    'pass_mode',
     'rider_record_of',
     'rider_verdicts',
+    'settle_pass',
     'with_step_placed',
 ]
 
@@ -79,6 +98,16 @@ class AcceptRefusal(StrEnum):
     STEP_CLAIMED = 'step_claimed'
     OUTSIDE_PLAN_KEYS = 'outside_plan_keys'
     ITEMS_CAP = 'items_cap'
+
+
+class RiderPassFault(StrEnum):
+    """Why a whole pass is discarded: ``rider_pass_failed.reason``. Every offer of it is declined ``pass_invalid``."""
+
+    INVOCATION_ERROR = 'invocation_error'
+    MODULES_CHANGED = 'modules_changed'
+    HOST_PLAN_CHANGED = 'host_plan_changed'
+    PLAN_UNCONFIRMED = 'plan_unconfirmed'
+    APPLY_FAILED = 'apply_failed'
 
 
 class RiderVerdictRefused(ValueError):
@@ -277,7 +306,7 @@ def accept_offer(plan: Mapping[str, Any], rider_id: int, step_ids: Sequence[str]
         rider_id=rider_id, verdict=RiderVerdictKind.ACCEPT, step_ids=tuple(dict.fromkeys(step_ids)),
         added_files=added, authority=RiderAuthority.ARCHITECT,
     )
-    return _with_verdicts(document, [*rider_verdicts(document), verdict])
+    return _with_verdict(document, verdict)
 
 
 def decline_offer(plan: Mapping[str, Any], rider_id: int, reason: str, note: str) -> PlanDocument:
@@ -291,8 +320,94 @@ def decline_offer(plan: Mapping[str, Any], rider_id: int, reason: str, note: str
         rider_id=rider_id, verdict=RiderVerdictKind.DECLINE, reason=reason, note=note,
         authority=RiderAuthority.ARCHITECT,
     )
-    document = _without_verdict(plan, rider_id)
-    return _with_verdicts(document, [*rider_verdicts(document), verdict])
+    return _with_verdict(_without_verdict(plan, rider_id), verdict)
+
+
+@dataclass(frozen=True)
+class RiderSettlement:
+    """What a pass came to: the plan to keep, and the fault that discarded the pass, if any."""
+
+    plan: PlanDocument
+    fault: RiderPassFault | None = None
+
+    @property
+    def verdicts(self) -> tuple[RiderVerdict, ...]:
+        """The one verdict on each offer of this pass, in offer order."""
+        by_rider = {verdict.rider_id: verdict for verdict in rider_verdicts(self.plan)}
+        return tuple(by_rider[rider_id] for rider_id in _Offers.of(self.plan).by_rider)
+
+
+def settle_pass(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    invoked: bool,
+    holds_host_locks: Callable[[Sequence[str]], bool],
+) -> RiderSettlement:
+    """The plan and verdicts of a pass that began with *before* and left *after*.
+
+    *invoked* is False when the architect's run failed. *holds_host_locks* answers whether a plan
+    declaring these files needs exactly the lock modules the host holds. The settled plan keeps
+    *before*'s lifecycle: the pass reviewed riders, not the host plan, so its own confirmation is
+    checked and then dropped.
+    """
+    fault = _pass_fault(before, after, invoked=invoked, holds_host_locks=holds_host_locks)
+    if fault is not None:
+        return invalid_pass(before, fault)
+    document = _copied(after)
+    for rider_id in _Offers.of(before).by_rider:
+        document = _with_settled_offer(document, rider_id)
+    brought = {path for verdict in rider_verdicts(document) for path in verdict.added_files}
+    declared = {*(before.get('files') or []), *brought}
+    document['files'] = [path for path in document.get('files') or [] if path in declared]
+    lifecycle = Plan.from_json(before).lifecycle
+    return RiderSettlement(plan=Plan.from_json(document).with_lifecycle(lifecycle).to_json())
+
+
+def invalid_pass(before: Mapping[str, Any], fault: RiderPassFault) -> RiderSettlement:
+    """The settlement of a discarded pass: *before*, every offer in it declined ``pass_invalid``."""
+    document = _copied(before)
+    for rider_id in _Offers.of(before).by_rider:
+        document = _with_verdict(document, _harness_decline(rider_id, RiderDecline.PASS_INVALID))
+    return RiderSettlement(plan=document, fault=fault)
+
+
+def apply_outcomes(settlement: RiderSettlement, outcomes: Mapping[int, RiderOutcome]) -> RiderSettlement:
+    """*settlement* after the store applied its verdicts, by rider id.
+
+    A carried rider's verdict gains the item keys the store merged. An accept with any other
+    outcome, or none, is demoted to ``stale_offer``: its pending steps and the files it brought go,
+    because that rider will be dispatched on its own.
+    """
+    document = settlement.plan
+    accepted = [verdict.rider_id for verdict in settlement.verdicts if verdict.accepted]
+    for rider_id in accepted:
+        outcome = outcomes.get(rider_id)
+        if outcome is None or outcome.applied is not RiderApplied.CARRIED:
+            document = _without_pending_steps(_without_verdict(document, rider_id), rider_id)
+            document = _with_verdict(document, _harness_decline(rider_id, RiderDecline.STALE_OFFER))
+        else:
+            verdict = _verdict_on(document, rider_id)
+            assert verdict is not None
+            document = _with_verdict(document, dataclasses.replace(verdict, merged_keys=outcome.merged_keys))
+    return dataclasses.replace(settlement, plan=document)
+
+
+def pass_mode(mode: RiderMode, *, run_id: str, host_id: int, sample: float) -> RiderMode:
+    """The mode one dispatch runs in: *mode* itself, except a shadow host outside the *sample*, which only observes.
+
+    The draw is a sha256 of the run and the host, so a dispatch gets one answer in every process.
+    """
+    if mode is not RiderMode.SHADOW:
+        return mode
+    digest = hashlib.sha256(f'{run_id}\0{host_id}'.encode()).digest()
+    draw = int.from_bytes(digest[:8], 'big') / 2**64
+    return RiderMode.SHADOW if draw < sample else RiderMode.OBSERVE
+
+
+def only_rider_steps(pending: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether steps are *pending* and every one of them is a rider's, so the host's own work is done."""
+    return bool(pending) and all(_rider_of(step) is not None for step in pending)
 
 
 def may_tag_step(plan: Mapping[str, Any], rider_id: int) -> bool:
@@ -325,6 +440,61 @@ def rider_verdicts(plan: Mapping[str, Any]) -> tuple[RiderVerdict, ...]:
 def rider_record_of(plan: Mapping[str, Any]) -> PlanDocument:
     """The rider keys *plan* carries, for a rewrite of the whole plan to carry forward."""
     return {key: copy.deepcopy(plan[key]) for key in RIDER_PLAN_KEYS if key in plan}
+
+
+def _pass_fault(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    invoked: bool,
+    holds_host_locks: Callable[[Sequence[str]], bool],
+) -> RiderPassFault | None:
+    if not invoked:
+        return RiderPassFault.INVOCATION_ERROR
+    if not holds_host_locks(after.get('files') or []):
+        return RiderPassFault.MODULES_CHANGED
+    if not _keeps_host_plan(before, after):
+        return RiderPassFault.HOST_PLAN_CHANGED
+    if not is_confirmed(Plan.from_json(after)):
+        return RiderPassFault.PLAN_UNCONFIRMED
+    return None
+
+
+def _keeps_host_plan(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
+    """Whether *after* only added to *before*: no earlier item altered, removed or moved, no untagged step, no file dropped."""
+    earlier = {step.get('id') for step in _steps(before)}
+    kept = [step for step in _steps(after) if step.get('id') in earlier]
+    added = [step for step in _steps(after) if step.get('id') not in earlier]
+    return (
+        (after.get('prerequisites') or []) == (before.get('prerequisites') or [])
+        and kept == _steps(before)
+        and all(_rider_of(step) is not None for step in added)
+        and set(before.get('files') or []) <= set(after.get('files') or [])
+    )
+
+
+def _with_settled_offer(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
+    """*plan* with one final answer to *rider_id*'s offer, and that rider's pending steps only if it is accepted.
+
+    The answer to an offer nobody answered, or an accept with no step left, is ``no_verdict``. An
+    accept names every step the plan tags for its rider, whichever the architect listed.
+    """
+    verdict = _verdict_on(plan, rider_id)
+    step_ids = tuple(str(step.get('id')) for step in _steps(plan) if _rider_of(step) == rider_id)
+    if verdict is not None and verdict.accepted and step_ids:
+        return _with_verdict(plan, dataclasses.replace(verdict, step_ids=step_ids))
+    document = _without_pending_steps(plan, rider_id)
+    if verdict is None or verdict.accepted:
+        document = _with_verdict(
+            _without_verdict(document, rider_id), _harness_decline(rider_id, RiderDecline.NO_VERDICT),
+        )
+    return document
+
+
+def _harness_decline(rider_id: int, reason: RiderDecline) -> RiderVerdict:
+    return RiderVerdict(
+        rider_id=rider_id, verdict=RiderVerdictKind.DECLINE, reason=reason.value, authority=RiderAuthority.HARNESS,
+    )
 
 
 def _require_own_steps(plan: Mapping[str, Any], rider_id: int, step_ids: Sequence[str]) -> None:
@@ -377,6 +547,23 @@ def _without_verdict(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
     }
     document = _with_verdicts(_copied(plan), kept)
     document['files'] = [path for path in document.get('files') or [] if path not in taken_back]
+    return document
+
+
+def _verdict_on(plan: Mapping[str, Any], rider_id: int) -> RiderVerdict | None:
+    return next((verdict for verdict in rider_verdicts(plan) if verdict.rider_id == rider_id), None)
+
+
+def _with_verdict(plan: Mapping[str, Any], verdict: RiderVerdict) -> PlanDocument:
+    """*plan* storing *verdict* where its rider's stands, or last when that rider has none."""
+    by_rider = {stored.rider_id: stored for stored in rider_verdicts(plan)}
+    by_rider[verdict.rider_id] = verdict
+    return _with_verdicts(_copied(plan), list(by_rider.values()))
+
+
+def _without_pending_steps(plan: Mapping[str, Any], rider_id: int) -> PlanDocument:
+    document = _copied(plan)
+    document['steps'] = [step for step in _steps(plan) if not (_rider_of(step) == rider_id and _is_pending(step))]
     return document
 
 
