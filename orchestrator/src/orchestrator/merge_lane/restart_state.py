@@ -207,7 +207,7 @@ ENTRIES: Entries = (
     *_held('host_quarantine.py', 'HostQuarantine', ('_gate_reaper_watch',), COMPONENT),
     *_held('inflight_verify.py', 'InflightVerifyCounters', ('_dead_verify_aborts', '_verify_attempts'), VERIFY_COUNTS),
     *_held('inflight_verify.py', 'InflightVerifyRun', (
-        '_attempt0_shadow', '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_item_wt_dropped',
+        '_call', '_chain', '_chain_adopting', '_chain_build_ms', '_chain_item_wt_dropped',
         '_chain_items', '_chain_lane_released', '_dispatch_facts', '_final_result', '_is_warm_path', '_item', '_lane',
         '_lease', '_merge_commit', '_merge_wt', '_req', '_ru_owned_by_handler', '_slot', '_spec_warm', '_verdicts',
         '_verify_task', '_verify_wt', '_verify_wt_handed_on', '_warm_capture'), CALL),
@@ -315,8 +315,6 @@ ENTRIES: Entries = (
         TESTS + 'test_merge_lane_restart_state_scenes.py', 'test_a_recovered_request_is_assigned_its_lane_again'))),
     *_held('types.py', 'MergeRequest', ('merge_first_enqueued_at', 'submitted_by_settle'), FIRST_ENQUEUE),
     *_held('types.py', 'MergeRequest', ('awaited_by_workflow',), WORKFLOW),
-    *_held('types.py', 'MergeRequest', ('retry_failed_only',), Dropped(
-        "a recovered request's post-merge verify retries re-verify in full", RESTART_FATE_FOLLOWUP)),
     *_held('types.py', 'MergeRequest', ('pre_rebased',), Dropped(
         'main has usually moved across a restart, so queue_store.py::reconstruct_merge_request sets it False and a '
         'recovered request is rebased before it merges', BY_DESIGN)),
@@ -374,7 +372,7 @@ ENTRIES: Entries = (
     *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_timeouts',), _lane_budget('verify timeouts', RestartTest(
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_tasks_verify_timeouts_carry_into_the_next_process'))),
     *_held('worker.py', 'SpeculativeMergeWorker', (
-        '_post_merge_verify_enospc_retries', '_post_merge_verify_narrowed_retries', '_generation_chain_counts'),
+        '_post_merge_verify_enospc_retries', '_generation_chain_counts'),
         _lane_budget('its budget kind', LANE_STATE_ROWS)),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_probe_history',), PROBE_WINDOW),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_coalesce_derailed_task_ids',), Restored('coalesce_derailed_task_ids.json', RestartTest(

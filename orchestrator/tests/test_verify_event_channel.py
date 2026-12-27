@@ -957,7 +957,7 @@ D3_CORPUS = [
         id='reify-5623-run-all-test-leg',
     ),
     pytest.param(
-        (OTHER_FIXTURES / 'reify_verify_retry' / 'run_all-failed-marker.txt').read_text(),
+        (OTHER_FIXTURES / 'verify_classify_run_all' / 'run_all-failed-marker.txt').read_text(),
         id='run_all-failed-marker',
     ),
     pytest.param(fixture_text(POOL_LOG), id='run_all-pool-log'),

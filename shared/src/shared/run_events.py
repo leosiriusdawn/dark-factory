@@ -181,20 +181,7 @@ class EventType(StrEnum):
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}
     # (depth/speculative always-present, None when absent — task 2340;
     # duration_ms, the dispatch wall time in ms, rides in data ONLY: the
-    # events.duration_ms column stays NULL for this type), PLUS
-    # two always-present retry-scope keys (task 2837, PRD verify-retry-
-    # failed-only D5) derived from spec.verify_env — the D2 failed-only retry
-    # contract the orchestrator ITSELF built and shipped to reify, NOT a reify
-    # stdout marker:
-    #   retry_scope        None | 'failed_only'.  None is unambiguously a full
-    #                      green gate; 'failed_only' is a D2-narrowed retry.
-    #   retry_subset_sizes None (full/legacy verify) | the per-suite subset
-    #                      sizes {run_all, gui, nextest_debug, nextest_release}
-    #                      (nextest_* are None if their filter file is absent/
-    #                      unreadable — INV-2 honest degrade, never a crash).
-    # Both keys are ALWAYS present (None when not narrowed) so the survey's
-    # runtime mining (milestone 5254) reads a uniform data.get('retry_scope')
-    # and can NEVER miscount a narrowed retry as a full green gate.
+    # events.duration_ms column stays NULL for this type),
     # PLUS one always-present deep merge-ahead key (task 3185, PRD γ):
     #   chain_items  int, ALWAYS >= 1, NEVER None.  The count, in CHAIN-ITEM
     #                units, of the items contained in the tree this verify

@@ -87,7 +87,11 @@ class VerifyEventChannel:
         return self.present and bool(self.run_starts or self.run_finishes)
 
     def failed_run_all_members(self) -> list[str] | None:
-        """C3 rule 3: None = no run_all reported here (the text parse governs); [] = full suite."""
+        """C3 rule 3: None = no run_all reported here, so DF names no members.
+
+        [] names no member: from an interrupted run, or from a complete one
+        that recorded no failure; :meth:`incomplete_run_cause` tells them apart.
+        """
         if not self._ran_run_all():
             return None
         if len(self.run_finishes) != self.run_starts:

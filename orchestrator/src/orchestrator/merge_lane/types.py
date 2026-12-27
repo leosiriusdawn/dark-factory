@@ -1037,28 +1037,6 @@ class MergeRequest:
     lane_assignment: LaneAssignment | None = field(default=None, kw_only=True)
     """What the queue decided about :attr:`lane` at intake; None while the narrow
     merge gate is off.  Not journaled: a re-enqueue classifies the request again."""
-    retry_failed_only: bool = field(default=False, kw_only=True)
-    """Caller-vouched flag routing this request's post-merge verify retries to
-    a failed-tests-only re-run instead of a full re-verify (PRD
-    docs/prds/verify-retry-failed-only.md task D1).
-
-    Threaded from ``merge_request(retry_failed_only=...)`` (escalation server)
-    onto the ``MergeRequest`` the merge worker dequeues, so it is visible on
-    ``req`` inside the worker's post-merge verify retry path
-    (:func:`orchestrator.merge_lane.post_merge_verify.run_post_merge_verify`).
-
-    When set, DF BUILDS THE SUBSET ITSELF (task 3059): on a classified
-    infra-transient attempt-0 red it derives the {did-not-pass} set from that
-    attempt's own per-test results plus a ``cargo nextest list`` planned probe,
-    corroborates the content-tree OID against reify's
-    ``target/reify-verify-attempt.json`` stamp, and ships the resulting
-    ``REIFY_VERIFY_RETRY_*`` contract in the retry's ``verify_env``.  reify's
-    ``verify.sh`` is the CONSUMER of that contract, not the producer of the
-    subset.  Every fail-safe route (no sidecar, no plan, a rebased tree) falls
-    back to a FULL re-verify.
-
-    Default ``False`` remains a strict no-op: no payload is built, no probe is
-    run, and every retry path behaves byte-identically."""
     awaited_by_workflow: bool = field(default=False, kw_only=True)
     """True when a TaskWorkflow awaits this request's result: a single whose
     workflow parks the task at merge-deferred on a 'superseded' outcome

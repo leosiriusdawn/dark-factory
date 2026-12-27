@@ -424,8 +424,8 @@ class _Scene:
             halt=self.halt,
             lane_context=LaneVerifyContext(
                 retry_budgets=lambda: VerifyRetryBudgets(
-                    timeouts={}, enospc_retries={}, narrowed_retries={},
-                    max_timeouts=3, max_enospc=1, max_narrowed=2,
+                    timeouts={}, enospc_retries={},
+                    max_timeouts=3, max_enospc=1,
                 ),
                 event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,

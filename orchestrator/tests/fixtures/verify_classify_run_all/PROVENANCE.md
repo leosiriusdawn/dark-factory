@@ -140,3 +140,59 @@ nested or echoed occurrences. `--- Running: ` appears on 148 lines in total; the
 (source log L8934 and L9254 — suites asserting on run_all's *own* output
 contract), which the column-0-anchored open pattern cannot match. 146 + 2 = 148
 accounts for every occurrence, so nothing nested is being missed.
+
+---
+
+## `run_all-failed-marker.txt`
+
+| | |
+|---|---|
+| **Grounding** | **Mixed.** The clean-marker tail is **contract-derived from source**, which is *weaker* than the captured run above; read this before trusting it. The partial-marker block is **producer-executed** (see below). |
+| **Source** | `/home/leo/src/reify/tests/infra/run_all.sh:26-36` (documented contract), `:1839-1841` (the emitting `echo`/`printf`), and `:683-685` (`_ra_on_term`, the partial-marker producer) |
+| **Read** | 2026-07-30; partial-marker block added 2026-07-31 |
+| **Role** | A D3 classifier corpus input, read by `orchestrator/tests/test_verify_event_channel.py::test_d3_absent_channel_classifies_as_no_channel`: it holds the real shapes of run_all's `FAILED` marker lines, and every absent event channel must classify it exactly as no channel at all. Moved here by task 9127 from the retired `reify_verify_retry/` fixtures; its bytes are unchanged. |
+
+This is **not a captured run**. The header block and the emission site are
+copied verbatim from run_all.sh; the tail below the marked divider is synthetic
+and uses only the two line formats those sites emit. It is grounded in producer
+*source* rather than producer *output*, so a drift in run_all.sh's behaviour
+that does not touch those lines would not be caught here. If a real failing
+run_all log becomes available, prefer re-capturing over keeping this.
+
+Corroboration that the bare `FAILED <names>` line is real and already consumed:
+DF's own `verify.py` classifies it via the `^FAILED\s` regex (pattern \#7b),
+which run_all.sh cites by name.
+
+### Second producer: the `(partial)` outer-timeout marker
+
+`run_all.sh:684-685` (inside `_ra_on_term`) emits a **partial** marker when an
+outer timeout SIGTERMs the run mid-flight:
+
+```
+    echo "=== FAILED: ${_names} (partial) ==="
+    printf 'FAILED %s(partial)\n' "${_names:+$_names }"
+```
+
+Those two statements were **executed in a shell on 2026-07-31** with `_names=""`
+and with `_names="a.sh b.sh"`, and their exact stdout is checked into the
+fixture under its `RENDERED PARTIAL MARKERS` heading, so this variant is
+grounded in producer *output*, not producer *source*:
+
+```
+=== FAILED:  (partial) ===
+FAILED (partial)
+=== FAILED: a.sh b.sh (partial) ===
+FAILED a.sh b.sh (partial)
+```
+
+The `${_names:+...}` guard is what makes the empty-`_names` form possible, and
+run_all.sh's own `DELIBERATE` comment (:652-663) confirms the marker is emitted
+unconditionally in that case rather than carrying a distinct interrupted token.
+The rendered block sits ABOVE the synthetic tail, so a whole-file read ends on
+the clean marker.
+
+DF names no run_all members from these text markers: which members failed is
+read only from the structured verify event channel
+(`orchestrator/src/orchestrator/verify_event_channel.py::VerifyEventChannel.failed_run_all_members`),
+where an interrupted run yields `[]`. The file's value to the classifier is that
+both marker producers' real line shapes are present in it.

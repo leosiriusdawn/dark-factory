@@ -454,7 +454,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'escalation/tests/test_server_chokepoint.py': 28,
     'escalation/tests/test_queue.py': 19,
     'escalation/tests/test_watcher.py': 11,
-    'escalation/tests/test_server.py': 8,
+    'escalation/tests/test_server.py': 6,
     'escalation/tests/test_prefix_resolver_client.py': 4,
     'escalation/tests/test_serve_escalation_mcp_fixture.py': 3,
     'escalation/tests/conftest.py': 2,

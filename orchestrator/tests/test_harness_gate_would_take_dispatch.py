@@ -39,10 +39,11 @@ def _git_config() -> GitConfig:
     )
 
 
-def _red(test_output: str) -> VerifyResult:
+def _red(test_output: str, *, run_all_failed_members: list[str] | None = None) -> VerifyResult:
     return VerifyResult(
         passed=False, test_output=test_output, lint_output='', type_output='',
         summary='red', category='test_failure', failing_leg_categories=['test_failure'],
+        run_all_failed_members=run_all_failed_members,
     )
 
 
@@ -139,7 +140,7 @@ class TestDispatcherRecordsWouldTake:
 
     async def test_a_remote_red_records_one_row_naming_the_host(self, tmp_path: Path) -> None:
         scene = await _merged_scene(tmp_path, _HARNESS_CHANGE)
-        remote = _ScriptedRemote(_red('FAILED test_new.sh\n'))
+        remote = _ScriptedRemote(_red('', run_all_failed_members=['test_new.sh']))
 
         outcome = await scene.verify(FakeVerifier(), runner=remote)
 

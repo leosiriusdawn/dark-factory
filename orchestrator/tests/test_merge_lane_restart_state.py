@@ -76,7 +76,6 @@ DROPPED_LANE_STATE = governed_exceptions(
         'orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._redispatch': Debt(TaskRef(10217)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MainHealthAutoHealRegistry._attempts': Debt(TaskRef(9176)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.merge_first_enqueued_at': Debt(TaskRef(5623)),
-        'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.retry_failed_only': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.submitted_by_settle': Debt(TaskRef(5623)),
         'orchestrator/src/orchestrator/merge_lane/verify_dispatch.py::VerifyDispatcher._counters': Debt(TaskRef(15541)),
         'orchestrator/src/orchestrator/merge_lane/worker.py::MergeMetrics._landings': Debt(TaskRef(15541)),

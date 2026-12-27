@@ -1,0 +1,24 @@
+{
+  "task_id": "9127",
+  "reason": "full_gate_record now owns the None->[] channel normalisation that the deleted select_failed_run_all_members did",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py",
+      "baseline": 38,
+      "current": 39
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py::full_gate_record",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7389,
+      "current": 7390
+    }
+  ]
+}

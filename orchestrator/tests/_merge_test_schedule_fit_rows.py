@@ -143,7 +143,6 @@ def merge_verify_data(
     scheduled: bool = True,
     units: Sequence[VerifyUnit] | None = None,
     units_recorded: bool = True,
-    retry_scope: str | None = None,
     chain_request_ids: Sequence[str] | None = None,
     chain_task_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
@@ -157,8 +156,6 @@ def merge_verify_data(
     data: dict[str, Any] = {
         'runner': LOCAL_RUNNER,
         'passed': passed,
-        'retry_scope': retry_scope,
-        'retry_subset_sizes': None,
         'units': [unit.to_dict() for unit in units] if units_recorded else None,
     }
     if chain_request_ids is not None:

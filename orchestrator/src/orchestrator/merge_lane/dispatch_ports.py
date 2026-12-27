@@ -215,10 +215,8 @@ class VerifyRetryBudgets:
 
     timeouts: MutableMapping[str, int]
     enospc_retries: MutableMapping[str, int]
-    narrowed_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
-    max_narrowed: int
 
 
 @dataclass(frozen=True)
