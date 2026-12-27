@@ -12,7 +12,14 @@ from typing import Any
 
 import pytest
 from shared.followup_items import MAX_FOLLOWUP_ITEMS
-from shared.rider_ledger import RiderApplied, RiderDecline, RiderMode, RiderOutcome, RiderSkip, RiderVerdictKind
+from shared.rider_ledger import (
+    RiderApplied,
+    RiderDecline,
+    RiderMode,
+    RiderOutcome,
+    RiderSkip,
+    RiderVerdictKind,
+)
 
 from orchestrator.plan_riders import (
     ARCHITECT_DECLINE_REASONS,
