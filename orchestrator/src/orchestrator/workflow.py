@@ -7183,9 +7183,10 @@ class TaskWorkflow:
         """
         assert self.artifacts is not None
         self.task['details'] = host.details
-        self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
-            item.model_dump(mode='json') for item in host.followup_items
-        ]
+        if host.followup_items:
+            self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
+                item.model_dump(mode='json') for item in host.followup_items
+            ]
         if self._stamped_task_text_fp() != host.text_fp_before:
             return
         stamped = self.artifacts.stamp_plan_provenance(self.session_id, task_text_fp=host.text_fp_after)

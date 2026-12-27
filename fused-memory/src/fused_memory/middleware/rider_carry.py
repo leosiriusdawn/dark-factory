@@ -253,13 +253,11 @@ async def _write_host(
     host: Mapping[str, Any],
     items: tuple[FollowupItem, ...],
 ) -> CarriedHost:
-    """Write the host's *items* and its ``Riders:`` block in one write, and describe the row before and after."""
+    """Write the host's *items*, if any, and its ``Riders:`` block in one write, and describe the row before and after."""
     details = with_riders_block(host.get('details'), await _carried_riders(tm, project_root, host_id))
+    bundle = {FOLLOWUP_ITEMS_METADATA_KEY: [item.model_dump(mode='json') for item in items]} if items else {}
     await tm.update_task(
-        str(host_id), project_root,
-        metadata=json.dumps({FOLLOWUP_ITEMS_METADATA_KEY: [item.model_dump(mode='json') for item in items]}),
-        metadata_mode='merge',
-        details=details,
+        str(host_id), project_root, metadata=json.dumps(bundle), metadata_mode='merge', details=details,
     )
     description = host.get('description')
     return CarriedHost(

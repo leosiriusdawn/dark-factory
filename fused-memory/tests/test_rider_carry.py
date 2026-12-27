@@ -410,6 +410,18 @@ class TestOfferArm:
             (item,) = (await _metadata(world, host))['followup_items']
             assert (item['key'], item['summary'], item['files']) == ('legacy-key', 'Legacy single', ['pr/legacy.py'])
 
+    async def test_a_rider_that_names_no_item_adds_no_bundle_to_a_host_without_one(self, tmp_path: Path) -> None:
+        async with sweep_world(tmp_path) as world:
+            host = await _seed_host(world)
+            r1 = await world.seed('Itemless', parent=501, files=('pr/plain.py',))
+            await world.hold_all()
+
+            result = await _offer(world, host, [_accept(r1)])
+
+            assert result.outcomes == (RiderOutcome(rider_id=r1, applied=RiderApplied.CARRIED),)
+            assert 'followup_items' not in await _metadata(world, host)
+            assert f'- rider {r1}: Itemless — items none' in (await world.row(host))['details']
+
     async def test_two_accepts_land_in_one_block_and_one_bundle(self, tmp_path: Path) -> None:
         async with sweep_world(tmp_path) as world:
             host = await _seed_host(world)
