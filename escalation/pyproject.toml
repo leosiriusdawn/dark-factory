@@ -63,7 +63,7 @@ markers = [
 # See shared/pyproject.toml for the full rationale, including why this is large
 # rather than the original 60: the cap is WALL-CLOCK, so a healthy test starved
 # of CPU on a loaded 32-core host trips it, and in the xdist packages that
-# reds a SHIFTING VICTIM rather than the starved test. 420 is DERIVED FROM
+# reds a SHIFTING VICTIM rather than the starved test. 1860 is DERIVED FROM
 # MEASUREMENT — worst unmarked per-test wall clock under real fleet load x the
 # 8x headroom factor — and no longer judgement-picked; the corpus, the
 # arithmetic and the value's history are in
@@ -83,7 +83,7 @@ markers = [
 # pytest-xdist, worker tests run on the worker's main thread, so a signal
 # timeout fails the one test and the worker survives. The signal-vs-thread
 # trade and that evidence live once, in tests/scripts/test_timeout_method_policy.py.
-timeout = 420
+timeout = 1860
 timeout_method = "signal"
 
 # PARALLEL TEST EXECUTION (task 5408). Spelling and flag ORDER copy

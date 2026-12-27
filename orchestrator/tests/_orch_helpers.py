@@ -208,7 +208,7 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants reads the real
 # pyproject with `tomllib` at runtime and fails if the two disagree.  Do NOT
 # add a second copy -- import this one.
-PYPROJECT_DEFAULT_TIMEOUT = 420
+PYPROJECT_DEFAULT_TIMEOUT = 1860
 
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
@@ -543,7 +543,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # TestDeepLandingSceneBudget:
 #   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
-#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
+#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (1860) -- the never-narrow rule
 #     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it

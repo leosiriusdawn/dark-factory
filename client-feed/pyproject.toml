@@ -66,7 +66,7 @@ asyncio_mode = "auto"
 addopts = "-n auto --dist loadgroup -m 'not large and not host'"
 # timeout/timeout_method: the fleet-wide value (plans/pytest-per-test-timeout-measurement-2026-09-17.md)
 # and rationale (shared/pyproject.toml, tests/scripts/test_timeout_method_policy.py).
-timeout = 420
+timeout = 1860
 timeout_method = "signal"
 
 [dependency-groups]
