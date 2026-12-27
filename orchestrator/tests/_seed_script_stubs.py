@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _interrupt_points import wait_until_exists
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, _run
+from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME
 from orchestrator.lane_lifecycle import POOL_ROOT_SENTINEL
 
 # reify seed-warm-lane.sh's exit code when --assume-lane-lock-held asserts a

@@ -18,8 +18,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 
-from orchestrator.git_ops import _run
 from orchestrator.rebase_drops import (
     REBASE_DROP_REF_NAMESPACE,
     DroppedCommit,

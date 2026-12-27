@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
+from _git import run as _run
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
@@ -20,7 +21,7 @@ from _seed_script_stubs import (
 )
 
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
-from orchestrator.git_ops import GitOps, WorktreeKind, _run
+from orchestrator.git_ops import GitOps, WorktreeKind
 
 pytestmark = pytest.mark.medium
 

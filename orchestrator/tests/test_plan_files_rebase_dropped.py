@@ -26,9 +26,10 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import (
     PLAN_FILES_NOT_TOUCHED_REASON_PREFIX,
     PlanFilesTouchedResult,

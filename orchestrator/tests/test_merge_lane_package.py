@@ -28,6 +28,7 @@ from typing import Any, Generic, TypeVar, assert_type
 
 import pytest
 from _free_space_fakes import ScriptedFreeSpace
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -46,7 +47,7 @@ from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 import orchestrator.merge_lane as merge_lane
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     DiscardingEscalations,
     EscalationRecord,

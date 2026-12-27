@@ -307,7 +307,7 @@ async def _init_merge_wt_with_change(merge_wt, filename='src/x.py'):
     the merge worktree it is handed, so the real derivation runs against a
     real checkout — nothing has to stand in for it.
     """
-    from orchestrator.git_ops import _run
+    from _git import run as _run
 
     seed_repo(merge_wt, _MERGE_WT_SEED)
     await _run(['git', 'checkout', '-b', 'task/42'], cwd=merge_wt)

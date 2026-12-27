@@ -79,6 +79,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import SEED_REPO_MAX_GIT_SPAWNS, seed_repo
 from _lane_episode_fakes import Clock, FakeLedgerClient
 from _offline_lane_drive import await_lane_passes
@@ -98,7 +99,7 @@ from orchestrator.flake_ledger import (
     ledger_db_path,
     read_occurrences,
 )
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import CommandRecord, Episode, EpisodeStore
@@ -1065,7 +1066,7 @@ async def test_out_of_bound_spawn_counts_are_measured_not_asserted(
     its justification changed.)
 
     SEAM VERIFICATION: identical to the sibling module's — this module also
-    does ``from orchestrator.git_ops import GitOps, _run`` at module scope,
+    does ``from _git import run as _run`` at module scope,
     and ``_advance_main`` / ``_commit_infra_stub`` (defined in THIS module) resolve
     the bare name ``_run`` through THIS module's own globals at call time, a
     reference distinct from ``orchestrator.git_ops._run`` itself that a

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _free_space_fakes import ScriptedFreeSpace
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -69,7 +70,6 @@ from orchestrator.git_ops import (
     AdvanceResult,
     GitOps,
     MergeResult,
-    _run,
 )
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch

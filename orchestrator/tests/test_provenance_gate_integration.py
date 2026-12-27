@@ -45,9 +45,9 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 
-from orchestrator.git_ops import _run
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.landing_evidence import (
     LandingMethod,

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from orchestrator.git_ops import _run
+from _git import run as _run
 
 
 async def resolution_merge(

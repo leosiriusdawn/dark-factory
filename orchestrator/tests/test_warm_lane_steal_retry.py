@@ -32,13 +32,14 @@ import logging
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import assert_isolated_git_repo
 from _seed_script_stubs import seed_default_warm_base
 from _warm_lane_assignment import assert_map_matches_record
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 

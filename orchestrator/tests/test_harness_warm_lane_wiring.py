@@ -585,7 +585,8 @@ class TestHardCancelLaneRelease:
         survives and lane stays reclaimable, because the harness's safety
         net (see class docstring) makes no release call at all.
         """
-        from orchestrator.git_ops import _run as git_run
+        from _git import run as git_run
+
         from orchestrator.scheduler import TaskAssignment
         from orchestrator.warm_lane_pool import LaneState
         from orchestrator.workflow import WorkflowOutcome
@@ -694,8 +695,9 @@ class TestHardCancelLaneRelease:
         """
         from unittest.mock import AsyncMock, MagicMock
 
+        from _git import run as git_run
+
         from orchestrator.git_ops import GitOps
-        from orchestrator.git_ops import _run as git_run
         from orchestrator.warm_lane_pool import LaneState
 
         # ── Setup: repo + harness with pool ────────────────────────────────
@@ -2107,8 +2109,9 @@ class TestLaneBranchCheckouts:
     async def test_maps_pool_lane_branches_to_bare_ids(self, tmp_path: Path):
         """Two pool lanes checked out on task/<id> branches map to {id: lane};
         a non-pool worktree on a non-task branch is filtered out."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import GitOps
-        from orchestrator.git_ops import _run as git_run
 
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -2205,8 +2208,9 @@ class TestDetachLaneCheckout:
     ):
         """WIP on the checked-out branch is committed, HEAD ends up detached,
         and both the branch and the worktree registration survive."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import GitOps
-        from orchestrator.git_ops import _run as git_run
 
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -2258,8 +2262,9 @@ class TestDetachLaneCheckout:
         self, tmp_path: Path, caplog,
     ):
         """`git checkout --detach` failing -> returns False and logs at ERROR."""
+        from _git import run as orig_run
+
         from orchestrator.git_ops import GitOps
-        from orchestrator.git_ops import _run as orig_run
 
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -2313,8 +2318,9 @@ class TestReconcileLaneCheckouts:
         before _lane-5 (the one actually holding task/3965) is ever reached —
         this is exactly the collision setup the fix must reconcile away.
         """
+        from _git import run as git_run
+
         from orchestrator.git_ops import GitOps
-        from orchestrator.git_ops import _run as git_run
 
         repo = tmp_path / 'repo'
         repo.mkdir()
@@ -2361,8 +2367,9 @@ class TestReconcileLaneCheckouts:
         """With NO reconcile, the acquire itself detaches the ownerless _lane-5
         checkout (task 5565), so it lands on another lane with the WIP intact
         instead of colliding with "already used by worktree"."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import WorktreeInfo
-        from orchestrator.git_ops import _run as git_run
         from orchestrator.warm_lane_pool import LaneState
 
         _harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
@@ -2388,8 +2395,9 @@ class TestReconcileLaneCheckouts:
     async def test_repin_on_live_status_reuses_original_lane(self, tmp_path: Path):
         """RE-PIN: a live (non-terminal) status re-pins the id to its ORIGINAL
         lane, so the next acquire reuses it (no fault) and the WIP survives."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import WorktreeInfo
-        from orchestrator.git_ops import _run as git_run
         from orchestrator.warm_lane_pool import LaneState
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
@@ -2446,8 +2454,9 @@ class TestReconcileLaneCheckouts:
         """TERMINAL status (e.g. 'done') -> DETACH (never re-pin); a fresh
         acquire lands on a different free lane and reattaches the branch —
         no 'already used by worktree' collision, WIP commit preserved."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import WorktreeInfo
-        from orchestrator.git_ops import _run as git_run
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
 
@@ -2485,8 +2494,9 @@ class TestReconcileLaneCheckouts:
     ):
         """A HEALTHY status read that OMITS the id entirely (task deleted) ->
         DETACH, same as a terminal status; a fresh acquire does not collide."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import WorktreeInfo
-        from orchestrator.git_ops import _run as git_run
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
 
@@ -2512,7 +2522,8 @@ class TestReconcileLaneCheckouts:
         (simulated via pool.restore_assignment before reconcile runs) ->
         reconcile is a no-op: detach_lane_checkout is never called and the
         lane stays ASSIGNED/attached."""
-        from orchestrator.git_ops import _run as git_run
+        from _git import run as git_run
+
         from orchestrator.warm_lane_pool import LaneState
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
@@ -2540,7 +2551,7 @@ class TestReconcileLaneCheckouts:
         """DUP-CHECKOUT: recovery pinned this id to a DIFFERENT lane
         (_lane-2); the physically-checked-out duplicate (_lane-5) is
         detached while the original pin is kept untouched."""
-        from orchestrator.git_ops import _run as git_run
+        from _git import run as git_run
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
         lane2 = git_ops.worktree_base / '_lane-2'
@@ -2566,7 +2577,7 @@ class TestReconcileLaneCheckouts:
         """NEVER-STEAL: _lane-5 is pinned to a DIFFERENT id (4031); reconcile
         must skip the dup checkout entirely rather than stealing the lane
         recovery already assigned to that other id."""
-        from orchestrator.git_ops import _run as git_run
+        from _git import run as git_run
 
         harness, git_ops, pool, lane5 = await self._make_fixture(tmp_path)
         canon = pool._match_lane(lane5)
@@ -2628,8 +2639,9 @@ class TestMidRunRecycleLeak:
         """A recycled FREE lane whose re-seed fails must not leave task/555
         checked out at the lane afterward — else the next create-once
         acquire elsewhere collides with "already used by worktree"."""
+        from _git import run as git_run
+
         from orchestrator.git_ops import GitOps, WarmLaneUnavailable
-        from orchestrator.git_ops import _run as git_run
 
         repo = tmp_path / 'repo'
         repo.mkdir()

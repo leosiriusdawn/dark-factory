@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 
@@ -14,7 +15,6 @@ from orchestrator.git_ops import (
     WarmLaneDiskPressure,
     WarmLaneUnavailable,
     WorktreeInfo,
-    _run,
 )
 
 pytestmark = pytest.mark.medium

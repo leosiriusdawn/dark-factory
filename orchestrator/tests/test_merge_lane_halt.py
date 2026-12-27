@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -32,7 +33,7 @@ from shared.branch_names import QueuedBranch
 from shared.testing_fake_clock import FakeClock
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.merge_lane.durable_state import LaneDurableState
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER, HaltKind, HaltState, OperatorHalt

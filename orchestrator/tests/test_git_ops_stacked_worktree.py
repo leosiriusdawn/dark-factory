@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _git_fault_shim import fail_git
 from _stacked_repo import (
     D_FILE,
@@ -51,7 +52,6 @@ from orchestrator.git_ops import (
     GitOps,
     StackRecordUnconfirmed,
     TrainMembership,
-    _run,
 )
 
 pytestmark = pytest.mark.medium

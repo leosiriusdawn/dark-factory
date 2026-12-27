@@ -23,6 +23,7 @@ from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fault_shim import fail_git
 from _git_fixtures import GitScene, copy_scene
 from _stacked_repo import (
@@ -78,7 +79,7 @@ from orchestrator.branch_stack import (
     restack_trial,
 )
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.ref_ledger import GitReadError, GitRunner
 
 pytestmark = pytest.mark.medium

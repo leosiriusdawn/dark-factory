@@ -19,6 +19,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
@@ -37,7 +38,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment, files_to_modules
 from orchestrator.scope_drift import (

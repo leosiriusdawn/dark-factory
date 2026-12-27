@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _packaged_defaults import load_packaged_defaults
 
@@ -28,7 +29,6 @@ from orchestrator.git_ops import (
     GitOps,
     InteractiveWorktreeInfo,
     InteractiveWorktreeLimitError,
-    _run,
 )
 from orchestrator.warm_lane_pool import LaneState
 

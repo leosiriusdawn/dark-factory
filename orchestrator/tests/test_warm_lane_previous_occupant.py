@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
@@ -23,7 +24,7 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.transcript_archive import durable_archive_path
 
 from orchestrator.config import TranscriptArchiveConfig
-from orchestrator.git_ops import GitOps, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 

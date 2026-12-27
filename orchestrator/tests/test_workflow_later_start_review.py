@@ -20,6 +20,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _review_loop_harness import review_loop_workflow
 from _stacked_holder_scene import base_on_holder, stacked_on_holder
 from _stacked_repo import add_worktree, commit_files, git, ledger_of, make_repo, rev_parse
@@ -27,7 +28,7 @@ from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import restack_own_delta
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
