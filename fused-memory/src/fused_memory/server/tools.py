@@ -10494,11 +10494,11 @@ def create_mcp_server(
           'decline'; reason only on a decline), or a JSON string of one. Mode 'offer' needs every verdict.
         - mode: 'observe' (default), 'shadow' or 'offer'.
 
-        Reply: {host_id, outcomes: [{rider_id, applied, reason, merged_keys}], host}, outcomes in
+        Reply: {host_id, outcomes: [{rider_id, applied, reason, merged_keys?}], host?}, outcomes in
         offer order. applied is 'offered', 'shadow', 'carried', 'declined', 'stale_offer' (an accept
         the store refused, counted as a decline) or 'skipped' with reason 'not_found' or
-        'ledger_malformed'. host is the host as written, null unless a rider was carried. A
-        malformed payload or mode is an {error, error_type} reply.
+        'ledger_malformed'. merged_keys (what a carry added) and host (as written) are present only
+        on a carry. A malformed payload or mode is an {error, error_type} reply.
         """
         _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
         if isinstance(_normalized, dict):

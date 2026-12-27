@@ -96,6 +96,17 @@ def _assert_only_changed(before: RiderLedger, after: RiderLedger, **changed: obj
     assert after.model_dump() == {**before.model_dump(), **changed}
 
 
+def test_merged_keys_are_written_only_when_there_are_some() -> None:
+    """An orchestrator still on the release before this field refuses it as an unknown key."""
+    ledger = RiderLedger(offers=1, last_host=11, last_offered_at=_AT)
+
+    assert ledger.model_dump(mode='json', exclude_none=True) == {
+        'offers': 1, 'declines': 0, 'last_host': 11, 'last_offered_at': _AT,
+    }
+    assert _full_ledger().model_dump(mode='json')['merged_keys'] == ['k0']
+    assert RiderLedger.model_validate(ledger.model_dump(mode='json')) == ledger
+
+
 def test_offered_returns_a_new_ledger_with_the_offer_counted() -> None:
     original = _full_ledger()
 
@@ -309,10 +320,9 @@ def test_the_apply_result_round_trips_its_wire_dict() -> None:
     wire = {
         'host_id': 500,
         'outcomes': [
-            {'rider_id': 7, 'applied': 'offered', 'reason': None, 'merged_keys': []},
-            {'rider_id': 8, 'applied': 'skipped', 'reason': 'not_found', 'merged_keys': []},
+            {'rider_id': 7, 'applied': 'offered', 'reason': None},
+            {'rider_id': 8, 'applied': 'skipped', 'reason': 'not_found'},
         ],
-        'host': None,
     }
 
     assert result.model_dump(mode='json') == wire

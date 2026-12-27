@@ -92,6 +92,7 @@ async def test_each_offer_is_recorded_on_its_ledger(tmp_path: Path) -> None:
         )
         after = await _metadata(world, r1)
         ledger = after['rider_ledger']
+        assert set(ledger) == {'offers', 'declines', 'last_host', 'last_offered_at'}
         assert ledger['offers'] == 1
         assert ledger['last_host'] == HOST
         assert datetime.fromisoformat(ledger['last_offered_at']).utcoffset() is not None
@@ -206,8 +207,7 @@ class TestMcpVerb:
 
             assert reply == {
                 'host_id': HOST,
-                'outcomes': [{'rider_id': r1, 'applied': 'offered', 'reason': None, 'merged_keys': []}],
-                'host': None,
+                'outcomes': [{'rider_id': r1, 'applied': 'offered', 'reason': None}],
             }
             assert (await _metadata(world, r1))['rider_ledger']['offers'] == 1
 
@@ -262,7 +262,7 @@ class TestMcpVerb:
 
             assert reply['outcomes'] == [
                 {'rider_id': r1, 'applied': 'carried', 'reason': None, 'merged_keys': ['r0']},
-                {'rider_id': r2, 'applied': 'declined', 'reason': None, 'merged_keys': []},
+                {'rider_id': r2, 'applied': 'declined', 'reason': None},
             ]
             stored = await world.row(host)
             assert reply['host'] == {
@@ -286,6 +286,10 @@ class TestMcpVerb:
 
             assert reply['error_type'] == 'ValueError'
             assert str(r1) in reply['error']
+
+
+def _without_write_time(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key != 'updatedAt'}
 
 
 async def _seed_host(world: SweepWorld, *, metadata: dict[str, Any] | None = None) -> int:
@@ -480,6 +484,63 @@ class TestOfferArm:
                 await _offer(world, 999999, [_decline(r1)])
 
             assert await world.row_hash() == before
+
+
+@pytest.mark.asyncio
+class TestARepeatedCall:
+    """The client's transport sends a call again when its reply is lost, so an applied carry must answer as it did."""
+
+    @pytest.mark.parametrize('carries_another', [False, True], ids=['first-carry', 'later-carry'])
+    async def test_it_answers_the_same_and_leaves_the_carry_alone(
+        self, tmp_path: Path, carries_another: bool,
+    ) -> None:
+        async with sweep_world(tmp_path) as world:
+            host = await _seed_host(world)
+            r1, r2, earlier = await _seed_riders(world, {}, {}, {})
+            if carries_another:
+                await _offer(world, host, [_accept(earlier)])
+            text_before = (await world.row(host))['details']
+            offers = [_accept(r1), _accept(r2, 2)]
+            first = await _offer(world, host, offers)
+            stored = {task_id: await world.row(task_id) for task_id in (host, r1, r2)}
+
+            repeated = await _offer(world, host, offers)
+
+            assert repeated == first
+            assert first.host is not None
+            assert first.host.text_fp_before == task_text_fingerprint('Host body', text_before)
+            for task_id, row in stored.items():
+                assert _without_write_time(await world.row(task_id)) == _without_write_time(row)
+
+    async def test_it_finishes_a_call_that_ended_before_the_host_was_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        async with sweep_world(tmp_path) as world:
+            host = await _seed_host(world)
+            (r1,) = await _seed_riders(world, {})
+            update_task = world.backend.update_task
+
+            async def dying_at_the_host(task_id: str, *args: Any, **kwargs: Any) -> Any:
+                if task_id == str(host):
+                    raise RuntimeError('the server stopped')
+                return await update_task(task_id, *args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(world.backend, 'update_task', dying_at_the_host)
+                with pytest.raises(RuntimeError):
+                    await _offer(world, host, [_accept(r1)])
+            assert (await _metadata(world, r1))['rider_of'] == host
+            assert await _item_keys(world, host) == []
+
+            repeated = await _offer(world, host, [_accept(r1)])
+
+            assert repeated.outcomes == (
+                RiderOutcome(rider_id=r1, applied=RiderApplied.CARRIED, merged_keys=('r0',)),
+            )
+            assert repeated.host is not None
+            assert repeated.host.text_fp_before == task_text_fingerprint('Host body', 'Host details')
+            assert await _item_keys(world, host) == ['r0']
+            assert f'- rider {r1}: Rider 0 — items r0' in (await world.row(host))['details']
 
 
 @pytest.mark.asyncio

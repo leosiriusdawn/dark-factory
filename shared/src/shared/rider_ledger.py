@@ -11,6 +11,10 @@ architect's or the harness's answer to it, and ``RiderApplyResult`` (its ``Rider
 their ``RiderApplied`` and ``RiderSkip`` values, and the ``CarriedHost`` record) is the reply
 rider_carry.py returns and orchestrator/src/orchestrator/riders.py::apply_result validates.
 
+The two sides are deployed at different times and refuse keys they do not know. So ``merged_keys``
+and ``host``, which the first release of these records lacked, are written only when they hold
+something, and an orchestrator still on that release can read what observe mode writes.
+
 This module does not import ``shared.task_metadata``: that module imports ``RiderLedger``
 downward for its SLICES row.
 """
@@ -19,11 +23,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import StrEnum
+from operator import not_
 from typing import Any, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     NonNegativeInt,
     PositiveInt,
     field_validator,
@@ -126,7 +132,7 @@ class RiderLedger(BaseModel):
     last_host: int | None = None
     last_decline_reason: str | None = None
     carried_at: str | None = None
-    merged_keys: tuple[str, ...] = ()
+    merged_keys: tuple[str, ...] = Field(default=(), exclude_if=not_)
     deliverable_at: str | None = None
     deferred_promotion: DeferredPromotion | None = None
 
@@ -202,7 +208,7 @@ class RiderOutcome(BaseModel):
     rider_id: int
     applied: RiderApplied
     reason: RiderSkip | None = None
-    merged_keys: tuple[str, ...] = ()
+    merged_keys: tuple[str, ...] = Field(default=(), exclude_if=not_)
 
     @model_validator(mode='after')
     def _reason_exactly_when_skipped(self) -> Self:
@@ -248,7 +254,7 @@ class RiderApplyResult(BaseModel):
 
     host_id: int
     outcomes: tuple[RiderOutcome, ...]
-    host: CarriedHost | None = None
+    host: CarriedHost | None = Field(default=None, exclude_if=not_)
 
     @model_validator(mode='after')
     def _host_exactly_when_carried(self) -> Self:

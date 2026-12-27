@@ -2766,7 +2766,7 @@ recon stage is denied. Its fields:
   are `shared/src/shared/rider_ledger.py::RiderDecline`.
 - `carried_at` and `merged_keys` are stamped in `offer` mode when a host
   accepts the rider: when the carry began, and the item keys it added to the
-  host's `followup_items`.
+  host's `followup_items`. `merged_keys` is absent when it added none.
 - `deliverable_at` and `deferred_promotion` are written by the carry's close
   and its promotion guard (γ, task 8440).
 

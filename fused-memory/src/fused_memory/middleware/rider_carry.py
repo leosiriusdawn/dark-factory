@@ -12,6 +12,10 @@ still allows is carried: the rider gains ``rider_of`` and the host's edge, and t
 rider's items and a ``Riders:`` block in its details (:mod:`.riders_block`). An accept the store no
 longer allows is a decline with reason ``stale_offer``. No task's ``metadata.files`` is ever written.
 
+An offer-mode call may arrive twice, because the client's transport sends it again when the reply is
+lost. The second call answers every carry as the first did and alters none, so the host's plan and the
+store still agree. It does count its offers and declines again.
+
 A carried rider is still held: its holder edge stays until the carry ends.
 """
 
@@ -132,11 +136,11 @@ async def _apply_answers(
     for offer in offers:
         outcome, items = await _apply_answer(tm, project_root, host_id, offer, items, at=at)
         outcomes.append(outcome)
-    carried = any(outcome.applied is RiderApplied.CARRIED for outcome in outcomes)
+    carried = frozenset(outcome.rider_id for outcome in outcomes if outcome.applied is RiderApplied.CARRIED)
     return RiderApplyResult(
         host_id=host_id,
         outcomes=tuple(outcomes),
-        host=await _write_host(tm, project_root, host_id, host, items or ()) if carried else None,
+        host=await _write_host(tm, project_root, host_id, host, items or (), carried=carried) if carried else None,
     )
 
 
@@ -157,6 +161,8 @@ async def _apply_answer(
         await _write_ledger(tm, project_root, offer.rider_id, rider.ledger.declined(offer.reason))
         return RiderOutcome(rider_id=offer.rider_id, applied=RiderApplied.DECLINED), host_items
     assert offer.verdict is RiderVerdictKind.ACCEPT
+    if rider.metadata.get(RIDER_OF_METADATA_KEY) == host_id:
+        return _carried_already(host_items, rider)
     merged = None if host_items is None else _merged_if_carriable(host_items, rider)
     if host_items is not None and merged is not None:
         merged_keys = tuple(item.key for item in merged[len(host_items):])
@@ -165,6 +171,20 @@ async def _apply_answer(
             return carried, merged
     await _write_ledger(tm, project_root, offer.rider_id, rider.ledger.declined(RiderDecline.STALE_OFFER))
     return RiderOutcome(rider_id=offer.rider_id, applied=RiderApplied.STALE_OFFER), host_items
+
+
+def _carried_already(
+    host_items: tuple[FollowupItem, ...] | None, rider: _OfferedRow,
+) -> tuple[RiderOutcome, tuple[FollowupItem, ...] | None]:
+    """The stored carry of *rider*, as the call that made it answered.
+
+    Its items are merged again, which adds them only if that call ended before it wrote the host.
+    """
+    outcome = RiderOutcome(
+        rider_id=rider.rider_id, applied=RiderApplied.CARRIED, merged_keys=rider.ledger.merged_keys,
+    )
+    merged = None if host_items is None else _merged(host_items, rider)
+    return outcome, host_items if merged is None else merged
 
 
 async def _read_offered(
@@ -210,12 +230,17 @@ def _merged_if_carriable(
         or held_by(rider.row) is None
     ):
         return None
+    merged = _merged(host_items, rider)
+    return merged if merged is not None and len(merged) <= MAX_FOLLOWUP_ITEMS else None
+
+
+def _merged(host_items: tuple[FollowupItem, ...], rider: _OfferedRow) -> tuple[FollowupItem, ...] | None:
+    """The host's items with *rider*'s added, or None when the rider's bundle does not parse."""
     try:
-        merged = merge_items(host_items, _items_of(rider.row.get('title'), rider.metadata))
+        return merge_items(host_items, _items_of(rider.row.get('title'), rider.metadata))
     except FollowupBundleInvalid as exc:
         logger.warning('rider_carry: rider %s can be carried by no host: %s', rider.rider_id, exc)
         return None
-    return merged if len(merged) <= MAX_FOLLOWUP_ITEMS else None
 
 
 async def _write_carry(
@@ -252,16 +277,27 @@ async def _write_host(
     host_id: int,
     host: Mapping[str, Any],
     items: tuple[FollowupItem, ...],
+    *,
+    carried: frozenset[int],
 ) -> CarriedHost:
-    """Write the host's *items*, if any, and its ``Riders:`` block in one write, and describe the row before and after."""
-    details = with_riders_block(host.get('details'), await _carried_riders(tm, project_root, host_id))
+    """Write the host's *items*, if any, and its ``Riders:`` block in one write, and describe the row before and after.
+
+    *carried* are the riders this call answers as carried. When the stored block already names them
+    this is a repeated call, and the text before the carry is the stored text without them.
+    """
+    stored = host.get('details')
+    riders = await _carried_riders(tm, project_root, host_id)
+    details = with_riders_block(stored, riders)
+    before = stored if details != stored else with_riders_block(
+        stored, [rider for rider in riders if rider.rider_id not in carried],
+    )
     bundle = {FOLLOWUP_ITEMS_METADATA_KEY: [item.model_dump(mode='json') for item in items]} if items else {}
     await tm.update_task(
         str(host_id), project_root, metadata=json.dumps(bundle), metadata_mode='merge', details=details,
     )
     description = host.get('description')
     return CarriedHost(
-        text_fp_before=task_text_fingerprint(description, host.get('details')),
+        text_fp_before=task_text_fingerprint(description, before),
         text_fp_after=task_text_fingerprint(description, details),
         details=details,
         followup_items=items,
