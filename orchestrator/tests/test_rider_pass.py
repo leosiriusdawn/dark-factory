@@ -7,6 +7,7 @@ through the real plan-tools functions. Sketch rows 2 to 7b, orchestrator half.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 from _rider_plan_scene import (
     CARRIED_DETAILS,
+    HELD_AT,
     HOST,
     PACKAGE_DEPTH,
     R1,
@@ -40,7 +42,14 @@ from orchestrator.branch_growth import GrowthFiring
 from orchestrator.config import RidersConfig
 from orchestrator.event_store import EventType
 from orchestrator.mcp import plan_tools
-from orchestrator.plan_riders import RIDERS_KEY, RiderAuthority, RiderVerdict, rider_verdicts
+from orchestrator.plan_riders import (
+    RIDER_OFFERS_KEY,
+    RIDERS_KEY,
+    AcceptRefusal,
+    RiderAuthority,
+    RiderVerdict,
+    rider_verdicts,
+)
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -71,6 +80,20 @@ def accept_r1_decline_r2(artifacts: TaskArtifacts) -> AgentResult:
     return RIDER_PASS_SUCCESS
 
 
+def _cancelled_run(artifacts: TaskArtifacts) -> AgentResult:
+    """The architect's run cancelled after accepting R1, leaving the session sidecar ``_invoke`` keeps on a cancel."""
+    _accept(artifacts, R1)
+    artifacts.write_agent_session('rider-pass-session', 'architect', HELD_AT)
+    raise asyncio.CancelledError
+
+
+def _cancelled_reply(_arguments: dict[str, Any]) -> dict[str, Any]:
+    raise asyncio.CancelledError
+
+
+STORE_ERROR = {'error': 'store is down', 'error_type': 'TaskmasterError'}
+
+
 def _verdict_row(rider: int, verdict: str, reason: str, authority: str, *, mode: str) -> dict[str, Any]:
     return {'mode': mode, 'host': HOST, 'rider': rider, 'verdict': verdict, 'reason': reason, 'authority': authority}
 
@@ -90,7 +113,20 @@ def _invalid_rows(mode: str) -> list[dict[str, Any]]:
 
 def _host_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """*plan* without its rider records and the stamp every write moves."""
-    return {key: value for key, value in plan.items() if key not in {RIDERS_KEY, '_created_at'}}
+    return {key: value for key, value in plan.items() if key not in {RIDERS_KEY, RIDER_OFFERS_KEY, '_created_at'}}
+
+
+def _plans_before_the_pass(f: RiderPlanScene, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """plan.json as each read of the rider pool finds it, which is before any pass has opened; filled as ``_plan`` runs."""
+    seen: list[dict[str, Any]] = []
+    read_tasks = f.scheduler.read_tasks
+
+    async def reading(**kwargs: Any) -> list[dict[str, Any]]:
+        seen.append(f.plan())
+        return await read_tasks(**kwargs)
+
+    monkeypatch.setattr(f.scheduler, 'read_tasks', reading)
+    return seen
 
 
 @pytest.mark.asyncio
@@ -98,18 +134,13 @@ class TestShadowMode:
     async def test_row_2s_the_verdicts_are_recorded_and_nothing_is_applied(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        began: list[dict[str, Any]] = []
-
-        def answer(artifacts: TaskArtifacts) -> AgentResult:
-            began.append(copy.deepcopy(artifacts.read_plan()))
-            return accept_r1_decline_r2(artifacts)
-
-        f = make_scene(tmp_path, monkeypatch, riders=SHADOW, rider_pass=answer)
+        f = make_scene(tmp_path, monkeypatch, riders=SHADOW, rider_pass=accept_r1_decline_r2)
+        before = _plans_before_the_pass(f, monkeypatch)
 
         assert await f.wf._plan() is WorkflowOutcome.PLANNED
 
         assert f.invoke.await_count == 2
-        assert f.plan() == f.wf.plan == began[0]
+        assert [f.plan()] == [f.wf.plan] == before
         assert [step['id'] for step in f.plan()['steps']] == ['step-1', 'step-2']
         assert f.apply_calls() == [{
             'project_root': str(f.config.project_root),
@@ -174,17 +205,30 @@ class TestShadowMode:
     async def test_a_cancellation_restores_the_plan_and_propagates(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        def cancelled(artifacts: TaskArtifacts) -> AgentResult:
-            _accept(artifacts, R1)
-            raise asyncio.CancelledError
-
-        f = make_scene(tmp_path, monkeypatch, riders=SHADOW, rider_pass=cancelled)
+        f = make_scene(tmp_path, monkeypatch, riders=SHADOW, rider_pass=_cancelled_run)
 
         with pytest.raises(asyncio.CancelledError):
             await f.wf._plan()
 
         assert [step['id'] for step in f.plan()['steps']] == ['step-1', 'step-2']
         assert f.apply_calls() == []
+
+    async def test_an_earlier_verdict_outlives_a_new_answer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = make_scene(
+            tmp_path, monkeypatch, riders=SHADOW, rider_pass=accept_r1_decline_r2, revalidation_skip_enabled=True,
+        )
+        earlier = RiderVerdict(
+            rider_id=R1, verdict=RiderVerdictKind.DECLINE, reason='too_large', note='five modules',
+            authority=RiderAuthority.ARCHITECT,
+        )
+        f.stage_stamped_plan(_riders=[earlier.to_dict()])
+
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        assert [row['rider'] for row in f.events_of(EventType.rider_verdict)] == [R1, R2]
+        assert rider_verdicts(f.plan()) == (earlier,)
 
     async def test_an_exit_report_the_pass_writes_is_discarded(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -237,6 +281,11 @@ OFFER = RidersConfig(enabled=True, mode=RiderMode.OFFER)
 def _scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **changes: Any) -> RiderPlanScene:
     """An offer-mode scene whose architect accepts R1 and declines R2, unless *changes* say otherwise."""
     return make_scene(tmp_path, monkeypatch, **{'riders': OFFER, 'rider_pass': accept_r1_decline_r2, **changes})
+
+
+def _accept_r1_unconfirmed(artifacts: TaskArtifacts) -> AgentResult:
+    _accept(artifacts, R1)
+    return RIDER_PASS_SUCCESS
 
 
 def _step_ids(f: RiderPlanScene) -> list[str]:
@@ -382,7 +431,7 @@ class TestOfferMode:
         def failing(_arguments: dict[str, Any]) -> dict[str, Any]:
             if failure == 'raises':
                 raise ConnectionError('fused-memory unreachable')
-            return {'error': 'store is down', 'error_type': 'TaskmasterError'}
+            return STORE_ERROR
 
         f = _scene(tmp_path, monkeypatch, reply=failing)
 
@@ -394,6 +443,81 @@ class TestOfferMode:
         assert f.events_of(EventType.rider_pass_failed) == [{'host': HOST, 'reason': 'apply_failed'}]
         assert f.events_of(EventType.rider_verdict) == _invalid_rows('offer')
         assert f.offered() == f.events_of(EventType.rider_carried) == []
+
+
+@pytest.mark.asyncio
+class TestThePassEnds:
+    """However a pass ends, the offers it opened end with it, so no later architect session can answer them."""
+
+    @pytest.mark.defect('review:8439:b4fa67e4f398')
+    @pytest.mark.parametrize(
+        'scene',
+        [
+            pytest.param({'riders': SHADOW}, id='shadow-answered'),
+            pytest.param({}, id='offer-answered'),
+            pytest.param({'rider_pass': _accept_r1_unconfirmed}, id='offer-discarded'),
+            pytest.param({'reply': STORE_ERROR}, id='offer-store-error'),
+            pytest.param({'riders': SHADOW, 'rider_pass': _cancelled_run}, id='shadow-run-cancelled'),
+            pytest.param({'rider_pass': _cancelled_run}, id='offer-run-cancelled'),
+            pytest.param({'riders': SHADOW, 'reply': _cancelled_reply}, id='shadow-store-cancelled'),
+            pytest.param({'reply': _cancelled_reply}, id='offer-store-cancelled'),
+        ],
+    )
+    async def test_no_offer_outlives_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scene: dict[str, Any],
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, **scene)
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await f.wf._plan()
+
+        assert f.invoke.await_count == 2
+        assert RIDER_OFFERS_KEY not in f.plan()
+        plan_json = f.artifacts.artifact_path('plan.json')
+        before = plan_json.read_bytes()
+        answers = [
+            plan_tools._accept_rider(f.artifacts, str(R2), 'step-1'),
+            plan_tools._decline_rider(f.artifacts, str(R2), 'too_large', 'five modules'),
+            plan_tools._add_plan_step(f.artifacts, 'late', 'impl', 'late rider work', rider_id=str(R2)),
+        ]
+        assert [answer.get('code') for answer in answers] == [AcceptRefusal.NOT_OFFERED] * 3
+        assert plan_json.read_bytes() == before
+
+    async def test_a_carried_rider_stays_accepted_and_may_gain_a_step(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch)
+        assert await f.wf._plan() is WorkflowOutcome.PLANNED
+
+        withdrawn = plan_tools._decline_rider(f.artifacts, str(R1), 'too_large', 'five modules')
+
+        assert withdrawn.get('code') == AcceptRefusal.NOT_OFFERED
+        assert rider_verdicts(f.plan())[0].accepted
+        _done(plan_tools._add_plan_step(f.artifacts, 'more', 'impl', 'more rider work', rider_id=str(R1)))
+
+    async def test_a_cancelled_store_call_puts_the_plan_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, reply=_cancelled_reply)
+        before = _plans_before_the_pass(f, monkeypatch)
+
+        with pytest.raises(asyncio.CancelledError):
+            await f.wf._plan()
+
+        assert [f.plan()] == [f.wf.plan] == before
+        assert _step_ids(f) == ['step-1', 'step-2']
+        assert RIDERS_KEY not in f.plan()
+
+    @pytest.mark.parametrize('riders', [SHADOW, OFFER], ids=['shadow', 'offer'])
+    async def test_a_cancelled_run_leaves_no_session_to_resume(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, riders: RidersConfig,
+    ) -> None:
+        f = _scene(tmp_path, monkeypatch, riders=riders, rider_pass=_cancelled_run)
+
+        with pytest.raises(asyncio.CancelledError):
+            await f.wf._plan()
+
+        assert f.artifacts.read_agent_session() is None
 
 
 @pytest.mark.asyncio

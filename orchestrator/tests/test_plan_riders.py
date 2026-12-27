@@ -37,11 +37,13 @@ from orchestrator.plan_riders import (
     RiderVerdictRefused,
     accept_offer,
     apply_outcomes,
+    closed_pass,
     decline_offer,
     invalid_pass,
     only_rider_steps,
     opened_pass,
     pass_mode,
+    require_taggable,
     rider_verdicts,
     settle_pass,
     with_step_placed,
@@ -316,6 +318,34 @@ class TestASecondVerdict:
         assert after['files'] == [A, B, C]
         assert rider_verdicts(after) == (accepted(R2, 'r2', added=(C,)), declined(R1))
         assert decline_offer(after, R2, 'too_large', 'five modules')['files'] == [A, B]
+
+
+def _r1_accepted() -> dict[str, Any]:
+    """An open pass that has accepted R1 for step r1, and not answered R2."""
+    return accept_offer(opened(step('s1'), step('r1', rider=R1)), R1, ['r1'])
+
+
+class TestClosedPass:
+    def test_it_takes_only_the_offers_out(self) -> None:
+        document = _r1_accepted()
+
+        closed = closed_pass(document)
+
+        assert RIDER_OFFERS_KEY not in closed
+        assert {**closed, RIDER_OFFERS_KEY: document[RIDER_OFFERS_KEY]} == document == _r1_accepted()
+
+    @pytest.mark.parametrize('rider_id', [R1, R2], ids=['accepted', 'unanswered'])
+    def test_it_takes_no_more_answers(self, rider_id: int) -> None:
+        closed = closed_pass(_r1_accepted())
+
+        _assert_refused(AcceptRefusal.NOT_OFFERED, lambda plan: accept_offer(plan, rider_id, ['r1']), closed)
+        _assert_refused(AcceptRefusal.NOT_OFFERED, lambda plan: decline_offer(plan, rider_id, 'too_large', 'n'), closed)
+
+    def test_only_an_accepted_rider_may_gain_a_step(self) -> None:
+        closed = closed_pass(_r1_accepted())
+
+        require_taggable(closed, R1)
+        _assert_refused(AcceptRefusal.NOT_OFFERED, lambda plan: require_taggable(plan, R2), closed)
 
 
 class TestStepPlacement:
