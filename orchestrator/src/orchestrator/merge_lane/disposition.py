@@ -164,7 +164,7 @@ class SkewEvidence:
       guards and ratchets fail on the branch's own new files (a standalone
       test against a baseline manifest), whatever landed on main.
     - ``REGISTRY_ONLY_OVERLAP``: every overlap file is a per-path registry
-      (``_PER_PATH_REGISTRY_FILES``). Such a file is touched by many unrelated
+      (``PER_PATH_REGISTRY_FILES``). Such a file is touched by many unrelated
       landings, and its failures usually concern an entry keyed by the
       branch's own path.
 
@@ -227,7 +227,7 @@ _FILE_TOKEN_RE = re.compile(
 # Files keyed by other files' paths (allowlists, debt registries). A landing
 # that touches one is touched by many unrelated changes, so overlap on it
 # alone is weak evidence (esc-4926-5, esc-5024-9, esc-4949-8).
-_PER_PATH_REGISTRY_FILES = frozenset({
+PER_PATH_REGISTRY_FILES = frozenset({
     'fused-memory/scripts/check_bare_magicmock_config.py',
     'tests/repo_guards/silent_fallthrough_allowlist.py',
 })
@@ -362,7 +362,7 @@ def _text_weak_reasons(
         reasons.add(WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID)
     if any(path.endswith('.sh') for path in candidate_files):
         reasons.add(WeakEvidenceReason.GUARD_CLASS_FAILURE)
-    if overlap_files and _PER_PATH_REGISTRY_FILES.issuperset(overlap_files):
+    if overlap_files and PER_PATH_REGISTRY_FILES.issuperset(overlap_files):
         reasons.add(WeakEvidenceReason.REGISTRY_ONLY_OVERLAP)
     return frozenset(reasons)
 

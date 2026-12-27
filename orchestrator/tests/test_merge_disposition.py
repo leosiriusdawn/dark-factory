@@ -1784,57 +1784,57 @@ _SILENT_FALLTHROUGH_FAILURE = VerifyResult(
 )
 
 
+def _classify_landing(
+    tmp_path: Path,
+    verify_result: VerifyResult,
+    landing_files: dict[str, str],
+    *,
+    confirm_on_main: bool = True,
+    real_main_head: str | None = None,
+) -> tuple[MergeFailureDisposition, SkewEvidence | None, str]:
+    """merge-base -> one landing touching *landing_files* -> a later
+    unrelated main tip. With *confirm_on_main* that tip is the real main
+    HEAD, so the landing is a confirmed ancestor; without it
+    *real_main_head* is passed through verbatim."""
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    _init_git_repo(repo)
+    for rel in landing_files:
+        merge_base = _commit_file(repo, rel, 'v1', f'init {rel}')
+    for rel, content in landing_files.items():
+        (repo / rel).write_text(content)
+        subprocess.run(['git', 'add', rel], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ['git', 'commit', '-q', '-m', 'landing on main'],
+        cwd=repo, check=True, capture_output=True,
+    )
+    landing = _head_sha(repo)
+    tip = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
+    head = tip if confirm_on_main else real_main_head
+
+    store = _make_event_store(tmp_path)
+    _emit_workflow_verify(store, '5289', passed=True, branch='task/5289')
+    disposition, observed = asyncio.run(classify_merge_failure_disposition(
+        verify_result=verify_result,
+        branch='task/5289',
+        merge_base_sha=merge_base,
+        main_sha=landing,
+        real_main_head_sha=head,
+        preexisting=False,
+        task_id='5289',
+        repo_root=repo,
+        event_store=store,
+    ))
+    return disposition, observed, landing
+
+
 class TestSkewEvidenceWeakReasons:
     """The classifier assesses every gathered bundle (promoted and degraded)
     for the conditions that make a file-overlap citation weak evidence. The
     disposition decision itself is untouched by the assessment."""
 
-    @staticmethod
-    def _classify(
-        tmp_path: Path,
-        verify_result: VerifyResult,
-        landing_files: dict[str, str],
-        *,
-        confirm_on_main: bool = True,
-        real_main_head: str | None = None,
-    ) -> tuple[MergeFailureDisposition, SkewEvidence | None, str]:
-        """merge-base -> one landing touching *landing_files* -> a later
-        unrelated main tip. With *confirm_on_main* that tip is the real main
-        HEAD, so the landing is a confirmed ancestor; without it
-        *real_main_head* is passed through verbatim."""
-        repo = tmp_path / 'repo'
-        repo.mkdir()
-        _init_git_repo(repo)
-        for rel in landing_files:
-            merge_base = _commit_file(repo, rel, 'v1', f'init {rel}')
-        for rel, content in landing_files.items():
-            (repo / rel).write_text(content)
-            subprocess.run(['git', 'add', rel], cwd=repo, check=True, capture_output=True)
-        subprocess.run(
-            ['git', 'commit', '-q', '-m', 'landing on main'],
-            cwd=repo, check=True, capture_output=True,
-        )
-        landing = _head_sha(repo)
-        tip = _commit_file(repo, 'src/z.py', 'zzz', 'later unrelated main tip')
-        head = tip if confirm_on_main else real_main_head
-
-        store = _make_event_store(tmp_path)
-        _emit_workflow_verify(store, '5289', passed=True, branch='task/5289')
-        disposition, observed = asyncio.run(classify_merge_failure_disposition(
-            verify_result=verify_result,
-            branch='task/5289',
-            merge_base_sha=merge_base,
-            main_sha=landing,
-            real_main_head_sha=head,
-            preexisting=False,
-            task_id='5289',
-            repo_root=repo,
-            event_store=store,
-        ))
-        return disposition, observed, landing
-
     def test_confirmed_node_shaped_source_overlap_is_strong(self, tmp_path: Path):
-        disposition, observed, landing = self._classify(
+        disposition, observed, landing = _classify_landing(
             tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
@@ -1847,7 +1847,7 @@ class TestSkewEvidenceWeakReasons:
     def test_unconfirmed_citation_is_weak_but_still_skew(
         self, tmp_path: Path, real_main_head: str | None,
     ):
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, _XPY_FAILURE, {'src/x.py': 'v2'},
             confirm_on_main=False, real_main_head=real_main_head,
         )
@@ -1861,7 +1861,7 @@ class TestSkewEvidenceWeakReasons:
         mixed = dataclasses.replace(
             _XPY_FAILURE, cause_hint='FAILED test_harness_kloc_cap.sh',
         )
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, mixed, {'src/x.py': 'v2', 'test_harness_kloc_cap.sh': 'v2'},
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
@@ -1869,7 +1869,7 @@ class TestSkewEvidenceWeakReasons:
         assert WeakEvidenceReason.GUARD_CLASS_FAILURE in observed.weak_reasons
 
     def test_registry_only_overlap_is_weak(self, tmp_path: Path):
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, _REGISTRY_FAILURE, {_REGISTRY_FILE: 'v2'},
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
@@ -1879,7 +1879,7 @@ class TestSkewEvidenceWeakReasons:
 
     @pytest.mark.defect('review:5289:3ac1426ff826')
     def test_silent_fallthrough_allowlist_only_overlap_is_weak(self, tmp_path: Path):
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, _SILENT_FALLTHROUGH_FAILURE, {_SILENT_FALLTHROUGH_ALLOWLIST: 'v2'},
         )
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
@@ -1888,7 +1888,7 @@ class TestSkewEvidenceWeakReasons:
         assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
 
     def test_registry_plus_named_source_overlap_is_not_registry_only(self, tmp_path: Path):
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, _REGISTRY_FAILURE,
             {_REGISTRY_FILE: 'v2', 'orchestrator/tests/test_merge_queue.py': 'v2'},
         )
@@ -1899,7 +1899,7 @@ class TestSkewEvidenceWeakReasons:
 
     def test_degraded_guard_only_bundle_is_assessed_too(self, tmp_path: Path):
         cause_hint, guard_filename, _reify_task = _LIVE_SHELL_GUARD_CAUSE_HINTS[0]
-        disposition, observed, _landing = self._classify(
+        disposition, observed, _landing = _classify_landing(
             tmp_path, _guard_failure(cause_hint), {guard_filename: 'v2'},
         )
         assert disposition == MergeFailureDisposition.INDETERMINATE
@@ -1914,7 +1914,7 @@ class TestSkewEvidenceWeakReasons:
             _XPY_FAILURE,
             test_output='FAILED src/x.py::test_bar@merge_lane_ratchet - AssertionError',
         )
-        _disposition, observed, _landing = self._classify(
+        _disposition, observed, _landing = _classify_landing(
             tmp_path, grouped, {'src/x.py': 'v2'},
         )
         assert observed is not None
@@ -1946,7 +1946,7 @@ class TestPerPathRegistryFiles:
                 f' - AssertionError: stale entry in {path}'
             ),
         )
-        _disposition, observed, _landing = TestSkewEvidenceWeakReasons._classify(
+        _disposition, observed, _landing = _classify_landing(
             tmp_path, failure, {path: 'v2'},
         )
         assert observed is not None
