@@ -2491,9 +2491,9 @@ class TaskWorkflow:
         # Guard: all members must be merge-deferred.
         # Trust self's just-written status (the get_tasks read may lag the write).
         def _effective_status(m: dict) -> str:
-            return 'merge-deferred' if str(m.get('id')) == self.task_id else str(m.get('status', 'unknown'))
+            return TaskStatus.MERGE_DEFERRED if str(m.get('id')) == self.task_id else str(m.get('status', 'unknown'))
 
-        if not all(_effective_status(m) == 'merge-deferred' for m in members):
+        if not all(_effective_status(m) == TaskStatus.MERGE_DEFERRED for m in members):
             return None
 
         # Guard: self must be the tip (highest order → members[-1] after ascending sort).
@@ -2709,7 +2709,7 @@ class TaskWorkflow:
             # Exclude non-in-progress statuses (done, blocked, cancelled,
             # merge-deferred, deferred, …) — defence-in-depth against the
             # server-side filter missing any edge case.
-            if task.get('status') != 'in-progress':
+            if task.get('status') != TaskStatus.IN_PROGRESS:
                 continue
             # Exclude tasks already assigned to a train.
             metadata: dict = task.get('metadata') or {}
@@ -5664,7 +5664,7 @@ class TaskWorkflow:
             row carries no terminal decision and the caller should carry on.
         """
         current_status = await self.scheduler.get_status(self.task_id)
-        if current_status == 'done':
+        if current_status == TaskStatus.DONE:
             logger.info(
                 'Task %s: steward set status to done %s — preserving',
                 self.task_id, context,
@@ -10138,7 +10138,7 @@ class TaskWorkflow:
             logger.info('Task %s: dependency %s offers no landing: it is unreadable', self.task_id, dep_id)
             return DependencySkip(dep_id, DependencySkipReason.unreadable, None)
         status = dependency.get('status')
-        if status != 'done':
+        if status != TaskStatus.DONE:
             logger.info(
                 'Task %s: dependency %s offers no landing: its status is %r, not done',
                 self.task_id, dep_id, status,
@@ -10640,10 +10640,10 @@ class TaskWorkflow:
         found_on_main reconciler, which is itself guarded by the same shared
         decision, so this degradation closes a loop rather than opening one.
         """
-        status = outcome.status
+        merge_result = outcome.status
         landed = outcome.merge_sha
-        if status in SUCCESS_TRANSIENT_MERGE_STATUSES:
-            if status == 'done' and landed:
+        if merge_result in SUCCESS_TRANSIENT_MERGE_STATUSES:
+            if merge_result == 'done' and landed:
                 block = await self._delivered_checks_block(
                     self.task_id, (self.task.get('metadata') or {}),
                     site='architect-desync-merge-landed',
@@ -10683,23 +10683,23 @@ class TaskWorkflow:
             logger.info(
                 'Task %s: architect-desync merge outcome %r — no-op (task '
                 'stays blocked; a later sweep re-drives)',
-                self.task_id, status,
+                self.task_id, merge_result,
             )
             return
 
-        if status not in DURABLE_MERGE_FAILURE_STATUSES:
+        if merge_result not in DURABLE_MERGE_FAILURE_STATUSES:
             logger.error(
                 'Task %s: architect-desync merge returned UNCLASSIFIED status '
                 '%r — treating as a durable failure (classify it into '
                 'DURABLE_MERGE_FAILURE_STATUSES or '
                 'SUCCESS_TRANSIENT_MERGE_STATUSES)',
-                self.task_id, status,
+                self.task_id, merge_result,
             )
         else:
             logger.warning(
                 'Task %s: architect-desync merge failed durably (%s) — task '
                 'stays blocked',
-                self.task_id, status,
+                self.task_id, merge_result,
             )
         if self.event_store:
             self.event_store.emit(
@@ -10708,10 +10708,10 @@ class TaskWorkflow:
                 phase='merge',
                 data={
                     'decision': 'merge_failed',
-                    'status': status,
+                    'status': merge_result,
                     'tip': tip,
                     'reason': outcome.reason,
-                    'classified': status in DURABLE_MERGE_FAILURE_STATUSES,
+                    'classified': merge_result in DURABLE_MERGE_FAILURE_STATUSES,
                 },
             )
         self._file_architect_merge_failed(outcome, tip=tip)
@@ -20396,7 +20396,7 @@ class TaskWorkflow:
         ``SetTaskStatusRejected`` guard and ``_handle_terminal_exit_on_block``'s
         sub-case 0 — so they cannot drift.
         """
-        if exc.old_status == 'cancelled':
+        if exc.old_status == TaskStatus.CANCELLED:
             logger.info(
                 'Task %s: cancelled out-of-band; aborting gracefully '
                 '(no reopen, no escalation)',
@@ -21413,7 +21413,7 @@ class TaskWorkflow:
 
         parked_members = [
             c for c in candidates
-            if c != self.task_id and statuses.get(c) == 'merge-deferred'
+            if c != self.task_id and statuses.get(c) == TaskStatus.MERGE_DEFERRED
         ]
         return cast('TrainState', {
             'id': train_id,
@@ -23168,7 +23168,7 @@ class TaskWorkflow:
         # Single fresh read of the store — a terminal/deferred status always
         # wins, regardless of what (if anything) the channel produced.
         status = await self.scheduler.get_status(self.task_id)
-        if status in TERMINAL_STATUSES or status == 'deferred':
+        if status in TERMINAL_STATUSES or status == TaskStatus.DEFERRED:
             return StewardTerminalDecision(new_status=TaskStatus(status))
         if outcome is not None:
             # Open-L1 hand-off override (_open_l1_handoffs, review fix): a

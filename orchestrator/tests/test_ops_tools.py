@@ -586,8 +586,8 @@ async def test_no_slot_non_in_progress_status_not_parked(queue, status):
     """The park trigger stays narrow: ONLY 'in-progress' is ever parked.
 
     Regression guard against widening the guard in ``release_workflow`` from a
-    positive ``cur == 'in-progress'`` equality test into anything negative
-    (``cur not in TERMINAL_STATUSES`` and friends).  Three statuses in this
+    positive ``current_status == TaskStatus.IN_PROGRESS`` equality test into
+    anything negative (``current_status not in TERMINAL_STATUSES`` and friends).  Three statuses in this
     list would be actively harmful to park, and the fourth reason is fail-safe:
 
     - ``merge-deferred``: derails atomic merge trains.  The group-merge status
