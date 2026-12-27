@@ -16,7 +16,7 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,8 +25,8 @@ import pytest
 from _cold_fallback_fixtures import bound_reporter
 from _git_fixtures import RepoSeed, _git, seed_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
+from _screen_fixtures import RecordingEvents, ScriptedRunner, head
 from _screen_fixtures import git_ops as git_ops
-from _screen_fixtures import head
 from _screen_fixtures import held_merger_lane as held_merger_lane
 from _verify_artifact_fixtures import registry_config
 from escalation.categories import EscalationCategory
@@ -147,55 +147,10 @@ def _config(
     )
 
 
-@dataclass(frozen=True)
-class RunnerCall:
-    tree: Path
-    sha: str
-    ids: tuple[str, ...]
-    prefixes: tuple[str, ...]
-    concurrent_groups: bool
-
-
 def _defect_fails(tree: Path, node_id: str) -> NodeIdResult:
     if node_id == CLEAN_ID and (tree / 'DEFECT').exists():
         return NodeIdResult('fail', f'AssertionError: {DEFECT_TEXT}')
     return NodeIdResult('pass')
-
-
-@dataclass
-class ScriptedRunner:
-    """A node-id runner that answers from the checked-out tree, recording each call."""
-
-    verdict: Any = _defect_fails
-    hangs: bool = False
-    calls: list[RunnerCall] = field(default_factory=list)
-
-    async def __call__(
-        self, tree: Path, config: OrchestratorConfig, module_configs: Sequence[ModuleConfig],
-        ids: Collection[str], *, concurrent_groups: bool = False,
-    ) -> Mapping[str, NodeIdResult]:
-        sha = head(tree) if (tree / '.git').exists() else ''
-        self.calls.append(RunnerCall(
-            tree, sha, tuple(ids), tuple(mc.prefix for mc in module_configs), concurrent_groups,
-        ))
-        if self.hangs:
-            await asyncio.Event().wait()
-        return {node_id: self.verdict(tree, node_id) for node_id in ids}
-
-    def runs_at(self, sha: str) -> list[RunnerCall]:
-        return [call for call in self.calls if call.sha == sha]
-
-
-@dataclass
-class RecordingEvents:
-    emitted: list[tuple[EventType, str | None, dict[str, Any]]] = field(default_factory=list)
-
-    def emit(self, event_type: EventType, *, task_id: str | None = None, data: dict | None = None, **_: Any) -> int:
-        self.emitted.append((event_type, task_id, dict(data or {})))
-        return len(self.emitted)
-
-    def screens(self) -> list[dict[str, Any]]:
-        return [data for event_type, _, data in self.emitted if event_type is EventType.merge_screen]
 
 
 @dataclass
@@ -344,7 +299,7 @@ async def test_red_base_is_not_blamed(repo: Path, history: History, git_ops: Git
 
 @pytest.mark.asyncio
 async def test_base_verdict_is_cached_per_sha(repo: Path, history: History, git_ops: GitOps) -> None:
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(git_ops, run_ids=runner)
     config = _config(repo)
 
@@ -400,7 +355,7 @@ async def test_a_non_verdict_id_is_an_error_not_a_pass(
 async def test_a_manifest_missing_from_the_tree_fails_open(
     repo: Path, history: History, git_ops: GitOps,
 ) -> None:
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(git_ops, run_ids=runner)
     config = _config(repo, manifest='ci/absent.yaml')
     await _assert_fails_open(screen, events, config, history, cause='ci/absent.yaml')
@@ -411,7 +366,7 @@ async def test_a_manifest_missing_from_the_tree_fails_open(
 async def test_an_unregistered_manifest_module_fails_open(
     repo: Path, history: History, git_ops: GitOps,
 ) -> None:
-    screen, events = _screen(git_ops, run_ids=ScriptedRunner())
+    screen, events = _screen(git_ops, run_ids=ScriptedRunner(_defect_fails))
     config = _config(repo, registry=('elsewhere',))
     await _assert_fails_open(screen, events, config, history, cause='not a registered module')
 
@@ -421,7 +376,7 @@ async def test_an_unregistered_manifest_module_fails_open(
 async def test_a_runner_past_the_timeout_fails_open(
     repo: Path, history: History, git_ops: GitOps,
 ) -> None:
-    screen, events = _screen(git_ops, run_ids=ScriptedRunner(hangs=True))
+    screen, events = _screen(git_ops, run_ids=ScriptedRunner(_defect_fails, hangs=True))
     config = _config(repo, timeout_secs=1.0)
     await _assert_fails_open(screen, events, config, history, cause='timed out')
 
@@ -490,7 +445,7 @@ async def test_kill_switch_runs_no_screen_code(repo: Path, history: History) -> 
     trees = _UnenterableTrees(
         lane_error=AssertionError('lane entered'), fallback_error=AssertionError('fallback entered'),
     )
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(trees, run_ids=runner)
     config = _config(repo, manifest=None)
 
@@ -546,7 +501,7 @@ async def test_a_screen_switched_off_from_its_start_closes_an_alarm_it_inherited
 async def test_a_held_lane_falls_back_to_an_ephemeral_worktree(
     repo: Path, history: History, git_ops: GitOps,
 ) -> None:
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(git_ops, run_ids=runner, lane_lock_wait_secs=0.0)
 
     decision = await _screen_item(screen, _config(repo), history.item, history.base)
@@ -566,7 +521,7 @@ async def test_a_held_lane_reports_one_cold_fallback_per_screen(
     repo: Path, history: History, git_ops: GitOps, tmp_path: Path,
 ) -> None:
     stores = bound_reporter(tmp_path / 'stores')
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, _ = _screen(
         git_ops, run_ids=runner, lane_lock_wait_secs=0.0, cold_fallbacks=stores.reporter,
     )
@@ -589,7 +544,7 @@ async def test_a_lane_git_cannot_prepare_reports_lane_prepare_failed(
 ) -> None:
     stores = bound_reporter(tmp_path / 'stores')
     trees = _UnpreparableLane(git_ops, RuntimeError('git reset --hard failed in _screen-merger'))
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(trees, run_ids=runner, cold_fallbacks=stores.reporter)
 
     await _screen_item(screen, _config(repo), history.item, history.base)
@@ -609,7 +564,7 @@ async def test_a_free_lane_reports_nothing(
     repo: Path, history: History, git_ops: GitOps, tmp_path: Path,
 ) -> None:
     stores = bound_reporter(tmp_path / 'stores')
-    screen, events = _screen(git_ops, run_ids=ScriptedRunner(), cold_fallbacks=stores.reporter)
+    screen, events = _screen(git_ops, run_ids=ScriptedRunner(_defect_fails), cold_fallbacks=stores.reporter)
 
     await _screen_item(screen, _config(repo), history.item, history.base)
 
@@ -625,7 +580,7 @@ async def test_no_lane_and_no_fallback_fails_open(repo: Path, history: History) 
         lane_error=ScreenLaneUnavailable(ScreenLane.MERGER, repo / 'x.lock', 0.1),
         fallback_error=EphemeralWorktreeError('worktree add failed'),
     )
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen, events = _screen(trees, run_ids=runner)
 
     decision = await _screen_item(screen, _config(repo), history.item, history.base)
@@ -795,7 +750,7 @@ class _RaisingEscalationQueue:
 async def test_raising_collaborators_lose_no_decision(
     repo: Path, history: History, git_ops: GitOps,
 ) -> None:
-    runner = ScriptedRunner()
+    runner = ScriptedRunner(_defect_fails)
     screen = MergeScreen(git_ops, _RaisingEvents(), _RaisingEscalationQueue(), run_ids=runner)
     config = _config(repo, error_streak_alarm=1)
 
@@ -831,7 +786,7 @@ async def test_a_raising_queue_still_lets_the_event_emit(
 async def test_a_raising_event_sink_is_logged_and_swallowed(
     repo: Path, history: History, git_ops: GitOps, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    screen = MergeScreen(git_ops, _RaisingEvents(), RecordingEscalationQueue(), run_ids=ScriptedRunner())
+    screen = MergeScreen(git_ops, _RaisingEvents(), RecordingEscalationQueue(), run_ids=ScriptedRunner(_defect_fails))
 
     with caplog.at_level(logging.WARNING, logger=_LANE_LOGGER):
         decision = await _screen_item(screen, _config(repo), history.item, history.base)
