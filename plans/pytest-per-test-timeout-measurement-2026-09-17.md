@@ -1969,16 +1969,36 @@ worse rows of the same population:
 - 247.334 s, dashboard `test_payload_budget_sweep`, local (task 14174
   addendum, 2026-12-16).
 
-None is a registered retirement, and both modules are still unmarked.
-`test_payload_budget_sweep.py` was last changed 2026-12-03 (task 8398), so its
-247.334 s row ran the module this filing's row ran. On 2026-12-27 main's
+Anchored on, they would need 2040 (253.96 and 248.789) or 1980 (247.334). The
+ruling is to stay at 1860: each of these rows predates a change to the code
+that sets its cost.
+
+- The client-feed rows come from the verifies of tasks 11543 and 11825, which
+  merged 2026-11-26 and 2026-11-27. Task 11079 then changed
+  `client-feed/tests/test_cli_criteria_results.py` itself (merged 2026-12-05:
+  its nested pytest got a private basetemp).
+- The payload sweep's cost is the module-scoped payload-fleet build. Its code
+  is in `dashboard/tests/_payload_fleet.py` and `dashboard/tests/conftest.py`,
+  not the test module, so the test module's last change (2026-12-03, task 8398)
+  dates nothing. The 247.334 s row was read on 2026-12-16. After that, tasks
+  9802 and 9852 changed `_payload_fleet.py`, and task 9816 gave `conftest.py`
+  the app-scoped CacheRegistry, all merged 2026-12-22. The filing's 227.837 s
+  row ran on task 14871's tip (`deaa728ddf`, per its attempt-1 dispatch
+  record), which holds all three. Task 15515 (merged 2026-12-26) has since
+  changed `_payload_fleet.py` again: it re-seeded each root's pending count
+  from live's on 2026-12-26 (dark-factory's 3,346 became 6,412), and
+  `/tasks`, the anchored parametrization's endpoint, now serves the compact
+  wire. That change postdates both payload rows, and its effect on the
+  build's cost is not measured here.
+
+No retirement is registered for these rows, because the archive no longer
+holds them and a retirement would exclude nothing. On 2026-12-27 main's
 `data/verify-logs/11543/` and `data/verify-logs/11825/` hold no files, and the
-post-change run below kept no `ini_default` member at >= 227.84 s. So these
-rows cannot be re-read or cited by attempt and stamp, as the other anchors'
-rows are. Kept in this file, they would need 2040 (253.96 and 248.789) or
-1980 (247.334) against the 1860 set here. This task anchors on the filing's
-row, the worst the archive holds, and leaves that choice to review. If one of
-those figures recurs, the nightly files the `ini_default:1860` slot.
+post-change run below kept no `ini_default` member at >= 227.84 s. Both
+modules are still unmarked. The anchor comment's "the worst run is kept, never
+the freshest" ranks rows measured on the code that sets the cost today. Rows
+on replaced code do not compete. If a row above the 232.5 s that 1860 admits
+recurs, the nightly files the `ini_default:1860` slot.
 
 ### Why re-size, not cheaper
 
@@ -2063,8 +2083,20 @@ row falls under the two-decimal floor.
 
 ### The cost
 
-A genuinely hung unmarked test in a bare local or agent run now surfaces after
-31 minutes, not 7. Under verify it still surfaces at 300 s.
+- A genuinely hung unmarked test in a bare local or agent run now surfaces
+  after 31 minutes, not 7. Under verify it still surfaces at 300 s.
+- A mark overrides verify's `--timeout=300` too, so the cascade's 74 mark
+  sites each now run up to 1860 s under verify before pytest-timeout fires:
+  51 `HEAVY_BARRIER` (was 540), 18 `DEEP_LANDING_SCENE` (was 1080), 4
+  `STACKED_MERGE_WAIT` (was 1080) and 1 `HOST_CAPSTONE` (was 600). Eight
+  workers (`-n 8`) give the 7200 s orchestrator leg 57600 worker-seconds.
+  Spent on nothing but hangs, that is 30 hangs at 1860 s, against 106 at
+  540 s. The leg's green work leaves far less: at W 5193.15 s (below), about
+  2007 s per worker, room for one 1860 s hang per worker against three at
+  540 s. A merge-lane regression that hangs more of them than that turns
+  per-test failures, each attributed, into one unattributed `infra_timeout`
+  (task 8402). `min_leg_budget_for_ceiling` provisions for one late hang, not
+  many. This is the price of the never-narrow rule, and it is accepted here.
 
 ### What the nightly self-check reports after this merge
 
