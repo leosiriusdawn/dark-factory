@@ -155,7 +155,6 @@ class McpErrorType(enum.StrEnum):
     FILES_TO_MODIFY_RETIRED = 'FilesToModifyRetiredError'
     ILLEGAL_TRANSITION = 'IllegalTransitionError'
     STATUS_CENSUS_UNAVAILABLE = 'StatusCensusUnavailable'
-    RIDER_MODE_NOT_DELIVERED = 'RiderModeNotDelivered'
 
 
 def wire_error_type(exc: BaseException) -> str:

@@ -2769,7 +2769,7 @@ class TaskInterceptor:
     async def apply_rider_verdicts(
         self, project_root: str, *, host_id: int, offers: Sequence[OfferedRider], mode: RiderMode,
     ) -> RiderApplyResult:
-        """Record *host_id*'s rider *offers* on their ledgers; see ``rider_carry.apply_rider_verdicts``."""
+        """Record *host_id*'s rider *offers*, and in offer mode carry the accepted; see ``rider_carry.apply_rider_verdicts``."""
         return await _apply_rider_verdicts(
             await self._ensure_taskmaster(),
             write_lock=self._write_lock(resolve_project_id(project_root)),
