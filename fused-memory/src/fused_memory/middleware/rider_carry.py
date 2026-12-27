@@ -6,10 +6,9 @@ each rider's ``metadata.rider_ledger`` (shared/src/shared/rider_ledger.py::Rider
 request and reply records (``OfferedRider``, ``RiderApplyResult``) live in that shared module too,
 so the orchestrator reads the reply through the same models this module builds it with.
 
-Task 8438 delivers the observe arm only: each offer counts on its rider's ledger, and nothing
-else about the rider changes. Its ``metadata.files`` is never written. The shadow and offer arms
-(verdicts, carries and declines) are task 8439's, and are refused here with
-:class:`RiderModeNotDelivered`.
+Observe and shadow mode write the ledger only: each offer counts on its rider's ledger, and
+nothing else about the rider changes. Its ``metadata.files`` is never written. The offer arm
+(carries and declines) is refused here with :class:`RiderModeNotDelivered`.
 """
 
 from __future__ import annotations
@@ -17,9 +16,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import ValidationError
 from shared.mcp_envelope import McpErrorType
@@ -51,9 +50,15 @@ __all__ = [
     'apply_rider_verdicts',
 ]
 
+#: The outcome a ledger-only mode reports for an offer it recorded.
+_LEDGER_ONLY: Final[Mapping[RiderMode, RiderApplied]] = {
+    RiderMode.OBSERVE: RiderApplied.OFFERED,
+    RiderMode.SHADOW: RiderApplied.SHADOW,
+}
+
 
 class RiderModeNotDelivered(TaskmasterError):
-    """A rider mode this build does not deliver: only observe is, until task 8439's rider pass."""
+    """A rider mode this build does not deliver: observe and shadow are, offer is not yet."""
 
     error_type: ClassVar[McpErrorType] = McpErrorType.RIDER_MODE_NOT_DELIVERED
     ERROR: ClassVar[str] = 'rider_mode_not_delivered'
@@ -63,7 +68,7 @@ class RiderModeNotDelivered(TaskmasterError):
         super().__init__(
             TASKMASTER_TOOL_ERROR,
             f'{self.ERROR}: riders mode {mode.value!r} needs the rider pass of task 8439; '
-            'only observe is delivered',
+            'only observe and shadow are delivered',
         )
 
 
@@ -79,23 +84,26 @@ async def apply_rider_verdicts(
 ) -> RiderApplyResult:
     """Record each of *host_id*'s *offers* on its rider's ``rider_ledger``, under the project's *write_lock*.
 
-    Raises :class:`RiderModeNotDelivered`, before any read, for a *mode* other than observe. An
+    Raises :class:`RiderModeNotDelivered`, before any read, for offer mode. An
     unknown rider, or one whose stored ledger does not parse, is SKIPPED and left unwritten; the
     remaining offers are still recorded. Each recorded offer is one merge write of the
     ``rider_ledger`` key alone.
     """
-    if mode is not RiderMode.OBSERVE:
+    recorded = _LEDGER_ONLY.get(mode)
+    if recorded is None:
         raise RiderModeNotDelivered(mode)
     at = now.isoformat()
     outcomes: list[RiderOutcome] = []
     async with write_lock:
         for offer in offers:
-            outcomes.append(await _record_offer(tm, project_root, offer.rider_id, host_id=host_id, at=at))
+            outcomes.append(await _record_offer(
+                tm, project_root, offer.rider_id, host_id=host_id, at=at, recorded=recorded,
+            ))
     return RiderApplyResult(host_id=host_id, outcomes=tuple(outcomes))
 
 
 async def _record_offer(
-    tm: TaskBackendProtocol, project_root: str, rider_id: int, *, host_id: int, at: str,
+    tm: TaskBackendProtocol, project_root: str, rider_id: int, *, host_id: int, at: str, recorded: RiderApplied,
 ) -> RiderOutcome:
     try:
         row = await tm.get_task(str(rider_id), project_root)
@@ -116,4 +124,4 @@ async def _record_offer(
         metadata=json.dumps({RIDER_LEDGER_METADATA_KEY: stamped.model_dump(mode='json', exclude_none=True)}),
         metadata_mode='merge',
     )
-    return RiderOutcome(rider_id=rider_id, applied=RiderApplied.OFFERED)
+    return RiderOutcome(rider_id=rider_id, applied=recorded)
