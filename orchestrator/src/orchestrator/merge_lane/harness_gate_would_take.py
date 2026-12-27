@@ -18,7 +18,7 @@ from shared.git_async import GitResult, run_git
 
 from orchestrator import narrow_gate_delta
 from orchestrator.event_store import EventType
-from orchestrator.merge_lane.shadow import parse_per_test_results, select_failed_run_all_members
+from orchestrator.merge_lane.shadow import parse_per_test_results
 from orchestrator.narrow_gate_class import ChangedPath, shape_miss
 from orchestrator.verify import PIPELINE_GUARD_SCRIPT, VerifyResult, pipeline_guard_answer
 from orchestrator.verify_categories import FailureCategory
@@ -87,7 +87,7 @@ def full_gate_record(verdict: VerifyResult, *, runner: str, duration_ms: int) ->
     nextest_failures = sorted(
         test for test, outcome in parse_per_test_results(verdict.test_output).items() if outcome != 'pass'
     )
-    run_all_failures = select_failed_run_all_members(verdict.test_output, verdict.run_all_failed_members)
+    run_all_failures = list(verdict.run_all_failed_members or ())
     return {
         'passed': verdict.passed,
         'timed_out': verdict.timed_out,
