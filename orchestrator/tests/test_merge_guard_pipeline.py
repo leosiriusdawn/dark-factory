@@ -40,6 +40,7 @@ from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import lane_scene_config, remerge_on_main
@@ -51,7 +52,7 @@ from shared.task_read import TaskFound, TaskRead, TaskReadFailed
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, MergeResult, _run
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.gates import DropGuardResult
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.worker import (

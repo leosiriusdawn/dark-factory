@@ -62,6 +62,7 @@ from typing import Literal
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 from escalation.queue import EscalationQueue
@@ -69,7 +70,7 @@ from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, MergeResult, _run
+from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.intake_buffers import MergeIntake
 from orchestrator.merge_lane.worker import (

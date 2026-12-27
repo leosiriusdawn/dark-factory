@@ -1186,8 +1186,10 @@ import asyncio  # noqa: E402
 from collections.abc import Callable, Sequence  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+from _git import run as _run  # noqa: E402
+
 from orchestrator.config import GitConfig  # noqa: E402
-from orchestrator.git_ops import GitOps, _run  # noqa: E402
+from orchestrator.git_ops import GitOps  # noqa: E402
 
 
 @pytest.fixture

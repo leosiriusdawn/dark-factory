@@ -72,6 +72,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fault_shim import fail_git
 from _git_fixtures import GitScene, copy_scene
 from _seed_script_stubs import seed_default_warm_base
@@ -79,7 +80,7 @@ from _seed_script_stubs import seed_default_warm_base
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackTarget
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 P_FILE = 'p.txt'

@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from _escalation_server_factory import StubHarnessOps, call_tool, dark_factory_server
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import _init_harness_state_for_test, wait_responsive
 from escalation.queue import EscalationQueue
@@ -46,7 +47,7 @@ from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
 from orchestrator.config import GitConfig, load_config
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError, _run
+from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
 from orchestrator.harness import Harness
 from orchestrator.lock_table import Edge
 from orchestrator.mcp import ops_tools

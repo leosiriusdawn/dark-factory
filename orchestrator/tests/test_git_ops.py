@@ -21,6 +21,7 @@ import pytest
 from _backdated_index_lock import REIFY_LOCK_AGE_S, index_lock_written_ago
 from _blocked_commit_fixture import commit_blocked_in_pre_commit_hook
 from _constructed_proc_table import add_git_process, empty_proc_table
+from _git import run as _run
 from _git_fixtures import (
     README_SEED,
     GitScene,
@@ -72,7 +73,6 @@ from orchestrator.git_ops import (
     WorktreeInfo,
     _assert_no_conflict_markers,
     _git_stderr_is_unresolved_ref,
-    _run,
 )
 from orchestrator.git_run import GitQueryError, WorktreeMissing
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_index_lock_holders
@@ -14610,6 +14610,10 @@ class TestRunDelegatesToSharedGitAsync:
     git_ops' call sites destructure is unchanged.
     """
 
+    @staticmethod
+    async def _git_ops_run(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+        return await git_ops_module._run(cmd, cwd=cwd)
+
     async def test_shared_helper_is_the_single_spawn_seam(self, tmp_path: Path) -> None:
         """Patching the shared entry point AS BOUND IN git_ops intercepts _run.
 
@@ -14620,14 +14624,14 @@ class TestRunDelegatesToSharedGitAsync:
         """
         sentinel = GitResult(returncode=7, stdout='intercepted', stderr='se')
         with patch('orchestrator.git_ops.run_git', return_value=sentinel) as spawn:
-            rc, out, err = await _run(['git', 'status'], cwd=tmp_path)
+            rc, out, err = await self._git_ops_run(['git', 'status'], tmp_path)
 
         assert spawn.await_count == 1, 'the spawn did not route through shared.git_async'
         assert (rc, out, err) == (7, 'intercepted', 'se')
 
     async def test_returns_the_same_three_tuple_shape(self, tmp_path: Path) -> None:
         """Not the new GitResult dataclass — no call site changes."""
-        result = await _run(['git', 'init', '-q'], cwd=tmp_path)
+        result = await self._git_ops_run(['git', 'init', '-q'], tmp_path)
 
         assert isinstance(result, tuple)
         assert len(result) == 3

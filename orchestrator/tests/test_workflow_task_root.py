@@ -13,13 +13,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _workflow_helpers import AgentStub, _build_workflow, _init_repo
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.artifacts import ARTIFACT_ROOTS, ArtifactRoot, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.dry_run_unblock import investigation_task_name
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 

@@ -31,6 +31,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
@@ -48,7 +49,7 @@ from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
 from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.speculation_controller import PermitLedger, SpeculationController

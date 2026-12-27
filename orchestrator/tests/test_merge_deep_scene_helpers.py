@@ -11,6 +11,7 @@ import hashlib
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _merge_deep_scene import (
     BranchEdit,
     _create_branch_editing,
@@ -21,8 +22,6 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import count_git_spawns
-
-from orchestrator.git_ops import _run
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 

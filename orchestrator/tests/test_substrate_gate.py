@@ -1389,7 +1389,7 @@ class TestRunSlotSubstrateFailClosed:
 
 
 async def _init_unborn_repo(repo: Path) -> None:
-    from orchestrator.git_ops import _run
+    from _git import run as _run
 
     await _run(['git', 'init', '-b', 'main'], cwd=repo)
 
@@ -1431,7 +1431,7 @@ class TestSubstrateGateForeignBandGuard:
         """A forced-True spy must stop the pre-clean removal (the stale gate
         worktree survives intact) and must be consulted with
         (gate_path, frozenset({'_substrate-gate-'}), 'substrate-gate-cleanup')."""
-        from orchestrator.git_ops import _run
+        from _git import run as _run
 
         repo = seed_repo(tmp_path / 'repo')
         h = _make_real_git_harness(repo)
@@ -1488,7 +1488,7 @@ class TestSubstrateGateForeignBandGuard:
         pre-clean sweep, so the gate succeeds exactly as before the guard was
         wired (if the guard wrongly refused its own band, `git worktree add`
         would fail on the still-registered path and the gate would FLIP)."""
-        from orchestrator.git_ops import _run
+        from _git import run as _run
 
         repo = seed_repo(tmp_path / 'repo')
         h = _make_real_git_harness(repo)
@@ -1611,7 +1611,7 @@ class TestSubstrateGatePruneChokepoint:
         """Regression (real GitOps): a stale gate worktree left by a prior
         interrupted run is still cleaned up before 'worktree add', so the
         gate proceeds normally rather than FLIPping on 'already exists'."""
-        from orchestrator.git_ops import _run
+        from _git import run as _run
 
         repo = seed_repo(tmp_path / 'repo')
         h = _make_real_git_harness(repo)

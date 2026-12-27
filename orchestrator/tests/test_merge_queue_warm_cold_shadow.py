@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _harness_store_paths import point_harness_stores_at
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config
@@ -28,7 +29,7 @@ from shared.branch_names import QueuedBranch
 from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.shadow import (
     _WARM_COLD_SHADOW_SENTINEL,
     _WARM_COLD_SHADOW_UNPARSEABLE_SENTINEL,

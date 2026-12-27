@@ -50,6 +50,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _code_default_hatch import require_code_default_config
+from _git import run as _run
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
 from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
@@ -77,7 +78,7 @@ from orchestrator.config import (
     TranscriptArchiveConfig,
 )
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState

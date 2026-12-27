@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _stacked_holder_scene import base_on_holder, stacked_on_holder
 from _stacked_repo import commit_files, fail_git_calls_starting, ledger_of, rev_parse
 
@@ -20,7 +21,7 @@ from orchestrator.branch_stack import (
     StackRecordState,
     restack_own_delta,
 )
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.review_own_delta import StackBaseReader, own_delta_review_key
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]

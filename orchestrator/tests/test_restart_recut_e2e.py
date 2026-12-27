@@ -32,6 +32,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _task_store_doubles import TaskStoreDouble
 from _workflow_helpers import (
     PLAN,
@@ -50,7 +51,7 @@ from shared.task_text_fingerprint import task_text_fingerprint
 from orchestrator.artifacts import PLAN_SCHEMA_VERSION, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.gates import PLAN_FILES_NOT_TOUCHED_REASON_PREFIX
 from orchestrator.recut_ruling import (

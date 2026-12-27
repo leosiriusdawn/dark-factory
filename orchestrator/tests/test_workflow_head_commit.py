@@ -7,11 +7,12 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _unreadable_head import make_head_unreadable
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 

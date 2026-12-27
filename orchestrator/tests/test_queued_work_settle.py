@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _orch_helpers import wait_responsive
 from _queued_work_settle_rig import (
     N_BRANCH,
@@ -48,7 +49,6 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import _run
 from orchestrator.landed_question import BuiltOnStart, LandedAnswer, LandedVerdict
 from orchestrator.lock_table import EdgeKind
 from orchestrator.own_work_replay import (

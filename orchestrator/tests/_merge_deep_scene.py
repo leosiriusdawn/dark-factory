@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _lane_scene_reads import landed_task_files
 from _merge_lane_fakes import (
@@ -69,7 +70,7 @@ from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as _mq
 from orchestrator.merge_lane.intake import enqueue_merge_request

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 
@@ -21,7 +22,6 @@ from orchestrator.git_ops import (
     GitOps,
     WarmLaneUnavailable,
     WorktreeInfo,
-    _run,
     _seed_rc_to_unavailable,
 )
 from orchestrator.warm_lane_pool import LaneState

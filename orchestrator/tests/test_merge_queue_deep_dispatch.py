@@ -42,6 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_deep_scene import (
     DEEP_SCENE_SEED,
@@ -86,7 +87,7 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig, apply_reload
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import liveness as merge_liveness
 from orchestrator.merge_lane import worker as merge_queue

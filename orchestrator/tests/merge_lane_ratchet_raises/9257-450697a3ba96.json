@@ -1,0 +1,12 @@
+{
+  "task_id": "9257",
+  "reason": "TestRunDelegatesToSharedGitAsync pins git_ops._run itself, so it must keep one private read now that the test imports of _run are gone; the class is deleted with _run by S5 beta.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_git_ops.py",
+      "baseline": 111,
+      "current": 112
+    }
+  ]
+}

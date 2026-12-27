@@ -45,11 +45,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _check_plan_targets_in_tree
 
 pytestmark = pytest.mark.medium

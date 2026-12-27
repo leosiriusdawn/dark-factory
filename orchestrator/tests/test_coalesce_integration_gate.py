@@ -322,7 +322,7 @@ class TestScenario1:
                 )
 
             # (e) All 3 member files on main after landing.
-            from orchestrator.git_ops import _run
+            from _git import run as _run
             _, main_files, _ = await _run(
                 ['git', 'ls-tree', '-r', '--name-only', 'main'],
                 cwd=git_ops.project_root,
@@ -510,7 +510,7 @@ class TestScenario2:
                 )
 
             # (d) s21 and s22 files on main after the train lands.
-            from orchestrator.git_ops import _run
+            from _git import run as _run
             _, main_files, _ = await _run(
                 ['git', 'ls-tree', '-r', '--name-only', 'main'],
                 cwd=git_ops.project_root,
@@ -676,7 +676,7 @@ class TestScenario3:
                 )
 
             # (d) s32 and s33 files on main after the train lands.
-            from orchestrator.git_ops import _run
+            from _git import run as _run
             _, main_files, _ = await _run(
                 ['git', 'ls-tree', '-r', '--name-only', 'main'],
                 cwd=git_ops.project_root,

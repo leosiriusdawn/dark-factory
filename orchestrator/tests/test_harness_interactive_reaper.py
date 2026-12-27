@@ -23,12 +23,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import HermeticMcpSession
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import ReapedInteractiveWorktree, _run
+from orchestrator.git_ops import ReapedInteractiveWorktree
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 

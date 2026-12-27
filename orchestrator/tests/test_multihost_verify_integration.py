@@ -64,6 +64,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _drift_probes import ReplayProbe
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -85,7 +86,7 @@ from test_merge_queue_concurrent_verify import (
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.fleet_heartbeat import verify_host_benches
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.liveness import (

@@ -41,10 +41,11 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _check_post_merge_equivalence
 
 pytestmark = pytest.mark.medium

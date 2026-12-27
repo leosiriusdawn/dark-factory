@@ -15,12 +15,13 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _seed_script_stubs import seed_default_warm_base
 from pydantic import ValidationError
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo, _run
+from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo
 
 pytestmark = pytest.mark.medium
 
