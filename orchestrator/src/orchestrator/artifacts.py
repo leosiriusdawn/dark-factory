@@ -30,6 +30,7 @@ from shared.session_trigger import SessionCause
 
 from orchestrator import file_mutex
 from orchestrator.config import TASK_META_DIRNAME
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.review_issue_contract import REVIEW_ISSUE_OFF_CONTRACT_FACT, check_issues
 from orchestrator.review_payload import DefectRuling, NoteDisposition, Verdict, normalize_review
 from orchestrator.scope_drift import InvalidScopeRequest, ScopeDriftReport, ScopeRequest
@@ -2305,7 +2306,7 @@ class TaskArtifacts:
         pending = []
         for collection in ('prerequisites', 'steps'):
             for item in plan.get(collection, []):
-                if isinstance(item, dict) and item.get('status') == 'pending':
+                if isinstance(item, dict) and item.get('status') == StepStatus.PENDING:
                     pending.append(item)
         return pending
 
@@ -2315,7 +2316,7 @@ class TaskArtifacts:
         completed = []
         for collection in ('prerequisites', 'steps'):
             for item in plan.get(collection, []):
-                if isinstance(item, dict) and item.get('status') == 'done':
+                if isinstance(item, dict) and item.get('status') == StepStatus.DONE:
                     completed.append(item)
         return completed
 

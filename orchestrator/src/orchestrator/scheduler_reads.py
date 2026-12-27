@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from shared.mcp_envelope import resolver_failed
 from shared.pin_vocab import OverrideSource
 from shared.scheduler_overrides import OverrideRow
+from shared.task_statuses import TaskStatus
 
 from orchestrator.pinned_tier import PinReach
 
@@ -160,4 +161,4 @@ class PriorityRead:
 
 def is_unpending_watchdog_pin(row: OverrideRow, status: str | None) -> bool:
     """A starvation-watchdog pin whose task is no longer pending: its pin goes."""
-    return row.source is OverrideSource.STARVATION_WATCHDOG and status != 'pending'
+    return row.source is OverrideSource.STARVATION_WATCHDOG and status != TaskStatus.PENDING

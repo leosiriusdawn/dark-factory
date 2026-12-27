@@ -355,8 +355,8 @@ def register_ops_tools(
         # and won't trip park-stop (threshold is 15 blocked-transitions/hour).
         parked = None
         if slot_cleared:
-            cur = await scheduler.get_status(task_id)
-            if cur == 'in-progress':
+            current_status = await scheduler.get_status(task_id)
+            if current_status == TaskStatus.IN_PROGRESS:
                 if slots.is_active(task_id):
                     # Re-check liveness AFTER the status read.  `get_status` is
                     # an MCP round-trip that yields the event loop, and the

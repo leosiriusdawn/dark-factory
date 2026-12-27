@@ -25,6 +25,7 @@ from pathlib import Path
 from orchestrator.artifacts import DebuggerAttempt, ImplementerIteration, TaskArtifacts
 from orchestrator.event_store import EventType
 from orchestrator.lane_lifecycle import LaneState
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.queued_work_view import QueuedWorkView
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,7 @@ def _derive_phase(plan: dict) -> str:
     if not isinstance(steps, list):
         raise ValueError(f"plan.json 'steps' must be a list, got {type(steps).__name__}")
     total = len(steps)
-    done = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == 'done')
+    done = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == StepStatus.DONE)
     if total == 0:
         return 'PLAN'
     if done == total:

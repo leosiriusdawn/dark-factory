@@ -24,6 +24,7 @@ from escalation.filing import EscalationFiler
 from pydantic import ValidationError
 from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskRead, TaskReadFailed
+from shared.task_statuses import TaskStatus
 
 from orchestrator.deploy_state import (
     RESTART_LANDED_PHASES,
@@ -370,7 +371,7 @@ def _row_may_hold(row: dict) -> bool:
 
 def _held_state(task_id: str, task: dict | None) -> DeployState | None:
     """*task*'s deploy state when it is a done scheduled self-deploy that still holds its dependents."""
-    if not isinstance(task, dict) or task.get('status') != 'done':
+    if not isinstance(task, dict) or task.get('status') != TaskStatus.DONE:
         return None
     metadata = task.get('metadata')
     if not isinstance(metadata, dict) or not awaits_scheduled_restart(metadata):
