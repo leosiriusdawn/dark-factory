@@ -27,18 +27,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from _whole_tree_guard import REPO_ROOT
 
 from shared.task_statuses import TaskStatus
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 SCAN_ROOTS = ('orchestrator/src',)
 SEEDED_FIXTURE = REPO_ROOT / 'shared' / 'tests' / 'fixtures' / 'task_status_literal_seeded.py'
 _TASK_STATUS_VALUES = frozenset(TaskStatus)
 #: A seeded line ends in this marker, naming the operand shape and then the literal the guard must report there.
 _SEEDED_MARKER = re.compile(r'# seeded: (\w+) ([\w-]+)$')
+#: Every operand shape the scanner reports; the seeded fixture must seed each one.
+_SHAPES = ('get', 'subscript', 'name')
 _STATUS_KEY = 'status'
 
 
@@ -106,6 +108,7 @@ def scan_file(path: Path) -> list[Finding]:
 
 
 def _seeded_lines() -> list[Finding]:
+    """The seeded findings: the kit's ``marked_lines`` reads one field per marker, and this marker carries two."""
     relative = SEEDED_FIXTURE.relative_to(REPO_ROOT).as_posix()
     return [
         Finding(relative, number, marker.group(2), marker.group(1))
@@ -116,7 +119,10 @@ def _seeded_lines() -> list[Finding]:
 
 def test_the_scanner_flags_each_seeded_comparison_and_no_control():
     expected = _seeded_lines()
-    assert expected, f'{SEEDED_FIXTURE} carries no seeded marker; the scanner would be tested against nothing'
+    assert sorted({finding.shape for finding in expected}) == sorted(_SHAPES), (
+        f'{SEEDED_FIXTURE} must seed every operand shape {_SHAPES}; '
+        f'it seeds {sorted({finding.shape for finding in expected})}'
+    )
 
     found = scan_file(SEEDED_FIXTURE)
 
