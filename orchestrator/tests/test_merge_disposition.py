@@ -34,6 +34,7 @@ import pytest
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.disposition import (
+    PER_PATH_REGISTRY_FILES,
     EvidenceStrength,
     MergeFailureDisposition,
     SkewEvidence,
@@ -1918,3 +1919,36 @@ class TestSkewEvidenceWeakReasons:
         )
         assert observed is not None
         assert observed.failing_tests == ('src/x.py::test_bar',)
+
+
+class TestPerPathRegistryFiles:
+    """Every registry entry must be a tracked path that earns
+    REGISTRY_ONLY_OVERLAP on its own, so a moved registry file cannot leave a
+    dead entry behind."""
+
+    @pytest.mark.parametrize('path', sorted(PER_PATH_REGISTRY_FILES), ids=str)
+    def test_entry_is_a_tracked_file(self, path: str):
+        checkout_root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            ['git', 'ls-files', '--error-unmatch', '--', path],
+            cwd=checkout_root, capture_output=True, text=True,
+        )
+        assert result.returncode == 0, (
+            f'registry entry {path} is not a tracked file: {result.stderr}'
+        )
+
+    @pytest.mark.parametrize('path', sorted(PER_PATH_REGISTRY_FILES), ids=str)
+    def test_entry_alone_earns_registry_only_overlap(self, tmp_path: Path, path: str):
+        failure = dataclasses.replace(
+            _REGISTRY_FAILURE,
+            test_output=(
+                'FAILED tests/test_registry_gate.py::test_registry_current'
+                f' - AssertionError: stale entry in {path}'
+            ),
+        )
+        _disposition, observed, _landing = TestSkewEvidenceWeakReasons._classify(
+            tmp_path, failure, {path: 'v2'},
+        )
+        assert observed is not None
+        assert observed.overlap_files == (path,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
