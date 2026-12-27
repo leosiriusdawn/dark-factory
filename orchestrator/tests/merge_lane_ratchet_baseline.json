@@ -161,7 +161,7 @@
     "orchestrator/src/orchestrator/merge_lane/durable_state.py": {"cognitive": 37, "function_local_imports": 0, "lines": 313, "prose_lines": 60, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/finalize_head_liveness.py": {"cognitive": 35, "function_local_imports": 0, "lines": 298, "prose_lines": 52, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/gate_reaper_watch.py": {"cognitive": 12, "function_local_imports": 0, "lines": 179, "prose_lines": 28, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/gates.py": {"cognitive": 426, "function_local_imports": 0, "lines": 4313, "prose_lines": 1721, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/gates.py": {"cognitive": 426, "function_local_imports": 0, "lines": 4316, "prose_lines": 1723, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/git_read.py": {"cognitive": 6, "function_local_imports": 0, "lines": 105, "prose_lines": 28, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/halt.py": {"cognitive": 47, "function_local_imports": 0, "lines": 358, "prose_lines": 103, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py": {"cognitive": 38, "function_local_imports": 0, "lines": 255, "prose_lines": 16, "reexport_names": 0},
