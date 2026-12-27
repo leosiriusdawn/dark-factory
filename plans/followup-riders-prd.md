@@ -977,12 +977,19 @@ What the rider pass does where §3 and §4 left it open or say otherwise. For th
   answers or none.
 - `RiderLedger` has a ninth field, `merged_keys`: the item keys the carry added to the host. Release and
   close run in fused-memory, where no plan.json is readable, and must remove exactly those keys.
+- `merged_keys` and the reply's `host` are left out while they are empty. The orchestrator fleet
+  redeploys later than fused-memory and 8438's records refuse unknown keys, so observe mode must write
+  only what 8438's did. A field γ adds to these records needs the same care.
 - The reply's `host` record (`CarriedHost`) is present exactly when a rider was carried. It holds the
   host's new `details` and `followup_items`, and the fingerprint of the host text before and after the
   write, both taken under the one lock.
 - Riders are written first, one write each, and the host last. If the host write fails, its riders name a
   host that lacks their items, which a release undoes.
 - An accept is `stale_offer` also when the host waits on the rider: the host edge would close a cycle.
+- An offer-mode call may be repeated, because the orchestrator's MCP client sends it again when a reply is
+  lost. An accept of a rider that already names this host is answered `carried` with its stored
+  `merged_keys`, and the reply's fingerprint before the carry is still the one before the first call.
+  A repeat that finds the host unwritten writes it. Offers and declines are counted again.
 
 **The plan's text fingerprint.** A carry rewrites the host's `details`, which the plan's fingerprint
 covers. The plan takes the fingerprint after the carry only if it held the one before it. Otherwise the
@@ -995,6 +1002,7 @@ they need the same rule.
 - `_stamp_architect_plan` is not re-run after the pass. The settled plan keeps the lifecycle markers it
   had before (confirmation, revalidation time, session, base commit): the pass reviewed riders, not the
   host plan. Its own `confirm_plan` is checked, then dropped.
+- `invocation_error` also covers a run that left a plan.json that cannot be read or judged.
 - `rider_pass_failed.reason` has three values beyond §4.5's two. `host_plan_changed`: an existing step or
   prerequisite was altered, removed or moved, an untagged step was added, or a declared file was dropped.
   `plan_unconfirmed`: the pass did not confirm. `apply_failed`: the store call failed, so the plan is
@@ -1002,6 +1010,10 @@ they need the same rule.
   land, the plan has no record of it, which is γ's `records_lost` release.
 - An accept the store does not carry leaves the plan again, with its pending steps and the files it
   brought. A file another accepted rider also declares stays, and moves to that verdict's `added_files`.
+- Offering a rider again first takes out what its earlier accept left in the plan: the verdict, the files
+  it added and its pending steps. A file is owned by one verdict, and the other riders that declare it are
+  known only while their offers are open. So when γ releases one of two carried riders that share an added
+  file, or that rider is offered again, the file leaves `plan.files` although the other still needs it.
 - `_rider_offers` is on disk only while a pass runs. Shadow mode and a cancelled pass put back the plan
   as it was before the offers were written. Offer mode drops the record in its last plan write, after
   the store has answered. So outside a pass, `accept_rider`, `decline_rider` and a step for a rider not
