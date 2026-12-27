@@ -422,12 +422,10 @@ async def _classify_disposition_for_outcome(
     so the caller's outcome is never left half-attached.
 
     The 4th element (task 3178) is the classifier's GATHERED bundle
-    (``ClassificationResult.observed_evidence``), NOT its adjudicated
-    ``evidence``: it is the one the step-18 ``merge_attempt`` emit needs, because
-    that emit now persists evidence on the ADJUDICATED-INDETERMINATE path too.
-    ``render_skew_surfaces`` keeps receiving the ADJUDICATED bundle, so only
-    INTEGRATION_SKEW ever renders the "port the landed commit" directive — that
-    contract is untouched.
+    (``ClassificationResult.observed_evidence``): the step-18 ``merge_attempt``
+    emit persists it on the degraded-INDETERMINATE path too.
+    ``render_skew_surfaces`` gates on the disposition, so only INTEGRATION_SKEW
+    ever renders a directive from it.
     """
     try:
         result = await classify_merge_failure_disposition(
@@ -441,11 +439,8 @@ async def _classify_disposition_for_outcome(
             repo_root=req.config.project_root,
             event_store=event_store,
         )
-        # Read the two evidence slots BY NAME (ClassificationResult): the
-        # ADJUDICATED bundle goes to the renderer (only INTEGRATION_SKEW gets a
-        # directive), the OBSERVED/gathered one out to the caller (task 3178).
         reason_suffix, failure_diagnostic = render_skew_surfaces(
-            result.disposition, result.evidence,
+            result.disposition, result.observed_evidence,
         )
         return (
             result.disposition, failure_diagnostic, reason_suffix,
