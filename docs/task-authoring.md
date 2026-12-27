@@ -2569,7 +2569,7 @@ it.
 | `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
 | `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
 | `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
-| `rider_of` | `fused-memory/src/fused_memory/middleware/rider_carry.py`, only | `orchestrator/src/orchestrator/riders.py::offerable`, `fused-memory/src/fused_memory/middleware/pack_sweep.py` | The id of the host task that carries this held follow-up, an int; absent when no host does (`rider_ledger`, below). |
+| `rider_of` | `fused-memory/src/fused_memory/middleware/rider_carry.py`, only | `orchestrator/src/orchestrator/riders.py::offerable`, `fused-memory/src/fused_memory/middleware/pack_sweep.py` | The id of the host task that carries this held follow-up, an int; absent when no host does (below). |
 | `source` | every filer (`agent-followup`, `prd-decomposition`, `review-all`, ...) | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup` | The channel the task was filed through. |
 | `source_finding_id` | authors (LLM prose convention) | none in code | The finding the task was spawned from. Tier-B canonical; corpus dominance, `esc-3796-1` (below). |
 | `spawn_context` | follow-up and sweep filers, e.g. `orchestrator/src/orchestrator/review_suggestions/curator_intake.py`, `orchestrator/src/orchestrator/flake_ledger.py` | `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_followup`, `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._build_candidate` | What spawned the filing (`agent_followup`, `review_suggestions`, ...). |
@@ -2756,17 +2756,39 @@ that parses metadata validates it. It is machine-written only, and
 deliberately not Tier-A blessed. Its one writer is
 `fused-memory/src/fused_memory/middleware/rider_carry.py`, reached through the
 `apply_rider_verdicts` verb, which the orchestrator harness calls and every
-recon stage is denied. It has eight fields. `offers`, `last_host` and
-`last_offered_at` are written by the observe arm, which task 8438 delivers:
-each offer counts once on the ledger, and nothing else about the task changes.
-`declines` and `last_decline_reason` are written by the rider pass (β,
-task 8439), which also stamps `carried_at` when a host accepts the rider.
-`deliverable_at` and `deferred_promotion` are written by the carry's close
-and its promotion guard (γ, task 8440). Two readers rely on it. The selector
+recon stage is denied. Its fields:
+
+- `offers`, `last_host` and `last_offered_at` count each offer, in every
+  `riders.mode` (`observe`, `shadow` and `offer`). In `observe` and `shadow`
+  nothing else about the task changes.
+- `declines` and `last_decline_reason` count each offer that ended declined in
+  `offer` mode, whether the architect or the harness declined it. The reasons
+  are `shared/src/shared/rider_ledger.py::RiderDecline`.
+- `carried_at` and `merged_keys` are stamped in `offer` mode when a host
+  accepts the rider: when the carry began, and the item keys it added to the
+  host's `followup_items`.
+- `deliverable_at` and `deferred_promotion` are written by the carry's close
+  and its promotion guard (γ, task 8440).
+
+Two readers rely on it. The selector
 (`orchestrator/src/orchestrator/riders.py::select_rider_offers`) ranks fewer
 `declines` first. PRD 2's pack exclusion reads it through
 `fused-memory/src/fused_memory/middleware/pack_sweep.py::_rider_ledger`:
 `declines` as an int, 0 when absent, and the last decline's reason.
+
+`rider_of` marks a held task that a host carries: the host's plan does its
+work. The same writer sets it, in the one write that also adds the host to the
+rider's `dependencies`, so the two always agree; a rider that already depended
+on the host gains no second edge. A carried rider keeps its holder edge, so it
+is still held. The host gains the rider's items in `followup_items` and a
+`Riders:` block in its `details`, between `<!-- riders:begin -->` and
+`<!-- riders:end -->`. The block is rewritten whole on each carry, so do not
+edit inside it. No carry writes either task's `metadata.files`.
+
+`submit_task` and `update_task` refuse a caller-supplied `rider_of` or
+`rider_ledger` with `error_type` `RiderWriteAuthorityError`, whose `paths`
+names the keys. An unchanged echo of a stored value passes, so a
+`metadata_mode='replace'` payload must carry both keys through verbatim.
 
 `claimant_exception` is the machine ledger entry
 `{claimant_run_id, target_status, agent_id, tag, stamped_at}`. The

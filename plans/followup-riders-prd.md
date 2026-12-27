@@ -963,3 +963,56 @@ G7: no waivers. §6 records none, and the re-walk found no unresolved hit.
   - the one-sentence rider seam in `plans/cancel-with-children-prd.md` §4.2. γ's description says it may
     already be present;
   - PRD 2's two decision-8 sentences.
+
+## β implementation record (task 8439, 2026-12-27)
+
+What the rider pass does where §3 and §4 left it open or say otherwise. For the implementers of γ
+(8440) and δ (8441). The rules live in `orchestrator/src/orchestrator/plan_riders.py` (plan side) and
+`fused-memory/src/fused_memory/middleware/rider_carry.py` (store side).
+
+**Records and the verb**
+
+- `apply_rider_verdicts` takes no separate `verdicts` list and no `run_id`. Each offer carries its own
+  `verdict` and `reason` (`shared/src/shared/rider_ledger.py::OfferedRider`), so an offer cannot have two
+  answers or none.
+- `RiderLedger` has a ninth field, `merged_keys`: the item keys the carry added to the host. Release and
+  close run in fused-memory, where no plan.json is readable, and must remove exactly those keys.
+- The reply's `host` record (`CarriedHost`) is present exactly when a rider was carried. It holds the
+  host's new `details` and `followup_items`, and the fingerprint of the host text before and after the
+  write, both taken under the one lock.
+- Riders are written first, one write each, and the host last. If the host write fails, its riders name a
+  host that lacks their items, which a release undoes.
+- An accept is `stale_offer` also when the host waits on the rider: the host edge would close a cycle.
+
+**The plan's text fingerprint.** A carry rewrites the host's `details`, which the plan's fingerprint
+covers. The plan takes the fingerprint after the carry only if it held the one before it. Otherwise the
+task was edited while the architect planned, and the drift must stay visible to the next dispatch
+(`plans/task-amendment-delivery-prd.md` C1). γ's release and close rewrite the host's `details` too, so
+they need the same rule.
+
+**The pass**
+
+- `_stamp_architect_plan` is not re-run after the pass. The settled plan keeps the lifecycle markers it
+  had before (confirmation, revalidation time, session, base commit): the pass reviewed riders, not the
+  host plan. Its own `confirm_plan` is checked, then dropped.
+- `rider_pass_failed.reason` has three values beyond §4.5's two. `host_plan_changed`: an existing step or
+  prerequisite was altered, removed or moved, an untagged step was added, or a declared file was dropped.
+  `plan_unconfirmed`: the pass did not confirm. `apply_failed`: the store call failed, so the plan is
+  restored, because keeping the steps would do work for a rider still in the pool. If that write did
+  land, the plan has no record of it, which is γ's `records_lost` release.
+- An accept the store does not carry leaves the plan again, with its pending steps and the files it
+  brought. A file another accepted rider also declares stays, and moves to that verdict's `added_files`.
+- There is no `_rider_pass_done` flag. `_plan`, the only caller, runs once per dispatch, and a
+  re-dispatch is meant to offer again.
+- A shadow host outside the sample is recorded through the observe arm, and its events say
+  `mode: observe`. For δ: `mode: shadow` rows count only hosts whose pass ran.
+
+**Steps**
+
+- A rider step is tagged by `rider_id` on the step in plan.json. The implementer's prompt renders no plan
+  steps, so there is no `[rider <id>]` tag there; only the rider offer briefing shows one.
+- Rider steps stay last because every writer that adds a step places it: `add_plan_step` and the grant
+  steps of `orchestrator/src/orchestrator/grant_edits.py`.
+- EXECUTE ends DONE at its iteration cap when only rider steps are pending
+  (`plan_riders.py::only_rider_steps`). Before this, an undone rider step blocked its host there, so γ's
+  release at execute to review could not have been reached.
