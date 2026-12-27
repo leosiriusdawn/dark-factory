@@ -229,7 +229,7 @@ _FILE_TOKEN_RE = re.compile(
 # alone is weak evidence (esc-4926-5, esc-5024-9, esc-4949-8).
 _PER_PATH_REGISTRY_FILES = frozenset({
     'fused-memory/scripts/check_bare_magicmock_config.py',
-    'shared/tests/silent_fallthrough_allowlist.py',
+    'tests/repo_guards/silent_fallthrough_allowlist.py',
 })
 
 
