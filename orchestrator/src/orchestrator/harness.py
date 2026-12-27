@@ -1412,15 +1412,15 @@ def build_train_callback_factory(
         logged rather than escalated.
         """
         if current_statuses is not None:
-            current = current_statuses.get(mid)
-            if current is not None and current != 'merge-deferred':
+            member_status = current_statuses.get(mid)
+            if member_status is not None and member_status != TaskStatus.MERGE_DEFERRED:
                 logger.warning(
                     'train %s: member %s (%s) — delivered_checks not verifiably '
                     'on main (%s) and NOT stamped done, but the member is now '
                     '%r (moved past merge-deferred since the re-drive '
                     'snapshot); live workflow owns the transition — skipping '
                     'the revert to pending',
-                    train_id, mid, site, reason, current,
+                    train_id, mid, site, reason, member_status,
                 )
                 return
         try:
@@ -1684,13 +1684,13 @@ def build_train_callback_factory(
                 # When err is not None (transient backend error) we fall
                 # through conservatively and attempt the flip, mirroring the
                 # same fail-open policy as the non-task probe above.
-                current = statuses.get(mid)
-                if err is None and current is not None and current != 'merge-deferred':
+                member_status = statuses.get(mid)
+                if err is None and member_status is not None and member_status != TaskStatus.MERGE_DEFERRED:
                     logger.info(
                         'train %s: member %s is now %r (moved past merge-deferred '
                         'since re-drive snapshot) — live workflow owns transition; '
                         'skipping pending flip',
-                        train_id, mid, current,
+                        train_id, mid, member_status,
                     )
                     return
                 # Flip to pending so the scheduler re-dispatches the member,
@@ -3864,7 +3864,7 @@ class Harness:
             startup_completed_at = self._stamp_startup_completed()
 
             statuses, _ = await self.scheduler.get_statuses()
-            self.report.total_tasks = sum(1 for s in statuses.values() if s == 'pending')
+            self.report.total_tasks = sum(1 for s in statuses.values() if s == TaskStatus.PENDING)
             logger.info(f'Task tree populated: {self.report.total_tasks} pending tasks')
 
             if dry_run:
@@ -3994,7 +3994,7 @@ class Harness:
                             )
                             statuses, _ = await self.scheduler.get_statuses()
                             self.report.total_tasks = sum(
-                                1 for s in statuses.values() if s == 'pending'
+                                1 for s in statuses.values() if s == TaskStatus.PENDING
                             )
                         elif now - self._last_idle_poll_log >= _IDLE_POLL_LOG_SECS:
                             logger.info(
@@ -5163,7 +5163,7 @@ class Harness:
                 # through to the git-reality check (safe default; layer A
                 # self-heals the lane on the next reconcile interval).
                 term_status = await self.scheduler.get_status(rec.task_id)
-                if term_status in ('done', 'cancelled'):
+                if term_status in TERMINAL_STATUSES:
                     logger.info(
                         'Recovery: lane %s record ASSIGNED for task %s '
                         'but task is terminal (%s) — releasing, not '
@@ -5486,7 +5486,7 @@ class Harness:
         # layer A self-heals the lane on the next reconcile interval).
         if pool is not None and is_lane and recovery_id:
             term_status = await self.scheduler.get_status(recovery_id)
-            if term_status in ('done', 'cancelled'):
+            if term_status in TERMINAL_STATUSES:
                 logger.info(
                     'Recovery: lane %s task %s terminal (%s) — '
                     'releasing instead of restore',
@@ -6333,7 +6333,7 @@ class Harness:
                 're-pend unverified (fail-open): %s', err,
             )
             return repended
-        return tuple(w for w in repended if statuses.get(w.task_id) == 'pending')
+        return tuple(w for w in repended if statuses.get(w.task_id) == TaskStatus.PENDING)
 
     async def _pause_visibility_for_digest(
         self, events_db_path: Path | None,
@@ -7126,7 +7126,7 @@ class Harness:
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
         # This guard fires BEFORE any branch compute / get_task / cleanup call.
-        if status == 'merge-deferred':
+        if status == TaskStatus.MERGE_DEFERRED:
             logger.info(
                 'Reconcile: task %s is merge-deferred (train-parked); '
                 'leaving worktree intact',
@@ -7225,7 +7225,7 @@ class Harness:
         # relaxes, so every other task classifies exactly as before.
         if (
             action == RecoveryAction.LEAVE
-            and status == 'blocked'
+            and status == TaskStatus.BLOCKED
             and report.live_claimant is None
             and not report_pins_blocked_done_flip(report)
             and report.branch_state.kind in ON_MAIN_BRANCH_KINDS
@@ -7254,7 +7254,7 @@ class Harness:
         # still relaxes, so every other task classifies exactly as before.
         if (
             action == RecoveryAction.LEAVE
-            and status == 'blocked'
+            and status == TaskStatus.BLOCKED
             and report.live_claimant is None
             and not report_pins_blocked_recovery(report)
             and report.branch_state.kind == BranchStateKind.EXISTS_OFF_MAIN
@@ -7501,7 +7501,7 @@ class Harness:
                     'session named a fix branch after the gate',
                     tid, metadata.get('always_escalates') is True, branch,
                 )
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7555,7 +7555,7 @@ class Harness:
                 # re-dispatches it. 'blocked' keeps the leave-alone
                 # discipline: only flip to done on positive evidence, which a
                 # degenerate branch is not — matching pre-migration behavior.
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7604,7 +7604,7 @@ class Harness:
                     tid, 'ON_MAIN' if on_main else 'merge-marker',
                     report.branch_state.sha, verdict.reason,
                 )
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7647,13 +7647,13 @@ class Harness:
                 # discipline forbids a silent blocked->pending flip).
                 # 'errored' / 'main_sha_unresolved' make no claim either way:
                 # no mark, no revert, retried next sweep.
-                if block.reason == 'failed' and status == 'in-progress':
+                if block.reason == 'failed' and status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
                 return None
 
-            if status == 'blocked':
+            if status == TaskStatus.BLOCKED:
                 note = (
                     'reconcile: branch on main while task was blocked (out-of-band merge)'
                     if on_main
@@ -7697,7 +7697,7 @@ class Harness:
         # No on-main evidence.  For 'blocked' tasks, leave the row alone —
         # blocked is a deliberate state and we only flip it to done on
         # observed evidence.
-        if status == 'blocked':
+        if status == TaskStatus.BLOCKED:
             # Fix #1b — defense-in-depth backstop for the stranded-blocked gap.
             # A task left 'blocked' with NO open escalation AND no live
             # claimant is an orphaned recovery: its blocking escalation was
@@ -18360,7 +18360,7 @@ class Harness:
             if not tid:
                 continue
             task_by_id[tid] = task
-            if task.get('status') != 'blocked':
+            if task.get('status') != TaskStatus.BLOCKED:
                 continue
             metadata = task.get('metadata') or {}
             # Two DISJOINT Source-A strand detectors (task 2954): a deploy
@@ -19332,7 +19332,7 @@ class Harness:
 
     async def _block_if_still_pending(self, task_id: str) -> bool:
         """Write 'blocked' over a task that still reads 'pending'; True once written."""
-        if await self.scheduler.get_status(task_id) != 'pending':
+        if await self.scheduler.get_status(task_id) != TaskStatus.PENDING:
             return False
         try:
             await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
