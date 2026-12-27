@@ -1037,8 +1037,6 @@ class MergeRequest:
     lane_assignment: LaneAssignment | None = field(default=None, kw_only=True)
     """What the queue decided about :attr:`lane` at intake; None while the narrow
     merge gate is off.  Not journaled: a re-enqueue classifies the request again."""
-    retry_failed_only: bool = field(default=False, kw_only=True)
-    """Unused: nothing consumes this flag; every post-merge verify retry runs the full gate."""
     awaited_by_workflow: bool = field(default=False, kw_only=True)
     """True when a TaskWorkflow awaits this request's result: a single whose
     workflow parks the task at merge-deferred on a 'superseded' outcome

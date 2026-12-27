@@ -315,8 +315,6 @@ ENTRIES: Entries = (
         TESTS + 'test_merge_lane_restart_state_scenes.py', 'test_a_recovered_request_is_assigned_its_lane_again'))),
     *_held('types.py', 'MergeRequest', ('merge_first_enqueued_at', 'submitted_by_settle'), FIRST_ENQUEUE),
     *_held('types.py', 'MergeRequest', ('awaited_by_workflow',), WORKFLOW),
-    *_held('types.py', 'MergeRequest', ('retry_failed_only',), Dropped(
-        "a recovered request's post-merge verify retries re-verify in full", RESTART_FATE_FOLLOWUP)),
     *_held('types.py', 'MergeRequest', ('pre_rebased',), Dropped(
         'main has usually moved across a restart, so queue_store.py::reconstruct_merge_request sets it False and a '
         'recovered request is rebased before it merges', BY_DESIGN)),
