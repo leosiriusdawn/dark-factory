@@ -4,7 +4,7 @@ failure path + every I4 surface.
 
 Boundary rows as tests:
   row1 (steps 1-2):   MAIN_RED — classify_main_health_red stamps disposition.
-  I4 surfacing (steps 3-4): _render_skew_surfaces pure helper.
+  I4 surfacing (steps 3-4): render_skew_surfaces, tested in test_merge_skew_directive.py.
   rows 2/3/4 (steps 5-6):   _classify_disposition_for_outcome async wrapper.
   I4 on the real outcome (steps 7-8): run_post_merge_verify wiring.
 
@@ -225,70 +225,6 @@ class TestClassifyMainHealthRedSetsDisposition:
 
 
 # ---------------------------------------------------------------------------
-# Step-3/4 [I4 surfacing content] — _render_skew_surfaces pure helper
-# ---------------------------------------------------------------------------
-
-
-class TestRenderSkewSurfaces:
-    """_render_skew_surfaces(disposition, evidence) is a pure helper: only
-    INTEGRATION_SKEW (with non-None evidence) yields a non-empty reason_suffix
-    + failure_diagnostic dict; every other disposition/evidence combination
-    returns ('', None)."""
-
-    def test_integration_skew_with_evidence_renders_surfaces(self) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        evidence = SkewEvidence(
-            implicated_commits=('abc123deadbeef',),
-            failing_tests=('tests/test_foo.py::test_bar',),
-            overlap_files=('a/b.py',),
-        )
-        reason_suffix, failure_diagnostic = _render_skew_surfaces(
-            MergeFailureDisposition.INTEGRATION_SKEW, evidence,
-        )
-
-        assert 'integration_skew' in reason_suffix, reason_suffix
-        assert 'abc123deadbeef' in reason_suffix, reason_suffix
-        assert 'a/b.py' in reason_suffix, reason_suffix
-        assert 'port landed commit' in reason_suffix, reason_suffix
-        assert 'do not hunt your own diff' in reason_suffix, reason_suffix
-
-        assert failure_diagnostic is not None
-        assert all(isinstance(v, str) for v in failure_diagnostic.values()), (
-            f'failure_diagnostic must be dict[str,str]; got {failure_diagnostic!r}'
-        )
-        joined = ' '.join(failure_diagnostic.values())
-        assert 'integration_skew' in joined, joined
-        assert 'abc123deadbeef' in joined, joined
-        assert 'a/b.py' in joined, joined
-        assert 'tests/test_foo.py::test_bar' in joined, joined
-
-    @pytest.mark.parametrize('disposition', [
-        MergeFailureDisposition.MAIN_RED,
-        MergeFailureDisposition.BRANCH_BUG,
-        MergeFailureDisposition.INDETERMINATE,
-    ])
-    def test_non_skew_dispositions_render_nothing(
-        self, disposition: MergeFailureDisposition,
-    ) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        evidence = SkewEvidence(
-            implicated_commits=('abc123',),
-            failing_tests=('t',),
-            overlap_files=('f.py',),
-        )
-        assert _render_skew_surfaces(disposition, evidence) == ('', None)
-
-    def test_integration_skew_with_none_evidence_renders_nothing(self) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        assert _render_skew_surfaces(
-            MergeFailureDisposition.INTEGRATION_SKEW, None,
-        ) == ('', None)
-
-
-# ---------------------------------------------------------------------------
 # Step-5/6 [boundary rows 2/3/4 at the classify-wrapper level]
 # ---------------------------------------------------------------------------
 
@@ -354,7 +290,7 @@ _TIMED_OUT_FAILURE = VerifyResult(
 class TestClassifyDispositionForOutcome:
     """_classify_disposition_for_outcome(verify, *, req, merge_base_sha,
     main_sha, event_store) thinly wraps classify_merge_failure_disposition +
-    _render_skew_surfaces, with a belt-and-suspenders fail-open (I3) atop the
+    render_skew_surfaces, with a belt-and-suspenders fail-open (I3) atop the
     classifier's own fail-open."""
 
     def test_row2_integration_skew(self, tmp_path: Path) -> None:
@@ -1052,7 +988,7 @@ def _guard_landing_repo(repo: Path) -> tuple[str, str]:
 class TestClassifyDispositionForOutcomeObservedEvidence:
     """The wrapper returns the GATHERED bundle as its 4th element — the one the
     emit needs on BOTH paths — while still feeding the ADJUDICATED bundle to
-    ``_render_skew_surfaces`` (so only INTEGRATION_SKEW renders the directive)."""
+    ``render_skew_surfaces`` (so only INTEGRATION_SKEW renders the directive)."""
 
     def test_i7_degraded_indeterminate_still_returns_the_gathered_bundle(
         self, tmp_path: Path,
@@ -1084,7 +1020,7 @@ class TestClassifyDispositionForOutcomeObservedEvidence:
 
         disposition, diag, reason_suffix, observed = asyncio.run(_run())
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        # No directive and no diagnostic — _render_skew_surfaces saw the
+        # No directive and no diagnostic — render_skew_surfaces saw the
         # adjudicated (None) bundle, so its contract is untouched.
         assert diag is None
         assert reason_suffix == ''
