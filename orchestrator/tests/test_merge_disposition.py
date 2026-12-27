@@ -1762,6 +1762,26 @@ _REGISTRY_FAILURE = VerifyResult(
     category='test_failure',
 )
 
+_SILENT_FALLTHROUGH_ALLOWLIST = 'tests/repo_guards/silent_fallthrough_allowlist.py'
+
+# Modelled on esc-4949-8: the whole-tree silent-fallthrough gate names the
+# allowlist it found stale.
+_SILENT_FALLTHROUGH_FAILURE = VerifyResult(
+    passed=False,
+    test_output=(
+        'FAILED tests/repo_guards/test_silent_fallthrough_gate.py'
+        '::TestWholeTreeGate::test_no_violations_outside_allowlist'
+        ' - AssertionError: sites missing from ' + _SILENT_FALLTHROUGH_ALLOWLIST
+        + ': scripts/check_write_triage_attach_consumption.py:301'
+        ' [_import_judge_if_present] [sig-b]'
+    ),
+    lint_output='',
+    type_output='',
+    summary='1 failed',
+    cause_hint='',
+    category='test_failure',
+)
+
 
 class TestSkewEvidenceWeakReasons:
     """The classifier assesses every gathered bundle (promoted and degraded)
@@ -1854,6 +1874,16 @@ class TestSkewEvidenceWeakReasons:
         assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
         assert observed is not None
         assert observed.overlap_files == (_REGISTRY_FILE,)
+        assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
+
+    @pytest.mark.defect('review:5289:3ac1426ff826')
+    def test_silent_fallthrough_allowlist_only_overlap_is_weak(self, tmp_path: Path):
+        disposition, observed, _landing = self._classify(
+            tmp_path, _SILENT_FALLTHROUGH_FAILURE, {_SILENT_FALLTHROUGH_ALLOWLIST: 'v2'},
+        )
+        assert disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert observed is not None
+        assert observed.overlap_files == (_SILENT_FALLTHROUGH_ALLOWLIST,)
         assert observed.weak_reasons == frozenset({WeakEvidenceReason.REGISTRY_ONLY_OVERLAP})
 
     def test_registry_plus_named_source_overlap_is_not_registry_only(self, tmp_path: Path):
