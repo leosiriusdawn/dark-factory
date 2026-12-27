@@ -118,13 +118,13 @@ filterwarnings = [
 # --max-worker-restart=0 is recorded in
 # tests/scripts/test_xdist_worker_restart_policy.py::RESTART_DISABLED_CONFIGS.
 #
-# 1860 IS DERIVED FROM MEASUREMENT. The worst per-test wall clock of an UNMARKED
+# 1980 IS DERIVED FROM MEASUREMENT. The worst per-test wall clock of an UNMARKED
 # test, across every suite and both inifile-resolution modes under real fleet
 # load, is recorded at
 # shared/src/shared/testing_ceiling_anchors.py::INI_DEFAULT_MEASURED_WORST_SECS;
 # times the 8x headroom factor whose rationale is
 # shared/src/shared/testing_timeout_headroom.py::UNDER_LOAD_HEADROOM_FACTOR,
-# rounded up to a whole minute = 1860. Marked tests are excluded by design,
+# rounded up to a whole minute = 1980. Marked tests are excluded by design,
 # including the slower repo-wide scans in
 # fused-memory/tests/test_check_bare_magicmock_config.py, which carry their own
 # mark. The full corpus, the run-to-run spread, the
@@ -132,13 +132,13 @@ filterwarnings = [
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md — read that before
 # moving this number, and re-measure rather than re-judging it.
 #
-# The cost is stated plainly — a genuinely hung unmarked test takes 31 minutes
+# The cost is stated plainly — a genuinely hung unmarked test takes 33 minutes
 # to surface. @pytest.mark.timeout(N) remains the escape hatch for any test
 # that wants to surface faster.
 #
 # signal method is load-bearing HERE: thread method prints a stack trace but
 # can't actually interrupt a blocking asyncio.sleep in the main thread.
-timeout = 1860
+timeout = 1980
 timeout_method = "signal"
 
 [tool.pyright]

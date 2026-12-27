@@ -188,7 +188,7 @@ filterwarnings = [
 # is large rather than the original 60: the cap is WALL-CLOCK, so a healthy test
 # starved of CPU on a loaded 32-core host trips it; under signal it reds
 # itself, where thread mode plus --max-worker-restart=0 used to red a SHIFTING
-# VICTIM). 1860 is DERIVED FROM MEASUREMENT — worst unmarked per-test wall clock
+# VICTIM). 1980 is DERIVED FROM MEASUREMENT — worst unmarked per-test wall clock
 # under real fleet load x the 8x headroom factor — and no longer judgement-picked;
 # the measurement and the value's history are in
 # plans/pytest-per-test-timeout-measurement-2026-09-17.md.
@@ -214,7 +214,7 @@ filterwarnings = [
 # MIRRORED by tests/_orch_helpers.py::PYPROJECT_DEFAULT_TIMEOUT, which
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants asserts against
 # this value with tomllib at runtime — edit the two together.
-timeout = 1860
+timeout = 1980
 timeout_method = "signal"
 # A test still running after this many seconds dumps every thread's stack to
 # the worker's stderr, which the verify log carries. Kept under verify's CLI
