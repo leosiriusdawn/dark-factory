@@ -43,6 +43,7 @@ Covers:
 from __future__ import annotations
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from shared.deploy_state import DeployPhase
 from shared.strand_conversion import StrandConverted
@@ -50,6 +51,7 @@ from shared.task_claimant import compose_claimant_run_id
 from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.recovery_emission import RecoverySweepTally
@@ -1186,10 +1188,7 @@ import asyncio  # noqa: E402
 from collections.abc import Callable, Sequence  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from _git import run as _run  # noqa: E402
-
 from orchestrator.config import GitConfig  # noqa: E402
-from orchestrator.git_ops import GitOps  # noqa: E402
 
 
 @pytest.fixture

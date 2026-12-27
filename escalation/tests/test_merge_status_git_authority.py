@@ -51,10 +51,8 @@ try:
         GitConfig,
         OrchestratorConfig,
     )
-    from orchestrator.git_ops import GitOps  # type: ignore[reportMissingImports]
-    from orchestrator.git_run import (
-        run_in_worktree_triple as _run,  # type: ignore[reportMissingImports]
-    )
+    from orchestrator.git_ops import GitOps
+    from orchestrator.git_run import run_in_worktree_triple as _run
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
