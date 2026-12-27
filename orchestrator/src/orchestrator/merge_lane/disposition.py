@@ -69,8 +69,8 @@ premise below survived two task cycles in the first place.
   (test_harness_kloc_cap.sh), 5300 x3 (test_verify_scope.sh), 5566 x2
   (test_reify_audit_ptodo.sh), 5321
   (test_deterministic_gate_closure_staleness_sweep.sh). Each told a debugger
-  to "port the landed commit — do not hunt your own diff" about a failure
-  that was not a skew. reify 5187 (a Rust-shaped id) was the ONE genuine skew
+  to "port the landed commit — do not hunt your own diff" (the directive's
+  wording before task 5289) about a failure that was not a skew. reify 5187 (a Rust-shaped id) was the ONE genuine skew
   in that population and is provably unaffected: ``_RUST_FAILED_ID_RE`` has
   always required ``::`` by construction, so the shape floor only mirrors an
   invariant the sibling regex already had.
@@ -485,7 +485,7 @@ async def _implicated_landings(
         # reachable, that genuine landing's speculative SHA is correctly not an
         # ancestor of the resolved real main and is pruned — so classify() falls
         # through to BRANCH_BUG. That is the OPPOSITE failure mode from the
-        # original bug: it never fabricates a phantom "port landed commit X"
+        # original bug: it never fabricates a phantom integration_skew
         # citation for a commit that is not on real main; at worst it under-cites
         # a genuine skew and degrades to the same "nothing implicated -> hunt
         # your own diff" the module already emits, self-healing on the next

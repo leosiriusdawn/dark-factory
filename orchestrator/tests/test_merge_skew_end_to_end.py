@@ -686,8 +686,7 @@ class TestAdjudicatedIndeterminateEmitsEvidenceRow:
 
     * CORRECTNESS (already green after steps 2/4): the verdict degrades to the
       honest INDETERMINATE, ``failure_diagnostic`` is ``None``, and the blocked
-      reason carries NO "port landed commit" directive — nobody is steered off
-      their own diff any more.
+      reason carries NO integration_skew directive in either tier.
     * OBSERVABILITY (new here): the degrade is now MEASURABLE. A merge_attempt
       row is emitted carrying ``disposition == 'indeterminate'`` together with
       the gathered evidence, so a census can read straight out of runs.db that

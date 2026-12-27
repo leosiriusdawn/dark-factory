@@ -765,8 +765,8 @@ async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext, *, kn
     if detail:
         reason = f'{reason}\n\n{detail}'
     # Merge-skew attribution (task 2383 β) runs BEFORE the dry-run spawn so the
-    # enriched reason (with the 'port landed commit ... do not hunt your own
-    # diff' suffix) flows into the debugger's dry-run context too.
+    # enriched reason (with its integration_skew suffix, either tier) flows
+    # into the debugger's dry-run context too.
     disposition, failure_diagnostic, reason_suffix, skew_evidence = (
         await _skew_attribution(verify, ctx)
     )
