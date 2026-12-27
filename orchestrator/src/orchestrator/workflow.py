@@ -68,6 +68,7 @@ from shared.defects import PlanCheck
 from shared.dependency_ref import DependencyRef
 from shared.early_start_mark import has_early_start_mark
 from shared.execution_path import ExecutionPath, declared_execution_path
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
 from shared.locking import strip_directory_locks
 from shared.mcp_envelope import tool_write_failure
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -77,7 +78,7 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pend
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
-from shared.rider_ledger import RiderApplyResult, RiderMode
+from shared.rider_ledger import CarriedHost, RiderApplyResult, RiderMode
 from shared.route_rejection import RouteRejection
 from shared.session.records import build_session_slug
 from shared.session_trigger import (
@@ -374,8 +375,11 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.plan_restamp import PlanRestamp, restamp_after_agent_edit
 from orchestrator.plan_riders import (
+    RiderPassFault,
     RiderSettlement,
     RiderVerdict,
+    apply_outcomes,
+    invalid_pass,
     opened_pass,
     pass_mode,
     settle_pass,
@@ -7126,8 +7130,10 @@ class TaskWorkflow:
 
         ``orchestrator/src/orchestrator/plan_riders.py`` decides what the pass came to. Whatever
         that is, the host's dispatch goes on: a discarded pass leaves the plan it began with.
-        Shadow mode always puts that plan back and only records the verdicts. A dispatch runs one
-        pass, because ``_plan``, the only caller above this, runs once per dispatch.
+        Shadow mode always puts that plan back and only records the verdicts. Offer mode keeps the
+        settled plan and has the store carry the accepted riders. No path here writes
+        ``metadata.files`` or a lock: an accepted rider's lock keys are inside the host's. A
+        dispatch runs one pass, because ``_plan``, the only caller above this, runs once per dispatch.
         """
         assert self.artifacts is not None
         host_id = int(host.task_id)
@@ -7141,10 +7147,49 @@ class TaskWorkflow:
             invoked=result is not None and result.success,
             holds_host_locks=self._holds_exactly_the_locks_of,
         )
-        self._restore_plan(began)
+        carries = mode is RiderMode.OFFER
+        self._restore_plan(settlement.plan if carries else began)
         applied = await self._apply_rider_offers(host_id, offers, settlement.verdicts, mode)
+        if carries:
+            settlement = await self._carry_riders(began, settlement, applied)
         self._emit_rider_offers(host_id, offers, applied, mode)
-        self._emit_rider_settlement(host_id, settlement, result, mode)
+        self._emit_rider_settlement(host_id, settlement, result, mode, carried=carries)
+
+    async def _carry_riders(
+        self, began: dict[str, Any], settlement: RiderSettlement, applied: RiderApplyResult | None,
+    ) -> RiderSettlement:
+        """Bring the settled plan and ``self.task`` in line with what the store *applied*; None is a failed call.
+
+        A failed call discards the pass: its riders are still in the pool, so doing their steps
+        here would do that work twice.
+        """
+        if applied is None:
+            if settlement.fault is None:
+                settlement = invalid_pass(began, RiderPassFault.APPLY_FAILED)
+        else:
+            settlement = apply_outcomes(settlement, applied_outcomes(applied))
+        self._restore_plan(settlement.plan)
+        if applied is not None and applied.host is not None:
+            await self._take_carried_host(applied.host)
+        return settlement
+
+    async def _take_carried_host(self, host: CarriedHost) -> None:
+        """Take the host text and items a carry wrote, and move the plan's text fingerprint with them.
+
+        The fingerprint moves only when the plan was written for the text the store read before the
+        carry. If someone edited the task meanwhile it stays, so the next dispatch sees that drift
+        (plans/task-amendment-delivery-prd.md C1).
+        """
+        assert self.artifacts is not None
+        self.task['details'] = host.details
+        self._mutable_task_metadata()[FOLLOWUP_ITEMS_METADATA_KEY] = [
+            item.model_dump(mode='json') for item in host.followup_items
+        ]
+        if self._stamped_task_text_fp() != host.text_fp_before:
+            return
+        stamped = self.artifacts.stamp_plan_provenance(self.session_id, task_text_fp=host.text_fp_after)
+        self.plan = stamped.to_json()
+        await self._mirror_plan_text_fp(host.text_fp_after, stamped.lifecycle.created_at)
 
     async def _invoke_rider_pass(self, offers: Sequence[RiderOffer], began: dict[str, Any]) -> AgentResult | None:
         """Run the architect once over *offers*; None when the run raised.
@@ -7211,13 +7256,16 @@ class TaskWorkflow:
 
     def _emit_rider_settlement(
         self, host_id: int, settlement: RiderSettlement, result: AgentResult | None, mode: RiderMode,
+        *, carried: bool,
     ) -> None:
-        """The rows of one finished pass: each final verdict, the fault if there was one, and its cost."""
+        """The rows of one finished pass: each final verdict, the carries when *carried*, the fault if any, and its cost."""
         for verdict in settlement.verdicts:
             self._emit_rider_event(EventType.rider_verdict, {
                 'mode': mode.value, 'host': host_id, 'rider': verdict.rider_id, 'verdict': verdict.verdict.value,
                 'reason': verdict.reason, 'authority': verdict.authority.value,
             })
+            if carried and verdict.accepted:
+                self._emit_rider_event(EventType.rider_carried, {'host': host_id, 'rider': verdict.rider_id})
         if settlement.fault is not None:
             self._emit_rider_event(
                 EventType.rider_pass_failed, {'host': host_id, 'reason': settlement.fault.value},
