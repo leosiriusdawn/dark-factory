@@ -108,8 +108,9 @@ MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 280.12
 # the module's first test, which pays the module-scoped payload-fleet build,
 # 247.334, local (dashboard leg), read by the task 14174 addendum's self-check
 # dry run on 2026-12-16 and pruned from the archive since.
-# The archive's worst row, the figure the nightly self-check judges, is the
-# same test's 227.837 (task 14871 attempt-1, local, 2026-12-23T10:45Z).  The
+# The archive's worst row is the same test's 227.837 (task 14871 attempt-1,
+# local, 2026-12-23T10:45Z); it sits below the 247.34 evidence floor, so the
+# nightly self-check keeps no row of it.  The
 # next worst unmarked row is 176.996 (orchestrator test_merge_evidence_readout,
 # local).  The worst run is kept, never the freshest.  247.34 x 8 = 1978.72,
 # rounded up to a whole minute.  Task 15558 addendum of the corpus.
