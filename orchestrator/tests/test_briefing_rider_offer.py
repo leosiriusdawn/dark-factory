@@ -103,6 +103,14 @@ class TestRiderOfferPrompt:
         assert all(f'`{reason}`' in prompt for reason in ARCHITECT_DECLINE_REASONS)
         assert not any(reason in prompt for reason in DECLINE_REASONS - set(ARCHITECT_DECLINE_REASONS))
 
+    async def test_a_file_the_plan_lacks_is_no_ground_to_decline(self, briefing: BriefingAssembler) -> None:
+        """The selector matched lock keys, so a rider may bring a file the plan does not list (PRD §4.3)."""
+        accept_rule = (await _build(briefing)).partition('1. **Accept**')[2].partition('2. **Decline**')[0]
+
+        assert "inside the plan's" not in accept_rule
+        assert re.search(r"covered by\s+this task's locks", accept_rule)
+        assert re.search(r'adds any the\s+plan does not list', accept_rule)
+
     async def test_it_never_names_the_mode(self, briefing: BriefingAssembler, monkeypatch: pytest.MonkeyPatch) -> None:
         prompts = set()
         for mode in RiderMode:

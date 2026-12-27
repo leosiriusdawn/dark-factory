@@ -1067,10 +1067,11 @@ whether this plan should also do its work.
 
 Answer every rider, once each:
 
-1. **Accept** a rider only when both hold: it has the same intent as an area
-   this plan already changes, and its files are inside the plan's. First add
-   the steps that do its work with `add_plan_step(...)`, passing its rider id,
-   then call `accept_rider(...)` naming those steps.
+1. **Accept** a rider only when it has the same intent as an area this plan
+   already changes. Its files are already covered by this task's locks, and
+   accepting it adds any the plan does not list yet. First add the steps that
+   do its work with `add_plan_step(...)`, passing its rider id, then call
+   `accept_rider(...)` naming those steps.
 2. **Decline** every other rider with `decline_rider(...)`, one reason from
    {reasons}, and a one-line note.
 
