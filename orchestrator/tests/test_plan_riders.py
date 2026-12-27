@@ -338,12 +338,12 @@ class TestStepPlacement:
         assert [item['id'] for item in placed] == ['s1', 'r1', 'r2']
 
 
-_BEFORE_MARKERS = {
+_BEFORE_MARKERS: dict[str, Any] = {
     '_session_id': 'session-1', '_created_at': '2026-12-20T00:00:00+00:00', '_task_text_fp': 'tfp:1',
     '_base_commit': 'base-1', '_finalized_at': '2026-12-20T00:00:00+00:00', '_confirmed_by': 'architect',
     '_revalidated_at': '2026-12-21T00:00:00+00:00',
 }
-_PASS_MARKERS = {
+_PASS_MARKERS: dict[str, Any] = {
     **_BEFORE_MARKERS, '_finalized_at': '2026-12-22T00:00:00+00:00', '_revalidated_at': '2026-12-22T00:00:00+00:00',
 }
 
