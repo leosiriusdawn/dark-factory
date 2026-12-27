@@ -105,6 +105,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from orchestrator.event_store import EventType
 from orchestrator.git_run import run_in_worktree_triple
+from orchestrator.verify import strip_xdist_group_suffix
 from orchestrator.verify_evidence import counts_as_branch_verdict
 
 if TYPE_CHECKING:
@@ -125,9 +126,25 @@ class MergeFailureDisposition(StrEnum):
     INDETERMINATE = 'indeterminate'
 
 
+class WeakEvidenceReason(StrEnum):
+    """Why a gathered skew bundle is weak evidence; see :class:`SkewEvidence`."""
+
+    NO_NODE_SHAPED_TEST_ID = 'no_node_shaped_test_id'
+    CITATION_NOT_CONFIRMED_ON_MAIN = 'citation_not_confirmed_on_main'
+    GUARD_CLASS_FAILURE = 'guard_class_failure'
+    REGISTRY_ONLY_OVERLAP = 'registry_only_overlap'
+
+
+class EvidenceStrength(StrEnum):
+    """Which directive tier a skew bundle earns."""
+
+    STRONG = 'strong'
+    WEAK = 'weak'
+
+
 @dataclass(frozen=True)
 class SkewEvidence:
-    """Evidence bundle attached to an INTEGRATION_SKEW disposition.
+    """Evidence bundle gathered when landings on main are implicated.
 
     ``implicated_commits`` — SHAs of commits landed on main (within
     ``merge_base_sha..main_sha``) that touched a candidate file.
@@ -135,11 +152,33 @@ class SkewEvidence:
     VerifyResult.
     ``overlap_files`` — candidate files that are both implicated by a
     failing test AND touched by an implicated landing.
+    ``weak_reasons`` — every condition below that holds. The attribution is by
+    file overlap, never causal proof, and each condition is a known way for
+    that overlap to mislead:
+
+    - ``NO_NODE_SHAPED_TEST_ID``: no failing id names a test node, so nothing
+      ties the failure to a particular test.
+    - ``CITATION_NOT_CONFIRMED_ON_MAIN``: real main's HEAD was unknown, or not
+      every cited commit is confirmed as its ancestor.
+    - ``GUARD_CLASS_FAILURE``: the failure output names a ``.sh`` file. Shell
+      guards and ratchets fail on the branch's own new files (a standalone
+      test against a baseline manifest), whatever landed on main.
+    - ``REGISTRY_ONLY_OVERLAP``: every overlap file is a per-path registry
+      (``_PER_PATH_REGISTRY_FILES``). Such a file is touched by many unrelated
+      landings, and its failures usually concern an entry keyed by the
+      branch's own path.
+
+    ``strength`` is STRONG only when none holds.
     """
 
     implicated_commits: tuple[str, ...]
     failing_tests: tuple[str, ...]
     overlap_files: tuple[str, ...]
+    weak_reasons: frozenset[WeakEvidenceReason]
+
+    @property
+    def strength(self) -> EvidenceStrength:
+        return EvidenceStrength.WEAK if self.weak_reasons else EvidenceStrength.STRONG
 
 
 class ClassificationResult(NamedTuple):
@@ -185,6 +224,21 @@ _FILE_TOKEN_RE = re.compile(
 )
 
 
+# Files keyed by other files' paths (allowlists, debt registries). A landing
+# that touches one is touched by many unrelated changes, so overlap on it
+# alone is weak evidence (esc-4926-5, esc-5024-9, esc-4949-8).
+_PER_PATH_REGISTRY_FILES = frozenset({
+    'fused-memory/scripts/check_bare_magicmock_config.py',
+    'shared/tests/silent_fallthrough_allowlist.py',
+})
+
+
+def _is_node_shaped_test_id(test_id: str) -> bool:
+    """The node-id SHAPE floor (task 3178): a test node id names a test inside
+    a file or module, ``path::test``. A bare filename is not one."""
+    return '::' in test_id
+
+
 def _extract_failing_tests_and_candidate_files(
     verify_result: VerifyResult,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -209,8 +263,8 @@ def _extract_failing_tests_and_candidate_files(
             failing_tests.append(test_id)
 
     for m in _PYTEST_FAILED_ID_RE.finditer(combined):
-        tid = m.group(1)
-        if '::' not in tid:
+        tid = strip_xdist_group_suffix(m.group(1))
+        if not _is_node_shaped_test_id(tid):
             # Node-id SHAPE floor — see the module docstring's I7 incident
             # account (task 3178). ACCEPTED edge case: a pytest COLLECTION-level
             # ``FAILED tests/test_foo.py`` (no ``::``) now parses zero ids and
@@ -294,6 +348,38 @@ async def _is_commit_ancestor_of(
     if rc == 1:
         return False
     return None
+
+
+def _text_weak_reasons(
+    failing_tests: tuple[str, ...],
+    candidate_files: tuple[str, ...],
+    overlap_files: tuple[str, ...],
+) -> frozenset[WeakEvidenceReason]:
+    """The weak-evidence conditions readable from the failure text and the
+    overlap alone (see :class:`SkewEvidence`)."""
+    reasons: set[WeakEvidenceReason] = set()
+    if not any(_is_node_shaped_test_id(test_id) for test_id in failing_tests):
+        reasons.add(WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID)
+    if any(path.endswith('.sh') for path in candidate_files):
+        reasons.add(WeakEvidenceReason.GUARD_CLASS_FAILURE)
+    if overlap_files and _PER_PATH_REGISTRY_FILES.issuperset(overlap_files):
+        reasons.add(WeakEvidenceReason.REGISTRY_ONLY_OVERLAP)
+    return frozenset(reasons)
+
+
+async def _citations_confirmed_on_main(
+    repo_root: Path,
+    commits: tuple[str, ...],
+    real_main_head_sha: str | None,
+) -> bool:
+    """True only when real main's HEAD is known and EVERY cited commit is
+    positively its ancestor; an uncertain answer is not a confirmation."""
+    if not real_main_head_sha:
+        return False
+    for commit in commits:
+        if await _is_commit_ancestor_of(repo_root, commit, real_main_head_sha) is not True:
+            return False
+    return True
 
 
 async def _implicated_landings(
@@ -650,10 +736,16 @@ async def classify_merge_failure_disposition(
         # The bundle GATHERED — built exactly once, returned as
         # observed_evidence on BOTH the promoted and the degraded path (see
         # ClassificationResult).
+        weak_reasons = _text_weak_reasons(failing_tests, candidate_files, overlap_files)
+        if not await _citations_confirmed_on_main(
+            repo_root, implicated_commits, real_main_head_sha,
+        ):
+            weak_reasons |= {WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN}
         observed = SkewEvidence(
             implicated_commits=implicated_commits,
             failing_tests=failing_tests,
             overlap_files=overlap_files,
+            weak_reasons=weak_reasons,
         )
         green = _branch_pre_merge_verify_green(event_store, task_id)
         if failing_tests and green is True:
