@@ -244,7 +244,7 @@ class TestOutcomes:
         )
 
         assert outcomes == {'stale': MemberRedriveOutcome.STALE_EVIDENCE}
-        assert [exc for exc, _ in repo.sink.rejections] == [rejection]
+        assert repo.sink.rejections == [(rejection, 'member-redrive')]
 
     async def test_one_member_failing_does_not_stop_the_others(self, repo: _Repo) -> None:
         await repo.add_unlanded('boom')
