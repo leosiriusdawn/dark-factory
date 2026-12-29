@@ -441,7 +441,7 @@ async def test_an_unreachable_remote_moves_the_train_verify_to_local(
 ) -> None:
     """A transport fault on the remote is never a derail: the remote is benched
     for reprobe and the same verify re-runs on local."""
-    train = await _stacked_train(remote_scene, 2, train_id='coalesce-6160')
+    train = await _stacked_train(remote_scene, 2, train_id='train-6160')
     remote = FakeRemoteRunner(unreachable=True)
     verifier = FakeVerifier()
     store = _RecordingEventStore()

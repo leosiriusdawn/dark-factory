@@ -309,3 +309,41 @@ class TestUnlandedBase:
 
         assert outcomes == {'B': MemberRedriveOutcome.NOT_ON_MAIN}
         assert await _rev_parse(repo.root, 'task/B') == tip_before
+
+    async def test_an_unstack_conflict_does_not_block_the_redrive(self, repo: _Repo) -> None:
+        await _add_member(repo.git_ops, 'A', 'main', {'a.txt': 'a\n'})
+        await _add_member(repo.git_ops, 'B', 'main', {'shared.txt': 'b\n'})
+        assert (await repo.git_ops.stack_train_branches(['A', 'B'])).survivors == ['A', 'B']
+        await _commit_files(repo.root, {'shared.txt': 'main\n'}, 'main advances')
+        tip_before = await _rev_parse(repo.root, 'task/B')
+        redrive_member = AsyncMock()
+
+        outcomes = await repo.redriver().redrive(
+            'train-x', ['B'],
+            status_check=_parked('B'),
+            redrive_member=redrive_member,
+            strip_unlanded_base=True,
+        )
+
+        assert outcomes == {'B': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert redrive_member.await_args_list == [call('B', False, None)]
+        assert await _rev_parse(repo.root, 'task/B') == tip_before
+
+    async def test_an_unstack_that_raises_does_not_block_the_redrive(
+        self, repo: _Repo, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await repo.add_unlanded('B')
+        monkeypatch.setattr(
+            repo.git_ops, 'unstack_from_unlanded_base', AsyncMock(side_effect=OSError('no git')),
+        )
+        redrive_member = AsyncMock()
+
+        outcomes = await repo.redriver().redrive(
+            'train-x', ['B'],
+            status_check=_parked('B'),
+            redrive_member=redrive_member,
+            strip_unlanded_base=True,
+        )
+
+        assert outcomes == {'B': MemberRedriveOutcome.NOT_ON_MAIN}
+        assert redrive_member.await_args_list == [call('B', False, None)]

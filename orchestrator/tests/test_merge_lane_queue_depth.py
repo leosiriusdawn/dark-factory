@@ -57,7 +57,7 @@ class _Scene:
         self.git_ops = GitOps(_GIT, self.repo)
         self.config = lane_scene_config(
             self.repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=0),
-            merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
+            verify_host_policy='prefer_local',
             # The gate stays off, whatever its default: with it off,
             # enqueue_merge_request never suspends (assign_queue_lane awaits no
             # docs classification), so back-to-back submits all land before

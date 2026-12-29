@@ -1,11 +1,12 @@
 """Real-git end-to-end tests for the already-landed dispatch gate's shared
 landing-evidence helper (task 2678).
 
-Every other test covering ``validate_landing_evidence`` and its five call
-sites (``test_landing_evidence.py``, ``test_harness_already_landed_gate_wiring.py``,
-``test_reconcile_stranded.py``, ``test_merge_queue_coalesce.py``) drives them
-with a ``MagicMock`` ``git_ops`` whose sub-methods are individually stubbed.
-This file is the ONE user-observable, real-git boundary check: a genuine
+The other tests covering ``validate_landing_evidence`` and its call sites
+(``test_landing_evidence.py``, ``test_harness_already_landed_gate_wiring.py``,
+``test_reconcile_stranded.py``) drive them with a ``MagicMock`` ``git_ops``
+whose sub-methods are individually stubbed; only the member re-drive's
+(``test_merge_lane_member_redrive.py``) runs on real git too.
+This file is the user-observable, real-git boundary check of the dispatch gate: a genuine
 temporary git repository, a REAL ``GitOps`` rooted at it (only
 ``McpLifecycle`` / ``Scheduler`` / ``BriefingAssembler`` are patched out —
 mirrors every other file's ``_build_harness`` helper, which never patches

@@ -5,7 +5,8 @@ while everything already in flight runs to its verdict, and reports what is
 in flight so the restart can wait for exactly that.  Driven through the lane's
 public surface (``halt_admission``/``resume_admission``/``snapshot``) over a
 real git repo, with the verify scripted by ``FakeVerifier``.  The file also
-pins what the lane's ``stop()`` leaves of a train it has not started.
+pins what the lane's ``stop()`` leaves of a train it has not started, and when
+a train parked behind its predecessor starts.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import subprocess
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -46,7 +47,6 @@ from orchestrator.merge_lane import (
     is_merge_worker_shutdown,
 )
 from orchestrator.merge_lane.halt import AdmissionHalt
-from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import merge_verify_command_budget_secs
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -540,239 +540,55 @@ async def test_a_train_does_not_park_on_a_predecessor_the_halt_sent_back_to_the_
     assert verifier.verified.count(_MEMBERS[-1]) == 1
 
 
-# ─── R7: the drain never strands a coalesce train's members ─────────────────
+# ─── The park ends: its predecessor finalizes, or its deadline passes ───────
 
 
-class _CoalesceHooks:
-    """The train callbacks a coalesce train is built with, recording re-drives."""
-
-    def __init__(self) -> None:
-        self.redriven: list[tuple[str, bool, str | None]] = []
-
-    def factory(self, train_id: str) -> TrainCallbacks:
-        async def _all_deferred(ids: list[str]) -> dict[str, str]:
-            return dict.fromkeys(ids, 'merge-deferred')
-
-        return TrainCallbacks(
-            status_check=_all_deferred,
-            mark_member_done=AsyncMock(),
-            redrive_member=self._redrive,
-        )
-
-    async def _redrive(self, member: str, on_main: bool, sha: str | None) -> None:
-        self.redriven.append((member, on_main, sha))
-
-
-_SINGLES = ('cs-a', 'cs-b')
-
-
-@pytest.fixture
-def coalesce_scene(tmp_path: Path) -> _Scene:
-    repo = seed_repo(tmp_path / 'repo', _SEED)
-    return _Scene(
-        repo=repo, git_ops=GitOps(_GIT, repo),
-        config=lane_scene_config(repo, _GIT, merge_train_coalesce_enabled=True),
-    )
-
-
-def _entries(lane: MergeLane) -> list[tuple[str, str]]:
-    return [(e['task_id'], e['state']) for e in lane.snapshot()['entries']]
-
-
-async def test_a_halt_forms_no_coalesce_train(coalesce_scene: _Scene) -> None:
-    """The coalescing pass runs at the top of every merger iteration, the
-    first one included; under a halt it forms nothing, so after resume the
-    singles merge solo."""
-    hooks = _CoalesceHooks()
+async def test_a_parked_train_starts_once_its_predecessor_lands(scene: _Scene) -> None:
+    release_pred = asyncio.Event()
+    verifier = FakeVerifier(scripts={'pred': hangs_until(release_pred)})
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(coalesce_scene.git_ops, queue, train_callback_factory=hooks.factory)
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
-    lane.halt_admission('restart drain test')
-    for single in singles:
-        await queue.put(single)
+    lane = MergeLane(scene.git_ops, queue, verifier=verifier)
+    pred = await _request(scene, 'pred')
+    train = await _stacked_train(scene)
 
     async with running_lane(lane) as run:
+        await queue.put(pred)
+        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+        await queue.put(train)
         await wait_responsive(
-            _until(lambda: lane.unfrozen_suffix() == tuple(r.request_id for r in singles)),
-            label='both singles buffered',
+            _until(lambda: _state(lane, train) == 'merging'),
+            label='train dequeued and parked behind its predecessor',
         )
-        lane.resume_admission()
-        outcomes = [await run.outcome(single) for single in singles]
+        assert verifier.verified == ['pred']
 
-    assert [o.status for o in outcomes] == ['done', 'done'], outcomes
-    assert hooks.redriven == []
+        release_pred.set()
+        assert (await run.outcome(pred)).status == 'done'
+        outcome = await run.outcome(train)
+
+    assert outcome.status == 'done', outcome
+    assert verifier.verified == ['pred', _MEMBERS[-1]]
 
 
-async def test_a_halt_dissolves_a_coalesce_train_waiting_in_its_buffer(
-    coalesce_scene: _Scene,
+async def test_a_train_starts_when_its_park_outlasts_a_predecessor_that_never_finalizes(
+    scene: _Scene,
 ) -> None:
-    hooks = _CoalesceHooks()
+    """A park with no deadline would stall the merger for good. The lane's fake
+    clock spends the whole park at once, while the predecessor still verifies."""
+    release_pred = asyncio.Event()
+    verifier = FakeVerifier(scripts={'pred': hangs_until(release_pred)})
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(coalesce_scene.git_ops, queue, train_callback_factory=hooks.factory)
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
-    lane.halt_lane('normal', 'hold the formed train in its buffer')
-    for single in singles:
-        await queue.put(single)
-
-    async with running_lane(lane):
-        await wait_responsive(
-            _until(lambda: all(single.result.done() for single in singles)),
-            label='singles coalesced into a buffered train',
-        )
-        assert _entries(lane) == [(_SINGLES[-1], 'queued')]
-
-        lane.halt_admission('restart drain test')
-        await wait_responsive(
-            _until(lambda: len(hooks.redriven) == len(_SINGLES)),
-            label='train dissolved and its members re-driven',
-        )
-        assert lane.unfrozen_suffix() == ()
-        assert _entries(lane) == []
-
-    assert sorted(hooks.redriven) == [(name, False, None) for name in _SINGLES]
-
-
-async def test_a_dissolved_coalesce_train_hands_members_back_on_their_pre_stack_tips(
-    coalesce_scene: _Scene,
-) -> None:
-    """Task 4953: main moves after the branches exist, so re-driving a member
-    from its stacked tip could not land it back where it was."""
-    hooks = _CoalesceHooks()
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(coalesce_scene.git_ops, queue, train_callback_factory=hooks.factory)
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
-    before = [_git(coalesce_scene.repo, 'rev-parse', f'task/{name}') for name in _SINGLES]
-    (coalesce_scene.repo / 'drift.txt').write_text('main moved\n')
-    _git(coalesce_scene.repo, 'add', '--', 'drift.txt')
-    _git(coalesce_scene.repo, 'commit', '-m', 'drift: direct commit')
-    lane.halt_lane('normal', 'hold the formed train in its buffer')
-    for single in singles:
-        await queue.put(single)
-
-    async with running_lane(lane):
-        await wait_responsive(
-            _until(lambda: all(single.result.done() for single in singles)),
-            label='singles coalesced into a buffered train',
-        )
-        lane.halt_admission('restart drain test')
-        await wait_responsive(
-            _until(lambda: len(hooks.redriven) == len(_SINGLES)),
-            label='train dissolved and its members re-driven',
-        )
-
-    after = [_git(coalesce_scene.repo, 'rev-parse', f'task/{name}') for name in _SINGLES]
-    assert after == before
-
-
-class _WaitWatchingQueue(asyncio.Queue[Any]):
-    """The lane's input queue, noting when the merger starts its blocking get.
-
-    The merger calls ``get()`` only to block on the next arrival, right before
-    its wait with no await in between, so once ``getting`` is set and the test
-    runs again the merger is parked in that wait.
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.getting = asyncio.Event()
-
-    def get(self) -> Coroutine[Any, Any, Any]:  # type: ignore[override]
-        self.getting.set()
-        return super().get()
-
-
-async def test_a_halt_wakes_an_idle_merger_to_dissolve_its_buffered_coalesce_train(
-    coalesce_scene: _Scene,
-) -> None:
-    """R9: the heartbeat halts an IDLE merger, parked waiting for an arrival;
-    the halt itself must wake it, or the buffered train survives until the
-    next arrival and a restart arriving first strands its members."""
-    hooks = _CoalesceHooks()
-    queue = _WaitWatchingQueue()
-    lane = make_lane(coalesce_scene.git_ops, queue, train_callback_factory=hooks.factory)
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
-    lane.halt_lane('normal', 'hold the formed train in its buffer')
-    for single in singles:
-        await queue.put(single)
-
-    async with running_lane(lane):
-        await wait_responsive(queue.getting.wait(), label='merger parked in its wait')
-        assert all(single.result.done() for single in singles)
-        assert _entries(lane) == [(_SINGLES[-1], 'queued')]
-
-        lane.halt_admission('restart drain test')
-        await wait_responsive(
-            _until(lambda: len(hooks.redriven) == len(_SINGLES)),
-            label='the halt woke the merger to dissolve the buffered train',
-        )
-        assert _entries(lane) == []
-
-    assert sorted(hooks.redriven) == [(name, False, None) for name in _SINGLES]
-
-
-async def test_a_halt_dissolves_a_dequeued_coalesce_train_instead_of_requeuing_it(
-    coalesce_scene: _Scene,
-) -> None:
-    release_head = asyncio.Event()
-    verifier = FakeVerifier(scripts={'head': hangs_until(release_head)})
-    hooks = _CoalesceHooks()
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    # The production clock, as for R1: the train parks behind the head.
-    lane = MergeLane(
-        coalesce_scene.git_ops, queue, verifier=verifier, train_callback_factory=hooks.factory,
-    )
-    head = await _request(coalesce_scene, 'head', lane='high')
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
+    lane = make_lane(scene.git_ops, queue, verifier=verifier)
+    pred = await _request(scene, 'pred')
+    train = await _stacked_train(scene)
 
     async with running_lane(lane) as run:
-        for request in (head, *singles):
-            await queue.put(request)
-        await wait_responsive(verifier.await_entry(1), label='head verify under way')
-        await wait_responsive(
-            _until(lambda: (_SINGLES[-1], 'merging') in _entries(lane)),
-            label='coalesce train dequeued and parked behind the head',
-        )
+        await queue.put(pred)
+        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+        await queue.put(train)
+        await wait_responsive(verifier.await_entry(2), label='the train started its own verify')
+        assert verifier.verified == ['pred', _MEMBERS[-1]]
+        assert not pred.result.done()
 
-        lane.halt_admission('restart drain test')
-        await wait_responsive(
-            _until(lambda: len(hooks.redriven) == len(_SINGLES)),
-            label='dequeued train dissolved and its members re-driven',
-        )
-        assert _entries(lane) == [('head', 'verifying')]
-        assert lane.unfrozen_suffix() == ()
-
-        release_head.set()
-        assert (await run.outcome(head)).status == 'done'
-
-    assert sorted(hooks.redriven) == [(name, False, None) for name in _SINGLES]
-    assert _SINGLES[-1] not in verifier.verified
-
-
-async def test_a_stop_leaves_a_dequeued_coalesce_train_unstarted(
-    coalesce_scene: _Scene,
-) -> None:
-    """The stop() twin of the dissolve above: stop() neither merges nor
-    dissolves a dequeued coalesce train; it re-drives no member."""
-    release_head = asyncio.Event()
-    verifier = FakeVerifier(scripts={'head': hangs_until(release_head)})
-    hooks = _CoalesceHooks()
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = MergeLane(
-        coalesce_scene.git_ops, queue, verifier=verifier, train_callback_factory=hooks.factory,
-    )
-    head = await _request(coalesce_scene, 'head', lane='high')
-    singles = [await _request(coalesce_scene, name) for name in _SINGLES]
-
-    async with running_lane(lane):
-        for request in (head, *singles):
-            await queue.put(request)
-        await wait_responsive(verifier.await_entry(1), label='head verify under way')
-        await wait_responsive(
-            _until(lambda: (_SINGLES[-1], 'merging') in _entries(lane)),
-            label='coalesce train dequeued and parked behind the head',
-        )
-        main_at_stop = _git(coalesce_scene.repo, 'rev-parse', 'main')
-
-    assert _SINGLES[-1] not in verifier.verified
-    assert _git(coalesce_scene.repo, 'rev-parse', 'main') == main_at_stop
-    assert hooks.redriven == []
+        release_pred.set()
+        assert (await run.outcome(train)).status == 'done'
+        assert (await run.outcome(pred)).status == 'done'

@@ -86,7 +86,7 @@ class _Scene:
         self.git_ops = GitOps(_GIT, self.repo)
         self.config = lane_scene_config(
             self.repo, _GIT, merge_deep=MergeDeepConfig(chain_cap=chain_cap),
-            merge_train_coalesce_enabled=False, verify_host_policy='prefer_local',
+            verify_host_policy='prefer_local',
         )
         self.db_path = root / 'events.db'
         self.store = EventStore(self.db_path, 'run-9908')

@@ -1,17 +1,16 @@
 """Merge-lane regressions for a member stacked on an unlanded base (task 5618).
 
 A train member stacked onto a predecessor that later left without landing
-carries the predecessor's commits.  The merge lane must merge, re-drive and
+carries the predecessor's commits.  The merge lane must merge and
 attribute such a member on its OWN delta.  These tests drive the lane through
 its public seams against real temp git repositories:
 
 * ``TestAdmissionUnstacks`` calls the module function ``classify_and_merge``
   (the single-request merge core) directly.  A train tip handed to it keeps
   its co-members' commits.
-* ``TestDerailRedriveUnstacks`` and ``TestTrainLanding`` push a coalesce
-  ``GroupMergeRequest`` through the real merger loop (``queue.put`` +
-  ``worker.run()``), with the real ``_do_train_merge``: nothing in
-  ``orchestrator.merge_lane.worker`` is patched.
+* ``TestTrainLanding`` pushes a ``GroupMergeRequest`` through the real merger
+  loop (``queue.put`` + ``worker.run()``), with the real ``_do_train_merge``:
+  nothing in ``orchestrator.merge_lane.worker`` is patched.
 
 Base fixture: main has shared.txt and other.txt.  Stacking is done with the
 production ``GitOps.stack_train_branches``.  After stacking, main advances
@@ -35,7 +34,6 @@ from shared.branch_names import QueuedBranch
 from orchestrator.branch_stack import (
     STACKED_ON_UNLANDED_BASE_REASON_PREFIX,
     StackBaseLedger,
-    UnstackResult,
 )
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -147,11 +145,6 @@ async def _advance_main(git_ops: GitOps, writes: dict[str, str]) -> str:
 
 async def _sha(git_ops: GitOps, ref: str) -> str:
     return (await _git(git_ops.project_root, 'rev-parse', '--verify', ref)).strip()
-
-
-async def _diff_vs_main(git_ops: GitOps, branch: str) -> set[str]:
-    out = await _git(git_ops.project_root, 'diff', '--name-only', f'main...{branch}')
-    return {line for line in out.splitlines() if line}
 
 
 def _ledger(git_ops: GitOps) -> StackBaseLedger:
@@ -270,7 +263,7 @@ class TestAdmissionUnstacks:
         await _member(git_ops, 'T', {'t.txt': 't\n'})
         await _stack(git_ops, 'A', 'T')
         main_sha = await git_ops.get_main_sha()
-        train = _coalesce_train(git_ops, config, members=['A', 'T'], statuses={})
+        train = _train(git_ops, config, members=['A', 'T'], statuses={})
 
         result = await _classify(git_ops, train.request)
 
@@ -283,7 +276,7 @@ class TestAdmissionUnstacks:
 
 
 # ---------------------------------------------------------------------------
-# Coalesce trains through the real merger loop
+# Trains through the real merger loop
 # ---------------------------------------------------------------------------
 
 
@@ -294,7 +287,7 @@ class _Train:
     redrive_member: AsyncMock
 
 
-def _coalesce_train(
+def _train(
     git_ops: GitOps,
     config: OrchestratorConfig,
     *,
@@ -313,7 +306,7 @@ def _coalesce_train(
         module_configs=[],
         config=config,
         result=asyncio.get_running_loop().create_future(),
-        train_id=f'coalesce-{tip}-test',
+        train_id=f'train-{tip}-test',
         member_task_ids=members,
         tip_branch=QueuedBranch.parse(tip, config.git.branch_prefix),
         tip_task_id=tip,
@@ -336,117 +329,11 @@ async def _run_through_merger(
     await queue.put(train.request)
     worker_task = asyncio.create_task(worker.run())
     try:
-        return await wait_responsive(train.request.result, label='coalesce train outcome')
+        return await wait_responsive(train.request.result, label='train outcome')
     finally:
         await worker.stop()
         with contextlib.suppress(asyncio.CancelledError):
             await worker_task
-
-
-async def _derail_coalesce_train(
-    git_ops: GitOps,
-    config: OrchestratorConfig,
-    tmp_path: Path,
-    *,
-    members: list[str],
-    statuses: dict[str, str],
-) -> AsyncMock:
-    """Run one coalesce train through the real merger loop; return redrive_member."""
-    train = _coalesce_train(git_ops, config, members=members, statuses=statuses)
-    outcome = await _run_through_merger(git_ops, train, tmp_path)
-    assert outcome.status == 'blocked', outcome
-    return train.redrive_member
-
-
-def _redriven(redrive_member: AsyncMock) -> list[tuple]:
-    return [call.args for call in redrive_member.await_args_list]
-
-
-class _UnstackRaises(GitOps):
-    """A GitOps whose un-stack fails with an exception it does not type."""
-
-    async def unstack_from_unlanded_base(self, full_branch: str) -> UnstackResult:
-        raise OSError(f'git could not be spawned to un-stack {full_branch}')
-
-
-@pytest.mark.asyncio
-class TestDerailRedriveUnstacks:
-    async def test_predecessor_left_queue_member_unstacked_before_redrive(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        await _stack_m_on_unlanded_p(
-            git_ops, m_writes={'m.txt': 'm\n'}, main_writes={'shared.txt': 'main\n'},
-        )
-        p_tip = await _sha(git_ops, 'task/P')
-
-        redrive_member = await _derail_coalesce_train(
-            git_ops, config, tmp_path,
-            members=['P', 'M'],
-            statuses={'P': 'pending', 'M': 'merge-deferred'},
-        )
-
-        assert _redriven(redrive_member) == [('M', False, None)]
-        assert await _diff_vs_main(git_ops, 'task/M') == {'m.txt'}
-        assert await _sha(git_ops, 'task/P') == p_tip
-
-    async def test_tip_rebase_conflict_derail_unstacks_tip(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        await _member(git_ops, 'A', {'shared.txt': 'a\n'})
-        await _member(git_ops, 'T', {'t.txt': 't\n'})
-        await _stack(git_ops, 'A', 'T')
-        await _advance_main(git_ops, {'shared.txt': 'main\n'})
-        a_tip = await _sha(git_ops, 'task/A')
-
-        redrive_member = await _derail_coalesce_train(
-            git_ops, config, tmp_path,
-            members=['A', 'T'],
-            statuses={'A': 'merge-deferred', 'T': 'merge-deferred'},
-        )
-
-        assert sorted(_redriven(redrive_member)) == [
-            ('A', False, None), ('T', False, None),
-        ]
-        assert await _diff_vs_main(git_ops, 'task/T') == {'t.txt'}
-        assert await _sha(git_ops, 'task/A') == a_tip
-
-    async def test_unstack_conflict_does_not_block_redrive(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        await _member(git_ops, 'A', {'shared.txt': 'a\n'})
-        await _member(git_ops, 'T', {'t.txt': 't\n', 'other.txt': 't\n'})
-        await _stack(git_ops, 'A', 'T')
-        await _advance_main(git_ops, {'shared.txt': 'main\n', 'other.txt': 'main\n'})
-        t_tip = await _sha(git_ops, 'task/T')
-        a_tip = await _sha(git_ops, 'task/A')
-
-        redrive_member = await _derail_coalesce_train(
-            git_ops, config, tmp_path,
-            members=['A', 'T'],
-            statuses={'A': 'merge-deferred', 'T': 'merge-deferred'},
-        )
-
-        assert ('T', False, None) in _redriven(redrive_member)
-        assert await _sha(git_ops, 'task/T') == t_tip
-        assert await _ledger(git_ops).base_of('task/T') == a_tip
-
-    async def test_unstack_raising_does_not_block_redrive(
-        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
-    ) -> None:
-        await _member(git_ops, 'A', {'shared.txt': 'a\n'})
-        await _member(git_ops, 'T', {'t.txt': 't\n'})
-        await _stack(git_ops, 'A', 'T')
-        await _advance_main(git_ops, {'shared.txt': 'main\n'})
-
-        redrive_member = await _derail_coalesce_train(
-            _UnstackRaises(git_ops.config, git_ops.project_root), config, tmp_path,
-            members=['A', 'T'],
-            statuses={'A': 'merge-deferred', 'T': 'merge-deferred'},
-        )
-
-        assert sorted(_redriven(redrive_member)) == [
-            ('A', False, None), ('T', False, None),
-        ]
 
 
 # ---------------------------------------------------------------------------
@@ -474,7 +361,7 @@ class TestTrainLanding:
         await _member(git_ops, 'T', {'t.txt': 't\n'})
         await _stack(git_ops, 'A', 'T')
         main_before = await _advance_main(git_ops, {'other.txt': 'main\n'})
-        train = _coalesce_train(
+        train = _train(
             git_ops, no_op_verify_config,
             members=['A', 'T'],
             statuses={'A': 'merge-deferred', 'T': 'merge-deferred'},
