@@ -733,8 +733,9 @@ class ReviewConfig(BaseModel):
     pre_test_commands: list[str] = Field(
         default_factory=list,
         description=(
-            'Shell commands run in order, in the main checkout (cwd = '
-            'project_root), before each review checkpoint\'s Phase 1 — e.g. '
+            'Shell commands run in order, in the throwaway worktree each '
+            'review checkpoint\'s Phase 1 verifies (cwd = its root, never the '
+            'main checkout), before its checks — e.g. '
             'rebuilding frontend bundles that e2e tests serve.  Fail-soft: a '
             'failing or timed-out command is logged and reported in the '
             'reviewer prompt and in the saved review report when one is '
@@ -4309,9 +4310,8 @@ def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     ``{}``) in ``OrchestratorConfig._module_configs``.  ``run_full_verification`` reuses that
     cached dict whenever ``_module_configs is not None`` (the ``None`` sentinel means
     "discovery never ran") and *project_root* resolves to the same absolute path as
-    ``config.project_root``.  This means the typical case — including a monorepo with no
-    subproject yamls, which stores ``{}`` — truly avoids the redundant walk on every
-    ``run_full_verification`` call.  On large repositories with many non-excluded
+    ``config.project_root``.  The review checkpoint passes a worktree instead, so its module
+    configs are discovered from that tree on each run.  On large repositories with many non-excluded
     subdirectories the walk can be noticeable; adding project-specific directories to
     ``_DISCOVERY_EXCLUDED_DIRS`` or reducing the nesting depth of your module layout will
     help when the fallback walk path is exercised.

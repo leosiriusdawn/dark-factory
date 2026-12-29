@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 from _orch_helpers import _init_harness_state_for_test, pydantic_spec, stamp_stock_routing_config
+from _review_phase1 import phase1_runner
 from shared.usage_gate import UsageGate
 
 from orchestrator.config import OrchestratorConfig
@@ -28,8 +29,8 @@ def make_review_checkpoint(
     """A ReviewCheckpoint on a mocked config whose deep_reviewer route resolves."""
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     # Outside pytest's tmp_path: ReviewCheckpoint._run_review refuses any
-    # /tmp/pytest root, and the tests that use this mock run_full_verification,
-    # so the directory is never read.
+    # /tmp/pytest root, and Phase 1's runner is a double, so the directory is
+    # never read.
     config.project_root = Path('/tmp')
     config.models.deep_reviewer = 'opus'
     config.max_turns.deep_reviewer = 50
@@ -42,7 +43,9 @@ def make_review_checkpoint(
     stamp_stock_routing_config(config)
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    return ReviewCheckpoint(config, mcp=mcp, usage_gate=usage_gate, clock=clock)
+    return ReviewCheckpoint(
+        config, mcp=mcp, usage_gate=usage_gate, phase1=phase1_runner(), clock=clock,
+    )
 
 
 def watcher_rotation_harness(tmp_path: Path, gate: UsageGate) -> Harness:

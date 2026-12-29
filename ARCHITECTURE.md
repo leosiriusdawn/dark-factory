@@ -249,7 +249,8 @@ orchestrators can run concurrently without colliding.
 Every in-progress task gets its own git worktree under
 `.worktrees/<task-id>/` on branch `task/<id>` (`GitConfig.worktree_dir`,
 default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
-(`_merge-<uuid>`, `_mainprobe-<hex>`). `_mainsweep-<hex>` is a retired band:
+(`_merge-<uuid>`, `_mainprobe-<hex>`) and a review checkpoint's
+`_reviewphase1-<hex>` (§3.5). `_mainsweep-<hex>` is a retired band:
 the main-tip sweep that minted it was removed by task 12492, and the prefix
 stays protected so leaked trees are left for task 5584 to reclaim. Warm lanes
 (pre-created, reused worktrees) exist in code (`warm_lane_pool.py`) but
@@ -532,12 +533,17 @@ For a normal task, `TaskWorkflow._drive()`
    count is read from run events
    (`orchestrator/src/orchestrator/review_cadence.py::read_review_backlog`),
    so restarts do not reset it.
-   Before its Phase 1 verification the checkpoint runs any project-declared
-   `review.pre_test_commands` (e.g. rebuilding the frontend bundles e2e
-   tests serve) in the main checkout,
-   fail-soft: a failed or timed-out command is reported to the reviewer and
-   in the saved report, never aborting the review
-   (`orchestrator/src/orchestrator/review_pre_test.py`).
+   The checkpoint's Phase 1 runs the project's full verification on one
+   commit of main (a focused review's window tip, else main's tip) in a
+   throwaway `_reviewphase1-<hex>` worktree, so a landing during the run
+   cannot change what it measures
+   (`orchestrator/src/orchestrator/review_phase1.py::run_phase1`). Any
+   project-declared `review.pre_test_commands` (e.g. rebuilding the frontend
+   bundles e2e tests serve) run first, in that worktree, fail-soft: a failed
+   or timed-out command is reported to the reviewer and in the saved report,
+   never aborting the review
+   (`orchestrator/src/orchestrator/review_pre_test.py`). If the worktree
+   cannot be made, the review does not run, and the next landing checks again.
 7. **MERGE.** `_submit_to_merge_queue()` hands the branch to the merge lane
    (§5).
 8. **DONE.** `_finalise_merged_done()` refreshes `metadata.files` from the

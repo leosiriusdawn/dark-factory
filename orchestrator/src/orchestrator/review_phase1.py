@@ -1,0 +1,116 @@
+"""A review checkpoint's Phase 1: mechanical verification of one commit, in its own throwaway worktree.
+
+Phase 1 runs for hours, so it never measures the main checkout, which every
+landing rewrites.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
+from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.review_pre_test import (
+    PreTestCommandResult,
+    render_pre_test_section,
+    run_pre_test_commands,
+)
+from orchestrator.verify import VerifyResult, provision_background_tree, run_full_verification
+
+logger = logging.getLogger(__name__)
+
+_TEST_TAIL_CHARS = 3000
+_LINT_TAIL_CHARS = 2000
+_TYPE_TAIL_CHARS = 2000
+
+
+@dataclass(frozen=True)
+class Phase1Result:
+    """What Phase 1 found at *commit*; ``provisioned`` is False when the tree's provisioning command failed."""
+
+    commit: str
+    verify: VerifyResult
+    provisioned: bool
+    pre_test: tuple[PreTestCommandResult, ...] = ()
+
+
+Phase1Runner = Callable[[str | None, EventStore | None], Awaitable[Phase1Result]]
+"""Runs Phase 1 at a commit, or at main's tip for None: ``run_phase1`` with its config and GitOps bound."""
+
+
+async def run_phase1(
+    config: OrchestratorConfig, git_ops: GitOps, commit: str | None, event_store: EventStore | None,
+) -> Phase1Result:
+    """Verify *commit*, or main's tip when it is None, in a worktree pinned at it.
+
+    A failed provisioning or pre-test command is recorded and the checks run
+    regardless.  Raises when there is no commit to measure or its worktree
+    cannot be made; the main checkout is never measured instead.
+    """
+    sha = await _main_tip(config, git_ops) if commit is None else commit
+    await git_ops.reclaim_leaked(WorktreeKind.REVIEW_PHASE1)
+    async with git_ops.ephemeral_worktree(WorktreeKind.REVIEW_PHASE1, sha, warm_seed=True) as tree:
+        logger.info('Review Phase 1: verifying %s in %s', sha, tree)
+        provisioned = await provision_background_tree(tree, config)
+        pre_test = await run_pre_test_commands(
+            config.review.pre_test_commands,
+            cwd=tree,
+            timeout_secs=config.review.pre_test_timeout_secs,
+            env=config.verify_env,
+        )
+        verify = await run_full_verification(tree, config, role='background', event_store=event_store)
+    return Phase1Result(commit=sha, verify=verify, provisioned=provisioned, pre_test=pre_test)
+
+
+async def _main_tip(config: OrchestratorConfig, git_ops: GitOps) -> str:
+    branch = config.git.main_branch
+    sha = await git_ops.resolve_branch_sha(branch)
+    if sha is None:
+        raise RuntimeError(
+            f'review Phase 1: branch {branch!r} does not resolve to a commit in {config.project_root}'
+        )
+    return sha
+
+
+def render_phase1(result: Phase1Result, *, checkout: Path) -> str:
+    """The reviewer prompt's Phase 1 section; *checkout* is the live tree the reviewer reads."""
+    verify = result.verify
+    section = f"""\
+## Phase 1 Results (Mechanical Verification)
+
+These tests/lint/typecheck results were run automatically. Use them as input —
+do NOT re-run these checks yourself.
+
+They measure commit `{result.commit}` in its own throwaway worktree, now removed.
+`{checkout}`, which you read, moves on as merges land: read a file a failure
+names with `git show {result.commit}:<path>`.
+
+**Status:** {'PASSED' if verify.passed else 'FAILED'}
+**Summary:** {verify.summary}
+"""
+    if not result.provisioned:
+        section += """
+The worktree's provisioning command failed, so a failure may come from the
+tree's environment and not from the code under review.
+"""
+    section += render_pre_test_section(result.pre_test)
+    if not verify.passed:
+        section += _output_tail('Test Output', verify.test_output, _TEST_TAIL_CHARS)
+        section += _output_tail('Lint Output', verify.lint_output, _LINT_TAIL_CHARS)
+        section += _output_tail('Type Check Output', verify.type_output, _TYPE_TAIL_CHARS)
+    return section
+
+
+def _output_tail(title: str, output: str, limit: int) -> str:
+    if not output:
+        return ''
+    return f"""
+### {title} (last {limit} chars)
+```
+{output[-limit:]}
+```
+"""

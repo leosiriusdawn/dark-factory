@@ -27,6 +27,7 @@ from _orch_helpers import (
     stamp_stock_routing_config,
 )
 from _recording_event_store import _RecordingEventStore
+from _review_phase1 import phase1_runner
 from escalation.models import Escalation
 
 from orchestrator.agents.prompt_digest import digest_for_role
@@ -36,7 +37,6 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.routing import RoleDefaults, RoutingDecision
 from orchestrator.routing_dispatch import resolve_and_record_route
-from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
 
@@ -197,11 +197,6 @@ class TestStewardMainAdoptsResolveRoute:
 # ---------------------------------------------------------------------------
 
 
-_REVIEW_PHASE1 = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output='',
-)
-
-
 # Deliberately OUTSIDE pytest's tmp_path — NOT a sandbox escape.
 # ReviewCheckpoint._run_review (review_checkpoint.py:150-155) raises ValueError
 # on any project_root containing '/tmp/pytest', a guard added by commit
@@ -210,7 +205,7 @@ _REVIEW_PHASE1 = VerifyResult(
 # ahead of every seam these tests patch, so no patching arrangement avoids it.
 # Same workaround as test_review_checkpoint_cap.py:30 and
 # test_review_checkpoint_full_gate.py:31.  The directory is never created and
-# need not exist — run_full_verification is mocked in these tests.  Spelled
+# need not exist — the Phase 1 runner is a double in these tests.  Spelled
 # distinctly from the '/tmp/fake-project' literal task 3551 retired elsewhere so
 # a future grep-driven cleanup can tell a deliberate workaround from an accident.
 # Enforced, not merely documented: moving this root under a pytest path fails
@@ -240,7 +235,7 @@ def _review_config():
 def _build_checkpoint(*, event_store=None, cost_store=None) -> ReviewCheckpoint:
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    cp = ReviewCheckpoint(_review_config(), mcp, None)
+    cp = ReviewCheckpoint(_review_config(), mcp, None, phase1=phase1_runner())
     cp.event_store = event_store
     cp.cost_store = cost_store
     return cp
@@ -268,8 +263,6 @@ class TestDeepReviewerAdoptsResolveRoute:
                   new=AsyncMock(return_value=fake)) as mock_helper,
             patch('orchestrator.review_checkpoint.invoke_with_cap_retry',
                   new=AsyncMock(return_value=_stub_result())) as mock_iwcr,
-            patch('orchestrator.review_checkpoint.run_full_verification',
-                  new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
             await cp._run_review('focused', ['a' * 40])
@@ -300,8 +293,6 @@ class TestDeepReviewerAdoptsResolveRoute:
         with (
             patch('orchestrator.review_checkpoint.invoke_with_cap_retry',
                   new=AsyncMock(return_value=_stub_result())) as mock_iwcr,
-            patch('orchestrator.review_checkpoint.run_full_verification',
-                  new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
             await cp._run_review('full', [])
@@ -327,8 +318,6 @@ class TestDeepReviewerAdoptsResolveRoute:
         with (
             patch('orchestrator.review_checkpoint.invoke_with_cap_retry',
                   new=AsyncMock(return_value=_stub_result())) as mock_iwcr,
-            patch('orchestrator.review_checkpoint.run_full_verification',
-                  new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
             # Must not raise despite no event_store wired.
@@ -346,8 +335,6 @@ class TestDeepReviewerAdoptsResolveRoute:
                   new=AsyncMock(return_value=fake)),
             patch('orchestrator.review_checkpoint.invoke_with_cap_retry',
                   new=AsyncMock(return_value=_stub_result())),
-            patch('orchestrator.review_checkpoint.run_full_verification',
-                  new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
             await cp._run_review('full', [])
@@ -359,15 +346,13 @@ class TestDeepReviewerAdoptsResolveRoute:
 
 
 class TestReviewCheckpointEventStoreAttribute:
-    """ReviewCheckpoint gains ``event_store`` as a settable attr (default None),
-    wired post-construction in the harness (like cost_store/run_id) — so the
-    ``ReviewCheckpoint(config, mcp, usage_gate)`` constructor is unchanged."""
+    """``ReviewCheckpoint.event_store`` is None until the harness wires it
+    post-construction (like cost_store/run_id)."""
 
-    def test_construction_unchanged_and_event_store_defaults_none(self) -> None:
+    def test_event_store_defaults_none(self) -> None:
         mcp = MagicMock()
         mcp.mcp_config_json.return_value = {'mcpServers': {}}
-        # (config, mcp, usage_gate) positional signature is unchanged.
-        cp = ReviewCheckpoint(_review_config(), mcp, None)
+        cp = ReviewCheckpoint(_review_config(), mcp, None, phase1=phase1_runner())
         assert cp.event_store is None
 
 
@@ -663,8 +648,6 @@ class TestBoundaryTest9CombinedOverrides:
         with (
             patch('orchestrator.review_checkpoint.invoke_with_cap_retry',
                   new=AsyncMock(return_value=_stub_result())) as mock_iwcr,
-            patch('orchestrator.review_checkpoint.run_full_verification',
-                  new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
             await cp._run_review('full', [])

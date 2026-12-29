@@ -17,12 +17,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _review_phase1 import phase1_runner
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
-from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
 
@@ -33,8 +33,8 @@ def _make_checkpoint(
     """Construct a minimal ReviewCheckpoint with mocked config."""
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     # Use /tmp as project_root — avoids the '/tmp/pytest-' guard in _run_review
-    # without needing the directory to actually exist (since run_full_verification
-    # is mocked out in these tests).
+    # without needing the directory to actually exist (since the Phase 1 runner
+    # is a double in these tests).
     config.project_root = Path('/tmp')
     # Ensure string-attr access used by _run_review returns sensible values
     config.models.deep_reviewer = 'opus'
@@ -53,18 +53,15 @@ def _make_checkpoint(
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
-    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, clock=clock)
+    cp = ReviewCheckpoint(
+        config, mcp=mcp, usage_gate=None, phase1=phase1_runner(), clock=clock,
+    )
     # event_store is wired post-construction in the harness (task η); a
     # recording store here lets _run_review emit its routing_decision event.
     # _RecordingEventStore is a duck-typed double, not an EventStore subclass
     # (repo-wide pattern — see test_delivered_check_gate_e2e.py).
     cp.event_store = _RecordingEventStore()  # type: ignore[assignment]
     return cp
-
-
-_PHASE1_RESULT = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output=''
-)
 
 
 @pytest.mark.asyncio
@@ -89,10 +86,6 @@ class TestReviewCheckpointCapHandling:
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.invoke_with_cap_retry',
             AsyncMock(side_effect=cap_exc),
-        )
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.review_checkpoint'):
@@ -124,10 +117,6 @@ class TestReviewCheckpointCapHandling:
                     retries=4, elapsed_secs=300.0, label='Review checkpoint [x]'
                 )
             ),
-        )
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
         )
 
         report = await checkpoint.run_focused()
@@ -163,10 +152,6 @@ class TestReviewCheckpointParseFailure:
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.invoke_with_cap_retry',
             AsyncMock(return_value=mock_result),
-        )
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
         )
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.ReviewCheckpoint._save_report',
@@ -225,10 +210,6 @@ class TestReviewCheckpointParseFailure:
             AsyncMock(return_value=mock_result),
         )
         monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
-        )
-        monkeypatch.setattr(
             'orchestrator.review_checkpoint.ReviewCheckpoint._save_report',
             lambda *a, **kw: None,
         )
@@ -278,10 +259,6 @@ class TestReviewCheckpointInvocationRecord:
         mock_invoke = AsyncMock(return_value=result)
 
         monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', mock_invoke)
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=_PHASE1_RESULT),
-        )
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.ReviewCheckpoint._save_report',
             lambda *a, **kw: None,

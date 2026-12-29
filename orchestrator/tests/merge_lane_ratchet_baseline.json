@@ -134,7 +134,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1585, "function_local_imports": 4, "lines": 17872, "prose_lines": 9888, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1585, "function_local_imports": 4, "lines": 17875, "prose_lines": 9888, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 870, "prose_lines": 361, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 251, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -3430,7 +3430,9 @@
     "orchestrator/tests/test_restart_recut_dispatch.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_restart_recut_e2e.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_resumed_run_not_discarded.py": {"patch_targets": [], "private_reads": 3},
+    "orchestrator/tests/test_review_checkpoint_phase1_spawn.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_review_own_delta.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_review_phase1.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_review_requeue_cause.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_review_suggestions_deferral.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_review_suggestions_target.py": {"patch_targets": [], "private_reads": 0},

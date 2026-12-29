@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -32,28 +31,15 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
-from orchestrator.relocated_venv import retire_relocated_venvs
 from orchestrator.review_cadence import ReviewBacklog, ReviewMode, ReviewRun, read_review_backlog
 from orchestrator.review_merge_window import (
     MergeWindow,
     read_merge_window,
     render_review_scope,
 )
-from orchestrator.review_pre_test import (
-    PreTestCommandResult,
-    render_pre_test_section,
-    run_pre_test_commands,
-)
-from orchestrator.review_working_tree import (
-    Phase1WorkingTree,
-    attribute_phase1,
-    qualified_phase1_summary,
-    read_working_tree_state,
-    render_working_tree_section,
-)
+from orchestrator.review_phase1 import Phase1Result, Phase1Runner, render_phase1
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
-from orchestrator.verify import VerifyResult, run_full_verification
 from orchestrator.workflow_types import classify_failure
 
 if TYPE_CHECKING:
@@ -148,7 +134,7 @@ violations are always bugs. Pay special attention to `stability_concerns`.
 class ReviewReport:
     review_id: str
     mode: str  # a ReviewMode value; typed str while orchestrator/tests/_review_reports.py passes a plain string
-    phase1: VerifyResult
+    phase1: Phase1Result
     outcome: ReviewOutcome
     briefing_missing: bool
     findings_count: int = 0
@@ -158,8 +144,6 @@ class ReviewReport:
     cost_usd: float = 0.0
     duration_ms: int = 0
     parse_failed: bool = False
-    phase1_working_tree: Phase1WorkingTree | None = None
-    pre_test: tuple[PreTestCommandResult, ...] = ()
     scope: MergeWindow | None = None
 
     @property
@@ -206,22 +190,24 @@ class ReviewCheckpoint:
         mcp: McpLifecycle,
         usage_gate: UsageGate | None,
         *,
+        phase1: Phase1Runner,
         clock: Callable[[], float] = time.monotonic,
         agent_cgroups: AgentCgroups | None = None,
     ):
         self.config = config
         self.mcp = mcp
         self.usage_gate = usage_gate
+        self._phase1 = phase1
         self._clock = clock
         # Places the deep reviewer's spawn in its own cgroup; an unprepared one places none.
         self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         self.cost_store: CostStore | None = None
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
-        # Wired post-construction in the harness (like cost_store/run_id) so the
-        # (config, mcp, usage_gate) constructor stays unchanged (task η). The
+        # Wired post-construction in the harness (like cost_store/run_id). The
         # review cadence is read from it, each review that ran is recorded to
-        # it, and _run_review emits a routing_decision event to it.
+        # it, and _run_review emits a routing_decision event to it and hands it
+        # to Phase 1.
         self.event_store: EventStore | None = None
 
         self._review_in_flight = False
@@ -333,24 +319,18 @@ class ReviewCheckpoint:
             'all' if scope is None else f'{scope.base[:12]}..{scope.tip[:12]}',
         )
 
-        pre_test = await run_pre_test_commands(
-            self.config.review.pre_test_commands,
-            cwd=self.config.project_root,
-            timeout_secs=self.config.review.pre_test_timeout_secs,
-            env=self.config.verify_env,
+        logger.info('Review [%s]: Phase 1 — running full verification', review_id)
+        phase1 = await self._phase1(None if scope is None else scope.tip, self.event_store)
+        logger.info(
+            'Review [%s]: Phase 1 complete at %s — %s',
+            review_id, phase1.commit, phase1.verify.summary,
         )
-
-        phase1, working_tree = await self._run_phase1(review_id)
 
         briefing_content = self._load_briefing()
         briefing_missing = briefing_content is None
 
         # Phase 2+3: architectural coherence + triage (Opus agent)
-        prompt = self._build_prompt(
-            phase1, scope, briefing_content, review_id,
-            working_tree=working_tree,
-            pre_test=pre_test,
-        )
+        prompt = self._build_prompt(phase1, scope, briefing_content, review_id)
 
         # Build MCP config for fused-memory + escalation access
         escalation_url = None
@@ -437,8 +417,6 @@ class ReviewCheckpoint:
                 escalated_findings=0,
                 cost_usd=0.0,
                 duration_ms=int((self._clock() - start) * 1000),
-                phase1_working_tree=working_tree,
-                pre_test=pre_test,
                 scope=scope,
             )
         completed_at = datetime.now(UTC).isoformat()
@@ -525,8 +503,6 @@ class ReviewCheckpoint:
             cost_usd=result.cost_usd,
             duration_ms=elapsed_ms,
             parse_failed=parse_failed,
-            phase1_working_tree=working_tree,
-            pre_test=pre_test,
             scope=scope,
         )
 
@@ -541,31 +517,6 @@ class ReviewCheckpoint:
         )
 
         return report
-
-    async def _run_phase1(
-        self, review_id: str,
-    ) -> tuple[VerifyResult, Phase1WorkingTree | None]:
-        """Mechanical verification, plus the working-tree state it measured."""
-        logger.info('Review [%s]: Phase 1 — running full verification', review_id)
-        await asyncio.to_thread(
-            retire_relocated_venvs,
-            self.config.project_root, tuple(self.config.module_configs_or_empty),
-        )
-        state = await read_working_tree_state(self.config.project_root)
-        # A periodic project-wide review of the main checkout, not a task's verify: it queues as background.
-        phase1 = await run_full_verification(
-            self.config.project_root, self.config, role='background', event_store=self.event_store,
-        )
-        working_tree = None if state is None else await asyncio.to_thread(
-            attribute_phase1, phase1, state,
-            root=self.config.project_root,
-            run_dirs=tuple(self.config.module_configs_or_empty),
-        )
-        logger.info(
-            'Review [%s]: Phase 1 complete — %s',
-            review_id, qualified_phase1_summary(phase1, working_tree),
-        )
-        return phase1, working_tree
 
     async def _promote_reviewer_escalations(self, review_id: str) -> int:
         """Promote pending L0 escalations from this review run to level 1.
@@ -625,13 +576,10 @@ class ReviewCheckpoint:
 
     def _build_prompt(
         self,
-        phase1: VerifyResult,
+        phase1: Phase1Result,
         scope: MergeWindow | None,
         briefing_content: str | None,
         review_id: str,
-        *,
-        working_tree: Phase1WorkingTree | None = None,
-        pre_test: Sequence[PreTestCommandResult] = (),
     ) -> str:
         """Assemble the user prompt for the deep review agent."""
         project_root = str(self.config.project_root)
@@ -654,40 +602,7 @@ class ReviewCheckpoint:
         )
 
         scope_block = render_review_scope(scope)
-
-        phase1_block = f"""\
-## Phase 1 Results (Mechanical Verification)
-
-These tests/lint/typecheck results were run automatically. Use them as input —
-do NOT re-run these checks yourself.
-
-**Status:** {'PASSED' if phase1.passed else 'FAILED'}
-**Summary:** {qualified_phase1_summary(phase1, working_tree)}
-"""
-        phase1_block += render_working_tree_section(phase1, working_tree)
-        phase1_block += render_pre_test_section(pre_test)
-        if not phase1.passed:
-            if phase1.test_output:
-                phase1_block += f"""
-### Test Output (last 3000 chars)
-```
-{phase1.test_output[-3000:]}
-```
-"""
-            if phase1.lint_output:
-                phase1_block += f"""
-### Lint Output (last 2000 chars)
-```
-{phase1.lint_output[-2000:]}
-```
-"""
-            if phase1.type_output:
-                phase1_block += f"""
-### Type Check Output (last 2000 chars)
-```
-{phase1.type_output[-2000:]}
-```
-"""
+        phase1_block = render_phase1(phase1, checkout=self.config.project_root)
 
         return f"""\
 ## Agent Identity
@@ -758,10 +673,10 @@ do NOT re-run these checks yourself.
             'outcome': report.outcome.value,
             'briefing_missing': report.briefing_missing,
             'scope': report.scope.to_dict() if report.scope is not None else None,
-            'phase1_passed': report.phase1.passed,
-            'phase1_summary': qualified_phase1_summary(
-                report.phase1, report.phase1_working_tree,
-            ),
+            'phase1_commit': report.phase1.commit,
+            'phase1_provisioned': report.phase1.provisioned,
+            'phase1_passed': report.phase1.verify.passed,
+            'phase1_summary': report.phase1.verify.summary,
             'findings_count': report.findings_count,
             'parse_failed': report.parse_failed,
             'tasks_created': report.tasks_created,
@@ -771,10 +686,8 @@ do NOT re-run these checks yourself.
             'duration_ms': report.duration_ms,
             'agent_output': agent_output[:10000],  # truncate for storage
         }
-        if report.phase1_working_tree is not None:
-            data['phase1_working_tree'] = report.phase1_working_tree.to_dict()
-        if report.pre_test:
-            data['pre_test_commands'] = [asdict(r) for r in report.pre_test]
+        if report.phase1.pre_test:
+            data['pre_test_commands'] = [asdict(r) for r in report.phase1.pre_test]
 
         path = reports_dir / f'review-{report.review_id}.json'
         path.write_text(json.dumps(data, indent=2))

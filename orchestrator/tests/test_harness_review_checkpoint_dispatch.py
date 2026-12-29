@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
+from _review_phase1 import phase1_result, phase1_runner
 from _run_loop_board import (
     Board,
     build_board_harness,
@@ -41,14 +42,10 @@ from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
-from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _UNIT = 'orchestrator-review-checkpoint-dispatch-test.service'
-_PHASE1_PASSED = VerifyResult(
-    passed=True, summary='OK', test_output='', lint_output='', type_output='',
-)
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +97,7 @@ def _held_checkpoint_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _
         tmp_path, monkeypatch, general_slots=2, reserve=0, tasks=[plain('1')],
     )
     h.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))
-    checkpoint = ReviewCheckpoint(h.config, mcp=MagicMock(), usage_gate=None)
+    checkpoint = ReviewCheckpoint(h.config, mcp=MagicMock(), usage_gate=None, phase1=phase1_runner())
     scene = _Scene(h, board, asyncio.Event(), asyncio.Event())
 
     async def held_run_focused() -> ReviewReport:
@@ -108,7 +105,7 @@ def _held_checkpoint_scene(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _
         scene.entered.set()
         await scene.release.wait()
         return ReviewReport(
-            review_id='held', mode=ReviewMode.FOCUSED, phase1=_PHASE1_PASSED,
+            review_id='held', mode=ReviewMode.FOCUSED, phase1=phase1_result(),
             outcome=ReviewOutcome.RAN, briefing_missing=False,
         )
 
@@ -289,15 +286,12 @@ async def test_landings_make_a_review_due_through_the_event_store_the_run_wires(
     })
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    h.review_checkpoint = ReviewCheckpoint(review_config, mcp=mcp, usage_gate=None)
+    h.review_checkpoint = ReviewCheckpoint(review_config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     reviewer = AsyncMock(return_value=AgentResult(
         success=True, output='', subtype='success',
         structured_output={'findings': [], 'summary': 'ok'},
     ))
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification', AsyncMock(return_value=_PHASE1_PASSED),
-    )
     landed: list[int] = []
 
     async def drive() -> None:
