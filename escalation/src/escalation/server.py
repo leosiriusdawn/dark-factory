@@ -5688,17 +5688,15 @@ def create_server(
         already in progress is never touched.
 
         Name the request with exactly one of *request_id* (as
-        ``get_merge_queue`` lists it) or *task_id*.  A task coalesced into a
-        train has no queue entry of its own, because coalescing retired its
-        request id.  Address it by *task_id* instead: its whole train moves,
-        named by ``via_train``.
+        ``get_merge_queue`` lists it) or *task_id*.  A declared train waits as
+        one request, so a member has no queue entry of its own.  Address it by
+        *task_id* instead: its whole train moves, named by ``via_train``.
 
         The LIVE lane changes at once.  The DURABLE lane is this tool's
         ``metadata.merge_lane`` write (``metadata_mode='merge'``, that key
         only) on every task the entry carries: the request's own task, or
-        every member of a train.  A train's live lane is lost when the train
-        dissolves (a restart drain dissolves an unstarted one), but its
-        members re-enqueue at the written lane.  A relane into ``'docs'``
+        every member of a train.  A train's live lane is lost at a restart, as
+        no train is journaled, but its tasks re-enqueue at the written lane.  A relane into ``'docs'``
         writes ``'normal'``, since task metadata never names a queue-assigned
         lane (``escalation/src/escalation/merge_lane_resolution.py::
         durable_relane_lane``).  ``metadata_writes`` reports each write.  A ``written: False`` entry means that task will
@@ -5735,7 +5733,7 @@ def create_server(
             return {
                 'error': 'name the request with exactly one of request_id or task_id',
                 'code': 'invalid_target',
-                'hint': 'a coalesced member is addressed by task_id',
+                'hint': 'a train member is addressed by task_id',
             }
         worker = _get_merge_worker(harness)
         if worker is None or not hasattr(worker, 'relane'):
@@ -5755,7 +5753,7 @@ def create_server(
         answer = asdict(outcome)
         if outcome.refusal == 'not_found' and request_id is not None:
             answer['hint'] = (
-                "a coalesced member's own request id is retired: address it by task_id"
+                'a train member has no request of its own: address it by task_id'
             )
         return answer
 
