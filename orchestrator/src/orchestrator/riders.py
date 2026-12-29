@@ -9,8 +9,8 @@ it can fail to.
 
 Rows are task dicts as the scheduler reads them, and are read only through the shared one-home
 readers, so the selector agrees with the scheduler and the packer on every wire shape. Task ids
-are compared as the strings ``shared.task_fields.dependency_ids`` yields. The ledger writer's
-reply is read through its shared model, ``shared/src/shared/rider_ledger.py::RiderApplyResult``.
+are compared as the strings ``shared.task_fields.dependency_ids`` yields. The replies of the three
+rider verbs are read through their shared models in ``shared/src/shared/rider_ledger.py``.
 
 A held row whose ``followup_hold``, ``followup_items`` or ``rider_ledger`` record does not parse is
 never offered, and is logged once per task and record per process, not on every host's dispatch.
@@ -23,9 +23,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, TypeVar
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from shared.declared_files import declared_files
 from shared.followup_hold_records import (
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -48,6 +48,8 @@ from shared.rider_ledger import (
     RiderApplyResult,
     RiderDecline,
     RiderOutcome,
+    RiderRelease,
+    RiderStamp,
     read_rider_ledger,
 )
 from shared.spawned_from import spawned_from_id
@@ -61,6 +63,7 @@ from orchestrator.module_charter import derive_modules
 from orchestrator.plan_riders import RiderVerdict
 
 __all__ = [
+    'CarriedRidersUnreadable',
     'HostView',
     'RiderLedgerWriteFailed',
     'RiderOffer',
@@ -68,18 +71,22 @@ __all__ = [
     'SkipReason',
     'applied_outcomes',
     'apply_result',
+    'carried_riders',
     'host_item_count',
     'host_view',
     'may_take_riders',
     'offerable',
     'pending_host_views',
+    'release_result',
     'select_rider_offers',
+    'stamp_result',
     'wire_offers',
 ]
 
 logger = logging.getLogger(__name__)
 
 RiderRelation = Literal['sibling', 'child', 'none']
+_R = TypeVar('_R', bound=BaseModel)
 
 #: The tiers that may host riders: a host is a medium-or-higher task (PRD §1).
 _HOST_TIERS: Final = frozenset({PriorityTier.CRITICAL.value, PriorityTier.HIGH.value, PriorityTier.MEDIUM.value})
@@ -110,7 +117,11 @@ class SkipReason(StrEnum):
 
 
 class RiderLedgerWriteFailed(ValueError):
-    """The ``apply_rider_verdicts`` reply is not a successful one: no offer may be reported as recorded."""
+    """The reply of a rider verb is not a successful one: nothing it was asked for may be reported as recorded."""
+
+
+class CarriedRidersUnreadable(ValueError):
+    """The store's answer to which riders a host carries is not a whole one."""
 
 
 @dataclass(frozen=True)
@@ -287,16 +298,51 @@ def apply_result(body: object) -> RiderApplyResult:
     Raises :class:`RiderLedgerWriteFailed` when *body* is not a successful reply or the reply does
     not validate, so an outcome this build does not know is a recorded write failure.
     """
+    return _validated_reply(body, 'apply_rider_verdicts', RiderApplyResult)
+
+
+def release_result(body: object) -> RiderRelease:
+    """The ``release_rider`` reply in *body*; raises as :func:`apply_result` does."""
+    return _validated_reply(body, 'release_rider', RiderRelease)
+
+
+def stamp_result(body: object) -> RiderStamp:
+    """The ``stamp_rider_deliverability`` reply in *body*; raises as :func:`apply_result` does."""
+    return _validated_reply(body, 'stamp_rider_deliverability', RiderStamp)
+
+
+def carried_riders(body: object) -> dict[int, tuple[str, ...]]:
+    """The riders a ``find_tasks_by_metadata`` page of one host's ``rider_of`` holds, each with its declared files.
+
+    The lookup must ask for rows. Raises :class:`CarriedRidersUnreadable` for a reply that is not a
+    whole answer, so a host whose riders cannot be read is never taken for one without any.
+    """
+    try:
+        reply = _successful_reply(body, 'find_tasks_by_metadata')
+        rows, total = reply['results'], reply['total']
+        found = {int(row['task_id']): tuple(declared_files(row.get('metadata'))) for row in rows}
+    except (RiderLedgerWriteFailed, KeyError, TypeError, ValueError) as exc:
+        raise CarriedRidersUnreadable(f'the riders of a host could not be read: {exc!r}') from exc
+    if len(rows) != total:
+        raise CarriedRidersUnreadable(f'the lookup returned {len(rows)} of {total} riders')
+    return found
+
+
+def _validated_reply(body: object, tool: str, model: type[_R]) -> _R:
+    try:
+        return model.model_validate(_successful_reply(body, tool))
+    except ValidationError as exc:
+        raise RiderLedgerWriteFailed(f'{tool} replied off its model: {exc}') from exc
+
+
+def _successful_reply(body: object, tool: str) -> dict[str, Any]:
     failure = tool_write_failure(body)
     if failure is not None:
         raise RiderLedgerWriteFailed(failure)
     reply, envelope_error = parse_tool_result(body, None, dict)
     if envelope_error is not None or reply is None:
-        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no result: {envelope_error!r}')
-    try:
-        return RiderApplyResult.model_validate(reply)
-    except ValidationError as exc:
-        raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied off its model: {exc}') from exc
+        raise RiderLedgerWriteFailed(f'{tool} replied with no result: {envelope_error!r}')
+    return reply
 
 
 def applied_outcomes(result: RiderApplyResult) -> dict[int, RiderOutcome]:
