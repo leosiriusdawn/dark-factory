@@ -170,6 +170,14 @@ class TestTheMeasuredTree:
         assert not project.ran
         assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
 
+    async def test_a_worktree_that_cannot_be_made_raises_and_measures_nothing(self, project: Project) -> None:
+        project.git_ops().worktree_base.write_text('a file where the worktrees go')
+
+        with pytest.raises(FileExistsError):
+            await project.run()
+
+        assert not project.ran
+
 
 @pytest.mark.asyncio
 class TestWhatRunsInTheTree:
