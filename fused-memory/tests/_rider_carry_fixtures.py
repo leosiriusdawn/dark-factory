@@ -41,14 +41,21 @@ import aiosqlite
 import pytest_asyncio
 from _fm_git_repos import _init_git_repo, git_stdout
 from _submit_stack import Stack, built_stack
+from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, item_key
 from shared.project_layout import tasks_db
-from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RIDER_OF_METADATA_KEY
+from shared.rider_ledger import (
+    RIDER_LEDGER_METADATA_KEY,
+    RIDER_OF_METADATA_KEY,
+    RiderRelease,
+    RiderReleaseReason,
+)
 
 from fused_memory.models.reconciliation import EventType
 
 HOST_TEXT = 'The host an implementer works on.'
 HOST_DETAILS = 'Host details'
+CARRY_STAMPS = frozenset({'carried_at', 'merged_keys', 'waited_on_host', 'deliverable_at', 'deferred_promotion'})
 _ORIGIN = '101'
 
 
@@ -104,6 +111,22 @@ class RiderWorld:
         )
         assert (answer.host_id, answer.rider_id) == (host, rider), answer
         return answer.stamped
+
+    async def release(self, host: int, rider: int, reason: RiderReleaseReason) -> RiderRelease:
+        answer = await self.stack.interceptor.release_rider(self.root, host_id=host, rider_id=rider, reason=reason)
+        assert (answer.host_id, answer.rider_id) == (host, rider), answer
+        return answer
+
+    async def assert_released(self, rider: int, reason: str, *, status: str = 'pending') -> None:
+        """*rider* is back in the pool: held, carried by nobody, its last release *reason*."""
+        row, metadata = await self.row(rider), await self.metadata(rider)
+        assert row['status'] == status, row
+        assert RIDER_OF_METADATA_KEY not in metadata, metadata
+        assert await self.dependencies(rider) == {await self.holder()}, row
+        assert metadata[FOLLOWUP_HOLD_METADATA_KEY].get('promoted') is None, metadata
+        ledger = metadata[RIDER_LEDGER_METADATA_KEY]
+        assert CARRY_STAMPS.isdisjoint(ledger), ledger
+        assert ledger['last_release_reason'] == reason, ledger
 
     async def age_carry(self, rider: int, *, days: float) -> None:
         """Rewrite the carry's start to *days* ago, straight in the store."""
