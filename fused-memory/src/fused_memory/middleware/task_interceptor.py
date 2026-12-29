@@ -2861,6 +2861,23 @@ class TaskInterceptor:
             emit=self.hold_emit(project_root),
         )
 
+    async def reconcile_carries(self, project_root: str) -> rider_carry.ReconcileReport:
+        """One pass of the carry sweep over *project_root*; see ``rider_carry.reconcile_carries``."""
+
+        async def journal_closed(host_id: int, rider: rider_carry.ClosedRider) -> None:
+            await self._journal_closed_rider(
+                rider, host_id=str(host_id), project_root=project_root, agent_id='rider-carry-sweep',
+            )
+
+        return await rider_carry.reconcile_carries(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            emit=self.hold_emit(project_root),
+            journal_closed=journal_closed,
+            now=datetime.now(UTC),
+        )
+
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
         """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
 

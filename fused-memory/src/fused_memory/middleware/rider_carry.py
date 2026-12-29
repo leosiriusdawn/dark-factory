@@ -26,7 +26,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
@@ -67,6 +67,7 @@ from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_text_fingerprint import task_text_fingerprint
 from shared.task_transitions import ActorClass
 
+from fused_memory.backends.metadata_lookup_pages import metadata_lookup_pages
 from fused_memory.backends.row_patch import RowPatch, RowPatchError
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskNotFoundError
 from fused_memory.middleware.followup_hold import (
@@ -77,9 +78,11 @@ from fused_memory.middleware.followup_hold import (
     promote,
     promotion_drop,
 )
+from fused_memory.middleware.followup_packing import RIDER_RESERVE_DAYS
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.riders_block import CarriedRider, with_riders_block
 from fused_memory.models.reconciliation import EventType
+from fused_memory.models.scope import resolve_project_id
 
 if TYPE_CHECKING:
     from fused_memory.backends.edge_drop import EdgeDrop
@@ -92,8 +95,10 @@ __all__ = [
     'FlipHost',
     'HostSettlement',
     'HostTransition',
+    'ReconcileReport',
     'apply_rider_verdicts',
     'close_or_release_riders_for',
+    'reconcile_carries',
     'release_rider',
     'rider_promotion_guard',
     'stamp_rider_deliverability',
@@ -101,6 +106,11 @@ __all__ = [
 
 _METADATA_SOURCE: Final = 'rider_carry'
 _GUARD: Final = 'rider'
+_PARENT_CANCELLED: Final = 'parent_cancelled'
+#: What reconciliation/cancel_backstop.py::CancelBackstop stamps on a child it blocks.
+_BLOCK_STAMPS: Final = frozenset({_PARENT_CANCELLED, 'needs_recheck_against_main', 'parent_cancelled_relation'})
+#: A host at work, or waiting to merge, keeps its riders at any age (plans/followup-riders-prd.md §1).
+_HOST_AT_WORK: Final = frozenset({TaskStatus.IN_PROGRESS, TaskStatus.MERGE_DEFERRED})
 
 
 @dataclass(frozen=True)
@@ -337,6 +347,7 @@ class HostSettlement:
     result: Mapping[str, Any]
     closed: tuple[ClosedRider, ...] = ()
     released: tuple[int, ...] = ()
+    unblocked: tuple[int, ...] = ()
 
 
 FlipHost = Callable[[Sequence[RowPatch]], Awaitable[Mapping[str, Any]]]
@@ -352,9 +363,21 @@ class _Ending:
     reason: RiderReleaseReason | None = None
 
     def patch(self, host_id: int) -> RowPatch:
-        if self.reason is not None:
-            return _released_patch(self.rider, host_id, self.reason)
-        return _closed_patch(self.rider, host_id, self.provenance)
+        if self.reason is None:
+            return _closed_patch(self.rider, host_id, self.provenance)
+        released = _released_patch(self.rider, host_id, self.reason)
+        if not self.unblocks(host_id):
+            return released
+        return replace(released, clear_keys=released.clear_keys | _BLOCK_STAMPS, status=TaskStatus.PENDING.value)
+
+    def unblocks(self, host_id: int) -> bool:
+        """Whether this releases a rider that the cancel of its own host blocked, so nothing blocks it now."""
+        row = self.rider.row
+        return (
+            self.reason is not None
+            and row['status'] == TaskStatus.BLOCKED
+            and _metadata_of(row).get(_PARENT_CANCELLED) == str(host_id)
+        )
 
     @property
     def provenance(self) -> dict[str, Any]:
@@ -387,14 +410,27 @@ async def close_or_release_riders_for(
     riders = await _riders_to_settle(tm, project_root, transition)
     if not riders:
         return HostSettlement(result=await flip_host(()))
-    host_id = transition.host_id
     judged = [_judged(rider, transition) for rider in riders]
+    return await _settle(tm, project_root, transition.host_id, riders, judged, flip_host=flip_host, emit=emit)
+
+
+async def _settle(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    host_id: int,
+    riders: Sequence[_CarriedRow],
+    judged: Sequence[_Ending],
+    *,
+    flip_host: FlipHost,
+    emit: HoldEmit,
+) -> HostSettlement:
+    """End the *judged* carries among the host's *riders* through *flip_host*, then journal what landed."""
     failures = {
         ending.rider.rider_id: f'the rider is {ending.rider.row["status"]}, not pending'
         for ending in judged if ending.reason is RiderReleaseReason.CLOSE_FAILED
     }
     host = await _row_or_none(tm, project_root, host_id)
-    result, landed = await _flip_with_endings(host_id, host, judged, flip_host=flip_host, failures=failures)
+    result, landed = await _flip_with_endings(host_id, host, riders, judged, flip_host=flip_host, failures=failures)
     if write_failure_reason(result) is not None:
         return HostSettlement(result=result)
     for rider_id, error in failures.items():
@@ -408,12 +444,14 @@ async def close_or_release_riders_for(
             for ending in landed if ending.reason is None
         ),
         released=tuple(ending.rider.rider_id for ending in landed if ending.reason is not None),
+        unblocked=tuple(ending.rider.rider_id for ending in landed if ending.unblocks(host_id)),
     )
 
 
 async def _flip_with_endings(
     host_id: int,
     host: Mapping[str, Any] | None,
+    riders: Sequence[_CarriedRow],
     judged: Sequence[_Ending],
     *,
     flip_host: FlipHost,
@@ -429,7 +467,7 @@ async def _flip_with_endings(
         released = [ending.rider for ending in endings.values() if ending.reason is not None]
         patches = [ending.patch(host_id) for ending in endings.values()]
         if released and host is not None and writes_text:
-            staying = [ending.rider for ending in judged if ending.rider not in released]
+            staying = [rider for rider in riders if rider not in released]
             patches.append(_host_without(host_id, host, released, staying))
         try:
             return await flip_host(patches), list(endings.values())
@@ -443,6 +481,102 @@ async def _flip_with_endings(
                 failures[refused.task_id] = str(refused)
                 if demoted.reason is None:
                     endings[refused.task_id] = _Ending(demoted.rider, reason=RiderReleaseReason.CLOSE_FAILED)
+
+
+@dataclass(frozen=True)
+class ReconcileReport:
+    """One sweep of a project's carries: the riders it closed, released, and put back from blocked to pending."""
+
+    project_id: str
+    closed: tuple[int, ...]
+    released: tuple[int, ...]
+    unblocked: tuple[int, ...]
+
+
+async def reconcile_carries(
+    tm: TaskStore,
+    *,
+    write_lock: asyncio.Lock,
+    project_root: str,
+    emit: HoldEmit,
+    journal_closed: Callable[[int, ClosedRider], Awaitable[None]],
+    now: datetime,
+) -> ReconcileReport:
+    """End every carry its host can no longer deliver, one host at a time (decision 18).
+
+    A rider whose host is finished, or gone, is settled as that host's own landing would have
+    settled it. A pending rider carried longer than ``followup_packing.RIDER_RESERVE_DAYS`` by a host
+    that is not at work is released. Each host is one acquisition of *write_lock*, under which its
+    row and its riders are read again, so nothing found before is acted on. A host that fails is
+    logged and the next pass tries it again. *journal_closed* is told of each closed rider and its
+    host once that lock is free; one ``rider_reconciled`` event reports the pass.
+    """
+    settled: list[HostSettlement] = []
+    for host_id in await _carrying_hosts(tm, project_root):
+        try:
+            async with write_lock:
+                settlement = await _settle_standing_host(tm, project_root, host_id, emit=emit, now=now)
+            for rider in settlement.closed:
+                await journal_closed(host_id, rider)
+        except Exception:
+            logger.exception('rider_carry: the sweep could not settle the riders of host %s in %s', host_id, project_root)
+            continue
+        settled.append(settlement)
+    report = ReconcileReport(
+        project_id=resolve_project_id(project_root),
+        closed=tuple(rider.rider_id for settlement in settled for rider in settlement.closed),
+        released=tuple(rider_id for settlement in settled for rider_id in settlement.released),
+        unblocked=tuple(rider_id for settlement in settled for rider_id in settlement.unblocked),
+    )
+    await emit(EventType.rider_reconciled, {
+        'project': report.project_id, 'closed': list(report.closed),
+        'released': list(report.released), 'unblocked': list(report.unblocked),
+    })
+    return report
+
+
+async def _carrying_hosts(tm: TaskBackendProtocol, project_root: str) -> list[int]:
+    """Every host some task names in ``rider_of``, read to the end first: ending a carry shrinks the set paged."""
+    hosts = {
+        row.get('matched_value')
+        async for page in metadata_lookup_pages(tm, project_root, RIDER_OF_METADATA_KEY, include_value=True)
+        for row in page['results']
+    }
+    return sorted(host for host in hosts if isinstance(host, int))
+
+
+async def _settle_standing_host(
+    tm: TaskStore, project_root: str, host_id: int, *, emit: HoldEmit, now: datetime,
+) -> HostSettlement:
+    """Settle the riders of a host as it stands now; the host's own row changes only in its rider text and items."""
+
+    async def write_riders(patches: Sequence[RowPatch]) -> Mapping[str, Any]:
+        await tm.apply_row_patches(project_root, patches, actor=ActorClass.RECONCILIATION)
+        return {'success': True}
+
+    host = await _row_or_none(tm, project_root, host_id)
+    status = TaskStatus.CANCELLED.value if host is None else host['status']
+    if status in _HOST_AT_WORK:
+        return HostSettlement(result={})
+    if status in TERMINAL:
+        provenance = None if host is None else _metadata_of(host).get('done_provenance')
+        transition = HostTransition(host_id, status, provenance if isinstance(provenance, Mapping) else None)
+        return await close_or_release_riders_for(tm, project_root, transition, flip_host=write_riders, emit=emit)
+    riders = await _carried_rows(tm, project_root, host_id)
+    stalled = [
+        _Ending(rider, reason=RiderReleaseReason.HOST_STALLED) for rider in riders if _reserve_is_over(rider, now)
+    ]
+    if not stalled:
+        return HostSettlement(result={})
+    return await _settle(tm, project_root, host_id, riders, stalled, flip_host=write_riders, emit=emit)
+
+
+def _reserve_is_over(rider: _CarriedRow, now: datetime) -> bool:
+    """Whether a pending rider's carry is older than the reserve; one a human re-statused is left to its host's end."""
+    carried_at = None if rider.ledger is None else rider.ledger.carried_at
+    if carried_at is None or rider.row['status'] != TaskStatus.PENDING:
+        return False
+    return now - datetime.fromisoformat(carried_at) > timedelta(days=RIDER_RESERVE_DAYS)
 
 
 async def _riders_to_settle(

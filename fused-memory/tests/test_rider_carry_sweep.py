@@ -213,8 +213,7 @@ async def test_row_13r_a_sweep_racing_the_landing_settles_the_rider_once(world: 
     await asyncio.gather(world.land(host, commit), _sweep(world))
 
     assert await world.rider_of(rider) is None
-    closed, released = (
-        await world.events(event_type) for event_type in (EventType.rider_closed, EventType.rider_released)
-    )
+    closed = await world.events(EventType.rider_closed)
+    released = await world.events(EventType.rider_released)
     outcome = await world.status(rider)
     assert (outcome, len(closed), len(released)) in {('done', 1, 0), ('pending', 0, 1)}
