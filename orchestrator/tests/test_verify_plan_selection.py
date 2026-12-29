@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -873,7 +874,7 @@ class TestRestrictedPlanSelector:
         assert SCENARIOS['production_with_guard_family'].restricted_to(frozenset({'orchestrator'})).selector is None
 
 
-def _scoped_verify(worktree: Path, **kwargs: Any) -> VerifyResult:
+def _scoped_verify(worktree: Path, *, modules: list[ModuleConfig] | None = None, **kwargs: Any) -> VerifyResult:
     """A task-scope run_scoped_verification of SOURCE and TOUCHED_TEST whose per-module runs pass unrun."""
     for path, text in {SOURCE: 'X = 1\n', **CONTENTS}.items():
         (worktree / path).parent.mkdir(parents=True, exist_ok=True)
@@ -885,8 +886,8 @@ def _scoped_verify(worktree: Path, **kwargs: Any) -> VerifyResult:
     config = registry_config([ARTIFACT_ORCH_MC], project_root=worktree, verify_admission_enabled=False)
     with patch.object(verify, 'run_verification', side_effect=ran):
         return asyncio.run(verify.run_scoped_verification(
-            worktree, config, [ARTIFACT_ORCH_MC], task_files=[SOURCE, TOUCHED_TEST], max_retries=0,
-            role='task', **kwargs,
+            worktree, config, [ARTIFACT_ORCH_MC] if modules is None else modules,
+            task_files=[SOURCE, TOUCHED_TEST], max_retries=0, role='task', **kwargs,
         ))
 
 
@@ -909,3 +910,35 @@ class TestScopedVerificationCarriesTheSelector:
 
         assert result.plan is not None
         assert 'selector' not in result.plan
+
+
+class TestScopedVerificationPlansOffTheLoop:
+    @pytest.mark.parametrize('selector', [None, selector_input()], ids=['no-selector', 'log-selector'])
+    def test_the_planner_reads_the_worktree_off_the_loop_thread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: TaskSelectorInput | None,
+    ):
+        real_lister = verify.worktree_py_lister
+        listing_threads: list[int] = []
+
+        def recording_lister(worktree: Path) -> Callable[[str], list[str]]:
+            real_list = real_lister(worktree)
+
+            def list_and_record(root: str) -> list[str]:
+                listing_threads.append(threading.get_ident())
+                return real_list(root)
+
+            return list_and_record
+
+        monkeypatch.setattr(verify, 'worktree_py_lister', recording_lister)
+
+        _scoped_verify(tmp_path, task_selector=selector)
+
+        loop_thread = threading.get_ident()
+        assert listing_threads
+        assert loop_thread not in listing_threads
+
+    def test_a_failing_on_selector_still_fails_the_verify(self, tmp_path: Path):
+        with pytest.raises(ValueError, match='one leg per module'):
+            _scoped_verify(
+                tmp_path, modules=[ARTIFACT_ORCH_MC, ARTIFACT_ORCH_MC], task_selector=selector_input(SelectorMode.ON),
+            )
