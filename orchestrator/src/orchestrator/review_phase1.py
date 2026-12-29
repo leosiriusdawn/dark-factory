@@ -9,11 +9,15 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+
+from shared.project_layout import verify_logs_dir
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.leg_logs import LegLogs
 from orchestrator.review_pre_test import (
     PreTestCommandResult,
     render_pre_test_section,
@@ -50,8 +54,12 @@ async def run_phase1(
     A failed provisioning or pre-test command is recorded and the checks run
     regardless.  Raises when there is no commit to measure or its worktree
     cannot be made; the main checkout is never measured instead.
+
+    The worktree is gone when this returns, so each leg streams its output to
+    ``data/verify-logs/review-phase1/<stamp>-<sha12>/`` in the main checkout.
     """
     sha = await _main_tip(config, git_ops) if commit is None else commit
+    leg_logs = _new_leg_logs(config.project_root, sha)
     await git_ops.reclaim_leaked(WorktreeKind.REVIEW_PHASE1)
     async with git_ops.ephemeral_worktree(WorktreeKind.REVIEW_PHASE1, sha, warm_seed=True) as tree:
         logger.info('Review Phase 1: verifying %s in %s', sha, tree)
@@ -62,8 +70,15 @@ async def run_phase1(
             timeout_secs=config.review.pre_test_timeout_secs,
             env=config.verify_env,
         )
-        verify = await run_full_verification(tree, config, role='background', event_store=event_store)
+        verify = await run_full_verification(
+            tree, config, role='background', event_store=event_store, leg_logs=leg_logs,
+        )
     return Phase1Result(commit=sha, verify=verify, provisioned=provisioned, pre_test=pre_test)
+
+
+def _new_leg_logs(project_root: Path, sha: str) -> LegLogs:
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%S_%fZ')
+    return LegLogs(verify_logs_dir(project_root) / 'review-phase1' / f'{stamp}-{sha[:12]}')
 
 
 async def _main_tip(config: OrchestratorConfig, git_ops: GitOps) -> str:

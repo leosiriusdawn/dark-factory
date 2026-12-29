@@ -127,6 +127,7 @@ from orchestrator.isolated_rerun_reach import (
     require_pytest_rerun_call_sites,
 )
 from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
+from orchestrator.leg_logs import LegLogs
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -8902,6 +8903,7 @@ async def run_verification(
     junit_report: Path | None = None,
     in_verify_cache: bool = False,
     outcome_run: verify_outcome_store.RunIdentity | None = None,
+    leg_logs: LegLogs | None = None,
 ) -> VerifyResult:
     """Run test suite, linter, and type checker. Return structured result.
 
@@ -8927,6 +8929,10 @@ async def run_verification(
     order (task 5628). A caller verifying several modules as one plan passes
     each module its plan's request; when it is None a gated role gets a plan
     of its own, stamped once here so every retry keeps its arrival.
+
+    *leg_logs* streams each run of each leg to a file of its own there, for a
+    caller whose worktree has no ``.task/``. A leg that streams nowhere gets no
+    clock-stop, and a kill at its timeout loses its output.
 
     *segment_chained_test* (task 3338 / esc-3062-2) opts the TEST leg into
     per-segment execution: when the configured command is an `&&` chain
@@ -9094,14 +9100,17 @@ async def run_verification(
         config.build_canon, worktree, config.git.reap_build_artifact_dirs,
     )
 
-    # Resolve the streaming log path for each label.  Identical to the
+    # Resolve the streaming log path for each label: a caller's *leg_logs*
+    # names it, else the attempt log under ``.task/verify/``.  That one is the
     # filename computed in ``_persist_attempt_logs`` so that ``_run_cmd``'s
     # streamed file is the same file ``_persist_attempt_logs`` would have
     # written via ``write_text`` — the latter now skips the rewrite when the
-    # streamed file already exists on disk.  Returns None when ``.task/`` is
-    # absent (review-checkpoint / merge-queue paths), preserving the legacy
-    # buffered behaviour for those callers.
+    # streamed file already exists on disk.  Returns None when neither exists
+    # (merge-queue paths have no ``.task/``), preserving the legacy buffered
+    # behaviour for those callers.
     def _stream_log_path(label: str, current_attempt: int) -> 'Path | None':
+        if leg_logs is not None:
+            return leg_logs.new_run(module_prefix or verify_evidence.GLOBAL_MODULE, label)
         if attempt_id is None:
             return None
         task_dir = worktree / '.task'
@@ -10336,6 +10345,7 @@ async def run_full_verification(
     role: Literal['merge', 'task', 'background'] = 'task',
     max_retries: int | None = None,
     event_store: 'EventStore | None' = None,
+    leg_logs: LegLogs | None = None,
 ) -> VerifyResult:
     """Run verification for ALL subprojects of the tree at *project_root*.
 
@@ -10357,6 +10367,9 @@ async def run_full_verification(
 
     *max_retries* overrides ``config.verify_timeout_retries`` for every
     internal :func:`run_verification`; ``None`` keeps the config default.
+
+    *leg_logs* streams each run of each leg to a file of its own there, for a
+    tree without a ``.task/``; see :func:`run_verification`.
 
     A gated *role* verifies its subprojects as ONE admission plan, recorded on
     *event_store* as a ``verify_admission_plan`` event (task 5628), and each
@@ -10393,6 +10406,7 @@ async def run_full_verification(
             return await run_verification(
                 project_root, config, role=role, max_retries=max_retries,
                 admission_request=plan_request(admission_plan, None),
+                leg_logs=leg_logs,
             )
         logger.info(
             'Full verification: running %d subprojects in parallel',
@@ -10403,6 +10417,7 @@ async def run_full_verification(
                 run_verification(
                     project_root, config, mc, role=role, max_retries=max_retries,
                     admission_request=plan_request(admission_plan, mc.prefix),
+                    leg_logs=leg_logs,
                 )
                 for mc in drop_foreign_test_targets(list(module_configs.values()))
             )
