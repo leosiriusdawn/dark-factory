@@ -6,25 +6,31 @@ the real submit stack and a real git repository (``_rider_carry_fixtures``).
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import contextlib
+from pathlib import Path
 from typing import Any
 
 import pytest
+from _ast_guard import calls_named
 from _rider_carry_fixtures import CARRY_STAMPS, RiderWorld
 from _rider_carry_fixtures import rider_guard as rider_guard
 from _rider_carry_fixtures import world as world
+from _run_server_ast import run_server_ast
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
+from pydantic import ValidationError
 from shared.rider_ledger import RIDER_OF_METADATA_KEY
 from shared.task_transitions import ActorClass
 
+from fused_memory.config.schema import FusedMemoryConfig, RiderCarryConfig
 from fused_memory.middleware.rider_carry import ReconcileReport
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.server.background_loops import start_rider_carry_sweep
 
-pytestmark = [
-    pytest.mark.medium, pytest.mark.asyncio, pytest.mark.usefixtures('curator_creates', 'rider_guard'),
-]
+pytestmark = [pytest.mark.medium, pytest.mark.usefixtures('curator_creates')]
 
 MISSING = 999
 _DEFERRAL = {'kind': 'until_condition', 'condition': 'x'}
@@ -52,6 +58,8 @@ async def _set_behind_the_interceptor(world: RiderWorld, task_id: int, status: s
         await world.stack.backend.set_task_status(str(task_id), status, world.root, actor=ActorClass.HUMAN)
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13_a_landed_host_closes_what_it_delivered_and_releases_the_rest(world: RiderWorld) -> None:
     host, stamped, bare = await world.carried('Tidy a', 'Tidy b')
     assert await world.stamp(host, stamped)
@@ -71,6 +79,8 @@ async def test_row_13_a_landed_host_closes_what_it_delivered_and_releases_the_re
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13_a_cancelled_host_releases_its_rider(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await _set_behind_the_interceptor(world, host, 'cancelled')
@@ -80,6 +90,8 @@ async def test_row_13_a_cancelled_host_releases_its_rider(world: RiderWorld) -> 
     await world.assert_released(rider, 'host_cancelled')
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13_a_host_the_store_no_longer_has_releases_its_rider(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await world.write_metadata(rider, {RIDER_OF_METADATA_KEY: MISSING})
@@ -91,6 +103,8 @@ async def test_row_13_a_host_the_store_no_longer_has_releases_its_rider(world: R
 
 
 @pytest.mark.parametrize('status', ['pending', 'blocked', 'deferred'])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13s_a_carry_its_host_does_not_move_is_released_after_the_reserve(
     world: RiderWorld, status: str,
 ) -> None:
@@ -107,6 +121,8 @@ async def test_row_13s_a_carry_its_host_does_not_move_is_released_after_the_rese
 
 
 @pytest.mark.parametrize('status', ['in-progress', 'merge-deferred'])
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13i_a_host_at_work_keeps_its_rider_at_any_age(world: RiderWorld, status: str) -> None:
     host, rider = await world.carried('Tidy a')
     await _set_behind_the_interceptor(world, host, status)
@@ -119,6 +135,8 @@ async def test_row_13i_a_host_at_work_keeps_its_rider_at_any_age(world: RiderWor
     assert await _sweep(world) == _report(world, released=[rider])
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13h_the_clock_leaves_a_rider_a_human_deferred(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await world.set_status(rider, 'deferred', deferral=_DEFERRAL)
@@ -133,6 +151,8 @@ async def test_row_13h_the_clock_leaves_a_rider_a_human_deferred(world: RiderWor
     await world.assert_released(rider, 'host_cancelled', status='deferred')
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_a_rider_the_hosts_cancel_blocked_goes_back_to_pending(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await _set_behind_the_interceptor(world, host, 'cancelled')
@@ -144,6 +164,8 @@ async def test_a_rider_the_hosts_cancel_blocked_goes_back_to_pending(world: Ride
     assert {'parent_cancelled', *_BLOCK_STAMPS}.isdisjoint(await world.metadata(rider))
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_a_rider_blocked_for_another_reason_stays_blocked(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await _set_behind_the_interceptor(world, host, 'cancelled')
@@ -155,6 +177,8 @@ async def test_a_rider_blocked_for_another_reason_stays_blocked(world: RiderWorl
     assert (await world.metadata(rider))['parent_cancelled'] == '77'
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_each_pass_reports_once_and_a_second_changes_nothing(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     await _set_behind_the_interceptor(world, host, 'cancelled')
@@ -171,6 +195,8 @@ async def test_each_pass_reports_once_and_a_second_changes_nothing(world: RiderW
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_one_host_that_fails_does_not_stop_the_others(
     world: RiderWorld, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -193,6 +219,8 @@ async def test_one_host_that_fails_does_not_stop_the_others(
     assert await world.rider_of(stuck) == broken
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13r_a_sweep_after_the_landing_finds_nothing_to_do(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     assert await world.stamp(host, rider)
@@ -204,6 +232,8 @@ async def test_row_13r_a_sweep_after_the_landing_finds_nothing_to_do(world: Ride
     assert await world.events(EventType.rider_released) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('rider_guard')
 async def test_row_13r_a_sweep_racing_the_landing_settles_the_rider_once(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
     assert await world.stamp(host, rider)
@@ -217,3 +247,73 @@ async def test_row_13r_a_sweep_racing_the_landing_settles_the_rider_once(world: 
     released = await world.events(EventType.rider_released)
     outcome = await world.status(rider)
     assert (outcome, len(closed), len(released)) in {('done', 1, 0), ('pending', 0, 1)}
+
+
+# -- wiring -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_importing_the_module_registers_no_guard(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+
+    await world.stack.call('update_task', id=str(rider), metadata={'x_finding_key': 'F-1'}, metadata_mode='merge')
+
+    assert await world.promotion(rider) == {'by': 'citation', 'ref': 'F-1'}
+    assert await world.rider_of(rider) == host
+
+
+def test_the_sweep_runs_hourly_and_its_interval_is_positive() -> None:
+    assert FusedMemoryConfig().riders.carry_sweep_interval_secs == 3600
+    for interval in (0, -1):
+        with pytest.raises(ValidationError):
+            RiderCarryConfig(carry_sweep_interval_secs=interval)
+
+
+@pytest.mark.asyncio
+async def test_the_loop_sweeps_every_root_at_once_and_then_at_the_interval(tmp_path: Path) -> None:
+    roots = [str(tmp_path / name) for name in ('raising', 'fine')]
+    for root in roots:
+        Path(root).mkdir()
+    config = FusedMemoryConfig()
+    config.riders = RiderCarryConfig(carry_sweep_interval_secs=7)
+    swept: list[str] = []
+    slept: list[float] = []
+    second_pass = asyncio.Event()
+
+    async def reconcile(root: str) -> None:
+        swept.append(root)
+        if len(swept) == 2 * len(roots):
+            second_pass.set()
+        if root == roots[0]:
+            raise RuntimeError('task table locked')
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        await asyncio.sleep(0)
+        if len(slept) == 2:
+            await asyncio.Event().wait()
+
+    task = start_rider_carry_sweep(config, reconcile, roots, sleep=sleep)
+    await second_pass.wait()
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert swept == roots * 2
+    assert set(slept) == {7}
+
+
+def test_run_server_registers_the_guard_before_the_backfill_and_owns_the_sweep() -> None:
+    run_server = run_server_ast()
+    [registration] = calls_named(run_server, 'register_promotion_guard')
+    [backfill] = calls_named(run_server, 'backfill_followup_holds_at_startup')
+    [sweep] = calls_named(run_server, 'start_rider_carry_sweep')
+    [repromote] = calls_named(run_server, 'start_followup_repromote_sweep')
+
+    assert [ast.unparse(argument) for argument in registration.args] == ['rider_promotion_guard']
+    assert registration.lineno < backfill.lineno < sweep.lineno
+    assert ast.dump(sweep.args[-1]) == ast.dump(repromote.args[-1])
+    cancelled = [ast.unparse(call.func.value) for call in calls_named(run_server, 'cancel') if isinstance(call.func, ast.Attribute)]
+    awaited = [ast.unparse(node.value) for node in ast.walk(run_server) if isinstance(node, ast.Await)]
+    assert 'rider_carry_task' in cancelled
+    assert 'rider_carry_task' in awaited
