@@ -68,7 +68,7 @@ from orchestrator.merge_lane.culprit_scan import (
 )
 from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.scan_lane import AUTO_OFF_TASK_ID
-from orchestrator.merge_lane.types import MergeBlockCategory, TrainCallbacks
+from orchestrator.merge_lane.types import MergeBlockCategory
 from orchestrator.verify_evidence import Leg
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -180,40 +180,19 @@ class TestARedLegIsScanned:
         )
 
 
-def _never_runs(_train_id: str) -> TrainCallbacks:
-    raise AssertionError('no train forms here: every request is kept solo')
-
-
-class _KeptSolo:
-    """A merge-ready predicate that keeps every request solo, and records whom a coalescing pass asks about while open."""
-
-    def __init__(self) -> None:
-        self.open = False
-        self.asked: list[str] = []
-
-    def __call__(self, request: MergeRequest) -> str:
-        if self.open:
-            self.asked.append(request.task_id)
-        return 'kept solo'
-
-
 class TestMembersWaitInScan:
     """Row 26: while a scan runs its members are hidden from every pick, and the merger wakes when it ends."""
 
     async def test_nothing_is_verified_picked_or_reserved_until_the_scan_ends(self, tmp_path: Path) -> None:
         """While the scan is held, A, X and Y arrive. A's waiter has cancelled
-        it, so the merger drops it at dequeue and runs a coalescing pass with
-        X and Y waiting beside the members; the pass may ask about X and Y,
-        never a member. X and Y then verify as one batch and land."""
-        scene = deep_scene(tmp_path, merge_train_coalesce_enabled=True)
+        it, so the merger drops it at dequeue. X and Y then verify as one
+        batch, no member in it, and land."""
+        scene = deep_scene(tmp_path)
         reqs = await _requests(scene, *_BATCH, awaited_by_workflow=True)
         verifier = TreeKeyedVerifier(red_on(T, 'B2'))
         runner = _held(scene, 'B2')
         assert runner.hold is not None
-        merge_ready = _KeptSolo()
-        async with scanning(
-            scene, verifier, runner, train_callback_factory=_never_runs, merge_ready_predicate=merge_ready,
-        ) as run:
+        async with scanning(scene, verifier, runner) as run:
             run.put(*reqs.values())
             await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
             await run.run.until(
@@ -224,14 +203,12 @@ class TestMembersWaitInScan:
                 await task_request(scene, name, awaited_by_workflow=True) for name in ('A', 'X', 'Y')
             ]
             abandoned.result.cancel()
-            merge_ready.open = True
             run.put(abandoned, later, beside)
             later_statuses = [(await run.run.outcome(request)).status for request in (later, beside)]
             in_scan = _in_scan(run.lane)
             reservations = run.lane.snapshot()['chain_reservations']
             trees_while_held = _verified_trees(verifier)
             resolved_while_held = [name for name, request in reqs.items() if request.result.done()]
-            merge_ready.open = False
             runner.hold.set()
             statuses = await _statuses(run, reqs)
 
@@ -243,7 +220,6 @@ class TestMembersWaitInScan:
         assert not trees_while_held[1] & {f'{name}.txt' for name in _BATCH}
         assert resolved_while_held == []
         assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done'}
-        assert sorted(merge_ready.asked) == ['X', 'Y']
         (row,) = event_rows(scene, EventType.merge_dequeued, 'X')
         names = {reqs[name].request_id: name for name in _BATCH}
         members = {

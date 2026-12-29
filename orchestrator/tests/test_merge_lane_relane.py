@@ -1,9 +1,8 @@
 """An operator re-lanes a merge request after it was enqueued (task 5246).
 
 A request's lane is decided once, at enqueue. ``relane`` is the lever on a
-request that is already waiting: it moves the request, or the coalesce train
-carrying a member, into the other lane, and refuses one the merger has already
-taken.
+request that is already waiting: it moves the request into the other lane, and
+refuses one the merger has already taken.
 
 Driven through the lane's public surface over a real git repo. The normal lane
 is halted, so the only way a request lands is by being moved into the high
@@ -17,7 +16,6 @@ import asyncio
 import dataclasses
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
@@ -35,7 +33,6 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeRequest
 from orchestrator.merge_lane.queue_store import MergeQueueStore
-from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -61,7 +58,7 @@ def scene(tmp_path: Path) -> _Scene:
     return _Scene(
         repo=repo,
         git_ops=GitOps(_GIT, repo),
-        config=lane_scene_config(repo, _GIT, merge_train_coalesce_enabled=True),
+        config=lane_scene_config(repo, _GIT),
     )
 
 
@@ -81,34 +78,6 @@ async def _single(scene: _Scene, name: str, **flags: Any) -> MergeRequest:
         result=asyncio.get_running_loop().create_future(),
         **flags,
     )
-
-
-class _ParkedMembers:
-    """Train callbacks under which every member reports merge-deferred, and
-    which record each member the landed train marks done."""
-
-    def __init__(self) -> None:
-        self.marked_done: list[str] = []
-        self._marked = asyncio.Event()
-
-    def factory(self, train_id: str) -> TrainCallbacks:
-        return TrainCallbacks(
-            status_check=self._statuses,
-            mark_member_done=self._mark_done,
-            redrive_member=AsyncMock(),
-        )
-
-    async def _statuses(self, ids: list[str]) -> dict[str, str]:
-        return dict.fromkeys(ids, 'merge-deferred')
-
-    async def _mark_done(self, task_id: str, _sha: str) -> None:
-        self.marked_done.append(task_id)
-        self._marked.set()
-
-    async def until_landed(self, *task_ids: str) -> None:
-        while not set(task_ids) <= set(self.marked_done):
-            self._marked.clear()
-            await self._marked.wait()
 
 
 def _halted_normal_lane(
@@ -132,17 +101,6 @@ async def _until_parked(queue: asyncio.Queue[Any]) -> None:
     while not queue.empty():
         await asyncio.sleep(0.01)
     await asyncio.sleep(0.5)
-
-
-async def _main_landings(scene: _Scene) -> list[str]:
-    """Subjects of main's first-parent history: one per landing, so a member
-    that also merged on its own shows up as a ``Merge task/<member>`` line."""
-    proc = await asyncio.create_subprocess_exec(
-        'git', 'log', '--first-parent', '--format=%s', 'main',
-        cwd=scene.repo, stdout=asyncio.subprocess.PIPE,
-    )
-    out, _ = await proc.communicate()
-    return out.decode().splitlines()
 
 
 def _queued_lanes(lane: SpeculativeMergeWorker) -> list[tuple[str, str]]:
@@ -187,54 +145,6 @@ async def test_a_relaned_solo_request_is_journaled_in_its_new_lane(
         assert [(r.request_id, r.lane) for r in journal.load()] == [
             (waiting.request_id, 'high'),
         ]
-
-
-async def test_relaning_a_coalesced_member_moves_its_whole_train(scene: _Scene) -> None:
-    members = [await _single(scene, name, awaited_by_workflow=True) for name in ('m-a', 'm-b')]
-    hooks = _ParkedMembers()
-    lane, _queue = _halted_normal_lane(scene, members, train_callback_factory=hooks.factory)
-
-    async with running_lane(lane) as run:
-        absorbed = await run.outcome(members[0], timeout=_LANDS_WITHIN)
-        assert absorbed.status == 'superseded', absorbed
-        train_id = absorbed.superseded_by
-
-        moved = lane.relane('high', task_id='m-a')
-
-        assert (moved.relaned, moved.via_train) == (True, train_id)
-        await wait_responsive(hooks.until_landed('m-a', 'm-b'), label='the re-laned train landed')
-
-
-async def test_a_member_relaned_while_its_train_forms_takes_the_train_with_it(
-    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    members = [await _single(scene, name, awaited_by_workflow=True) for name in ('r-a', 'r-b')]
-    stacking, resume = asyncio.Event(), asyncio.Event()
-    stack = scene.git_ops.stack_train_branches
-
-    async def _stack_after_resume(*args: Any, **kwargs: Any) -> Any:
-        stacking.set()
-        await resume.wait()
-        return await stack(*args, **kwargs)
-
-    monkeypatch.setattr(scene.git_ops, 'stack_train_branches', _stack_after_resume)
-    hooks = _ParkedMembers()
-    lane, _queue = _halted_normal_lane(scene, members, train_callback_factory=hooks.factory)
-
-    async with running_lane(lane) as run:
-        await wait_responsive(stacking.wait(), label='the coalescing pass is stacking')
-
-        moved = lane.relane('high', task_id='r-a')
-        resume.set()
-
-        assert (moved.relaned, moved.from_lane) == (True, 'normal')
-        assert (await run.outcome(members[0], timeout=_LANDS_WITHIN)).status == 'superseded'
-        await wait_responsive(
-            hooks.until_landed('r-a', 'r-b'), label='the train carrying r-a landed',
-        )
-    landings = await _main_landings(scene)
-    assert 'Merge task/r-a into main' not in landings, landings
-    assert 'Merge task/r-b into main' in landings, landings
 
 
 async def test_a_request_the_merger_has_taken_is_refused(scene: _Scene) -> None:

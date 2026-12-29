@@ -1,7 +1,7 @@
 """Hand parked train members back when no train will land them (tasks 1867, 4737).
 
 A member parked merge-deferred waits for a train to land it.  When that train
-derails, is dissolved, or is lost with its process, :meth:`MemberRedriver.redrive`
+derails, or is lost with its process, :meth:`MemberRedriver.redrive`
 decides each still-parked member's fate from git.  A branch already on main
 goes done with found_on_main evidence when the landing is attributable, and
 otherwise is escalated and goes back to pending.  An unlanded member goes back
@@ -180,7 +180,7 @@ class MemberRedriver:
     def _record_stale_evidence(self, label: str, mid: str, exc: StaleEvidenceRejection) -> None:
         if self.provenance_conflict_sink is not None:
             self.provenance_conflict_sink.record_from_rejection(
-                exc, gate_source='coalesce-redrive',
+                exc, gate_source='member-redrive',
             )
         logger.warning(
             'Train %s: member %s hit done_evidence_stale — evidence %s (%s) '

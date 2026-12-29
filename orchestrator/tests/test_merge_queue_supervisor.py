@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
@@ -635,6 +636,7 @@ async def test_restart_clock_injection_window_pruning(git_ops: GitOps) -> None:
 async def test_real_merger_crash_preserves_verifier_and_pipeline(
     git_ops: GitOps,
     config: OrchestratorConfig,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A real _merger_loop crash must NOT send a stray shutdown sentinel to the verifier.
 
@@ -645,10 +647,10 @@ async def test_real_merger_crash_preserves_verifier_and_pipeline(
     restart.  Result: a restarted merger + a permanently-dead verifier; all newly
     merged items pile on _verifier_queue and their result Futures hang forever.
 
-    Injection: patch _maybe_coalesce_waiting_singles to raise RuntimeError on its
-    FIRST call (called OUTSIDE the inner try/except, so the raise escapes per-item
-    guards and propagates into the outer try/finally).  Subsequent calls delegate to
-    the real method (a harmless no-op when train_callback_factory is None).
+    Injection: patch _acquire_next_request to raise RuntimeError on its FIRST call
+    (called OUTSIDE the inner try/except, so the raise escapes per-item guards and
+    propagates into the outer try/finally).  Subsequent calls delegate to the real
+    method.
 
     Assertions:
       1. outcome.status == 'done' — end-to-end liveness (post-crash request verified).
@@ -664,18 +666,17 @@ async def test_real_merger_crash_preserves_verifier_and_pipeline(
     )
     worker._shutdown_timeout = 0.1
 
-    # Patch _maybe_coalesce_waiting_singles: crash on first call, delegate afterwards.
-    real_coalesce = worker._maybe_coalesce_waiting_singles
-    coalesce_call_count = 0
+    acquire_next_request = worker._acquire_next_request
+    crashed = False
 
-    async def patched_coalesce() -> bool:
-        nonlocal coalesce_call_count
-        coalesce_call_count += 1
-        if coalesce_call_count == 1:
+    async def _crash_once() -> Any:
+        nonlocal crashed
+        if not crashed:
+            crashed = True
             raise RuntimeError('merger crash injected by test')
-        return await real_coalesce()  # type: ignore[no-any-return]
+        return await acquire_next_request()
 
-    worker._maybe_coalesce_waiting_singles = patched_coalesce  # type: ignore[method-assign]
+    monkeypatch.setattr(worker, '_acquire_next_request', _crash_once)
 
     # Build branch+request before starting run() so we can submit after the crash.
     wt = await _make_branch_with_file(git_ops, 'crash-test', 'crash_file.py', 'x = 1\n')

@@ -118,17 +118,17 @@ async def test_relaned_request_is_listed_first_in_the_high_lane(tmp_path: Path) 
     assert [(e['task_id'], e['lane']) for e in entries] == [('urgent', 'high'), ('older', 'normal')]
 
 
-async def test_a_coalesced_member_is_reached_by_task_id_through_its_train(
+async def test_a_train_member_is_reached_by_task_id_through_its_train(
     tmp_path: Path,
 ) -> None:
-    train = _train(tmp_path, 'coalesce-m-b-1234', ['m-a', 'm-b'])
+    train = _train(tmp_path, 'train-m', ['m-a', 'm-b'])
     scheduler = _scheduler()
     server = _server(tmp_path, [train], scheduler=scheduler)
 
     answer = await _relane(server, lane='high', task_id='m-a')
 
     assert (answer['relaned'], answer['request_id'], answer['via_train']) == (
-        True, train.request_id, 'coalesce-m-b-1234',
+        True, train.request_id, 'train-m',
     )
     assert answer['metadata_writes'] == (
         {'task_id': 'm-a', 'written': True}, {'task_id': 'm-b', 'written': True},
@@ -139,7 +139,7 @@ async def test_a_coalesced_member_is_reached_by_task_id_through_its_train(
 
 
 async def test_a_failed_metadata_write_is_reported_per_task(tmp_path: Path) -> None:
-    train = _train(tmp_path, 'coalesce-f-b-1234', ['f-a', 'f-b'])
+    train = _train(tmp_path, 'train-f', ['f-a', 'f-b'])
     server = _server(tmp_path, [train], scheduler=_scheduler({'f-b': False}))
 
     answer = await _relane(server, lane='high', task_id='f-a')

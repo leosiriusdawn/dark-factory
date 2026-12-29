@@ -309,7 +309,6 @@ async def _run_train_whose_member_patch_lands_upstream(
         tip_task_id=members[-1],
         status_check=AsyncMock(return_value=dict.fromkeys(members, 'merge-deferred')),
         mark_member_done=AsyncMock(),
-        redrive_member=AsyncMock(),
     )
     verify = _MovingVerify(scene.repo, _lands_patch_of(first_member_commit))
     store = _RecordingEventStore()

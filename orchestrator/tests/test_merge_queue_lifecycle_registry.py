@@ -2338,7 +2338,7 @@ class TestSentinelExitLeavesNoLiveItemsResidue:
 # ---------------------------------------------------------------------------
 # step-11 RED / step-12 GREEN: wiring-completeness proof (BEFORE repoint) —
 # every dequeued request_id must reach TERMINAL with no leaks across the
-# stop() drains, the two abandon/detach-drop sites, coalesce-superseded, and
+# stop() drains, the two abandon/detach-drop sites, and
 # the auto-chain parent-superseded path; the registry's non-terminal set must
 # agree with snapshot()['entries'] at several sampling points.
 # ---------------------------------------------------------------------------
@@ -2926,87 +2926,6 @@ class TestAMergerFailureLeavesTheVerifiersRemergeAlone:
 
         assert landed.status == 'done', f'{landed!r}'
         assert _rejected_transition_escalations(escalations) == [], escalations.filed
-
-
-# ---------------------------------------------------------------------------
-# step-11 RED / step-12 GREEN (continued): coalesce-superseded — every
-# absorbed single's Future resolves 'superseded', and each one's OWN
-# request_id (never the new train's) must retire.
-# ---------------------------------------------------------------------------
-
-
-def _stub_train_callback_factory(train_id: str):
-    """Minimal TrainCallbacks stub (duplicated from
-    test_merge_queue_coalesce.py's _stub_factory — per-file duplication
-    convention, see this file's module docstring)."""
-    from orchestrator.merge_lane.types import TrainCallbacks
-
-    return TrainCallbacks(
-        status_check=AsyncMock(return_value={}),
-        mark_member_done=AsyncMock(),
-    )
-
-
-@pytest.mark.asyncio
-class TestCoalesceSupersededRetiresRegistry:
-    """``_maybe_coalesce_waiting_singles``'s "RESOLVE absorbed futures" loop
-    resolves each absorbed single's Future with a 'superseded' outcome — a
-    genuine terminal exit for that request_id (the new GroupMergeRequest is
-    a BRAND NEW request_id, already registered separately at LANE_BUFFERED
-    by step-4) — so each absorbed member must retire too (task 2169
-    step-11).
-
-    RED until step-12 GREEN adds a ``_retire_item`` call in that loop.
-    """
-
-    async def test_coalesce_superseded_members_retire_registry(
-        self, git_repo: Path, git_config: GitConfig, git_ops: GitOps,
-    ) -> None:
-        from orchestrator.merge_lane.worker import (
-            GroupMergeRequest,
-            ItemLifecycleState,
-        )
-
-        coalesce_cfg = lane_scene_config(git_repo, git_config, merge_train_coalesce_enabled=True)
-
-        wt1 = await _make_branch_with_file(git_ops, 'kc1', 'file_kc1.py', 'a = 1\n')
-        wt2 = await _make_branch_with_file(git_ops, 'kc2', 'file_kc2.py', 'b = 1\n')
-        wt3 = await _make_branch_with_file(git_ops, 'kc3', 'file_kc3.py', 'c = 1\n')
-
-        queue: asyncio.Queue = asyncio.Queue()
-        worker = make_lane(
-            git_ops, queue, train_callback_factory=_stub_train_callback_factory,
-        )
-
-        req1 = _make_request('kc1', 'kc1', wt1, coalesce_cfg, awaited_by_workflow=True)
-        req2 = _make_request('kc2', 'kc2', wt2, coalesce_cfg, awaited_by_workflow=True)
-        req3 = _make_request('kc3', 'kc3', wt3, coalesce_cfg, awaited_by_workflow=True)
-        for req in (req1, req2, req3):
-            worker._register_item(req, initial=ItemLifecycleState.LANE_BUFFERED)
-        worker._intake.replace_lane('normal', [req1, req2, req3])
-
-        result = await worker._maybe_coalesce_waiting_singles()
-
-        assert result is True, 'expected the 3 disjoint singles to coalesce into one train'
-        buf = list(worker._intake.buffered('normal'))
-        assert len(buf) == 1 and isinstance(buf[0], GroupMergeRequest)
-        group_req = buf[0]
-
-        for req in (req1, req2, req3):
-            assert req.result.done() and req.result.result().status == 'superseded'
-            assert lane_state(worker, req.request_id) is None, (
-                f'{req.task_id} did not retire after being absorbed into the '
-                f'train: {lane_entry(worker, req.request_id)!r}'
-            )
-            assert req.request_id not in worker._live_items, (
-                'retiring must pop the live object too, and no snapshot path can '
-                'see that half: every one of them already skips a TERMINAL rid'
-            )
-
-        # The new train's OWN request_id is a DIFFERENT registry entry —
-        # already registered at LANE_BUFFERED (step-4), untouched by the
-        # absorbed members' retirement.
-        assert worker._lifecycle.current(group_req.request_id) == ItemLifecycleState.LANE_BUFFERED
 
 
 # ---------------------------------------------------------------------------

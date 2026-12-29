@@ -144,7 +144,7 @@ class TestLandingVerdictType:
         """ONE verdict type, not two.
 
         ``harness.py`` and ``merge_queue.py`` both import
-        ``LandingEvidenceVerdict`` and use it as an annotation, and four
+        ``LandingEvidenceVerdict`` and use it as an annotation, and
         sibling test files construct it by keyword.  A module-level alias keeps
         every one of them working with zero edits; a second dataclass — or a
         subclass — would be the lockstep-duplication shape G7 forbids, with two
@@ -153,10 +153,9 @@ class TestLandingVerdictType:
         assert LandingEvidenceVerdict is LandingVerdict
 
     def test_four_kwarg_construction_still_works_and_defaults_the_method(self) -> None:
-        """The backward-compat pin for the four sibling test files.
+        """The backward-compat pin for the sibling test files.
 
-        test_harness_already_landed_gate_wiring.py (:316, :346, :1775) and
-        test_merge_queue_coalesce.py (:1899, :1965, :2027, :2241) construct the
+        test_landing_evidence.py::_verdict constructs the
         verdict with exactly these four keywords.  ``method`` must therefore be
         LAST and defaulted, and a hand-constructed verdict must be readable AS
         hand-constructed — which is what ``unspecified`` means.
