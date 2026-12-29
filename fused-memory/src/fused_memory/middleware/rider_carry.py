@@ -1,10 +1,10 @@
-"""The one fused-memory writer of every rider effect on the task store.
+"""The one fused-memory writer of every rider effect on the task store: how a carry begins and how it ends.
 
-Contract: plans/followup-riders-prd.md §3 decision 5 and §4.4. The orchestrator offers held
-follow-ups to a host at its plan boundary and sends the offers here; this module records them on
-each rider's ``metadata.rider_ledger`` (shared/src/shared/rider_ledger.py::RiderLedger). Its
-request and reply records (``OfferedRider``, ``RiderApplyResult``) live in that shared module too,
-so the orchestrator reads the reply through the same models this module builds it with.
+Contract: plans/followup-riders-prd.md §3 decisions 5, 9-12 and 18, §4.4 and §4.5. The orchestrator
+offers held follow-ups to a host at its plan boundary and sends the offers here; this module records
+them on each rider's ``metadata.rider_ledger`` (shared/src/shared/rider_ledger.py::RiderLedger). Its
+request and reply records (``OfferedRider``, ``RiderApplyResult``, ``RiderRelease``, ``RiderStamp``)
+live in that shared module too, so the orchestrator reads each reply through the model it was built with.
 
 Observe and shadow mode write the ledger only: each offer counts, and nothing else changes. Offer
 mode applies the answer each offer carries. A decline adds one decline. An accept that the store
@@ -16,7 +16,15 @@ An offer-mode call may arrive twice, because the client's transport sends it aga
 lost. The second call answers every carry as the first did and alters none, so the host's plan and the
 store still agree. It does count its offers and declines again.
 
-A carried rider is still held: its holder edge stays until the carry ends.
+A carried rider is still held: its holder edge stays until the carry ends, and
+:func:`rider_promotion_guard` keeps any promotion but a human's from ending the hold early. A carry
+ends in one of three ways, each one write unit over the rider and its host:
+
+- The host lands. :func:`close_or_release_riders_for` runs inside the host's own status write and
+  closes each rider the host delivered, or releases it back to the held pool with a reason.
+- Someone releases the rider before that: :func:`release_rider`.
+- The host is gone, finished without settling its riders, or has not moved for too long:
+  :func:`reconcile_carries`, the periodic sweep.
 """
 
 from __future__ import annotations

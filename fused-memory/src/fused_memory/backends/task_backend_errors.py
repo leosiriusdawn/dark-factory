@@ -569,8 +569,9 @@ class DeclaredScopeWriteAuthorityError(TaskmasterError):
 
 
 _RIDER_WRITE_AUTHORITY_HINT = (
-    'metadata.rider_of and metadata.rider_ledger are written only by the harness, through '
-    'apply_rider_verdicts; submit_task and update_task may not add, alter or remove either. An '
+    'metadata.rider_of and metadata.rider_ledger are written only through the rider tools '
+    '(apply_rider_verdicts, stamp_rider_deliverability, release_rider) and by the landing of the '
+    'host; submit_task and update_task may not add, alter or remove either. An '
     "unchanged echo of the stored value is accepted, so a metadata_mode='replace' payload must "
     'carry both through verbatim. See docs/task-authoring.md §8.'
 )
