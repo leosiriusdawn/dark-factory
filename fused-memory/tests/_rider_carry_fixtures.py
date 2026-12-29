@@ -29,6 +29,7 @@ read-back can tell.
 from __future__ import annotations
 
 import itertools
+import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
@@ -116,6 +117,13 @@ class RiderWorld:
             str(task_id), self.root, metadata=dict(metadata), metadata_mode='merge',
         )
 
+    async def corrupt_metadata(self, task_id: int, key: str, value: object) -> None:
+        """Set one metadata key past the store's own schema floor too, as a row from another release may hold it."""
+        await self._execute(
+            'UPDATE tasks SET metadata = json_set(metadata, ?, json(?)) WHERE id = ?',
+            (f'$.{key}', json.dumps(value), task_id),
+        )
+
     def commit_on_main(self, name: str = 'landed.txt') -> str:
         """A new commit on ``main``; its full sha."""
         (Path(self.root) / name).write_text(f'{name}\n')
@@ -183,9 +191,9 @@ class RiderWorld:
         finally:
             await self._execute(f'DROP TRIGGER {name}')
 
-    async def _execute(self, sql: str) -> None:
-        async with aiosqlite.connect(tasks_db(Path(self.root))) as conn:
-            await conn.execute(sql)
+    async def _execute(self, sql: str, parameters: Sequence[object] = ()) -> None:
+        async with aiosqlite.connect(tasks_db(self.root)) as conn:
+            await conn.execute(sql, parameters)
             await conn.commit()
 
 

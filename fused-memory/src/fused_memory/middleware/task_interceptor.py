@@ -58,6 +58,7 @@ from shared.rider_ledger import (
     OfferedRider,
     RiderApplyResult,
     RiderMode,
+    RiderStamp,
     changed_rider_keys,
 )
 from shared.task_metadata import DoneProvenance
@@ -118,6 +119,7 @@ from fused_memory.middleware import (
     deferral_gate,
     gate_stamp_lifecycle,
     recon_write_policy,
+    rider_carry,
     task_text_write_guard,
 )
 from fused_memory.middleware.amendment_advisory import (
@@ -264,7 +266,6 @@ from fused_memory.middleware.recurrence_mint import (
     mints_successor,
     remint_broken_chain,
 )
-from fused_memory.middleware.rider_carry import apply_rider_verdicts as _apply_rider_verdicts
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.soft_scope_signals import (
     SoftScopeFinding,
@@ -2770,13 +2771,27 @@ class TaskInterceptor:
         self, project_root: str, *, host_id: int, offers: Sequence[OfferedRider], mode: RiderMode,
     ) -> RiderApplyResult:
         """Record *host_id*'s rider *offers*, and in offer mode carry the accepted; see ``rider_carry.apply_rider_verdicts``."""
-        return await _apply_rider_verdicts(
+        return await rider_carry.apply_rider_verdicts(
             await self._ensure_taskmaster(),
             write_lock=self._write_lock(resolve_project_id(project_root)),
             project_root=project_root,
             host_id=host_id,
             offers=offers,
             mode=mode,
+            now=datetime.now(UTC),
+        )
+
+    async def stamp_rider_deliverability(
+        self, project_root: str, *, host_id: int, rider_id: int, deliverable: bool,
+    ) -> RiderStamp:
+        """Record whether *host_id* has done all of the rider's steps; see ``rider_carry.stamp_rider_deliverability``."""
+        return await rider_carry.stamp_rider_deliverability(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            host_id=host_id,
+            rider_id=rider_id,
+            deliverable=deliverable,
             now=datetime.now(UTC),
         )
 

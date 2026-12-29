@@ -58,7 +58,7 @@ async def test_a_rider_the_host_does_not_carry_is_not_stamped(world: RiderWorld)
 
 async def test_a_malformed_ledger_is_not_stamped(world: RiderWorld) -> None:
     host, rider = await world.carried('Tidy a')
-    await world.write_metadata(rider, {RIDER_LEDGER_METADATA_KEY: {'offers': 'many'}})
+    await world.corrupt_metadata(rider, RIDER_LEDGER_METADATA_KEY, {'offers': 'many'})
     before = await world.row(rider)
 
     assert not await world.stamp(host, rider)

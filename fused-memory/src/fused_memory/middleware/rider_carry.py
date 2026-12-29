@@ -51,6 +51,7 @@ from shared.rider_ledger import (
     RiderMode,
     RiderOutcome,
     RiderSkip,
+    RiderStamp,
     RiderVerdictKind,
     read_rider_ledger,
 )
@@ -68,9 +69,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['apply_rider_verdicts']
+__all__ = ['apply_rider_verdicts', 'stamp_rider_deliverability']
 
-_METADATA_SOURCE: Final = 'rider_carry.apply_rider_verdicts'
+_METADATA_SOURCE: Final = 'rider_carry'
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,49 @@ async def apply_rider_verdicts(
             for offer in offers
         ]
     return RiderApplyResult(host_id=host_id, outcomes=tuple(outcomes))
+
+
+async def stamp_rider_deliverability(
+    tm: TaskBackendProtocol,
+    *,
+    write_lock: asyncio.Lock,
+    project_root: str,
+    host_id: int,
+    rider_id: int,
+    deliverable: bool,
+    now: datetime,
+) -> RiderStamp:
+    """Record whether *host_id* has done all of the rider's steps, which its close asks for.
+
+    ``stamped`` is False, with nothing written, when the store does not say that host carries the
+    rider or the rider's ledger does not parse. Stamping a rider as it already stands writes nothing.
+    """
+    async with write_lock:
+        ledger = await _carried_ledger(tm, project_root, host_id, rider_id)
+        if ledger is None:
+            return RiderStamp(host_id=host_id, rider_id=rider_id, stamped=False)
+        stamped = ledger.deliverable(now.isoformat()) if deliverable else ledger.undeliverable()
+        if stamped != ledger:
+            await _write_ledger(tm, project_root, rider_id, stamped)
+    return RiderStamp(host_id=host_id, rider_id=rider_id, stamped=True)
+
+
+async def _carried_ledger(
+    tm: TaskBackendProtocol, project_root: str, host_id: int, rider_id: int,
+) -> RiderLedger | None:
+    """The ledger of a rider *host_id* carries, or None when it carries no such rider or the ledger does not parse."""
+    try:
+        row = await tm.get_task(str(rider_id), project_root)
+    except TaskNotFoundError:
+        return None
+    metadata = raw_metadata_dict(row.get('metadata'), source=_METADATA_SOURCE)
+    if metadata.get(RIDER_OF_METADATA_KEY) != host_id:
+        return None
+    try:
+        return read_rider_ledger(metadata)
+    except ValidationError:
+        logger.warning('rider_carry: task %s has a malformed %s', rider_id, RIDER_LEDGER_METADATA_KEY, exc_info=True)
+        return None
 
 
 async def _record_offer(
@@ -255,15 +299,18 @@ async def _write_carry(
     """Write *rider* as carried, its edge, ``rider_of`` and ledger in one write; False when the edge closes a cycle."""
     dependencies = dependency_ids(rider.row)
     host_edge = str(host_id)
+    waited_on_host = host_edge in dependencies
     try:
         await tm.update_task(
             str(rider.rider_id), project_root,
             metadata=json.dumps({
                 RIDER_OF_METADATA_KEY: host_id,
-                **_ledger_metadata(rider.ledger.carried(at=at, merged_keys=merged_keys)),
+                **_ledger_metadata(rider.ledger.carried(
+                    at=at, merged_keys=merged_keys, waited_on_host=waited_on_host,
+                )),
             }),
             metadata_mode='merge',
-            dependencies=None if host_edge in dependencies else [*dependencies, host_edge],
+            dependencies=None if waited_on_host else [*dependencies, host_edge],
         )
     except DependencyCycle as exc:
         logger.warning('rider_carry: host %s cannot carry rider %s: %s', host_id, rider.rider_id, exc)
