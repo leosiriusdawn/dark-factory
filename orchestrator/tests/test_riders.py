@@ -9,31 +9,43 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
 from _orch_helpers import mcp_tool_envelope
 from shared.declared_files import declared_files
 from shared.followup_items import MAX_FOLLOWUP_ITEMS, FollowupItem, task_items
-from shared.rider_ledger import CarriedHost, RiderApplied, RiderApplyResult, RiderOutcome, RiderSkip
+from shared.rider_ledger import (
+    CarriedHost,
+    RiderApplied,
+    RiderApplyResult,
+    RiderOutcome,
+    RiderRelease,
+    RiderSkip,
+    RiderStamp,
+)
 from shared.task_metadata_wire import coerce_task_metadata
 
 from orchestrator import riders as riders_module
 from orchestrator.module_charter import derive_modules
 from orchestrator.riders import (
+    CarriedRidersUnreadable,
     HostView,
     RiderLedgerWriteFailed,
     RiderOffer,
     SkipReason,
     applied_outcomes,
     apply_result,
+    carried_riders,
     host_item_count,
     host_view,
     may_take_riders,
     offerable,
     pending_host_views,
+    release_result,
     select_rider_offers,
+    stamp_result,
 )
 
 LOCK_DEPTH = 12
@@ -538,6 +550,82 @@ class TestApplyResult:
     def test_an_unsuccessful_reply_is_a_write_failure(self, body: object) -> None:
         with pytest.raises(RiderLedgerWriteFailed):
             apply_result(body)
+
+
+def _host_record() -> CarriedHost:
+    return CarriedHost(text_fp_before='tfp:1', text_fp_after='tfp:2', details='Body', followup_items=())
+
+
+_NOT_A_REPLY = [
+    pytest.param(mcp_tool_envelope({'error': 'store is down', 'error_type': 'TaskmasterError'}), id='error-reply'),
+    pytest.param(mcp_tool_envelope({'host_id': HOST}), id='off-model'),
+    pytest.param({'host_id': HOST}, id='no-envelope'),
+    pytest.param(None, id='none'),
+]
+
+
+class TestCarryReplies:
+    """The three replies the carry reconcile reads."""
+
+    @pytest.mark.parametrize('host', [None, _host_record()], ids=['no-host', 'host'])
+    def test_a_release_is_the_validated_record(self, host: CarriedHost | None) -> None:
+        release = RiderRelease(host_id=HOST, rider_id=7, released=host is not None, host=host)
+
+        assert release_result(mcp_tool_envelope(release.model_dump(mode='json'))) == release
+
+    def test_a_stamp_is_the_validated_record(self) -> None:
+        stamp = RiderStamp(host_id=HOST, rider_id=7, stamped=True)
+
+        assert stamp_result(mcp_tool_envelope(stamp.model_dump(mode='json'))) == stamp
+
+    @pytest.mark.parametrize('body', _NOT_A_REPLY)
+    @pytest.mark.parametrize(
+        ('read', 'tool'), [(release_result, 'release_rider'), (stamp_result, 'stamp_rider_deliverability')],
+    )
+    def test_an_unsuccessful_reply_is_a_write_failure(self, read: Callable[[object], object], tool: str, body: object) -> None:
+        with pytest.raises(RiderLedgerWriteFailed):
+            read(body)
+
+    def test_an_off_model_reply_names_its_tool(self) -> None:
+        with pytest.raises(RiderLedgerWriteFailed, match='release_rider'):
+            release_result(mcp_tool_envelope({'host_id': HOST}))
+
+
+def _lookup_page(*rows: dict[str, Any], total: int | None = None) -> dict[str, Any]:
+    return mcp_tool_envelope({
+        'results': list(rows), 'total': len(rows) if total is None else total,
+        'tasks_with_key': len(rows), 'malformed_metadata_ids': [],
+    })
+
+
+class TestCarriedRiders:
+    """``find_tasks_by_metadata`` on ``rider_of``, with rows: rider id to declared files."""
+
+    def test_each_rider_comes_with_its_declared_files(self) -> None:
+        body = _lookup_page(
+            {'task_id': 7, 'title': 'a', 'status': 'pending', 'metadata': {'files': [A, B], 'rider_of': HOST}},
+            {'task_id': 8, 'title': 'b', 'status': 'pending', 'metadata': {'rider_of': HOST}},
+        )
+
+        assert carried_riders(body) == {7: (A, B), 8: ()}
+
+    def test_an_empty_page_is_no_riders(self) -> None:
+        assert carried_riders(_lookup_page()) == {}
+
+    def test_a_page_that_left_rows_out_is_unreadable(self) -> None:
+        body = _lookup_page({'task_id': 7, 'metadata': {'files': [A]}}, total=2)
+
+        with pytest.raises(CarriedRidersUnreadable, match='1 of 2'):
+            carried_riders(body)
+
+    @pytest.mark.parametrize('body', [
+        *_NOT_A_REPLY,
+        pytest.param(mcp_tool_envelope({'results': 'all of them', 'total': 1}), id='results-not-a-list'),
+        pytest.param(mcp_tool_envelope({'results': [{'title': 'a'}], 'total': 1}), id='row-without-id'),
+    ])
+    def test_an_unreadable_reply_is_never_no_riders(self, body: object) -> None:
+        with pytest.raises(CarriedRidersUnreadable):
+            carried_riders(body)
 
 
 class TestMalformedRecordsWarnOnce:
