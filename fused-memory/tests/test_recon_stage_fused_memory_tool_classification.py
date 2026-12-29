@@ -171,10 +171,10 @@ def test_defect_record_writers_are_denied_in_every_stage():
 
 
 def test_rider_writers_are_denied_in_every_stage():
-    """No recon stage records a rider offer or verdict: the orchestrator harness is the one caller.
+    """No recon stage makes, stamps or ends a carry: the orchestrator harness and an operator do.
 
     plans/followup-riders-prd.md section 3 decision 7.
     """
-    tool = f'{FUSED_MEMORY_TOOL_PREFIX}apply_rider_verdicts'
-    for stage_name, stage_list in _STAGE_LISTS.items():
-        assert tool in stage_list, f'{stage_name} must deny {tool}'
+    for verb in ('apply_rider_verdicts', 'release_rider', 'stamp_rider_deliverability'):
+        for stage_name, stage_list in _STAGE_LISTS.items():
+            assert f'{FUSED_MEMORY_TOOL_PREFIX}{verb}' in stage_list, f'{stage_name} must deny {verb}'

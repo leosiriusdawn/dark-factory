@@ -344,3 +344,59 @@ async def test_a_promotion_that_fails_leaves_the_release_standing(
 
     assert answer.released
     await world.assert_released(rider, 'human')
+
+
+# -- the MCP verbs ----------------------------------------------------------------------------------
+
+
+async def test_the_release_verb_answers_the_record_and_defaults_to_human(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+
+    reply = await world.stack.call('release_rider', host_id=host, rider_id=rider)
+
+    await world.assert_released(rider, 'human')
+    stored = await world.row(host)
+    fingerprint = task_text_fingerprint(stored['description'], stored['details'])
+    assert reply == {
+        'host_id': host, 'rider_id': rider, 'released': True,
+        'host': {
+            'text_fp_before': reply['host']['text_fp_before'], 'text_fp_after': fingerprint,
+            'details': HOST_DETAILS, 'followup_items': [],
+        },
+    }
+    assert RiderRelease.model_validate(reply).released
+
+
+async def test_the_release_verb_takes_a_callers_reason(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+
+    await world.stack.call('release_rider', host_id=host, rider_id=rider, reason='file_dropped')
+
+    await world.assert_released(rider, 'file_dropped')
+
+
+@pytest.mark.parametrize('reason', ['host_stalled', 'close_failed', 'because'])
+async def test_the_release_verb_refuses_a_reason_no_caller_may_give(world: RiderWorld, reason: str) -> None:
+    host, rider = await world.carried('Tidy a')
+    before = [await world.row(task_id) for task_id in (host, rider)]
+
+    reply = await world.stack.call('release_rider', host_id=host, rider_id=rider, reason=reason)
+
+    assert set(reply) >= {'error', 'error_type'}
+    assert reason in reply['error']
+    assert [await world.row(task_id) for task_id in (host, rider)] == before
+
+
+async def test_the_stamp_verb_answers_the_record(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+
+    replies = [
+        await world.stack.call('stamp_rider_deliverability', host_id=host, rider_id=task_id, deliverable=True)
+        for task_id in (rider, MISSING)
+    ]
+
+    assert replies == [
+        {'host_id': host, 'rider_id': rider, 'stamped': True},
+        {'host_id': host, 'rider_id': MISSING, 'stamped': False},
+    ]
+    assert 'deliverable_at' in await world.ledger(rider)
