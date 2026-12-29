@@ -8,7 +8,7 @@ Measured 2026-12-29, about 22:50Z, for task 14141 (the closing gate of `plans/to
 
 - The levers together saved 1.50G tokens of the 1.73G projected, counted at the volume of the 15-day study behind the PRD.
 - The shorter tool descriptions saved another 0.55G of the 0.63G projected.
-- No slimmed tool fails often enough to cancel its saving.
+- No slimmed tool is over break-even on failed calls. Three have too few loads to judge, and `set_task_status` is the one to watch.
 - No role reached for a hidden tool five times.
 - One lever saved under half its projection with no ruling behind it: hiding `Glob` saved 17M of 96M. Task 15014 already covers it.
 - **The three follow-up tasks are parked.** Each waits on task 11167, the holder for low-priority follow-ups, so none runs until someone promotes it.
@@ -26,7 +26,7 @@ Measured 2026-12-29, about 22:50Z, for task 14141 (the closing gate of `plans/to
 
 What the gate's three filing rules produced:
 
-- **Failed calls over break-even:** none.
+- **Failed calls over break-even:** none, though three tools have too few loads to judge.
 - **Lever under half its projection:** no new task. Lever 6 (`Glob`) is task 15014, open since 12-22. Levers 7 and 9 are PRD rulings: D5 kept ScheduleWakeup, and D7 chose not to build the operator-only server.
 - **Hidden tool reached for five times by one role:** none.
 
@@ -117,10 +117,10 @@ A "load" is a session that fetched the tool's definition. Break-even is the numb
 | search | 8,292 → 3,567 | 2/1,406 | 0/1,165 | 6/2,180 | 0.00 | 0.27 (0.15) | no |
 | submit_task | 10,472 → 4,711 | 47/761 | 23/484 | 57/1,008 | −0.01 | 0.34 (0.20) | no |
 | update_task | 11,291 → 5,447 | 28/319 | 8/240 | 10/412 | −0.06 | 0.32 (0.19) | no |
-| set_task_status | 10,623 → 5,940 | 6/49 | 6/19 | 8/34 | **+0.11** | 0.25 (0.16) | no |
-| commit_planning | 7,096 → 3,307 | 0/29 | 0/11 | 0/24 | 0.00 | 0.26 (0.23) | no |
+| set_task_status | 10,623 → 5,940 | 6/49 | 6/19 | 8/34 | **+0.11** | 0.25 (0.16) | not over; too few loads to judge |
+| commit_planning | 7,096 → 3,307 | 0/29 | 0/11 | 0/24 | 0.00 | 0.26 (0.23) | not over; too few loads to judge |
 | resolve_issue | 18,144 → 6,483 | 3/472 | 5/374 | 1/727 | 0.00 | 0.44 (0.19) | no |
-| merge_request | 13,667 → 3,666 | 0/38 | 0/15 | 0/31 | 0.00 | 0.65 (0.52) | no |
+| merge_request | 13,667 → 3,666 | 0/38 | 0/15 | 0/31 | 0.00 | 0.65 (0.52) | not over; too few loads to judge |
 | promote_to_l2 | 13,723 → 3,266 | 0/112 | 0/199 | 1/317 | 0.00 | 0.54 (0.17) | no |
 | escalate_blocker | 7,735 → 4,557 | 0/253 | 0/180 | 0/306 | 0.00 | 0.24 (0.16) | no |
 | escalate_info | 5,104 → 3,977 | 0/149 | 0/169 | 0/296 | 0.00 | 0.10 (0.07) | no |
@@ -135,15 +135,16 @@ A "load" is a session that fetched the tool's definition. Break-even is the numb
 
 ## Hidden tools that roles reached for
 
-The gate's limit is five times by one role. None came close.
+The gate's limit is five times by one role. The highest is three. One lookup can name several tools.
 
-| Role | Reached for | Times |
+| Role | Reached for | Lookups |
 |---|---|---|
-| Reviewer | fused-memory `get_task`, `get_ticket`, `get_statuses`, by keyword search | 3, in 2 sessions |
-| Planner | `mcp__escalation__get_merge_queue` | 1 |
-| Recon integrity check | `Read` | 1 |
+| Planner | `get_merge_queue` by exact name; "merge queue" and `set_task_status` by keyword | 3, in 3 sessions |
+| Reviewer | fused-memory `get_task` with `get_ticket`, and `get_task` with `get_statuses`, by keyword | 2, in 2 sessions |
+| Simple-task | `add_dependency`, `commit_planning` and `get_task`, in one keyword search | 1 |
+| Recon integrity check | `Read` by exact name | 1 |
 
-A few other calls failed because the name was garbled (`bash`, `pen_Write`, `count_memories_by_metadata` without its prefix). Those tools were not hidden.
+A few other calls failed because the name was garbled (`bash`, `pen_Write`, `count_memories_by_metadata` without its prefix). Those tools were not hidden. `/team` seats also tried `Grep` three times, but they did not have it before this work either.
 
 ## The PRD's own targets (§8)
 
@@ -167,7 +168,31 @@ A few other calls failed because the name was garbled (`bash`, `pen_Write`, `cou
 - **Headline:** `scripts/tool_surface_report.py --since 2026-12-23 --until 2026-12-29` over the nine project roots in `baseline.json`: 6,381 valid sessions.
 - **Watcher added by hand:** the script finds no watcher sessions after 12-17, because their transcripts moved to `data/orchestrator/claude-config-escalation-watcher-auto/projects` in each project. The 208 in the window were read with the script's own functions and are in every figure above.
 - **Lever saving:** for each session type, the study's requests × (tokens per request in the study − tokens per request after the lever was live), then summed. The "before" side is the study's per-session extract, `~/.cache/df-mcp-tool-waste-2026-12-15/sessions_typed.jsonl`. Tokens are chars ÷ 2.5 for schemas, ÷ 3 for tool names and ÷ 4 for prose, as in the baseline.
-- **Description saving:** the tool's footprint in the study × (1 − new size ÷ the study's average size).
+- **What each lever counts:** the table below. A session type with no session after the start time counts as no saving.
+- **"Started after the changes were live"** (second window row and column): sessions in the window that started after 12-23 00:52 in dark-factory, or 20:54 in any other project, recon included. Interactive sessions count from 12-23 00:00, because all of their changes were live by 12-17.
+- **Description saving:** the tool's footprint in the study × (1 − new size ÷ the study's average size), over every session type. The new size is the average per request in sessions started since 12-23.
 - **Break-even:** D × (1.25 + 0.1 × (R − 1)) ÷ (0.1 × C). D is the tokens saved per load, R the requests the definition stays loaded for, and C the input per request of sessions that loaded it. One failed call is priced as one extra request read from cache. The stricter version is D × R ÷ C.
 - **Not measured:** money. These are token counts, and most dispatched input is read from cache at a tenth of the price. Also not measured: whether hiding a tool changed how well a role did its work.
-- The script's own count of hidden-tool misses covers only exact `select:` lookups. The keyword searches above came from a separate pass over the transcripts.
+- The script's own count of hidden-tool misses covers only exact `select:` lookups. The keyword searches above came from a separate pass over the dispatched, recon and seat sessions that started after their lever was live.
+  - It counts each search once, by its tool-call id, because transcripts repeat some calls.
+  - A search that names a hidden tool counts as a miss even when ToolSearch answered with other tools.
+
+### What each lever counts
+
+"The six built-ins" are Agent, Skill, Workflow, ListAgents, ReportFindings and ScheduleWakeup. "Names" are the names of on-demand tools. "Fleet start" is 12-23 00:52 in dark-factory and 20:54 in every other project. The "after" side uses only sessions that started after the time shown (UTC).
+
+| Lever | Tools | What is counted | Session types | After |
+|---|---|---|---|---|
+| 1 | Artifact, ArtifactComments, ArtifactData | Schemas, names | Interactive and all its subagents, seats included | 12-15 21:06 |
+| 2 | The six built-ins | Schemas | Investigator, watcher | Fleet start |
+| 3 | The six built-ins, t3-code, playwright | Schemas; names of the two servers' tools; skill and agent listings | `/team` and Workflow seats of interactive sessions | 12-16 00:10 |
+| 4 | All fused-memory and escalation tools | Names only, not the schemas a role loads | Implementer, planner, reviewer, steward, debugger, merge-fix, simple-task, integration reviewer, investigator, watcher, adjudicator | Fleet start |
+| 5 | Fused-memory and escalation servers | Instructions | All | 12-17 04:52 |
+| 6 | Glob | Schemas | As lever 4, without the investigator | Fleet start |
+| 7 | ReportFindings, ScheduleWakeup | Schemas | Interactive | 12-15 21:06 |
+| 8 | Read, Grep, Glob | Schemas | The three recon stages | 12-22 18:29 |
+| 10 | Escalation server | Names, instructions | Recon consolidator, recon integrity check | 12-22 18:29 |
+| 11 | Playwright | Schemas, names | Interactive, Agent-tool subagents | 12-16 00:10 |
+| 12 | Everything but StructuredOutput | Schemas, names, fused-memory and escalation instructions | Adjudicator | Fleet start |
+
+Levers 10 and 12 overlap levers 4 and 5 by about 1.6M tokens, which the 1.50G total counts twice.
