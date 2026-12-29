@@ -71,9 +71,11 @@ about its own work and landed with (8 of the 25), traced to the landing that int
 | >3,000 | 21 | 9 | 0.43 | 0.07 (0.02–0.15) (0.14 with each task's LOC capped at 3,000) |
 
 - No sign that defects per line rise above 1,500 LOC, so the ~3,000 target stands. The
-  1,501–3,000 rate is 0.63 times the 501–1,500 rate (95% interval 0.18–1.82). The 1,162 tasks
-  landed 2026-11-08..12-08 agree: 1.05 times (0.43–2.57), 12 defects against 11. With so few
-  defects this makes a rise of 2.6 times or more unlikely and leaves a smaller one open.
+  1,501–3,000 rate is 0.63 times the 501–1,500 rate (95% interval 0.18–1.82). Widening to
+  the 1,162 tasks landed 2026-11-08..12-08, which include these 325 and whose earlier landings the
+  ledger saw only from 2026-11-29, gives 1.05 times (0.43–2.57), 12 defects against 11. The 837
+  added tasks alone lean the other way (6 defects against 3, about 2 times), too few to read. With
+  so few defects the 1,162 make a rise of 2.6 times or more unlikely and leave a smaller one open.
 - `/prd`-decomposed leaves alone are too few to read: 2 defects in 16 tasks at 501–1,500 LOC, 3 in
   22 at 1,501–3,000.
 - The ledger names who found a defect, not which landing introduced it, so each entry was traced
@@ -82,7 +84,8 @@ about its own work and landed with (8 of the 25), traced to the landing that int
   nobody noticed and declared.
 
 Line count is a weak measure of scope above ~1,500 LOC (moves, data files). Levels shift with the
-model: re-measure after a model change before quoting any figure in this section.
+model: re-measure after a model change before quoting any figure in this section. Implementers
+moved to claude-opus-5-6 on 2026-12-27, so both tables describe the previous model.
 
 Provenance: this calibration replaces the provisional 2026-08-28 bands (300–1,500 LOC,
 ≤10–12 files). Their cost line ($7.66/task + $1.82/kLOC) was read from `task_results`, which
