@@ -35,6 +35,7 @@ from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from _verify_host_fakes import fake_local_allocator
 
 # Bare sibling-import of the pure builders (no tests/__init__.py — tests dir is
 # on sys.path; mirrors test_concurrent_verify_boundary importing from
@@ -44,7 +45,6 @@ from test_merge_queue_two_layer_integration import (
     _make_fake_item,
     _make_merged_item,
 )
-from test_merge_queue_verify_base_invariant import _fake_local_allocator
 from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -471,7 +471,7 @@ class TestDispatchDeadBaseRecheck:
         store = _LateArrivalFakeEventStore()
         worker = _make_worker(git_ops, event_store=store)
         worker._record_dead_base(_DEAD, killer=_KILLER)
-        worker._host_allocator = _fake_local_allocator()  # one free local slot
+        worker._host_allocator = fake_local_allocator()  # one free local slot
         worker._cleanup_owned_merge_worktree = AsyncMock()  # type: ignore[method-assign]
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=Path('/fake/merge-wt')),
@@ -524,9 +524,7 @@ class TestDispatchDeadBaseRecheck:
         store = _LateArrivalFakeEventStore()
         worker = _make_worker(git_ops, event_store=store)
         worker._record_dead_base(_DEAD, killer=_KILLER)  # unrelated dead commit
-        allocator = _fake_local_allocator()
-        allocator.release = AsyncMock()  # the straggler's verdict frees its host
-        worker._host_allocator = allocator
+        worker._host_allocator = fake_local_allocator()
         worker._cleanup_owned_merge_worktree = AsyncMock()  # type: ignore[method-assign]
         worker._remerge = AsyncMock()  # type: ignore[method-assign]
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
@@ -702,7 +700,7 @@ class TestCascadeStragglerCaughtComposition:
         # constructor's; phase 2's events are read as the DELTA past this mark,
         # which isolates them exactly as swapping in a fresh store did.
         voided_before = len(store.speculative_events(EventType.verdict_voided))
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         remerge = _make_remerge_to_decided_stub()  # a fresh await_count
         monkeypatch.setattr(worker, '_remerge', remerge)
         _, straggler = _make_fake_item(
@@ -821,7 +819,7 @@ def _dispatching_worker(
 ) -> SpeculativeMergeWorker:
     """A bare worker with one free local host, whose verify never runs."""
     worker = _make_worker(git_ops, event_store=store)
-    worker._host_allocator = _fake_local_allocator()
+    worker._host_allocator = fake_local_allocator()
     monkeypatch.setattr(worker, '_cleanup_owned_merge_worktree', AsyncMock())
     monkeypatch.setattr(worker.verify_dispatch, 'run_inflight_verify', AsyncMock(
         return_value=InflightVerifyResult(outcome=None, merge_wt=Path('/fake/merge-wt')),
@@ -929,7 +927,7 @@ class TestDispatchSitesReanchor:
         store = _LateArrivalFakeEventStore()
         worker = _dispatching_worker(git_ops, store, monkeypatch)
         straggler, permit = await _dead_based_straggler(worker, git_ops, config)
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         lease = allocator.acquire.return_value
 
         def _slot_taken_meanwhile(*_args: object, **_kwargs: object) -> None:
@@ -966,7 +964,7 @@ class TestDispatchSitesReanchor:
         then loses it before the acquire.  It parks with the cap released and
         cleared, rather than raising out of NoHost."""
         worker = _dispatching_worker(git_ops, _LateArrivalFakeEventStore(), monkeypatch)
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         allocator.acquire.return_value = None
         monkeypatch.setattr(worker, '_host_allocator', allocator)
         cap_ledger = PermitLedger(asyncio.Semaphore(1), 1, token_factory=CapPermit)
@@ -993,7 +991,7 @@ class TestDispatchSitesReanchor:
         await _live_tip(worker, git_ops, config, verifies)
         straggler, permit = await _dead_based_straggler(worker, git_ops, config)
         _ledger(worker).release(permit)
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         allocator.acquire.side_effect = RuntimeError('acquire blew up')
         monkeypatch.setattr(worker, '_host_allocator', allocator)
         cleanup = AsyncMock()
@@ -1021,7 +1019,7 @@ class TestDispatchSitesReanchor:
         straggler, permit = await _dead_based_straggler(worker, git_ops, config)
         _ledger(worker).release(permit)
         await _merger_holding(worker, config, git_repo, _straggler_commit(straggler))
-        allocator = _fake_local_allocator()
+        allocator = fake_local_allocator()
         allocator.acquire.side_effect = RuntimeError('acquire blew up')
         monkeypatch.setattr(worker, '_host_allocator', allocator)
         cleanup = AsyncMock()

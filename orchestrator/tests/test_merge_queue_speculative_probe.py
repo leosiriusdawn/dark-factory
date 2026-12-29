@@ -47,9 +47,10 @@ from __future__ import annotations
 import asyncio
 import math
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from _verify_host_fakes import fake_local_allocator
 from pydantic import ValidationError
 from shared.branch_names import QueuedBranch
 
@@ -895,23 +896,6 @@ class TestProbeVerifyPlacement:
 # ---------------------------------------------------------------------------
 
 
-def _fake_local_allocator() -> MagicMock:
-    """A MagicMock HostAllocator stub with a free local slot and a patched
-    ``acquire`` returning a fake local HostLease directly -- bypasses the
-    real LocalRunner factory closure entirely (merge_wt realness is
-    irrelevant to these wiring tests).
-
-    Copied from test_merge_queue_verify_base_invariant.py's
-    ``_fake_local_allocator`` (per-file duplication convention).
-    """
-    allocator = MagicMock()
-    allocator.free_host_count.return_value = 1
-    allocator.acquire = AsyncMock(
-        return_value=HostLease(name='local', runner=MagicMock(), is_local=True),
-    )
-    return allocator
-
-
 def _make_dispatch_ready_item(
     *,
     config: OrchestratorConfig,
@@ -962,7 +946,7 @@ class TestDispatchItemProbeWiring:
         """probe_fraction=0.0 (default) -> depth == _verify_frontier_depth()
         (the unchanged pre-task-2359 value) and probe_base is None."""
         worker = _make_bare_worker()
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         worker._frozen_inflight_entries = lambda: [_make_frozen_entry('commit-x')]
 
         captured: dict = {}
@@ -1000,7 +984,7 @@ class TestDispatchItemProbeWiring:
         in-flight verify (task 1890 invariant).
         """
         worker = _make_bare_worker()
-        worker._host_allocator = _fake_local_allocator()
+        worker._host_allocator = fake_local_allocator()
         main_sha = 'aabbccdd00000000aaaa'
         entry_1 = _make_frozen_entry('commit-depth-1', base_sha=main_sha)
         entry_2 = _make_frozen_entry('commit-depth-2', base_sha='commit-depth-1')
