@@ -56,11 +56,36 @@ Measured basis (dark-factory, 1,120 tasks implemented by claude-opus-5-5 and lan
 - The architect's 180-turn cap did not bind (p99 122, max 157 of 3,847 runs); the tripwire in
   the next section stands.
 
-Not measured: defects that escape after landing, by leaf size. A 2026-11-19 attempt found no
-sign of a rise above 1,500 LOC, but the factory records too little to tell (no fix task names
-the task that caused its defect). Line count is also a weak measure of scope above ~1,500 LOC
-(moves, data files). Levels shift with the model: re-measure after a model change before
-quoting these figures.
+Defects that escape after landing, by leaf size (task 10971, measured 2026-12-29; 325 tasks
+implemented by claude-opus-5-5 and landed 2026-11-29..12-08, each followed for 21 days). Counted:
+defects that later tasks and reviews declared in `metadata.defects`, plus the ones a task declared
+about its own work and landed with (8 of the 25), traced to the landing that introduced them.
+
+| Changed LOC | n | Defects | Per task | Per kLOC (95% interval) |
+|---|---|---|---|---|
+| ≤100 | 74 | 0 | 0 | 0 (≤0.83) |
+| 101–300 | 56 | 0 | 0 | 0 (≤0.28) |
+| 301–500 | 40 | 2 | 0.05 | 0.13 (0–0.32) |
+| 501–1,500 | 85 | 8 | 0.09 | 0.10 (0.04–0.17) |
+| 1,501–3,000 | 49 | 6 | 0.12 | 0.06 (0.02–0.11) |
+| >3,000 | 21 | 9 | 0.43 | 0.07 (0.02–0.15) (0.14 with each task's LOC capped at 3,000) |
+
+- No sign that defects per line rise above 1,500 LOC, so the ~3,000 target stands. The
+  1,501–3,000 rate is 0.63 times the 501–1,500 rate (95% interval 0.18–1.82). Widening to
+  the 1,162 tasks landed 2026-11-08..12-08, which include these 325 and whose earlier landings the
+  ledger saw only from 2026-11-29, gives 1.05 times (0.43–2.57), 12 defects against 11. The 837
+  added tasks alone lean the other way (6 defects against 3, about 2 times), too few to read. With
+  so few defects the 1,162 make a rise of 2.6 times or more unlikely and leave a smaller one open.
+- `/prd`-decomposed leaves alone are too few to read: 2 defects in 16 tasks at 501–1,500 LOC, 3 in
+  22 at 1,501–3,000.
+- The ledger names who found a defect, not which landing introduced it, so each entry was traced
+  by reading; `git blame` alone named the right landing in 15 of 37. Not counted: defects a
+  reviewer raised before landing, red-main failures (they have no ledger entry), and anything
+  nobody noticed and declared.
+
+Line count is a weak measure of scope above ~1,500 LOC (moves, data files). Levels shift with the
+model: re-measure after a model change before quoting any figure in this section. Implementers
+moved to claude-opus-5-6 on 2026-12-27, so both tables describe the previous model.
 
 Provenance: this calibration replaces the provisional 2026-08-28 bands (300–1,500 LOC,
 ≤10–12 files). Their cost line ($7.66/task + $1.82/kLOC) was read from `task_results`, which
