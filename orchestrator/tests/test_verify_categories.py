@@ -696,9 +696,8 @@ class TestDiskFullArchivesForHumanTriage:
       * merge_queue.py:3134 terminates post-merge verify with a
         TRANSIENT_INFRA_REASON_PREFIX blocked outcome → workflow.py:10305 →
         the same blocking L1.
-      * verify.py:7255's isolated-confirm gate consumes one of
-        ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` per infra-transient hit → a red-main
-        blocking L1 at harness.py:11325.
+      * verify.py's isolated re-run engine consumes one of
+        ``_ISOLATED_RERUN_MAX_ATTEMPTS`` per infra-transient hit.
 
     Archival is decided PER ATTEMPT from the category alone
     (verify.py:1902), inside the retry loop, with no knowledge of whether this
@@ -746,9 +745,8 @@ class TestPytestInternalerrorArchivesForHumanTriage:
       * merge_queue.py:2761/:3134 — post-merge verify, bounded retry budget,
         then a TRANSIENT_INFRA_REASON_PREFIX blocked outcome →
         workflow.py:10305 → the same blocking L1.
-      * verify.py:7255 — the isolated-confirm gate, where an infra-transient
-        hit CONSUMES one of ``_SWEEP_CONFIRM_MAX_ATTEMPTS = 2``; two of them
-        convert the result into a blocking red-main L1 at harness.py:11325.
+      * verify.py's isolated re-run engine, where an infra-transient hit
+        CONSUMES one of ``_ISOLATED_RERUN_MAX_ATTEMPTS = 2``.
 
     Each of those tests flat ``in INFRA_TRANSIENT_CATEGORIES`` membership with
     no per-category branch, so PYTEST_INTERNALERROR cannot be structurally

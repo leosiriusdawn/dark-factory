@@ -12,6 +12,7 @@ const { plainDatum } = window.DF_DATUM;
 const { writeQueue, queueCountsText, queueHealth, newestHourOps, opsTotals, opsCaption } = window.DF_MEMORY_READINGS;
 const { todaySpend, spendText } = window.DF_SPEND_READINGS;
 const { hostLoadRows } = window.DF_HOST_LOAD_CARD;
+const { providerHealthReading } = window.DF_PROVIDER_HEALTH;
 // The System health decisions (system_health.js); same CANONICAL note.
 const {
   graphitiHealth, mem0Health, taskStoreHealth, fusedMemoryHealth, reconHealth, walHealth, healthTone, healthSummary,
@@ -91,6 +92,29 @@ function HostLoadCard({ paused }) {
             </tbody>
           </table>
         )}
+      </div>
+    </div>
+  );
+}
+
+// The provider's 5xx over the last 24h, from the api_error rows the
+// provider-health gate writes (COSTS.provider_health, a fixed span that
+// ignores the window chip). provider_health.js holds the reading.
+function ProviderHealthStrip() {
+  const reading = providerHealthReading(D.COSTS.provider_health);
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <span className="title">Provider health · 5xx</span>
+        <span className="meta">last 24h · 10-min buckets</span>
+      </div>
+      <div className="panel-body" data-testid="provider-health-strip" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr auto', gap: 8, alignItems: 'center' }}>
+          <span className={reading.dotClass}></span>
+          <span style={{ fontSize: 12, color: 'var(--fg-1)' }}>{reading.text}</span>
+          <span className={reading.badgeClass}>{reading.tone}</span>
+        </div>
+        <div style={{ height: 30 }}><Sparkline values={reading.sparkline} color={P.bad} /></div>
       </div>
     </div>
   );
@@ -363,9 +387,14 @@ function OverviewTab({ paused }) {
         <ModelRoleRollupPanel />
       </div>
 
-      {/* Row 5: Host load card */}
-      <div className="col-span-12">
-        <HostLoadCard paused={paused} />
+      {/* Row 5: Host load card + provider health strip */}
+      <div className="col-span-12 grid cols-12">
+        <div className="col-span-8">
+          <HostLoadCard paused={paused} />
+        </div>
+        <div className="col-span-4">
+          <ProviderHealthStrip />
+        </div>
       </div>
     </div>
   );

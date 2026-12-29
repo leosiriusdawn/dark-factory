@@ -833,7 +833,7 @@ tasks:
 - label: ξ
   task_id: 9156
   title: 'Split III: verify_main_probe.py and verify_discriminator.py'
-  note: 'Closes fk-73b03674a8e4 and fk-3e806baf4c6e (the last private-name imports become module publics). Priority high: gate 6698 dependency at decompose. Subsumes task 6435. harness.py repointed.'
+  note: 'Closes fk-73b03674a8e4 and fk-3e806baf4c6e (the last private-name imports become module publics). Priority high: gate 6698 dependency at decompose. Subsumes task 6435. harness.py repointed. probe-module re-anchored 2026-12-20 (esc-12492-1): task 12492 removed run_main_tip_sweep with the retired main-tip sweep, so the check now greps for verify_failure_is_preexisting_on_main, the main probe''s surviving entry point.'
   capabilities:
   - name: probe-module
     binding: capability→producer (ξ)

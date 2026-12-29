@@ -25,6 +25,7 @@ import pytest
 from _codex_login_fixture import exported_codex_home, write_chatgpt_login
 from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from escalation.models import IDENTITY_HEADER
 from escalation.queue import EscalationQueue
@@ -422,7 +423,7 @@ async def _sandboxed_workflow(config, git_ops, task_assignment, mcp=None, escala
 
 async def _dispatch(workflow, role, cwd) -> None:
     """The one call into the workflow's dispatch seam, ``TaskWorkflow._invoke``."""
-    await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+    await workflow._invoke(role, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None, escalation_queue=None):

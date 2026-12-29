@@ -237,6 +237,9 @@ def _make_terminal_decision_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def _chain(self) -> None:
             await asyncio.sleep(0.05)
             # The row write comes FIRST and through the scheduler, exactly as a
@@ -306,6 +309,9 @@ def _make_chained_gating_steward(queue: EscalationQueue, task_id: str) -> type:
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def _chain(self) -> None:
             await asyncio.sleep(0.05)
             pending = queue.get_by_task(task_id, status='pending', level=0)
@@ -363,6 +369,9 @@ def _make_journalling_resolving_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def start(self) -> None:
             events.append('steward:start')
@@ -431,6 +440,9 @@ def _make_chained_l2_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def _chain(self) -> None:
             await asyncio.sleep(0.05)

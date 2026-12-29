@@ -19,13 +19,13 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, lane_scene_config, make_lane, running_lane
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.gates import PostMergePyrightResult
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,

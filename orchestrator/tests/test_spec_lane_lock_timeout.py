@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 from _cold_fallback_fixtures import ReportedStores, bound_reporter
 from _flock_waiters import a_child_flock_waits_on
+from _git import run as _run
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 from _seed_script_stubs import (
@@ -37,7 +38,7 @@ from _seed_script_stubs import (
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 from orchestrator.cold_fallback import ColdFallbackSite, ShortfallReason
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.spec_lane_seed_lock_wait import SpecLaneSeedLockWait
 from orchestrator.verify_cancel import lane_lock_path
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool

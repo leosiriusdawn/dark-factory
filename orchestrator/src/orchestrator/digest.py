@@ -52,7 +52,12 @@ if TYPE_CHECKING:
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
-from shared.chain_telemetry import ChainTelemetry
+from shared.chain_telemetry import (
+    ChainLandingSources,
+    ChainShare,
+    ChainTelemetry,
+    RedMainAttribution,
+)
 from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc
 from shared.runs_read import merge_lane as merge_lane_reads
@@ -62,6 +67,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
+from orchestrator.merge_lane import MergeRoute
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
 from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
@@ -598,20 +604,22 @@ async def chain_telemetry_in_window(
     events_db: Path,
     window_start_iso: str,
     window_end_iso: str,
-) -> ChainTelemetry:
-    """Summarise merge_verify and merge_finalized events inside the half-open window.
+) -> ChainTelemetry | None:
+    """Summarise merge_verify, merge_finalized, merge_observation and merge_attempt events inside the half-open window.
 
     The read is shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window,
-    the windowed reader the dashboard's Merge Queue tab shares: both event types
-    over one run-agnostic ``window_start <= timestamp < window_end`` window, so
-    the items-landed numerator and the deep-verify denominator cover the same
-    span across fleet redeploys. Half-open because harness passes the previous
+    the windowed reader the dashboard's Merge Queue tab shares: all four event
+    types over one run-agnostic ``window_start <= timestamp < window_end``
+    window, so every numerator and its denominator cover the same span across
+    fleet redeploys. Half-open because harness passes the previous
     window's end as the next start, so consecutive digests tile and a boundary
     row counts once.
 
-    Fail-open to ``ChainTelemetry()``: a missing DB logs at DEBUG and creates
-    no file; an unreadable store, or a row the read model names as malformed
-    (:class:`~shared.runs_read.events.MalformedEventRow`), logs one WARNING.
+    Fail-open. A missing DB is a store nothing has written yet: it reads as
+    ``ChainTelemetry()``, logs at DEBUG and creates no file. An unreadable
+    store, or a row the read model names as malformed
+    (:class:`~shared.runs_read.events.MalformedEventRow`), logs one WARNING
+    and reads as None, so a failed read never renders as a clean window.
     The read runs on a worker thread, off the event loop (INV-8).
     """
     query = merge_lane_reads.chain_telemetry_in_window(
@@ -621,7 +629,7 @@ async def chain_telemetry_in_window(
         result = await read_runs_db_async(None, query, path=events_db)
     except MalformedEventRow as exc:
         logger.warning('chain_telemetry_in_window: malformed row (fail-open): %s', exc)
-        return ChainTelemetry()
+        return None
     match result:
         case Read(value=telemetry):
             return telemetry
@@ -633,7 +641,7 @@ async def chain_telemetry_in_window(
                 'chain_telemetry_in_window: %s unreadable (fail-open): %s (%s)',
                 path, reason, error_type,
             )
-            return ChainTelemetry()
+            return None
 
 
 # ---------------------------------------------------------------------------
@@ -1126,7 +1134,8 @@ class DigestInputs:
     # Task 5311 — the '## Paused, waiting' section; defaulted and appended last.
     pause_visibility: PauseVisibility = field(default_factory=PauseVisibility)
     # Task 3188 ε — the '## Deep merge-ahead chains' section; defaulted and appended last.
-    chain_telemetry: ChainTelemetry = field(default_factory=ChainTelemetry)
+    # None = runs.db unreadable or a malformed row (task 7925).
+    chain_telemetry: ChainTelemetry | None = field(default_factory=ChainTelemetry)
     # Task 2987 δ; None = durable lane records unreadable.
     lane_record_divergence: tuple[LaneDivergence, ...] | None = ()
     # Task 8563 ε; landings on main in the window, None = runs.db or git unreadable.
@@ -1393,8 +1402,16 @@ def _lane_record_divergence_lines(
     return lines
 
 
-def _render_chain_telemetry_section(telemetry: ChainTelemetry) -> list[str]:
-    lines = ['## Deep merge-ahead chains']
+def _render_chain_telemetry_section(telemetry: ChainTelemetry | None) -> list[str]:
+    heading = '## Deep merge-ahead chains'
+    if telemetry is None:
+        return [
+            heading,
+            '_unavailable: chain telemetry could not be read (runs.db or a malformed row); '
+            'the orchestrator log names why_',
+            '',
+        ]
+    lines = [heading]
     if telemetry.chain_items_histogram:
         lines.append('| chain items | verifies | passed | pass rate |')
         lines.append('|-------------|----------|--------|-----------|')
@@ -1416,8 +1433,43 @@ def _render_chain_telemetry_section(telemetry: ChainTelemetry) -> list[str]:
         if fail_rate is not None else '- Deep-fail rate: n/a'
     )
     lines.append(f'- Excluded legacy depth>=2 events: {telemetry.excluded_legacy_depth}')
+    lines.append(_chain_share_line(telemetry.chain_share))
+    lines.append(_chain_landing_sources_line(telemetry.chain_landing_sources))
+    lines.append(_red_main_attribution_line(telemetry.red_main_attribution))
     lines.append('')
     return lines
+
+
+def _chain_share_line(share: ChainShare) -> str:
+    rate = share.rate
+    rate_str = (
+        f'{rate * 100:.1f}% ({share.chain_builds}/{share.eligible_dispatches})'
+        if rate is not None else 'n/a'
+    )
+    return (
+        f'- Chain share of eligible dispatches: {rate_str}; '
+        f'planned but fell back: {share.build_fallbacks}; '
+        f'unreadable observations: {share.unreadable}'
+    )
+
+
+def _chain_landing_sources_line(sources: ChainLandingSources) -> str:
+    by_source = ', '.join([
+        f'workflow {sources.null_source}',
+        *(f'{source} {count}' for source, count in sorted(sources.by_source.items())),
+    ])
+    return (
+        f'- MCP singles landed via a chain: {sources.by_source.get(MergeRoute.MCP, 0)} '
+        f'(chain landings by source: {by_source}; source unrecorded: {sources.unrecorded})'
+    )
+
+
+def _red_main_attribution_line(attribution: RedMainAttribution) -> str:
+    return (
+        f'- Chain-attributed red mains: {attribution.chain_attributed} of '
+        f'{attribution.red_mains} red main SHAs '
+        f'(red-main rows with no SHA: {attribution.unrecorded_sha_rows})'
+    )
 
 
 # ---------------------------------------------------------------------------

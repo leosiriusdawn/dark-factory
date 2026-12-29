@@ -36,14 +36,12 @@ from __future__ import annotations
 
 import heapq
 import itertools
-import subprocess
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from unittest.mock import AsyncMock
 
 import pytest
 from _api_outage_sim import (
@@ -51,6 +49,7 @@ from _api_outage_sim import (
     CliScript,
     OutageTaskStore,
     SimClock,
+    brief_every_role,
     build_outage_harness,
     cast_assignment,
     dispatch,
@@ -61,13 +60,14 @@ from _api_outage_sim import (
     one_step_plan,
     open_lane,
     package_default_config,
+    seed_task_branch,
     stub_lane_setup,
     stub_merge_landing,
     stub_recovery_probes,
     stub_review_passing,
     stub_verify_passing,
 )
-from _workflow_helpers import _init_repo, _make_resolving_steward
+from _workflow_helpers import _make_resolving_steward
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import RequeueCooldown
@@ -75,7 +75,6 @@ from shared.scheduler_state import RequeueCooldown
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import Harness
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import RequeueRecord, TaskAssignment
 from orchestrator.verify import VerifyResult
@@ -98,15 +97,6 @@ _SIMPLE_ID = '9302'
 _REVIEW_ID = '9303'
 _CONTROL_ID = '9304'
 _DEBUGFIX_ID = '9305'
-
-_PROMPT_BUILDERS = (
-    'build_architect_prompt',
-    'build_simple_task_prompt',
-    'build_reviewer_prompt',
-    'build_context_complete_reviewer_prompt',
-    'build_debugger_prompt',
-)
-
 
 class OutagePhase(StrEnum):
     """The Phase-2 requeue producer a cast member runs for real."""
@@ -297,32 +287,10 @@ class _WorkflowFactory:
 
     def _setup(self, wf: TaskWorkflow, lane: Path, *, implemented: bool):
         async def setup_worktree_and_artifacts(branch_name: str) -> None:
-            _seed_task_branch(lane, branch_name, implemented=implemented)
+            seed_task_branch(lane, branch_name, implemented=implemented)
             open_lane(wf, lane, self._cli)
 
         return setup_worktree_and_artifacts
-
-
-def _seed_task_branch(lane: Path, branch_name: str, *, implemented: bool) -> None:
-    """*lane* as a real checkout of *branch_name* forked from ``main``; an *implemented*
-    branch is one commit ahead."""
-    lane.parent.mkdir(parents=True)
-    _init_repo(lane)
-    _git(lane, 'checkout', '-q', '-b', branch_name)
-    if not implemented:
-        return
-    lib = lane / 'lib.py'
-    lib.write_text(lib.read_text() + '\n\ndef farewell(name: str) -> str:\n    return f"Bye, {name}"\n')
-    _git(lane, 'commit', '-q', '-am', 'Add farewell')
-
-
-def _git(checkout: Path, *args: str) -> None:
-    subprocess.run(['git', *args], cwd=checkout, check=True, capture_output=True)
-
-
-def _brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
-    for builder in _PROMPT_BUILDERS:
-        monkeypatch.setattr(harness.briefing, builder, AsyncMock(return_value=f'{builder} prompt'))
 
 
 class _Simulation:
@@ -360,7 +328,7 @@ class _Simulation:
         self.queue = EscalationQueue(tmp_path / 'escalations')
         self.harness = build_outage_harness(self.config, self.store, self.clock, self.queue, seed=SEED)
         self.scheduler = self.harness.scheduler
-        _brief_every_role(self.harness, monkeypatch)
+        brief_every_role(self.harness, monkeypatch)
         self.stewards = {
             tid: _RecordingStewardFactory(self.queue, tid) for tid in self.cast.provider_down
         }

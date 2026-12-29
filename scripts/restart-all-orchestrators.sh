@@ -39,8 +39,7 @@ set -euo pipefail
 # not a whole number from 1 to 999, or a --drain knob that is not a whole
 # number of seconds; 70 = the fleet_coordination CLI
 # failed while resolving the fleet paths (nothing was written or locked);
-# 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
-# pre-S24-gamma lease names a running sweep.
+# 75 = another orchestrator-fleet sweep holds the sweep lock.
 #
 # ONE SWEEP PER TIER: the sweep holds a kernel flock on the orchestrator-fleet
 # sweep lock (shared/src/shared/fleet_coordination.py::sweep_lock) from before
@@ -596,10 +595,7 @@ if ! flock -w "$LEASE_WAIT_SECS" 9; then
 fi
 # Unconditional, not only under --drain: a non-drain sweep, or an --only run,
 # is still a fleet restart that the other tiers must not stack on top of.
-fleet_cli "0|75" lease acquire --tier orchestrator-fleet --pid "$$"
-if [[ $_FLEET_CLI_STATUS -eq 75 ]]; then
-    exit 75
-fi
+fleet_cli 0 lease acquire --tier orchestrator-fleet --pid "$$"
 
 monotonic_secs() {
     # MONOTONIC_CLOCK_FILE's first field, truncated to whole seconds. A last

@@ -46,8 +46,10 @@ import {
   wireDatum,
 } from './wire_fixtures.mjs';
 import schedulerWire from '../../src/dashboard/static/redux/scheduler_wire.js';
+import tasksWire from '../../src/dashboard/static/redux/tasks_wire.js';
 
 const { expandSchedulerWire } = schedulerWire;
+const { expandTasksSnapshot } = tasksWire;
 
 function isRecord(x) {
   return typeof x === 'object' && x !== null;
@@ -77,9 +79,15 @@ function assertSameKeys(built, served, where) {
   assert.deepEqual(Object.keys(built).sort(), Object.keys(served).sort(), `${where}: the builder's keys are not the served ones`);
 }
 
+// The builders make the shape DF_DATA holds, which is the served snapshot once
+// tasks_wire.js has expanded it.
+function heldTasksSnapshot(scenario) {
+  return expandTasksSnapshot(payload(scenario).TASKS_SNAPSHOT);
+}
+
 test('a TASKS_SNAPSHOT entry is built with exactly the keys /tasks serves for one', () => {
   const vocab = loadClient().window.DF_TASK_VOCAB;
-  const served = payload('census_fresh').TASKS_SNAPSHOT['dark-factory'];
+  const served = heldTasksSnapshot('census_fresh')['dark-factory'];
   const built = tasksSnapshotEntry([], taskCensus({}, vocab));
 
   assertBuiltKeysServed(built, served, 'TASKS_SNAPSHOT[project]');
@@ -91,7 +99,7 @@ test('a TASKS_SNAPSHOT entry is built with exactly the keys /tasks serves for on
 });
 
 test('a TASKS_SNAPSHOT row is built only with keys /tasks serves on one', () => {
-  const served = payload('census_fresh').TASKS_SNAPSHOT['dark-factory'].rows.value;
+  const served = heldTasksSnapshot('census_fresh')['dark-factory'].rows.value;
   assert.ok(served.length > 0, 'the census_fresh body serves no task rows to check the builder against');
 
   assertBuiltKeysServed(taskRow(), served[0], 'TASKS_SNAPSHOT[project].rows.value[0]');

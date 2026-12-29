@@ -209,6 +209,8 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__stamp_legacy_cancel_reason',
     # The operator and decompose re-sync seam, never a reconciliation write.
     'mcp__fused-memory__resync_capability_manifests',
+    # The operator's cross-project refile, never a reconciliation write.
+    'mcp__fused-memory__refile_task',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD
@@ -235,6 +237,12 @@ DISALLOW_CONSOLIDATION_OP = [
 DISALLOW_DEFECT_RECORD_WRITES = [
     'mcp__fused-memory__declare_defect',
     'mcp__fused-memory__record_defect_outcome',
+]
+
+# Rider-record writers (disallowed in every stage — plans/followup-riders-prd.md
+# decision 7): the orchestrator harness is the one writer of rider records.
+DISALLOW_RIDER_WRITES = [
+    'mcp__fused-memory__apply_rider_verdicts',
 ]
 
 # Escalation READ tools (disallowed in every stage — task 3163,
@@ -340,6 +348,7 @@ STAGE1_DISALLOWED = (
     + DISALLOW_RECON_REPORT_LEDGER_WRITES
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
+    + DISALLOW_RIDER_WRITES
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
@@ -349,13 +358,14 @@ STAGE1_DISALLOWED = (
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
 # the proposal tool; built-ins, the escalation reads, operator merge-lane
-# control, operator workflow eviction, the fused-memory control-plane mutators
-# and the defect-record writers are blocked too.
+# control, operator workflow eviction, the fused-memory control-plane mutators,
+# the defect-record writers and the rider-record writers are blocked too.
 STAGE2_DISALLOWED = (
     DISALLOW_CONSOLIDATION_OP
     + DISALLOW_CONSOLIDATION_PROPOSALS
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
+    + DISALLOW_RIDER_WRITES
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
@@ -369,6 +379,7 @@ STAGE3_DISALLOWED = (
     + DISALLOW_CONSOLIDATION_PROPOSALS
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
+    + DISALLOW_RIDER_WRITES
     + DISALLOW_ESCALATION_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL

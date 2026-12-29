@@ -29,6 +29,7 @@ from _pending_tool_fixtures import _get_pending
 from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
+from shared.branch_names import QueuedBranch
 from shared.merge_state import MergeReason
 
 from escalation import server as escalation_server
@@ -55,14 +56,11 @@ from escalation.server import (
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
     from orchestrator.event_store import EventStore, EventType  # type: ignore[reportMissingImports]
-    from orchestrator.merge_lane.types import TerminalOutcomeRecord
     from orchestrator.merge_lane.worker import (
         MergeRequest,
-        QueuedBranch,
         RealMergeItem,
         SpeculativeItem,
         SpeculativeMergeWorker,
-        TerminalOutcomeRetention,
     )
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
@@ -75,12 +73,9 @@ except ImportError:
     EventStore: Any = None
     EventType: Any = None
     MergeRequest: Any = None
-    QueuedBranch: Any = None
     RealMergeItem: Any = None
     SpeculativeItem: Any = None
     SpeculativeMergeWorker: Any = None
-    TerminalOutcomeRecord: Any = None
-    TerminalOutcomeRetention: Any = None
 
 if TYPE_CHECKING:
     # Annotation-only: the EventStore stub above is a variable, which pyright
@@ -4017,8 +4012,8 @@ class TestMergeRequestDedup:
 
         The incident's misleading shape: merge_request returned a
         documented-durable `attached` whose `request_id` was the SUBMITTING
-        request's own never-enqueued id, because the disk-scan arm registers no
-        retention alias, and the `_waiters` registration sits AFTER the
+        request's own never-enqueued id, because the disk-scan arm records no
+        coalesced id, and the `_waiters` registration sits AFTER the
         `if dispatch.in_flight: return base` early-return — so no waiter either.
         Every merge_status resolution tier misses and the id resolves 'unknown';
         /unblock and unblock-low-risk submit-then-poll on it and hang.
@@ -4259,116 +4254,6 @@ class TestMergeRequestDedup:
             'Registry slot should be released after merge completes'
         )
 
-    async def test_retry_failed_only_reaches_worker(self, tmp_path: Path):
-        """merge_request(retry_failed_only=True) threads the flag onto the
-        MergeRequest the worker dequeues (PRD task D1).
-
-        The background worker captures the dequeued MergeRequest so the test
-        can assert ``req.retry_failed_only is True`` — i.e. the caller-vouched
-        bool reaches the worker's retry path (``req`` is the same object
-        ``run_post_merge_verify`` reads).
-        """
-        import asyncio
-
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-        )
-
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        mq: asyncio.Queue = asyncio.Queue()
-        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
-        registry = self._make_registry()
-
-        server = create_server(
-            esc_queue,
-            merge_queue=mq,
-            orch_config=orch_config,
-            merge_inflight_registry=registry,
-        )
-
-        captured: dict[str, Any] = {}
-
-        async def _worker():
-            req = await mq.get()
-            captured['req'] = req
-            req.result.set_result(
-                MergeOutcome('done', merge_sha='abc123', reason='test merge')
-            )
-
-        worker_task = asyncio.create_task(_worker())
-
-        result = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='RFO',
-                branch='RFO',
-                worktree=str(tmp_path / 'wt'),
-                description='',
-                wait_secs=100,
-                retry_failed_only=True,
-            ),
-            timeout=5.0,
-        )
-
-        await worker_task
-
-        assert result.get('status') == 'done', f'Expected status done, got: {result}'
-        assert 'req' in captured, 'Worker did not dequeue a MergeRequest'
-        assert captured['req'].retry_failed_only is True, (
-            'retry_failed_only=True must be threaded onto the dequeued MergeRequest'
-        )
-
-    async def test_retry_failed_only_defaults_false(self, tmp_path: Path):
-        """Omitting retry_failed_only leaves the dequeued MergeRequest's flag
-        False — the default is a strict no-op (unchanged behavior)."""
-        import asyncio
-
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-        )
-
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        mq: asyncio.Queue = asyncio.Queue()
-        orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
-        registry = self._make_registry()
-
-        server = create_server(
-            esc_queue,
-            merge_queue=mq,
-            orch_config=orch_config,
-            merge_inflight_registry=registry,
-        )
-
-        captured: dict[str, Any] = {}
-
-        async def _worker():
-            req = await mq.get()
-            captured['req'] = req
-            req.result.set_result(
-                MergeOutcome('done', merge_sha='abc123', reason='test merge')
-            )
-
-        worker_task = asyncio.create_task(_worker())
-
-        await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='RFO2',
-                branch='RFO2',
-                worktree=str(tmp_path / 'wt'),
-                description='',
-                wait_secs=100,
-            ),
-            timeout=5.0,
-        )
-
-        await worker_task
-
-        assert 'req' in captured, 'Worker did not dequeue a MergeRequest'
-        assert captured['req'].retry_failed_only is False, (
-            'retry_failed_only must default to False on the dequeued MergeRequest'
-        )
-
     async def test_inflight_with_workflow_path_registration(self, tmp_path: Path):
         """Acceptance #1: a branch registered via the workflow-path helper is
         visible to the MCP merge_request coalesce gate.
@@ -4471,7 +4356,7 @@ class TestMergeRequestDedup:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None
+            git_ops=stub_git, _merge_worker=None
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
@@ -4582,7 +4467,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         event_store = EventStore(tmp_path / 'runs.db', f'run-wf-verify-{task_id}')
         server = create_server(
@@ -4728,7 +4613,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
         event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify-already-merged')
@@ -4800,7 +4685,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
 
@@ -6248,35 +6133,6 @@ class TestMergeStatus:
         assert result.get('state') == 'no_record', f'Expected no_record, got: {result}'
         assert result.get('reason') == MergeReason.never_submitted, f'got: {result}'
         assert result.get('hint') == hint_for(MergeReason.never_submitted), f'got: {result}'
-
-    # ── the retention ring is written by merge_request, never read here ──────
-
-    async def test_retention_ring_record_is_not_read(self, tmp_path: Path) -> None:
-        """A ring record disagreeing with the event store does not answer merge_status."""
-        event_store = EventStore(tmp_path / 'runs.db', 'run-ring-unread')
-        event_store.emit(
-            EventType.merge_finalized,
-            task_id='T-ru',
-            data={'request_id': 'mr-ring-unread', 'branch': 'b-ru', 'state': 'conflict'},
-        )
-        ring = TerminalOutcomeRetention()
-        ring.record(TerminalOutcomeRecord(
-            request_id='mr-ring-unread',
-            task_id='T-ru',
-            branch='b-ru',
-            state='blocked',
-        ))
-
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        stub_harness = types.SimpleNamespace(_merge_worker=None, _terminal_retention=ring)
-        server = create_server(esc_queue, harness=stub_harness, event_store=event_store)
-
-        result = await call_merge_status(server, request_id='mr-ring-unread')
-
-        assert result.get('state') == 'conflict', (
-            f'Expected the event-store row (conflict), not the ring (blocked), got: {result}'
-        )
-        assert result.get('source') == 'event_store', f'got: {result}'
 
     # ── step-7 (2554): failure reason surfaces through the event-store tier ──
 

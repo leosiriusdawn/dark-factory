@@ -28,6 +28,7 @@ from shared.cli_invoke import (
     BUDGET_EXHAUSTED_SUBTYPE,
     AgentFailureKind,
     AllAccountsCappedException,
+    RetryClock,
     classify_agent_failure,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
@@ -37,6 +38,7 @@ from shared.config_dir import TaskConfigDir
 from shared.git_async import GitResult, run_git
 from shared.git_read_rules import git_read_rules
 from shared.roles import RoleName
+from shared.session_trigger import SessionCause, SpawnSite, TriggerKind
 from shared.transcript_archive import archive_task_transcripts
 
 from orchestrator.agents.briefing import caller_agent_id
@@ -90,6 +92,8 @@ DRY_RUN_PROPOSAL_SCHEMA: dict[str, Any] = {
 }
 
 _ROLE: str = RoleName.UNBLOCK_AUTO.value
+_INVESTIGATION_TRIGGER = SessionCause(TriggerKind.UNCLASSIFIED).at(SpawnSite.DRY_RUN_UNBLOCK)
+"""An investigation names no vocabulary record as its cause: its spawners pass none."""
 
 _RISK_LABELS: frozenset[str] = frozenset({'low', 'medium', 'human-review-required'})
 _HUMAN_REVIEW_REQUIRED: str = 'human-review-required'
@@ -124,14 +128,6 @@ _INFRA_FAILURE_KINDS: frozenset[AgentFailureKind] = frozenset({
     # verdict while the proposal text now carries the CLI's real cause.
     AgentFailureKind.CLI_INPUT_REJECTED,
 })
-
-# Outer wall-clock sanity bound for invoke_with_cap_retry's cap patience,
-# covering both its cap-retry loop and the gate's park on a pool frozen at
-# spawn. This is a fire-and-forget, best-effort block-time investigation — it
-# must NOT inherit the 14-day default, which would leave a background task
-# pending for weeks under a sustained cap storm.
-_DRY_RUN_CAP_WAIT_SANITY_SECS: float = 1800.0
-
 
 def _is_budget_exhausted(result: Any, budget_usd: float) -> bool:
     """Return True only when the agent's subtype explicitly signals budget exhaustion.
@@ -305,6 +301,8 @@ _ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_task',
     'mcp__fused-memory__get_tasks',
+    # Read-only: a misfiled task's diagnosis names the refile it would take (task 3124).
+    'mcp__fused-memory__refile_task_preview',
 ]
 
 # With no settings file read, these denies guard against allow rules from
@@ -335,6 +333,10 @@ _DISALLOWED_TOOLS: list[str] = declare_surface('investigator', visible=_ALLOWED_
     # would falsify it.
     'mcp__fused-memory__consolidate_memories',
     'mcp__fused-memory__remove_task',
+    # Creating writes (task 3124): reify 5638's declared read-only dry run filed a
+    # task through submit_task, and refile_task creates one in another project.
+    'mcp__fused-memory__submit_task',
+    'mcp__fused-memory__refile_task',
 ])
 
 _GRANTED_TOOLS_LINE: str = (
@@ -619,6 +621,7 @@ async def run_dry_run_unblock(
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
     task_priority: TaskPriorityLookup | None = None,
+    retry_clock: RetryClock | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -636,6 +639,9 @@ async def run_dry_run_unblock(
 
     *task_priority* is the scheduler's tier lookup for the allowance
     reserve's task class; without it the task's own tier is used.
+
+    *retry_clock* is the retry loop's time source, forwarded to
+    invoke_with_cap_retry; production callers pass nothing.
     """
     import time
 
@@ -788,7 +794,7 @@ async def run_dry_run_unblock(
                 project_id=project_id,
                 role=_ROLE,
                 work_class=work_class,
-                cap_wait_sanity_secs=_DRY_RUN_CAP_WAIT_SANITY_SECS,
+                clock=retry_clock,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
                 resume_on_cap_hit=False,
@@ -1151,6 +1157,11 @@ async def run_dry_run_unblock(
                     'status': entry.get('status', 'ok'),
                     'cost_basis': str(getattr(result, 'cost_basis', 'reported')),
                     'cost_delta_clamped': bool(getattr(result, 'cost_delta_clamped', False)),
+                    'input_tokens': result.input_tokens,
+                    'output_tokens': result.output_tokens,
+                    'cache_read_tokens': result.cache_read_tokens,
+                    'cache_create_tokens': result.cache_create_tokens,
+                    'trigger': _INVESTIGATION_TRIGGER.to_event_data(),
                 },
             )
         except Exception as exc:
@@ -1258,7 +1269,8 @@ def _cap_exhausted_entry(
     """Build the retryable infra_failure entry for a cap-exhausted investigation.
 
     AllAccountsCappedException means invoke_with_cap_retry spent the
-    ``_DRY_RUN_CAP_WAIT_SANITY_SECS`` bound, retrying caps or parked on a
+    shared default cap patience
+    (shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS), retrying caps or parked on a
     frozen pool — no AgentResult was ever produced, so this reuses the
     None-safe ``_failure_diagnostics(None)`` shape rather than the
     AgentResult-derived one, matching the task-2020 infra_failure entry shape.

@@ -54,7 +54,7 @@ def id_visible_in(tool_id: str, visible: Collection[str]) -> bool:
 
 FUSED_MEMORY_TOOLS: tuple[str, ...] = (
     'add_dependency', 'add_episode', 'add_memory', 'add_system_record',
-    'cancel_ticket', 'clear_task_priority_override', 'commit_planning',
+    'apply_rider_verdicts', 'cancel_ticket', 'clear_task_priority_override', 'commit_planning',
     'consolidate_memories', 'count_memories_by_metadata', 'declare_defect',
     'delete_dead_letters', 'delete_entity', 'delete_episode', 'delete_memory',
     'ensure_entity_node', 'find_tasks_by_landed_files', 'find_tasks_by_metadata',
@@ -67,7 +67,8 @@ FUSED_MEMORY_TOOLS: tuple[str, ...] = (
     'get_task', 'get_task_facts', 'get_tasks', 'get_ticket', 'get_wal_status',
     'list_tickets', 'lookup_defect_ref', 'merge_entities', 'propose_consolidation',
     'reassign_edge', 'rebuild_candidate_key_index', 'rebuild_entity_summaries',
-    'record_defect_outcome', 'redact_episode_content', 'refresh_entity_summary',
+    'record_defect_outcome', 'redact_episode_content', 'refile_task',
+    'refile_task_preview', 'refresh_entity_summary',
     'reload_config', 'remove_dependency', 'remove_task', 'rename_entity',
     'reorder_pin_queue', 'replay_dead_letters', 'replay_event_dead_letters',
     'replay_to_graphiti', 'request_park_eviction', 'resolve_ticket',
@@ -103,6 +104,10 @@ _OPERATOR_SESSION = "serves an operator's interactive session: the warm worktree
 _WORKFLOW_ONLY = (
     'recorded only by the orchestrator workflow, never by a dispatched session'
     ' (plans/defect-tests-prd.md decision 7)'
+)
+_RIDER_RECORDS = (
+    'rider records, written only by the orchestrator workflow, never by a dispatched session'
+    ' (plans/followup-riders-prd.md decision 7)'
 )
 _UNCALLED = (
     'fewer than 5 sessions of any dispatched role called it in 2026-12-01..12-15'
@@ -145,8 +150,9 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'trigger_reconciliation', 'unhalt_reconciliation',
     )),
     **_reasons(_FM, _OPERATOR_LEVER, (
-        'clear_task_priority_override', 'reorder_pin_queue', 'request_park_eviction',
-        'set_task_claimant', 'set_task_priority_override', 'stamp_legacy_cancel_reason',
+        'clear_task_priority_override', 'refile_task', 'reorder_pin_queue',
+        'request_park_eviction', 'set_task_claimant', 'set_task_priority_override',
+        'stamp_legacy_cancel_reason',
     )),
     **_reasons(_ESC, _OPERATOR_LEVER, (
         'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',
@@ -157,6 +163,7 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'claim_warm_worktree', 'get_warm_lane_status', 'release_warm_worktree',
     )),
     **_reasons(_FM, _WORKFLOW_ONLY, ('record_defect_outcome',)),
+    **_reasons(_FM, _RIDER_RECORDS, ('apply_rider_verdicts',)),
     **_reasons(_FM, _UNCALLED, (
         'cancel_ticket', 'commit_planning', 'find_tasks_by_landed_files',
         'get_cancel_children', 'get_external_statuses', 'get_status_counts',

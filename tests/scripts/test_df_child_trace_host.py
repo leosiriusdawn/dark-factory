@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
@@ -241,3 +242,26 @@ def test_the_build_command_prints_the_path_build_shim_returns(tmp_path: Path) ->
         capture_output=True, text=True, check=False,
     )
     assert (printed.returncode, printed.stdout) == (0, f'{built.path}\n'), printed.stderr
+
+
+def test_a_cpu_report_gives_the_tracers_own_cpu_and_never_reaches_the_traced_program(tmp_path: Path, shim: Path) -> None:
+    tracer = df_child_trace.resolve(shim)
+    assert isinstance(tracer, df_child_trace.Tracer), tracer
+    trace = df_child_trace.TracePaths(tmp_path / 'loop.st', tmp_path / 'loop.st.lock')
+    report = tmp_path / 'tracer.cpu'
+    loop = b'i=0; while [ $i -lt 3000 ]; do i=$((i+1)); : > /dev/null; done; env'
+    argv, added = df_child_trace.strace_command(tracer, trace, [b'/bin/sh', b'-c', loop], preload=None,
+                                                cpu_report=report)
+
+    completed = subprocess.run(argv, env={**os.environb, **added}, capture_output=True, check=False,
+                               timeout=HANG_BREAKER_SECONDS)
+    child = df_child_trace.StartedChild(('/bin/sh',), trace, PurePosixPath(tmp_path), None)
+    finished = df_child_trace.finish(child, deadline=time.monotonic() + HANG_BREAKER_SECONDS)
+
+    assert completed.returncode == 0, completed.stderr
+    assert finished.trace is ChildTrace.FINAL, finished
+    names = {line.partition(b'=')[0] for line in completed.stdout.splitlines()}
+    assert df_child_trace.CPU_ENV.encode() not in names
+    assert df_child_trace.LOCK_ENV.encode() not in names
+    cpu = df_child_trace.read_tracer_cpu(report)
+    assert cpu is not None and cpu > 0, report.read_bytes() if report.exists() else 'no report'

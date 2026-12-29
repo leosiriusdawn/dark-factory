@@ -19,6 +19,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config, passes
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
@@ -29,7 +30,7 @@ from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.verify import VerifyResult

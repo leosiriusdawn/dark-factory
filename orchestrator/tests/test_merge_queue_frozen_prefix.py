@@ -65,6 +65,7 @@ from _merge_lane_fakes import (
     make_lane,
 )
 from _merge_lane_fakes import verifies as verifies
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
@@ -72,7 +73,6 @@ from orchestrator.merge_lane.remerge_base import RemergeClaim
 from orchestrator.merge_lane.types import (
     InflightStatus,
     ParkedDispatch,
-    QueuedBranch,
     RemergeBase,
     RemergeReason,
     SpecPermit,

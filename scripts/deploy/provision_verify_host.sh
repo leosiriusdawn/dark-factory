@@ -227,6 +227,19 @@ say "$1 synced; its venv carries the orchestrator entry point"
 REMOTE
 }
 
+step_bwrap() {
+    remote "$SETUP_BWRAP_PATH" "${BWRAP_PROBE[@]}" <<'REMOTE'
+setup="$1"; shift
+apt_install bubblewrap
+if ! "$@" 2>/dev/null; then
+    [ -x "$setup" ] || fail "$setup is absent; the checkouts step pushes it"
+    sudo_n "$setup"
+    "$@" || fail "$* still fails for $(id -un) after $setup"
+fi
+say "$* exits 0 for $(id -un)"
+REMOTE
+}
+
 step_wrapper() {
     remote "$WRAPPER_PATH" "$(base64 -w0 <"$WORK/wrapper.sh")" <<'REMOTE'
 target="$1"

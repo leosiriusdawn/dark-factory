@@ -32,6 +32,7 @@ from orchestrator.config import (
 )
 from orchestrator.git_ops import GitOps
 from orchestrator.implementer_brief_variant import execute_iteration_cap
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.task_verify_dispatch import TaskVerifyPort
 from orchestrator.verify import VerifyResult
@@ -1013,7 +1014,7 @@ async def collect_metrics(
     # Plan completion
     plan = workflow.artifacts.read_plan() if workflow.artifacts else {}
     steps = plan.get('steps', [])
-    done_count = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == 'done')
+    done_count = sum(1 for s in steps if isinstance(s, dict) and s.get('status') == StepStatus.DONE)
     total_steps = len(steps) if steps else 1
     plan_completion = done_count / total_steps
 
@@ -1533,7 +1534,7 @@ def _resume_plan_from_worktree(worktree: Path, task: dict) -> dict | None:
     if existing_plan_path.exists():
         initial_plan = json.loads(existing_plan_path.read_text())
         steps = initial_plan.get('steps', [])
-        done = sum(1 for s in steps if s.get('status') == 'done')
+        done = sum(1 for s in steps if s.get('status') == StepStatus.DONE)
         logger.info(f'Using existing plan from worktree ({done}/{len(steps)} steps done)')
         return initial_plan
     logger.info('No existing plan in worktree — using task JSON plan')

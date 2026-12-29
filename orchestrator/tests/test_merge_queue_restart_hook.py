@@ -23,6 +23,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import (
@@ -35,15 +36,15 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, make_placeholder_future, wait_responsive
 from _poll_responsive import poll_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
 from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tip_relation import select_recovery_winner
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,
     MergeOutcome,

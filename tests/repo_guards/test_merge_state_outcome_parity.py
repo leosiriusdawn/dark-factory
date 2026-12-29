@@ -20,6 +20,25 @@ _MERGE_TYPES_SOURCE = (
 )
 
 
+def _module_alias_value(tree: ast.Module, name: str) -> ast.expr | None:
+    """The value a module-level ``name: TypeAlias = ...`` (or ``name = ...``) assigns, if any."""
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == name
+        ):
+            return stmt.value
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and stmt.targets[0].id == name
+        ):
+            return stmt.value
+    return None
+
+
 def _merge_outcome_status_literal() -> frozenset[str] | None:
     """``MergeOutcome.status``'s ``Literal`` members, read from orchestrator SOURCE.
 
@@ -40,7 +59,9 @@ def _merge_outcome_status_literal() -> frozenset[str] | None:
 
     Read by ``ast`` rather than imported: ``orchestrator`` is not importable from
     the shared test environment, and reading the file needs no interpreter.  Returns ``None`` — for the caller to skip on — only when the
-    file is ABSENT (``shared/`` vendored without its siblings).  Every other
+    file is ABSENT (``shared/`` vendored without its siblings).  An annotation
+    naming a module-level alias (``MergeOutcomeStatus``) is read through to
+    the ``Literal`` that alias assigns.  Every other
     shape failure raises: a renamed class, a retyped annotation or a
     computed ``Literal`` must send a reader here, not pass quietly.
     """
@@ -66,6 +87,8 @@ def _merge_outcome_status_literal() -> frozenset[str] | None:
         'shared.merge_state.SUBMIT_TERMINAL pinned to nothing — re-point this '
         'reader at the new home.'
     )
+    if isinstance(annotation, ast.Name):
+        annotation = _module_alias_value(tree, annotation.id) or annotation
 
     is_literal = isinstance(annotation, ast.Subscript) and (
         (isinstance(annotation.value, ast.Name) and annotation.value.id == 'Literal')

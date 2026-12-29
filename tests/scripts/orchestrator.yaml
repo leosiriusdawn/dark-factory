@@ -71,7 +71,7 @@ test_command: "uv run --project shared pytest tests/scripts/ --tb=short -q --tim
 # '*.py') and asserts an empty finding set. That test lives in tests/scripts/,
 # so this DIRECTORY target is what carries skills/**/*.py lint into
 # verify.run_full_verification's asyncio.gather over module_configs.values() —
-# i.e. onto every review checkpoint, run_main_tip_sweep and merge full-verify.
+# i.e. onto every review checkpoint and merge full-verify.
 # The repo-root lint_command's ruff head DECLARES `skills` as a target but
 # cannot deliver that: its verbatim form is reached only via
 # verify.run_verification with module_config is None (see the root config's

@@ -744,7 +744,8 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     whole, and its sidecar on main when `on_main` is `declares` (plus the `.md` twin if that quotes
     the old form), as a docs-only change landed through `/merge-queue`. Verify yourself before the resume: the new check passes at
     `main`, the owner's other checks still pass, and the new form still states what the check meant.
-    A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
+    Close the matching `delivered_check_flipped` record for that owner and check too, if one is
+    pending, or it will suppress the report of a later flip. A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
     solar_challenge esc-224-3 and its six twins: "Always fix this sort of check breakage").
 14. Curating a memory-only follow-up yourself when it was routed to the TDD pipeline (its architect
     reports it unactionable for want of `update_memory` or `consolidate_memories`), then marking it
@@ -1325,21 +1326,34 @@ switches on and off. Three behavioural shifts:
        pins (`escalation/src/escalation/pins.py::classify_pins`; intended, Leo 2026-10-09). The sweep
        re-pends a parked task within a tick, as with esc-5708-3, reify esc-7881-5 and
        esc-4681-3 (16 s). Leave the escalation pending and **defer** the task:
-       1. `set_task_status(id, status='deferred', deferral={'kind': 'until_condition',
-          'condition': 'Leo rules <esc-id>', 'reason': '<one line>'})`, and confirm the response
-          echoes `deferral`. No echo means the fused-memory server predates the deferral gate
-          and the hold is unrecorded: fall back to `update_task(id, metadata={'x_deferral':
-          {'escalation_id': '<esc-id>', 'until_condition': 'Leo rules <esc-id>', 'reason':
-          '<one line>'}}, metadata_mode='merge')`, which the deferral migration maps, and
+       1. `set_task_status(id, status='deferred', deferral={'kind': 'until_escalation',
+          'escalation_id': '<esc-id>', 'reason': '<one line>'})`, and confirm the response
+          echoes `deferral`. The server refuses with `deferral_invalid` when the hold cannot be
+          recorded; read its `reason_code`:
+          - `escalation_not_pending`: the escalation was ruled meanwhile. Carry out the ruling
+            instead of holding.
+          - `escalation_not_found`: the escalation is not in this task's own project queue (a
+            reconciliation-queue record, or one filed against another project). Hold with
+            `deferral={'kind': 'until_condition', 'condition': 'Leo rules <esc-id>', 'reason':
+            '<one line>'}` instead.
+          - `unknown_kind`: the fused-memory server predates task 6579. Hold with
+            `deferral={'kind': 'until_condition', 'condition': 'Leo rules <esc-id>', 'reason':
+            '<one line>'}` and re-stamp with `until_escalation` after fused-memory restarts.
+
+          No echo at all means the server predates the deferral gate and the hold is
+          unrecorded: fall back to `update_task(id, metadata={'x_deferral': {'escalation_id':
+          '<esc-id>', 'until_condition': 'Leo rules <esc-id>', 'reason': '<one line>'}},
+          metadata_mode='merge')`, which the deferral migration maps to `until_escalation`, and
           re-stamp with the call above after fused-memory restarts;
        2. confirm with `get_task` about 30 s later that the task is `deferred` with its record.
 
        A deferral keeps a not-yet-running task out of dispatch. It does not stop a live run, and
        an info filer was told to keep driving, so leave an `in-progress` task alone (leave
-       pending + digest). When the ruling lands, carry it out, then re-pend the task with
+       pending + digest). The hold is never released automatically: once the escalation leaves
+       `pending`, the census and the dashboard list it as closable (or orphaned if the
+       escalation is missing). When the ruling lands, carry it out, then re-pend the task with
        `set_task_status(id, status='pending')` unless the ruling says otherwise; that removes the
-       record. Task 6579 makes this hold the typed `until_escalation` kind. Recipe:
-       `docs/task-authoring.md` §9 "Deferring a task". And
+       record. Recipe: `docs/task-authoring.md` §9 "Deferring a task". And
    - File a DecisionRecord via `write-decision` (see "Filing Parked Decisions to the Cockpit
      Registry" below) — IN ADDITION to the follow-up task, so the parked decision surfaces in the
      cockpit decision queue.
@@ -1617,7 +1631,7 @@ just its conclusion (see "Reading a triage-ack annotation" above). A conclusion-
 returning human, or the next rotation, to re-derive the disposition from scratch instead of
 re-checking a named, machine-checkable predicate.
 
-## Merge-failure disposition vocabulary (skew ⇒ port, don't debug)
+## Merge-failure disposition vocabulary (integration_skew: two evidence tiers)
 
 Merge-gate verify failures now carry a **disposition** — a classification of whose
 fault the failure is, orthogonal to the failure's `category` (`plans/merge-skew-attribution-prd.md`,
@@ -1626,29 +1640,43 @@ task β, `orchestrator/src/orchestrator/merge_lane/disposition.py`). It is a **c
 | Disposition | Meaning |
 |---|---|
 | `main_red` | The failure already reproduces on main tip (preexisting-main-break probe fired) — reported through the existing "fix main:" dedup path, not new. |
-| `integration_skew` | The branch's own pre-merge verify was green, but a commit landed on main since the branch's merge-base that touches the files the failing test(s) depend on. The branch is *semantically stale* against that landing — nothing is wrong with the branch's own diff. |
+| `integration_skew` | The branch's own pre-merge verify was green, but a commit landed on main since the branch's merge-base touches a file the failure names. The attribution is by **file overlap**, not causal proof: the landing may have broken the branch, or the overlap may be coincidental. Its evidence tier says how much to trust it. |
 | `branch_bug` | No landed commit is implicated — the failure is the branch's own bug. |
 | `indeterminate` | The classifier couldn't reach a verdict (evidence inconclusive, or an internal error — fail-open). Treat exactly like today's undifferentiated failure. |
 
 **Where it surfaces:** `integration_skew` **does** get its own escalation
 category: the workflow layer files the block with `category='integration_skew'`
-and `suggested_action='port_landed_change'` (workflow.py, INTEGRATION_SKEW
-disposition branch). The task's block reason also carries an appended suffix of
-the form `integration_skew: port landed commit(s) <sha[, sha...]>
-touching <files> — do not hunt your own diff`, and the same disposition +
-implicated commits + overlap files are available verbatim in `merge_status`'s
-`failure_diagnostic` field. Look for that category/suffix/field before you (or a
-spawned `/unblock` session) start reading the branch's own diff for a bug that
-isn't there.
+(workflow.py, INTEGRATION_SKEW disposition branch). Every surface carries the
+evidence tier. The exact wording and the action mapping live in
+`orchestrator/src/orchestrator/merge_lane/skew_directive.py::render_skew_surfaces`
+and `::skew_suggested_action`; the four weak-evidence conditions live in
+`orchestrator/src/orchestrator/merge_lane/disposition.py::SkewEvidence`.
+
+- **Block reason suffix.** A strong bundle's suffix opens `integration_skew:`; a
+  weak one's opens `integration_skew (weak evidence: <reasons>):`, naming each
+  condition that holds.
+- **`merge_status.failure_diagnostic`.** The disposition, implicated commits,
+  overlap files and failing tests, plus `evidence_strength` (`strong`/`weak`) and
+  `weak_evidence_reasons` (comma-joined; empty when strong).
+- **Escalation `suggested_action`.** `port_landed_change` for strong evidence,
+  `verify_skew_causality` for weak.
+- **runs.db `merge_attempt` row.** `weak_evidence_reasons` as a sorted list; an
+  empty list means the bundle met every strong-tier condition.
 
 **Triage rule — the load-bearing part:**
 
-- **`integration_skew` ⇒ PORT the named landed commit(s) into the branch.** The fix
-  is an agent edit that brings the branch's content in line with what already
-  landed on main — cherry-pick, reapply, or hand-port the relevant hunks of the
-  named sha(s) into the files the diagnostic lists. Do **not** debug the branch's
-  own diff; the branch's logic was fine when it was cut, and re-running verify or
-  hunting for a regression in the branch's own change is wasted effort.
+- **Strong `integration_skew` ⇒ porting the cited commit(s) is the likely fix, but
+  confirm a causal path first.** Trace how the landing reaches the failing check
+  before cherry-picking, reapplying or hand-porting its hunks into the files the
+  diagnostic lists.
+- **Weak `integration_skew` ⇒ check the branch's own diff first.** Look for a new
+  standalone test the branch added against a baseline manifest, the branch's own
+  key in a shared registry or census file, or another file the branch added that
+  the failing check flags. Port the cited commit(s) only if a causal path from
+  them to the failing check exists.
+- **Neither tier forbids examining the branch's own diff** (Leo's ruling,
+  2026-07-29): in reify 5566 the investigator disbelieved the cited landings but
+  still kept the old directive's "don't look at your own diff" frame.
 - **Skew is NOT a flake, and must not be auto-filed into flake stats.** It reads
   superficially like a transient failure (retry-after-rebase would make it pass),
   but it has a deterministic, name-able cause. Any flake-tracking/auto-file path
@@ -2151,9 +2179,9 @@ If the low-risk auto-unblock gate applies — see [Low-risk auto-unblock gate (B
 Merge conflicts, verification failures, build breaks. The task agent is stopped and waiting.
 
 Before investigating, check the block reason / `merge_status.failure_diagnostic` for a
-`disposition` — see [Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-skew--port-dont-debug)
-above. If it reads `integration_skew`, the fix is porting the named landed commit(s), not
-debugging the branch's own diff, and it must not be counted as a flake.
+`disposition` — see [Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-integration_skew-two-evidence-tiers)
+above. If it reads `integration_skew`, follow its evidence tier (strong: port after confirming
+a causal path; weak: check the branch's own diff first), and never count it as a flake.
 
 **Spawn an interactive `/unblock` session** so the human can investigate and resolve it: invoke `/spawn` with `prompt="/unblock <task_id> (esc <escalation_id>, task_failure, <severity>: <summary>)"`, `terminal_title="unblock:<project>#<task_id> <short-slug>"` (e.g. `unblock:df#2085 routing-mechanism`; abbreviate the project token per the emergent convention), `cwd=<project_root>`, `skip_permissions=true`. Leave the escalation pending — the `/unblock` skill resolves it when the human finishes. Track the spawned session so you can report its status if asked. The trailing `(esc ...)` context is additive only (see the additive-context convention note above).
 
@@ -2173,9 +2201,9 @@ Three flavours:
 
 As with `task_failure`, check for a `disposition` in the block reason / `failure_diagnostic`
 before assuming this is a raw conflict to resolve mechanically — see
-[Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-skew--port-dont-debug)
-above. `integration_skew` still needs a port of the named landed commit(s), not just conflict
-resolution, and is never a flake.
+[Merge-failure disposition vocabulary](#merge-failure-disposition-vocabulary-integration_skew-two-evidence-tiers)
+above. A strong `integration_skew` may still need a port of the cited commit(s) beyond conflict
+resolution, a weak one needs the branch's own diff checked first, and neither is a flake.
 
 **Never auto-resolve** — `manual_intervention` is authoritative. The human has to inspect `project_root`:
 - For `wip_conflict`: recovery branch named in the detail preserves the user's WIP; they may need to cherry-pick or reapply before resolving.
@@ -2218,6 +2246,14 @@ of its own, so read every member with `get_escalation`, and run the late mode fo
 EACH member that carries `cancel_children` before you close the L2. Its cascade closes every
 member, so a parent whose late run was skipped keeps its children undecided. Close the L2, not
 a member: closing a member alone leaves the L2 pending.
+
+**A misfiled task is not a scope widening either.** When the task's work belongs to another
+project (a `CROSS_REPO_MISFILE:` admission-gate block, or an L2 the auto rotation promoted with
+root_cause `misfiled-task:<id>` and a `refile_task_preview` attached), no `granted_files`
+resume can deliver it. Run `/refile` through the Skill tool instead. It previews, asks you to
+confirm the destination, moves the task, and lists the source's open escalations with the
+`close` arguments that close them on the source project's server. This record is among them,
+so close the L2 the way `/refile` step 4 says, then re-run until the refile reads `complete`.
 
 Otherwise the agent discovered it needs to touch files beyond its assigned scope.
 
@@ -2300,6 +2336,36 @@ With the premise intact there are two cases, with opposite responses (`docs/task
 Once the check passes on main, resolve with `action='resume'` to re-pend the dependent. Other
 dependents of the same owner may hold their own records for the same check: one fix on the owner
 serves them all, so close each against the ruling.
+
+### `delivered_check_flipped` (blocking, L1)
+
+Filed by the merge-landed hook (`agent_role='orchestrator-check-flip'`) when a landing turned a
+terminal task's grep or path delivered check from DELIVERED at the landing's base to FAILED at its
+head while that task still has open dependents. The record's task is the OWNER, the task declaring
+the check. It is filed in the background once the landing lands, usually before the scheduler has
+counted `delivered_checks.grace_cycles` failing ticks for any dependent, but the two race: by the
+time you read it, `dependency_capability` records for the same owner and check may already exist.
+`delivered_check_owner` names the check and the owner's sidecar; `detail` names the merging task, the landing's `base..head`, the
+check's subject and the open dependents.
+
+The record says only that this landing flipped the check. It does not say the check is stale. Tell
+apart the same two cases the `dependency_capability` handler describes:
+
+1. **The capability is still on main in another form** (a moved file, a renamed idiom): the check
+   no longer matches it. The remedy is a repair of the owner's sites, the way self-execute item 13
+   describes.
+2. **The merging task removed the capability.** The dependents' premise went with it, and the
+   question is about the merging task's change.
+
+Put both cases to Leo as one decision item naming the owner, the check, the merging task and the
+open dependents. Before you do, look for pending `dependency_capability` records for the same owner
+and check, and fold them into that one item rather than raising them apart. This section grants no
+self-execute authority: item 13 applies only once a `dependency_capability` record exists for that
+check.
+
+Close this record once the check passes on main again, or once Leo rules on case 2. The moot sweep
+never closes it, and while it stays pending it suppresses the report of any later flip of the same
+owner and check.
 
 ### `review_due` (born-at-L2, human gate)
 
@@ -2708,6 +2774,17 @@ The orchestrator no longer files a per-recovery info escalation; recovery is rec
 1. Tell the human with the record's details
 2. Leave the escalation pending
 3. Append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while this item is pending
+
+### `deferral_holder_lost` (info, L2)
+
+`orchestrator-deferral-sweep` files one of these, in-process at level 2 with severity `info`, on a `deferral-holder:<host>:<boot_id[:8]>:<pid>:<start_ticks>` sentinel `task_id` the first time it sees the process holding `held_by_session` deferrals dead. The detail names the holder's pid and session, each held task with its worktree and branch, and when the tasks go back to `pending`. The record is informational: nothing waits on it, and the release happens on its own once the hold's grace runs out.
+
+**Handling:**
+1. Tell the human, with the held tasks and the release time.
+2. Close it with `resolve_issue`, action `close_only`, `resolution_class` `status-info` and `ruled_by_human` False, once the human has read it, or after the human has resumed the session and re-stamped the hold within its grace.
+3. Never re-pend, re-defer or otherwise touch the named tasks from this record.
+
+`deferral_flip_stuck` (urgent, born at L2) means the sweep failed to release one task on several passes in a row and has stopped retrying it until that task's deferral record changes. Report it to the human with the record's detail, and leave it pending.
 
 ### `cold_build_fallback` (blocking, L1/L2)
 

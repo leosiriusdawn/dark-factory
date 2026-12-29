@@ -51,7 +51,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -83,6 +83,7 @@ from orchestrator.flake_ledger import (
     DueSummary,
     FlakeCallSite,
     FlakeLedgerTaskClient,
+    deferred_owner_is_held,
     delete_due_item,
     due_item_context,
     fix_contained,
@@ -231,6 +232,42 @@ class _WatchedTaskClient:
             raise
         except Exception:
             self.failed = True
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        try:
+            rows, error = await asyncio.wait_for(
+                self._inner.find_tasks_by_metadata(key, value, statuses, include_value=include_value),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return [], exc
+        if error is not None:
+            self.failed = True
+        return rows, error
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        try:
+            error = await asyncio.wait_for(
+                self._inner.merge_task_metadata(task_id, metadata, additive=additive),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return exc
+        if error is not None:
+            self.failed = True
+        return error
 
 
 class _HeadCheck:
@@ -610,10 +647,23 @@ async def _delete(db_path: Path, item: DueRow) -> DueFailure | None:
 
 
 _FAILURE_BY_LIVENESS: Final = {
-    OwnerLiveness.DEFERRED: DueFailure.OWNER_DEFERRED,
     OwnerLiveness.DONE: DueFailure.OWNER_DONE,
     OwnerLiveness.CLOSED: DueFailure.OWNER_CLOSED,
 }
+
+
+async def _settle_deferred_owner(
+    db_path: Path, item: DueRow, client: _WatchedTaskClient, owner: str,
+) -> DueFailure | None:
+    """A ``deferred`` *owner* settles *item* when its deferral holds it, the ledger's own
+    held verdict (D-13).  A half-filed owner stays due, and so does one that cannot be
+    read: the next attempt reads it again."""
+    task, error = await client.get_task(owner)
+    if error is not None or client.failed:
+        return DueFailure.TASK_CLIENT_FAILED
+    if task is None or not deferred_owner_is_held(task):
+        return DueFailure.OWNER_DEFERRED
+    return await _delete(db_path, item)
 
 
 async def _settle(
@@ -677,7 +727,10 @@ async def _settle(
     statuses, error = await client.get_statuses([owner])
     if error is not None or client.failed:
         return DueFailure.TASK_CLIENT_FAILED
-    failure = _FAILURE_BY_LIVENESS.get(owner_liveness(statuses.get(owner)))
+    liveness = owner_liveness(statuses.get(owner))
+    if liveness is OwnerLiveness.DEFERRED:
+        return await _settle_deferred_owner(db_path, item, client, owner)
+    failure = _FAILURE_BY_LIVENESS.get(liveness)
     return failure if failure is not None else await _delete(db_path, item)
 
 

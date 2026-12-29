@@ -29,7 +29,8 @@ from typing import Any, Protocol
 from shared.merge_evidence import VerdictFacts
 
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
+from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
@@ -53,7 +54,7 @@ from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, writ
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
-    build_warm_shadow_results,
+    parse_per_test_results,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -72,7 +73,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
-from orchestrator.merge_pool_facts import with_chain_members
+from orchestrator.merge_pool_facts import with_chain_as_built
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, ScheduleTree
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
@@ -106,7 +107,7 @@ async def resolve_dispatch_time_merge_base(
     if not branch_tip:
         return None
     try:
-        rc, out, err = await _run(
+        rc, out, err = await run_in_worktree_triple(
             ['git', 'merge-base', main_sha, branch_tip], cwd=repo_root,
         )
         if rc != 0:
@@ -288,12 +289,11 @@ class InflightVerifyRun:
         self._lease = call.lease
         self._chain = call.chain
         self._slot = call.entry_slot
-        self._dispatch_facts = with_chain_members(call.dispatch_facts, self._req, call.chain)
+        self._dispatch_facts = with_chain_as_built(call.dispatch_facts, self._req, call.chain)
         self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
         self._final_result: VerifyResult | None = None
         self._verdicts = VerdictCapture(self._req.request_id)
-        self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
         self._verify_wt = (
             call.verify_wt if call.verify_wt is not None
@@ -399,7 +399,7 @@ class InflightVerifyRun:
                 self._item, planned.plan,
             )
             planned.publish(self._chain)
-        self._dispatch_facts = with_chain_members(self._call.dispatch_facts, self._req, self._chain)
+        self._dispatch_facts = with_chain_as_built(self._call.dispatch_facts, self._req, self._chain)
         self._apply_target(self._resolve_target())
 
     async def _swap_to_warm_lane(self) -> None:
@@ -462,7 +462,6 @@ class InflightVerifyRun:
             merge_sha=self._merge_commit,
             on_result=functools.partial(self._capture_result, warm=warm),
             verdict_sink=self._verdicts,
-            shadow_baseline_sink=self._attempt0_shadow if warm else None,
             keep_worktrees=lane.worktrees.owned(),
             runner=None if self._lease.is_local else self._lease.runner,
             depth=call.depth,
@@ -1108,14 +1107,12 @@ class InflightVerifyRun:
         return InflightVerifyResult(outcome=out, merge_wt=self._merge_wt, spec_warm=self._spec_warm)
 
     def _warm_shadow_results(self) -> dict[str, str]:
-        """The warm shadow baseline: the attempt-0 verdicts of a corroborated
-        narrowed retry unioned with the possibly partial warm output, so a
-        partial map never reads as a phantom only_cold divergence. An empty
+        """The warm shadow baseline, parsed from the warm output; an empty
         parse stays empty, so the unparseable alarm stays reachable."""
         if not self._warm_capture:
             return {}
         test_output = self._warm_capture[0].test_output or ''
-        warm_results = build_warm_shadow_results(test_output, self._attempt0_shadow)
+        warm_results = parse_per_test_results(test_output)
         if not warm_results and self._req.config.git.warm_verify_shadow_compare:
             _alarm_warm_shadow_unparseable(
                 self._lane.escalation_queue(), self._merge_commit, test_output,

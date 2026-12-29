@@ -50,8 +50,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _code_default_hatch import require_code_default_config
+from _git import run as _run
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
@@ -76,7 +78,7 @@ from orchestrator.config import (
     TranscriptArchiveConfig,
 )
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
@@ -700,7 +702,7 @@ async def _make_resumed_workflow(
 
 async def _invoke(workflow: TaskWorkflow, role, cwd: Path) -> AgentResult:
     """The one place this file drives the private ``TaskWorkflow._invoke``."""
-    return await workflow._invoke(role, fixed_prompt('p'), cwd)
+    return await workflow._invoke(role, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 async def _drive_resumed_invoke(
@@ -2284,10 +2286,10 @@ async def test_b11_v1_sidecar_adopts_via_plan_and_rewrites_v2(
     # Resumed against the PRIOR id (not a fresh uuid).
     assert cap.kwargs['resume_session_id'] == session_id
     assert f'resuming prior session {session_id}' in caplog.text
-    # The next sidecar write self-upgrades v1 → v2, preserving the session id.
+    # The next sidecar write self-upgrades v1 to the current version, preserving the session id.
     rewritten = cap.sidecar_midflight
     assert rewritten is not None
-    assert rewritten.schema_version == 2
+    assert rewritten.schema_version == 3
     assert rewritten.task_id == str(task_id)
     assert rewritten.session_id == session_id
 
@@ -2559,7 +2561,8 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         Each drive builds its OWN tmp repo and mints its OWN fresh session
         id, so a handful of values differ by construction: the two paths, the
         project id the config derives from the repo's basename, the
-        config-dir handle, the session-start callback and the reserve's
+        config-dir handle, the pytest record dir (its last component minted
+        fresh for each invocation), the session-start callback and the reserve's
         work-class function (objects with no value equality) and everything
         derived from the session id, the spawn parent slug included.
         Neutralised rather than dropped, so every key stays in the comparison
@@ -2570,6 +2573,7 @@ async def test_epsilon_no_sink_leaves_the_dispatch_byte_identical(
         out = dict(cap.kwargs)
         out['cwd'] = Path(out['cwd']).relative_to(repo)
         out['config_dir'] = Path(out['config_dir'].path).relative_to(repo)
+        out['pytest_record_dir'] = Path(out['pytest_record_dir']).parent.relative_to(repo)
         out['mcp_config'] = json.loads(
             json.dumps(out['mcp_config']).replace(str(repo), '<repo>')
         )

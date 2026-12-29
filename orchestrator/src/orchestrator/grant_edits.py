@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from orchestrator.artifacts import Plan, TaskArtifacts
+from orchestrator.plan_step_vocabulary import StepStatus
 
 if TYPE_CHECKING:
     from escalation.models import Escalation
@@ -130,7 +131,7 @@ def grant_closure(plan: Mapping[str, Any], *, step_id: str, confirmed_by_step: s
             f'Step {step_id!r} is not a grant step (a {GRANT_STEP_ID_PREFIX}<escalation id> step carrying '
             'its escalation_id); only a grant step closes without an edit.'
         )
-    if grant.get('status') != 'pending':
+    if grant.get('status') != StepStatus.PENDING:
         raise GrantClosureRefused(f'Grant step {step_id!r} is {grant.get("status")!r}; only a pending one closes.')
     confirming = _plan_item(plan, confirmed_by_step)
     if confirming is None:
@@ -139,7 +140,7 @@ def grant_closure(plan: Mapping[str, Any], *, step_id: str, confirmed_by_step: s
         raise GrantClosureRefused(
             f'Step {confirmed_by_step!r} is a grant step; a grant step cannot confirm another grant step.'
         )
-    if confirming.get('status') != 'done':
+    if confirming.get('status') != StepStatus.DONE:
         raise GrantClosureRefused(
             f'Confirming step {confirmed_by_step!r} is {confirming.get("status")!r}; it must be done.'
         )

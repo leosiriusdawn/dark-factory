@@ -107,6 +107,15 @@ interceptor gets no stamp: such a caller must apply
 A stamp naming another project also means the filing gets no follow-up
 parent edge (§3.5).
 
+**Refiling a misfiled task** is not a cross-project filing. fused-memory's
+`refile_task` (run through `/refile`) moves an existing task: it copies the
+text into the destination, re-points the dependents and cancels the source.
+The destination gets no provenance sentence and no `filed_from_project`. The
+two tasks are linked by `metadata.cross_repo_refile_of` on the destination and
+`metadata.refiled_as` on the source, each a `"<pid>:<id>"` ref
+(`shared/src/shared/task_refile.py`), and the source is cancelled with the
+`refiled` cancel kind (§9 "Retiring a task").
+
 ### `test_strategy` is closed — use `details`
 
 Decided, not deferred. The `tasks.test_strategy` column is Taskmaster
@@ -638,11 +647,15 @@ per-kind fields are mutually exclusive and cross-validated):
   # `<project_root>/<script> <args>`, bounded by timeout_secs
   script: str,                     # required iff kind="script"
   args: [str],                     # optional, kind="script" only
-  timeout_secs: int,                # required (>0) iff kind="script"
+  timeout_secs: int,                # required (>0) iff kind="script"; warned above the sweep's `check_timeout_secs`
 
   # any kind — the dated claim a world-claim check rests on; never part of
   # the verdict (see "Dated premises on world-claim checks" below)
   premise: {stated: str, as_of: "YYYY-MM-DD"},  # optional, any kind
+
+  # any kind — what the check asserts: a deliverable or a precondition
+  # (see "Producer and substrate checks" below)
+  role: "producer" | "substrate",  # optional, any kind; default producer
 }
 ```
 
@@ -653,6 +666,26 @@ listed entry must exist for `expect: "present"`, every one must be gone for
 `expect: "absent"`. `script` is the escape hatch for capabilities that can't
 be expressed as either, at the cost of running against the working checkout
 rather than a materialized `main` tree.
+
+**Producer and substrate checks**
+
+A check's `role` says what it asserts:
+
+- A **producer** check (the default) asserts something this task delivers.
+  It must fail at the authoring tree and pass once the producer lands. That
+  is the one rule the 2x2 below enforces.
+- A **substrate** check asserts a precondition the task relies on, never a
+  deliverable, so it is green by design. Its sidecar capability's verdict
+  must be `PASS`, and the schema enforces that
+  (`shared/src/shared/capability_manifest.py::ManifestCapability`). Declare
+  it `role: substrate`. The gate then requires it to be green at authoring
+  and rejects it as `substrate_not_green` when it is not. The stamper and the
+  manifest re-sync refuse to copy it, as they do every reject.
+
+At runtime both roles gate alike. A substrate check that fails at runtime
+held at authoring, so its failure is the precondition regressing; its
+escalation carries no `AUTHORING DIAGNOSIS`. The specimen is the reify
+clerk-seat refusal.
 
 **Non-vacuity: a delivered_check must FAIL when you write it**
 
@@ -665,7 +698,8 @@ decidable at authoring time with nothing but the manifest and git. The lint
 reads `main` — the ref the runtime gate reads
 (`shared/src/shared/delivered_check_polarity.py::GATE_REF`) — never the
 checkout's `HEAD`, which may sit on another branch; where `main` does not
-resolve, every check is reported `unevaluable` rather than judged:
+resolve, every check is reported `unevaluable` rather than judged. For
+producer checks:
 
 | | `expect: present` | `expect: absent` |
 |---|---|---|
@@ -675,7 +709,8 @@ resolve, every check is reported `unevaluable` rather than judged:
 The table covers every kind that carries an `expect`. For `kind: "grep"`,
 "matches" means the pattern matches; for `kind: "path"` it means every listed
 path already exists — the gate's own conjunctive reading. `script` has no
-`expect`, so it has no cell and is not linted.
+`expect`, so it has no cell and is not linted for polarity; it is checked only
+against the sweep bound (`timeout_above_sweep_bound`).
 
 A check in a rejected cell is already green the day it is written: landing the
 producer cannot change its verdict, so the dependent is dispatched as if
@@ -683,7 +718,7 @@ unguarded. The opposite failure is worse — a check that can *never* go green
 blocks its dependent forever, and at runtime that is indistinguishable from a
 genuinely undelivered capability.
 
-**Reject codes** (all eight block; the `_self_referential` and `_comment_only`
+**Reject codes** (all nine block; the `_self_referential` and `_comment_only`
 entries are diagnostic refinements of `vacuous_present` for grep, not separate
 gates):
 
@@ -696,14 +731,18 @@ gates):
 | `filename_shaped` | `kind: grep`, `expect: present` pattern has zero content matches and either names a tracked **filename**, or is exactly the basename or stem of a file the task declares in `metadata.files` inside the check's `paths` (the file need not exist yet); a `paths` naming nothing but that declared file is the `filename_self_scoped` warn instead | task **3536**'s `test_workflow_merge_gating_strand` — authored before 3536 created that module, and a test module does not mention its own name, so `git grep` (which reads *contents*) could never see it. The rejection names the `kind: "path"` descriptor that says what was meant (see *Choosing a descriptor*) |
 | `shim_path` | a `kind: grep`, `expect: present` check whose `paths` names a `.py` file that rebinds `sys.modules[__name__]`: an alias shim, so the code it asserts lives elsewhere | task **5036** left `orchestrator/src/orchestrator/merge_queue.py`, `landing_evidence.py`, `merge_gates.py` and others as 12-line shims over `orchestrator/merge_lane/`, stranding checks of 2886, 2887, 4033, 4646–4648, 4651, 4652, 4830 and 5388 |
 | `removed_path` | an `expect: present` grep or path check naming a path a mainline (first-parent) commit deleted or moved away; the message names that commit | the move-shaped twin of `shim_path`: the path can never reappear unless someone re-creates it |
+| `substrate_not_green` | a `role: substrate` check does not hold at the authoring tree (the pattern or path it asserts present is missing, or the one it asserts absent is there) | a substrate check is green by design, so red at authoring means the precondition is absent (record the capability `FAIL`, or make it a producer check) or the descriptor is wrong |
 | `unevaluable_descriptor` | git cannot evaluate the descriptor at a ref that resolves: an ERE `git grep -E` rejects (`foo(`, `a{1,99999}`), or an absolute, `..` or bad-magic pathspec. The finding carries git's own error line | at runtime the check is `ERRORED` on every pass and holds its dependent forever; measured on git 2.43, each of these exits 128 once `main` resolves |
 
 **Warn codes** (reported, never blocking):
 
 | Code | What fired | Why it is not a reject |
 |---|---|---|
-| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch |
+| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch. Specimen: SCP task **1205**, whose whole-package pattern also matched a `def` another stream keeps |
+| `absent_overbroad_sibling` | every match of an `expect: absent` pattern outside the task's declared files is removed by another open task's own `expect: absent` check (it deletes the file, or retires the line) | the check goes green only after that task lands, which is an ordering the author may already have chosen. Add a dependency on the named task, or narrow `paths` |
+| `present_anchor_moved_by_sibling` | another open task's `kind: path`, `expect: absent` check deletes a path (or a directory above it) that this `expect: present` check is scoped to | if that task lands first the check can never go green, but it may land second. Re-path the check to where the code will live, or order the tasks. Specimen: reify's moved-file corrections |
 | `filename_self_scoped` | a `kind: grep`, `expect: present` pattern names a declared file and every `paths` entry IS that file, so the grep goes green only if the file names itself | true for a component or class that defines its own name, often false for a module or test file, and nothing at authoring time tells the two apart. Measured on SCP tasks 209, 448, 453, 470, 474 and 475; `consent_enums.py` is the shape where it fails. Prefer the symbol the producer defines, or `kind: "path"` |
+| `timeout_above_sweep_bound` | a `kind: script` check declares `timeout_secs` above the default of the scheduler sweep's per-check bound, the orchestrator's `delivered_checks.check_timeout_secs`; that default lives in `shared/src/shared/delivered_check.py::DEFAULT_SWEEP_CHECK_TIMEOUT_SECS`. Under the default the sweep cuts a longer run off at the bound and reads it `ERRORED`, so the declared value is not reached | a large declared value does not make a script slow: reify task **5285** declares 300 and finishes in 2 s. Declare `timeout_secs` at or below the bound; if the script really needs longer, make it faster or split it. Specimen: reify task **6964**'s `gui-pass-carries-no-filterset` declared 600, ran 4 min 3 s, timed out on 235 sweeps and held 8951, 8953, 8954, 8955 and 11605 |
 
 **The standing authoring preference.** Assert the **new** symbol positively
 rather than banning the old one: `kind: grep`, `expect: present`, `pattern` = a
@@ -730,7 +769,10 @@ that genuinely re-creates a removed file scopes a grep to its parent directory.
 **Where it is enforced.** Every write that introduces or changes a
 delivered_check, through one gate
 (`fused-memory/src/fused_memory/middleware/delivered_check_polarity_gate.py`),
-with two deliberately different contracts:
+with two deliberately different contracts. Only `commit_planning` consults the
+`expect: absent` descriptors of the project's other non-terminal tasks, which
+the two sibling warn codes need (a sibling's `metadata.files` is not a delete
+declaration); the other entry points and the stamper judge without siblings.
 
 - **Live-agent writes REJECT**: the caller can fix the metadata and retry. A
   reject-tier finding returns `error_type: "DeliveredCheckPolarityViolation"`
@@ -853,6 +895,7 @@ the blocked dependent is only re-pended.
 | All checks DELIVERED on `main@SHA` | Satisfied — dep counts toward dispatch |
 | ≥1 check FAILED, consecutive-fail streak `< grace_cycles` | Withheld; `delivered_check_gate_held` event emitted each held tick (hold-visibility only) |
 | ≥1 check FAILED, streak reaches `grace_cycles` | Born-at-L2 `dependency_capability` escalation naming the failed check/pattern-or-script/dep id/`main` SHA and the check's owner and declaration sites (`delivered_check_owner`); dependent → `blocked`; streak cleared (re-fires on a later re-crossing) |
+| A landing flips a terminal owner's `grep` or `path` check from DELIVERED at the landing's base to FAILED at its head while the owner has open dependents | Not the scheduler: the merge-landed hook files one L1 `delivered_check_flipped` record per (owner, check), against the OWNER, `agent_role='orchestrator-check-flip'`, naming the merging task, the check, its declaration sites (`delivered_check_owner`) and the open dependents. It is filed in the background once the landing lands, usually before any dependent reaches `grace_cycles`, but it races that gate rather than preceding it. The merge is never failed; `script` checks are not evaluated; an ERRORED evaluation at either ref is no flip; a pending record for the same (owner, check) suppresses another; train landings are not yet covered |
 | A check ERRORS (git/script failure) or exceeds `check_timeout_secs` | Fail-safe wait — dep left uncached, **no** streak bump on either counter, retried next tick |
 | `delivered_checks.enabled = false` | Gate entirely inert — no sweep, no cache, no streaks, no escalation; the dep gate takes its legacy arm-off path as if the metadata didn't exist |
 | An open `dependency_capability` record's cited dep is no longer a dependency of the blocked task, no longer terminal, or no longer declares the check | Not the scheduler: the deterministic recon sweep dismisses the record as `stale-premise` and re-pends the dependent (see "Stale-premise carve-out" below) |
@@ -2478,6 +2521,7 @@ it.
 | `consumer_ref` | `/prd` decompose (`skills/prd/references/decompose-mode.md`) | none in code | The downstream task or user surface that consumes the leaf. |
 | `cross_repo` | the fused-memory submit path (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._attach_cross_repo_marker`), when the task's `metadata.files` are all owned by one other registered project and the filer is registered | the dispatch-time admission gate (`orchestrator/src/orchestrator/cross_repo_gate.py`), which blocks the task before any agent spins up, and the pre-merge narrowing gate (`orchestrator/src/orchestrator/merge_lane/gates.py::is_cross_repo_task`) | Marks a cross-repo deliverable (§3.2.1). |
 | `cross_repo_project` | the same as `cross_repo` | `orchestrator/src/orchestrator/cross_repo_gate.py` | The project that owns a cross-repo task's files (§3.2.1). |
+| `cross_repo_refile_of` | the refile saga, on a created destination (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_destination`) and on an adopted one (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_adopted`) | `fused-memory/src/fused_memory/middleware/task_refile.py::TaskRefile._destination` (finds an earlier refile's destination, and refuses to adopt a task that names another source), `fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._verify` (no source write until the destination reads back with it), and PRD lineage (`shared/src/shared/prd_attribution_core.py::parse_link` via `LinkField.CROSS_REPO_REFILE_OF`, which classifies the cross-project ref as an unresolvable `cross_project_link`) | On a refiled task's destination: the `"<pid>:<id>"` ref of the source it was refiled from (§1 "Refiling a misfiled task"). |
 | `curator_action` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | `scripts/audit_combine_gate_marker_loss.py` | The automated task curator's verdict on the task. Not the human curator of the `human_curator_*` keys: the prefixes keep the two actors apart. |
 | `curator_justification` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | The automated task curator's stated reason for its verdict. |
 | `dedupe_skipped` | the task curator (`fused-memory/src/fused_memory/middleware/curation_deferral.py::dedupe_skipped_marker`) | the re-dedupe sweep; follow-up packing (`fused-memory/src/fused_memory/middleware/pack_sweep.py`) | `{reason, at}`: a create no curator verdict judged, or one judged over a pool every corpus stream refused to read (`corpus-refused: <streams>`). The re-dedupe sweep key. |
@@ -2485,6 +2529,8 @@ it.
 | `escalation_id` | follow-up and suggestion filers; `submit_task` derives it for a follow-up bundle (`followup_items`, below) | `fused-memory/src/fused_memory/middleware/r4_idempotency.py::check_r4`, `fused-memory/src/fused_memory/middleware/cancel_children_gate.py` | The escalation a filing answers; with `suggestion_hash`, the R4 idempotency key. |
 | `execution_class` | recon-stage filers and authors | the fused-memory submit-boundary guards (below) | Routes `operational` and `decision` work to a human (§4). Blessed, not typed (below). |
 | `execution_path` | authors | `shared/src/shared/execution_path.py::declared_execution_path` | `"leaf_owner"` gives the task to one leaf-owner session (§4). |
+| `failing_test_keys` | the three filers (flake ledger, main-health fix filer, offline lane), through `orchestrator/src/orchestrator/failing_test_owner.py::owner_metadata` / `::record_sighting` | `orchestrator/src/orchestrator/failing_test_owner.py::find_open_owners` | The failing-test index keys an owner task holds: one open owner per failing test, whichever filer met it first. |
+| `failing_test_sightings` | the same three filers, through `orchestrator/src/orchestrator/failing_test_owner.py::record_sighting` | none in code (forensics) | The `{filer, test}` sightings folded onto an adopted owner by the filers that met its failing tests later. |
 | `filed_from_project` | follow-up filers; the `submit_task` boundary | `shared/src/shared/filing_origin.py::filed_from_project` | The project a filing came from (§1, §3.5). |
 | `files_tagged_at` | none (retired 2026-08 with the module tagger, task 4523) | `scripts/census_tagger_debris.py` | When the module tagger stamped the task. Blessed for historical carriers. |
 | `force_full_path` | authors; `orchestrator/src/orchestrator/harness.py::Harness._dispatch_auto_eval_redo` | `orchestrator/src/orchestrator/execution_path.py::_has_runtime_veto` | `true` forces the full architect path (§4). |
@@ -2519,6 +2565,7 @@ it.
 | `pure_gate_from` | `shared/src/shared/pure_gate_provenance.py::pure_gate_stamped` | `fused-memory/src/fused_memory/middleware/operational_routing_guard.py` | Machine-written: which conversion rewrote a submission into a pure gate (below). |
 | `reblock_guard` | `orchestrator/src/orchestrator/harness.py::Harness._check_reblock_guard` | the same | `{count, signature}` of repeated same-signature re-blocks; past the threshold the blocked-to-pending flip is withheld. |
 | `recurrence` | authors; successors by `fused-memory/src/fused_memory/middleware/recurrence_mint.py` | `DeterministicRunner`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`, `shared/src/shared/recurrence_chains.py::recurrence_key` | A recurring chain's spec (§6.1); also a `SLICES` row (below). |
+| `refiled_as` | the refile saga (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._stamp_source`) | the same saga, on a re-run | On a refiled source: the `"<pid>:<id>"` ref of its destination (§1 "Refiling a misfiled task"). |
 | `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
 | `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
 | `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
@@ -2699,6 +2746,26 @@ record, decides whether the task is held now. `finding_set_hold` is a third
 registered submodel (`shared/src/shared/followup_hold_records.py::FindingSetHold`,
 cardinality dict), written by the filing instrument at filing and not by
 `followup_hold.py`, which only reads it (§3.4).
+
+`rider_ledger` is a held task's rider history: the hosts it was offered to
+and the declines it drew (`plans/followup-riders-prd.md` §4.4). It is a typed
+slice (`shared/src/shared/rider_ledger.py::RiderLedger`, cardinality dict)
+and a row of `shared/src/shared/task_metadata.py::SLICES`, so every process
+that parses metadata validates it. It is machine-written only, and
+deliberately not Tier-A blessed. Its one writer is
+`fused-memory/src/fused_memory/middleware/rider_carry.py`, reached through the
+`apply_rider_verdicts` verb, which the orchestrator harness calls and every
+recon stage is denied. It has eight fields. `offers`, `last_host` and
+`last_offered_at` are written by the observe arm, which task 8438 delivers:
+each offer counts once on the ledger, and nothing else about the task changes.
+`declines` and `last_decline_reason` are written by the rider pass (β,
+task 8439), which also stamps `carried_at` when a host accepts the rider.
+`deliverable_at` and `deferred_promotion` are written by the carry's close
+and its promotion guard (γ, task 8440). Two readers rely on it. The selector
+(`orchestrator/src/orchestrator/riders.py::select_rider_offers`) ranks fewer
+`declines` first. PRD 2's pack exclusion reads it through
+`fused-memory/src/fused_memory/middleware/pack_sweep.py::_rider_ledger`:
+`declines` as an int, 0 when absent, and the last decline's reason.
 
 `claimant_exception` is the machine ledger entry
 `{claimant_run_id, target_status, agent_id, tag, stamped_at}`. The
@@ -3466,6 +3533,9 @@ The kinds:
 - `folded_into` and `duplicate_of`: name the absorbing or original task as
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
+- `refiled`: moved into another project by fused-memory's `refile_task`
+  (run through `/refile`, never by hand). No `target`: the destination's
+  `"<pid>:<id>"` is in the source's `metadata.refiled_as`.
 - Every kind takes an optional `note` (at most 500 characters).
 - `legacy` is written only through the `stamp_legacy_cancel_reason` seam
   that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled
@@ -3527,9 +3597,13 @@ free-text `reason` (≤ 2,000 chars) that nothing parses.
 | `carried_by` | `{'kind': 'carried_by', 'carrier_task_id': 4711}` | a human closes or re-pends the row once the carrier is terminal |
 | `until_condition` | `{'kind': 'until_condition', 'condition': 'reify 812 lands', 'expires_at': '2026-11-01T00:00:00Z'}` | a human judges the condition (≤ 500 chars); an optional future `expires_at` bounds it (the sweep below) |
 | `held_by_session` | `{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>, 'grace_secs': 7200}` | the holding session lands or releases it (the lease rule below) |
+| `until_escalation` | `{'kind': 'until_escalation', 'escalation_id': 'esc-4681-3'}` | the human or L2 watcher who rules that escalation releases it while carrying out the ruling; listed closable once the escalation leaves `pending`, orphaned if it is missing, never released automatically |
 
 The server checks that a `carried_by` carrier exists and is not the task
-itself, and that `holder_pid` is a live `claude` process on its own host.
+itself, that `holder_pid` is a live `claude` process on its own host, and
+that an `until_escalation` escalation exists in this project's queue and is
+`pending` (`escalation_not_found` / `escalation_not_pending`); it may belong
+to another task, since one question can hold several.
 `planning` is stamped only by the server, on every `planning_mode` birth;
 `legacy_unknown` is written only by the migration, as a guarded re-stamp of
 an unrecorded row. Either from a caller is refused `server_only_kind`.
@@ -3579,10 +3653,11 @@ of observed death it releases the row to `pending`. It releases an
 `/resume`d session is a new process: re-stamp the hold with its new pid
 within the grace window.
 
-**Until the sweep lands** (task 6526), nothing releases a hold on its own:
-a dead holder's row and a lapsed `expires_at` stay `deferred` until someone
-releases them. A session that ends without landing its hold releases it
-first.
+**Where the sweep runs.** The deferral sweep runs inside each project's
+running orchestrator, once that orchestrator has restarted onto it. A
+project with no running orchestrator gets no sweep: its holds are surfaced
+by the deferral census, never released. A session that ends without landing
+its hold releases it first.
 
 ### Amending a planned task's text
 

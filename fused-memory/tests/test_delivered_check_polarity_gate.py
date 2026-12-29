@@ -16,13 +16,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _fm_git_repos import _init_single_commit_repo
 from _polarity_check_builders import SEEDED, SEEDED_REL, VACUOUS, grep_check
+from shared.delivered_check_siblings import SiblingClaims, sibling_claims
 
+from fused_memory.backends.metadata_lookup import DEFAULT_LOOKUP_LIMIT
 from fused_memory.middleware.delivered_check_polarity_gate import (
     PolarityVerdict,
     gate_release,
     gate_submission,
     gate_update,
     lint_checks,
+    read_sibling_claims,
     with_polarity_warnings,
 )
 
@@ -428,3 +431,122 @@ class TestGateRelease:
 
         assert verdict.rejection is not None
         assert '(task 43)' in verdict.rejection['error']
+
+
+def _deletes(*paths: str) -> dict:
+    return {'name': 'gone', 'kind': 'path', 'expect': 'absent', 'paths': list(paths)}
+
+
+def _row(task_id: int, *checks: dict) -> dict:
+    return {'task_id': task_id, 'matched_value': list(checks)}
+
+
+#: Over-broad for a task declaring only src/other.py: it matches src/seeded.py.
+_OVERBROAD = grep_check('seeded-gone', 'AlreadyLandedSymbol', expect='absent')
+
+
+class TestSiblingClaims:
+    """commit_planning hands the lint other open tasks' removal claims (task 7150)."""
+
+    @pytest.mark.asyncio
+    async def test_read_sibling_claims_pages_until_the_total(self):
+        pages = [
+            {'results': [_row(11, grep_check())], 'total': 2},
+            {'results': [_row(12, _deletes('src/doomed.py'))], 'total': 2},
+        ]
+        requested: list[tuple[int, int]] = []
+
+        async def lookup_page(limit: int, offset: int) -> dict:
+            requested.append((limit, offset))
+            return pages[len(requested) - 1]
+
+        claims = await read_sibling_claims(lookup_page)
+
+        assert claims.deleting('src/doomed.py') == ('12',)
+        assert requested == [(DEFAULT_LOOKUP_LIMIT, 0), (DEFAULT_LOOKUP_LIMIT, 1)]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_judges_without_siblings(self, caplog):
+        async def lookup_page(limit: int, offset: int) -> dict:
+            raise ConnectionError('store unavailable')
+
+        with caplog.at_level('WARNING', logger='fused_memory.middleware.delivered_check_polarity_gate'):
+            claims = await read_sibling_claims(lookup_page)
+
+        assert claims == SiblingClaims()
+        assert any(r.levelname == 'WARNING' for r in caplog.records)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'reply',
+        [
+            {'total': 1},
+            {'results': [_row(12, _deletes('src/doomed.py'))]},
+            {'results': 'junk', 'total': 1},
+            None,
+        ],
+        ids=['no-results', 'no-total', 'junk-results', 'none'],
+    )
+    async def test_a_malformed_reply_never_raises(self, reply, caplog):
+        async def lookup_page(limit: int, offset: int) -> object:
+            return reply
+
+        with caplog.at_level('WARNING', logger='fused_memory.middleware.delivered_check_polarity_gate'):
+            claims = await read_sibling_claims(lookup_page)
+
+        assert claims == SiblingClaims()
+        assert any(r.levelname == 'WARNING' for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_junk_rows_are_skipped_and_good_rows_kept(self):
+        async def lookup_page(limit: int, offset: int) -> dict:
+            return {
+                'results': ['junk', {'matched_value': []}, _row(12, _deletes('src/doomed.py'))],
+                'total': 3,
+            }
+
+        claims = await read_sibling_claims(lookup_page)
+
+        assert claims.deleting('src/doomed.py') == ('12',)
+
+    @pytest.mark.asyncio
+    async def test_a_task_is_never_its_own_sibling(self, seeded_root):
+        claims = sibling_claims([(5, [_deletes(SEEDED_REL)])])
+
+        verdict = await lint_checks(
+            [_OVERBROAD],
+            files=['src/other.py'],
+            project_root=str(seeded_root),
+            task_id='5',
+            siblings=claims,
+        )
+
+        assert [w['code'] for w in verdict.warnings] == ['absent_overbroad']
+
+    @pytest.mark.asyncio
+    async def test_another_tasks_claims_turn_the_warning_sequential(self, seeded_root):
+        claims = sibling_claims([(5, [_deletes(SEEDED_REL)])])
+
+        verdict = await lint_checks(
+            [_OVERBROAD],
+            files=['src/other.py'],
+            project_root=str(seeded_root),
+            task_id='9',
+            siblings=claims,
+        )
+
+        assert verdict.rejection is None
+        [warning] = verdict.warnings
+        assert set(warning) == {'task_id', 'name', 'code', 'severity', 'message'}
+        assert warning['task_id'] == '9'
+        assert warning['code'] == 'absent_overbroad_sibling'
+        assert warning['severity'] == 'warn'
+        assert '5' in warning['message']
+
+    @pytest.mark.asyncio
+    async def test_without_siblings_the_warning_is_plain_absent_overbroad(self, seeded_root):
+        verdict = await lint_checks(
+            [_OVERBROAD], files=['src/other.py'], project_root=str(seeded_root), task_id='9'
+        )
+
+        assert [w['code'] for w in verdict.warnings] == ['absent_overbroad']

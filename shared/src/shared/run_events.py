@@ -29,6 +29,9 @@ class EventType(StrEnum):
     #   transcript_turns: the assistant records in the session transcript,
     #     several per round-trip and cumulative across resumes.
     # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
+    # data['trigger'] records what caused the session; its shape and
+    # vocabulary are shared/src/shared/session_trigger.py::SessionTrigger, and
+    # a row without it predates task 12339.
     invocation_end = 'invocation_end'
     # Emitted by TaskWorkflow._invoke once per session that lost a required
     # per-invocation MCP server (plan-tools / verdict-tools; tasks 4175, 14083).
@@ -171,25 +174,14 @@ class EventType(StrEnum):
     # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
     # null (never 0) when git fails.  Reader: θ.
     declared_scope_outcome = 'declared_scope_outcome'
+    # One merge attempt's outcome; writer: orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt.
+    # A main_health_red row adds main_sha, the bare-main SHA it judged red (task 7925).
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}
     # (depth/speculative always-present, None when absent — task 2340;
     # duration_ms, the dispatch wall time in ms, rides in data ONLY: the
-    # events.duration_ms column stays NULL for this type), PLUS
-    # two always-present retry-scope keys (task 2837, PRD verify-retry-
-    # failed-only D5) derived from spec.verify_env — the D2 failed-only retry
-    # contract the orchestrator ITSELF built and shipped to reify, NOT a reify
-    # stdout marker:
-    #   retry_scope        None | 'failed_only'.  None is unambiguously a full
-    #                      green gate; 'failed_only' is a D2-narrowed retry.
-    #   retry_subset_sizes None (full/legacy verify) | the per-suite subset
-    #                      sizes {run_all, gui, nextest_debug, nextest_release}
-    #                      (nextest_* are None if their filter file is absent/
-    #                      unreadable — INV-2 honest degrade, never a crash).
-    # Both keys are ALWAYS present (None when not narrowed) so the survey's
-    # runtime mining (milestone 5254) reads a uniform data.get('retry_scope')
-    # and can NEVER miscount a narrowed retry as a full green gate.
+    # events.duration_ms column stays NULL for this type),
     # PLUS one always-present deep merge-ahead key (task 3185, PRD γ):
     #   chain_items  int, ALWAYS >= 1, NEVER None.  The count, in CHAIN-ITEM
     #                units, of the items contained in the tree this verify
@@ -264,13 +256,22 @@ class EventType(StrEnum):
     # PLUS chain_request_ids / chain_task_ids (task 9908): the requests the
     # verify covers as built, dispatching one first; absent where unknown
     # (trains, shadow and solo-attribution verifies). Built by
-    # orchestrator/src/orchestrator/merge_pool_facts.py::with_chain_members.
+    # orchestrator/src/orchestrator/merge_pool_facts.py::with_chain_as_built.
     # PLUS chain_depth_reason (task 8528): always present, null when the
     # dispatch never consulted the deep policy (kill switch, not
     # chain-eligible, a task marked to verify un-chained, or a non-dispatch
     # emitter such as shadow, the history leg or a train re-verify);
     # otherwise the wire shape of
     # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
+    # PLUS chain_truncated_reason / chain_truncated_at (task 7259): always
+    # present, null unless the verify ran on a built chain that stopped short
+    # of its plan. The reason vocabulary is
+    # orchestrator/src/orchestrator/merge_verify_facts.py::ChainTruncationReason;
+    # CHAIN_FAULT_REASONS there names the faults (merge_error,
+    # lane_base_mismatch), the rest are benign caps. chain_truncated_at is the
+    # task id of the first request the build did not chain, so it is never a
+    # member. A build that chained nothing verifies as the adjacent verify, so
+    # its row has both null.
     # PLUS schedule (task 12427): absent in merge test schedule mode off; else the
     # bounded block of orchestrator/src/orchestrator/merge_test_schedule/record.py::schedule_block
     # (plans/rotating-merge-test-schedule-prd.md §6.5).
@@ -306,6 +307,17 @@ class EventType(StrEnum):
     # harness.py::Harness._run_flake_debt_resolution_pass; data:
     # flake_debt_drain.py::ResolutionPassReport.event_data.
     flake_debt_resolution_pass = 'flake_debt_resolution_pass'
+    # One row per deferral-sweep pass that flipped, would have flipped, notified
+    # or failed, or whose surfaced task-id set changed (edge-triggered, INV-4).
+    # Producer: orchestrator/src/orchestrator/deferral_sweep.py::
+    # run_deferral_sweep_pass; data {evaluated, flipped, would_flip, notified,
+    # surfaced, failed}, all counts.
+    deferral_sweep_pass = 'deferral_sweep_pass'
+    # One row per deferred task the deferral sweep released to pending.
+    # task_id-keyed; producer orchestrator/src/orchestrator/deferral_sweep.py::
+    # run_deferral_sweep_pass; data {task_id, kind, cause, record}: the record's
+    # kind, the shared.task_deferral.LapseCause value, and the stored record JSON.
+    deferral_expired = 'deferral_expired'
     # One firing of Abort trigger 3 (no in-flight verify progress for a full
     # budget) in orchestrator/src/orchestrator/merge_lane/inflight_verify.py::
     # InflightVerifyRun._abort_no_progress, requeue and cap-out alike.
@@ -510,9 +522,13 @@ class EventType(StrEnum):
     # Emitted from enqueue_merge_request's terminal done-callback when a
     # MergeRequest future reaches its final state (resolved, cancelled, or
     # exception).  Payload shape: {request_id, branch, state, snapshot_tip,
-    # merge_sha, superseded_by, generation, reason, landed_via_chain,
-    # absorbed_request_ids, queue_to_land_secs, vouching_request_id,
-    # vouching_merge_sha, vouching_host}.  state
+    # merge_sha, superseded_by, generation, reason, landed_via_chain, lane,
+    # source, absorbed_request_ids, queue_to_land_secs, vouching_request_id,
+    # vouching_merge_sha, vouching_host}.  source (task 7925) is the request's
+    # MergeRoute value (orchestrator/src/orchestrator/merge_lane/types.py::MergeRoute),
+    # null for an ordinary workflow merge phase, and present on every row
+    # written since task 7925; a request recovered at start-up reports
+    # 'restart-recovery', because the journal does not carry its route.  state
     # is one of MergeOutcome.status values, 'abandoned' (cancelled future), or
     # 'error' (unexpected exception).  landed_via_chain is 1 on an item landed
     # by a deep merge-ahead chain walk and None otherwise (task 3186 δ); it is
@@ -608,6 +624,13 @@ class EventType(StrEnum):
     # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
     # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
     merge_gate_resolution = 'merge_gate_resolution'
+    # Task 5417: log-mode evidence that a post-merge verify's change would have taken a narrow gate
+    # not yet deployed (would_take 'harness_gate') while the full gate ran; its verdict is on the row.
+    # Recorded on the dispatcher by merge_lane/harness_gate_would_take.py::record_would_take, so
+    # remote verdicts land. task_id-keyed; data carries {would_take, base_sha, merge_sha,
+    # measured_at, classifier, full_gate}, full_gate.red_class ∈ {green, skipped_class, run_class,
+    # undetermined}. A re-verified tree records one row per settled verify: dedupe by merge_sha.
+    merge_gate_would_take = 'merge_gate_would_take'
     # Task 10996: a docs-lane request whose own change was not docs-only, at the merge or on the
     # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
     # carries {request_id, branch, reason, path}.
@@ -1127,7 +1150,14 @@ class EventType(StrEnum):
     repend_while_paused = 'repend_while_paused'
 
     # Plan revalidation
+    # A revalidation architect pass succeeded. data: {trigger, changed_files_count, overlap_count};
+    #   trigger is 'requeue' (PLAN after a requeue) or 'growth' (an EXECUTE iteration head, task 5732).
     plan_revalidated = 'plan_revalidated'
+    # Task 5732 — the task's own work grew by plan_growth_revalidation_commits since an architect
+    #   last reviewed its plan, so a growth revalidation fires at an EXECUTE iteration head. Emitted
+    #   after the allowance is spent and before the architect runs.
+    #   data: GrowthFiring.event_data() = {branch_commits, reviewed_at_commits, threshold, grown}
+    plan_growth_revalidation = 'plan_growth_revalidation'
     # Task 4031 — the revalidation branch found the plan's _task_text_fp absent or unequal to the
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
@@ -1651,6 +1681,21 @@ class EventType(StrEnum):
     # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
     # main: sha}, the tip and main of the verdict lifted.
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
+
+    # Follow-up riders (plans/followup-riders-prd.md §4.5). Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._offer_riders,
+    # phase 'plan', at a pipeline host's plan boundary.
+    # rider_offered — one held task offered to the host and recorded on its
+    # rider_ledger.  Payload: {host: int, rider: int, rank: int (1-based),
+    # relation: 'sibling' | 'child' | 'none', mode: 'observe' | 'shadow' | 'offer'}.
+    rider_offered = 'rider_offered'
+    # rider_offers_skipped — the offer step failed for this host, which recorded
+    # no offers; reason names the failed step (pool read, selection, ledger
+    # write). A host that simply had no fitting rider, or that may not host,
+    # emits nothing, so these rows are not the count of hosts offered nothing.
+    # Payload: {host: int, reason, error: str}; reason is an
+    # orchestrator/src/orchestrator/riders.py::SkipReason value.
+    rider_offers_skipped = 'rider_offers_skipped'
 
 
 IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({

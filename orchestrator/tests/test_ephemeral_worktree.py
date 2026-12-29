@@ -1,9 +1,9 @@
 """Tests for GitOps.ephemeral_worktree() — task θ (verify-plan PRD).
 
 GitOps.ephemeral_worktree(kind, sha) is the single extraction point for the
-two main-tip probes' (verify_failure_is_preexisting_on_main, run_main_tip_sweep
-in orchestrator/src/orchestrator/verify.py) copy-pasted worktree lifecycle:
-mint a path under worktree_base with a kind-specific prefix, retry
+main-tip probe's (verify_failure_is_preexisting_on_main in
+orchestrator/src/orchestrator/verify.py) and every other ephemeral verify
+tree's lifecycle: mint a path under worktree_base with a kind-specific prefix, retry
 `git worktree add --detach` on lock contention, and GUARANTEE scoped cleanup
 (`git worktree remove --force` + rmtree) with NO `git worktree prune` ever
 issued (DD5 — the comment-only invariant that failed in the 2026-07-04
@@ -13,7 +13,7 @@ Test coverage:
   step-1: WorktreeKind enum + E2 PROTECTED_PREFIXES registration
   step-3: GitOps.ephemeral_worktree CM behavior (naming, retry, cleanup,
           raise-on-add-failure)
-  step-5: E1 — both probes route through the CM and NEVER issue
+  step-5: E1 — the probe routes through the CM and NEVER issues
           ['git', 'worktree', 'prune']
   amend-1: no-leak-on-add-failure regression, both probes' fail-safe
            `except EphemeralWorktreeError` handlers, and the
@@ -78,9 +78,10 @@ pytestmark = pytest.mark.medium
 
 
 class TestWorktreeKindRegistration:
-    """step-1: WorktreeKind enum exists, its values are the probe/sweep
-    prefixes, and both are registered in PROTECTED_PREFIXES /
-    GitOps.protected_prefixes() (E2) with a non-empty owner.
+    """step-1: WorktreeKind enum exists, its MAIN_PROBE value is the probe
+    prefix, and every kind is registered in PROTECTED_PREFIXES /
+    GitOps.protected_prefixes() (E2) with a non-empty owner. The
+    ``_mainsweep-`` band stays protected for its leaked trees (task 5584).
 
     RED today: WorktreeKind does not exist yet, so every test here fails on
     the (deliberately in-test, not module-level) import.
@@ -90,12 +91,11 @@ class TestWorktreeKindRegistration:
         from orchestrator.git_ops import WorktreeKind
 
         assert WorktreeKind.MAIN_PROBE.value == '_mainprobe-'
-        assert WorktreeKind.MAIN_SWEEP.value == '_mainsweep-'
 
     def test_worktree_kind_values_registered_in_module_prefixes(self) -> None:
         from orchestrator.git_ops import WorktreeKind
 
-        for kind in (WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP):
+        for kind in WorktreeKind:
             assert kind.value in PROTECTED_PREFIXES, (
                 f'expected {kind.value!r} to be a key in PROTECTED_PREFIXES; '
                 f'got keys={list(PROTECTED_PREFIXES)!r}'
@@ -113,7 +113,7 @@ class TestWorktreeKindRegistration:
         git_ops = GitOps(GitConfig(), tmp_path)
         registry = git_ops.protected_prefixes()
 
-        for kind in (WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP):
+        for kind in WorktreeKind:
             assert kind.value in registry, (
                 f'expected {kind.value!r} in protected_prefixes(); '
                 f'got keys={list(registry)!r}'
@@ -123,6 +123,12 @@ class TestWorktreeKindRegistration:
                 f'match the module registry owner; got '
                 f'{registry[kind.value]!r} != {PROTECTED_PREFIXES[kind.value]!r}'
             )
+
+    def test_the_retired_mainsweep_band_stays_protected(self, tmp_path: Path) -> None:
+        """No code mints ``_mainsweep-`` trees, but leaked ones remain until
+        task 5584 reclaims them, so the band stays out of the warm-lane GC."""
+        assert '_mainsweep-' in PROTECTED_PREFIXES, list(PROTECTED_PREFIXES)
+        assert '_mainsweep-' in GitOps(GitConfig(), tmp_path).protected_prefixes()
 
 
 # ---------------------------------------------------------------------------
@@ -169,26 +175,6 @@ class TestEphemeralWorktreeNamingAndAdd:
         )
         assert yielded.name.startswith('_mainprobe-'), (
             f"expected name to start with '_mainprobe-'; got {yielded.name!r}"
-        )
-
-    def test_yields_path_under_worktree_base_with_mainsweep_prefix(
-        self, tmp_path: Path,
-    ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
-
-        async def _body() -> Path:
-            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_SWEEP, MAIN_SHA) as p:
-                return p
-
-        with patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)):
-            yielded = asyncio.run(_body())
-
-        assert yielded.parent == git_ops.worktree_base, (
-            f'expected {yielded!r} to be a direct child of worktree_base={git_ops.worktree_base}'
-        )
-        assert yielded.name.startswith('_mainsweep-'), (
-            f"expected name to start with '_mainsweep-'; got {yielded.name!r}"
         )
 
     def test_issues_worktree_add_detach_with_sha(self, tmp_path: Path) -> None:
@@ -422,7 +408,7 @@ class TestEphemeralWorktreeFlock:
     always SUCCEEDS instead of raising ``BlockingIOError``.
     """
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_held_during_body_and_released_after_normal_exit(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -466,7 +452,7 @@ class TestEphemeralWorktreeFlock:
         finally:
             os.close(fd2)
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_acquired_before_worktree_add(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -515,7 +501,7 @@ class TestEphemeralWorktreeFlock:
             'acquired BEFORE the worktree exists on disk'
         )
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_unlinked_after_body_exception(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -542,7 +528,7 @@ class TestEphemeralWorktreeFlock:
             f'even when the CM body raises (finally ran)'
         )
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_no_lock_file_leaks_when_add_exhausts_retries(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -686,11 +672,10 @@ _PASSING_RESULT = VerifyResult(
 
 class TestBothProbesRouteThroughEphemeralWorktree:
     """step-5 (E1 — the hard-leaf, load-bearing incident-prevention signal
-    this task exists to add): both main-tip probes
-    (verify_failure_is_preexisting_on_main, run_main_tip_sweep — both in
-    verify.py) must build their throwaway worktree by calling
-    GitOps.ephemeral_worktree(), and neither may EVER issue
-    ``['git', 'worktree', 'prune']`` (DD5) — only a scoped
+    this task exists to add): the main-tip probe
+    (verify_failure_is_preexisting_on_main in verify.py) must build its
+    throwaway worktree by calling GitOps.ephemeral_worktree(), and may never
+    issue ``['git', 'worktree', 'prune']`` (DD5) — only a scoped
     ``git worktree remove --force``.
 
     RED today: both probes still build their own worktree inline (bespoke
@@ -748,41 +733,6 @@ class TestBothProbesRouteThroughEphemeralWorktree:
         assert any(
             'worktree' in c and 'remove' in c and '--force' in c for c in calls
         ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
-
-    def test_run_main_tip_sweep_routes_through_cm(self, tmp_path: Path) -> None:
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
-        git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        calls: list[list[str]] = []
-
-        async def _fake_full_verify(project_root, cfg, **kwargs) -> VerifyResult:
-            return _PASSING_RESULT
-
-        with (
-            patch.object(verify_module, 'run_full_verification', side_effect=_fake_full_verify),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
-            patch.object(
-                git_ops, 'ephemeral_worktree', wraps=git_ops.ephemeral_worktree,
-            ) as spied_cm,
-        ):
-            result = asyncio.run(verify_module.run_main_tip_sweep(config, git_ops))
-
-        assert result is not None, f'expected a (sha, VerifyResult) tuple, got {result!r}'
-        assert spied_cm.call_count >= 1, (
-            'expected run_main_tip_sweep to build its sweep worktree via '
-            'git_ops.ephemeral_worktree(); got 0 calls'
-        )
-        assert not any(
-            'worktree' in c and 'prune' in c for c in calls
-        ), f'probe must NEVER issue a prune argv (DD5/E1); got calls={calls}'
-        assert any(
-            'worktree' in c and 'remove' in c and '--force' in c for c in calls
-        ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
-
 
 # ---------------------------------------------------------------------------
 # amend-1: both probes' fail-safe `except EphemeralWorktreeError` handlers
@@ -854,51 +804,6 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             f'expected a WARNING noting the contagion guard was disabled; '
             f'got: {[r.getMessage() for r in caplog.records]}'
         )
-
-    def test_run_main_tip_sweep_fails_safe_when_add_exhausts_retries(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        from orchestrator import verify as verify_module
-
-        config = _make_config(tmp_path)
-        git_ops = GitOps(config.git, config.project_root)
-        git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-
-        calls: list[list[str]] = []
-        full_verify_called = False
-
-        async def _fake_full_verify(project_root, cfg, **kwargs) -> VerifyResult:
-            nonlocal full_verify_called
-            full_verify_called = True  # must never run
-            return _PASSING_RESULT
-
-        with (
-            patch.object(verify_module, 'run_full_verification', side_effect=_fake_full_verify),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 1], calls)),
-            caplog.at_level(logging.WARNING, logger='orchestrator.verify'),
-        ):
-            result = asyncio.run(verify_module.run_main_tip_sweep(config, git_ops))
-
-        assert result is None, (
-            f'expected the fail-safe sentinel None when ephemeral_worktree '
-            f'exhausts add retries; got {result!r}'
-        )
-        assert not full_verify_called, (
-            'expected run_full_verification to NEVER run when add exhausts retries'
-        )
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
-        assert len(add_calls) == 3, f'expected 3 add attempts; got {len(add_calls)}'
-        assert not any(
-            'worktree' in c and 'remove' in c for c in calls
-        ), f'expected no remove call when add never succeeded; got {calls}'
-        assert any(
-            'sweep skipped for this tick' in r.getMessage() for r in caplog.records
-        ), (
-            f'expected a WARNING noting the sweep was skipped; got: '
-            f'{[r.getMessage() for r in caplog.records]}'
-        )
-
 
 # ---------------------------------------------------------------------------
 # amend-1: EphemeralWorktreeError -> BlockDisposition table row
@@ -1084,7 +989,7 @@ class TestEphemeralWorktreeWarmSeed:
     since the CM already holds ``<lane_dir>.lock``) before the body runs. Any
     seed fault is fail-soft (proceed COLD, body still runs); a
     non-resolvable base skips the seed subprocess entirely; default False
-    keeps ``run_main_tip_sweep`` (MAIN_SWEEP) byte-identical.
+    never seeds.
 
     RED today: ``ephemeral_worktree`` has no ``warm_seed`` kwarg, so any
     call passing it raises ``TypeError``.
@@ -1211,7 +1116,7 @@ class TestEphemeralWorktreeWarmSeed:
         mock_seed.assert_not_awaited()
         assert entered, 'expected the CM body to still run cold when the base is not OK'
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_default_warm_seed_false_never_seeds(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -1442,7 +1347,7 @@ class TestEphemeralWorktreeCancellationSafeCleanup:
     repeatedly through the teardown itself still removes the tree, its git
     registration and its lock. Real git, no ``_run`` patch."""
 
-    @pytest.mark.parametrize('kind', [WorktreeKind.MAIN_PROBE, WorktreeKind.MAIN_SWEEP])
+    @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_pending_cancellation_at_body_exit_still_removes_tree_and_lock(
         self, tmp_path: Path, kind: WorktreeKind,
     ) -> None:
@@ -1480,7 +1385,7 @@ class TestEphemeralWorktreeCancellationSafeCleanup:
 
             async def consumer() -> None:
                 async with git_ops.ephemeral_worktree(
-                    WorktreeKind.MAIN_SWEEP, _head_sha(repo),
+                    WorktreeKind.MAIN_PROBE, _head_sha(repo),
                 ) as p:
                     minted.append(p)
                     entered.set()
@@ -1581,7 +1486,7 @@ class TestEphemeralWorktreeRemoveFailureIsReported:
         minted: list[Path] = []
 
         async def _body() -> None:
-            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_SWEEP, MAIN_SHA) as p:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
                 minted.append(p)
 
         fake = _fake_run_with_remove(calls, lambda: (128, '', 'fatal: simulated remove failure'))
@@ -1660,7 +1565,7 @@ class TestEphemeralWorktreeResidueKeepsLock:
         pinned: list[Path] = []
 
         async def _body() -> None:
-            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_SWEEP, _head_sha(repo)) as p:
+            async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, _head_sha(repo)) as p:
                 minted.append(p)
                 pinned.append(_make_undeletable(p / 'target'))
 

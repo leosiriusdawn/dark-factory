@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git import run as _run
 from _lane_scene_reads import parked_behind_a_build
 from _merge_deep_scene import (
     _LANE_POLL_SECS,
@@ -61,7 +62,6 @@ from test_merge_lane_coalesce_admission import _TrainHooks
 
 from orchestrator.config import MergeDeepConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.merge_lane import worker as merge_queue
 

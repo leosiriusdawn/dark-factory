@@ -1,0 +1,18 @@
+{
+  "task_id": "3962",
+  "reason": "merge of main eb6c4bd9a7 into task/3962: both sides raised merge_lane/types.py cognitive 136 -> 137 in different functions (3962's TerminalOutcomeRecord.merge_finalized_data, already recorded in 3962-9bae5cf33313, and main's own raise), the ratchet-baseline merge driver took the equal sides' 137, and the merged tree measures their sum, 138; no new code, the two recorded raises composed",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 137,
+      "current": 138
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7104,
+      "current": 7105
+    }
+  ]
+}

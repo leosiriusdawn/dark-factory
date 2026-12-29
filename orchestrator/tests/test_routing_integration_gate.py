@@ -101,6 +101,7 @@ import pytest
 import yaml
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     AgentStub,
     FakeMetadataBackend,
@@ -654,9 +655,9 @@ class TestByteEquivalenceThroughTheRig:
             'crates/alpha/src/lib.rs', 'crates/beta/src/lib.rs', 'crates/gamma/src/lib.rs',
         ]
 
-        await workflow._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo)
-        await workflow._invoke(DEBUGGER, fixed_prompt('debug prompt'), git_repo)
-        await workflow._invoke(ARCHITECT, fixed_prompt('arch prompt'), git_repo)
+        await workflow._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
+        await workflow._invoke(DEBUGGER, fixed_prompt('debug prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
+        await workflow._invoke(ARCHITECT, fixed_prompt('arch prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert stub.calls[0]['model'] == 'opus'  # implementer, upgraded
         assert stub.calls[1]['model'] == 'opus'  # debugger, upgraded
@@ -1452,7 +1453,7 @@ class TestSimpleTaskModelReloadReachesTheSeam:
             fake_verify=False,
         )
 
-        await workflow._invoke(SIMPLE_TASK, fixed_prompt('simple task prompt'), tmp_path)
+        await workflow._invoke(SIMPLE_TASK, fixed_prompt('simple task prompt'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert recorder.route_by_role['simple_task']['model'] == (
             _PINNED_SIMPLE_TASK_RELOAD_MODEL
@@ -1560,7 +1561,7 @@ class TestUnknownRuleKeyRejectedPriorRulesStillRoute:
         workflow.plan = {'steps': [{'id': f's{i}', 'status': 'pending'} for i in range(12)]}
         workflow.modules = ['lib']
 
-        await workflow._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo)
+        await workflow._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert stub.calls[-1]['model'] == 'opus'
         impl_data = [
@@ -1845,7 +1846,7 @@ class TestRollupRendersRigProducedRows:
             workflow1.modules = ['lib']
             monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub1.invoke_agent)
 
-            await workflow1._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo)
+            await workflow1._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
             # Confirms the premise (no policy rule fires for this tiny plan)
             # rather than silently asserting the wrong cell below.
             assert stub1.calls[-1]['model'] == stock_config.models.implementer
@@ -1873,7 +1874,7 @@ class TestRollupRendersRigProducedRows:
             workflow2.modules = ['lib']
             monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub2.invoke_agent)
 
-            await workflow2._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo)
+            await workflow2._invoke(IMPLEMENTER, fixed_prompt('impl prompt'), git_repo, trigger=DIRECT_INVOKE_TRIGGER)
             assert stub2.calls[-1]['model'] == 'haiku'
 
             # A role that emitted invocation_end but was never routed through

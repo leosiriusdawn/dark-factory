@@ -42,6 +42,8 @@ from orchestrator.task_runtime import _derive_phase
 from orchestrator.task_write import TaskMetadataWriter
 
 if TYPE_CHECKING:
+    from shared.branch_names import QueuedBranch
+
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.git_ops import GitOps
     from orchestrator.merge_lane.types import (
@@ -49,8 +51,8 @@ if TYPE_CHECKING:
         MergeOutcome,
         MergeRequest,
         MergeRoute,
-        QueuedBranch,
     )
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +333,7 @@ async def submit_verified_green_merge_request(
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
     update_task: TaskMetadataWriter,
+    task_priority: TaskPriorityLookup | None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeRequest:
@@ -355,6 +358,10 @@ async def submit_verified_green_merge_request(
     *pipeline_depth*, when given, is the merge worker's pipeline-depth
     accessor, recorded on merge_queued as ``queue_depth`` (task 5622).
 
+    *task_priority* is the scheduler's tier lookup, recorded on merge_queued
+    as ``tier``, ``base_tier`` and ``pinned`` (task 10118); it is required so
+    no caller can leave it out silently.
+
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
     from orchestrator.merge_lane import enqueue_merge_request
@@ -378,6 +385,7 @@ async def submit_verified_green_merge_request(
     req.result.add_done_callback(done_callback)
     await enqueue_merge_request(
         merge_queue, req, event_store, hold=hold, pipeline_depth=pipeline_depth,
+        task_priority=task_priority,
     )
 
     try:

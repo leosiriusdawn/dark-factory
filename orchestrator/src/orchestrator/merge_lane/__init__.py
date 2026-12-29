@@ -20,6 +20,8 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from shared.branch_names import QueuedBranch
+
     from orchestrator.merge_lane.gates import (
         ALREADY_LANDED_REASON_PREFIX,
         CROSS_REPO_DELIVERABLE_REASON_PREFIX,
@@ -78,7 +80,6 @@ if TYPE_CHECKING:
         MergeRequest,
         MergeRoute,
         OperatorMergeCancel,
-        QueuedBranch,
         WaiterRecord,
     )
     from orchestrator.merge_lane.verify_failure_outcome import (
@@ -110,6 +111,7 @@ _PORTS = 'orchestrator.merge_lane.ports'
 _POST_MERGE_VERIFY = 'orchestrator.merge_lane.post_merge_verify'
 _SUSPENSION = 'orchestrator.merge_lane.suspension'
 _TYPES = 'orchestrator.merge_lane.types'
+_BRANCH_NAMES = 'shared.branch_names'
 _VERIFY_FAILURE_OUTCOME = 'orchestrator.merge_lane.verify_failure_outcome'
 
 
@@ -141,7 +143,7 @@ _EXPORTS = _ExportTable({
     'MergeCancelRefusal': (_TYPES, 'MergeCancelRefusal'),
     'MergeCancelVerdict': (_TYPES, 'MergeCancelVerdict'),
     'OperatorMergeCancel': (_TYPES, 'OperatorMergeCancel'),
-    'QueuedBranch': (_TYPES, 'QueuedBranch'),
+    'QueuedBranch': (_BRANCH_NAMES, 'QueuedBranch'),
     'WaiterRecord': (_TYPES, 'WaiterRecord'),
     'InFlightMergeRegistry': (_TYPES, 'InFlightMergeRegistry'),
     'HeldElsewhere': (_TYPES, 'HeldElsewhere'),

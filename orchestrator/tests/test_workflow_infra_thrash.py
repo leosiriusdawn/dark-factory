@@ -13,6 +13,7 @@ that write no work entry, such as a steward fix-commit, leave it counting.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -20,8 +21,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
-from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    assert_escalated_naming_the_lost_counter,
+    wire_metadata_backend,
+)
+from _write_authority_floor import DONE_PROVENANCE_KEY, metadata_with_write_authority_records
 from escalation.models import Escalation
+from shared.defects import DEFECTS_METADATA_KEY
 
 from orchestrator.artifacts import (
     InterIterationRebase,
@@ -38,6 +45,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
+    scheduler: MagicMock
     mark_blocked: AsyncMock
     iteration_log: list[IterationEntry]
     queue: MagicMock
@@ -69,7 +77,6 @@ def _make(
     *,
     task_id: str = '99',
     metadata: dict | None = None,
-    backend_metadata: dict | None = None,
     iteration_log: list[IterationEntry] | None = None,
     resolved_l0s: list[Escalation] | None = None,
     update_task_raises: bool = False,
@@ -99,9 +106,6 @@ def _make(
     else:
         update_task = AsyncMock(return_value=True)
 
-    # backend_metadata: what get_task returns (defaults to metadata if not set).
-    _backend_md = backend_metadata if backend_metadata is not None else (metadata or {})
-
     scheduler = MagicMock()
     scheduler.update_task = update_task
     scheduler.set_task_status = AsyncMock()
@@ -109,7 +113,7 @@ def _make(
     if get_task_raises:
         scheduler.get_task = AsyncMock(side_effect=RuntimeError('mcp down'))
     else:
-        scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': _backend_md})
+        scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
 
     git_ops = MagicMock()
     git_ops.get_main_sha = AsyncMock(return_value='SHA-A')
@@ -143,6 +147,7 @@ def _make(
     return _Fixture(
         wf=wf,
         update_task=update_task,
+        scheduler=scheduler,
         mark_blocked=mark_blocked,
         iteration_log=iter_log,
         queue=queue,  # type: ignore[arg-type]
@@ -447,41 +452,31 @@ async def test_persists_memory_hints_from_fresh_backend_metadata():
     """memory_hints added by Stage-2 reconciliation after load survive the write.
 
     The in-memory copy (self.task['metadata']) does NOT have memory_hints;
-    the backend's current metadata (scheduler.get_task) DOES.  After
-    _check_infra_resume_thrash the persisted dict must contain BOTH the
-    incremented counter AND memory_hints from the fresh backend read.
+    the backend's current metadata DOES.  After _check_infra_resume_thrash the
+    backend holds BOTH the incremented counter AND its memory_hints, and the
+    in-memory mirror has picked the hints up from the fresh read.
     """
-    in_memory_md = {
-        'retry_ledger': {
-            'consecutive_infra_resume_failures': 1,
-            'last_infra_resume_iteration_count': 5,
-        },
-    }
-    backend_md = {
-        'retry_ledger': {
-            'consecutive_infra_resume_failures': 1,
-            'last_infra_resume_iteration_count': 5,
-        },
-        'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-    }
+    hints = {'entities': ['E1'], 'queries': ['q1']}
     f = _make(
-        metadata=in_memory_md,
-        backend_metadata=backend_md,
+        metadata={
+            'retry_ledger': {
+                'consecutive_infra_resume_failures': 1,
+                'last_infra_resume_iteration_count': 5,
+            },
+        },
         iteration_log=work_entries(5),  # unchanged → infra_issue increments
         resolved_l0s=[_esc(category='infra_issue')],
     )
+    backend = FakeMetadataBackend({'memory_hints': hints})
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
 
     outcome = await f.wf._check_infra_resume_thrash()
 
     # Below threshold (2 < 3) → fall through.
     assert outcome is None
-    md = _persisted_metadata(f.update_task)
-    assert md['retry_ledger']['consecutive_infra_resume_failures'] == 2, (
-        f'Counter must have incremented to 2; got {md}'
-    )
-    assert md.get('memory_hints') == {'entities': ['E1'], 'queries': ['q1']}, (
-        f'memory_hints from backend read must survive the write; got {md}'
-    )
+    assert backend.blob['retry_ledger']['consecutive_infra_resume_failures'] == 2
+    assert backend.blob['memory_hints'] == hints
+    assert f.wf.task['metadata']['memory_hints'] == hints
 
 
 @pytest.mark.asyncio
@@ -514,13 +509,12 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(caplo
     # update_task must still be called once — persistence happens on the fallback path.
     f.update_task.assert_awaited_once()
     md = _persisted_metadata(f.update_task)
+    assert list(md) == ['retry_ledger']
     assert md['retry_ledger']['consecutive_infra_resume_failures'] == 1, (
         f'Counter must advance on fallback path; got {md}'
     )
-    # In-memory memory_hints survive because we fell back to the in-memory copy.
-    assert md.get('memory_hints') == {'entities': ['E1']}, (
-        f'In-memory memory_hints must survive on fallback path; got {md}'
-    )
+    # The mirror keeps the in-memory memory_hints: the read fell back to them.
+    assert f.wf.task['metadata']['memory_hints'] == {'entities': ['E1']}
     # A WARNING with the specific refresh-failure message must be logged.
     warning_texts = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any(
@@ -614,3 +608,41 @@ async def test_a_refused_counter_write_escalates_to_human():
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'infra-resume thrash counter')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [
+    pytest.param((DEFECTS_METADATA_KEY,), id='defects'),
+    pytest.param((DONE_PROVENANCE_KEY,), id='done_provenance'),
+    pytest.param((DEFECTS_METADATA_KEY, DONE_PROVENANCE_KEY), id='both'),
+])
+async def test_counter_write_on_a_task_carrying_defect_records_lands(held):
+    """esc-11735: the counter write must not carry the write-authority records the store refuses.
+
+    Each single-record seed reproduces its own refusal code against a
+    whole-blob write: ``defect_records_via_update_task`` (the code esc-11735
+    observed) and ``done_provenance_via_update_task``.
+    """
+    f = _make(
+        metadata={
+            **metadata_with_write_authority_records(held),
+            'retry_ledger': {
+                'consecutive_infra_resume_failures': 1,
+                'last_infra_resume_iteration_count': 5,
+            },
+        },
+        iteration_log=work_entries(5),
+        resolved_l0s=[_esc(category='infra_issue')],
+    )
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    before = copy.deepcopy(backend.blob)
+
+    outcome = await f.wf._check_infra_resume_thrash()
+
+    assert outcome is None
+    f.mark_blocked.assert_not_awaited()
+    assert backend.blob['retry_ledger']['consecutive_infra_resume_failures'] == 2
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == {
+        k: v for k, v in before.items() if k != 'retry_ledger'
+    }

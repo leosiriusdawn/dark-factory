@@ -627,6 +627,17 @@ class TestRunTaskVerifyArchive:
         )
 
     @pytest.mark.asyncio
+    async def test_a_red_summary_names_the_tip_it_dispatched(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_red()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        summary = json.loads(_one(tmp_path / '6667', 'attempt-4.remote-laptop.summary-*.json').read_text())
+        assert summary['tested_commit'] == _TIP
+
+    @pytest.mark.asyncio
     async def test_green_archives_one_pass_summary(self, tmp_path: Path):
         spec = _task_spec()
         transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
@@ -643,6 +654,7 @@ class TestRunTaskVerifyArchive:
         assert isinstance(duration_ms, int)
         assert duration_ms >= 0
         assert payload == {
+            'tested_commit': _TIP,
             'tip_sha': _TIP,
             'task_id': '6667',
             'attempt_id': 4,

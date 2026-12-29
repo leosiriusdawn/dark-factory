@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from shared.branch_names import QueuedBranch
 from shared.project_layout import CheckoutRootError
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -44,7 +45,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     VerifyWorktreeHandle,
 )

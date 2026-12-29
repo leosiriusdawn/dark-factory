@@ -416,18 +416,6 @@ class MergeVerifySpec:
                           project's own dark-factory-orchestrator.yaml — its single
                           home (INV-9), and the file to read before assuming what a
                           key here means.
-                          The failed-only retry env from
-                          orchestrator/src/orchestrator/merge_lane/retry_verify_env.py::_build_retry_verify_env
-                          has path-valued keys that cannot resolve remotely:
-                          its nextest filter files are UNTRACKED files in the
-                          dispatching host's merge_wt, which the git-pushed merge
-                          SHA does not carry. That env is therefore never shipped:
-                          merge_lane/post_merge_verify.py::run_post_merge_verify builds it
-                          only for a LOCAL dispatch (runner is None), so a REMOTE
-                          retry runs FULL and is charged to the legacy (full)
-                          retry budget, not the narrowed one. Pinned by
-                          orchestrator/tests/test_merge_queue_verify_retry.py::test_remote_dispatch_retry_runs_full_and_writes_nothing_on_the_dispatcher
-                          (and ..._is_charged_to_the_legacy_budget).
     cold_timeout_secs   : merge_verify_cold cascade timeout
     is_merge_verify     : always True for merge-path specs (default)
     merge_verify_workspace : force-workspace profile of the merge gate (fix a,
@@ -1816,8 +1804,10 @@ def _merge_pass_summary_payload(
 ) -> dict[str, Any]:
     """A remote merge GREEN's audit record: SCOPE (read from the spec, the single
     source of truth after task 2822 fix a — not the host config), RESULT, TIMING and
-    each command's C4 record."""
+    each command's C4 record. ``tested_commit`` names the commit tested under the
+    key every verify summary uses (task 3962); ``merge_sha`` stays for its readers."""
     return {
+        'tested_commit': merge_sha,
         'merge_sha': merge_sha,
         'runner': runner_name,
         'passed': result.passed,
@@ -1838,8 +1828,13 @@ def _task_pass_summary_payload(
     result: VerifyResult,
     duration_ms: int,
 ) -> dict[str, Any]:
-    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE."""
+    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE.
+
+    ``tested_commit`` names the commit tested under the key every verify
+    summary uses (task 3962); ``tip_sha`` stays for its readers.
+    """
     return {
+        'tested_commit': spec.tip_sha,
         'tip_sha': spec.tip_sha,
         'task_id': spec.task_id,
         'attempt_id': spec.attempt_id,
@@ -2424,7 +2419,7 @@ class RemoteRunner:
         result = outcome.result
         if archive is not None:
             archived = self._archive_verdict(
-                archive, outcome,
+                archive, outcome, merge_sha,
                 _merge_pass_summary_payload(self.name, spec, result, merge_sha, outcome.duration_ms),
             )
             result = dataclasses.replace(result, archive_log_paths=[str(path) for path in archived])
@@ -2499,7 +2494,7 @@ class RemoteRunner:
         )
         archived = (
             self._archive_verdict(
-                archive, outcome,
+                archive, outcome, spec.tip_sha,
                 _task_pass_summary_payload(self.name, spec, outcome.result, outcome.duration_ms),
             )
             if archive is not None else []
@@ -2885,18 +2880,19 @@ class RemoteRunner:
             _no_verdict_record_payload(self.name, self._ssh_host, sha, archive, outcome),
         )
         archived = [record] if record is not None else []
-        return archived + self._archive_remote_output(archive, outcome)
+        return archived + self._archive_remote_output(archive, outcome, sha)
 
     def _archive_verdict(
         self,
         archive: _RemoteArchiveTarget,
         outcome: _DispatchOutcome,
+        sha: str,
         pass_summary_payload: dict[str, Any],
     ) -> list[Path]:
         """Archive a parsed verdict; the files a reader of its archive_log_paths is pointed at.
 
-        A red archives its output (:meth:`_archive_remote_output`) and returns
-        those paths.  A green archives *pass_summary_payload* as its
+        A red archives its output (:meth:`_archive_remote_output`), its
+        summary naming *sha*, the commit dispatched, and returns those paths.  A green archives *pass_summary_payload* as its
         pass-summary (task 2822 fix c), then each attempt summary it shipped
         (:meth:`_archive_attempt_summaries`, task 14087), and returns the
         pass-summary path alone, or [] when that write failed.  Attempt
@@ -2905,13 +2901,13 @@ class RemoteRunner:
         task path.  Shared by :meth:`run_merge_verify` and :meth:`run_task_verify`.
         """
         if not outcome.result.passed:
-            return self._archive_remote_output(archive, outcome)
+            return self._archive_remote_output(archive, outcome, sha)
         pass_summary = self._archive_record(archive, 'pass-summary', pass_summary_payload)
         self._archive_attempt_summaries(archive, outcome.result)
         return [pass_summary] if pass_summary is not None else []
 
     def _archive_remote_output(
-        self, archive: _RemoteArchiveTarget, outcome: _DispatchOutcome,
+        self, archive: _RemoteArchiveTarget, outcome: _DispatchOutcome, sha: str,
     ) -> list[Path]:
         """Archive a remote run's output: its ssh stderr (task 1920), then its captured streams (task 1921)."""
         archived: list[Path] = []
@@ -2919,7 +2915,7 @@ class RemoteRunner:
             stderr_path = self._archive_failure_stderr(archive, outcome.ssh_stderr)
             if stderr_path is not None:
                 archived.append(stderr_path)
-        archived += self._archive_failure_streams(archive, outcome.result)
+        archived += self._archive_failure_streams(archive, outcome.result, sha)
         return archived
 
     def _archive_file(
@@ -3031,7 +3027,7 @@ class RemoteRunner:
         )
 
     def _archive_failure_streams(
-        self, archive: _RemoteArchiveTarget, result: VerifyResult,
+        self, archive: _RemoteArchiveTarget, result: VerifyResult, sha: str,
     ) -> list[Path]:
         """Archive *result*'s captured test/lint/type output streams under *archive*.
 
@@ -3053,6 +3049,8 @@ class RemoteRunner:
         The load-bearing distinguishability fields — ``timed_out``, ``category``,
         ``cause_hint`` — are threaded from the real VerifyResult so summary.json can
         distinguish infra_timeout from test_failure without re-running (task 1921 goal).
+        The summary's ``tested_commit`` is *sha*, the commit this runner dispatched
+        (task 3962).
         ``leg_resources`` lists the C4 record of each command of that leg (task 10459),
         or is None when the result carries no records: a stream stands for every
         command of its leg, never for one. A leg with no output stream (a green
@@ -3107,6 +3105,7 @@ class RemoteRunner:
                 result.cause_hint,
                 module_prefix=f'remote-{self.name}',
                 role=archive.role,
+                tested_commit=sha,
                 archive_subdir=archive.subdir,
             )
         except Exception as exc:
@@ -3323,77 +3322,6 @@ def unscoped_gate_failing_subprojects(vr: VerifyResult) -> list[str]:
     if not vr.summary:
         return []
     return [p.strip() for p in vr.summary.split(',') if p.strip()]
-
-
-# ---------------------------------------------------------------------------
-# merge_verify event honesty — retry-scope fields (task 2837, PRD D5)
-# ---------------------------------------------------------------------------
-
-
-def retry_scope_event_fields(verify_env: Mapping[str, str]) -> dict[str, Any]:
-    """Derive the merge_verify event's retry-scope fields from ``verify_env``.
-
-    Source-of-truth rationale (task 2837, PRD verify-retry-failed-only §D5):
-    the authoritative record of whether a post-merge verify ran under the D2
-    failed-only NARROWED retry contract is ``spec.verify_env`` — the env the
-    orchestrator ITSELF built and shipped to reify (merge_queue.
-    _build_retry_verify_env) — NOT a reify stdout marker (no such marker exists
-    or is parsed anywhere in the tree, and VerifyResult carries no retry-scope
-    field).  Recording the orchestrator-selected scope keeps the event honest
-    (INV-2 structured-facts-at-failure) and deterministically GREENable without
-    a cross-project reify capability.
-
-    Returns a dict with two ALWAYS-present keys (mirroring the depth/speculative
-    always-present convention, task 2340) so the survey's runtime mining
-    (milestone 5254) reads a uniform ``data.get('retry_scope')`` with no
-    per-event schema branching:
-      - ``retry_scope``: ``None`` for a full/legacy verify (no
-        REIFY_VERIFY_RETRY_SCOPE='failed_only'); ``'failed_only'`` for a
-        narrowed retry.  ``None`` is unambiguously "full green gate", so a
-        narrowed retry is never miscounted as one.
-      - ``retry_subset_sizes``: ``None`` unless narrowed; otherwise a nested
-        dict of the per-suite subset sizes.
-    """
-    if verify_env.get('REIFY_VERIFY_RETRY_SCOPE') != 'failed_only':
-        return {'retry_scope': None, 'retry_subset_sizes': None}
-    # Narrowed failed-only retry — per-suite subset sizes.  run_all/gui come
-    # from the SPACE-delimited env values.  `merge_queue._build_retry_verify_env`
-    # is the SINGLE SOURCE OF TRUTH for that format (reify word-splits both, and
-    # the gui shell-safety allowlist excludes ','); counting the same way here is
-    # what keeps producer and reader from drifting apart again.  Argless
-    # `str.split()` already drops empties, so '' counts 0 with no extra filter.
-    run_all = len(verify_env.get('REIFY_RUN_ALL_MEMBER_SUBSET', '').split())
-    gui = len(verify_env.get('REIFY_GUI_RETRY_SPECS', '').split())
-
-    def _nextest_subset_size(path_str: str | None) -> int | None:
-        """Line-count a nextest filter file, or None on any read failure.
-
-        The filter files reliably exist at emit time (verify just ran against
-        them), but the read is GUARDED so an absent key, a missing/unreadable
-        path, or a non-UTF-8/undecodable file degrades to None (INV-2
-        structured-facts-at-failure, no silent crash) rather than aborting the
-        whole merge_verify event.  The except spans (OSError, ValueError)
-        because Path.read_text() decodes as UTF-8 and raises UnicodeDecodeError
-        — a ValueError subclass, NOT an OSError — on non-UTF-8 bytes.
-        """
-        if not path_str:
-            return None
-        try:
-            return len(Path(path_str).read_text().splitlines())
-        except (OSError, ValueError):
-            return None
-
-    nextest_debug = _nextest_subset_size(verify_env.get('REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE_DEBUG'))
-    nextest_release = _nextest_subset_size(verify_env.get('REIFY_VERIFY_RETRY_NEXTEST_FILTER_FILE_RELEASE'))
-    return {
-        'retry_scope': 'failed_only',
-        'retry_subset_sizes': {
-            'run_all': run_all,
-            'gui': gui,
-            'nextest_debug': nextest_debug,
-            'nextest_release': nextest_release,
-        },
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -3717,12 +3645,6 @@ class VerifyRunnerPool:
                     'chain_items': chain_items,
                     'chain_build_ms': chain_build_ms,
                     **(dispatch_facts or MergeVerifyDispatchFacts()).event_fields(),
-                    # task 2837 (PRD verify-retry-failed-only D5): retry_scope +
-                    # retry_subset_sizes — always-present (None for a full/legacy
-                    # verify), derived from the D2 failed-only contract carried in
-                    # spec.verify_env, so a narrowed retry is never miscounted as
-                    # a full green gate.
-                    **retry_scope_event_fields(spec.verify_env),
                     **verify_event_fields(verdict),
                     **verify_known_red.known_red_event_fields(verdict),
                     **(

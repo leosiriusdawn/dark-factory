@@ -50,7 +50,9 @@ from shared.gate_declaration import gate_declaration
 from shared.git_async import run_git
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type, write_failure_reason
+from shared.project_layout import escalation_queue_dir
 from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+from shared.rider_ledger import OfferedRider, RiderApplyResult, RiderMode
 from shared.task_metadata import DoneProvenance
 from shared.task_metadata_wire import (
     METADATA_MODES,
@@ -254,6 +256,7 @@ from fused_memory.middleware.recurrence_mint import (
     mints_successor,
     remint_broken_chain,
 )
+from fused_memory.middleware.rider_carry import apply_rider_verdicts as _apply_rider_verdicts
 from fused_memory.middleware.scope_violation_escalator import ScopeViolationEscalator
 from fused_memory.middleware.soft_scope_signals import (
     SoftScopeFinding,
@@ -1685,6 +1688,7 @@ class TaskInterceptor:
             scope=scope,
             read_task=lambda carrier_id: tm.get_task(carrier_id, project_root, tag),
             proc_root=self._proc_root,
+            escalation_queue=escalation_queue_dir(project_root),
             now=datetime.now(UTC),
         )
         if isinstance(deferral_call, deferral_gate.DeferralInvalidRefusal):
@@ -2752,6 +2756,20 @@ class TaskInterceptor:
             write_lock=self._write_lock(resolve_project_id(project_root)),
             emit=self.hold_emit(project_root),
             known_roots=known_roots,
+        )
+
+    async def apply_rider_verdicts(
+        self, project_root: str, *, host_id: int, offers: Sequence[OfferedRider], mode: RiderMode,
+    ) -> RiderApplyResult:
+        """Record *host_id*'s rider *offers* on their ledgers; see ``rider_carry.apply_rider_verdicts``."""
+        return await _apply_rider_verdicts(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            host_id=host_id,
+            offers=offers,
+            mode=mode,
+            now=datetime.now(UTC),
         )
 
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:

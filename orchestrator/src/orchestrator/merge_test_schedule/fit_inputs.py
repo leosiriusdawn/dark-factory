@@ -325,7 +325,6 @@ class _ScheduledVerify:
     new_members: int
     test_leg_ran: bool
     test_leg_replayed: bool
-    retry: bool
     by_class: Mapping[FileClass, tuple[int | None, int]]
     failing: tuple[tuple[str, FileClass], ...]
     failing_overflow: int
@@ -368,7 +367,6 @@ def _parse_verify(row: Mapping[str, Any]) -> _ScheduledVerify | None:
         new_members=int(block['new_members']),
         test_leg_ran=bool(test_legs & RAN_OUTCOMES),
         test_leg_replayed=UnitOutcome.CACHE_HIT in test_legs,
-        retry=data.get('retry_scope') is not None,
         by_class={
             FileClass(cls): (_optional_int(_mapping(entry, 'by_class entry').get('files')), int(entry['files_run']))
             for cls, entry in _mapping(block['by_class'], 'by_class').items()
@@ -416,15 +414,14 @@ def _exposure(verifies: Sequence[_ScheduledVerify]) -> tuple[tuple[ClassExposure
     """§6.1's exposure: each priced class's files the verify ran, times its new members.
 
     Under log every file runs, so a class exposes all its files; a row written without ``files`` falls back to
-    the files the schedule would run, which errs toward a higher hazard. A failed-only retry examined no new file.
+    the files the schedule would run, which errs toward a higher hazard.
     A verify that replayed any module's test leg exposes nothing, even if another module's leg ran: its block
     does not say which classes' files the replayed modules hold, and leaving it out errs toward a higher hazard
     (S1). Such verifies are counted, so the readout shows what the merge cache withholds.
     """
     rows: list[ClassExposure] = []
-    first_runs = [verify for verify in verifies if not verify.retry]
-    replayed = [verify for verify in first_runs if verify.test_leg_replayed]
-    examined = [verify for verify in first_runs if verify.test_leg_ran and not verify.test_leg_replayed]
+    replayed = [verify for verify in verifies if verify.test_leg_replayed]
+    examined = [verify for verify in verifies if verify.test_leg_ran and not verify.test_leg_replayed]
     for verify in examined:
         for cls, (files, files_run) in verify.by_class.items():
             if cls in PRICED_CLASSES:

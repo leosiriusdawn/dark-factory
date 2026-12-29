@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import subprocess
 import sys
 import threading
@@ -315,6 +316,38 @@ class TestReadTaskPriority:
 
         assert read_task_priority(broken, '7') is UNKNOWN_PRIORITY
 
+    def test_a_raising_lookup_warns_once_per_exception_type(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        class FirstFailure(Exception):
+            pass
+
+        class SecondFailure(Exception):
+            pass
+
+        def first(task_id: str) -> TaskPriority:
+            raise FirstFailure(task_id)
+
+        def second(task_id: str) -> TaskPriority:
+            raise SecondFailure(task_id)
+
+        caplog.set_level(logging.WARNING, logger='orchestrator.task_priority')
+
+        assert read_task_priority(first, '7') is UNKNOWN_PRIORITY
+        assert read_task_priority(first, '8') is UNKNOWN_PRIORITY
+        assert read_task_priority(second, '9') is UNKNOWN_PRIORITY
+
+        warnings = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.task_priority' and r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 2
+        assert warnings[0].exc_info is not None
+        assert warnings[0].exc_info[0] is FirstFailure
+        assert 'for task 7;' in warnings[0].getMessage()
+        assert warnings[1].exc_info is not None
+        assert warnings[1].exc_info[0] is SecondFailure
+
     def test_an_answer_of_the_wrong_type_is_unknown(self) -> None:
         assert read_task_priority(MagicMock(), '7') is UNKNOWN_PRIORITY
 
@@ -596,6 +629,7 @@ class TestChainMembersOnTheVerifyRow:
         assert facts.event_fields() == {
             'runner_reason': 'remote_busy', 'base_relation': None,
             'chain_depth_reason': None, 'anchor_reason': None,
+            'chain_truncated_reason': None, 'chain_truncated_at': None,
             'chain_request_ids': ['mr-a', 'mr-b'], 'chain_task_ids': ['1', '2'],
         }
 

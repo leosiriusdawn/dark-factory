@@ -322,7 +322,7 @@ private config dir per profile
 `setup-host.sh` §8 wires: `cancel-with-children`, `census`,
 `curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
 `hotspot-survey`, `merge-queue`, `orchestrate`, `prd`,
-`recon-escalation-watcher`, `reflect`, `review`, `review-all`,
+`recon-escalation-watcher`, `reflect`, `refile`, `review`, `review-all`,
 `review-briefing`, `spawn`, `study`, `team`, `unblock`,
 `unblock-low-risk`, `warm`. It also removes any legacy `~/.claude/commands/`
 symlinks that pointed into `skills/` so Claude Code does not surface

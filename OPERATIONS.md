@@ -292,10 +292,10 @@ and exits 0 instead. On a ledger that predates the due list or the won't-fix acc
 - `OWNER DONE, DEBT CYCLE NOT CLOSED`: the de-flake task finished, but the ledger has not closed its cycle yet. The orchestrator's `flake-debt-resolution` background service closes such cycles hourly, as does the test's next suppression. Each pass writes one `flake_debt_resolution_pass` event (`examined`, `resolved`, `owner_unreadable`, `stop`), an empty pass included, so an hour with no event means the service is not running. A pass reads at most 50 owned rows, resuming where the last pass stopped, so a larger backlog takes more than one pass. It stops at the first owner it cannot read, so `owner_unreadable` is 0 or 1, never a count, and `stop` is then `task_client_failed`; `stop` is `ledger_unreadable` when `runs.db` could not be read, which is not an empty backlog. The first pass runs an hour after the orchestrator starts, and the resume point lives in memory, so a restart starts the walk again from the first row. A marker that survives a pass that reached its row means `get_task` kept failing, and the orchestrator log's `could not read owner` warning says why.
 - `OWNER CANCELLED OR GONE`: the next suppression files a replacement. If a human cancelled the owner under a won't-fix ruling, record that ruling so the row reads `ACCEPTED` instead (see *Recording a won't-fix acceptance* below).
 - `owner=N (cancelled) ACCEPTED won't-fix: <ruling> (accepted <time>)`, or `(gone)` for an owner the read did not find: a cancelled or gone owner whose won't-fix ruling was recorded for this cycle and owner. The row is still open, but it carries no `OVER-AGE` marker and is counted as `accepted=`, not as `owner_closed=` or `over_age=`. A row reads `ACCEPTED` only from a live owner read that finds the owner still cancelled or gone; when the owners are not read, or the read fails, it renders as before.
-- `(deferred: filed, never released)` is a note, not a breach.
+- `(deferred: half-filed, or held by its deferral)` is a note, not a breach. A half-filed owner is released by the next suppression or drain attempt; a held one was parked on purpose (any `metadata.deferral` other than `planning`) and still owns the test.
 - `owner liveness: READ FAILED`: no row carries a marker because nothing could be read, not because the owners are healthy, and both counts read `n/a`.
 
-**The drain's escalation.** When any item has waited on the due list for more than 30 minutes, the drain opens one level-1 `infra_issue` escalation (task id `__flake_debt_due_stale__`, role `orchestrator-flake-debt-drain`) naming how many items are stale, the oldest, its test and its last error, amends it as that changes, and resolves it itself once no item is stale. The usual cause is fused-memory being unreachable (`last_error` reads `task_client_failed`): restore fused-memory and the drain catches up on its own; nothing needs re-filing. A `no_owner` that persists means the task store refused the filing (the orchestrator log carries its reply), which the drain cannot cure: escalate to the operator, since `orchestrator flake-ledger` is read-only and cannot set an owner. `ancestry_unreadable` means the drain could not tell whether the observation's merge sha contains the finished de-flake task's fix (`git merge-base --is-ancestor` failed, for example because the sha is gone); `owner_deferred` means a filed task has not left `deferred`. If you resolve the escalation while items are still stale, the drain does not re-open it for those items; it opens a new one only for items that become stale later.
+**The drain's escalation.** When any item has waited on the due list for more than 30 minutes, the drain opens one level-1 `infra_issue` escalation (task id `__flake_debt_due_stale__`, role `orchestrator-flake-debt-drain`) naming how many items are stale, the oldest, its test and its last error, amends it as that changes, and resolves it itself once no item is stale. The usual cause is fused-memory being unreachable (`last_error` reads `task_client_failed`): restore fused-memory and the drain catches up on its own; nothing needs re-filing. A `no_owner` that persists means the task store refused the filing (the orchestrator log carries its reply), which the drain cannot cure: escalate to the operator, since `orchestrator flake-ledger` is read-only and cannot set an owner. `ancestry_unreadable` means the drain could not tell whether the observation's merge sha contains the finished de-flake task's fix (`git merge-base --is-ancestor` failed, for example because the sha is gone); `owner_deferred` means a filed task is still parked by its own planning filing, whose `commit_planning` has not landed; an owner held by any other deferral settles its item. If you resolve the escalation while items are still stale, the drain does not re-open it for those items; it opens a new one only for items that become stale later.
 
 **The health sweep's escalations.** The report escalates nothing; the orchestrator's `flake-ledger-health` background service does, from the same counters. It wakes every minute and runs a pass once `flake_ledger.health_sweep_interval_secs` (default 900, 15 minutes) has passed since its last one. Each pass files born-at-L2 `critical` records under role `orchestrator-flake-ledger-health`, each with a task id beginning `flake-ledger-`, in exactly three categories. An individual suppression never escalates.
 
@@ -515,10 +515,101 @@ under heavy concurrent verify load the store can miss legs. That covers:
   were written and none parsed, ships no outcomes: its verdict stands, its
   run key has no `verify_run` row, and the dispatcher logs one WARNING.
 
-Nothing else writes rows yet: on-main probes, the history leg
+Among verifies nothing else writes rows yet: on-main probes, the history leg
 (`merge_lane/history_leg.py`), the merge-lane gates that call
 `run_verification` directly, and the CLI `verify-merge` path. Their absence
-from the store is not evidence a verify did not run.
+from the store is not evidence a verify did not run. The one writer that is
+not a verify is an agent's own pytest runs in its worktree, below.
+
+#### Agent worktree sessions (stage `worktree`, task 12334)
+
+**What writes it.** Every agent dispatch through `TaskWorkflow._invoke`, of
+every task role and on every backend, records each pytest session the agent
+runs in its task worktree, gated by `record_agent_pytest_runs` (green tier,
+default true; false is the kill switch, applied from the next invocation).
+Steward, harness, `review_checkpoint`, `dry_run_unblock` and eval dispatches
+do not go through `_invoke` and record nothing.
+
+**How the recorder loads.** `invoke_agent(pytest_record_dir=...)` gives every
+spawn `shared/src/shared/agent_pytest_recording.py::with_agent_pytest_recording`:
+`DF_AGENT_PYTEST_RECORD_DIR` names the record dir, and two entries are appended
+to `PYTHONPATH`. The first is the record dir, into which
+`orchestrator/src/orchestrator/agent_pytest_runs.py::open_record_dir` has
+written a `df_agent_pytest_recorder-1.dist-info` (its content is owned by
+`shared/src/shared/agent_pytest_recording.py`). The second is
+`shared/src/shared/_pytest_agent_recorder/`, which holds only the plugin
+module. pytest's entry-point autoload finds the dist-info's `pytest11` entry
+point in the first and imports the module from the second, under whatever
+interpreter the agent runs, a worktree without a `.venv` included, provided it
+is Python 3.9 or later with pytest 7 or later. That floor's home is the module
+docstring of `shared/src/shared/_pytest_agent_recorder/_df_agent_pytest_recorder.py`,
+and `shared/pyproject.toml`'s ruff `per-file-target-version` holds it. The tree
+tracks no dist-info. The two entries travel together: measured, a
+`PYTHONPATH` holding the record dir without the module dir makes pytest exit 1
+with `No module named '_df_agent_pytest_recorder'`. The inverse transform and
+the plugin's own scrub always remove both. Consequences:
+
+- An agent that replaces `PYTHONPATH` (`PYTHONPATH=. pytest`), runs
+  `python -I`, or sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD` records nothing,
+  silently; its run is otherwise unchanged.
+- At default verbosity a recorded session's `plugins:` header line names
+  `df-agent-pytest-recorder-1`. That is the only output difference (`-q`
+  prints no header).
+- `pip list` or `pip freeze` run under an agent env lists the recorder too.
+
+**What it records.** Per session: the args, the invocation dir and rootdir
+(worktree-relative), `HEAD`, the tracked files that differ from it at session
+start, and the exit status. Per test: the outcome, folded over its phases in
+verify's order (a failed call is `fail`, a failed setup or teardown `error`),
+and a failed collector as an `error` of its own node id. Not recorded:
+
+- a pytest session nested in another (the recording session removes its own
+  env from `os.environ` at configure, so its tests and their children see an
+  unrecorded run's env, and a session with `PYTEST_CURRENT_TEST` set never
+  records);
+- xdist workers (the controller records what they report);
+- verify's own runs (`verify.py::_target_subprocess_env` strips the env, so
+  `orchestrator verify` run in an agent shell does not record as the agent);
+- a session whose git toplevel is not the worktree.
+
+**Where the files live.** `<worktree>/.task/agent-pytest/<invocation key>/<run_key>.jsonl`,
+one per session, plus `write-errors.jsonl` when the recorder could not write
+(it never fails or prints in the agent's run; the orchestrator logs one
+WARNING per line at ingestion). The same dir holds the recorder's dist-info
+and a `.gitignore` of `*`, so an agent's `git add -A` never commits it, even
+in a project whose own ignores do not cover `.task/`.
+At the end of the invocation, `orchestrator/src/orchestrator/agent_pytest_runs.py`
+ingests a dir that holds any `*.jsonl` on a worker thread, and removes it once
+every session is stored. A dir that holds none (the agent ran no pytest) is
+removed inline, entry by entry, with no thread hop and no recursive delete. An invocation the orchestrator never saw
+end leaves its dir until worktree teardown.
+
+**How it is stored.** A session is a `verify_run` with stage `worktree`,
+runner `local`, `attempt` 0, `base_sha`, `chain_task_ids` and
+`dispatch_reason` NULL, `sha` the session's `HEAD`, and `recorded_at` the
+session's start, plus one `worktree_session` row. Its `leg` is its rootdir,
+or `__global__` at the worktree top. A worktree run ran exactly the tests the
+agent selected, so a test's absence from it means "not run", never "passed",
+and a dirty tree means its `sha` is not what ran: read `dirty_files`.
+
+```bash
+# One task's agent sessions and what failed in each
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT r.recorded_at, s.agent_role, s.agent_session_id, r.sha, s.dirty_files, s.args,
+       s.exit_status, n.node_id, np.outcome, np.exc_type, np.message
+FROM worktree_session s JOIN verify_run r ON r.id = s.run
+LEFT JOIN test_non_passing np ON np.run = r.id LEFT JOIN test_node n ON n.id = np.test
+WHERE r.task_id = '12334' ORDER BY r.recorded_at, np.id;"
+```
+
+**What it costs.** Measured 2026-12-14 on CPython 3.13.9, pytest 9.0.3, xdist
+3.8.0: `python -m pytest -q -p no:cacheprovider` over one file of 5 trivial
+tests, 20 runs alternating with and without the spawn env, took a median
+1036 ms plain and 1053 ms recorded, 17 ms more per session. Of that, the two
+git calls at session start take a median 6.1 ms (`rev-parse`) and 6.0 ms
+(`diff`).
+Writing the dist-info into the record dir adds two small files once per
+invocation and no per-session work.
 
 **The wire cost.** A passing or skipped case crosses as a `[node id,
 seconds]` pair, a failure or error as a full row with its exception type and
@@ -533,12 +624,13 @@ rows off the event loop, then drops the outcomes from the result it returns.
 
 | Table | One row per | Key |
 |---|---|---|
-| `verify_run` | recorded verify run: `stage`, `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `verify_run` | recorded verify run: `stage` (`task`, `merge`, or `worktree` for an agent's own session), `runner` (`local` or a remote runner's name), `task_id`, `attempt` (1 for a merge verify), `sha` (the verified commit), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `dispatch_reason` (below), `recorded_at` (its first leg) | `run_key` (unique), `id` |
 | `test_file` | test file, repo-relative path | `id`; `path` unique |
 | `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
 | `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
 | `test_file_run` | test file × run × leg, with summed counters | `(file, run, leg)` |
 | `test_non_passing` | failing or erroring execution: `leg`, `segment`, `outcome`, `exc_type`, `message` (first line, at most 500 chars) | `id` |
+| `worktree_session` | stage `worktree` run: `agent_session_id`, `agent_role`, `args` (JSON array), `invocation_dir`, `rootdir` (worktree-relative, `.` at the top), `dirty_files` (JSON array; NULL when git could not say), `exit_status` (NULL when the session never finished) | `run` (a `verify_run.id`) |
 
 `leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
 `__global__` for a leg with none. `segment` is the segment label of a
@@ -565,14 +657,21 @@ with `(r.dispatch_reason IS NULL OR r.dispatch_reason NOT IN ('cross_check',
 'red_confirm'))`. `test_day` has no run column, so its per-day aggregate
 cannot be split by reason: its `local` rows include the re-runs.
 
+A worktree run's `dispatch_reason` is NULL, because no dispatcher chose where
+an agent's own run ran, so that filter admits it: a verdict count must also
+exclude `r.stage = 'worktree'`. `test_day` carries `stage` in its key, so its
+worktree rows separate cleanly.
+
 **Counters.** `executions` counts every testcase, skips included; `failures`,
 `errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
 call and teardown). A test that fails and then errors in teardown is one
 `fail` execution carrying both testcases' seconds. Only `fail` and `error` are
 non-passing and get a `test_non_passing` row; skips are counted, never listed.
+For a worktree run, `seconds` sums the setup, call and teardown report
+durations pytest gave the recorder, not junit time.
 A file-run is green when no leg of that run failed or errored it. That green
 covers only the tests the run executed: tests the per-test verify cache
-replayed, and tests a failed-only retry or a narrow merge gate left out, are
+replayed, and tests a narrow merge gate left out, are
 absent from the run, not passed in it. Compare `test_file_run.executions`
 across runs to spot a partial one.
 
@@ -644,6 +743,17 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 with remote runners recording. Nothing prunes the store yet: the verify-logs
 cap and `verify.py::_prune_archive` do not touch it, and its retention policy
 is task 13392.
+
+### The landing test probe (`data/orchestrator/landing_test_probe.db`)
+
+After each landing, the `landing-test-probe` background service runs the
+pre-edit versions of the test functions the landing edited against the landed
+source, and records each one's outcome beside `verify_outcomes.db` (task 12338).
+It never gates or delays a merge. Read it with
+`orchestrator landing-probe landing <sha>` and its `tests`, `files` and
+`exceptions` siblings, and run a pass by hand with `orchestrator landing-probe run`.
+The off switch is `landing_test_probe.enabled: false` plus a restart. What a
+row means and what it does not: `docs/landing-test-probe.md`.
 
 ### Red task verifies and the green that follows
 
@@ -942,7 +1052,7 @@ would have got wrong: main was blamed, yet no other task failed alike within
 ### Reading a task-verify admission wait
 
 Before a gated verify leg (role `task`, a task's own verify, or role
-`background`, the main-tip sweep and the review checkpoint) takes its
+`background`, the review checkpoint) takes its
 cross-process flock slot in `shared.verify_admission`, it queues in an
 in-process admission gate (`orchestrator/src/orchestrator/verify_admission_gate.py`).
 The gate decides whose turn it is. The flock stays behind it as the
@@ -2171,7 +2281,7 @@ session:
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included; its `count: 0` is attributable to the query, and it answers for this server's queue only |
 | `mcp__escalation__get_merge_queue` | Live merge-queue snapshot: in-flight/queued items, conflict graph, frozen verify prefix |
 | `mcp__escalation__merge_status` | One merge request's state, by `request_id` / `task_id` / `branch` |
-| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`) or `unowned` (the orphan) |
+| `mcp__escalation__get_merge_halt_status` | Whether the merge queue is currently halted (`halted`): by a lane halt (`lane_halted`, owning escalation `owner_esc_id`) or by the restart drain's admission halt (`admission_halt`: `holder`, `since_ts`, `reason`). `lane_halt_kind` says why the lane is halted: `escalation` (resolve `owner_esc_id`), `operator` (a sanctioned halt, `operator_halt`: `reason`, `holder`, `since_ts`; lifted by `unhalt_merge_queue`, and kept across a restart) or `unowned` (the orphan) |
 | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection (what a task is doing *right now*) |
 | `mcp__escalation__get_warm_lane_status` | The task-dispatch warm-lane pool: its census (`size` / `n_free` / `n_assigned_dispatched` / `n_pinned_non_dispatched` / `n_unknown_dispatch` / `n_quarantined`) plus one row per lane, giving the in-memory `state`, the assigned `task_id`, whether that task is `dispatched`, and the durable `.lane-state` record (`record_state`, `record_task_id`). For PINNED triage, read the rows whose `dispatched` is `false`; `null` there means unknown or not assigned. A row with `state` null is a record-only lane. A set `records_error` means the durable records were unreadable: every `record_*` and `census.n_quarantined` is then null. `enabled: false` with `unavailable_reason` means the pool is off |
 | `mcp__fused-memory__get_tasks` / `get_task` | Full task tree, or one task's full record |
@@ -2853,6 +2963,41 @@ candidates, subject to the same `project_root` re-test. A released record still
 needs its human disposition (for example, a WIP recovery branch to reapply),
 but it no longer appears as `owner_esc_id` in `get_merge_halt_status`.
 
+**What the lane keeps across a restart** (task 11061, PRD
+`plans/merge-pool-batches-prd.md` ruling L12). An operator halt from
+`halt_merge_queue` is kept in
+`data/orchestrator/guards/merge_lane/operator_halt.json` and restored at the
+next start with its reason, holder and `since_ts`: it still reads as
+`lane_halt_kind: operator` and has no age bound. It is lifted by
+`unhalt_merge_queue`, or by resolving an escalation halt raised on top of it,
+since that resolution's `unhalt_wip` clears every halt
+(`orchestrator/src/orchestrator/merge_lane/halt.py::HaltState.lane_halt_kind`).
+The cross-check divergence halt ("suspected red main",
+`orchestrator/src/orchestrator/merge_lane/verify_cross_check.py`) is the same
+record with holder null: it is also kept, reads as `operator` after a restart,
+and lifts the same way. The lane's budgets sit in
+`data/orchestrator/guards/merge_lane/lane_state.json`: the per-task verify
+timeout and full-disk counters, the per-request landing
+retries (lost CASes and gate re-verifies, docs-lane landings included), and
+the per-branch conflict bounces and chain generations. They keep today's
+clear points (a requeue still starts a request's landing retries afresh) and
+drop after 7 days untouched, so a restart never refunds a spent budget. The
+recent-verify window comes back with its probe round, minus any outcome older
+than 8 hours, so a restarted lane does not act on stale flakiness.
+`get_merge_queue` shows a waiting entry's `bounces` and the window as
+`speculation.recent_verify`.
+
+Nothing but a clear point or the 7-day bound resets a budget now. A task abandoned at
+dequeue after `MAX_POST_MERGE_VERIFY_TIMEOUTS` stays abandoned at every later
+submission until its `verify_timeout` row is 7 days untouched, and the abandon
+itself does not touch the row. Once its hang is fixed, give it a fresh budget
+by hand: stop the orchestrator, delete from `lane_state.json` the entry whose
+`value` reads `"kind": "verify_timeout", "subject": "<task id>"` (the entry's
+key is opaque; deleting the whole file refunds every budget and empties the
+recent-verify window), then start it. The other budgets reset the same way.
+Edit the file only while the orchestrator is stopped: a running process merges
+its own cached rows back over the file at its next write.
+
 #### `park_lock_contended` — a blocked merge, **not** a halt
 
 Contrast the two categories above, and `stash_failed` (which *does* halt:
@@ -3161,6 +3306,78 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). A carrier hold covers that gap as well. Re-read the
 task after any non-landed outcome.
+
+### Deferral sweep: releasing lapsed holds (task 6526)
+
+Every running orchestrator runs a `deferral-sweep` background service
+(`orchestrator/src/orchestrator/deferral_sweep.py`). It is the only thing
+that releases a `deferred` task on its own. It keeps running while the
+scheduler is halted. Each pass reads every `deferred` row and acts on its
+`metadata.deferral` kind (kinds: `docs/task-authoring.md` §9 "Deferring a
+task"):
+
+- **`until_condition` past its `expires_at`** → released to `pending`, cause
+  `expired`.
+- **`held_by_session` whose holder process is dead** → one informational
+  notice the first time the sweep sees it dead (below). After the hold's
+  `grace_secs` of observed death the row is released to `pending`, cause
+  `holder_lost`. A live holder is never notified or released, however long it
+  waits. A holder on another host, or one whose liveness cannot be read, is
+  held and surfaced.
+- **Every other kind** is never released. A missing or invalid record is
+  surfaced.
+
+Guards on a release:
+
+- A row with a live claimant is skipped.
+- A `holder_lost` release waits while the merge lane holds the task, or while
+  the merge lane cannot be read.
+- No dead holder's row is released before its notice is on file.
+- While the scheduler is paused nothing is written. The pass counts the row
+  as `would_flip`, and the notice says the release waits for the resume.
+- Each release is a compare-and-set on the record the sweep read
+  (`expected_stamped_at`). A session that re-stamps the hold first wins.
+- A write that echoes no `deferral_cleared` means fused-memory predates the
+  deferral gate. The sweep surfaces the row and stops releasing for that pass.
+
+Death is timed from when this process first saw the holder dead, in memory,
+so an orchestrator restart starts the grace again. The notice is not filed
+twice: the sweep looks for an existing one, in any status, before filing.
+
+**Holder notices.** A notice is a level-2, severity `info` record, category
+`deferral_holder_lost`, role `orchestrator-deferral-sweep`, filed on the
+sentinel `task_id` `deferral-holder:<host>:<boot_id[:8]>:<pid>:<start_ticks>`.
+It names the held tasks with their worktrees and branches, and when they will
+be released. Nothing waits on it. The L2 watcher closes it with action
+`close_only` once read (`skills/escalation-watcher/SKILL.md`
+"`deferral_holder_lost`"), and never re-pends the tasks from it. To keep the
+hold, `/resume` the session and re-stamp the hold with the new pid within the
+grace.
+
+**A release that keeps failing.** When the write to `pending` fails on
+`deferral_flip_failure_streak` passes in a row against the same record, the
+sweep files one born-at-L2 `urgent` record, category `deferral_flip_stuck`,
+task id `deferral-flip:<task id>`. Once that record is on file, it stops
+retrying that task until the task's deferral record changes. Until then (no
+escalation queue, or a filing that failed) it keeps retrying both the release
+and the filing on every pass.
+
+**Keys** (restart-only: read once when the service registers, so a
+`reload_config` edit takes effect only after a restart):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `deferral_sweep_enabled` | `true` | register the service at all |
+| `deferral_sweep_interval_secs` | 60 | seconds between passes; at most `shared/src/shared/task_deferral.py::LAPSE_OVERDUE_AFTER_SECS` / 2, so an expiry cannot go overdue between passes |
+| `deferral_flip_failure_streak` | 5 | consecutive failed releases of one record before `deferral_flip_stuck` |
+
+**Events.** `deferral_sweep_pass` (`evaluated`, `flipped`, `would_flip`,
+`notified`, `surfaced`, `failed`) is edge-triggered. It is written only for
+a pass that released, would have released, notified or failed, or whose
+surfaced set changed. A quiet stretch with no such event is normal, not a
+stopped service. Each release also writes one `deferral_expired` event
+(`task_id`, `kind`, `cause`, `record`). A newly surfaced hold is logged at
+WARNING as `deferral sweep: newly surfaced holds`.
 
 ### Restart rejoin: a recovered merge request that failed fixably (task 10216)
 
@@ -4279,7 +4496,7 @@ cleanup. What bounds each class:
 | `df-verify-*.scope` on a remote host | a verify controller that died while its scope ran | nothing automatic: this tool, or a reboot. 2829's `orchestrator/src/orchestrator/verify.py::reap_leftover_verify_scopes` sweeps only the orchestrator's own host (follow-up ticket `tkt_0RX7YZB882KPFAWE04DKAKQ81X`) |
 | gate checkouts under `dark-factory-gate/` | one per gate sha | 6565's `orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.launch_remote_reapers`, 7 days idle. A reaped sha's `.build-<sha>.lock` is unlinked with it, under that lock, and a failed ensure unlinks its own (task 8519). Only an ensure killed before its clone creates the sha dir leaves an orphan lock; the protocol is in the header of `orchestrator/src/orchestrator/remote_gate/reap-gates.sh`. |
 | reify `_merge-verify/target` | reify merge verifies | the 7042 trim timer (reify-owned) |
-| `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
+| `_mainsweep-*` / `_mainprobe-*` | main-tip sweeps (retired, code removed by task 12492: only leaked trees remain, and the band stays protected) and probes | 5584 / 6794, on the workstation warm-lanes pool, not the laptop |
 | numeric task worktrees from 2026-03..04 | one-time residue; no orchestrator runs on the laptop | this tool; no live generator. The tool refuses any repo holding a task store, so it cannot reach a live orchestrator's task worktrees; `--class verify-scope` alone still runs on an orchestrator host |
 
 The tool never touches a checkout's untracked paths (SETUP.md §12), which
@@ -4754,6 +4971,21 @@ write it.
   only retune by restarting gets silenced by ignoring it. A widened window does
   not restore transitions already evicted under the narrower one; the count
   catches up over the new window.
+- `api_health.*` (tasks 3327, 3328): the provider-health breaker
+  (`orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy`),
+  read at call time, with its thresholds retuned onto the live gate at each
+  report. A trip files ONE `api_degraded` L1 on `__api_degraded__` per
+  orchestrator (`orchestrator/src/orchestrator/api_degraded.py::ApiDegradedLifecycle`),
+  in place of a per-task storm. It needs no action and resolves itself
+  (benign) when the gate closes on two consecutive successful invocations, or
+  at the next invocation after `api_health.enabled` is set false, which is the
+  kill switch for the whole breaker. Once the outage outlives
+  `api_health.max_open_before_l2_hours`, counted from the original trip, a
+  born-at-L2 that pages a human supersedes the L1; steward suppression ends at
+  that same instant. The gate is in memory, so a restart resolves the prior
+  run's record and a renewed outage files a fresh one. The dashboard
+  Overview's "Provider health · 5xx" strip shows the `api_error` row stream
+  behind it.
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
@@ -4908,6 +5140,12 @@ write it.
   apart from them. An eval axis
   (`<candidate>@one-step`, `plans/live-shadow-eval-prd.md` decision 14); no
   production config sets it. Read at each brief, cap check and route.
+- `plan_growth_revalidation_commits` (default `20`, `0` disables; task 5732).
+  How many more own commits a task branch must carry than when an architect
+  last reviewed its plan before an EXECUTE iteration head re-runs the
+  architect revalidation pass. Read at each iteration head, so a retune
+  applies from the next one. Normative home:
+  `orchestrator/src/orchestrator/config.py::OrchestratorConfig.plan_growth_revalidation_commits`.
 - `claude_md_in_system_prompt` (default `[]`; task 10454). Each role named
   (by `role.name`: TaskWorkflow roles, `steward`, `deep_reviewer`) gets its
   session directory's `CLAUDE.md` and `~/.claude/CLAUDE.md` appended to its
@@ -5774,32 +6012,49 @@ Three restart mechanisms act on the orchestrator fleet. They're
 deliberately kept orthogonal — don't conflate them when debugging a
 restart:
 
-- **Liveness = brokenness.** `main()`'s pass over the **`WATCHED`
-  orchestrator units** revives a dead unit on either of two signals. It is
-  capped to one revive per unit per `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS`
-  (900s), on per-unit clocks under `data/orchestrator/liveness-restart/`, and
-  the one cap covers both signals. It is not gated by any fleet-wide clock and
-  never stamps one. The port-probe signal (wedged or port-down) is
-  unchanged. Under systemd socket activation each unit's escalation port is
+- **Liveness = brokenness.** The fleet tier's liveness row
+  (`scripts/orchestrator-watchdog.py::FLEET_TIER`, run by
+  `scripts/_supervision.py`'s liveness pass) walks the service of **every
+  installed `orchestrator-*.socket` unit**, so a new project's orchestrator
+  is supervised once its socket is installed and enabled, with no watchdog
+  edit. A unit that is not enabled is skipped (`skipped-disabled`), since
+  disabling it is explicit operator intent. A tick whose enumeration finds
+  no socket journals one WARNING naming the glob (`orchestrator-fleet: no installed socket matches
+  orchestrator-*.socket, ...`), since that is also how a failed
+  `list-unit-files` arrives. Each unit is probed on its socket's port and revived on the first
+  dead tick (streak 1) on either of two signals: the port is not listening,
+  or the port listens but the unit's ActiveState is `inactive` or `failed`
+  (`scripts/_supervision.py::DEAD_ACTIVE_STATES`). The second signal exists
+  because under systemd socket activation each unit's escalation port is
   held by its own `.socket` unit, so it can keep reading LISTEN across a
-  dead service; `main()` therefore also asks systemd's ActiveState
-  (`_unit_active_state()`) whenever the port IS up, and revives on
-  `inactive`/`failed` (`UNIT_DEAD_ACTIVE_STATES`) exactly as it would a down
-  port — a transitional state (`activating`/`deactivating`/`reloading`) is
-  never treated as dead, since a unit mid-restart can take up to 90s to
-  settle. Reviving no longer calls `systemctl stop`: `restart_unit()` is
-  `reset-failed` (targeting the unit AND its `.socket` sibling) then
-  `restart --no-block`, so a revive never closes a socket-activated unit's
-  listening socket out from under an open MCP connection. A single
-  wedged-unit revive is not a fleet deploy. A unit in
-  `Result=start-limit-hit` is **not** revived: no `reset-failed`, no restart.
-  It stays down with its crash-loop page open (see "Crash loop" below). The
-  cap is sized so a unit that dies again straight after each revive is revived
-  at most four times an hour, not once per 60s tick, while a genuinely wedged
-  unit still waits at most 15 minutes after an earlier revive. This cap and
-  the start-limit-hit hold are scoped to those units: `fused-memory.service`
-  is deliberately kept out of `WATCHED` and has had its own streak-gated,
-  rate-capped liveness pass since task 3764 — see
+  dead service. A transitional state (`activating`/`deactivating`/`reloading`)
+  is never treated as dead, since a unit mid-restart can take up to 90s to
+  settle. Neither signal sees a hung service behind a held socket: the
+  socket keeps the port listening and the service stays `active`, so it
+  reads healthy. A third signal catches that case: a fleet heartbeat older
+  than 900 s on 3 consecutive checks (see "Wedged orchestrator" below). A revive is
+  `scripts/_systemd.py::Systemd.revive`: `reset-failed`
+  (targeting the unit AND, when systemd reports it loaded, its `.socket`
+  sibling) then `restart --no-block`, never `systemctl stop`, so a revive
+  never closes a socket-activated unit's listening socket out from under an
+  open MCP connection. Revives are capped to one per unit per
+  `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` (900s), and the one cap covers
+  all three signals. Its clock is each unit's `UnitState.last_revive` in the fleet
+  tier's state file (`SUPERVISION_STATE['orchestrator-fleet']`,
+  `data/orchestrator/watchdog-orchestrator-fleet.json`, override
+  `ORCH_WATCHDOG_STATE`). A unit whose socket is uninstalled keeps its entry
+  there until every window the row reads it over has passed (1800s at the
+  defaults), and the next tick whose enumeration finds any socket then drops
+  it. Liveness is not gated by any fleet-wide clock and
+  never stamps one. A single unit's revive is not a fleet deploy. A unit
+  in `Result=start-limit-hit` is **not** revived: no `reset-failed`, no
+  restart. It stays down with its crash-loop page open (see "Crash loop"
+  below). The cap is sized so a unit that dies again straight after each
+  revive is revived at most four times an hour, not once per 60s tick, while
+  a genuinely dead unit still waits at most 15 minutes after an earlier
+  revive. This cap and the start-limit-hit hold belong to the fleet row:
+  `fused-memory.service` is its own tier row, with a streak-gated,
+  rate-capped liveness policy since task 3764. See
   [fused-memory liveness revive](#fused-memory-liveness-revive) below.
 - **Staleness = a scheduled fleet deploy.** The watchdog's staleness pass
   is the backstop: *intended* to cap the fleet at one redeploy per 72 hours
@@ -5828,6 +6083,33 @@ restart:
   AFTER the 8h window opens before it will act, so the event-driven
   coordinator gets first refusal at each boundary (task 4754). Neither
   force-fire setting above is that head start.
+
+  The pass is the fleet tier's staleness row
+  (`scripts/orchestrator-watchdog.py::FLEET_TIER`), run by
+  `scripts/_supervision.py::staleness_pass` in this order. First, every
+  tick and before any clock gate, the lease-overrun page
+  (`orchestrator-fleet-lease-overrun`, critical, `infra_issue`, at most
+  hourly, its spacing recorded in the tier's state file). Then the min
+  interval on the fleet clock, the head start, the module-removal waiver
+  below, the held lease, and the newest watched commit with its grace. Then,
+  for each installed socket's service that is running, the enabled gate, the
+  startup grace, and whether its `ExecMainStartTimestamp` predates that
+  commit. Last, a re-check of the min interval and the lease immediately
+  before one `--drain` delegation, registered as
+  `orch-fleet-staleness-redeploy.service`. The watchdog's own unit has no
+  socket, so it is never walked. Hold lines are journaled at most once per
+  `SKIP_LOG_INTERVAL_SECS` (1800s) per gate, bucketed through the tier's
+  state file. A lease skip journals every tick, and a delegation names the
+  tier, every stale unit, its start epoch and the commit epoch.
+
+  `scripts/orchestrator-watchdog.py --report` prints the fleet table from
+  the same engine through the same host, read-only. Its rows are the running
+  `orchestrator-*.service` units, then each installed socket's unit that is
+  not running, which reads `not-running`. VERDICT is raw start-versus-commit
+  staleness with no gate applied, and the exit code is 1 iff a running unit
+  reads `stale`. The columns are START, CODE-SHA, HEARTBEAT-AGE, NEWEST
+  WATCHED COMMIT, RESTARTS, LIVENESS (`unwatched` for a unit with no socket),
+  VERDICT, DEPLOY-AGE, MERGE-IDLE and WOULD-DEFER.
 - **Coordinator = the polite, event-driven trigger for that same deploy.**
   It fires on a clean idle window, or force-fires after
   `orchestrator_restart_force_fire_after_secs` (default 4500s / 75 min) of
@@ -5835,11 +6117,11 @@ restart:
   shared 8-hour clock. Since task 5371 it passes `--drain` too (it is still
   disabled by config until task 5020).
 
-**Crash loop (task 8270).** On every tick `main()` reads
-`systemctl --user show -p NRestarts,Result` for every `WATCHED` unit before
-the enabled and startup-grace gates, because the grace window is what hid the
-2026-10-26 loop. Disabled units are sampled too. The samples are kept in
-`data/orchestrator/watchdog-restart-rate.json`. The watchdog files one
+**Crash loop (task 8270).** On every tick the fleet row's crash-loop gate
+reads `systemctl --user show -p NRestarts,Result` for every installed unit
+before the enabled and startup-grace gates, because the grace window is what
+hid the 2026-10-26 loop. Disabled units are sampled too. The samples are kept
+in each unit's entry of the fleet tier's state file. The watchdog files one
 born-at-L2 `critical` escalation, task `orchestrator-crash-loop-<unit>`
 (agent role `orchestrator-watchdog`, category `infra_issue`), into
 dark-factory's `data/escalations` via `escalation submit` when either holds:
@@ -5862,10 +6144,12 @@ filed until the unit leaves start-limit-hit. To find the cause, read
 `journalctl --user -u <unit>`, then the project's runs.db `exit_reason` /
 `startup_completed_at` columns (startup-hardening task γ). Once the cause is fixed, restore the unit with
 `systemctl --user reset-failed <unit> && systemctl --user start <unit>`.
-`WATCHED` is the detector's unit set; the `--report` RESTARTS column covers
-every running orchestrator unit. Code:
-`scripts/_watchdog_crash_loop.py::crash_loop_pass`; the reader is
-`scripts/orchestrator-watchdog.py::_unit_restart_status`.
+The installed sockets are the detector's unit set; the `--report` RESTARTS
+column covers every running orchestrator unit. Code: the engine's crash-loop
+gate in `scripts/_supervision.py`, which calls
+`scripts/_watchdog_crash_loop.py::observe_unit` and pages through
+`Host.file_page`; the NRestarts/Result parser is
+`scripts/_watchdog_crash_loop.py::restart_status`.
 
 Env knobs for the crash-loop detector and the orchestrator revive cap. All
 are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
@@ -5874,11 +6158,115 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `ORCH_RESTART_RATE_ALARM_COUNT` | `5` | **Clamped to >=1.** `0` would page every unit on zero growth. |
 | `ORCH_RESTART_RATE_ALARM_WINDOW_SECS` | `1800` | **Clamped to >=1.** Also the one-page-per-unit dedup window. |
-| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap, without even reading the clock. |
-| `ORCH_RESTART_RATE_STATE` | `data/orchestrator/watchdog-restart-rate.json` | Path override for the detector's samples (not a duration). |
+| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. 1800 or more falls back to `900`: see "Storm ceilings". |
 | `ORCH_CRASH_LOOP_QUEUE_DIR` | `data/escalations` | Path override for the queue pages are filed into (not a duration). |
-| `ORCH_LIVENESS_RESTART_CLOCK_DIR` | `data/orchestrator/liveness-restart` | Path override for the per-unit revive clocks (not a duration). |
 | `ORCH_WATCHDOG_UV_BIN` | `/home/leo/.local/bin/uv` | The uv that runs `escalation submit`. Absolute, because the watchdog unit sets no PATH. |
+
+The samples and the revive clocks both live in the fleet tier's state file.
+The first tick after the deploy that moved them there started that file from
+empty state, so `data/orchestrator/watchdog-restart-rate.json` and
+`data/orchestrator/liveness-restart/` are no longer read.
+
+**Wedged orchestrator (stale heartbeat, task 9854).** An orchestrator whose
+event loop has stopped keeps its socket's port listening and stays
+`ActiveState=active`, so both probe signals read it healthy. The third
+signal is its fleet heartbeat.
+`orchestrator/src/orchestrator/harness.py::Harness._write_merge_heartbeat`
+writes `data/fleet/<unit>.json` (override `ORCH_FLEET_DIR`) from the event
+loop every `merge_heartbeat_interval_secs` (15 s), so a stopped loop stops
+refreshing it. After a healthy probe, the fleet row's wedge signal
+(`scripts/_supervision.py::HeartbeatProbe`, 900 s, streak 3) reads the
+heartbeat's `ts_epoch`. It counts the age from the later of that stamp and
+the unit's instance start (`ExecMainStartTimestampMonotonic`), so a stamp
+left by the previous instance never counts against a new one. A check is
+stale when the age exceeds 900 s. Stale checks count on their own heartbeat
+streak, apart from the dead-unit streak, and advancing either zeroes the
+other. The third consecutive stale check, about 17 minutes after the loop
+stopped, takes the dead unit's tail: the storm ceiling below, the 900 s
+revive cap, then `Systemd.revive`. Each stale check below the streak
+journals `orchestrator-fleet: <unit> streak-pending at gate heartbeat:
+heartbeat <n>s old, older than the 900s threshold, heartbeat streak 1/3; not
+reviving yet`, and the revive line is at gate `heartbeat`. A revive consumes
+both streaks.
+
+A missing or unreadable heartbeat file is never stale. The unit is read as
+not wedged, and one WARNING per unit per `SKIP_LOG_INTERVAL_SECS` (1800 s)
+says so: `<unit> has no readable heartbeat file under data/fleet
+(ORCH_FLEET_DIR overrides), so the wedge signal cannot judge it`. `--report`
+shows it as `absent` in HEARTBEAT-AGE. A WARNING that keeps recurring for one
+unit means its producer is not writing, not that the unit is healthy.
+
+Each wedge restart files one escalation, task
+`orchestrator-liveness-heartbeat-<unit>` (`critical`, `infra_issue`, agent
+role `orchestrator-watchdog`). It is filed from inside the revive, so a
+restart that raises or times out still files it. There is no once-per-window
+spacing: the revive cap and the storm ceiling already bound how often it
+fires. The watchdog journals `wedge escalation <task> filed` or `NOT filed
+(<why>)`, and a failed filing never undoes the restart. The escalation names
+the heartbeat age, the threshold, the restart's outcome and the journal
+window around the stall:
+
+    journalctl --user -u <unit> --since @<last sign of life - 60> --until @<restart epoch>
+
+In that window, read the `loop_stall: event loop blocked for <n>s so far;
+loop thread stack:` lines (`shared/src/shared/loop_stall.py`): their stack
+shows where the loop was stuck. A wedge restart is a hard kill. The wedged
+loop cannot run its SIGTERM handler, so systemd SIGKILLs the unit once
+`TimeoutStopSec=90` expires, and its in-flight merge verifies and agent
+sessions die with it.
+
+If that window holds no `loop_stall` line, the loop was not wedged and the
+restart was graceful. The producer is fail-open and writes through
+`asyncio.to_thread`, so a failing write or a saturated default executor stops
+refreshing the stamp while the loop keeps running. Look for `merge heartbeat
+write failed` in the unit's journal. If every unit escalated together,
+suspect the shared `data/fleet` write path (`ORCH_FLEET_DIR` overrides it),
+such as a full disk or an unwritable directory, which stales every unit at
+once and restarts each of them up to its ceiling.
+
+The 900 s threshold sits above the longest legitimate loop stall measured:
+635.7 s on `orchestrator-reify.service` (its loop-stall log, 2026-10-29 to
+2026-11-01, about ten stalls of 120 s or more a day). That stall's stack was
+the merge-verify progress probe's directory walk,
+`orchestrator/src/orchestrator/merge_lane/liveness.py::newest_content_mtime`,
+running on the event loop; the measurement is task 9492's. Task 13150 moved
+that walk off the loop (merged 2026-12-09), and task 9492 then took its seed
+walk off each verify's start path. The threshold was sized against the
+measurement taken before those fixes and has not been re-measured since.
+
+**Storm ceilings (S24 ε).** Each liveness row counts its revives of one unit
+in a storm escape (`scripts/_supervision.py::StormEscape`). When a revive is
+due and the window already holds 3 revives of that unit, an episode opens and
+pages once. The page's detail states the evidence behind that due revive:
+the dead verdict or the stale heartbeat, with its streak. A page is attempted
+at most once per window per unit, and the episode closes at the unit's first
+healthy check.
+
+A ceiling can open only while its window still holds the first of its 3
+revives, and the revive cap spaces revives at least its interval apart. So
+two cap intervals must fit inside the window: a revive cap of 1800 s or more
+would keep the fleet ceiling from ever opening, and one of 10800 s or more
+fm's. `scripts/_supervision.py::LivenessPolicy` refuses that pairing, and
+`ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` or
+`FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` set that wide falls back to its
+default, with a WARNING naming both values on every tick.
+
+- `orchestrator-liveness-ceiling` (fleet row; 3 revives inside 3600 s;
+  `critical`, `infra_issue`, role `orchestrator-watchdog`; the summary names
+  the unit). The watchdog **stops reviving that unit** until a healthy check
+  closes the episode. Each failing or stale check meanwhile journals
+  `escape-open at gate storm-escape` and does nothing else. Restarting has
+  not helped three times in an hour, so the cause needs a human: read
+  `journalctl --user -u <unit>` and the unit's
+  `orchestrator-liveness-heartbeat-<unit>` escalations, fix the cause, then
+  `systemctl --user restart <unit>`. The first healthy check after that
+  closes the episode and revives resume.
+- `fused-memory-liveness-ceiling` (fm row; 3 revives inside 21600 s, the
+  same identity otherwise). Revives **continue** under fm's 3600 s cap,
+  because one shared server is never left down. fm being revived about hourly
+  for hours means the revives are not fixing it: read `journalctl --user -u
+  fused-memory.service` around them for the cause (a wedged loop, a crash
+  loop) and see [fused-memory liveness revive](#fused-memory-liveness-revive).
 
 **Module-removal fast path (task 7198).** A watched commit that deletes or
 renames a `.py` module under `orchestrator/src`, `escalation/src` or
@@ -5894,13 +6282,18 @@ min-interval, head start and commit grace and delegates the same
 `restart-all-orchestrators.sh --drain` sweep. The anchor is that unit's start,
 not the deploy clock: the clock is stamped when a sweep finishes, so a removal
 landing mid-sweep would predate it while units restarted earlier still run the
-old callers. A held fleet lease still blocks it, and a failed probe logs a
-WARNING (throttled like the skip lines) and waives nothing. Turning a module
+old callers. The probe runs only on a tick a clock gate holds, and at the
+pre-delegation re-check a held min interval is crossed only while a fresh
+probe still finds the removal due. A held fleet lease still blocks it, and a
+failed probe logs a WARNING, bucketed once per `SKIP_LOG_INTERVAL_SECS`
+through the tier's state file, and waives nothing. Turning a module
 into a package (`foo.py` to `foo/__init__.py`) also reads as a removal and
-costs one early redeploy. Journal signature: `delegating fleet-wide
-module-removal redeploy`. Code:
-`scripts/orchestrator-watchdog.py::_due_module_removals`; the git probe is
-`scripts/_watched_module_removals.py::removals_since`.
+costs one early redeploy. Journal signature: an `orchestrator-fleet:
+staleness delegated:` line that says `the module-removal waiver crossed the
+clock gates` and names the removed paths. Code: the RemovalWaiver gate in
+`scripts/_supervision.py`, probing through
+`scripts/_watchdog_host.py::WatchdogHost.removed_modules_since`; the git probe
+is `scripts/_watched_module_removals.py::removals_since`.
 
 **Startup residency (task 7098).** The fast path bounds how long a unit runs
 old code; a separate gate keeps the merge path, and every other path, from
@@ -5984,20 +6377,18 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
   orchestrator-fleet, 7800 s fused-memory, which covers the 7200 s drain
   bound plus the 60 s escalation submit, the 90 s stop and the 30 s health
-  wait) a held sweep reads `overrun` and stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  wait) a held sweep reads `overrun` and stays in flight. Each tier's staleness
+  pass then pages `<tier>-lease-overrun` (`orchestrator-fleet-lease-overrun`,
+  `fused-memory-lease-overrun`; critical,
+  `infra_issue`, role `orchestrator-watchdog`, naming the holder) at most once
+  an hour, and redeploys nothing while the sweep holds. If its state file
+  cannot be written after a page, one line says the page spacing is unarmed,
+  because the next tick could page again at once.
   A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
   ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
   So "one deploy per 8h" is now the normal case rather than merely the intent,
   but read the clock file's timestamp and the two `FLEET-LEASE:` lines (one per
   tier, from `--report`) rather than assuming it.
-
-  **Transition (one deploy cycle, decision 3).** A sweep started on pre-gamma
-  code writes the legacy single-tier body; post-gamma readers honour it by pid
-  and age, and a post-gamma `lease acquire` refuses it with 75. Conversely,
-  DF's long-running coordinator on pre-gamma code reads the keyed body as no
-  lease and can fire into a live sweep: the new script then refuses with 75,
-  and the coordinator's on-failure escalation files one "fire-time failure"
-  page. The residual lasts at most one 72 h window.
 
 ### Reading a drain
 
@@ -6133,18 +6524,20 @@ transient unit is currently active, and reports one of two lines:
   `restart-fused-memory.sh --drain` alone can hold up to the 7,200 s drain
   bound ([fused-memory drain restart](#fused-memory-drain-restart---drain)),
   and fleet sweeps of ~81 minutes are on record above. The next tick retries.
-- **`systemd-run registration of <unit> failed with exit <N>: <stderr>`** —
-  the unit is not running and the submission did not take. **Actionable**: the
-  line carries systemd-run's own captured stderr, so it names the actual
-  reason rather than leaving you a bare number.
+- **`WARNING: systemd-run --user --collect --no-block … --unit=<unit> … failed
+  (rc=<N>, failure=None: <stderr>)`** — the unit is not running and the
+  submission did not take. **Actionable**: the line carries systemd-run's full
+  argv and its own captured stderr, so it names the actual reason rather than
+  leaving you a bare number.
 
 A probe that cannot answer (missing `systemctl`, a timeout) is reported as a
 failure, never quietly as a collision — an unclassifiable registration is the
 loud case by design.
 
-Classification lives in
-`scripts/orchestrator-watchdog.py::_register_transient_unit`; the state probe
-is `scripts/orchestrator-watchdog.py::_unit_is_active`.
+Classification lives in `scripts/_systemd.py::Systemd.register_transient`;
+the state probe is `scripts/_systemd.py::Systemd.is_in_flight`. The journal
+lines are the staleness pass's delegation lines, written by
+`scripts/_supervision.py::staleness_pass`.
 
 ### Socket activation (MCP ports survive restarts)
 
@@ -6192,7 +6585,11 @@ keeps the socket bound. `Also=` in each service's `[Install]` makes
 The watchdog revives with `reset-failed` + `restart --no-block` (never
 `stop`, which would close the port), and treats an enabled unit whose port
 listens but whose `ActiveState` is `inactive`/`failed` as dead — under socket
-activation a listening port no longer proves the process is alive.
+activation a listening port no longer proves the process is alive. The
+revive's `reset-failed` names the `.socket` only when its `LoadState` is
+`loaded`, because `reset-failed` exits 1 for a socket that is not installed.
+So a host without a unit's socket still revives it cleanly, closing on
+`<unit> restart issued` (`scripts/_systemd.py::Systemd.revive`).
 
 Migrating a host: run `scripts/setup-host.sh`, or install the units by hand
 and `systemctl --user daemon-reload` + `enable` the sockets. The next
@@ -6252,19 +6649,79 @@ finding line names its kind in brackets, then the port, its owners and the
 address. What each kind means and how to clear it is in the
 [§10 Troubleshooting](#10-troubleshooting) row for a `Network exposure:` FAIL.
 
+### Supervision invariants
+
+The fused-memory tier is supervised by `scripts/_supervision.py`: one
+liveness pass and one staleness pass over a frozen `TierSpec` row, run on an
+injected host (`scripts/_watchdog_host.py::WatchdogHost` in production).
+The orchestrator fleet's liveness and staleness run on the same passes, as the
+`FLEET_TIER` row, and the dashboard watchdog runs on the liveness pass as
+`scripts/dashboard-watchdog.py::DASHBOARD_TIER`. The passes keep three invariants:
+
+- **I5 — liveness is not a deploy.** `liveness_pass` never reads or stamps a
+  deploy clock and never registers a redeploy; `staleness_pass` never
+  revives. Brokenness is revived at once, under the tier's own revive cap;
+  scheduled deploys wait for the deploy clock.
+- **I6 — nothing outlives a tick but the tier's declared state.** Between
+  ticks a tier keeps only its `TierState` file (a `SUPERVISION_STATE` entry
+  in `shared/src/shared/fleet_coordination.py`), the deploy clocks and the
+  redeploy lease.
+- **I7 — `--report` mutates nothing.** `report` calls only the host's read
+  methods.
+
+The fail directions: a tier state file that is missing reads as empty
+silently; one that is corrupt or of another schema reads as empty with one
+WARNING naming its path; an unreadable clock counts as outside its window; a
+port probe that cannot run reads as up; a missing or unreadable fleet
+heartbeat is never stale. Each fails toward not acting, except
+the clock, which fails toward letting the backstop run. The dashboard's
+pre-engine state body (no `schema` key) is read as its open storm-escape
+episode, its revive epochs and its page epoch, and its streak is dropped; the
+file becomes schema 1 at the pass's first state change.
+
+**The journal rule.** Each actionable decision writes one line naming the
+tier, the unit, the gate and the values it compared, for example
+`fused-memory: fused-memory.service streak-pending at gate streak: verdict
+wedged, streak 1/3; not reviving yet`. Actionable decisions are every revive,
+page and error, a failing check below the streak threshold, a stale-heartbeat
+check below the heartbeat streak (`orchestrator-fleet: <unit> streak-pending
+at gate heartbeat: heartbeat 950s old, older than the 900s threshold,
+heartbeat streak 1/3; not reviving yet`), and every skip for a lease or a
+cap. Quiet outcomes are silent (`healthy`,
+`skipped-disabled`, `no-commit`, `fresh`) or journaled at most once per
+`SKIP_LOG_INTERVAL_SECS` (1800 s) through a last-logged epoch kept in the
+tier's state (`in-grace`, `min-interval`, `head-start`, the missing-heartbeat
+WARNING, and on a tick that attempts no page the fleet's start-limit-hit
+hold). A healthy tick of either
+tier therefore writes no line at all.
+
 ### fused-memory liveness revive
 
-`fused-memory.service` has its own liveness pass —
-`scripts/orchestrator-watchdog.py::fused_memory_liveness_pass` — run on
-the same 60s timer tick, immediately after `main()`. It is **not** one of
-the three fleet mechanisms above: it targets a single unit, never invokes
-`restart-all-orchestrators.sh`, and never touches the shared fleet clock.
-Its kill decision is bounded on two independent axes — a detection streak
-and a revive rate cap — described below.
+`fused-memory.service` is the `FM_TIER` row in
+`scripts/orchestrator-watchdog.py`, whose liveness half is run by
+`scripts/_supervision.py::liveness_pass` on the same 60s timer tick,
+immediately after the fleet row's. It is **not** one of the three fleet mechanisms
+above: it targets a single unit, never invokes `restart-all-orchestrators.sh`,
+and never touches the shared fleet clock. Its kill decision is bounded on two
+independent axes — a detection streak and a revive rate cap — described
+below. Its state (streak, the instance the streak was counted against, the
+last revive and the quiet-log epochs) lives in
+`data/fused-memory/watchdog-fused-memory.json` (`FM_WATCHDOG_STATE`
+overrides the path). The pre-engine `fm_liveness_streak.json` and
+`last_liveness_restart_fused_memory.json` are no longer written: the first
+tick after the engine deployed started fm from empty state, so the worst case
+was one revive the old cap clock would have held.
 
-**The verdict** comes from
-`scripts/orchestrator-watchdog.py::_fused_memory_liveness_verdict`, which
-classifies fm three ways: `port-down` (the port probe fails), `healthy`
+Per tick the gates run in this order: enabled (a disabled unit is skipped
+silently), the 120s `STARTUP_GRACE_SECS` window after the unit's main process
+started (which also resets the streak: an instance that just started is no
+evidence about the previous one), the held `fused-memory` redeploy lease's
+`current_units` (a unit a drain restart is restarting is skipped, one line per
+tick, for at most the restart step), the probe, the streak, the revive cap
+and the revive.
+
+**The verdict** comes from the `PortAndHttp` probe
+(`scripts/_supervision.py::probe_verdict`), which classifies fm three ways: `port-down` (the port probe fails), `healthy`
 (the zero-I/O `/alive` route answers within 15s), or `wedged` (the port is
 up but `/alive` does not answer — the asyncio loop is hung). Under
 [socket activation](#socket-activation-mcp-ports-survive-restarts)
@@ -6280,16 +6737,21 @@ as `wedged`. `/health` is deliberately not
 consulted for the verdict: it awaits two sequential backing-store
 round-trips, which would make a slow FalkorDB/Qdrant read as a wedge and
 get the shared MCP server restarted for nothing. `/health` is still the
-readiness signal, and still feeds the `--report` row's recon-busy column.
+readiness signal, and still feeds `--report`'s separate recon-busy line.
 
 **Layer 1 — a persisted consecutive-failure streak.** A revive requires
 `FM_LIVENESS_STREAK_THRESHOLD` (default 3) *consecutive* non-healthy
 verdicts: ~3 minutes of continuous non-response at the 60s cadence. A
 single `healthy` verdict clears the streak outright. The count is
-persisted to `data/fused-memory/fm_liveness_streak.json` rather than held
-in memory because `orchestrator-watchdog.service` is `Type=oneshot` — the
-process exits between probes, so an in-memory counter could never
-accumulate. The streak is **shared across both non-healthy classes** on
+persisted in the tier's state file rather than held in memory because
+`orchestrator-watchdog.service` is `Type=oneshot` — the process exits between
+probes, so an in-memory counter could never accumulate. Two expiries restart
+the count at 1: a new instance (the unit's `ExecMainStartTimestampMonotonic`
+changed since the streak was counted) and a gap longer than
+`FM_LIVENESS_STREAK_MAX_AGE_SECS` since the previous failing check. When the
+instance cannot be read, only the gap expiry applies. The streak keeps
+growing through a capped window, so the revive fires on the first tick after
+the window expires. The streak is **shared across both non-healthy classes** on
 purpose: on a host without `fused-memory.socket`, an fm instance dying
 mid-probe can legitimately alternate `port-down`/`wedged` from tick to
 tick, and per-class counters would each keep resetting, so a genuinely
@@ -6297,9 +6759,8 @@ broken process would reach neither threshold. Socket activation changes
 what each class means (see **The verdict** above), not the case for one
 shared streak.
 
-**Layer 2 — a revive cap**, on its own clock file
-`data/fused-memory/last_liveness_restart_fused_memory.json`. That is
-deliberately a *different* file from fm's deploy clock, and the separation
+**Layer 2 — a revive cap**, on its own clock: the last revive's epoch in the
+tier's state file. That is deliberately *not* fm's deploy clock, and the separation
 holds in both directions: sharing one would let a wedge revive silence the
 fm staleness backstop for 8h (a merged fm change sitting undeployed
 because the watchdog once revived a wedge), and conversely would let a
@@ -6323,10 +6784,14 @@ interval above it. An instance does not "exhibit" a lifetime; sizing
 arguments phrased that way are reasoning about the wrong object.
 
 The cap is *shorter* than the staleness pass's 8h deploy cadence but never
-*absent*, and that matters: `restart_unit` runs `systemctl reset-failed`,
+*absent*, and that matters: `scripts/_systemd.py::Systemd.revive` runs `systemctl reset-failed`,
 which defeats systemd's own `StartLimitBurst` backstop, so an uncapped
 lane would re-restart a permanently-unstartable unit (bad config, missing
 dependency, corrupt venv) every ~180s forever.
+
+Above the cap sits the row's storm ceiling: 3 revives inside 6 h page
+`fused-memory-liveness-ceiling` once, and the revives continue. See "Storm
+ceilings (S24 ε)" in [§8](#8-fleet-redeploy--watchdog) above.
 
 **No port-down fast lane — closed (task 5739).** A shorter, 600s
 port-down-specific lane was designed under task 4131 and dropped by Leo's
@@ -6357,20 +6822,22 @@ would only make it worse. Reopen only if either holds:
   `journalctl --user -u fused-memory.socket` is one: it calls for fixing the
   crash, not for a lane. Count each episode once, at its threshold tick,
   whether it revived or was capped:
-  `for f in /var/log/syslog*; do echo "$f $(zgrep -cE "verdict 'port-down' \(streak ([0-9]+)/\1\)(; restarting| but a liveness restart is capped)" "$f")"; done`
+  `for f in /var/log/syslog*; do echo "$f $(zgrep -cE "fused-memory\.service (revived|capped) at gate revive(-cap)?: verdict port-down, streak ([0-9]+)/\3;" "$f")"; done`
   The backreference matches only a streak equal to its threshold, so a
   capped episode's later revive is not counted twice and a non-default
   `FM_LIVENESS_STREAK_THRESHOLD` still works. zgrep reads plain and `.gz`
-  files alike. Unlike the literal `(streak 3/3); restarting` form used to
-  compare against the esc-4131-9 baseline, it also counts a capped episode
-  that recovered before its window expired.
+  files alike. It counts the engine's `revived` and `capped` decision lines,
+  so a capped episode that recovered before its window expired is counted
+  too. Syslog from before the engine deployed carries the older wording,
+  `verdict 'port-down' (streak 3/3); restarting` or `... but a liveness
+  restart is capped`.
 
 A reopened lane must also meet task 5739's constraints:
 
 - Detection stays class-blind: the shared streak above, pinned by
-  `tests/scripts/test_orchestrator_watchdog.py::test_liveness_pass_mixed_non_healthy_verdicts_reach_threshold`.
+  `tests/scripts/test_supervision.py::TestDeadUnitStreakRow15::test_mixed_non_healthy_verdicts_share_one_streak`.
 - The lane is resolved from the WHOLE streak, via a sticky "saw a wedge"
-  bit in the streak file (the esc-4131-7 shape), so a mixed streak always
+  bit in the tier's state (the esc-4131-7 shape), so a mixed streak always
   arms the 3600s window and no class's cap is ever left un-armed.
 - The true aggregate revive bound is stated here and on the constant's
   comment. Separate clocks ADD: the 4131 design silently moved <=24/day to
@@ -6382,11 +6849,16 @@ A reopened lane must also meet task 5739's constraints:
   restarts, which it never counts (the crash-loop paragraph in
   [§8](#8-fleet-redeploy--watchdog)).
 
-**A failed — or raising — restart still arms the cap.** `restart_unit`
-passes `check=False`, so a non-zero `systemctl` exit has always armed it;
-since task 4131 a restart that *raises* (a fork/exec `OSError` under
-memory pressure, a `PermissionError`, a mid-tick `systemctl` swap) arms it
-too, via a `finally`. The failure is still logged loudly. So an operator
+**A failed — or raising — restart still arms the cap.** A revive whose
+`systemctl` phases failed or timed out arms it, and its line says the unit
+state is unconfirmed; a revive that *raises* (a fork/exec `OSError` under
+memory pressure, a `PermissionError`) arms it too and consumes the streak,
+via a `finally` (task 4131), and is journaled as an `error` at gate
+`revive`. If the state file cannot be written after a revive, one line says
+the revive cap is unarmed, because the next failing checks could then revive
+fm again at once. A state read that raises is journaled as an `error` at
+gate `state` and that pass acts on nothing, while the rest of the tick still
+runs. So an operator
 who sees a non-healthy verdict and then no repeat attempt for the rest of
 the window is looking at the cap working as designed, not a stuck
 watchdog — check `LIVENESS-RESTART-AGE` in
@@ -6399,14 +6871,8 @@ typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `FM_LIVENESS_STREAK_THRESHOLD` | `3` | **Clamped to >=1 — cannot be disabled.** `0` would make the gate `streak < threshold` never hold, silently restoring the one-verdict-per-kill behaviour task 3764 exists to remove. To get unbounded revives, zero a min-interval knob instead. |
 | `FM_LIVENESS_STREAK_MAX_AGE_SECS` | `300` | No age-based expiry: the count survives any gap, and continuity is then enforced only by a `healthy` verdict and by the instance-boundary expiry (which stays in force, so evidence about a dead fm process still cannot count toward killing its successor). Before task 4131 this knob was the one place `<=0` was *unsafe* — `0` expired every entry, pinning the count at 1, so at the default threshold fm could never be revived at all. |
-| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. |
-| `FM_LIVENESS_STREAK` | `data/fused-memory/fm_liveness_streak.json` | Path override for the streak file (not a duration). |
-| `FM_LIVENESS_RESTART_CLOCK` | `data/fused-memory/last_liveness_restart_fused_memory.json` | Path override for the revive clock (not a duration). |
-
-Two gates run *before* any of this and return early without reading or
-writing streak state: `is_unit_enabled` (operator intent) and the 120s
-`STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
-neither failure evidence nor recovery).
+| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. 10800 or more falls back to `3600`: see "Storm ceilings" above. |
+| `FM_WATCHDOG_STATE` | `data/fused-memory/watchdog-fused-memory.json` | Path override for the tier's state file (not a duration). |
 
 ### fused-memory on-merge restart
 
@@ -6418,7 +6884,7 @@ that fused-memory loads. The coordinator is built by
   `shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]`:
   the `src/` of fused-memory, shared, escalation and orchestrator, the root
   `uv.lock`, and those members' `pyproject.toml`. The row is fused-memory's
-  import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
+  import closure, pinned by `tests/scripts/test_fleet_supervision_boundary.py::TestRow24ClosureTable`.
 - **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
   default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
   (3,600 s, 1 h). The field is restart-only. Force-fire never bypasses it.
@@ -6461,8 +6927,10 @@ cutting a reconciliation run short, unless one outlasts the bound.
     ([fused-memory on-merge restart](#fused-memory-on-merge-restart));
   - the watchdog's 8 h staleness backstop, as `fm-staleness-redeploy.service`
     running `restart-fused-memory.sh --drain && orchestrator-watchdog.py
-    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::_delegate_fm_restart`,
-    task 9951);
+    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::FM_TIER`'s
+    `Redeploy`, task 9951), registered by
+    `scripts/_supervision.py::staleness_pass` after it re-reads the fm clock
+    and lease immediately before registering;
   - a deterministic deploy task's `before_done`, under the rule in
     `docs/task-authoring.md` beside `metadata.before_done`.
 
@@ -7375,17 +7843,23 @@ never creates or removes the in-flight lease either. Above the table it prints
 the fleet-wide lines below, and in addition to the unit / start-time /
 newest-watched-commit / verdict columns, per unit:
 
-- **`FLEET-LEASE:`** — whether a fleet sweep is in flight right now, in one of
-  four states. `none` (no sweep). `live (pid N, unit U, age Xm)` — a sweep is
-  running and currently restarting U; the backstop and the coordinator are
-  standing down, and U's liveness probe is suppressed. `stale (pid N not
-  running, age Xm)` — the holder died, almost always a SIGKILL; the lease is
-  already being ignored by every reader. `expired (pid N, age Xh > Yh bound)`
-  — the holder is *still alive* but has overrun the max-age bound, so the
-  sweep has lost its protection and a collision is once again possible. The
-  last two are deliberately distinct: both mean "not live", but only the
-  second says a sweep is still running. `unreadable` means the file exists and
-  could not be parsed.
+- **`FLEET-LEASE:`** — one line per tier, `FLEET-LEASE: <tier> <state>`, then
+  the entry as `(tier T, pid N, units U..., age Xs)` when there is one. While
+  a sweep holds the lock but has not yet recorded its entry, the window at a
+  sweep's start, the suffix reads `(holder entry not yet written)`. A sweep
+  is in flight exactly when the tier's sweep lock is held. The states are
+  `shared/src/shared/fleet_coordination.py::LeaseState`:
+  - `none`: no sweep holds the lock and no entry is recorded.
+  - `live`: a sweep holds the lock inside the tier's lease max-age. The
+    liveness probe skips the units the entry names and the staleness pass
+    redeploys nothing.
+  - `overrun`: a sweep still holds the lock past the max-age. It is still
+    deferred to, and the staleness pass pages the tier's lease overrun.
+  - `future-dated`: a sweep holds the lock with an entry dated ahead of this
+    clock. It is still deferred to.
+  - `unreadable`: the lease file exists and could not be parsed.
+  - `holder-gone`: an entry remains with the lock free, almost always after
+    a SIGKILL. No reader defers to it, and the next sweep displaces it.
 - **`VERIFY-HOST-BENCHES`** — a fleet line printed just below `FLEET-LEASE:`
   (task 9050): one line per unit whose heartbeat reports benched verify
   hosts, each as `host=class (reason)`, or `VERIFY-HOST-BENCHES: none`. A
@@ -7394,10 +7868,34 @@ newest-watched-commit / verdict columns, per unit:
 - **DEPLOY-AGE** — time since the last *verified* fleet deploy (the shared
   clock), fleet-wide, in hours; `unknown` if the clock has never been
   stamped.
+- **HEARTBEAT-AGE** — the unit's fleet heartbeat age as the wedge signal
+  reads it, placed just right of CODE-SHA
+  (`scripts/_supervision.py::heartbeat_age_label`). `<n>s` is counted from
+  the later of the heartbeat's `ts_epoch` and the unit's instance start.
+  `absent` means no readable heartbeat file, which is never stale. `unknown`
+  means a read failed, and the failure is journaled. `-` is a unit that is
+  not running, whose heartbeat the wedge signal never reads. On a healthy
+  fleet it reads under 30 s, since heartbeats land every 15 s. On a running
+  unit, a value climbing past 900 s is a wedge streak building; see "Wedged
+  orchestrator" above.
 - **RESTARTS** — the unit's systemd `NRestarts/Result` as one token, `?`
-  where a field could not be read, placed just left of VERDICT. NRestarts
+  where a field could not be read, placed just left of LIVENESS. NRestarts
   counts only `Restart=` restarts and resets on any manual start; see "Crash
   loop" above for what the watchdog does with it.
+- **LIVENESS** — what this tick's fleet liveness pass would do with the
+  unit, placed just left of VERDICT: `probed`, `disabled`, `in-grace`,
+  `leased` (an in-flight sweep is restarting it), `start-limit-hit` (left
+  down for a human) or `unknown` (a read failed, journaled). `unwatched`
+  means the unit has no installed `orchestrator-*.socket`, so the watchdog
+  never probes it. When the enumeration finds no socket at all, every row
+  reads `unknown` instead, because a failed `systemctl list-unit-files`
+  arrives as an empty list. It comes from the same installed-socket enumeration and
+  gates the liveness pass walks. An installed unit that is not running still
+  gets a row, after the running ones, because an enabled-but-dead unit is the
+  one liveness revives. Its VERDICT is `not-running`, never `stale`, and it
+  never makes `--report` exit 1: systemd keeps a stopped unit's last start
+  time, so comparing it would point at a redeploy when the unit needs a
+  revive.
 - **MERGE-IDLE** — the unit's current heartbeat classification
   (`idle` / `busy` / `stale` / `absent`) — the same classification the
   drain gate itself uses.
@@ -7405,28 +7903,38 @@ newest-watched-commit / verdict columns, per unit:
   drain-aware deploy would actually hold back. `idle` proceeds
   immediately; `stale` / `absent` proceed after a short unknown-grace.
 
-A final labelled `fused-memory.service liveness` row follows the unit
-table. It is **informational only and never alters `--report`'s exit
-code** (which stays report()'s own: 0 = all fresh, 1 = at least one stale
-unit), and every field degrades independently to `unknown` rather than
-costing you the whole row:
+The fused-memory section follows the unit table, one line printed by
+`scripts/_supervision.py::report`:
+
+    fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: 3.1h | staleness: fresh
+
+It is **informational only and never alters `--report`'s exit code**, which
+stays the fleet table's (0 = no running unit is stale, 1 = at least one is), even
+when fm reads raw-stale, as it does for up to 8 h after most closure merges.
+Every field degrades independently to `unknown`, and the failed read is
+journaled:
 
 - **verdict** — `healthy` / `wedged` / `port-down`, from the same
   port + `/alive` probe the revive pass uses, shown ungated (no
   enabled/grace filtering), exactly as the unit rows show raw verdicts.
-- **DEPLOY-AGE** — hours since fm's own *deploy* clock was stamped. This
-  is the staleness backstop's clock, not the revive cap's.
-- **recon-busy** — from `/health`, so this column can read degraded while
-  the verdict reads `healthy`. That combination is the point of the
-  aliveness/readiness split, not an inconsistency.
-- **streak** — `<count>/<threshold>` or `none`. This is what answers "why
-  hasn't the watchdog restarted fused-memory yet" without hand-reading
-  JSON.
+- **streak** — `<count>/<threshold>` or `none`, from the tier's state file.
+  This is what answers "why hasn't the watchdog restarted fused-memory yet"
+  without hand-reading JSON.
 - **LIVENESS-RESTART-AGE** — hours since the most recent revive, or
-  `unknown` if the watchdog has never revived fm. This is the reason a
-  revive can be suppressed: read it against
+  `unknown` if the watchdog has never revived fm since the engine deployed.
+  This is the reason a revive can be suppressed: read it against
   `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` to see how much of the window
   remains.
+- **DEPLOY-AGE** — hours since fm's own *deploy* clock was stamped. This
+  is the staleness backstop's clock, not the revive cap's.
+- **staleness** — `fresh` / `stale` / `unknown`: `ActiveEnterTimestamp`
+  against the newest commit over `WATCH_CLOSURE[Tier.FUSED_MEMORY]`, with no
+  gate applied, like the unit rows' VERDICT.
+
+A separate `fused-memory.service recon-busy: <verdict>` line follows. It comes
+from `/health`, so it can read degraded while the verdict reads `healthy`.
+That combination is the point of the aliveness/readiness split, not an
+inconsistency, and recon-busy is not an input to supervision.
 
 A last labelled `dashboard unit parity` row follows, on the same terms: it
 is **informational only, never alters `--report`'s exit code**, and writes
@@ -7452,18 +7960,6 @@ Run `--report` before manually restarting a unit, to check whether an
 upcoming fleet deploy is likely to be held up by an in-flight merge, to
 see why fused-memory has (or has not) been revived, or to check that the
 installed dashboard units match their committed copies.
-
-### Known gap: the watched list is hardcoded
-
-The watchdog's `WATCHED` list — which (port, systemd-unit-name) pairs it
-probes — is a **hardcoded Python list** in
-`scripts/orchestrator-watchdog.py`, one entry per project. Onboarding a new
-project's supervised unit onto watchdog coverage means editing that list
-by hand (and updating the drift test that cross-checks it against each
-project's configured escalation port) — it is not auto-discovered from
-registered projects. This is fine and common to skip entirely (a unit can
-rely on `Restart=on-failure` alone without watchdog coverage) — see
-[SETUP.md](SETUP.md) for adding a project to the watched list.
 
 ### Soak signal to monitor
 
@@ -7679,7 +8175,8 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A fused-memory offline-lane pass is recorded as an outage on a line starting `falkordb: ` (with the container stopped, measured: `falkordb: connect: ConnectionError`), or a fused-memory test session under the lane exits 4 at start with `the scratch FalkorDB at redis://localhost:6380 is not reachable` | The scratch FalkorDB (compose service `falkordb-scratch`, `127.0.0.1:6380`) is not running. Docker restarts it on its own unless someone stopped it, and nothing else starts it; see [§8 The scratch FalkorDB](#the-scratch-falkordb) | `docker compose -f /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml up -d --no-deps falkordb-scratch`, then `docker exec docker-falkordb-scratch-1 redis-cli ping`. If `GRAPH.LIST` there lacks `evalmem_lme_ref_incumbent_a`, seed it with `scripts/seed_scratch_reference_graph.py`. The next lane pass runs normally |
 | All work across the fleet stalls; every account shows capped | The multi-account usage gate is **all-or-nothing per scope**: capacity in a scope only frees up once at least one account is uncapped for it | Check account-level cap/reset times; this self-heals once any single account resets — it is not a per-request failure to retry individually |
 | A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's evidence under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`): execute writes `zero_output_evidence-iter<N>.json` and planning writes `zero_output_evidence-plan<N>.json`, and both carry `proc_tree` (its WCHAN column shows where a local wedge is blocked). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
-| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/orchestrator-watchdog.py::restart_unit`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
+| An `api_degraded` L1 on `__api_degraded__` (role `orchestrator-api-health`), or a born-at-L2 of that category | The provider-health breaker tripped: enough 5xx invocations across enough distinct tasks, at a high enough rate, inside `api_health.window_secs` (`orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy`). Dispatch is throttled to one probe, and the stewards of 5xx blocks are deferred. The L2 means the outage has outlived `api_health.max_open_before_l2_hours` and steward suppression has ended | Nothing, for the L1: it resolves itself (benign) when the gate closes on two consecutive successful invocations (`orchestrator/src/orchestrator/api_degraded.py::ApiDegradedLifecycle`). For the L2, check the provider's status. To turn the breaker and all its effects off, set `api_health.enabled: false` (green tier, hot reload); the next invocation then resolves the record. The dashboard Overview's "Provider health · 5xx" strip shows the `api_error` rows. A restart resolves a prior run's record, because the gate lives in memory |
+| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/_systemd.py::Systemd.revive`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
 | An agent reports `get_task` answering `error_type: ReadDeadlineExceeded`, or `journalctl --user -u fused-memory.service` shows `get_task read deadline exceeded` | The read stalled in the named `stage` for longer than `server.read_deadline_seconds` (default: `fused-memory/src/fused_memory/config/schema.py::ServerConfig.read_deadline_seconds`), and the server answered before the client's own 60 s timeout (`fused-memory/src/fused_memory/server/read_deadline.py::ReadDeadlineExceeded`). A `loop_overshoot_s` near 0 means the read was awaiting. In `task_store.read_row` it was queued behind the per-project read connection's lock, typically held by a large concurrent `get_tasks`. In `task_store.read_connection` it was a cold connection bring-up or migration, which carries on past the deadline and is cached for the retry. A large `loop_overshoot_s` means synchronous work blocked the event loop itself | The read is safe to retry, so a one-off needs nothing. The WARNING line carries every completed stage's timing. For a large overshoot, read the adjacent `loop_lag` WARNINGs to find what blocked the loop. `server.read_deadline_seconds` is restart-only: keep it below 60 s, or Claude Code clients give up first with a bare `The operation timed out.` |
 | `Permission denied` reading `/proc/<pid>/environ` while diagnosing a systemd --user unit's `PATH` or environment, or a unit failing `ENOENT` on a binary that `which` finds | That pid is the user manager, whose environ is readable or not depending on its capabilities, and is the wrong layer anyway. Or the unit is `DRIFTED`: it still has the environment of its last start | [§3 Inspecting a unit's live environment](#inspecting-a-units-live-environment) |
 | `escalation-watcher-auto` rotations respawn continuously while the L1 queue shows only `esc-task-path-guard*` records, and each rotation resolves nothing | The path-scope guard files its rejection / advisory audit records at `level=1` under a **synthetic anchor** `task_id` — no such task exists. Until the record reaches a terminal state it stays `pending`, and the supervisor's pre-boot precheck (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts any pending un-promoted L1 whose triage stamp is not current as actionable, so it keeps spawning rotations. The respawn symptom therefore comes from UNSTAMPED records: a `stamp_triage` hides a record from the precheck for up to `escalation/src/escalation/triage_ack.py::TRIAGE_ACK_STALENESS` (6 h), after which a rotation's carve-out closes it | Expected, and clears on the first rotation that actually reaches the record — the watcher's `scope_violation` recipe has an audit-only branch that closes these `close_only`/`benign` (see `skills/escalation-watcher-auto/SKILL.md`). **Do not `stamp_triage` these records**: a stamp reaches no terminal state, so the record only sits uncleared, hidden from the precheck, until the stamp goes stale, and a rotation that does run before then drops it at the drain filter before the auto-close branch is consulted. The recipe carves these out of that skip; a rotation running an older copy will not. If they persist beyond that, check the drain-filter carve-out is present, then compare the branch's tokens against `_ANCHOR_TASK_ID` / `_AGENT_ROLE` in `fused-memory/src/fused_memory/middleware/scope_violation_escalator.py` for producer drift. Do **not** "fix" this by re-gating the producer — the guard is the census, and the one deliberate bypass (`routing_override_reason`) already returns before any verdict or escalation fires (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._path_guard_or_skip`), so there is nothing left to gate |
@@ -7806,6 +8303,62 @@ past means the reserve is released now, until `next_reset`:
 ```bash
 uv run --project shared python -c "from datetime import UTC, datetime; from shared.config_models import UsageCapConfig; from shared.account_reserve import config_event_details; r = UsageCapConfig(accounts_file='config/usage-accounts.yaml').reserve; print(config_event_details(r, datetime.now(UTC)) if r else 'no reserve: block')"
 ```
+
+### What caused an agent session
+
+Every task-scoped agent session writes one `invocation_end` row to `runs.db`,
+and since task 12339 its `data['trigger']` says what caused the session. The
+shape and the closed vocabulary (`TriggerKind`, `SpawnSite`, `SITE_KINDS`) are
+`shared/src/shared/session_trigger.py::SessionTrigger`. The payload is flat: the
+`kind`, its references, the `site` that started the session, and
+`resumed_session_id`. A row without a `trigger` predates task 12339. It reads
+as *not recorded*, never as `first_attempt` or `unclassified`.
+
+| Kind | What started the session | References |
+|---|---|---|
+| `first_attempt` | the task's forward path, before any rework | none |
+| `task_verify_red` | a red task verify, answered by the debugger | `event_id`: the `task_verify_red` row |
+| `review_issues` | review issues: blocking ones replan, then the implementer runs; suggestions are amended | `review_cycle`, and `event_id`: the `review_completed` row when one exists |
+| `merge_red` | a blocked merge, whose L0 the steward answers | `merge_request_id`, and `event_id`: the `merge_blocked` row |
+| `escalation` | an escalation: the steward handling it, or the implementer resumed after its ruling | `escalation_ids` |
+| `conflict` | a merge conflict, answered by the merger | `merge_request_id` at `merger_conflict`; `event_id`, the `dispatch_base_conflict` row when one exists, at `merger_settle` |
+| `unclassified` | no recordable cause: a dry-run unblock investigation, the contested scope-drift follow-up, an escalation resume with no known ids, a resume whose sidecar recorded no trigger | none |
+
+**The pass cause.** Forward-path sites, such as the architect planning or
+revising, implementer iterations, the judge and the reviewers, record the task's
+current pass cause, not a cause of their own. That cause is `first_attempt`
+until a rework cause replaces it: review issues, an escalation resume or a
+blocked merge. It is persisted as `session_cause.json` in the task root, so it
+survives a redispatch.
+
+**Resumes.** A resumed session records the trigger of the session it resumes,
+plus `resumed_session_id`. That covers a crash-recovery resume from the
+`agent_session.json` sidecar, the progress-timeout ceiling-kill resume and the
+MCP-loss recovery resume. The sidecar has carried the trigger since schema v3,
+so a sidecar written before that resumes as `unclassified` at
+`resume_without_recorded_trigger`. A resume vetoed for a lost transcript
+dispatches fresh and records its call site's own trigger.
+
+**Revalidation.** A requeue revalidation records `architect_plan_revision`. A
+growth revalidation (task 5732) records `architect_growth_revalidation`, and so
+does its done-step integrity remedy pass.
+
+**Reading it.** `scripts/session_trigger_spend.py` is strictly read-only. Its
+queries are `shared/src/shared/runs_read/session_triggers.py`.
+
+```bash
+python3 scripts/session_trigger_spend.py task <TASK_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --event-id <ROW_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --escalation-id <ESC_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --merge-request-id <REQUEST_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --review-cycle <N> --task <TASK_ID> --project-root <MAIN_CHECKOUT>
+```
+
+`task` prints the sessions, cost, duration and tokens per kind, plus a
+`not recorded` line. `caused-by` lists the matching sessions with role, site,
+cost, duration and tokens. `--db <runs.db>` replaces `--project-root`, and
+`--json` emits one object. Exit 1: no session matches. Exit 3: the path is not a
+readable `runs.db`, or a row breaks the trigger invariants.
 
 ### Per-write telemetry (duration + tokens)
 
@@ -8396,6 +8949,58 @@ replayed`.
 | R-cache-1 (2026-09-19), R-cache-2 (2026-11-14) | Rulings; text in the PRD § "Pre-conditions for activating" |
 | Task 5294 (duplicate pyright leg) | Superseded by γ (task 5653): γ's unscoped-typecheck consult, `orchestrator/src/orchestrator/merge_lane/gates.py::_type_covered_modules`, is its dedupe. Closing 5294 as superseded is an operator action; its status lives in the task store |
 | Task 5410 (task-leg disjoint-rebase skip) | Cancelled 2026-10-09 (Leo) as superseded: task 6580 removed the merge-phase verify it targeted, and its predicate never fired (0/40 DF, 0/20 reify). The per-test tier (task 5657, ζ2) remains the long-run owner of green reuse. No retirement action remains; the reasoning is in task 5410's `details` |
+
+---
+
+## 11b. Task-role test selector
+
+The task-role test selector (task 8396) decides each registered module's task
+verify test leg from failure history, import reachability and blanket triggers.
+`task_test_selector` in `dark-factory-orchestrator.yaml`
+(`orchestrator/src/orchestrator/task_selector_config.py::TaskTestSelectorConfig`)
+holds its mode and knobs; every leaf is green-tier, so
+`mcp__escalation__reload_config` applies an edit. This project runs it in
+`log`: each task verify records the would-be selection and still runs the
+floor. Turning it `on` is task 8397's human gate. The design is in
+`docs/task-role-pytest-floor.md` §"The task selector"; this is the operator
+surface only.
+
+**Reading the demotion.** While the mode is `on`, the hourly
+`task-selector-governor` service can demote the selector to `log`. It does so
+when det escapes, merge-side recall or registry drift breaches its
+`task_test_selector.governor` threshold for its streak of all-`on` weeks. The
+demotion is the active row of the `task_selector_demotion` table in the
+project's runs.db. That row records when, which condition (`escapes`,
+`recall` or `drift`) and its per-week values and threshold. The governor logs it
+as a WARNING naming the verdict. Read it read-only:
+
+```bash
+sqlite3 -readonly data/orchestrator/runs.db \
+  "SELECT demoted_at, reason, metrics_json FROM task_selector_demotion WHERE cleared_at IS NULL"
+```
+
+While it is active, a configured `on` runs as `log`; a reload does not clear
+it, because it lives in runs.db, not in config.
+
+**Resuming.** Once the misses are understood, run
+`uv run --project orchestrator orchestrator task-selector resume --project-root <root>`.
+It reads `task_test_selector.governor.resume_after_days` from
+`<root>/dark-factory-orchestrator.yaml` (or `--config`), and refuses, exiting
+non-zero and naming the earliest resume time, until the demotion is that old.
+
+**Rebuilding the index by hand.** The `task-selector-index` service rebuilds
+the reverse-import index when main moves, attempting at most once per
+`index_refresh_secs`; a failed attempt also waits that long, so a build that
+keeps failing logs one WARNING per interval. To build one now, run
+`nice -n 10 uv run --project orchestrator orchestrator task-selector index --project-root <root> --commit main`.
+The `nice` prefix makes a hand build yield to verifies and agents, as the
+service's build does (the service's niceness is
+`orchestrator/src/orchestrator/task_selector_reach.py::INDEX_NICENESS`). Its output names the stored file and the counts, and the newest
+three indexes are kept. Without a readable index no would-be leg narrows: each
+records `graph_unavailable`, or an earlier reason, in `full_reasons`.
+
+**Switching it off.** Set `task_test_selector.mode: off` and reload: task
+verifies record the floor selector again and both services go idle.
 
 ---
 
@@ -10203,10 +10808,11 @@ on only when it passes. Until then the link is held and no successor is
 minted, so no root, healthy or not, is swept on the nights in between. Do not
 leave a failed link waiting on one bad root.
 
-**The seed link** is filed by task 4681's seeding follow-up, which records its
-id here. It could only be filed once the predicate was on main, because
+**The seed link** is task 15409, filed on 2026-12-25 by task 6489, task
+4681's seeding follow-up, with its first fire at `2026-12-26T04:00:00+00:00`.
+It could only be filed once the predicate was on main, because
 `deterministic_task_guard` rejects a `before_done.script` that does not exist
-yet. It depends on the timer-retirement task
+yet. It depends on the timer-retirement task, task 15408
 ([Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain)),
 so the chain never runs beside the timer it replaces. Every link carries the
 recurrence key `orphaned-worktree-reclaim`, and the `chains` section of
@@ -10307,8 +10913,9 @@ reasons:
   spawn script whatever `--project-id` names, so both chains would report the
   same fact.
 
-**The seed links** are filed by task 4681's seeding follow-up, which records
-their ids here, under the same rules as the reclaim's seed above: each
+**The seed links** are task 15410 (`dark_factory`) and task 15411 (`reify`),
+filed on 2026-12-25 by task 6489 with the same first fire,
+`2026-12-26T04:00:00+00:00`, under the same rules as the reclaim's seed above: each
 depends on the timer-retirement task, and a new seed is filed only for a
 chain that has ended. The two differ only in `args` and the key:
 
@@ -10345,13 +10952,22 @@ deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
   failure. It removes each `--unit-file`, a bare name in the user unit dir,
   then reloads the daemon. It exits 0 only when
   `systemctl --user list-timers --all` lists none of the timers and none of
-  the files exist. Success is the end state, so re-running R is safe and a
-  second run is a no-op. A `--unit-file` containing `/` is a usage error
+  the files exist. Success is the end state, so re-running the script is safe
+  and a second run is a no-op. A `--unit-file` containing `/` is a usage error
   (exit 2) before anything runs.
-- **Order.** Every seed carrier depends on R (`add_dependency`, under
-  planning mode). So a failed retirement holds the chains back with R's own
-  born-at-L2, and the timer stays the only runner. Minted successors copy no
-  dependencies, so only link-1 waits.
+- **Order.** Every seed carrier depends on R, a dependency set at filing
+  (`submit_task`'s `dependencies`, or `add_dependency` under planning mode).
+  So a failed retirement holds the chains back with R's own born-at-L2, and
+  the timer stays the only runner. Minted successors copy no dependencies, so
+  only link-1 waits.
+- **A failed R.** Resolving R's escalation does not re-run the script. Once
+  `before_done_ran_at` is stamped, the deterministic runner drives a resolved
+  deploy to done without a re-run
+  (`orchestrator/src/orchestrator/deterministic_runner.py::_I1_NOT_RERUN_LINE`),
+  with `done_provenance.kind='deterministic-deploy-unverified'`. So before
+  resolving, check the end state by hand: `systemctl --user list-timers --all`
+  lists none of the timers, and no `--unit-file` exists in the user unit dir.
+  If either check fails, re-run the script by hand with R's args.
 - **The gap is safe.** Deleting the committed units before R runs costs
   nothing: the installed copies are full copies, and their `ExecStart`
   targets survive, so the timers keep running unchanged until R retires
@@ -10359,7 +10975,7 @@ deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
 - **Before seeding**, check that no live link already carries the chain's
   key: the `chains` section of `/api/v2/dashboard/invariants` names it.
 
-Task 4681's R:
+The R for these three chains, filed by task 6489 as task 15408 on 2026-12-25:
 
 ```
 task_kind:   deterministic
@@ -10372,6 +10988,10 @@ before_done: {kind: deploy, script: scripts/retire-user-timers.sh, timeout_secs:
                      --unit-file, legibility-transcript-check@.service,
                      --unit-file, legibility-transcript-check@.timer]}
 ```
+
+Task 15412 depends on the three seeds. Once each chain has turned once, it
+records each chain's first link-to-successor turn in
+`docs/prds/recurring-deterministic-tasks.md` (boundary B10).
 
 ### Nightly canonical/topic coverage census (05:00)
 

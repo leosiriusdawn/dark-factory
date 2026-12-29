@@ -9,8 +9,10 @@ out the url before it builds its fake uses :class:`FakeFusedMemoryServer`.
 
 ``set_task_status`` emulates β's guarded re-stamp (``restamp_only``) through
 the shared model: ``task_deferral.parse_request`` decides every pure refusal,
-and only the two store checks β corroborates (the carrier exists, the carrier
-is not the row itself) are modelled here.
+and of the store checks β and η corroborate only the two carrier checks (the
+carrier exists, the carrier is not the row itself) are modelled here. A test
+drives any other store refusal, such as an until_escalation hold on a ruled
+escalation, with :meth:`FakeFusedMemory.refuse_kind`.
 """
 
 from __future__ import annotations

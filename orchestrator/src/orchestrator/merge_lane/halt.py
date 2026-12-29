@@ -3,7 +3,9 @@
 ``SpeculativeMergeWorker`` composes one :class:`HaltState`, handing it the
 lane tuple, the callback that wakes its merger and its clock.  A lane halt
 reports its :class:`HaltKind`, so a caller tells a sanctioned operator halt
-(recorded as an :class:`OperatorHalt`) from an orphaned, ownerless one.
+(recorded as an :class:`OperatorHalt`) from an orphaned, ownerless one.  The
+operator halt is kept in an :class:`OperatorHaltStore`, so a restarted lane
+starts halted under the same record until ``unhalt_merge_queue`` lifts it.
 """
 from __future__ import annotations
 
@@ -12,7 +14,8 @@ import dataclasses
 import enum
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Protocol
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -67,6 +70,46 @@ class OperatorHalt:
     def to_wire(self) -> dict[str, str | float | None]:
         return {'reason': self.reason, 'holder': self.holder, 'since_ts': self.since_ts}
 
+    @classmethod
+    def from_wire(cls, row: Mapping[str, object]) -> OperatorHalt:
+        """The inverse of :meth:`to_wire`.
+
+        Raises ValueError naming the first field that is missing or of the
+        wrong type.
+        """
+        for field in ('reason', 'holder', 'since_ts'):
+            if field not in row:
+                raise ValueError(f'operator halt record has no {field!r} field')
+        reason, holder, since_ts = row['reason'], row['holder'], row['since_ts']
+        if not isinstance(reason, str):
+            raise ValueError(f'operator halt field reason={reason!r} is not a str')
+        if holder is not None and not isinstance(holder, str):
+            raise ValueError(f'operator halt field holder={holder!r} is not a str or None')
+        if isinstance(since_ts, bool) or not isinstance(since_ts, int | float):
+            raise ValueError(f'operator halt field since_ts={since_ts!r} is not a number')
+        return cls(reason, holder, float(since_ts))
+
+
+class OperatorHaltStore(Protocol):
+    """Where the operator halt is kept across a restart."""
+
+    def load(self) -> OperatorHalt | None: ...
+
+    def save(self, halt: OperatorHalt | None) -> None: ...
+
+
+class _UnkeptOperatorHalt:
+    """The store a lane without durable state gets: it keeps nothing."""
+
+    def load(self) -> OperatorHalt | None:
+        return None
+
+    def save(self, halt: OperatorHalt | None) -> None:
+        pass
+
+
+UNKEPT_OPERATOR_HALT: OperatorHaltStore = _UnkeptOperatorHalt()
+
 
 class HaltState:
     """Per-lane halt state and the operator halt.
@@ -74,8 +117,10 @@ class HaltState:
     Each lane has an independent asyncio.Event (set = not halted; cleared =
     halted) and an optional owner esc_id.  The operator halt is one
     :class:`OperatorHalt` record, or ``None`` when not in force; *now* stamps
-    its ``since_ts``.  Legacy all-lanes methods (halt_for_wip,
-    unhalt_all_lanes, …) are preserved as backward-compatible shims.
+    its ``since_ts``, and *operator_halt_store* keeps it: a record it holds
+    at construction is in force from the start, every lane halted and none
+    owned.  Legacy all-lanes methods (halt_for_wip, unhalt_all_lanes, …) are
+    preserved as backward-compatible shims.
     """
 
     def __init__(
@@ -84,15 +129,27 @@ class HaltState:
         *,
         on_resume: Callable[[], None],
         now: Callable[[], float] = time.time,
+        operator_halt_store: OperatorHaltStore = UNKEPT_OPERATOR_HALT,
     ) -> None:
         self._lanes = lanes
         self._on_resume = on_resume
         self._now = now
+        self._operator_halt_store = operator_halt_store
         self._lane_halt = {ln: asyncio.Event() for ln in lanes}
         for ln in lanes:
             self._lane_halt[ln].set()
         self._lane_halt_owner: dict[str, str | None] = {ln: None for ln in lanes}
-        self._operator_halt: OperatorHalt | None = None
+        self._operator_halt: OperatorHalt | None = operator_halt_store.load()
+        if self._operator_halt is not None:
+            self._restore_operator_halt(self._operator_halt)
+
+    def _restore_operator_halt(self, kept: OperatorHalt) -> None:
+        logger.warning(
+            'Merge queue operator halt restored across a restart: %s'
+            ' (holder=%r, since_ts=%s)', kept.reason, kept.holder, kept.since_ts,
+        )
+        for lane in self._lanes:
+            self._lane_halt[lane].clear()
 
     # ── per-lane public API ────────────────────────────────────────────────
 
@@ -185,8 +242,8 @@ class HaltState:
         ``VERIFY_ABANDON_POLL_SECS`` interval.
 
         The halt is recorded as an :class:`OperatorHalt` naming *reason* and
-        *holder*; a re-raise while one is in force takes the new reason and
-        holder but keeps ``since_ts``.
+        *holder*, and kept in the operator-halt store; a re-raise while one is
+        in force takes the new reason and holder but keeps ``since_ts``.
         """
         logger.warning('Merge queue operator-halted: %s', reason)
         current = self._operator_halt
@@ -194,6 +251,7 @@ class HaltState:
             self._operator_halt = OperatorHalt(reason, holder, self._now())
         else:
             self._operator_halt = dataclasses.replace(current, reason=reason, holder=holder)
+        self._operator_halt_store.save(self._operator_halt)
         for lane in self._lanes:
             self._lane_halt[lane].clear()
             self._lane_halt_owner[lane] = None
@@ -245,6 +303,7 @@ class HaltState:
         # via unhalt_wip ← force_unhalt_merge_queue ← unhalt_merge_queue) is the
         # reversal path for operator_halt().
         self._operator_halt = None
+        self._operator_halt_store.save(None)
         self._on_resume()
 
     def release_lanes_for_shutdown(self) -> None:

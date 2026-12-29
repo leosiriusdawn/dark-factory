@@ -56,11 +56,13 @@ are deliberately omitted — they would just duplicate literals from
 
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+from _orch_helpers import _init_harness_state_for_test
 
-from orchestrator.config import load_config
+from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.harness import Harness
 from orchestrator.verify_host_roster_file import roster_file_path
 
 
@@ -313,6 +315,25 @@ class TestInitHarnessStateForTest:
         h = Harness.__new__(Harness)
         _init_harness_state_for_test(h)    # first call — sets defaults
         _init_harness_state_for_test(h)    # second call — must not raise
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.asyncio
+    async def test_a_bare_harness_can_be_reloaded_with_no_remote_verify_host(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        h = Harness.__new__(Harness)
+        _init_harness_state_for_test(h)
+        h.config = OrchestratorConfig(project_root=tmp_path)
+        h.event_store = None
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(tmp_path / 'orchestrator.yaml'))
+
+        with patch(
+            'orchestrator.harness.load_config',
+            return_value=OrchestratorConfig(project_root=tmp_path),
+        ):
+            report = await h.reload_config()
+
+        assert report['reloaded'] is True
 
 
 def test_mock_orch_config_overrides_db_path_default(mock_orch_config, tmp_path):

@@ -1,0 +1,1735 @@
+{
+  "record_version": 2,
+  "run_id": "census-dark_factory-20261225",
+  "date": "2026-12-25",
+  "project_id": "dark_factory",
+  "project_root": "/home/leo/src/dark-factory",
+  "force": false,
+  "method": {
+    "run_id": "census-dark_factory-20261225",
+    "as_of_sha": "edb2ef89326a07864b30d7d443646a052b8788bc",
+    "since": "6de732bb2d3721fb7dc13c30a6cd074982dcf535",
+    "evidence": {
+      "window": [
+        "2026-11-25T00:00:00+00:00",
+        "2026-12-25T00:00:00+00:00"
+      ],
+      "sessions_enumerated": 24733,
+      "skipped_coded": 813,
+      "skipped_zero_signal": 18410,
+      "mined": 40,
+      "ledger_rows": 1036
+    },
+    "verification": {
+      "confirmed": 3,
+      "weakened": 0,
+      "refuted": 10,
+      "unverified": 0
+    },
+    "cost": {
+      "miner_calls": 40,
+      "verify_calls": 16,
+      "synthesis_calls": 1,
+      "probe_calls": 3,
+      "embedding_calls": 1,
+      "wall_clock_secs": 1805.822
+    },
+    "inputs_consumed": [
+      "review-dark_factory-20261009",
+      "hotspot-survey-dark_factory-20261009",
+      "review-all-dark_factory-20261008"
+    ],
+    "extra": {
+      "inputs_consumed_note": null,
+      "screened": {
+        "title": 0,
+        "session": 0,
+        "key": 0,
+        "cross_instrument": 0
+      },
+      "attached": 0,
+      "adjudicated": 10,
+      "ledger_created_this_run": false,
+      "ledger_state": "ok",
+      "ledger_pruned": 297,
+      "ledger_error": null,
+      "verify_normalisations": {
+        "anchor_rewritten": 0,
+        "anchor_from_remediation": 0,
+        "anchor_from_title": 0,
+        "tag_dropped": 0,
+        "severity_missing": 0,
+        "severity_substituted": 0,
+        "severity_reason_missing": 0,
+        "route_defaulted": 0,
+        "remediation_rejected": 0,
+        "reason_missing": 0
+      },
+      "reverify": {
+        "due": 3,
+        "offered": 3,
+        "gone": 1,
+        "present": 2,
+        "inconclusive": 0,
+        "deferred": 0
+      },
+      "slug_rejections": {
+        "count": 0,
+        "values": [],
+        "values_omitted": 0
+      }
+    }
+  },
+  "mining": {
+    "batch_stats": [
+      {
+        "index": 0,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.9,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 1,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.95,
+        "saturated": true,
+        "status": "ok"
+      }
+    ],
+    "stop_reason": "saturated",
+    "max_batches": 50
+  },
+  "verify_coverage": {
+    "novel": 3,
+    "offered": 3,
+    "cap": 150
+  },
+  "mass_rejection": null,
+  "dropped_verdicts": [],
+  "matrix_md": "| origin \\ manifested | verify | ops | unknown |\n| --- | --- | --- | --- |\n| unknown | 1 | 1 | 1 |\n",
+  "synthesis": {
+    "outcome": "ok",
+    "calls": 1,
+    "reason": null,
+    "brief": {
+      "run_id": "census-dark_factory-20261225",
+      "new": [
+        {
+          "key": "fk-ba332d964ae9",
+          "entry_id": "entry-cand-20261214-6",
+          "title": "Spawn launcher path built from an empty root prefix collapses to /skills/spawn/spawn-claude.sh and fails as bash command-not-found, which looks like the launcher's documented exit 127",
+          "cause": "A watcher rotation invoked skills/spawn/spawn-claude.sh through a path whose root prefix was empty, so it resolved to /skills/spawn/spawn-claude.sh. Bash's own 127 'command not found' is indistinguishable from the launcher's documented 127. The agent had to work out that the prefix was missing and retry with an absolute path. The prompt or skill gives no anchored absolute path for the launcher and no way to tell the two 127s apart.",
+          "area": "repo",
+          "anchor": "skills/spawn/SKILL.md",
+          "tags": [
+            "h10",
+            "h1",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "ops",
+          "sessions": [
+            "21b15586-acba-42dd-8a36-a7378adb43c9/subagents/agent-a078ac25b45210665"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The failure is loud, and an agent recovers by retrying with an absolute path. It costs a confused turn, not a wrong change.",
+            "reason": "skills/spawn/SKILL.md gives every launcher command as `$DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh ...` (lines 77, 86, 95 and 104) and has no guard for that variable being unset or empty. An empty value collapses the path to `/skills/spawn/spawn-claude.sh`, and bash then answers 127 'command not found'. spawn-claude.sh documents 127 as 'launcher itself failed' (header lines 92 and 111, and `exit 127` at many sites), and SKILL.md's exit table also lists 127. So the two 127s cannot be told apart. The sibling `scripts/watcher-rearm.sh` calls do carry an unset-`DARK_FACTORY_ROOT` guard (exit 2 with a stderr diagnostic), but the spawn invocation has none.",
+            "proposal": "Make the invocation examples fail fast on an empty root (for example `\"${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh\"`), and note that a 127 whose stderr says 'command not found' for a path starting `/skills/` comes from bash with an unset root, not from the launcher.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-c5b02953d4f1",
+          "entry_id": "entry-cand-20261224-1",
+          "title": "Cross-subproject imports fail at collection under verify's `uv run --project` despite root conftest sys.path wiring",
+          "cause": "verify.py runs `uv run --project <subproject> pytest <subproject>/tests/...`, which limits the environment to one subproject, while the root conftest.py puts all workspace subprojects' src/ on sys.path. Imports from other subprojects therefore raise ModuleNotFoundError/reportMissingImports at collection, and the agent must diagnose an environment-wiring fault rather than a code fault.",
+          "area": "repo",
+          "anchor": "conftest.py",
+          "tags": [
+            "h13",
+            "comments",
+            "h11",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "verify",
+          "sessions": [
+            "3618fb6e-a831-4faa-9619-9e62babf1c22"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The cost is a contained one-off diagnosis that applies only when a change adds a cross-subproject import. The cause is already known and recorded in the codebook, so the cost is bounded.",
+            "reason": "Both halves of the claim hold in the current tree. The root conftest.py appends every subproject's `src/` to `sys.path` (cockpit, dashboard, escalation, fused-memory, orchestrator, sampler, shared). `orchestrator/pyproject.toml` declares only `escalation` and `dark-factory-shared` as workspace sources, and verify.py scopes commands with `uv run --project <sub>`. A test or module in one subproject that imports another subproject, for example `fused_memory`, is therefore importable by path but missing its third-party dependencies in that subproject's uv environment. The failure shows up at collection as ModuleNotFoundError or reportMissingImports. conftest.py's docstring and comments describe the path wiring as if every subproject were importable. They never say that `uv run --project` limits the installed dependencies to the one subproject, so an agent can misread the failure as a code fault. I did not reproduce the collection failure. It follows from reading the two files.",
+            "proposal": "Add a note to the module docstring that the sys.path wiring does not widen the dependency set, so under `uv run --project <sub>` a cross-subproject import outside that subproject's declared workspace dependencies fails at collection and the subproject's pyproject dependencies must be extended.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-20b67e8d1dc2",
+          "entry_id": "entry-cand-20261223-2",
+          "title": "Landlock sandbox exec cannot resolve the codex binary in its inner command PATH",
+          "cause": "The sandbox wrapper runs the agent's inner command without the agent runtime binary on its PATH, so the codex invocation fails as command-not-found inside the sandbox.",
+          "area": "shared",
+          "anchor": "shared/src/shared/sandbox/landlock_exec.py::main",
+          "tags": [
+            "h10",
+            "h7",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "unknown",
+          "sessions": [
+            "b63bb3c5-a5c5-4549-b263-faa599b3951a"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The failure is loud (exit 127 with a message naming the command), is contained to environments whose PATH lacks the agent CLI, and is probably the same cause as cand-20261223-5.",
+            "reason": "The message is still emitted. shared/src/shared/sandbox/landlock_exec.py::main calls os.execvp(inner[0], inner) and prints 'landlock_exec: inner command not found: {inner[0]}' with exit 127 on FileNotFoundError. shared/src/shared/sandbox/landlock.py::build_landlock_command passes inner_cmd through unchanged, so a bare 'codex' is looked up on whatever PATH the caller inherited. The tree has no step that resolves the binary before the wrapper (no shutil.which or absolute-path resolution in the sandbox package), and the error does not say PATH was the cause. The codebook's cand-20261223-5 links the same message to a systemd-run --user PATH that lacks ~/.local/npm-global/bin. I did not confirm that this session's environment lacked the binary. The cluster's 'wrapper strips the PATH' wording is loose: the wrapper does not alter PATH, it only fails to resolve the binary, and it reports the failure without naming the PATH.",
+            "proposal": "In the FileNotFoundError branch, also print the PATH that was searched, so the message names the cause (a PATH that lacks the binary) and not only the command.",
+            "route": "mechanical"
+          }
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-924b3184f5e3",
+          "entry_id": "entry-cand-20261118-6",
+          "title": "Digest guard-trip detector counts source-diff text containing 'blocked:' as a guard trip",
+          "cause": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise.",
+          "gained_sessions": [
+            "f77db025-bcdd-4d69-9dd2-00810d5ecaac"
+          ],
+          "standing": {
+            "severity": "medium",
+            "status": "open",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-0f5f8c88a148",
+          "entry_id": "entry-cand-20261110-4",
+          "title": "Ad-hoc probe scripts guess the shape of structured models (DeliveredCheck attributes, nested dict layout) and fail with AttributeError/KeyError",
+          "cause": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure.",
+          "gained_sessions": [
+            "43ec1b64-f16c-4da2-9976-998d1b569604"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "fixed",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-96c0ff94a356",
+          "entry_id": "entry-cand-20261206-5",
+          "title": "Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command",
+          "cause": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.",
+          "gained_sessions": [
+            "6324e0d3-4bf0-43b7-b3b8-cb29a6ffb912",
+            "9935e5d8-36b9-4b99-a886-f96e9ec0f773/subagents/agent-acd5cfc5a4c85d0a7",
+            "f77db025-bcdd-4d69-9dd2-00810d5ecaac",
+            "8434e948-8c6c-4999-81aa-2990942d91d2"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "open",
+            "origin_phase": "unknown",
+            "manifested_phase": "unknown"
+          },
+          "verdict": null,
+          "adopted_from": null
+        }
+      ],
+      "unkeyed_re_observed": 2,
+      "invariant_counts": {},
+      "counts": {
+        "mined": 40,
+        "confirmed": 3,
+        "refuted": 10,
+        "screened_title": 0,
+        "screened_session": 0,
+        "screened_key": 0,
+        "screened_cross_instrument": 0,
+        "attached": 0,
+        "adjudicated": 10
+      }
+    },
+    "document": {
+      "new": [
+        {
+          "key": "fk-ba332d964ae9",
+          "observation": "skills/spawn/SKILL.md writes every launcher command as `$DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh ...` and has no guard for that variable being unset or empty. In one watcher-rotation subagent session the path collapsed to `/skills/spawn/spawn-claude.sh` and bash answered 127 'command not found'. Under heuristic 10, clear invariants, informatively, redundantly, uniformly enforced, the invariant that the root is set is not enforced at the spawn invocation, although the sibling `scripts/watcher-rearm.sh` calls do guard it with exit 2 and a stderr diagnostic. Under heuristic 1, informative names, exit code 127 is documented as 'launcher itself failed' but here it also arrived from bash before the launcher ran, so the code does not say which of the two happened. Severity is low: the failure was loud and the agent recovered by retrying with an absolute path."
+        },
+        {
+          "key": "fk-c5b02953d4f1",
+          "observation": "The root conftest.py appends every workspace subproject's `src/` to `sys.path`, while verify.py scopes commands with `uv run --project <sub>` and `orchestrator/pyproject.toml` declares only `escalation` and `dark-factory-shared` as workspace sources. Under heuristic 13, files make internal sense in isolation, conftest.py read alone suggests every subproject is importable, and the limit on installed dependencies is only visible from verify.py and the subproject's pyproject. Under the Comments stance, the conftest docstring and comments describe the path wiring without saying it does not widen the dependency set. Under heuristic 11, SPOT, what is importable is stated in two places that disagree: the conftest path list and each subproject's declared dependencies. The verifier read both files but did not reproduce the collection failure. Severity is low: the cost is a one-off diagnosis in one session, and it applies only when a change adds a cross-subproject import."
+        },
+        {
+          "key": "fk-20b67e8d1dc2",
+          "observation": "shared/src/shared/sandbox/landlock_exec.py::main calls `os.execvp(inner[0], inner)` and on FileNotFoundError prints 'landlock_exec: inner command not found: <cmd>' with exit 127. `build_landlock_command` passes the inner command through unchanged, and nothing in the sandbox package resolves the binary first. Under heuristic 10, clear invariants, informatively, redundantly, uniformly enforced, the violation names the command but not the PATH that was searched, and the requirement that the binary be resolvable is checked only at exec. Under heuristic 7, prefer stateless interactions between modules, the call does not carry what it needs: a bare `codex` depends on whatever PATH the caller's environment happens to hold. The wrapper does not alter PATH, so the cause's 'without the agent runtime binary on its PATH' describes the inherited environment, not something the wrapper does. It was not confirmed that this session's environment lacked the binary. Severity is low: the failure is loud and seen in one session."
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-924b3184f5e3",
+          "sessions": [
+            "f77db025-bcdd-4d69-9dd2-00810d5ecaac"
+          ],
+          "changed": []
+        },
+        {
+          "key": "fk-0f5f8c88a148",
+          "sessions": [
+            "43ec1b64-f16c-4da2-9976-998d1b569604"
+          ],
+          "changed": []
+        },
+        {
+          "key": "fk-96c0ff94a356",
+          "sessions": [
+            "6324e0d3-4bf0-43b7-b3b8-cb29a6ffb912",
+            "9935e5d8-36b9-4b99-a886-f96e9ec0f773/subagents/agent-acd5cfc5a4c85d0a7",
+            "f77db025-bcdd-4d69-9dd2-00810d5ecaac",
+            "8434e948-8c6c-4999-81aa-2990942d91d2"
+          ],
+          "changed": []
+        }
+      ],
+      "phase_refinements": [],
+      "corrections": [],
+      "notes": [
+        {
+          "claim": "fk-0f5f8c88a148 stands as fixed yet gained a session this run. The fix may not reach every session, or the session may predate it.",
+          "evidence": "The brief lists standing status 'fixed' and one gained session, 43ec1b64-f16c-4da2-9976-998d1b569604, with no verdict this run. Whether that session had the shape-probing guidance available was not checked.",
+          "verified": false
+        },
+        {
+          "claim": "fk-20b67e8d1dc2 may be the same finding as the codebook's cand-20261223-5 and not a distinct one.",
+          "evidence": "The verdict says the failure is 'probably the same cause as cand-20261223-5', which links the same message to a systemd-run --user PATH lacking ~/.local/npm-global/bin. It also says this session's environment was not confirmed to lack the binary.",
+          "verified": false
+        },
+        {
+          "claim": "The collection failure behind fk-c5b02953d4f1 was inferred from reading conftest.py and verify.py, not reproduced.",
+          "evidence": "The verdict states: 'I did not reproduce the collection failure. It follows from reading the two files.'",
+          "verified": false
+        },
+        {
+          "claim": "The digest's not_found false positive (fk-96c0ff94a356) gained four sessions in one run, which may mean it is more frequent than its low standing severity suggests. No verdict re-judged severity this run, so none is changed here.",
+          "evidence": "The brief lists four gained sessions for fk-96c0ff94a356 with verdict null.",
+          "verified": false
+        },
+        {
+          "claim": "Two digest signal false positives appeared in the same session, so that session's digest score may be inflated by both the 'blocked:' and the 'command not found' substring matches.",
+          "evidence": "Session f77db025-bcdd-4d69-9dd2-00810d5ecaac is a gained session of both fk-924b3184f5e3 and fk-96c0ff94a356.",
+          "verified": false
+        },
+        {
+          "claim": "The spawn-launcher finding fk-ba332d964ae9 and the landlock finding fk-20b67e8d1dc2 share a symptom: an exit 127 that does not tell the reader whether the path, the PATH or the launched program was at fault.",
+          "evidence": "Both verdicts describe a 127 'command not found' whose message omits the underlying cause: an empty root prefix in one, an unnamed PATH in the other. The two were not checked for a common mechanism.",
+          "verified": false
+        }
+      ]
+    },
+    "applied": {
+      "clusters_refined": 0,
+      "entries_refined": 0,
+      "corrections_applied": 0,
+      "correction_skipped": 0,
+      "skipped_unknown_entry": 0
+    },
+    "standing": 100
+  },
+  "filing": {
+    "decisions": [
+      {
+        "entry_id": "entry-cand-20261214-6",
+        "finding_key": "fk-ba332d964ae9",
+        "title": "Spawn launcher path built from an empty root prefix collapses to /skills/spawn/spawn-claude.sh and fails as bash command-not-found, which looks like the launcher's documented exit 127",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYHJEF72DXZP5JVAPE4XWGSNN",
+        "task_id": 15386,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:15386"
+      },
+      {
+        "entry_id": "entry-cand-20261224-1",
+        "finding_key": "fk-c5b02953d4f1",
+        "title": "Cross-subproject imports fail at collection under verify's `uv run --project` despite root conftest sys.path wiring",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYHJEFHH9X5D4SEWKW5ZZTAQA",
+        "task_id": 15387,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:15387"
+      },
+      {
+        "entry_id": "entry-cand-20261223-2",
+        "finding_key": "fk-20b67e8d1dc2",
+        "title": "Landlock sandbox exec cannot resolve the codex binary in its inner command PATH",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYHJEFSS7A1W7C28ZZ0S2345M",
+        "task_id": 15388,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:15388"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "title": "Agent passes project_id to get_task, which declares only project_root, and repeats the rejected shape across ids",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYHJEKRQCXS32KZD3AYVRQXDN",
+        "task_id": 14690,
+        "resolution": "combined",
+        "note": "\u00a78 step 1c: done task 14690 carries the key and the finding is still present",
+        "disposition": "filed:14690"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "title": "Recon agent passes project_id to get_task, which declares only project_root, and repeats the identical rejected call across several task ids",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RYHJEPM2M5GMEB2VXMFT3C4CN",
+        "task_id": 14690,
+        "resolution": "combined",
+        "note": null,
+        "disposition": "filed:14690"
+      }
+    ],
+    "unfiled": [],
+    "unreachable": null,
+    "carried": [],
+    "pending_tickets": [],
+    "budget_exhausted": false,
+    "errors": [],
+    "backfill": {
+      "linked": [],
+      "unmatched": [],
+      "error": null,
+      "done_in_run": "census-dark_factory-20261024"
+    },
+    "structural": []
+  },
+  "dispositions": {
+    "any_back_links": true,
+    "statuses_error": null,
+    "rows": [
+      {
+        "entry_id": "entry-cand-20260809-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3959,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260815-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4273,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260811-6",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4274,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260812-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4275,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260817-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4578,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260824-28",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4751,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at cd48063adec0e9f824e16e9577d1609b854a7e18 in run census-dark_factory-20261024, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260827-23",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4964,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260831-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5120,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260907-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5332,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260912-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5520,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-19",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260915-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5684,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260915-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5685,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260919-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5686,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-2",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5687,
+        "task_status": "done",
+        "outcome": "corrected",
+        "detail": null,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-3",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5688,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5689,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260916-18",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5690,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5876,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7073,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11555,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWYBADD907JBVD0V8N0CW",
+        "task_id": 11555,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260929-1",
+        "finding_key": "fk-282c6e761d54",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7074,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20261008-5",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBDGRGS9ZC4KJCHG6JN0B",
+        "task_id": 7438,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260922-3",
+        "finding_key": "fk-69414b6740fe",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBTQM864TQ7K3NFHM6H5K",
+        "task_id": 7439,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC08TTDX8HFPEYMBKZKDV",
+        "task_id": 7440,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11556,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESX4BCWVYFAAGYHXMZCV7N",
+        "task_id": 11556,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC7ET51RZA763BVXH7ZAA",
+        "task_id": 7441,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 7442,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at d575b86d667efce5b6fe883f20c6c4810729e9c0 in run census-dark_factory-20261124, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRCC10XP47EPHA3X9HRK50",
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11557,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXC06EWRRDVJ9WR7FMX81",
+        "task_id": 11557,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6203,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGV8JKNXD6N0J024SV0ANK",
+        "task_id": 8704,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TZ6W52Y1TJSZEYHPZ1Q9",
+        "task_id": 12149,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3PY1VG84J6YZPTYW6KVR from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3160,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGVF759WQH288G1WG14GA3",
+        "task_id": 8705,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXHE29FQ7N49GP45ZGH8Y",
+        "task_id": 11558,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-15",
+        "finding_key": "fk-3335098ac5e9",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6123,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:6123"
+      },
+      {
+        "entry_id": "entry-cand-20260912-7",
+        "finding_key": "fk-f9b718ee0766",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTE5V8SDX0JVH1Z4EZ55W",
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260828-22",
+        "finding_key": "fk-534838662cfc",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTRS39ZWPVWQQHMDH0MXA",
+        "task_id": 2761,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTWB2092RMRM1JP3SM9FK",
+        "task_id": 4696,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXK1BWDA061S4ZSDC4TQS",
+        "task_id": 5055,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V0AHY3BEDW0STQAQ1TW7",
+        "task_id": 12150,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RXQQS3RJG6SX389HMCGW2RTQF from run census-dark_factory-20261204 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261122-3",
+        "finding_key": "fk-bb99b8dda638",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWAC6KZRNAPJM1FQMF63B",
+        "task_id": 11553,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5968,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 13523,
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N0CQHBAFWSKFSTWDE4XNE",
+        "task_id": 13523,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWRHS50VR4C793YPRE9PY",
+        "task_id": 11554,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12151,
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V67R16BH72AWPN4QKSTS",
+        "task_id": 12151,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261128-3",
+        "finding_key": "fk-754ea68ea523",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TS8H4SR102455RJQD0PC",
+        "task_id": 12148,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261110-3",
+        "finding_key": "fk-d3c1fe2ee2c0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS2RVPHZASQ72N1GXB9MQF",
+        "task_id": 12664,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "finding_key": "fk-8b6a0dabc09c",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS31QA3HT3JTB21HR32P94",
+        "task_id": 12665,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d9c692d93d5927c4ab741b543508db81f6c66125"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXQQS39A789Q1H5GQF3WHEJN1",
+        "task_id": 12666,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 13524,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N0K0STYZWQN2SFP4Y2BG2",
+        "task_id": 13524,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RY57PQF3EJXN7VFF4K9X2YJWJ from run census-dark_factory-20261215 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261130-3",
+        "finding_key": "fk-5c8de9e8dd40",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 12257,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:12257"
+      },
+      {
+        "entry_id": "entry-cand-20261118-6",
+        "finding_key": "fk-924b3184f5e3",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MRRATKSWGCCHMAWYBMKKQ",
+        "task_id": 13520,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-filing tkt_0RY57PQTD56ZQDW5A43M64212D from run census-dark_factory-20261215 combined into this task by the curator; not re-filed while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MWS2R0E9TZ2AF7SP84HHE",
+        "task_id": 13521,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 14690,
+        "disposition": "filed:14690"
+      },
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5N2FRD34V2Z10PDD3V407",
+        "task_id": 14690,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 14690,
+        "disposition": "filed:14690"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3MZQQN82MT4EZV2YEPQK81",
+        "task_id": 13521,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 14690,
+        "disposition": "filed:14690"
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "finding_key": "fk-77ff6c03f960",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5RM8YWD929BSJNY11KFK7",
+        "task_id": 14690,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 14690,
+        "disposition": "filed:14690"
+      },
+      {
+        "entry_id": "entry-cand-20261110-4",
+        "finding_key": "fk-0f5f8c88a148",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RY57PQ2XZN32P49QA6RYDC3HQ",
+        "task_id": 14067,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535"
+      },
+      {
+        "entry_id": "entry-cand-20261209-6",
+        "finding_key": "fk-69c51ef1187a",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM",
+        "task_id": 13522,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:14382f460bb00d9eb323bb9f5e746d101b2095bb"
+      },
+      {
+        "entry_id": "entry-cand-20261206-6",
+        "finding_key": "fk-dae2a050b5d3",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 9721,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:9721"
+      },
+      {
+        "entry_id": "entry-cand-20261214-4",
+        "finding_key": "fk-a1fdb3bf95d4",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RY57PPRH39PH34CT7V0XP34R2",
+        "task_id": 14066,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535"
+      },
+      {
+        "entry_id": "entry-cand-20261217-3",
+        "finding_key": "fk-12e74a11354f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RYBD5H2VGV5J95NDSX2236PQK",
+        "task_id": 14689,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "edb2ef89326a07864b30d7d443646a052b8788bc",
+        "disposition": "fixed:edb2ef89326a07864b30d7d443646a052b8788bc"
+      }
+    ],
+    "reverify": {
+      "due": 3,
+      "offered": 3,
+      "gone": 1,
+      "present": 2,
+      "inconclusive": 0,
+      "deferred": 0
+    },
+    "changes": [
+      {
+        "entry_id": "entry-cand-20261217-3",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "edb2ef89326a07864b30d7d443646a052b8788bc"
+      }
+    ],
+    "refiled": [
+      {
+        "entry_id": "entry-cand-20261118-7",
+        "supersedes_task": 14690,
+        "verified_present": true
+      },
+      {
+        "entry_id": "entry-cand-20261120-2",
+        "supersedes_task": 14690,
+        "verified_present": true
+      }
+    ]
+  },
+  "screened": {
+    "counts": {
+      "title": 0,
+      "session": 0,
+      "key": 0,
+      "cross_instrument": 0
+    },
+    "inputs": {
+      "consumed": [
+        "review-dark_factory-20261009",
+        "hotspot-survey-dark_factory-20261009",
+        "review-all-dark_factory-20261008"
+      ],
+      "note": null
+    },
+    "screened": [],
+    "surfaced": [
+      {
+        "rule": "key",
+        "title": "Spawn launcher path built from an empty root prefix collapses to /skills/spawn/spawn-claude.sh and fails as bash command-not-found, which looks like the launcher's documented exit 127",
+        "fixed_entry_ids": [
+          "entry-cand-20260921-26"
+        ]
+      }
+    ],
+    "attached": [],
+    "re_observed": []
+  },
+  "adjudication": {
+    "model": "text-embedding-3-small",
+    "thresholds": {
+      "attach_min_similarity": 0.9,
+      "cluster_min_similarity": 0.85
+    },
+    "max_clusters_per_run": 10,
+    "skipped": null,
+    "embedding": {
+      "requests": 1,
+      "embedded": 17,
+      "cached": 1122,
+      "pruned": 12
+    },
+    "queue_depth": {
+      "candidates": 1021,
+      "clusters": 1021
+    },
+    "processed": [
+      {
+        "representative": "cand-20261224-3",
+        "title": "Recon agent repeatedly calls a nonexistent MCP tool name (count_memories_by_metadata) instead of a tool the server exposes",
+        "members": [
+          "cand-20261224-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261224-2",
+        "title": "Scripted heredoc source edit asserts a guessed old-string anchor that is not in the file, failing the edit and forcing a re-read",
+        "members": [
+          "cand-20261224-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261224-1",
+        "title": "Cross-subproject imports fail at collection under verify's `uv run --project` despite root conftest sys.path wiring",
+        "members": [
+          "cand-20261224-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261223-5",
+        "title": "systemd-run --user launch environment omits user-local bin dirs, so the codex agent CLI is not found",
+        "members": [
+          "cand-20261223-5"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261223-4",
+        "title": "preview_evaluate probes script in-page waits of up to 60s, but the tool hard-times-out at 15s, so each wait-based probe fails",
+        "members": [
+          "cand-20261223-4"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261223-3",
+        "title": "Chained sleep commands trip the Bash sleep guard and the agent retries near-identical variants instead of using a blocking wait primitive",
+        "members": [
+          "cand-20261223-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261223-2",
+        "title": "Landlock sandbox exec cannot resolve the codex binary in its inner command PATH",
+        "members": [
+          "cand-20261223-2"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261223-1",
+        "title": "Write tool atomic temp-file write denied with EACCES in scripts/tests directory, forcing a placeholder write",
+        "members": [
+          "cand-20261223-1"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261220-3",
+        "title": "Manifest resync silently skips legacy records lacking delivered_checks_stamp, and no pipeline role may repair them",
+        "members": [
+          "cand-20261220-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261220-2",
+        "title": "Implementer's test imports reference a new package's submodules that don't exist yet, so each missing module surfaces as a separate ModuleNotFoundError in a serial sequence",
+        "members": [
+          "cand-20261220-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      }
+    ],
+    "attached": [],
+    "inconclusive": null,
+    "mass_rejection": null
+  },
+  "dry_run": null,
+  "withheld": [],
+  "sighting_fit": [],
+  "findings": [
+    {
+      "id": "entry-cand-20261214-6",
+      "key": "fk-ba332d964ae9",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "skills/spawn/SKILL.md",
+      "tags": [
+        "h10",
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "A watcher rotation invoked skills/spawn/spawn-claude.sh through a path whose root prefix was empty, so it resolved to /skills/spawn/spawn-claude.sh. Bash's own 127 'command not found' is indistinguishable from the launcher's documented 127. The agent had to work out that the prefix was missing and retry with an absolute path. The prompt or skill gives no anchored absolute path for the launcher and no way to tell the two 127s apart. Verifier: skills/spawn/SKILL.md gives every launcher command as `$DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh ...` (lines 77, 86, 95 and 104) and has no guard for that variable being unset or empty. An empty value collapses the path to `/skills/spawn/spawn-claude.sh`, and bash then answers 127 'command not found'. spawn-claude.sh documents 127 as 'launcher itself failed' (header lines 92 and 111, and `exit 127` at many sites), and SKILL.md's exit table also lists 127. So the two 127s cannot be told apart. The sibling `scripts/watcher-rearm.sh` calls do carry an unset-`DARK_FACTORY_ROOT` guard (exit 2 with a stderr diagnostic), but the spawn invocation has none.",
+      "proposal": "Make the invocation examples fail fast on an empty root (for example `\"${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh\"`), and note that a 127 whose stderr says 'command not found' for a path starting `/skills/` comes from bash with an unset root, not from the launcher.",
+      "verdict": "confirmed",
+      "disposition": "filed:15386",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261224-1",
+      "key": "fk-c5b02953d4f1",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "conftest.py",
+      "tags": [
+        "h13",
+        "comments",
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "verify.py runs `uv run --project <subproject> pytest <subproject>/tests/...`, which limits the environment to one subproject, while the root conftest.py puts all workspace subprojects' src/ on sys.path. Imports from other subprojects therefore raise ModuleNotFoundError/reportMissingImports at collection, and the agent must diagnose an environment-wiring fault rather than a code fault. Verifier: Both halves of the claim hold in the current tree. The root conftest.py appends every subproject's `src/` to `sys.path` (cockpit, dashboard, escalation, fused-memory, orchestrator, sampler, shared). `orchestrator/pyproject.toml` declares only `escalation` and `dark-factory-shared` as workspace sources, and verify.py scopes commands with `uv run --project <sub>`. A test or module in one subproject that imports another subproject, for example `fused_memory`, is therefore importable by path but missing its third-party dependencies in that subproject's uv environment. The failure shows up at collection as ModuleNotFoundError or reportMissingImports. conftest.py's docstring and comments describe the path wiring as if every subproject were importable. They never say that `uv run --project` limits the installed dependencies to the one subproject, so an agent can misread the failure as a code fault. I did not reproduce the collection failure. It follows from reading the two files.",
+      "proposal": "Add a note to the module docstring that the sys.path wiring does not widen the dependency set, so under `uv run --project <sub>` a cross-subproject import outside that subproject's declared workspace dependencies fails at collection and the subproject's pyproject dependencies must be extended.",
+      "verdict": "confirmed",
+      "disposition": "filed:15387",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261223-2",
+      "key": "fk-20b67e8d1dc2",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "shared/src/shared/sandbox/landlock_exec.py::main",
+      "tags": [
+        "h10",
+        "h7",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The sandbox wrapper runs the agent's inner command without the agent runtime binary on its PATH, so the codex invocation fails as command-not-found inside the sandbox. Verifier: The message is still emitted. shared/src/shared/sandbox/landlock_exec.py::main calls os.execvp(inner[0], inner) and prints 'landlock_exec: inner command not found: {inner[0]}' with exit 127 on FileNotFoundError. shared/src/shared/sandbox/landlock.py::build_landlock_command passes inner_cmd through unchanged, so a bare 'codex' is looked up on whatever PATH the caller inherited. The tree has no step that resolves the binary before the wrapper (no shutil.which or absolute-path resolution in the sandbox package), and the error does not say PATH was the cause. The codebook's cand-20261223-5 links the same message to a systemd-run --user PATH that lacks ~/.local/npm-global/bin. I did not confirm that this session's environment lacked the binary. The cluster's 'wrapper strips the PATH' wording is loose: the wrapper does not alter PATH, it only fails to resolve the binary, and it reports the failure without naming the PATH.",
+      "proposal": "In the FileNotFoundError branch, also print the PATH that was searched, so the message names the cause (a PATH that lacks the binary) and not only the command.",
+      "verdict": "confirmed",
+      "disposition": "filed:15388",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261126-2",
+      "key": "fk-9c36e1e93a30",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "CLAUDE.md",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent cd'd into the orchestrator/ member directory and ran .venv/bin/python, assuming each package has its own venv. The workspace has a single root .venv, and the probe's ls output shows it one level up (../.venv). The resulting command-not-found (rc=127) cost a turn. The venv location cannot be derived from cwd, and nothing at the point of use stated it. Verifier: The single-root-.venv layout is real: the root has .venv and no member directory has one. But the tree already guards against this confusion. CLAUDE.md, in its 'Locating installed code' section, states the workspace has ONE root .venv per tree, that no member carries its own, and that the venv path cannot be derived from cwd. It also tells agents to name the checkout's own .venv/bin/python and to ask the interpreter. The rc=127 came from an agent not following that guidance, and no existing file fails to guard against it.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261204-4",
+      "key": "fk-f825670ce571",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:stale-verifier-reference",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "Planning artifacts (the gap map and the /prd overlay) name a file path that is stale or wrong, and nothing checks those references against the tree. A downstream agent that trusts the path is misdirected until it notices the file is absent. The fix is to have the producer derive scores and paths from the real module rather than from the artifact. Verifier: The tree has no verify_bundle.py file, and no gap map file. The only matches for 'verify_bundle' are in plans/confusion-census-2026-12-20.{md,json}, which record this same cluster. The in-tree /prd overlay, skills/prd/references/project-overlay.md, does not reference it. The 2026-12-20 census already refuted the same cluster as cand-20261217-4. The stale planning docs belong to another project's session, so this tree has no file that produces or fails to guard against the confusion.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261224-3",
+      "key": "fk-b8d8ce5393d1",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/server/tools.py::count_memories_by_metadata",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The recon agent's model of the fused-memory tool surface does not match the tools the server actually registers. It invokes count_memories_by_metadata, which the harness rejects as unavailable, and repeats the call across several task ids without falling back to a valid tool. Verifier: The tool name is real and registered. `fused-memory/src/fused_memory/server/tools.py::count_memories_by_metadata` is an `@mcp.tool()` that takes `project_id` and `filters`. The stage2 prompt (`fused-memory/src/fused_memory/reconciliation/prompts/stage2.py`) tells the agent to call `mcp__fused-memory__count_memories_by_metadata(project_id=..., filters={...})`, which matches the server's declared arguments. The sighting's error was 'No such tool available' for the project solar_challenge session. That message comes from the harness and the tool allowlist or deferred-tool loading, which this tree does not contain. The same tool appears in earlier codebook entries as a call-shape or ToolSearch problem, not as a nonexistent tool. So the claim that the agent's model of the surface does not match what the server registers is not an observable fact about this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261224-2",
+      "key": "fk-e802e2e81c67",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:agent-heredoc-edit-guessed-anchor",
+      "tags": [
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent wrote a python3 heredoc edit script whose old-text literal was not present in the target file. The script's assertion fired, so the edit was not applied and the agent had to re-read the file before retrying. Verifier: The cluster describes an agent's own python3 heredoc edit whose guessed old-string literal was absent, so its assertion failed. That is agent behaviour in the session, not an observable fact about the current tree. No file in the tree produces, teaches or fails to guard against it, and the tree contains no edit tooling that could be at fault.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261223-5",
+      "key": "fk-13dd1096eb4c",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:systemd-run-user-path-codex",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "Eval and gate runs launched through systemd-run --user inherit a PATH that lacks ~/.local/npm-global/bin, so the codex CLI fails with 'inner command not found' while the caller sees only a generic error. Verifier: The claim concerns the PATH of an ad-hoc `systemd-run --user` session on the host, which is tooling outside this tree. The tree's own units (scripts/*.service) already set PATH with /home/leo/.local/npm-global/bin first. The only 'inner command not found' message in the tree is in shared/src/shared/sandbox/landlock_exec.py. It reports a missing binary by name and does not point to a defect in the tree. I found no tree file that launches codex through systemd-run --user without that PATH.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261223-4",
+      "key": "fk-cdf63d2ee2c0",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:preview-evaluate-timeout",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent writes async in-page evaluate scripts that poll for up to 60 seconds (and 10 to 12 seconds in other variants), while the preview tool's undocumented evaluate limit is 15000ms. Each such probe fails with a timeout, and the agent retries the same pattern. Verifier: The preview tool and its 15000ms evaluate limit are not in this tree. A grep for 'preview_evaluate', '15000ms' and 'evaluate timed out' finds only the codebook entry for this candidate (docs/legibility/confusion-codebook.yaml) and an unrelated baseline.json. No file here defines the limit, teaches the agent to write long in-page waits, or fails to guard against them. The confusion comes from external tooling, so there is no observable fact about the tree to confirm.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261223-3",
+      "key": "fk-7b6ea18463e4",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py",
+      "tags": [
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The harness Bash guard rejects sleep chains and directs the agent to Monitor or run_in_background. The agent kept issuing sleep-chain variants (sleep 20, sleep 45 with uptime, sleep 15) across many turns rather than switching to the directed primitive. Verifier: The sleep guard is harness behaviour outside this tree, and the tree already warns against the retry pattern. orchestrator/src/orchestrator/agents/harness_guidance.py (lines ~137-152) tells agents that the anti-polling guard blocks foreground sleep and not to retry with a different sleep spelling. It directs them to Monitor with an until-loop. I found no file in the tree that produces or teaches the confusion, and none that fails to guard against it.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261223-1",
+      "key": "fk-0151ff544de9",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:write-tool-eacces-temp-file",
+      "tags": [
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The Write tool's write-to-temp-then-rename path returns EACCES in a repository test directory, so the agent's write fails with no fallback and it resorts to writing placeholder content. The digest does not show whether the directory permissions or the tool's temp-file strategy caused the denial. Verifier: The directory scripts/tests is writable (drwxrwxr-x, owner leo), and test_known_red_end_to_end_check.py exists as a normal writable file (-rw-rw-r--). Nothing in the tree explains the EACCES. It came from the Write tool's temp-file strategy or from sandbox behaviour in a dispatched session, and both lie outside this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261220-3",
+      "key": "fk-b579960c68f2",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/src/fused_memory/server/manifest_resync.py::_legacy_kind",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "_legacy_kind treats a changed delivered check on a record without delivered_checks_stamp as 'diverged' and does not write it, so the fix never reaches that record. Only an explicit update_task call can fix it, and no architect, implementer, debugger, or steward role is permitted to make that call. Verifier: The code half is accurate. In fused-memory/src/fused_memory/server/manifest_resync.py, `decide_resync` sends a block with no usable stamp to `_legacy_kind`. That function returns IN_SYNC for equal lists and FAST_FORWARD only for a pure addition with unique names. A changed or removed check gives DIVERGED, and `ResyncDecision.writes` is true only for FAST_FORWARD or `refresh_stamp`, so a DIVERGED block is not written. The behaviour is not silent, though. The module docstring documents the rule: a block with no stamp fast-forwards only when the sidecar merely adds capabilities, since adding cannot undo a repair. DIVERGED is a reported ResyncKind, and the report names an invalid stamp as `invalid_stamp`. This is deliberate and legible, so it is not an unguarded confusion. I did not check the claim that no pipeline role may call `update_task`. It is a statement about role permissions in the session's tooling, and I did not trace it to a file in this tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261220-2",
+      "key": "fk-31d06ada58f8",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:landing-probe-missing-submodules",
+      "tags": [
+        "h13",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "A new package (orchestrator/landing_probe) was created with only __init__.py, while tests and modules import several not-yet-written submodules (function_shapes, landing_diff, outcomes, store, scratch, pytest_run, probe). Each run reveals only the next missing import, so the agent learns the required module layout one failure at a time instead of from a single upfront list of the package's expected modules. Verifier: The tree has no orchestrator/landing_probe package. I found no `landing_probe` directory under orchestrator/, and no `orchestrator.landing_probe` import in any source or test file. The only hits are a log-message string in fused-memory's live_workflow_section.py, the codebook entry itself, and a review report. The cited ModuleNotFoundError came from a task worktree's in-progress TDD state, where tests were written before their modules. That is not a fact about the current tree. No existing file teaches or fails to guard against this.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261225",
+      "last_seen": [
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261118-6",
+      "key": "fk-924b3184f5e3",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::DF_GUARD_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The signal scorer keyed on the substring 'blocked:' and matched an added test-helper line (`def _reasons(mark_blocked: AsyncMock)`), where it is an identifier plus a type annotation. It was recorded as a df_guard and given a score of 3.0, although no guard fired. Later triage reads this as evidence of a refused call and has to re-read the raw transcript to find out otherwise.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261110-4",
+      "key": "fk-0f5f8c88a148",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "shared/src/shared/capability_manifest.py::DeliveredCheck",
+      "tags": [
+        "h1",
+        "h12",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent writes throwaway scripts against pydantic models and loaded JSON without first inspecting their fields. It reads `.name` on `DeliveredCheck` and slices a dict as if it were a list. Each guess costs a failed run and a retry, and no schema lookup is offered. This matches the pattern of entry-cand-20261008-5 and entry-cand-20260912-25, applied to a different structure.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "fixed:6de732bb2d3721fb7dc13c30a6cd074982dcf535",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261220",
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261206-5",
+      "key": "fk-96c0ff94a356",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::NOT_FOUND_PATTERNS",
+      "tags": [
+        "h12",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261210",
+      "last_seen": [
+        "census-dark_factory-20261210",
+        "census-dark_factory-20261215",
+        "census-dark_factory-20261220",
+        "census-dark_factory-20261225"
+      ],
+      "supersedes": []
+    }
+  ],
+  "area_map": {
+    "briefing": "review/briefing.yaml",
+    "areas": [
+      "dashboard",
+      "escalation",
+      "fused-memory",
+      "orchestrator",
+      "repo",
+      "sampler",
+      "shared"
+    ],
+    "overlay": ".claude/skills/review-all/project.md",
+    "rules": [
+      [
+        "scripts/legibility/**",
+        "shared"
+      ],
+      [
+        "scripts/**",
+        "repo"
+      ]
+    ],
+    "notes": []
+  },
+  "cost_note": "invoke calls: sonnet miner=40, sonnet verify=16, fable synthesis=1, haiku headroom-probe=3"
+}

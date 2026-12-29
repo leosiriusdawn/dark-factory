@@ -228,6 +228,7 @@ async def _acquire_inputs(
         activity=activity,
         documents=documents,
         liveness=map_datum(snapshot.rows, lambda _rows: snapshot.holder_liveness),
+        hold_escalations=map_datum(snapshot.rows, lambda _rows: snapshot.hold_escalations),
     )
     contention = ContentionInputs(
         project_root=str(root),

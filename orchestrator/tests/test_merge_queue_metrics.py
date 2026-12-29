@@ -36,12 +36,12 @@ from _orch_helpers import (
     MERGE_RESULT_TIMEOUT,
     wait_responsive,
 )
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.ports import VerifyPort
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeMetrics, MergeRequest
 
 pytestmark = pytest.mark.medium

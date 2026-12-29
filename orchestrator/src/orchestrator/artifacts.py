@@ -26,9 +26,11 @@ from typing import Any, ClassVar, Literal, TypeGuard
 from shared import safe_io
 from shared.defects import issue_kind_of
 from shared.plan_deviation import DeviationRecord
+from shared.session_trigger import SessionCause
 
 from orchestrator import file_mutex
 from orchestrator.config import TASK_META_DIRNAME
+from orchestrator.plan_step_vocabulary import StepStatus
 from orchestrator.review_issue_contract import REVIEW_ISSUE_OFF_CONTRACT_FACT, check_issues
 from orchestrator.review_payload import DefectRuling, NoteDisposition, Verdict, normalize_review
 from orchestrator.scope_drift import InvalidScopeRequest, ScopeDriftReport, ScopeRequest
@@ -463,7 +465,7 @@ class ReviewsRootMissing(FileNotFoundError):
 
     Built from a single message, so ``errno`` stays None and
     ``workflow_types.py::classify_failure`` blocks the task, as it does
-    ``git_ops.py::WorktreeMissing``.
+    ``git_run.py::WorktreeMissing``.
     """
 
     def __init__(self, reviewer_name: str, root: Path):
@@ -517,8 +519,9 @@ def _existing_mode(target: Path) -> int | None:
 
 # Sidecar schema for ``agent_session.json`` (task 2771).  v1 carried only
 # session_id/role/started_at/owner_pid; v2 adds the durable task_id binding,
-# resume_count, and this discriminator.  Every write emits the current version.
-AGENT_SESSION_SCHEMA_VERSION = 2
+# resume_count, and this discriminator; v3 adds the session's trigger (task
+# 12339).  Every write emits the current version.
+AGENT_SESSION_SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -539,6 +542,8 @@ class AgentSession:
     owner_pid: int
     task_id: str | None = None
     resume_count: int = 0
+    trigger: dict | None = None
+    """The session's ``SessionTrigger.to_event_data()`` payload (v3); None before v3."""
     schema_version: int = AGENT_SESSION_SCHEMA_VERSION
 
     @classmethod
@@ -547,7 +552,8 @@ class AgentSession:
 
         A v1 sidecar carries none of the v2 keys: ``task_id`` defaults to
         ``None``, ``resume_count`` to ``0``, and ``schema_version`` to ``1``
-        (a v2 sidecar reports its own persisted version).
+        (a later sidecar reports its own persisted version). A sidecar before
+        v3 carries no ``trigger``, which reads as ``None``.
         """
         return cls(
             session_id=data.get('session_id', ''),
@@ -556,6 +562,7 @@ class AgentSession:
             owner_pid=data.get('owner_pid', 0),
             task_id=data.get('task_id'),
             resume_count=int(data.get('resume_count', 0) or 0),
+            trigger=data.get('trigger'),
             schema_version=int(data.get('schema_version', 1)),
         )
 
@@ -1118,6 +1125,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'reviews': ArtifactRoot.TASK,
     'verdicts': ArtifactRoot.TASK,
     'review_state.json': ArtifactRoot.TASK,
+    'session_cause.json': ArtifactRoot.TASK,
     'deferred_suggestions.json': ArtifactRoot.TASK,
     'reconcile_state.json': ArtifactRoot.TASK,
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
@@ -1987,6 +1995,24 @@ class TaskArtifacts:
         except (TypeError, ValueError):
             return 0
 
+    def read_session_cause(self) -> SessionCause | None:
+        """The task's persisted pass cause, or None when none was recorded or the file is unreadable."""
+        data = self._read_json_object('session_cause.json')
+        if data is None:
+            return None
+        try:
+            return SessionCause.from_event_data(data)
+        except ValueError as exc:
+            logger.warning(
+                'Malformed session_cause.json at %s: %s',
+                self.artifact_path('session_cause.json'), exc,
+            )
+            return None
+
+    def write_session_cause(self, cause: SessionCause) -> None:
+        """Persist *cause* as the task's pass cause, which later sessions of the task record."""
+        self._write_json('session_cause.json', cause.to_event_data())
+
     def get_defect_plan_repairs_total(self) -> int:
         """Return the persisted task-lifetime defect plan-repair count (0 default)."""
         try:
@@ -2280,7 +2306,7 @@ class TaskArtifacts:
         pending = []
         for collection in ('prerequisites', 'steps'):
             for item in plan.get(collection, []):
-                if isinstance(item, dict) and item.get('status') == 'pending':
+                if isinstance(item, dict) and item.get('status') == StepStatus.PENDING:
                     pending.append(item)
         return pending
 
@@ -2290,7 +2316,7 @@ class TaskArtifacts:
         completed = []
         for collection in ('prerequisites', 'steps'):
             for item in plan.get(collection, []):
-                if isinstance(item, dict) and item.get('status') == 'done':
+                if isinstance(item, dict) and item.get('status') == StepStatus.DONE:
                     completed.append(item)
         return completed
 
@@ -2685,13 +2711,15 @@ class TaskArtifacts:
     def write_agent_session(
         self, session_id: str, role: str, started_at: str,
         task_id: str | None = None, resume_count: int = 0,
+        trigger: Mapping | None = None,
     ) -> None:
         """Write ``.task/agent_session.json`` with the in-flight session info.
 
-        Always emits schema v2 (:data:`AGENT_SESSION_SCHEMA_VERSION`), so a
-        pre-deploy v1 sidecar is rewritten as v2 on the next write (B11).
-        ``task_id`` is the durable lane→task binding; ``resume_count`` is the
-        cumulative adopted-resume count.
+        Always emits the current schema (:data:`AGENT_SESSION_SCHEMA_VERSION`),
+        so an older sidecar is rewritten at that version on the next write
+        (B11). ``task_id`` is the durable lane→task binding; ``resume_count``
+        is the cumulative adopted-resume count; ``trigger`` is the session's
+        trigger payload, which a restart's resume records again.
         """
         session = AgentSession(
             session_id=session_id,
@@ -2700,6 +2728,7 @@ class TaskArtifacts:
             owner_pid=os.getpid(),
             task_id=task_id,
             resume_count=resume_count,
+            trigger=dict(trigger) if trigger is not None else None,
             schema_version=AGENT_SESSION_SCHEMA_VERSION,
         )
         self._write_json('agent_session.json', session.to_dict())

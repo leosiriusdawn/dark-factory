@@ -32,11 +32,12 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseHeld
-from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.merge_lane.verify_base_detector import VERIFY_BASE_DIVERGENCE_SENTINEL
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]

@@ -48,7 +48,9 @@ from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
+from shared.api_health import ApiHealthGate
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
+from shared.branch_names import QueuedBranch
 from shared.chain_telemetry import ChainTelemetry
 from shared.cli_invoke import (
     invoke_with_cap_retry,
@@ -56,6 +58,8 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
+from shared.declared_checks import SUBSTRATE, check_role
+from shared.declared_files import declared_files
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.fleet_coordination import (
@@ -66,6 +70,7 @@ from shared.fleet_coordination import (
     lease_max_age_secs,
     resolve,
 )
+from shared.locking import strip_directory_locks
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -100,8 +105,8 @@ from shared.usage_gate import UsageGate
 
 from orchestrator import (
     abandon_cascade,
-    critical_gate,
     cross_repo_gate,
+    delivered_check_flip_report,
     delivered_check_owner,
     pure_gate_resolution,
     queued_work_later_start,
@@ -134,6 +139,8 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
+from orchestrator.api_degraded import ApiDegradedLifecycle
+from orchestrator.api_health_policy import ApiHealthPolicy, ProviderOutage
 from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
@@ -174,6 +181,7 @@ from orchestrator.config import (
     config_unknown_keys_signature,
     load_config,
 )
+from orchestrator.deferral_sweep import SweepContext, SweepMemory, run_deferral_sweep_pass
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS, run_recovery_pass
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -215,11 +223,13 @@ from orchestrator.fleet_heartbeat import (
     write_heartbeat,
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
-from orchestrator.git_ops import GitOps, _run, classify_worktree_entry
+from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.grant_edits import scope_grants
 from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
 from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.landing_probe.probe import run_landing_probe_pass
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
 from orchestrator.lane_lifecycle import LaneRecord
@@ -231,7 +241,6 @@ from orchestrator.lane_record_divergence import (
     file_persistent_divergence_alarm,
 )
 from orchestrator.main_health_fix_owner import MainFixTaskFiler, ensure_fix_owner_for_escalation
-from orchestrator.main_tip_sweep_cadence import MainSweepColdControl, SweepSeedMode
 from orchestrator.mcp.ops_tools import OPS_TOOL_NAMES, PollingWorkflowSlots, register_ops_tools
 from orchestrator.mcp_lifecycle import McpLifecycle
 from orchestrator.merge_deferred_recovery import AbandonedMemberSweep
@@ -239,6 +248,7 @@ from orchestrator.merge_halt_escalation import MERGE_HALT_CATEGORIES
 from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
 from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
+from orchestrator.merge_lane.durable_state import LaneDurableState
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
 from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
@@ -246,6 +256,7 @@ from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
 from orchestrator.merge_lane.known_red_brief import compose_brief
 from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
+from orchestrator.merge_lane.landed_disposition import LandedDisposition, format_landed_counts
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
     LandingEvidenceVerdict,
@@ -278,7 +289,6 @@ from orchestrator.merge_lane.types import (
     LaneTimingBudgets,
     MergeOutcome,
     MergeRoute,
-    QueuedBranch,
     TrainCallbacks,
 )
 from orchestrator.merge_lane.worker import (
@@ -300,7 +310,7 @@ from orchestrator.merge_test_schedule.state import (
     last_green_main_commit,
     schedule_db_path,
 )
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
@@ -311,6 +321,7 @@ from orchestrator.pause_policy import (
     classes_released_by_pause_escalation,
     policy_for,
 )
+from orchestrator.plan_step_vocabulary import StepStatus as PlanStepStatus
 from orchestrator.proc_supervision import EscalationSpec
 from orchestrator.progress_age import HeldSlot, ProgressAgeDetector
 from orchestrator.project_slice_weight import ensure_project_slice_weight
@@ -448,6 +459,9 @@ from orchestrator.task_ground_truth import (
 from orchestrator.task_meta_gc import TaskMetaGc
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_runtime import TaskRuntimeState, build_task_runtime_snapshot
+from orchestrator.task_selector_governor import task_selector_governor_service
+from orchestrator.task_selector_reach import task_selector_index_service
+from orchestrator.task_selector_source import TaskSelectorSource
 from orchestrator.task_status import (
     ACTIVE_TASK_STATUSES,
     TERMINAL_STATUSES,
@@ -468,7 +482,6 @@ from orchestrator.verify import IncarnationStart, redispatch_admission
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
-from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_host_roster import HostPlan, host_report_rows, plan_host_changes
 from orchestrator.verify_hosts import HostPool, remote_runner_factory, task_verify_hosts
 from orchestrator.verify_runner import RunnerUnavailable
@@ -784,16 +797,12 @@ def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
     return None
 
 
-# Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
-# crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
-_WATCHER_MAX_CAP_RETRIES: int = 16
-
-# Fixed quiescent gap after a failed background-loop pass (seconds). Shared by
-# the main-tip sweep and no-landings breaker loops. Guarantees neither loop can
-# tight-spin on a pass that fails immediately, even if the configured interval
-# is non-numeric (task 1907). Derives from background_service.DEFAULT_BACKOFF_SECS
-# (task 2241 amendment) rather than duplicating the literal, so the two
-# constants cannot drift apart.
+# Fixed quiescent gap after a failed background-loop pass (seconds). Backs the
+# one BackoffPolicy every BackgroundService sweep in _build_lifecycle_registry
+# shares, so no sweep can tight-spin on a pass that fails immediately, even if
+# its configured interval is non-numeric (task 1907). Derives from
+# background_service.DEFAULT_BACKOFF_SECS rather than duplicating the literal,
+# so the two constants cannot drift apart.
 _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 
 # LifecycleRegistry stop-bound constants (task 2241, W10-η — PRD §5.3 LR-2).
@@ -846,11 +855,6 @@ _DETERMINISTIC_ESCALATION_SENTINEL_ROLES: frozenset[str] = frozenset({
     'orchestrator-deterministic',
     'harness-deterministic-recon-sweep',
 })
-
-# resolved_by sentinel for the main-tip-sweep self-heal (task 2114): closes a
-# pending orchestrator-main-sweep escalation once a later full-verify PASS
-# supersedes its (now-fixed) swept SHA.
-_MAIN_TIP_SWEEP_SELFHEAL_ROLE: str = 'harness-main-tip-sweep-selfheal'
 
 # Bound on the thread-off load_config() call inside reload_config() (PRD
 # plans/config-hot-reload-prd.md Open Q3). load_config() runs
@@ -941,6 +945,8 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     # Read-only status batch read; 9 of 295 rotations called it (PRD
     # tool-surface-slimming D2).
     'mcp__fused-memory__get_statuses',
+    # Read-only: the scope_violation misfile branch previews a refile (task 3124).
+    'mcp__fused-memory__refile_task_preview',
     # Read-only ticket_failure probe (task 5255): the failed ticket's
     # candidate_json payload, and an exact metadata lookup that also sees
     # deferred and cancelled tasks, which search_tasks does not.
@@ -973,6 +979,10 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = declare_surface('watcher', visible=_WATCH
 # (task 2119) and imported above verbatim; re-bound to this name so existing
 # `from orchestrator.harness import _deterministic_deploy_health_verdict`
 # call sites (incl. tests) keep working unchanged.
+
+
+async def _discard_result(awaitable: Awaitable[object]) -> None:
+    await awaitable
 
 
 async def _recon_inspect_unit(unit: str) -> dict:
@@ -1404,15 +1414,15 @@ def build_train_callback_factory(
         logged rather than escalated.
         """
         if current_statuses is not None:
-            current = current_statuses.get(mid)
-            if current is not None and current != 'merge-deferred':
+            member_status = current_statuses.get(mid)
+            if member_status is not None and member_status != TaskStatus.MERGE_DEFERRED:
                 logger.warning(
                     'train %s: member %s (%s) — delivered_checks not verifiably '
                     'on main (%s) and NOT stamped done, but the member is now '
                     '%r (moved past merge-deferred since the re-drive '
                     'snapshot); live workflow owns the transition — skipping '
                     'the revert to pending',
-                    train_id, mid, site, reason, current,
+                    train_id, mid, site, reason, member_status,
                 )
                 return
         try:
@@ -1676,13 +1686,13 @@ def build_train_callback_factory(
                 # When err is not None (transient backend error) we fall
                 # through conservatively and attempt the flip, mirroring the
                 # same fail-open policy as the non-task probe above.
-                current = statuses.get(mid)
-                if err is None and current is not None and current != 'merge-deferred':
+                member_status = statuses.get(mid)
+                if err is None and member_status is not None and member_status != TaskStatus.MERGE_DEFERRED:
                     logger.info(
                         'train %s: member %s is now %r (moved past merge-deferred '
                         'since re-drive snapshot) — live workflow owns transition; '
                         'skipping pending flip',
-                        train_id, mid, current,
+                        train_id, mid, member_status,
                     )
                     return
                 # Flip to pending so the scheduler re-dispatches the member,
@@ -1885,6 +1895,8 @@ class Harness:
 
     # Built by the 'shadow-eval' service; None until then, or when this run hosts none.
     _shadow_coordinator: ShadowCoordinator | None = None
+    # Built in __init__; None leaves the workflows this harness builds with no task selector source.
+    _task_selector: TaskSelectorSource | None = None
 
     def __init__(
         self, config: OrchestratorConfig, *, deployed_sha: DeployedSha | None = None,
@@ -1981,6 +1993,13 @@ class Harness:
         #     through the bound method so self._auto_eval_pair_gate (built
         #     below) is resolved at call time; see
         #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
+        #   - api_dispatch_throttle (task 3327): True while the provider is
+        #     degraded, so dispatch is held to one in-flight probe; through the
+        #     bound method so self._api_health (built below) is resolved at
+        #     call time.
+        #   - api_deferring_tasks (task 3327): the tasks waiting out the outage
+        #     in a steward deferral, none of which is the probe; through the
+        #     bound method for the same reason.
         #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
         #     request waits in a halted lane, through the bound method so the
         #     merge worker built later in run() is resolved at call time.
@@ -2001,6 +2020,8 @@ class Harness:
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
+                api_dispatch_throttle=self._api_dispatch_throttled,
+                api_deferring_tasks=self._api_deferring_tasks,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
             override_store=OverrideStore(config.overrides_db_path),
@@ -2212,6 +2233,28 @@ class Harness:
             UsageGate(config.usage_cap) if config.usage_cap.enabled else None
         )
 
+        # Provider-health gate (PRD plans/server-side-api-error-handling-prd.md
+        # C4, task 3327): every invocation reports to it, and the policy holds
+        # what dispatch, stewards and the watcher do while it is degraded.
+        # Always built: api_health.enabled is read at call time by the policy,
+        # as is every threshold (retuned onto the live gate at each report), so
+        # a hot reload reaches it.  Kept apart from the UsageGate, which can be
+        # absent and owns the account pool, not the provider's health.  Each
+        # report's outage drives the api_degraded escalation lifecycle (task
+        # 3328), which files into the late-bound escalation queue.
+        api_health = config.api_health
+        self._api_degraded = ApiDegradedLifecycle()
+        self._api_health = ApiHealthPolicy(
+            ApiHealthGate(
+                window_secs=api_health.window_secs,
+                min_failures=api_health.min_failures,
+                min_distinct_tasks=api_health.min_distinct_tasks,
+                failure_rate_threshold=api_health.failure_rate_threshold,
+            ),
+            lambda: self.config.api_health,
+            on_report=self._observe_provider_outage,
+        )
+
         # Places each agent spawn in its own cgroup once startup step 1c1j has
         # split the service; until then, and off the daemon, it places nothing.
         self.agent_cgroups = AgentCgroups(config)
@@ -2290,6 +2333,8 @@ class Harness:
         # The wall clock that times the loop's wait for a run slot behind
         # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
         self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
+        # The wall clock each deferral-sweep pass reads its "now" from; tests set it.
+        self.deferral_sweep_clock: Callable[[], datetime] = _utc_now
         # Why this process made the gate's reserve inert at startup, or None
         # (set in run(), filed by the '1c0-reserve-tiers' startup step).
         self._reserve_tier_problem: str | None = None
@@ -2424,11 +2469,6 @@ class Harness:
         # ('watcher_misconfigured' vs 'watcher_crashloop') is unambiguous.
         self._watcher_degenerate_clean_exits: deque[float] = deque()
 
-        # Last main SHA successfully swept; used to skip the expensive full
-        # verify when main has not advanced since the previous pass.
-        self._last_swept_main_sha: str | None = None
-        # Bound on the first sweep tick, once run() has opened runs.db (task 5812).
-        self._main_sweep_cold_control: MainSweepColdControl | None = None
         self._admission_watch = AdmissionWatch()
 
         # Deterministic-strand reconciliation sweep — task 2074.
@@ -2447,7 +2487,7 @@ class Harness:
         # No-landings circuit-breaker — θ=1893, PRD §5.5.
         # Pure detection logic lives in merge_queue.NoLandingsCircuitBreaker;
         # I/O wiring (disk-stat, halt/resume, escalation file/resolve) lives
-        # here, in a periodic loop mirroring the main-tip-sweep lifecycle.
+        # here, in a periodic BackgroundService pass like the other sweeps.
         self._no_landings_breaker: NoLandingsCircuitBreaker = NoLandingsCircuitBreaker(
             window_samples=config.no_landings_breaker_window_samples,
             disk_free_floor_bytes=config.no_landings_breaker_disk_free_floor_bytes,
@@ -2512,12 +2552,14 @@ class Harness:
             on_unavailable=self._bench_verify_host,
         )
         self._verify_cache = CacheAccess.on_dispatcher(config.project_root, deployed=deployed_sha)
+        self._task_selector = TaskSelectorSource(config.project_root)
         self._task_verify_lane_alarm = DegradedLaneAlarm(self._cold_fallbacks)
         self._task_verify_dispatcher = TaskVerifyDispatcher(
             self._host_pool, self.git_ops, policy_of=policy_from_config,
             verify_cache=self._verify_cache,
             priority_wiring=self._verify_admission_priority_wiring(),
             lane_alarm=self._task_verify_lane_alarm,
+            task_selector=self._task_selector,
         )
         self._abandoned_member_sweep = AbandonedMemberSweep()
         self._merge_phase_strand_sweep = MergePhaseStrandSweep()
@@ -2593,6 +2635,22 @@ class Harness:
     def shadow_coordinator(self) -> ShadowCoordinator | None:
         """This run's coordinator, None until 'shadow-eval' starts or when the run hosts none."""
         return self._shadow_coordinator
+
+    @property
+    def api_health(self) -> ApiHealthPolicy:
+        """The provider-health policy every invocation, dispatch, steward and watcher consults (task 3327)."""
+        return self._api_health
+
+    def _observe_provider_outage(self, outage: ProviderOutage | None) -> None:
+        """Hand one report's outage to the api_degraded lifecycle, once a queue is bound."""
+        if self._escalation_queue is None:
+            return
+        self._api_degraded.observe(
+            outage,
+            queue=self._escalation_queue,
+            event_store=getattr(self, 'event_store', None),
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     @property
     def _merge_pipeline_depth(self) -> Callable[[], int] | None:
@@ -2777,13 +2835,14 @@ class Harness:
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
         loop-stall-monitor, escalation-server, shadow-eval, merge-worker, claimant-lease, offline-lane,
         orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
-        watcher-supervisor, stranded-reconcile, rejoin-wait, main-tip-sweep,
+        watcher-supervisor, stranded-reconcile, deferral-sweep, rejoin-wait,
         no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
-        warm-lane-gc, ptodo-liveness-sweep, deferred-suggestion-recovery,
-        task-meta-gc, stale-service-restart, merge-heartbeat,
-        verify-admission-watch, flake-debt-drain, flake-debt-resolution,
-        flake-ledger-health, progress-age, idle-workflow-reaper,
-        merge-test-schedule-fit, known-red-tick, known-red-search,
+        warm-lane-gc, ptodo-liveness-sweep, landing-test-probe,
+        deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
+        merge-heartbeat, verify-admission-watch, flake-debt-drain,
+        flake-debt-resolution, flake-ledger-health, progress-age,
+        idle-workflow-reaper, merge-test-schedule-fit, task-selector-index,
+        task-selector-governor, known-red-tick, known-red-search,
         agent-cgroup-sweep, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
@@ -2796,7 +2855,9 @@ class Harness:
         merge-worker so it stops first and freezes the claims of the merge
         requests still queued at shutdown (task 10941). Each sweep
         that has a config enable gate is registered only when that gate is
-        on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
+        on (ptodo-liveness-sweep's defaults off, task 5796; so does
+        landing-test-probe's, task 12338; deferral-sweep's defaults on, task
+        6526) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. deferred-suggestion-recovery always runs,
         with no enable gate (task 12181). The last eight always run: they must keep
@@ -2806,7 +2867,8 @@ class Harness:
         sweep, task 3792, whose kill switch is read per tick; the progress-age
         detector, task 3171, and the idle-workflow reaper, task 5153, whose
         kill switches are read per pass). merge-test-schedule-fit is always
-        registered and reads its mode per pass (task 12429). agent-cgroup-sweep
+        registered and reads its mode per pass (task 12429), and so is
+        task-selector-index and task-selector-governor (task 8396). agent-cgroup-sweep
         always runs and is a no-op unless startup split the service (task 10462).
         """
         if self._lifecycle is not None:
@@ -2893,6 +2955,16 @@ class Harness:
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
                 streak_port=streak_port,
             ))
+        if self.config.deferral_sweep_enabled:
+            registry.register(BackgroundService(
+                name='deferral-sweep',
+                pass_fn=functools.partial(self._run_deferral_sweep_pass, SweepMemory()),
+                interval_secs=self.config.deferral_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
+            ))
         registry.register(BackgroundService(
             name='rejoin-wait',
             pass_fn=self._run_rejoin_wait_pass,
@@ -2902,16 +2974,6 @@ class Harness:
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             streak_port=streak_port,
         ))
-        if self.config.main_tip_sweep_enabled:
-            registry.register(BackgroundService(
-                name='main-tip-sweep',
-                pass_fn=self._run_main_tip_sweep,
-                interval_secs=self.config.main_tip_sweep_interval_secs,
-                backoff=sweep_backoff,
-                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
-                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
-                streak_port=streak_port,
-            ))
         if self.config.no_landings_breaker_enabled:
             registry.register(BackgroundService(
                 name='no-landings-breaker',
@@ -2956,6 +3018,16 @@ class Harness:
                 name='ptodo-liveness-sweep',
                 pass_fn=self._run_ptodo_liveness_sweep_pass,
                 interval_secs=self.config.ptodo_liveness_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
+            ))
+        if self.config.landing_test_probe.enabled:
+            registry.register(BackgroundService(
+                name='landing-test-probe',
+                pass_fn=self._run_landing_test_probe_pass,
+                interval_secs=self.config.landing_test_probe.interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3035,6 +3107,16 @@ class Harness:
         registry.register(self._idle_workflow_reaper_service(sweep_backoff))
         registry.register(model_fit_background_service(
             lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(task_selector_index_service(
+            lambda: self.config, backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(task_selector_governor_service(
+            lambda: self.config, backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             streak_port=streak_port,
         ))
@@ -3230,6 +3312,16 @@ class Harness:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
 
+    async def _run_landing_test_probe_pass(self) -> None:
+        """One landing-test-probe pass (task 12338; docs/landing-test-probe.md)."""
+        report = await run_landing_probe_pass(
+            Path(self.config.project_root),
+            self.config.landing_test_probe,
+            main_branch=self.config.git.main_branch,
+            now=datetime.now(UTC),
+        )
+        logger.info('landing-test-probe pass: %s', report)
+
     async def _run_flake_debt_resolution_pass(
         self, task_client: SchedulerChronicFlakeTaskClient, sweep: DebtResolutionSweep,
     ) -> None:
@@ -3315,6 +3407,22 @@ class Harness:
         requires an ``Awaitable[None]`` pass_fn (task 2241, W10-η).
         """
         await self._scan_for_terminal_active_tasks()
+
+    async def _run_deferral_sweep_pass(self, memory: SweepMemory) -> None:
+        """The deferral-sweep ``pass_fn``; it reads its collaborators per pass, so a halted scheduler still sweeps."""
+        await run_deferral_sweep_pass(memory, SweepContext(
+            tasks=self.scheduler,
+            queue=self._escalation_queue,
+            events=self.event_store,
+            merge_held=self._merge_lane_held_task_ids,
+            project_id=self.config.fused_memory.project_id,
+            claimant_ttl=timedelta(seconds=self.config.claimant_liveness_ttl_secs),
+            flip_failure_streak=self.config.deferral_flip_failure_streak,
+            worktree_base=self.git_ops.worktree_base,
+            branch_prefix=self.config.git.branch_prefix,
+            session_root=None,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        ), now=self.deferral_sweep_clock())
 
     async def _run_rejoin_wait_pass(self) -> None:
         """The rejoin-wait ``pass_fn``: ``rejoin_wait.py::RejoinWaitPass`` over step 1c0a's holds, a no-op before it."""
@@ -3578,6 +3686,13 @@ class Harness:
             self.usage_gate._run_id = run_id
             self.usage_gate.attach_cost_store(self.cost_store)
 
+        # Provider-health forensics (task 3327): a ServerError report writes an
+        # api_error row once the store is open.
+        if self.cost_store:
+            self._api_health.attach_cost_store(
+                self.cost_store, project_id=self.config.fused_memory.project_id, run_id=run_id,
+            )
+
         # The review cadence is read from the event store, and each review
         # that ran is recorded to it, so wire it whenever reviews are on.
         if self.review_checkpoint:
@@ -3756,7 +3871,7 @@ class Harness:
             startup_completed_at = self._stamp_startup_completed()
 
             statuses, _ = await self.scheduler.get_statuses()
-            self.report.total_tasks = sum(1 for s in statuses.values() if s == 'pending')
+            self.report.total_tasks = sum(1 for s in statuses.values() if s == TaskStatus.PENDING)
             logger.info(f'Task tree populated: {self.report.total_tasks} pending tasks')
 
             if dry_run:
@@ -3766,10 +3881,9 @@ class Harness:
             await self._launch_merge_worker_loop()
 
             # 3. Run workflow slots
-            slots = RunSlots(
-                self.config.max_concurrent_tasks,
-                self.config.main_health_fix_reserved_slots,
-            )
+            general_run_slots = self.config.max_concurrent_tasks
+            slots = RunSlots(general_run_slots, self.config.main_health_fix_reserved_slots)
+            self._api_health.attach_general_run_slots(general_run_slots)
 
             slot_wait: SlotWait | None = None
             # The startup pass has just swept stranded tasks; a launched slot
@@ -3887,7 +4001,7 @@ class Harness:
                             )
                             statuses, _ = await self.scheduler.get_statuses()
                             self.report.total_tasks = sum(
-                                1 for s in statuses.values() if s == 'pending'
+                                1 for s in statuses.values() if s == TaskStatus.PENDING
                             )
                         elif now - self._last_idle_poll_log >= _IDLE_POLL_LOG_SECS:
                             logger.info(
@@ -5056,7 +5170,7 @@ class Harness:
                 # through to the git-reality check (safe default; layer A
                 # self-heals the lane on the next reconcile interval).
                 term_status = await self.scheduler.get_status(rec.task_id)
-                if term_status in ('done', 'cancelled'):
+                if term_status in TERMINAL_STATUSES:
                     logger.info(
                         'Recovery: lane %s record ASSIGNED for task %s '
                         'but task is terminal (%s) — releasing, not '
@@ -5192,7 +5306,7 @@ class Harness:
                             rec_completed = [
                                 s for col in ('prerequisites', 'steps')
                                 for s in rec_plan.get(col, [])
-                                if isinstance(s, dict) and s.get('status') == 'done'
+                                if isinstance(s, dict) and s.get('status') == PlanStepStatus.DONE
                             ]
                             if rec_completed:
                                 self._recovered_plans[rec.task_id] = rec_plan
@@ -5379,7 +5493,7 @@ class Harness:
         # layer A self-heals the lane on the next reconcile interval).
         if pool is not None and is_lane and recovery_id:
             term_status = await self.scheduler.get_status(recovery_id)
-            if term_status in ('done', 'cancelled'):
+            if term_status in TERMINAL_STATUSES:
                 logger.info(
                     'Recovery: lane %s task %s terminal (%s) — '
                     'releasing instead of restore',
@@ -5412,7 +5526,7 @@ class Harness:
         completed = [
             s for col in ('prerequisites', 'steps')
             for s in plan.get(col, [])
-            if isinstance(s, dict) and s.get('status') == 'done'
+            if isinstance(s, dict) and s.get('status') == PlanStepStatus.DONE
         ]
 
         if not completed:
@@ -6226,7 +6340,7 @@ class Harness:
                 're-pend unverified (fail-open): %s', err,
             )
             return repended
-        return tuple(w for w in repended if statuses.get(w.task_id) == 'pending')
+        return tuple(w for w in repended if statuses.get(w.task_id) == TaskStatus.PENDING)
 
     async def _pause_visibility_for_digest(
         self, events_db_path: Path | None,
@@ -6713,6 +6827,7 @@ class Harness:
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
+            task_priority=self._task_priority,
             hold=hold,
             pipeline_depth=self._merge_pipeline_depth,
         )
@@ -7018,7 +7133,7 @@ class Harness:
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
         # This guard fires BEFORE any branch compute / get_task / cleanup call.
-        if status == 'merge-deferred':
+        if status == TaskStatus.MERGE_DEFERRED:
             logger.info(
                 'Reconcile: task %s is merge-deferred (train-parked); '
                 'leaving worktree intact',
@@ -7117,7 +7232,7 @@ class Harness:
         # relaxes, so every other task classifies exactly as before.
         if (
             action == RecoveryAction.LEAVE
-            and status == 'blocked'
+            and status == TaskStatus.BLOCKED
             and report.live_claimant is None
             and not report_pins_blocked_done_flip(report)
             and report.branch_state.kind in ON_MAIN_BRANCH_KINDS
@@ -7146,7 +7261,7 @@ class Harness:
         # still relaxes, so every other task classifies exactly as before.
         if (
             action == RecoveryAction.LEAVE
-            and status == 'blocked'
+            and status == TaskStatus.BLOCKED
             and report.live_claimant is None
             and not report_pins_blocked_recovery(report)
             and report.branch_state.kind == BranchStateKind.EXISTS_OFF_MAIN
@@ -7393,7 +7508,7 @@ class Harness:
                     'session named a fix branch after the gate',
                     tid, metadata.get('always_escalates') is True, branch,
                 )
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7447,7 +7562,7 @@ class Harness:
                 # re-dispatches it. 'blocked' keeps the leave-alone
                 # discipline: only flip to done on positive evidence, which a
                 # degenerate branch is not — matching pre-migration behavior.
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7496,7 +7611,7 @@ class Harness:
                     tid, 'ON_MAIN' if on_main else 'merge-marker',
                     report.branch_state.sha, verdict.reason,
                 )
-                if status == 'in-progress':
+                if status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
@@ -7539,13 +7654,13 @@ class Harness:
                 # discipline forbids a silent blocked->pending flip).
                 # 'errored' / 'main_sha_unresolved' make no claim either way:
                 # no mark, no revert, retried next sweep.
-                if block.reason == 'failed' and status == 'in-progress':
+                if block.reason == 'failed' and status == TaskStatus.IN_PROGRESS:
                     return await self._revert_in_progress_if_no_live_claimant(
                         tid, mid_run=mid_run, metadata=metadata, status=status,
                     )
                 return None
 
-            if status == 'blocked':
+            if status == TaskStatus.BLOCKED:
                 note = (
                     'reconcile: branch on main while task was blocked (out-of-band merge)'
                     if on_main
@@ -7589,7 +7704,7 @@ class Harness:
         # No on-main evidence.  For 'blocked' tasks, leave the row alone —
         # blocked is a deliberate state and we only flip it to done on
         # observed evidence.
-        if status == 'blocked':
+        if status == TaskStatus.BLOCKED:
             # Fix #1b — defense-in-depth backstop for the stranded-blocked gap.
             # A task left 'blocked' with NO open escalation AND no live
             # claimant is an orphaned recovery: its blocking escalation was
@@ -9257,7 +9372,13 @@ class Harness:
           outside the task's scope" without being able to check it — a
           confident-sounding diagnosis built on data we do not have is worse
           than none, because the reader cannot tell it is unfounded.
+        * A ``role='substrate'`` check that FAILED at runtime held at
+          authoring, because the lint guaranteed it. Its failure is the
+          precondition regressing, and labelling it MIS-AUTHORED would send
+          the operator to edit a correct descriptor.
         """
+        if check_role(check) == SUBSTRATE:
+            return None
         findings = [
             f
             for f in delivered_check_polarity.lint_delivered_checks(
@@ -9827,7 +9948,7 @@ class Harness:
         No-op when ``_merge_worker`` is None (bare harness / unit tests).
         Fail-open on ``OSError`` from ``shutil.disk_usage`` so a transient
         stat failure (or not-yet-created ``worktree_base``) never halts dispatch.
-        Mirrors ``_run_main_tip_sweep`` as the single-pass testable entry point.
+        The single-pass testable entry point of the no-landings-breaker service.
 
         **Reconciliation (suggestion 2):** if the breaker thinks it is tripped
         but its NO_LANDINGS hold is gone (an operator or another path released
@@ -10261,7 +10382,7 @@ class Harness:
         ):
             return queued_work_later_start.Proceed()
         verdict = await queued_work_later_start.ask_later_start(
-            task_id, git_ops=self.git_ops, run=_run, scheduler=self.scheduler, rows=self.event_store,
+            task_id, git_ops=self.git_ops, run=run_in_worktree_triple, scheduler=self.scheduler, rows=self.event_store,
         )
         if not isinstance(verdict, queued_work_later_start.Recut):
             return verdict
@@ -11525,6 +11646,7 @@ class Harness:
                         event_store=self.event_store,
                         cost_store=self.cost_store,
                         shadow=self._shadow_coordinator,
+                        api_health=self._api_health,
                         agent_cgroups=self.agent_cgroups,
                     )
                 steward_factory = _make_steward
@@ -11621,6 +11743,7 @@ class Harness:
                 task_verify=self._task_verify_dispatcher,
                 task_priority=self._task_priority,
                 verify_cache=self._verify_cache,
+                task_selector=self._task_selector,
                 resume_session_id=recovered_session,
                 run_id=self._run_id,
                 # ε (task 3733): the harness IS the sink — it owns the streak,
@@ -11636,6 +11759,9 @@ class Harness:
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
                 ),
+                # Task 3327: every invocation reports to the provider-health
+                # gate, and a 5xx block defers its steward while it is degraded.
+                api_health=self._api_health,
                 agent_cgroups=self.agent_cgroups,
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
@@ -12242,7 +12368,7 @@ class Harness:
             'routing': {
                 'routing_tier': RoutingState.from_metadata(task_metadata).routing_tier + 1,
             },
-            'files': sanitize_files_for_persist(task_metadata.get('files') or []),
+            'files': strip_directory_locks(declared_files(task_metadata)),
         }
 
         submit_text = redo_submit_text(
@@ -13454,6 +13580,7 @@ class Harness:
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
             unawaited_landing_sink=carrier_closer,
+            durable_state=LaneDurableState.for_project(self.config.project_root),
         )
         # Manage every remote host from the start, so a task-path bench before
         # the first merge lands on a tracked host (task 6670).  Without a
@@ -13630,11 +13757,31 @@ class Harness:
         the diff fetch below, since it needs only the fact that ``main``
         advanced, not the changed-file list — it must fire on every landed
         advance even when the diff fetch errors (which skips the coordinators).
+        So is the background delivered-check flip report
+        (``orchestrator/src/orchestrator/delivered_check_flip_report.py``).
 
         First of all, the landing may make a review checkpoint due.
         """
         self._note_review_landing()
         await self._note_offline_lane(task_id, base_sha, head_sha)
+        try:
+            if self.config.delivered_checks.enabled:
+                self._spawn_background(_discard_result(
+                    delivered_check_flip_report.report_check_flips(
+                        merging_task_id=task_id,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        tasks=self.scheduler,
+                        escalations=self._escalation_queue,
+                        project_root=self.config.project_root,
+                        check_timeout_secs=self.config.delivered_checks.check_timeout_secs,
+                    )
+                ))
+        except Exception:
+            logger.warning(
+                '_note_merge_all: delivered-check flip report not started for %s..%s',
+                base_sha[:12], head_sha[:12], exc_info=True,
+            )
 
         prefetched_diff, err = await self.git_ops.get_merge_diff_files(base_sha, head_sha)
         if err is not None:
@@ -14409,6 +14556,8 @@ class Harness:
         loop = asyncio.get_running_loop()
         self._escalation_queue.set_notify_callback(self._on_escalation, deliver_on=loop)
         self._escalation_queue.set_resolve_callback(self._on_escalation_resolved, deliver_on=loop)
+        # The provider-health gate restarted Closed with this process.
+        self._api_degraded.resolve_prior_run(self._escalation_queue)
 
         # Late-bind the shared provenance-conflict sink (task 2677) now that
         # the real queue exists — self._provenance_conflict_sink was
@@ -14461,6 +14610,7 @@ class Harness:
             task_claimant_lookup=self._build_task_claimant_lookup(),
             merge_inflight_registry=self._merge_inflight_registry,
             merge_hold=self.prepare_merge_hold,
+            task_priority=self._task_priority,
             store_identity=StoreIdentity(  # type: ignore[possibly-unbound]
                 kind='project',
                 queue_dir=self._escalation_queue.queue_dir,
@@ -14890,15 +15040,12 @@ class Harness:
           double-enqueue).
         - Re-enqueues each surviving winner via ``enqueue_merge_request`` so a
           polling ``merge_request`` caller resolves once the merge finishes.
+          Each is queued at the tier the scheduler last wrote (task 10118).
 
         Passes ``registry=self._merge_inflight_registry`` — the SAME shared
         :class:`InFlightMergeRegistry` the live submit path uses — so a
         concurrent live ``merge_request`` during startup coalesces against the
-        recovered entries too.  ``retention`` is deliberately NOT threaded here:
-        the merge worker (owner of ``TerminalOutcomeRetention``) may not be
-        constructed yet at this startup step, so the recovery alias stays
-        best-effort/None and the observable contract is the in-process attach
-        future-mirror rather than a durable cross-restart poll-alias.
+        recovered entries too.
 
         Called once from ``run()`` immediately after ``_rehydrate_merge_halt``
         so a halted queue buffers the re-enqueued items rather than merging
@@ -14946,6 +15093,7 @@ class Harness:
             select_recovery_winner=select_recovery_winner,
             landed_lookup=MergeProvenance.lookup,
             pipeline_depth=self._merge_pipeline_depth,
+            task_priority=self._task_priority,
         )
         requests = report.get('requests', [])
         owner.adopt(requests, schedule=self._schedule_coro_threadsafe)
@@ -15076,21 +15224,8 @@ class Harness:
         )
         now = time.time()
         logger.info(
-            '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
-            'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d '
-            'skipped_parked=%d parked_ages=%s',
-            report.counts.get('pruned_not_landed', 0),
-            report.counts.get('marked_done', 0),
-            report.counts.get('already_done_pruned', 0),
-            report.counts.get('skipped', 0),
-            report.counts.get('stale_conflict', 0),
-            # .get(..., 0) like its siblings: a report dict from an older or
-            # foreign reconciler must not abort startup over a telemetry field.
-            report.counts.get('pruned_stale_evidence', 0),
-            report.counts.get('delivered_checks_withheld', 0),
-            report.counts.get('errors', 0),
-            report.counts.get('skipped_parked', 0),
+            '_reconcile_landed_outbox: %s parked_ages=%s',
+            format_landed_counts(report.counts),
             parked_row_ages(report.parked, now=now),
         )
         sync_parked_rows_l1(
@@ -15133,12 +15268,10 @@ class Harness:
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
         callers must stay in lockstep or the guard would apply on the startup
-        sweep but not the hot dispatch consult. Note the asymmetry with
-        ``'stale_conflict'`` above: a ``'delivered_checks_withheld'``
-        disposition maps to ``False`` (DO dispatch). The done-write was
-        refused precisely because the declared capability is not on main, so
-        dispatching is the recovery — gating would wedge the task forever and
-        turn a would-be misattribution into a permanent strand.
+        sweep but not the hot dispatch consult. Whether a disposition such as
+        ``'delivered_checks_withheld'`` gates dispatch, and why, is stated on
+        its member of
+        :class:`~orchestrator.merge_lane.landed_disposition.LandedDisposition`.
         """
         if self._merge_worker is None or self._merge_worker._landed_outbox is None:
             return False
@@ -15150,7 +15283,7 @@ class Harness:
             **self._landed_reconcile_guards(),
         )
 
-    async def _reconcile_landing(self, task_id: str) -> str | None:
+    async def _reconcile_landing(self, task_id: str) -> LandedDisposition | None:
         """Drive *task_id*'s landed-outbox done-write; its row's disposition, None with no row.
 
         The disposition is
@@ -15186,6 +15319,14 @@ class Harness:
         """
         gate = self.usage_gate
         return None if gate is None else gate.reserve_refusal(work_class)
+
+    def _api_dispatch_throttled(self) -> bool:
+        """Whether the provider-health policy holds dispatch to one probe now (task 3327)."""
+        return self._api_health.throttles_dispatch()
+
+    def _api_deferring_tasks(self) -> frozenset[str]:
+        """The tasks deferring their steward through the outage, none of them the probe (task 3327)."""
+        return self._api_health.deferring_task_ids()
 
     def _halted_lane_merge_waiter(self, task_id: str) -> HaltedLaneWaiter | None:
         """*task_id*'s undecided merge request waiting in a halted lane, if any (task 12013)."""
@@ -16874,7 +17015,8 @@ class Harness:
         (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
-        the crashloop guard).  An exhausted cap-retry bound raises
+        the crashloop guard).  A cap is waited out inside the call under the
+        shared default cap patience; only a spent patience raises
         AllAccountsCappedException, which the supervisor treats as an unclean
         exit.  The rotation's session lives in a durable config dir under the
         orchestrator data dir, so its transcript stays addressable by the
@@ -16995,6 +17137,10 @@ class Harness:
             project_id=cfg.fused_memory.project_id,
             role='escalation-watcher-auto',
             task_id='',
+            # Task 3327: the rotation reports to the provider-health gate too;
+            # its task_id '' reports as None, so a watcher failure never
+            # counts toward the distinct-task breadth that trips the gate.
+            api_health=self._api_health,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=cfg.fused_memory.project_id,
                 role='escalation-watcher-auto',
@@ -17002,7 +17148,6 @@ class Harness:
             # A stateless triage loop over a queue it re-reads every cycle, so a
             # capped rotation retries fresh.
             resume_on_cap_hit=False,
-            max_cap_retries=_WATCHER_MAX_CAP_RETRIES,
             prompt=user_prompt,
             system_prompt=system_prompt,
             cwd=cfg.project_root,
@@ -17077,6 +17222,28 @@ class Harness:
             ', '.join(actionable_ids),
         )
         return True
+
+    def _watcher_rotation_deferred_by_api_outage(
+        self, actionable: Sequence[Escalation] | None,
+    ) -> bool:
+        """The api-outage deferral's decision over one actionable-L1 read (None fails open).
+
+        Sibling of :meth:`_watcher_launches_for`, over the same read.  The rule
+        is
+        ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.defers_watcher_rotation``;
+        a raising policy is logged and does not defer.
+        """
+        if actionable is None:
+            return False
+        try:
+            return self._api_health.defers_watcher_rotation(actionable)
+        except Exception:
+            logger.warning(
+                'Escalation-watcher-auto: api-outage deferral check failed — '
+                'failing open (not deferring the rotation)',
+                exc_info=True,
+            )
+            return False
 
     def _watcher_actionable_l1s(
         self, *, wall_clock: Callable[[], datetime] = _utc_now,
@@ -17366,6 +17533,23 @@ class Harness:
                 # readable queue (it fails open otherwise); the helper decides
                 # whether that clears a stale watcher-outage L2.
                 self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_QUEUE)
+                try:
+                    await asyncio.sleep(poll)
+                except asyncio.CancelledError:
+                    raise  # clean shutdown
+                continue
+
+            # Task 3327: the same pure pre-boot bypass while the provider is
+            # degraded and every actionable L1 is the outage's own.  Touches no
+            # counter or guard, and unlike a drained queue offers no
+            # watcher-outage recovery evidence: a deferral proves nothing about
+            # the watcher.
+            if self._watcher_rotation_deferred_by_api_outage(launch_actionable):
+                poll = self.config.watcher_empty_queue_poll_secs
+                logger.info(
+                    'Escalation-watcher-auto: rotation deferred: provider degraded and '
+                    'every actionable L1 is API-attributed (poll=%.1fs)', poll,
+                )
                 try:
                     await asyncio.sleep(poll)
                 except asyncio.CancelledError:
@@ -17710,288 +17894,6 @@ class Harness:
                     await self._force_release_wedged_slot(task_id, status, count)
 
         return cancelled
-
-    def _main_sweep_cold_control_for_tick(self) -> MainSweepColdControl:
-        """The sweep's cold-control cadence, bound on first use.
-
-        Lazy because run() opens the RunStore after __init__, and the sweep
-        BackgroundService only ticks after that.  With no RunStore the cadence
-        is in-memory only, so a restart runs the next sweep cold.
-        """
-        if self._main_sweep_cold_control is None:
-            self._main_sweep_cold_control = MainSweepColdControl(
-                self._run_store, self.config.fused_memory.project_id,
-            )
-        return self._main_sweep_cold_control
-
-    async def _run_main_tip_sweep(self) -> None:
-        """Single testable pass of the main-tip integrity sweep.
-
-        Resolves the current main SHA, runs a full unscoped verification against
-        a throwaway detached worktree at that SHA, and files a level-1 infra_issue
-        escalation when the sweep finds a failure on main.
-
-        SHA dedup (``_last_swept_main_sha``) skips the expensive full verify
-        when main has not advanced — N merges within one interval cost one sweep.
-        When ``_escalation_queue`` is None the drift is logged but not submitted.
-        Registered as a ``BackgroundService`` pass_fn (task 2241, W10-η) —
-        see ``Harness._build_lifecycle_registry`` for the periodic invocation
-        context.
-
-        On a PASS (task 2114) of EITHER seed mode, warm passes included, also
-        self-heals: calls ``_close_superseded_main_sweep_escalations`` with
-        the just-verified clean SHA to auto-close any prior main-sweep
-        escalation whose swept SHA this clean tip has superseded.  Never
-        called on the failure path.  The accepted risk of closing on a warm
-        pass is stated on ``_close_superseded_main_sweep_escalations``.
-
-        Before filing, a drifting result is passed through
-        ``verify.confirm_main_tip_failure_is_real`` (task 2370): a fresh
-        isolated re-run of just the named failing tests at ``swept_sha`` that
-        catches load-induced xdist flakes the same-worktree full-suite retry
-        above cannot.  Confirmed-flake (``False``) suppresses the alarm
-        without self-healing; confirmed-real (``True``) files it exactly as
-        before.
-
-        Each sweep's seed mode comes from ``MainSweepColdControl`` (task 5812):
-        warm by default, cold at most once per
-        ``main_tip_sweep_cold_interval_secs``, persisted in runs.db.  Only a
-        cold sweep that reached a verdict resets that clock; a timed-out sweep
-        reached none.  SHA dedup still gates every sweep, so a due cold control
-        waits for main to advance.
-
-        A timed-out sweep names no failing test, so the confirm gate has nothing
-        to re-run and the harness files it, failing closed as CATEGORY_POLICY
-        does for a timeout; only the tip-advanced arm suppresses it.
-        """
-        main_sha: str = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
-        if not main_sha:
-            return
-
-        # SHA dedup: skip the expensive full verify when main has not advanced.
-        # This is the batching gate — N merges within one interval cost one sweep.
-        if main_sha == self._last_swept_main_sha:
-            return
-
-        control = self._main_sweep_cold_control_for_tick()
-        seed_mode: SweepSeedMode = control.seed_mode(
-            self.config.main_tip_sweep_cold_interval_secs
-        )
-        logger.info(
-            'Main-tip integrity sweep: verifying %s with a %s build '
-            '(last cold verdict: %s)',
-            main_sha[:12], seed_mode, control.last_cold_verdict_at or 'never',
-        )
-
-        # Pass the already-resolved SHA so verify skips a second git rev-parse
-        # and both the dedup gate and the worktree pin use the same value
-        # (closes the TOCTOU window — suggestion 2 from the code review).
-        outcome = await verify_mod.run_main_tip_sweep(
-            self.config, self.git_ops, main_sha=main_sha, seed_mode=seed_mode,
-            event_store=self.event_store,
-        )
-        if outcome is None:
-            # Infra failure in the sweep itself — retry next tick, don't mark swept.
-            return
-
-        swept_sha, vr = outcome
-        self._last_swept_main_sha = swept_sha
-        if vr.category != FailureCategory.INFRA_TIMEOUT:
-            # A timeout is no verdict on the tree, so it cannot be the cold control.
-            control.record_verdict(seed_mode, swept_sha)
-        logger.info(
-            'Main-tip integrity sweep: %s build of %s %s (%s)',
-            seed_mode, swept_sha[:12], 'passed' if vr.passed else 'failed',
-            vr.category,
-        )
-
-        if vr.passed:
-            await self._close_superseded_main_sweep_escalations(swept_sha)
-            return
-
-        # Drift detected: file one L1 escalation per distinct bad SHA.
-        if not self._escalation_queue:
-            logger.warning(
-                'Main-tip integrity sweep: drift detected at %s (%s) but no escalation '
-                'queue attached — skipping L1 file',
-                swept_sha[:12], vr.category,
-            )
-            return
-
-        task_id = f'main-sweep-{swept_sha[:12]}'
-        # Dedup against a surviving L1 from a prior run: _last_swept_main_sha
-        # resets to None on every restart, so without this guard a main that
-        # stays broken would re-file a fresh duplicate each boot.  Matches the
-        # convention in every other L1-filing path in this file
-        # (_file_restored_pause_escalation, _mark_blocked, scheduler-pause, etc.).
-        if self._escalation_queue.has_open_l1(task_id):
-            return
-
-        # Confirm-before-alarm gate (task 2370): the full-suite retry above ran
-        # in the SAME contended worktree, so a load-induced xdist flake can
-        # fail both passes and still reach here as "drift" — the false-alarm
-        # source behind esc-main-sweep-ea2bd3c95e33-2 and the 2026-07-09
-        # park_stop/symlink-loop incidents. Re-run just the named failing
-        # tests, in isolation, in a FRESH probe worktree pinned at swept_sha.
-        # A confirmed flake (False) is deliberately NOT self-healed: that
-        # requires a genuine full-verify PASS (see vr.passed branch above),
-        # and an isolated subset re-run is weaker evidence than that.
-        subset_confirmed = await verify_mod.confirm_main_tip_failure_is_real(
-            self.config, self.git_ops, vr, main_sha=swept_sha
-        )
-
-        # Current-tip re-confirmation arm (task 2558), COMPOSED with 2370's
-        # subset re-run above — NOT a second full sweep.  The full verify +
-        # subset re-run take minutes, during which main can advance past the
-        # observed bad SHA; filing then would recommend a destructive
-        # intervention against a SHA that is no longer the tip — the survey
-        # §1.7 "last-green rewind named a commit that also failed / evidence
-        # since mutated" precedent.  So re-resolve the current tip cheaply and
-        # require it still equal swept_sha.  Filing requires BOTH the subset
-        # confirm AND the tip being unchanged.  The default-on
-        # main_tip_sweep_rerun_confirm_enabled kill-switch toggles ONLY this
-        # tip arm; disabled forces tip_unchanged=True (byte-identical post-2370).
-        if self.config.main_tip_sweep_rerun_confirm_enabled:
-            current_sha = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
-            tip_unchanged = bool(current_sha) and current_sha == swept_sha
-        else:
-            tip_unchanged = True
-        rerun_confirmed = subset_confirmed and tip_unchanged
-        if not critical_gate.critical_filing_gate(rerun_confirmed=rerun_confirmed):
-            # Not corroborated on the current tip: either the subset re-run
-            # flaked (2370) OR main advanced past the observed bad SHA (2558).
-            # Suppress — a stale/transient red must not fire a destructive alarm.
-            logger.info(
-                'Main-tip integrity sweep: failure at %s unconfirmed on current tip '
-                '(subset_confirmed=%s tip_unchanged=%s) — not filing (stale/transient)',
-                swept_sha[:12], subset_confirmed, tip_unchanged,
-            )
-            return
-
-        summary = clip_summary(f'Main-tip integrity sweep failed at {swept_sha[:12]}: {vr.category}')
-        detail = (
-            f'Full verification of main at {swept_sha} failed.\n'
-            f'Category: {vr.category}\n'
-            f'Cause: {vr.cause_hint or "(no hint)"}\n'
-            f'Summary: {vr.summary}'
-        )
-        esc = Escalation(
-            id=self._escalation_queue.make_id(task_id),
-            task_id=task_id,
-            agent_role='orchestrator-main-sweep',
-            severity='blocking',
-            category='infra_issue',
-            summary=summary,
-            detail=detail,
-            suggested_action='manual_intervention',
-            level=1,
-            filing_claimant_run_id=self._filing_claimant_run_id,
-        )
-        self._escalation_queue.submit(esc)
-        logger.warning(
-            'Main-tip integrity sweep: filed L1 escalation %s for SHA %s (%s)',
-            esc.id, swept_sha[:12], vr.category,
-        )
-
-    async def _close_superseded_main_sweep_escalations(self, clean_sha: str) -> None:
-        """Self-heal: close any main-sweep escalation superseded by a clean PASS (task 2114).
-
-        ``_run_main_tip_sweep`` never closed its own stale failing escalation
-        once a LATER pass verified main clean — this is the pile-up gap.  The
-        accepted positive evidence that the cited defect is actually fixed is
-        a full-verify PASS, from a warm (CoW-seeded) or a cold build, at a SHA
-        that is a STRICT descendant of the failed swept SHA (main advanced and
-        now verifies clean).  A bare ``is_ancestor(cited_sha, main)`` is unsafe: the
-        failing SHA is itself an ancestor of an un-advanced (still-broken)
-        main, and ``git merge-base --is-ancestor`` is reflexive (a commit is
-        trivially an ancestor of itself) — so an escalation whose swept SHA
-        equals *clean_sha* at 12-hex precision is explicitly guarded rather
-        than auto-closed, even though ``is_ancestor`` would return True.
-
-        Accepting a warm pass is a ruling (Leo 2026-10-09, esc-5812-4 option
-        C) with a known residual risk.  SHA dedup (``_last_swept_main_sha``)
-        stops the cold control (``main_tip_sweep_cold_interval_secs``, daily
-        by default) from re-checking a SHA a warm pass already cleared, so a
-        wrong warm pass, e.g. from a poisoned warm base, can close a real
-        red-main escalation and mask a red main for up to about 24 h, until a
-        cold sweep of a later tip.  Pinned by
-        ``orchestrator/tests/test_harness_escalation_revalidation_sweep.py::TestMainTipSweepSelfHealWiring``.
-
-        Enumerates every pending escalation and closes (``close_only``, via
-        ``resolve(dismiss=True)`` — never resumed/re-pended) each
-        ``orchestrator-main-sweep`` one whose swept SHA — parsed from its
-        ``main-sweep-<sha12>`` task_id — is a strict ancestor of *clean_sha*.
-        Level-agnostic (acts on an L1 or an auto-watcher-promoted L2 alike),
-        since ``_run_main_tip_sweep`` files at L1 but the auto-watcher may
-        have since promoted it.
-
-        Fail-soft at two layers: a method-level try/except around the whole
-        enumeration (an unconfigured/erroring ``get_pending()`` degrades to a
-        no-op) and a per-item try/except inside the loop (one bad escalation
-        — e.g. a git_ops failure — never blocks the rest of the pass).  This
-        is what keeps the existing main-tip-sweep suite's bare-MagicMock
-        harness inert: called only from the ``vr.passed`` branch, after
-        ``_last_swept_main_sha`` has already been updated.
-        """
-        if not self.config.escalation_revalidation_enabled:
-            return
-        if self._escalation_queue is None:
-            return
-        if not clean_sha:
-            return
-
-        try:
-            for esc in self._escalation_queue.get_pending():
-                try:
-                    if esc.agent_role != 'orchestrator-main-sweep' or esc.status != 'pending':
-                        continue
-                    swept = esc.task_id.removeprefix('main-sweep-')
-                    if not swept or swept == esc.task_id:
-                        continue
-                    if swept == clean_sha[:len(swept)]:
-                        # Equal-sha guard: is_ancestor(X, X) is trivially True
-                        # (reflexive) — a still-broken main re-verified at the
-                        # exact same commit must not be treated as fixed.
-                        continue
-                    if not await self.git_ops.is_ancestor(swept, clean_sha):  # type: ignore[union-attr]
-                        continue
-
-                    resolution = (
-                        f'main-tip-sweep self-heal: main advanced to {clean_sha[:12]} '
-                        f'which verifies clean; swept SHA {swept} failure is '
-                        f'superseded — auto-closed (close_only).'
-                    )
-                    self._escalation_queue.resolve(
-                        esc.id, resolution, dismiss=True,
-                        resolved_by=_MAIN_TIP_SWEEP_SELFHEAL_ROLE,
-                        resolution_class='benign',
-                    )
-                    if self.event_store:
-                        self.event_store.emit(
-                            EventType.escalation_resolved,
-                            task_id=esc.task_id,
-                            data={
-                                'escalation_id': esc.id,
-                                'swept_sha': swept,
-                                'clean_sha': clean_sha[:12],
-                                'reason': 'main-tip-sweep-superseded',
-                            },
-                        )
-                    logger.info(
-                        'Main-tip-sweep self-heal: closed %s — swept SHA %s '
-                        'superseded by clean tip %s',
-                        esc.id, swept, clean_sha[:12],
-                    )
-                except Exception as exc:
-                    logger.error(
-                        'Main-tip-sweep self-heal: failed for escalation %s: %s: %s',
-                        getattr(esc, 'id', '?'), type(exc).__name__, exc,
-                    )
-        except Exception as exc:
-            logger.error(
-                'Main-tip-sweep self-heal: enumeration failed: %s: %s',
-                type(exc).__name__, exc,
-            )
 
     # ------------------------------------------------------------------
     # Deterministic-strand reconciliation sweep (task 2074)
@@ -18470,7 +18372,7 @@ class Harness:
             if not tid:
                 continue
             task_by_id[tid] = task
-            if task.get('status') != 'blocked':
+            if task.get('status') != TaskStatus.BLOCKED:
                 continue
             metadata = task.get('metadata') or {}
             # Two DISJOINT Source-A strand detectors (task 2954): a deploy
@@ -19442,7 +19344,7 @@ class Harness:
 
     async def _block_if_still_pending(self, task_id: str) -> bool:
         """Write 'blocked' over a task that still reads 'pending'; True once written."""
-        if await self.scheduler.get_status(task_id) != 'pending':
+        if await self.scheduler.get_status(task_id) != TaskStatus.PENDING:
             return False
         try:
             await self.scheduler.set_task_status(task_id, TaskStatus.BLOCKED)
@@ -19957,10 +19859,10 @@ class Harness:
         one ``workflow.py::TaskWorkflow._set_task_scope`` already has: plan.json
         takes the RAW union (it is allowed directory charters, which
         ``module_charter.derive_modules`` strips again at derive time), while
-        ``metadata.files`` goes through ``sanitize_files_for_persist`` per that
-        function's stated whole-repo contract — every ``metadata.files`` write
-        path must call it so the field only ever holds genuine file-level
-        paths. The hazard here is concrete, not theoretical: ``granted_files``
+        ``metadata.files`` goes through ``shared.locking.strip_directory_locks``,
+        the one sanctioned sanitizer (PRD review-all-s10 D5): every
+        ``metadata.files`` write path must call it so the field only ever
+        holds genuine file-level paths. The hazard here is concrete, not theoretical: ``granted_files``
         reaches this method UNVALIDATED (``escalation/server.py::resolve_issue``
         and ``escalation/queue.py::EscalationQueue.resolve`` both write whatever
         the steward typed through verbatim), and a single unsanitized
@@ -20096,7 +19998,7 @@ class Harness:
             # metadata.files takes only the FILE-LEVEL entries — see "The two
             # halves are written differently" above. plan.json keeps the raw
             # union written just now.
-            honest = sanitize_files_for_persist(union)
+            honest = strip_directory_locks(union)
             dropped = sorted(set(union) - set(honest))
             if dropped:
                 # Mirrors _persist_files_metadata's dropped-entry diagnostic.
@@ -20109,7 +20011,7 @@ class Harness:
                     task_id, len(dropped), 'ies' if len(dropped) > 1 else 'y',
                     dropped,
                 )
-            if honest == sanitize_files_for_persist(current):
+            if honest == strip_directory_locks(current):
                 # An all-directory grant widens plan.json but has nothing NEW
                 # to persist to metadata, so it skips the update_task
                 # round-trip rather than clobbering an unchanged list. The
@@ -20704,10 +20606,13 @@ class Harness:
         ``{reason, holder, since_ts}`` and holder ``'halt_merge_queue'``, so a
         caller tells it from an orphaned ``'unowned'`` halt.
 
-        In-memory and transient: unlike the scheduler pause (runs.db), the merge
-        WIP halt is rehydrated only from preserved WIP L1 escalations.  An operator
-        halt has no owning escalation, so a process restart clears it — acceptable
-        and arguably desirable (a fresh process starts un-halted).
+        Kept across a restart: the operator halt is saved in
+        ``data/orchestrator/guards/merge_lane/operator_halt.json`` and restored
+        at the next start with its reason, holder and ``since_ts``, so it still
+        reads as ``lane_halt_kind='operator'``.  It has no age bound (task
+        11061).  It is lifted by ``unhalt_merge_queue``, or by resolving an
+        escalation halt raised on top of it, whose ``unhalt_wip`` clears every
+        halt (``merge_lane/halt.py::HaltState.lane_halt_kind``).
         """
         if self._merge_worker is None:
             return {'halted': False, 'error': 'merge worker not initialised'}

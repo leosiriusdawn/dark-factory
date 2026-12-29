@@ -65,7 +65,7 @@ flowchart TB
         ESC["Escalation + merge-queue<br/>FastMCP/uvicorn server<br/>(in-process, port 8100/8102)"]
         WSUP["Watcher supervisor<br/>(spawns L1 rotations)"]
         OFFL["Offline lane<br/>(heavy tests, off hot path)"]
-        SWEEPS["Background sweeps<br/>(stranded-reconcile, main-tip-sweep,<br/>no-landings-breaker, orphan-l0-reaper, ...)"]
+        SWEEPS["Background sweeps<br/>(stranded-reconcile,<br/>no-landings-breaker, orphan-l0-reaper, ...)"]
         RESTART["StaleServiceRestartCoordinator"]
     end
 
@@ -249,7 +249,9 @@ orchestrators can run concurrently without colliding.
 Every in-progress task gets its own git worktree under
 `.worktrees/<task-id>/` on branch `task/<id>` (`GitConfig.worktree_dir`,
 default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
-(`_merge-<uuid>`, `_mainprobe-<hex>`, `_mainsweep-<hex>`). Warm lanes
+(`_merge-<uuid>`, `_mainprobe-<hex>`). `_mainsweep-<hex>` is a retired band:
+the main-tip sweep that minted it was removed by task 12492, and the prefix
+stays protected so leaked trees are left for task 5584 to reclaim. Warm lanes
 (pre-created, reused worktrees) exist in code (`warm_lane_pool.py`) but
 default off and are not enabled for this project.
 
@@ -298,7 +300,7 @@ stateDiagram-v2
     in_progress --> pending: requeue
     blocked --> pending: re-pend
     merge_deferred --> pending
-    deferred --> pending
+    deferred --> pending: commit_planning / hold released / deferral sweep
     infra_hold --> pending
     review --> pending
     %% block
@@ -368,7 +370,10 @@ Tasks reach the queue through `mcp__fused-memory__submit_task`
   the task directly in status `deferred`, bypassing the curator, so a whole
   batch of interdependent tasks can be authored and wired together (deps,
   metadata) before a single `commit_planning` call releases them all to
-  `pending` at once.
+  `pending` at once. A task left `deferred` waits on whoever its
+  `metadata.deferral` names; the only automatic exit is the deferral sweep
+  (`orchestrator/src/orchestrator/deferral_sweep.py`), which releases a hold
+  whose holding session has died or whose `expires_at` has passed.
 
 Workflow roles (architect, implementer, steward, deep_reviewer) also file
 fire-and-forget follow-up tasks via `submit_task` as they work.
@@ -970,8 +975,8 @@ shrinking, auto-resuming once a clean landing happens or disk recovers.
 branch (preferring a snapshot-tip comparison to avoid false negatives),
 performs the merge, and applies a drop-guard. `_run_post_merge_verify` then
 re-runs the verify suite against the new `main` tip through the same
-`VerifyRunnerPool`, bounded by retry budgets for timeouts, disk-full, and
-narrowed-scope retries. `merge_verify_breadth` defaults to `full` (every
+`VerifyRunnerPool`, bounded by retry budgets for timeouts and for disk-full
+or infra-transient reds, each retry running the full gate. `merge_verify_breadth` defaults to `full` (every
 registered module's full suite at merge); `scoped` (touched modules only) is
 the per-project opt-down, and task verify stays scoped by policy. The paired
 policy is stated in the `merge_verify_breadth` comment of

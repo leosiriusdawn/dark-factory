@@ -12,10 +12,11 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _git_fault_shim import answer_git, fail_git
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
 
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.landed_question import (
     BuiltOnStart,
     LandedAnswer,

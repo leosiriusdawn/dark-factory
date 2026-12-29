@@ -1,0 +1,12 @@
+{
+  "task_id": "6587",
+  "reason": "net-additive: format_landed_counts walks the vocabulary that harness.py, outside the cluster, spelled by hand",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7330,
+      "current": 7331
+    }
+  ]
+}

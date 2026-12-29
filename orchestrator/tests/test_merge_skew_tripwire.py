@@ -58,7 +58,7 @@ class TestLoadBearingOracle:
     """Unit tests for _run_load_bearing_oracle(project_root, oracle_cmd, changed_files).
 
     Mirrors TestVerifyPipelineGuard (test_verify.py) — real executable bash
-    scripts written into tmp_path so the real git_ops._run subprocess
+    scripts written into tmp_path so the default runner's real subprocess
     executes them; no subprocess mock.
     """
 
@@ -214,8 +214,8 @@ class TestAbandonedOracleRegistry:
     task 4089) — the landed sibling fix for the same defect class in
     ``dashboard/app.py::_probe_db``.
 
-    Uses a stub replacing ``orchestrator.git_ops._run`` rather than the real
-    bash-script subprocess ``TestLoadBearingOracle`` drives above: a real
+    Injects a stub runner rather than letting the default runner spawn the
+    real bash-script subprocess ``TestLoadBearingOracle`` drives above: a real
     subprocess's ``communicate()`` internally ``gather()``s per-pipe reader
     tasks, so identifying "the one abandoned task" by set-diffing
     ``asyncio.all_tasks()`` (4089's trick) would not isolate a single task
@@ -224,10 +224,10 @@ class TestAbandonedOracleRegistry:
     """
 
     class _StubRun:
-        """Replaces ``orchestrator.git_ops._run``: records the calling task,
-        signals ``started``, then blocks until cancelled.
+        """The injected runner: records the calling task, signals
+        ``started``, then blocks until cancelled.
 
-        ``cleanup_raises`` models ``_run``'s real kill+reap cleanup (task
+        ``cleanup_raises`` models the default runner's real kill+reap cleanup (task
         2608) RAISING during unwinding instead of completing the
         cancellation cleanly — the realistic failure shape that is the
         entire reason this call site abandons the task rather than awaiting
@@ -259,7 +259,6 @@ class TestAbandonedOracleRegistry:
     async def test_timeout_abandons_and_tracks_until_drained(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         _drained_oracle_registry,
         cleanup_raises: bool,
     ) -> None:
@@ -274,10 +273,9 @@ class TestAbandonedOracleRegistry:
 
         registry = _drained_oracle_registry
         stub = self._StubRun(cleanup_raises=cleanup_raises)
-        monkeypatch.setattr('orchestrator.git_ops._run', stub)
 
         result = await _run_load_bearing_oracle(
-            tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=0.05,
+            tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=0.05, runner=stub,
         )
 
         assert result is False, 'fail-open contract unchanged: a timed-out oracle returns False'
@@ -296,7 +294,6 @@ class TestAbandonedOracleRegistry:
     async def test_caller_cancellation_abandons_and_tracks_until_drained(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
         _drained_oracle_registry,
     ) -> None:
         """Cancelling the CALLER of ``_run_load_bearing_oracle`` must not
@@ -323,10 +320,11 @@ class TestAbandonedOracleRegistry:
 
         registry = _drained_oracle_registry
         stub = self._StubRun(cleanup_raises=False)
-        monkeypatch.setattr('orchestrator.git_ops._run', stub)
 
         caller = asyncio.create_task(
-            _run_load_bearing_oracle(tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=60.0),
+            _run_load_bearing_oracle(
+                tmp_path, ['fake-oracle'], ['a.py'], timeout_secs=60.0, runner=stub,
+            ),
         )
         await asyncio.wait_for(stub.started.wait(), timeout=5.0)
         inner = stub.task

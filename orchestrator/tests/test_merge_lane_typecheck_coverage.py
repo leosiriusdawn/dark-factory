@@ -35,6 +35,7 @@ from _typecheck_scene import (
     traced_checks,
     traced_type_module,
 )
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import (
     GitConfig,
@@ -49,7 +50,7 @@ from orchestrator.merge_lane.typecheck_coverage import (
     TypecheckCoverage,
     post_landing_typecheck,
 )
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.verify_cache import tree_objects
 
 pytestmark = pytest.mark.medium

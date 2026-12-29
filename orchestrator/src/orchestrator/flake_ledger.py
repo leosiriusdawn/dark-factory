@@ -47,6 +47,11 @@ pruned.  Do NOT add bespoke pruning for one table here; revisit repo-wide when `
 retention is addressed.  :func:`read_occurrences` therefore takes a ``limit`` — the read
 side is bounded even though the table is not.
 
+ONE OWNER PER FAILING TEST (task 12715).  Before filing, the ledger asks the shared
+owner index (``orchestrator/src/orchestrator/failing_test_owner.py``) and adopts an open
+task another filer owns for the same test.  The ledger never writes task lifecycle: its
+task writes are the initial filing and a metadata-only sighting on an adopted owner.
+
 Task κ (3794, PRD §5.10) retired ``chronic_flake.FilingLedger`` and its separate filing
 path: reify's chronic-flaky WARNING lines are now ``chronic_marker`` occurrences, and this
 module's debt invariant is the one filing seam.
@@ -71,9 +76,21 @@ from shared.elision import elide_middle_at_word, elision_marker
 from shared.project_layout import runs_db
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
+from shared.task_deferral import parse_record, planning_commit_releases
 from shared.task_metadata import DoneProvenance, parse_metadata
-from shared.task_statuses import TERMINAL, owner_liveness
+from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_statuses import TERMINAL, TaskStatus, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
+
+from orchestrator.failing_test_owner import (
+    FailingTest,
+    Filer,
+    LookupFailed,
+    OwnerIndexClient,
+    find_open_owners,
+    owner_metadata,
+    record_sighting,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +296,10 @@ class FlakeSuppression:
     # The offline-lane command whose pass observed this, written into each row's
     # detail; None at every other call site.
     command: str | None = None
+    # fails_in_isolation only: the ids whose failure an isolated re-run reproduced,
+    # worktree-root-relative as the re-run named them. They are prefix-qualified, unlike
+    # test_ids, because they name the test the re-run ran (task 15275).
+    failed_again: tuple[str, ...] = ()
 
 
 def _coerce_test_ids(value: object, *, context: str, warn: bool = True) -> tuple[str, ...]:
@@ -381,8 +402,9 @@ def flake_suppression_from_wire(d: object) -> FlakeSuppression | None:
         # code: `_coerce_test_ids` states the wrap-not-drop rule once so the two paths
         # cannot drift.  A MISSING key is left missing so the `FlakeSuppression(**kwargs)`
         # below still raises for a truncated payload (caught, warned, dropped).
-        if kwargs.get('test_ids') is not None:
-            kwargs['test_ids'] = _coerce_test_ids(kwargs['test_ids'], context='the wire')
+        for ids_field in ('test_ids', 'failed_again'):
+            if kwargs.get(ids_field) is not None:
+                kwargs[ids_field] = _coerce_test_ids(kwargs[ids_field], context='the wire')
 
         if 'evidence' in kwargs:
             kwargs['evidence'] = _evidence_from_wire(kwargs['evidence'])
@@ -1684,7 +1706,7 @@ def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
         metadata[DEBT_TRIGGER_KEY] = ctx.trigger.value
         if ctx.command is not None:
             metadata[DEBT_COMMAND_KEY] = ctx.command
-    return metadata
+    return {**metadata, **owner_metadata([FailingTest.parse(row.test_id)])}
 
 
 def debt_test_of(metadata: Mapping[str, Any]) -> str | None:
@@ -1786,11 +1808,15 @@ def read_debt(db_path: Path, test_id: str) -> DebtRow | None:
         return None
 
 
-class FlakeLedgerTaskClient(Protocol):
+class FlakeLedgerTaskClient(OwnerIndexClient, Protocol):
     """The task seam :func:`open_debt` needs to enforce §5.9, and :func:`resolve_debt`
     needs to corroborate a resolution — declared STRUCTURALLY (``typing.Protocol``) so
     it is machine-checked (INV-1) rather than prose, and so no import edge is created to
     the module that satisfies it.
+
+    The two methods inherited from ``orchestrator/src/orchestrator/failing_test_owner.py::OwnerIndexClient``
+    serve owner adoption before a filing: an open task another filer owns for the same
+    failing test becomes the row's owner, and nothing is filed.
 
     ``orchestrator/src/orchestrator/chronic_flake.py::SchedulerChronicFlakeTaskClient``
     is the concrete adapter.  It is NOT imported here, deliberately: this module depends
@@ -1872,6 +1898,36 @@ class OwnerRead:
     @property
     def status(self) -> str | None:
         return None if self.task is None else self.task.get('status')
+
+
+def _read_of_this_owner(owner_read: OwnerRead | None, owner_task_id: str) -> OwnerRead | None:
+    """*owner_read* when it is a read of *owner_task_id*; ``None`` when there was no read
+    or a concurrent lane has re-pointed the row since it was made."""
+    if owner_read is not None and owner_read.owner_task_id == owner_task_id:
+        return owner_read
+    return None
+
+
+def deferred_owner_is_held(owner_task: Mapping[str, Any]) -> bool:
+    """Whether *owner_task*, read ``deferred``, is parked by a hold that
+    ``commit_planning`` may not release: someone deferred it on purpose, or its record
+    cannot say why it is parked.  Such an owner still answers for its debt.  Otherwise
+    it is a half-completed filing that ``commit_planning`` finishes.
+
+    The commit scope is ``shared.task_deferral.planning_commit_releases``, the rule the
+    server's deferral gate enforces, read off the same ``metadata.deferral`` slice.
+    """
+    metadata = coerce_task_metadata(owner_task.get('metadata')) or {}
+    return not planning_commit_releases(parse_record(metadata.get('deferral')))
+
+
+def _deferred_owner_is_held_or_unread(owner_read: OwnerRead | None, owner_task_id: str) -> bool:
+    """:func:`deferred_owner_is_held` for the ``deferred`` owner *owner_task_id*, when
+    the lazy close read it.  Without that read only the ``get_statuses`` fallback's word
+    ``deferred`` is known, so the owner counts as held: committing nothing is the
+    fail-safe direction, and the next suppression reads it again."""
+    read = _read_of_this_owner(owner_read, owner_task_id)
+    return read is None or read.task is None or deferred_owner_is_held(read.task)
 
 
 class _OwnerClaimLost(RuntimeError):
@@ -1967,8 +2023,9 @@ async def _owner_status(
     one returning a non-tuple that the unpack rejects, raises instead, and that is
     caught here.
     """
-    if owner_read is not None and owner_read.owner_task_id == owner_task_id:
-        return owner_read.status, None
+    read = _read_of_this_owner(owner_read, owner_task_id)
+    if read is not None:
+        return read.status, None
     try:
         statuses, error = await task_client.get_statuses([owner_task_id])
     except Exception as exc:
@@ -2010,7 +2067,7 @@ def _owner_from_submission(outcome: SubmitOutcome) -> _SubmittedOwner | _FailedF
             )
         case SubmittedTask(task_id=task_id, status=status):
             return _SubmittedOwner(
-                task_id, needs_commit_planning=status == 'deferred', combined=True,
+                task_id, needs_commit_planning=status == TaskStatus.DEFERRED, combined=True,
             )
         case SubmittedTicket(ticket_id=ticket_id):
             return _FailedFiling(
@@ -2023,6 +2080,47 @@ def _owner_from_submission(outcome: SubmitOutcome) -> _SubmittedOwner | _FailedF
             return _FailedFiling(
                 f'submit_task answered a {type(outcome).__name__}, not a SubmitOutcome'
             )
+
+
+async def _adopt_open_owner(
+    db_path: Path, row: DebtRow, *, task_client: FlakeLedgerTaskClient, stamp: str,
+) -> DebtRow | None:
+    """*row* claimed for the open task another filer owns for its test, or ``None`` when
+    the owner index holds none, so the ledger files its own.
+
+    A failed lookup returns *row* as it stands: an unreadable index is not evidence that
+    no owner exists, so nothing is filed, and the next suppression asks again.
+    """
+    test = FailingTest.parse(row.test_id)
+    found = await find_open_owners(task_client, [test])
+    if isinstance(found, LookupFailed):
+        logger.warning(
+            'flake_ledger: could not ask the failing-test owner index for test_id=%s (%s) '
+            '— filing nothing; the next suppression retries',
+            row.test_id, found.reason, exc_info=found.cause,
+        )
+        return row
+    hit = found.first()
+    if hit is None:
+        return None
+    try:
+        _write_owner_task_id(
+            db_path, row.test_id, hit.task_id,
+            expected_owner=row.owner_task_id or None, assigned_at=stamp,
+        )
+    except Exception:
+        logger.warning(
+            'flake_ledger: could not claim test_id=%s for its open owner %s — the row is '
+            'left as it stands and the next suppression corroborates what landed',
+            row.test_id, hit.task_id, exc_info=True,
+        )
+        return row
+    await record_sighting(task_client, hit.task_id, [test], Filer.FLAKE_LEDGER)
+    logger.info(
+        'flake_ledger: test_id=%s adopted by open task %s, which already owns the failing '
+        'test', row.test_id, hit.task_id,
+    )
+    return replace(row, owner_task_id=hit.task_id, owner_assigned_at=stamp)
 
 
 async def _ensure_owner_task(
@@ -2066,7 +2164,9 @@ async def _ensure_owner_task(
     but will never be dispatched.  A boolean "open" predicate classifies that as not
     open, so every subsequent suppression of the same test would file another orphan —
     a duplicate-generating loop that gets worse the more the test flakes.  The
-    ``deferred`` branch finishes the half-done filing instead.
+    ``deferred`` branch finishes the half-done filing instead, unless the owner is HELD
+    by its deferral (:func:`deferred_owner_is_held`): then it is kept as the owner and
+    nothing is committed, since only a planning hold is the filing's own.
 
     ``done`` is split out of ``closed`` (task η) because its correct action differs.
     With a ``task_client`` wired, :func:`open_debt`'s lazy close resolves a done owner's
@@ -2087,8 +2187,9 @@ async def _ensure_owner_task(
     indistinguishable from an absence and was classified ``closed``, filing a replacement
     task for an owner that was alive and merely unread.
 
-    COUPLING RULE, binding (§5.9): the ledger READS task status but never WRITES it,
-    except the initial filing.  It never marks a task done, never blocks one, never
+    COUPLING RULE, binding (§5.9): the ledger READS task status but never WRITES it.
+    Its only task writes are the initial filing and a metadata-only sighting on an owner
+    it adopts.  It never marks a task done, never blocks one, never
     reprioritises one — a de-flake task's lifecycle belongs to the orchestrator, and the
     ledger only observes it.  That is what keeps INV-6 (``status-matches-liveness``) N/A
     by construction rather than merely satisfied.
@@ -2142,6 +2243,15 @@ async def _ensure_owner_task(
             )
             return row
         if liveness == 'deferred':
+            if _deferred_owner_is_held_or_unread(owner_read, row.owner_task_id):
+                logger.info(
+                    'flake_ledger: de-flake task %s owning test_id=%s is deferred and held '
+                    'by its deferral, or its record was not read — KEEPING it as the owner '
+                    'and committing nothing',
+                    row.owner_task_id,
+                    row.test_id,
+                )
+                return row
             # A half-completed initial filing, not a closed one.  Finish it — filing a
             # SECOND task here is the duplicate-generating loop the deferred
             # verdict exists to prevent.  Completing the initial filing is explicitly exempted from
@@ -2185,6 +2295,10 @@ async def _ensure_owner_task(
             row.test_id,
             status,
         )
+
+    adopted = await _adopt_open_owner(db_path, row, task_client=task_client, stamp=stamp)
+    if adopted is not None:
+        return adopted
 
     # The filing gets its OWN guard for the same reason the corroboration does: one
     # failing client call must cost exactly that signal, never the merge (B12) and never
@@ -2524,9 +2638,11 @@ async def open_debt(
     its owner.  Unwired, the re-entry is logged as a WARNING instead: a legitimate
     configuration, never a silent one.
 
-    COUPLING RULE, binding: the ledger READS task status but never WRITES it, except
-    for the initial filing (``submit_task`` plus the ``commit_planning`` that completes
-    it).  It never marks a task done, never blocks one, never reprioritises one.
+    COUPLING RULE, binding: the ledger READS task status but never WRITES it.  Its only
+    task writes are the initial filing (``submit_task`` plus the ``commit_planning`` that
+    completes it) and a metadata-only sighting on an open owner it adopts from the shared
+    failing-test owner index.  It never marks a task done, never blocks one, never
+    reprioritises one.
 
     ``UNKNOWN_TEST_ID`` must never be passed here: a sentinel names no test, so it can
     own no de-flake task.  That is REFUSED, not merely documented — ε/ζ plausibly iterate
@@ -2717,7 +2833,7 @@ def _finished_task(owner: OwnerRead, test_id: str) -> dict | None:
             test_id,
         )
         return None
-    if owner.status != 'done':
+    if owner.status != TaskStatus.DONE:
         logger.debug(
             'flake_ledger: owner %s of test_id=%s is %r, not done — the cycle stays open',
             owner.owner_task_id,

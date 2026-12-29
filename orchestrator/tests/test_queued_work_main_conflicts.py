@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _stacked_repo import (
     F_FILE,
     FailingGitRunner,
@@ -30,7 +31,7 @@ from _stacked_repo import (
 )
 
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.main_replay_conflict import (
     MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
     MainReplayConflict,

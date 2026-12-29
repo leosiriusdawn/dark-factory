@@ -50,7 +50,6 @@ from orchestrator.verify_runner import (
     result_to_dict,
 )
 from orchestrator.verify_selection import (
-    FLOOR_SELECTOR,
     FileSelection,
     SelectionReason,
     TaskSelectionRecord,
@@ -579,11 +578,10 @@ class TestMergeVerifyEventCarriesUnits:
         assert isinstance(data['duration_ms'], int)
         assert {key: data[key] for key in (
             'runner', 'merge_sha', 'passed', 'attempt', 'depth', 'speculative',
-            'chain_items', 'chain_build_ms', 'retry_scope', 'retry_subset_sizes',
+            'chain_items', 'chain_build_ms',
         )} == {
             'runner': 'local', 'merge_sha': merge_sha, 'passed': False, 'attempt': 1,
             'depth': 2, 'speculative': True, 'chain_items': 3, 'chain_build_ms': 40,
-            'retry_scope': None, 'retry_subset_sizes': None,
         }
 
     @pytest.mark.asyncio
@@ -882,7 +880,7 @@ class TestWorkflowVerifySelection:
 
         data = _row(result, site)
 
-        expected = task_selection_record(result.plan, result.units, FLOOR_SELECTOR)
+        expected = task_selection_record(result.plan, result.units)
         assert expected is not None
         assert data['selection'] == expected.to_dict()
 

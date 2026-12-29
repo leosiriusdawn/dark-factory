@@ -12,10 +12,10 @@ import json
 from collections.abc import Mapping
 from pathlib import Path
 
+from _git import run as _run
 from _workflow_helpers import AgentStub, _make_review, agent_side_artifacts
 
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.git_ops import _run
 
 DEFAULT_BLOCKING_ISSUE: Mapping[str, str] = {
     'severity': 'blocking',

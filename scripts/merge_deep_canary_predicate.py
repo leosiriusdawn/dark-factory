@@ -43,9 +43,9 @@ merge_verify in the SAME store with the same events.task_id, ``chain_items``
 1 and ``passed`` not true is stamped in (T, min(T + 6h, now)]. No event
 records a chain's members, so the only known member is the dispatching item:
 VerifyRunnerPool.dispatch stamps events.task_id with the task that dispatched
-the chain (item #1). Task 7259's planned chain_truncated_reason /
-chain_truncated_at name the first item NOT in the chain, so they would not
-add membership either. Dispatcher-only attribution can only under-attribute,
+the chain (item #1). Task 7259's chain_truncated_reason /
+chain_truncated_at name the first item NOT in the chain, so they add no
+membership either. Dispatcher-only attribution can only under-attribute,
 which keeps a failure in the gated rate.
 
 LEGS. Provisional thresholds, all overridable; task theta (the week-after

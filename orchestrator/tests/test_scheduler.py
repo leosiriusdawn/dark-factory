@@ -25,8 +25,10 @@ from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
+from shared.task_deferral import DeferralInvalidReason, DeferralRefusalCode
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import TaskStatus
+from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
 from orchestrator.config import (
@@ -40,6 +42,7 @@ from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
+from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY
 from orchestrator.module_charter import derive_modules
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
@@ -47,9 +50,11 @@ from orchestrator.pause_policy import (
 )
 from orchestrator.scheduler import (
     BlastRadiusResult,
+    DeferralRejection,
     ExternalResolverError,
     Scheduler,
     SchedulerCallbacks,
+    SetTaskStatusRejected,
     TickContext,
     files_to_modules,
     normalize_lock,
@@ -4231,11 +4236,8 @@ class TestBlastRadiusRefinement:
         """Plan scope narrows to a sibling file — the initial lock is freed."""
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        # The success branch now persists metadata.files when stale is non-empty.
-        # Mock get_task/update_task so the test remains hermetic (no network I/O).
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
+        # The success branch persists metadata.files; stub update_task so the
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4266,11 +4268,8 @@ class TestBlastRadiusRefinement:
         """Plan refines to a mixed set: acquire new, release stale."""
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        # The success branch persists metadata.files when stale is non-empty.
-        # Mock get_task/update_task so the test remains hermetic (no network I/O).
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
+        # The success branch persists metadata.files; stub update_task so the
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4294,13 +4293,9 @@ class TestBlastRadiusRefinement:
         match needed and no spurious lock_released event fires."""
         lt = scheduler.lock_table
         assert lt.try_acquire('T', ['a/lib.rs'])
-        # A pure widen now traverses the persist path (metadata.files is written
-        # on EVERY successful refinement — task 2868). Mock get_task/update_task
-        # so this test stays hermetic (no network I/O); its lock/event assertions
-        # below are unchanged.
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': 'T', 'metadata': {}}
-        )
+        # A pure widen traverses the persist path (metadata.files is written
+        # on EVERY successful refinement — task 2868). Stub update_task so this
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             'T',
@@ -4344,10 +4339,9 @@ class TestBlastRadiusRefinement:
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
         )
-        # 936 can't expand; since get_task, update_task and set_task_status
-        # hit MCP, stub all three for this assertion scope.
+        # 936 can't expand; the requeue's update_task and set_task_status hit
+        # MCP, so stub both for this assertion scope.
         with (
-            patch.object(scheduler, 'get_task', AsyncMock(return_value={'id': '936'})),
             patch.object(scheduler, 'update_task', AsyncMock(return_value=True)),
             patch.object(scheduler, 'set_task_status', AsyncMock(return_value=None)),
         ):
@@ -4359,128 +4353,6 @@ class TestBlastRadiusRefinement:
         assert ok.applied is False
         # Full release ran: 936 should no longer hold anything
         assert '936' not in lt._held
-
-    @pytest.mark.asyncio
-    async def test_acquire_failure_preserves_memory_hints(self, scheduler: Scheduler):
-        """Sibling keys set by Stage-2 reconciliation survive the blast-radius files write.
-
-        When lock acquisition fails and the scheduler rewrites metadata.files,
-        it must read the current backend metadata first so that memory_hints and
-        _causation_id attached after the task went in-progress are not clobbered.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        assert lt.try_acquire('other', ['crates/reify-compiler/src/conformance.rs'])
-
-        backend_md = {
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            '936',
-            current=['crates/reify-compiler/src/lib.rs'],
-            needed=['crates/reify-compiler/src/conformance.rs'],
-        )
-
-        assert ok.applied is False
-        assert update_task.await_args is not None
-        persisted = update_task.await_args.args[1]
-        assert persisted == {
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-            '_causation_id': 'C1',
-            'files': ['crates/reify-compiler/src/conformance.rs'],
-        }, f'Sibling keys from backend must survive blast-radius files write; got {persisted}'
-
-    @pytest.mark.asyncio
-    async def test_narrowing_persists_metadata_files(self, scheduler: Scheduler):
-        """Plan narrowing on the SUCCESS branch must persist metadata.files (set-to-plan).
-
-        Sibling keys (memory_hints, _causation_id) must survive the write so
-        Stage-2 reconciliation data is not clobbered — mirrors the requeue-branch
-        read-modify-write pattern (scheduler.py handle_blast_radius_expansion failure
-        branch) on the success path.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        backend_md = {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            '936',
-            current=['crates/reify-compiler/src/lib.rs'],
-            needed=['crates/reify-compiler/src/conformance.rs'],
-        )
-
-        assert ok.applied is True
-        assert update_task.await_args is not None, (
-            'update_task must be called to make the narrowed set durable'
-        )
-        persisted = update_task.await_args.args[1]
-        assert persisted == {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-            'files': ['crates/reify-compiler/src/conformance.rs'],
-        }, f'Sibling keys must survive; files narrowed to needed; got {persisted}'
-
-    @pytest.mark.asyncio
-    async def test_pure_expansion_persists_metadata_files(self, scheduler: Scheduler):
-        """Pure widening (needed ⊃ current) MUST persist metadata.files.
-
-        A pure widen advances the lock table, plan.files, and _module_cache to
-        the widened set; if it did NOT also persist metadata.files, plan.files
-        would become a durable strict-superset of metadata.files. On restart the
-        scheduler re-derives self.modules from the under-declared metadata.files
-        and re-dispatches under-locked (task 2868). Persisting on every
-        successful refinement — not just when stale locks are released — closes
-        that window. Sibling keys (memory_hints, _causation_id) must survive.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('T', ['a/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={
-                'id': 'T',
-                'metadata': {
-                    'memory_hints': {'entities': ['E1']},
-                    '_causation_id': 'C1',
-                },
-            }
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            'T',
-            current=['a/lib.rs'],
-            needed=['a/lib.rs', 'a/other.rs'],  # pure widen: additional=[other], stale=[]
-        )
-
-        assert ok.applied is True
-        assert update_task.await_args is not None, (
-            'a pure widen must persist metadata.files so plan.files does not '
-            'become a durable strict-superset of metadata.files'
-        )
-        persisted = update_task.await_args.args[1]
-        # Compare files as a set to avoid ordering assumptions.
-        assert set(persisted['files']) == {'a/lib.rs', 'a/other.rs'}, (
-            f'widened metadata.files must hold the full needed set; got {persisted}'
-        )
-        # Sibling keys attached by Stage-2 reconciliation survive the write.
-        assert persisted['memory_hints'] == {'entities': ['E1']}
-        assert persisted['_causation_id'] == 'C1'
 
     @pytest.mark.asyncio
     async def test_narrowing_emits_set_to_plan_event(self, scheduler: Scheduler):
@@ -4496,13 +4368,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        backend_md = {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         ok = await scheduler.handle_blast_radius_expansion(
@@ -4540,9 +4405,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
             side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
         ))
@@ -4582,9 +4444,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('T', ['a/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': 'T', 'metadata': {}}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         ok = await scheduler.handle_blast_radius_expansion(
@@ -4641,9 +4500,6 @@ class TestBlastRadiusRefinement:
         stale_file = 'crates/reify-compiler/src/lib.rs'
         assert lt.try_acquire(tid, [stale_file])
 
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': tid, 'metadata': {}}
-        )
         update_task = AsyncMock(return_value=True)
         scheduler.update_task = update_task  # type: ignore[method-assign]
 
@@ -4731,10 +4587,7 @@ class TestBlastRadiusRequeueEmitsRelease:
 
     @staticmethod
     def _stub_task_store(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The store reads and writes the requeue makes, mocked for hermeticity (no network I/O)."""
-        monkeypatch.setattr(
-            scheduler, 'get_task', AsyncMock(return_value={'id': '936', 'metadata': {}})
-        )
+        """The store writes the requeue makes, mocked for hermeticity (no network I/O)."""
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
         monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(return_value=None))
 
@@ -5059,9 +4912,6 @@ class TestBlastRadiusRequeueEmitsRelease:
         rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
-        monkeypatch.setattr(
-            rig.scheduler, 'get_task', AsyncMock(return_value=running('N', 'a.py'))
-        )
         monkeypatch.setattr(rig.scheduler, 'update_task', AsyncMock(return_value=None))
 
         result = await rig.scheduler.handle_blast_radius_expansion(
@@ -5231,9 +5081,6 @@ class TestBlastRadiusModuleCacheSeam:
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
         )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
@@ -5271,15 +5118,12 @@ class TestBlastRadiusModuleCacheSeam:
     ):
         """A dir-bearing persist_files list must be stripped to file-level-only
         entries before update_task sees it (the _persist_files_metadata
-        sanitize contract, now routed through sanitize_files_for_persist).
+        sanitize contract, now routed through strip_directory_locks).
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
-        )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
         )
         update_task = AsyncMock(return_value=True)
         scheduler.update_task = update_task  # type: ignore[method-assign]
@@ -5322,9 +5166,6 @@ class TestBlastRadiusModuleCacheSeam:
         # earlier dispatch-scoring read.
         scheduler._write_module_cache(
             '936', ['crates/reify-compiler/src/lib.rs'], source_files=None
-        )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
         )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
@@ -10481,6 +10322,65 @@ class TestGetTasksStatusesParam:
         )
 
 
+class TestGetTasksIdsAndFields:
+    """get_tasks(ids=..., fields=...) forwards each as a list; None omits the key."""
+
+    @staticmethod
+    def _envelope(tasks: list) -> dict:
+        import json as _json
+        return {
+            'result': {
+                'content': [
+                    {'type': 'text', 'text': _json.dumps({'tasks': tasks})}
+                ]
+            }
+        }
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        config = OrchestratorConfig(max_per_module=1)
+        scheduler = Scheduler(config)
+        scheduler.finish_startup()
+        return scheduler
+
+    @staticmethod
+    def _sent_arguments(dispatch: AsyncMock) -> dict:
+        return dispatch.call_args[0][1]
+
+    @pytest.mark.asyncio
+    async def test_ids_and_fields_are_forwarded_as_lists_in_order(self, scheduler: Scheduler):
+        dispatch = AsyncMock(return_value=self._envelope([]))
+        scheduler.dispatch_tool = dispatch
+        await scheduler.get_tasks(ids=iter(['3', '5']), fields=('id', 'status'))
+        arguments = self._sent_arguments(dispatch)
+        assert arguments['ids'] == ['3', '5']
+        assert arguments['fields'] == ['id', 'status']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kwargs', [{}, {'ids': None, 'fields': None}])
+    async def test_absent_or_none_omits_both_keys(self, scheduler: Scheduler, kwargs: dict):
+        dispatch = AsyncMock(return_value=self._envelope([]))
+        scheduler.dispatch_tool = dispatch
+        await scheduler.get_tasks(**kwargs)
+        arguments = self._sent_arguments(dispatch)
+        assert 'ids' not in arguments
+        assert 'fields' not in arguments
+
+    @pytest.mark.asyncio
+    async def test_all_three_filters_compose_with_distinguish_failure(self, scheduler: Scheduler):
+        dispatch = AsyncMock(return_value=self._envelope([{'id': 3, 'status': 'done'}]))
+        scheduler.dispatch_tool = dispatch
+        tasks = await scheduler.get_tasks(
+            statuses=['done'], ids=['3'], fields=['metadata.prd_path'], distinguish_failure=True,
+        )
+        arguments = self._sent_arguments(dispatch)
+        assert arguments['statuses'] == ['done']
+        assert arguments['ids'] == ['3']
+        assert arguments['fields'] == ['metadata.prd_path']
+        assert tasks is not None
+        assert [task['id'] for task in tasks] == [3]
+
+
 # ---------------------------------------------------------------------------
 # task 2704 step-1 RED: get_tasks(distinguish_failure=True) must return None
 # on a read FAILURE, distinct from a genuine empty result (survey finding C3).
@@ -12761,3 +12661,183 @@ class TestExternalDepEscalationSurvivesTransientAbsence:
         assert call.args[0] == '10'
         assert 'EXTERNAL_DEP_RESOLVER_DEGRADED' in call.kwargs['summary']
         assert call.kwargs['category'] == 'infra_issue'
+
+
+@pytest.mark.medium
+@pytest.mark.real_mcp_session
+class TestSetTaskStatusDeferral:
+    """A deferral refusal maps to DeferralRejection; the sweep's arguments reach the wire; success returns the payload.
+
+    A real Scheduler talks to a scripted StubMcpServer, so every call crosses
+    the real MCP client stack.
+    """
+
+    _TRANSIENT = {'error': 'TimeoutError()', 'error_type': 'TimeoutError'}
+
+    @staticmethod
+    def _refusal(code: DeferralRefusalCode, **fields: object) -> dict:
+        return {'success': False, 'error': code.value, 'task_id': '42', **fields}
+
+    @staticmethod
+    def _scheduler(tmp_path, server: StubMcpServer, **kwargs) -> Scheduler:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.fused_memory.url = server.url
+        scheduler = Scheduler(config, **kwargs)
+        scheduler.finish_startup()
+        return scheduler
+
+    _REFUSALS = {
+        DeferralRefusalCode.REQUIRED: {'from_status': 'pending', 'accepted_kinds': ['carried_by']},
+        DeferralRefusalCode.INVALID: {
+            'reason_code': DeferralInvalidReason.HOLDER_NOT_LIVE.value,
+            'field': 'holder_pid',
+            'value': 4242,
+        },
+        DeferralRefusalCode.CHANGED: {
+            'current_status': 'deferred',
+            'current_stamped_at': '2026-11-02T00:00:00+00:00',
+            'expected_stamped_at': '2026-11-01T00:00:00+00:00',
+        },
+        DeferralRefusalCode.WRITE_AUTHORITY: {},
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('code', list(DeferralRefusalCode), ids=lambda c: c.value)
+    async def test_a_deferral_refusal_raises_deferral_rejection_without_retry(self, tmp_path, code):
+        payload = self._refusal(code, **self._REFUSALS[code])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+            calls = server.tool_call_arguments('set_task_status')
+
+        rejection = raised.value
+        assert isinstance(rejection, SetTaskStatusRejected)
+        assert rejection.refusal is code
+        assert rejection.error_code == code.value
+        expected_reason = (
+            DeferralInvalidReason.HOLDER_NOT_LIVE if code is DeferralRefusalCode.INVALID else None
+        )
+        assert rejection.reason_code is expected_reason
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_the_changed_refusal_carries_the_current_status(self, tmp_path):
+        payload = self._refusal(DeferralRefusalCode.CHANGED, **self._REFUSALS[DeferralRefusalCode.CHANGED])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert raised.value.old_status == 'deferred'
+        assert raised.value.target_status == 'pending'
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_reason_code_maps_to_none_and_raw_keeps_it(self, tmp_path):
+        payload = self._refusal(
+            DeferralRefusalCode.INVALID, reason_code='a_reason_from_the_future', field='kind', value='x',
+        )
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: payload) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                with pytest.raises(DeferralRejection) as raised:
+                    await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert raised.value.refusal is DeferralRefusalCode.INVALID
+        assert raised.value.reason_code is None
+        assert 'a_reason_from_the_future' in raised.value.raw
+
+    _SWEEP_ARGUMENTS = {
+        'agent_id': 'orchestrator-deferral-sweep',
+        'client_op_id': 'deferral-flip:p:42:t',
+        'expected_stamped_at': '2026-11-01T00:00:00+00:00',
+    }
+
+    @pytest.mark.asyncio
+    async def test_the_sweeps_arguments_reach_the_wire(self, tmp_path):
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
+            finally:
+                await scheduler.aclose()
+            [sent] = server.tool_call_arguments('set_task_status')
+
+        assert {key: sent.get(key) for key in self._SWEEP_ARGUMENTS} == self._SWEEP_ARGUMENTS
+
+    @pytest.mark.asyncio
+    async def test_a_transient_retry_resends_the_same_key_and_identity(self, tmp_path, monkeypatch):
+        monkeypatch.setattr('orchestrator.scheduler.fm_retry_backoffs', lambda *a, **kw: [0.0, 0.0])
+        replies = iter([self._TRANSIENT, {'success': True}])
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: next(replies)) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status(
+                    '42', TaskStatus.PENDING,
+                    agent_id=self._SWEEP_ARGUMENTS['agent_id'],
+                    client_op_id=self._SWEEP_ARGUMENTS['client_op_id'],
+                    expected_stamped_at=self._SWEEP_ARGUMENTS['expected_stamped_at'],
+                )
+            finally:
+                await scheduler.aclose()
+            attempts = server.tool_call_arguments('set_task_status')
+
+        assert len(attempts) == 2
+        assert {(a['agent_id'], a['client_op_id']) for a in attempts} == {
+            ('orchestrator-deferral-sweep', 'deferral-flip:p:42:t'),
+        }
+
+    @pytest.mark.asyncio
+    async def test_omitted_arguments_keep_the_orchestrator_identity_and_a_minted_key(self, tmp_path):
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+            [sent] = server.tool_call_arguments('set_task_status')
+
+        assert sent['agent_id'] == ORCHESTRATOR_MCP_IDENTITY
+        assert sent['client_op_id']
+        assert 'expected_stamped_at' not in sent
+
+    @pytest.mark.asyncio
+    async def test_success_returns_the_parsed_payload(self, tmp_path):
+        cleared = {'kind': 'until_condition', 'stamped_at': '2026-11-01T00:00:00+00:00'}
+        reply = {'success': True, 'deferral_cleared': cleared}
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: reply) as server:
+            scheduler = self._scheduler(tmp_path, server)
+            try:
+                result = await scheduler.set_task_status('42', TaskStatus.PENDING)
+            finally:
+                await scheduler.aclose()
+
+        assert isinstance(result, dict)
+        assert result['deferral_cleared'] == cleared
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_blocked_write_returns_none(self, tmp_path):
+        callbacks = SchedulerCallbacks(suppress_blocked_write=lambda task_id: True)
+        with StubMcpServer(stateful=False, tools=lambda name, arguments: {'success': True}) as server:
+            scheduler = self._scheduler(tmp_path, server, callbacks=callbacks)
+            try:
+                result = await scheduler.set_task_status('42', TaskStatus.BLOCKED)
+            finally:
+                await scheduler.aclose()
+            calls = server.tool_call_arguments('set_task_status')
+
+        assert result is None
+        assert calls == ()

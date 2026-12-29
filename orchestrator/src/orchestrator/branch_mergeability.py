@@ -17,7 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from orchestrator.merge_lane.types import QueuedBranch
+from shared.branch_names import QueuedBranch
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import GitOps

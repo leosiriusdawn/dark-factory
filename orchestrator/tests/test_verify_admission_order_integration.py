@@ -19,15 +19,12 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from shared.verify_admission import acquire_task_slot
 
-from orchestrator import verify as verify_module
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import (
     VerifyInfraError,
@@ -645,35 +642,3 @@ class TestPlanEvent:
         [row] = _plan_rows(store)
         assert row['data']['priority_at_arrival'] is None
         assert [leg['tier'] for leg in row['data']['legs']] == [None]
-
-    async def test_the_main_tip_sweep_hands_its_event_store_on(self, tmp_path):
-        config = OrchestratorConfig(
-            project_root=tmp_path,
-            max_concurrent_tasks=1,
-            git=GitConfig(
-                main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
-            ),
-        )
-        git_ops = GitOps(config.git, tmp_path)
-        git_ops.get_main_sha = AsyncMock(return_value='a' * 40)
-        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
-        store = EventStore(tmp_path / 'runs.db', run_id='t')
-        seen: list[dict] = []
-
-        async def fake_run(cmd, **kwargs):
-            return (0, '', '')
-
-        async def fake_full_verification(project_root, cfg, **kwargs):
-            seen.append(kwargs)
-            return VerifyResult(
-                passed=True, test_output='', lint_output='', type_output='', summary='ok',
-            )
-
-        with (
-            patch('orchestrator.git_ops._run', side_effect=fake_run),
-            patch.object(verify_module, 'run_full_verification', side_effect=fake_full_verification),
-        ):
-            await verify_module.run_main_tip_sweep(config, git_ops, event_store=store)
-
-        assert seen
-        assert all(kwargs['event_store'] is store for kwargs in seen)

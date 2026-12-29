@@ -1,0 +1,12 @@
+{
+  "task_id": "11062",
+  "reason": "the merge lane's restart-state register and its guard (PRD iota2)",
+  "measures": [
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7378,
+      "current": 7389
+    }
+  ]
+}

@@ -37,10 +37,11 @@ from _merge_lane_fakes import (
 from _orch_helpers import git_env_with_ceiling
 from _recording_event_store import _RecordingEventStore
 from df_pytest_isolation import git_redirect_env
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import GroupMergeRequest, MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import GroupMergeRequest, MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]

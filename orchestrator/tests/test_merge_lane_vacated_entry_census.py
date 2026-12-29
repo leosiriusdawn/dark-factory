@@ -36,10 +36,11 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import wait_responsive
 from _spec_lane_scene import always_green
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
-from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease
 

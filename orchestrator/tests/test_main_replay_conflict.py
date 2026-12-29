@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _stacked_repo import (
     D_FILE,
     F_FILE,
@@ -41,7 +42,6 @@ from _stacked_repo import (
 )
 
 from orchestrator.branch_stack import BASE_EDGES_REF_NAMESPACE, STACK_BASE_REF_NAMESPACE, EdgeKind
-from orchestrator.git_ops import _run
 from orchestrator.main_replay_conflict import (
     MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
     InputsCheck,

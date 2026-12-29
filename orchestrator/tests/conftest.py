@@ -115,10 +115,12 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
     AgentCgroupsConfig,
+    ApiHealthConfig,
     BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
     GitConfig,
+    LandingTestProbeConfig,
     OrchestratorConfig,
     ProgressAgeConfig,
     ReviewConfig,
@@ -1381,6 +1383,11 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # an additional asyncio.Task to manage.
     config.stranded_reconcile_enabled = False
     config.stranded_reconcile_interval_secs = 900.0
+    # Deferral sweep (task 6526): disabled like the stranded reconcile, with the
+    # package defaults so a test that re-enables it gets real numbers.
+    config.deferral_sweep_enabled = False
+    config.deferral_sweep_interval_secs = 60.0
+    config.deferral_flip_failure_streak = 5
     # No-landings circuit-breaker (task 1918/θ-1893). Disabled by default, like
     # the other background sweep loops above, so its asyncio.Task doesn't spin
     # up under fixtures that don't expect it — and so its `while True` loop
@@ -1395,14 +1402,6 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.no_landings_breaker_interval_secs = 60.0
     config.no_landings_breaker_window_samples = 30
     config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
-    # Main-tip integrity sweep — disabled by default in tests (task 1907).
-    # Left enabled, the sweep loop starts under mocked git_ops/transport, its
-    # pass fails immediately, and (absent a real interval) the loop can spin
-    # logging exceptions — starving the xdist worker until the 60s per-test
-    # timeout os._exit()s it.  A real interval is also set so any test that
-    # explicitly re-enables the sweep gets a sane asyncio.sleep() argument.
-    config.main_tip_sweep_enabled = False
-    config.main_tip_sweep_interval_secs = 1800.0
     # Warm-lane GC cadence loop — disabled by default in tests (task 1927).
     # Defaults on (warm_lane_gc_enabled=True) in production; left enabled here,
     # the loop's asyncio.sleep() call fires under the monkeypatched sleep and
@@ -1415,9 +1414,15 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.ptodo_liveness_sweep_interval_secs = 21600.0
     # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
     config.task_meta_gc = TaskMetaGcConfig(enabled=False)
+    # Disabled like task-meta-gc, a real model so its interval is a float (task 12338).
+    config.landing_test_probe = LandingTestProbeConfig(enabled=False)
     # Always registered, so a real model gives it a float interval; disabled, so a
     # pass reads nothing off the mock harness (task 3171).
     config.progress_age = ProgressAgeConfig(enabled=False)
+    # Harness.__init__ builds its ApiHealthGate from these thresholds (task
+    # 3327), so they must be real numbers; package defaults, enabled as in
+    # production.
+    config.api_health = ApiHealthConfig()
     # Gates both the deterministic recon sweep and the scheduled-deploy
     # settler, which share this interval.
     config.deterministic_recon_sweep_enabled = False

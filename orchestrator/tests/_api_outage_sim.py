@@ -10,6 +10,13 @@ already-merged probes, the merge tail, the briefing, and fused-memory (an
 in-memory task store behind the scheduler's ``mcp_session`` seam). Each scenario
 supplies its own ``build_workflow`` factory and decides which phases run for real.
 
+Besides the harness, the dispatch driver and the canned agent results, it offers
+the lane builders scenarios share: ``open_lane`` (initialised artifacts and the
+lane ``.task/`` links), ``seed_task_branch`` (the lane as a real checkout of the
+task branch), ``open_config_dir`` (the per-task Claude config dir, which only a
+dispatch that reaches the real CLI watchdog needs) and ``brief_every_role``
+(every role's briefing answered without fused-memory).
+
 One departure from production is deliberate: a scenario opens every dispatch's
 lane under its own base, so the TASK-lifetime ``.task-meta`` root
 (``TaskArtifacts.task_root_for``) is fresh rather than shared across the task's
@@ -27,6 +34,7 @@ import json
 import os
 import random
 import re
+import subprocess
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
@@ -36,7 +44,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from _workflow_helpers import _init_repo
 from escalation.queue import EscalationQueue
+from shared.config_dir import TaskConfigDir
 from shared.task_statuses import TaskStatus
 
 from orchestrator.agents.invoke import AgentResult
@@ -57,6 +67,7 @@ __all__ = [
     'OutageTaskStore',
     'SimClock',
     'SubstrateKnobs',
+    'brief_every_role',
     'build_outage_harness',
     'cast_assignment',
     'dispatch',
@@ -65,9 +76,11 @@ __all__ = [
     'incident_529_result',
     'install_scenario',
     'one_step_plan',
+    'open_config_dir',
     'open_lane',
     'package_default_config',
     'reify_4429_wedge_result',
+    'seed_task_branch',
     'sigkill_wedge_result',
     'stub_lane_setup',
     'stub_merge_landing',
@@ -84,6 +97,14 @@ _EPOCH = datetime(2026, 7, 29, 9, 0, tzinfo=UTC)
 _RUN_ID = 'run-api-outage-sim'
 _KILL_DURATION_MS = 120_000
 _MERGE_SHA = '3320' * 10
+
+_PROMPT_BUILDERS = (
+    'build_architect_prompt',
+    'build_simple_task_prompt',
+    'build_reviewer_prompt',
+    'build_context_complete_reviewer_prompt',
+    'build_debugger_prompt',
+)
 
 
 def incident_529_result() -> AgentResult:
@@ -313,6 +334,12 @@ def build_outage_harness(
     return harness
 
 
+def brief_every_role(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every non-implementer role's briefing answers a fixed prompt."""
+    for builder in _PROMPT_BUILDERS:
+        monkeypatch.setattr(harness.briefing, builder, AsyncMock(return_value=f'{builder} prompt'))
+
+
 async def dispatch(harness: Harness, assignment: TaskAssignment) -> TaskReport:
     """One dispatch: the task goes in-progress, then the real ``_run_slot`` runs it on a fresh lease."""
     task_id = assignment.task_id
@@ -361,6 +388,30 @@ def open_lane(wf: TaskWorkflow, lane: Path, cli: CliScript) -> TaskArtifacts:
     wf.artifacts = artifacts
     cli.register_worktree(lane, wf.task_id, artifacts)
     return artifacts
+
+
+def seed_task_branch(lane: Path, branch_name: str, *, implemented: bool) -> None:
+    """*lane* as a real checkout of *branch_name* forked from ``main``; an *implemented*
+    branch is one commit ahead."""
+    lane.parent.mkdir(parents=True)
+    _init_repo(lane)
+    _git(lane, 'checkout', '-q', '-b', branch_name)
+    if not implemented:
+        return
+    lib = lane / 'lib.py'
+    lib.write_text(lib.read_text() + '\n\ndef farewell(name: str) -> str:\n    return f"Bye, {name}"\n')
+    _git(lane, 'commit', '-q', '-am', 'Add farewell')
+
+
+def _git(checkout: Path, *args: str) -> None:
+    subprocess.run(['git', *args], cwd=checkout, check=True, capture_output=True)
+
+
+def open_config_dir(wf: TaskWorkflow, lane: Path) -> TaskConfigDir:
+    """The per-task Claude config dir worktree setup leaves under *lane*'s ``.task/``."""
+    config_dir = TaskConfigDir(wf.task_id, base_dir=lane / '.task')
+    wf._config_dir = config_dir
+    return config_dir
 
 
 def stub_lane_setup(

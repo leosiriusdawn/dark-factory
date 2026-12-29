@@ -76,7 +76,7 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
 
 def _wiping_replan(wf: TaskWorkflow) -> AsyncMock:
     """A replan whose create_plan() rewrote plan.json from scratch."""
-    async def _side_effect(_reviews) -> None:
+    async def _side_effect(_reviews, **_kwargs) -> None:
         assert wf.artifacts is not None
         wf.artifacts.write_plan(_plan(wf.task_id))
 
@@ -121,6 +121,7 @@ def _recovering_workflow(
     assignment.task = {'id': '4031', 'title': 'T', 'description': 'd, amended', 'metadata': {}}
     assignment.modules = ['lib']
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     config.git.branch_prefix = 'task/'
     config.fused_memory.project_id = 'dark_factory'
     config.fused_memory.url = 'http://localhost:8002'

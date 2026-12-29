@@ -33,7 +33,7 @@ from typing import Any, Generic, TypeVar, get_origin, get_type_hints
 
 import pytest
 import shared.runs_read
-from shared.chain_telemetry import ChainTelemetry
+from shared.chain_telemetry import ChainShare, ChainTelemetry
 from shared.cost_store import CostStore
 from shared.merge_outcomes import OutcomeKind
 from shared.pin_vocab import OverrideSource, PinActor, PinTransitionKind
@@ -119,6 +119,15 @@ from shared.runs_read.quality import (
 )
 from shared.runs_read.query import Read, RunsQuery, parse_producer_timestamp, read_runs_db
 from shared.runs_read.scheduler import SchedulerStateRow, scheduler_state_rows
+from shared.runs_read.session_triggers import (
+    TriggeredSession,
+    TriggerSpend,
+    sessions_caused_by_escalation,
+    sessions_caused_by_event,
+    sessions_caused_by_merge_request,
+    sessions_caused_by_review_cycle,
+    task_spend_by_trigger,
+)
 from shared.runs_read.task_results import (
     TaskResultRow,
     done_results_by_day,
@@ -127,6 +136,7 @@ from shared.runs_read.task_results import (
     task_results_in_window,
 )
 from shared.scheduler_overrides import OverrideStore
+from shared.session_trigger import SessionCause, SpawnSite, TriggerKind
 
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import (
@@ -136,7 +146,11 @@ from orchestrator.flake_ledger import (
     ensure_schema,
     record_flake_occurrence,
 )
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, plan_members
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite, VoidPoint
+from orchestrator.merge_lane.observation import ChainBuild, skipped_facts, write_merge_observation
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancel,
     VerifyCancelCause,
@@ -178,6 +192,10 @@ _RETURNED_MODEL_ID = "claude-opus-returned"
 _RELOAD_CHANGE = {"effort.reviewer": {"old": "high", "new": "xhigh"}}
 _MERGE_DURATION_MS = 4321
 _TASK_COMPLETED_AT = datetime(2026, 6, 1, 12, tzinfo=UTC)
+_ESCALATION_ID = "esc-4242-1"
+_TRIGGER = SessionCause(TriggerKind.ESCALATION, escalation_ids=(_ESCALATION_ID,)).at(
+    SpawnSite.IMPLEMENTER_ESCALATION_RESUME,
+)
 """The contract task's completion time: fixed, so its day does not depend on the clock."""
 
 
@@ -255,6 +273,7 @@ def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
 def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
     assert telemetry.deep_verifies == 1
     assert telemetry.items_landed_via_chain == 1
+    assert telemetry.chain_share == ChainShare(eligible_dispatches=1, build_fallbacks=1)
 
 
 def _check_merge_verify_activity(activity: MergeVerifyActivity) -> None:
@@ -369,6 +388,22 @@ def _check_returned_invocations(rows: list[ReturnedInvocation]) -> None:
     (row,) = rows
     assert (row.task_id, row.role) == (_TASK, "implementer")
     assert row.started_at.tzinfo is not None
+
+
+def _check_triggered_session(sessions: tuple[TriggeredSession, ...]) -> None:
+    (session,) = sessions
+    assert (session.task_id, session.role, session.trigger) == (_TASK, "implementer", _TRIGGER)
+    assert session.timestamp.tzinfo is not None
+
+
+def _check_no_triggered_session(sessions: tuple[TriggeredSession, ...]) -> None:
+    assert sessions == ()
+
+
+def _check_task_spend_by_trigger(spend: TriggerSpend) -> None:
+    assert spend.task_id == _TASK
+    assert set(spend.by_kind) == {TriggerKind.ESCALATION}
+    assert (spend.by_kind[TriggerKind.ESCALATION].sessions, spend.not_recorded.sessions) == (1, 0)
 
 
 def _check_epoch(at: datetime | None) -> None:
@@ -630,6 +665,24 @@ _ROWS: dict[str, _Row[Any]] = {
     "shared.runs_read.flake.flake_ledger_span": _Row(
         build=flake_ledger_span, check_real=_check_flake_ledger_span,
     ),
+    "shared.runs_read.session_triggers.sessions_caused_by_escalation": _Row(
+        build=lambda: sessions_caused_by_escalation(_ESCALATION_ID),
+        check_real=_check_triggered_session,
+    ),
+    "shared.runs_read.session_triggers.sessions_caused_by_event": _Row(
+        build=lambda: sessions_caused_by_event(1), check_real=_check_no_triggered_session,
+    ),
+    "shared.runs_read.session_triggers.sessions_caused_by_merge_request": _Row(
+        build=lambda: sessions_caused_by_merge_request("req-4242"),
+        check_real=_check_no_triggered_session,
+    ),
+    "shared.runs_read.session_triggers.sessions_caused_by_review_cycle": _Row(
+        build=lambda: sessions_caused_by_review_cycle(_TASK, 1),
+        check_real=_check_no_triggered_session,
+    ),
+    "shared.runs_read.session_triggers.task_spend_by_trigger": _Row(
+        build=lambda: task_spend_by_trigger(_TASK), check_real=_check_task_spend_by_trigger,
+    ),
 }
 
 
@@ -719,6 +772,15 @@ def _write_through_the_real_producers(db: Path) -> Path:
             ).event_fields(),
         },
     ) is not None
+    assert write_merge_observation(
+        events, task_id=_TASK, request_id="r1", merge_commit=_DONE_SHA, tree=None,
+        facts=skipped_facts(host="local"),
+        rule_plan=plan_members(
+            Candidate("r1", Kind.NEW), [Candidate("r2", Kind.NEW)],
+            start_rates(MergeEvidenceConfig()), caps=Caps(max_fresh=12, max_total=24), scanning=False,
+        ),
+        chain_build=ChainBuild(reserved=2, built=1, truncated_reason=None),
+    ) is not None
     assert events.emit(
         EventType.merge_verify_cancelled, task_id=_TASK,
         data=merge_verify_cancelled_data(
@@ -739,7 +801,8 @@ def _write_through_the_real_producers(db: Path) -> Path:
         data={"cycle": 1, "has_blocking_issues": False},
     ) is not None
     assert events.emit(
-        EventType.invocation_end, task_id=_TASK, role="implementer", data={"turns": 7},
+        EventType.invocation_end, task_id=_TASK, role="implementer",
+        data={"turns": 7, "trigger": _TRIGGER.to_event_data()},
     ) is not None
     assert events.emit(
         EventType.routing_decision, task_id=_TASK, role="implementer",

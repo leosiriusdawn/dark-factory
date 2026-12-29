@@ -65,9 +65,14 @@ the key.
 The ungated path is a human commit made directly to main. `hooks/project-checks`
 runs no pytest for any kind of file. A pytest gate for yaml alone would cover
 the least common kind of commit, leave `.py` commits open, and put a
-multi-minute suite in every human commit. `run_main_tip_sweep` is on by
-default and runs every 30 minutes, which bounds how long a red tip goes
-unnoticed.
+multi-minute suite in every human commit. When this was decided,
+`run_main_tip_sweep` was on by default and ran every 30 minutes, which bounded
+how long a red tip went unnoticed. The sweep has since been retired (Leo,
+2026-11-29, esc-10458-1; code removed by task 12492). Direct commits are now
+covered by the pre-commit module checks (task 8531) and by routing docs
+through the docs merge lane (task 10996), and a red tip is caught reactively:
+the next merge verify that fails on it spawns the main-health probe
+(`orchestrator/src/orchestrator/merge_lane/main_health_probe.py`).
 
 ### The standing remedy: knob-agnostic tests
 
@@ -95,4 +100,6 @@ the example, from `c54d7cf81c`. When a retune breaks a test:
   itself.
 
 Neither guard catches a stale fixture literal in some other test. That case
-is caught later: by the merge gate, or by the main-tip sweep.
+is caught later: by the merge gate, or by the main-health probe that a failing
+merge verify spawns (the main-tip sweep, which also caught it, was retired by
+Leo on 2026-11-29 and its code removed by task 12492).

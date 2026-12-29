@@ -280,9 +280,8 @@ async def test_init_transcript_repo_smoke(tmp_path) -> None:
     merge of them. The seed contents are what the transcript suites' worktrees
     are branched from, so they are pinned here.
     """
+    from _git import run as _run
     from _workflow_helpers import _init_transcript_repo
-
-    from orchestrator.git_ops import _run
 
     _init_transcript_repo(tmp_path)
 

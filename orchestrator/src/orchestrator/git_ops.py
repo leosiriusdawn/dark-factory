@@ -121,6 +121,12 @@ from orchestrator.config import (
     TranscriptArchiveConfig,
     WarmLaneWrapperScript,
 )
+from orchestrator.git_run import (
+    GitQueryError,
+    WorktreeMissing,
+    none_if_query_failed,
+    run_in_worktree_triple,
+)
 from orchestrator.index_lock_liveness import (
     GitProcessScan,
     IndexLockHolderScanner,
@@ -987,11 +993,15 @@ class WorktreeKind(Enum):
     """
 
     MAIN_PROBE = '_mainprobe-'
-    MAIN_SWEEP = '_mainsweep-'
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
     CULPRIT_SCAN = '_culpritscan-'
     SUBSET_REPLAY = '_subsetreplay-'
+
+
+#: The retired main-tip sweep's band (task 12492): nothing mints it, but leaked
+#: trees stay protected until task 5584 reclaims them.
+RETIRED_MAIN_SWEEP_PREFIX = '_mainsweep-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -999,7 +1009,6 @@ class WorktreeKind(Enum):
 #: that module must not import this one.
 _WARM_SEED_SITES: Mapping[WorktreeKind, ColdFallbackSite] = {
     WorktreeKind.MAIN_PROBE: ColdFallbackSite.MAIN_PROBE_SEED,
-    WorktreeKind.MAIN_SWEEP: ColdFallbackSite.MAIN_SWEEP_SEED,
 }
 
 
@@ -1064,7 +1073,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     # keyed by WorktreeKind.*.value so this registry cannot drift from the
     # CM's own naming (task θ).
     WorktreeKind.MAIN_PROBE.value: 'verify-main-probe',
-    WorktreeKind.MAIN_SWEEP.value: 'verify-main-sweep',
+    RETIRED_MAIN_SWEEP_PREFIX: 'verify-main-sweep',
     WorktreeKind.DRIFT_CHECK.value: 'merge-drift-check',
     ScreenLane.MERGER.value: 'merge-screen-lane',
     ScreenLane.CHAIN.value: 'merge-screen-lane',
@@ -1916,10 +1925,6 @@ class ConflictProbe(NamedTuple):
     conflicted_paths: list[str]
 
 
-class GitQueryFailed(RuntimeError):
-    """A read-only git lookup could not answer, as distinct from answering "none"."""
-
-
 class CitationPatternInvalid(ValueError):
     """A citation lookup's pattern does not render for its task id, or is not a valid Python ``re``: a caller's error, not git's."""
 
@@ -1928,30 +1933,6 @@ class CitationPatternInvalid(ValueError):
             f'citation pattern does not render for the task id or is not a valid Python re; raising: {pattern!r}'
         )
         self.pattern = pattern
-
-
-async def _none_if_query_failed(lookup: Awaitable[str | None]) -> str | None:
-    """Await a checked lookup and read :class:`GitQueryFailed` as no answer (the fail-safe twins)."""
-    try:
-        return await lookup
-    except GitQueryFailed:
-        return None
-
-
-class WorktreeMissing(FileNotFoundError):
-    """Raised when a subprocess cannot start because its ``cwd`` does not exist.
-
-    The orchestrator races against humans who may delete a task's worktree
-    out-of-band.  When that happens, ``asyncio.create_subprocess_exec`` raises
-    a generic ``FileNotFoundError`` whose ``.filename`` is the missing
-    directory.  We re-raise as this typed exception so callers can distinguish
-    a missing worktree (recoverable: task may already be done) from a missing
-    binary (real bug).
-    """
-
-    def __init__(self, path: Path | str):
-        self.path = Path(path)
-        super().__init__(f'Worktree missing: {self.path}')
 
 
 class InteractiveWorktreeLimitError(Exception):
@@ -2993,59 +2974,21 @@ def _utc_stamp() -> str:
 async def _run(
     cmd: list[str], cwd: Path | None = None, *, input_text: str | None = None,
 ) -> tuple[int, str, str]:
-    """Run an arbitrary subprocess command and return (returncode, stdout, stderr).
+    """:func:`orchestrator.git_run.run_in_worktree_triple` with ``git_ops.run_git`` as the runner.
 
-    Used throughout for git invocations and for any other subprocess call
-    (e.g. project setup scripts).  Raises :class:`WorktreeMissing` if ``cwd``
-    is provided but does not exist, so the caller can distinguish a deleted
-    worktree (recoverable race) from other ``FileNotFoundError``\\ s (e.g.
-    missing binary on ``PATH``).
-
-    A thin adapter over :func:`shared.git_async.run_git` (task 3778), which
-    owns the spawn mechanism and its rationale: the ``LC_ALL=C`` locale pin
-    :func:`_git_clean_failure_is_benign` depends on, stdin feeding, and the
-    process-group kill+reap on cancellation (tasks 2608/4155).  What stays
-    here is orchestrator-specific: the :class:`WorktreeMissing` taxonomy and
-    the 3-tuple return.  ``run_git`` is imported by bare name so
-    ``git_ops.run_git`` is the single patchable spawn seam.
-
-    ``input_text``, when given, is piped to the child's stdin, e.g. a diff
-    into ``git patch-id`` (see :meth:`GitOps.find_equivalent_commit`).
-
-    No ``timeout`` is passed: callers that want one wrap this call in their
-    own ``asyncio.wait_for``, whose cancellation the kill+reap covers.
-
-    Deliberately UNBOUNDED (``bounded=False``): this runs operator scripts
-    and oracle commands as well as git, and a caller-side ``wait_for`` would
-    otherwise count queue time as a verdict.  The shared module's "WHO SHOULD
-    OPT OUT OF THE BOUND" section is the full argument;
-    ``test_a_long_running_script_cannot_delay_a_concurrent_git_call`` pins it.
+    ``run_git`` is resolved from this module's globals at call time, so
+    ``patch('orchestrator.git_ops.run_git')`` intercepts every GitOps spawn.
     """
-    # Pre-flight: a missing cwd surfaces as a generic FileNotFoundError from
-    # posix_spawn whose .filename is not reliably set.  Check explicitly so we
-    # can raise a typed exception consumers can pattern-match on.
-    if cwd is not None and not Path(cwd).is_dir():
-        raise WorktreeMissing(cwd)
-    try:
-        result = await run_git(cmd, cwd, input_text=input_text, bounded=False)
-    except FileNotFoundError as e:
-        # Race: cwd existed at the pre-flight check but vanished before spawn.
-        # Re-classify as WorktreeMissing if cwd is now gone; otherwise the
-        # error is about the binary itself.  This is precisely why the shared
-        # helper must NOT swallow FileNotFoundError.
-        if cwd is not None and not Path(cwd).is_dir():
-            raise WorktreeMissing(cwd) from e
-        raise
-    return result.returncode, result.stdout, result.stderr
+    return await run_in_worktree_triple(cmd, cwd, input_text=input_text, runner=run_git)
 
 
 async def _git_query(
     cmd: list[str], cwd: Path, *, input_text: str | None = None,
 ) -> str:
-    """*cmd*'s stdout; raises :class:`GitQueryFailed` when it exits non-zero."""
+    """*cmd*'s stdout; raises :class:`GitQueryError` when it exits non-zero."""
     rc, out, err = await _run(cmd, cwd=cwd, input_text=input_text)
     if rc != 0:
-        raise GitQueryFailed(f"{' '.join(cmd)} exited {rc}: {err.strip()[:200]}")
+        raise GitQueryError(f"{' '.join(cmd)} exited {rc}: {err.strip()[:200]}")
     return out
 
 
@@ -3648,10 +3591,8 @@ class GitOps:
         """Mint a throwaway detached worktree pinned at *sha*, with
         GUARANTEED scoped cleanup on exit (task θ, verify-plan PRD).
 
-        Single extraction point for the main-tip probes' (
-        ``verify_failure_is_preexisting_on_main``, ``run_main_tip_sweep`` —
-        both in verify.py) previously copy-pasted worktree lifecycle: mint
-        ``worktree_base/<kind.value><hex>`` (*kind*'s value IS both the
+        Single extraction point for the ephemeral-verify worktree lifecycle:
+        mint ``worktree_base/<kind.value><hex>`` (*kind*'s value IS both the
         directory-name prefix and its :data:`PROTECTED_PREFIXES` registry
         key — see :class:`WorktreeKind`), retry ``git worktree add
         --detach`` up to :data:`_WORKTREE_ADD_MAX_ATTEMPTS` times with
@@ -3700,14 +3641,12 @@ class GitOps:
                 broad ``except Exception`` so this holds even if an
                 unexpected exception escapes those helpers. A
                 non-resolvable base (ABSENT/INDETERMINATE) skips the seed
-                subprocess. Every cold fallback is logged with its reason,
-                at INFO for a ``MAIN_SWEEP`` (its warm/cold mode is a
-                verdict input) and DEBUG for a hot-path ``MAIN_PROBE``.
-                While :meth:`pool_in_use`, a cold fallback is also reported
-                (``cold_fallback.py``); with no pool in use the cold build is
-                deliberate.  Only ``MAIN_PROBE`` and ``MAIN_SWEEP`` may pass
-                True: any other kind raises ``ValueError`` before anything
-                is minted.  Default ``False``: cold.
+                subprocess. Every cold fallback is logged at DEBUG with its
+                reason. While :meth:`pool_in_use`, a cold fallback is also
+                reported (``cold_fallback.py``); with no pool in use the cold
+                build is deliberate.  Only ``MAIN_PROBE`` may pass True: any
+                other kind raises ``ValueError`` before anything is minted.
+                Default ``False``: cold.
 
         Yields:
             The minted worktree path, already checked out at *sha*.
@@ -3860,14 +3799,13 @@ class GitOps:
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
 
-        At INFO for a ``MAIN_SWEEP``, whose warm/cold mode is a verdict input,
-        and DEBUG for the hot-path ``MAIN_PROBE``.  While :meth:`pool_in_use`,
-        the fallback is also reported; with no pool in use it is deliberate.
+        At DEBUG: its one caller, the main probe, is on a hot path.  While
+        :meth:`pool_in_use`, the fallback is also reported; with no pool in
+        use it is deliberate.
         """
         shortfall = await self._attempt_warm_seed(path)
         if shortfall is not None:
-            logger.log(
-                {WorktreeKind.MAIN_SWEEP: logging.INFO}.get(kind, logging.DEBUG),
+            logger.debug(
                 'ephemeral_worktree(%s): %s for %s — proceeding COLD (fail-soft)',
                 kind.name, shortfall.detail, path,
             )
@@ -10621,7 +10559,7 @@ class GitOps:
         Returns an empty dict when the diff is empty (no changes vs main).
 
         Raises:
-            GitQueryFailed: the diff could not be computed (for example a
+            GitQueryError: the diff could not be computed (for example a
                 missing ref), naming the command (and so the ref), the exit code and
                 stderr.
         """
@@ -10850,10 +10788,10 @@ class GitOps:
         body-quoting commit hide the real marker — the same accepted tradeoff
         as :meth:`find_task_citation_commit`.
         """
-        return await _none_if_query_failed(self.find_merge_marker_checked(branch))
+        return await none_if_query_failed(self.find_merge_marker_checked(branch))
 
     async def find_merge_marker_checked(self, branch: str) -> str | None:
-        """:meth:`_scan_merge_marker`, but a git failure raises :class:`GitQueryFailed`.
+        """:meth:`_scan_merge_marker`, but a git failure raises :class:`GitQueryError`.
 
         For a caller that must tell "main has no marker for *branch*" from
         "main's history could not be read", e.g. one that writes on a miss.
@@ -10868,7 +10806,7 @@ class GitOps:
             cwd=self.project_root,
         )
         if rc != 0:
-            raise GitQueryFailed(f'merge-marker scan for {branch} failed (rc={rc}): {err.strip()}')
+            raise GitQueryError(f'merge-marker scan for {branch} failed (rc={rc}): {err.strip()}')
         return _merge_markers_by_branch(out, self.config.main_branch).get(branch)
 
     async def _build_merge_marker_index(self) -> dict[str, str] | None:
@@ -10987,7 +10925,7 @@ class GitOps:
             pattern does not render to a valid Python ``re``.
         """
         try:
-            return await _none_if_query_failed(
+            return await none_if_query_failed(
                 self.find_task_citation_commit_checked(tid, pattern_template=pattern_template),
             )
         except CitationPatternInvalid as exc:
@@ -11002,9 +10940,9 @@ class GitOps:
     async def find_task_citation_commit_checked(
         self, tid: str, *, pattern_template: str | None = None,
     ) -> str | None:
-        """:meth:`find_task_citation_commit`, but a failed lookup raises :class:`GitQueryFailed`.
+        """:meth:`find_task_citation_commit`, but a failed lookup raises :class:`GitQueryError`.
 
-        Raises :class:`GitQueryFailed` on a git failure and
+        Raises :class:`GitQueryError` on a git failure and
         :class:`CitationPatternInvalid` on an override that is not a valid
         Python ``re`` or a *tid* no branch can name (empty, or holding
         whitespace); a disabled pattern (``''``) still answers None. For a caller
@@ -11029,7 +10967,7 @@ class GitOps:
             cwd=self.project_root,
         )
         if rc != 0:
-            raise GitQueryFailed(f'citation walk for {tid} failed (rc={rc}): {err.strip()}')
+            raise GitQueryError(f'citation walk for {tid} failed (rc={rc}): {err.strip()}')
         records = (record.partition('\x1f') for record in filter(None, out.split('\0')))
         cited = filter(lambda record: compiled.search(record[2]), records)
         return next((sha.strip() for sha, _, _ in cited), None)
@@ -13327,7 +13265,7 @@ class GitOps:
         paths. An EMPTY *paths* means no tier-1 candidates, never an
         unrestricted scan. Tier 2 always scans the whole range.
 
-        Raises GitQueryFailed when a git query fails; each caller owns its
+        Raises GitQueryError when a git query fails; each caller owns its
         fail-safe posture.
         """
         # Tier 1: patch-id equivalence. Compute the target's patch-id from its
@@ -13412,7 +13350,7 @@ class GitOps:
         """{token: full commit sha} for each of *tokens* that names a commit
         (``<token>^{commit}`` resolves). A token that is missing, ambiguous or
         a non-commit object is omitted. One ``git cat-file --batch-check`` at
-        project_root whatever the token count. Raises GitQueryFailed when git
+        project_root whatever the token count. Raises GitQueryError when git
         could not answer."""
         out = await _git_query(
             ['git', 'cat-file', '--batch-check=%(objectname)'],
@@ -13421,7 +13359,7 @@ class GitOps:
         )
         lines = out.splitlines()
         if len(lines) != len(tokens):
-            raise GitQueryFailed(
+            raise GitQueryError(
                 f'git cat-file --batch-check answered {len(lines)} lines '
                 f'for {len(tokens)} tokens',
             )
@@ -13430,7 +13368,7 @@ class GitOps:
             if _FULL_OID.fullmatch(line):
                 named[token] = line
             elif line not in (f'{token}^{{commit}} missing', f'{token}^{{commit}} ambiguous'):
-                raise GitQueryFailed(
+                raise GitQueryError(
                     f'git cat-file --batch-check answered {line!r} for {token!r}',
                 )
         return named
@@ -13453,7 +13391,7 @@ class GitOps:
 
         Read-only: runs git queries at ``project_root`` and never rewrites a
         ref, a record or anything else. None means only one of the three
-        facts above: when git could not answer, this raises GitQueryFailed
+        facts above: when git could not answer, this raises GitQueryError
         (or WorktreeMissing for a vanished root), so a fault is never
         reported as one of those facts.
         """
@@ -13463,12 +13401,12 @@ class GitOps:
             return None
         on_main = await self.is_ancestor_checked(cited, main)
         if on_main is None:
-            raise GitQueryFailed(f'git could not tell whether {cited} is an ancestor of {main}')
+            raise GitQueryError(f'git could not tell whether {cited} is an ancestor of {main}')
         if on_main:
             return None
         base = await self.merge_base_with_main(cited)
         if base is None:
-            raise GitQueryFailed(f'git found no fork point of {cited} from {main}')
+            raise GitQueryError(f'git found no fork point of {cited} from {main}')
         paths = await self._commit_paths(cited)
         match = await self._find_replay(
             self.project_root, cited, f'{base}..{main}', paths=paths,
@@ -13522,11 +13460,11 @@ class GitOps:
         """
         try:
             return await self._commit_paths(sha)
-        except GitQueryFailed:
+        except GitQueryError:
             return []
 
     async def _commit_paths(self, sha: str) -> list[str]:
-        """The files *sha* itself changed; raises GitQueryFailed on a git error."""
+        """The files *sha* itself changed; raises GitQueryError on a git error."""
         output = await _git_query(
             ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha],
             cwd=self.project_root,

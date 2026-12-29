@@ -17,6 +17,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
+from _provider_health_node import read_provider_health_in_node
+from _task_rows import complete_task_row
 from _task_units import measured_unit
 from shared.testing_fake_clock import FakeClock
 
@@ -300,8 +302,8 @@ def test_tasks_endpoint_carries_a_validated_census_per_root(client):
     entry = body['TASKS_SNAPSHOT']['dark-factory']
     assert set(entry) == {
         'census', 'rows', 'in_progress_live', 'in_progress_stranded',
-        'skew_seconds',
-    }
+        'skew_seconds', 'row_defaults',
+    }, 'an entry whose rows Datum holds a list carries its row_defaults beside the five keys'
     census = entry['census']
     assert census['state'] == 'fresh'
     assert census['value']['counts']['done'] == 7
@@ -583,16 +585,8 @@ _RAW_ONLY_KEYS = frozenset({
 """The raw ``_shape_task`` fields the shaper narrows away, ``metadata`` the heaviest."""
 
 
-def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
-    """``TASKS_SNAPSHOT[p].rows`` carries the shaped task rows, not raw MCP rows.
-
-    ``Datum.to_wire()`` renders ``value`` verbatim. So the unit's RAW rows used
-    to ship beside the shaped ones: every active row twice per render, the
-    second copy with the whole ``metadata`` blob, on the endpoint this leaf
-    exists to shrink. That also broke the PRD's declared
-    ``Datum[list[TaskRow]]``. The snapshot is now the rows' only exposure, so
-    each one must carry exactly the shaped fields.
-    """
+def _shaped_rows_render(client) -> tuple[dict, int]:
+    """The /tasks entry of the app's own root over four canned rows, one deferred, and how many rows there are."""
     from datetime import UTC
 
     from _canned_mcp import CannedMCP, _raw_row
@@ -616,17 +610,82 @@ def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows(client):
     resp = _render_through_the_real_collector(client, canned)
 
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    wire_rows = body['TASKS_SNAPSHOT'][label]['rows']['value']
-    assert len(wire_rows) == len(pairs)
-    for row in wire_rows:
-        keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
-        assert set(row) == keys, sorted(set(row) ^ keys)
-        assert not set(row) & _RAW_ONLY_KEYS
-    wire_deps = [dep for row in wire_rows for dep in row['deps']]
+    return resp.json()['TASKS_SNAPSHOT'][label], len(pairs)
+
+
+def _assert_deps_are_id_and_done(rows: list[dict]) -> None:
+    wire_deps = [dep for row in rows for dep in row['deps']]
     assert wire_deps, 'no canned row carried a dependency, so the dep shape went unchecked'
     for dep in wire_deps:
         assert set(dep) == {'id', 'done'}, dep
+
+
+def test_the_snapshot_rows_on_the_wire_are_the_shaped_task_rows_compacted(client):
+    """``TASKS_SNAPSHOT[p].rows`` carries the shaped task rows, not raw MCP rows, each without its default-valued keys.
+
+    ``Datum.to_wire()`` renders ``value`` verbatim. So the unit's RAW rows used
+    to ship beside the shaped ones: every active row twice per render, the
+    second copy with the whole ``metadata`` blob, on the endpoint this leaf
+    exists to shrink. That also broke the PRD's declared
+    ``Datum[list[TaskRow]]``. The snapshot is now the rows' only exposure.
+    Each row leaves out ``project`` and every key equal to its entry's
+    ``row_defaults`` (``dashboard/src/dashboard/data/tasks_wire.py::snapshot_entry``),
+    so a row's own keys and those defaults together are exactly the shaped
+    fields.
+    """
+    entry, count = _shaped_rows_render(client)
+
+    defaults = entry['row_defaults']
+    wire_rows = entry['rows']['value']
+    assert len(wire_rows) == count
+    assert defaults['project'] == client.app.state.config.project_root.name
+    for row in wire_rows:
+        assert 'project' not in row, row
+        assert not set(row) & _RAW_ONLY_KEYS
+        at_default = sorted(k for k, v in row.items() if k in defaults and v == defaults[k])
+        assert at_default == [], f'row {row["id"]} serves {at_default} at their default'
+        keys = _DEFERRED_TASK_ROW_KEYS if 'deferral' in row else _TASK_ROW_KEYS
+        assert set(row) | set(defaults) == keys, sorted((set(row) | set(defaults)) ^ keys)
+    assert sum('deferral' in row for row in wire_rows) == 1
+    _assert_deps_are_id_and_done(wire_rows)
+
+
+@pytest.mark.large
+def test_the_snapshot_rows_expand_to_exactly_the_shaped_task_rows(client):
+    """The rows the client holds once ``static/redux/tasks_wire.js::expandTasksSnapshot`` has run carry exactly the shaped fields."""
+    from _tasks_wire_node import expand_tasks_snapshot
+
+    entry, count = _shaped_rows_render(client)
+    label = client.app.state.config.project_root.name
+
+    expanded = expand_tasks_snapshot({label: entry})[label]
+    assert 'row_defaults' not in expanded
+    rows = expanded['rows']['value']
+    assert len(rows) == count
+    for row in rows:
+        keys = _DEFERRED_TASK_ROW_KEYS if row['status'] == 'deferred' else _TASK_ROW_KEYS
+        assert set(row) == keys, sorted(set(row) ^ keys)
+        assert row['project'] == label
+        assert not set(row) & _RAW_ONLY_KEYS
+    _assert_deps_are_id_and_done(rows)
+
+
+def test_a_pending_row_at_every_default_serves_only_its_per_row_keys(client):
+    """A pending row with every runtime field at its default serves only id, title, created_at and deps."""
+    row = complete_task_row(
+        'p0/T-1', 'p0', title='quiet', meta_files=['a.py'], deps=[{'id': 'p0/T-2', 'done': True}],
+    )
+    _install_roots(client, _fake_roots(1))
+    with patch(
+        'dashboard.api.tasks.collect_tasks_with_counts',
+        new=AsyncMock(return_value={'p0': measured_unit([row])}),
+    ):
+        resp = client.get('/api/v2/dashboard/tasks')
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()['TASKS_SNAPSHOT']['p0']['rows']['value'] == [
+        {'id': 'p0/T-1', 'title': 'quiet', 'created_at': None, 'deps': [{'id': 'p0/T-2', 'done': True}]},
+    ]
 
 
 def test_tasks_surfaces_offline_marker_when_mcp_unreachable(client):
@@ -660,13 +719,11 @@ def test_tasks_endpoint_passes_resolve_external_true_and_forwards_external_deps(
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
 
     label = 'dark-factory'
-    mock_row = {
-        'id': 'dark-factory/T-5',
-        'project': label,
-        'title': 'waits on upstream',
-        'status': 'pending',
-        'external_deps': [{'id': 'dark_factory:13', 'status': 'done'}],
-    }
+    mock_row = complete_task_row(
+        'dark-factory/T-5', label,
+        title='waits on upstream',
+        external_deps=[{'id': 'dark_factory:13', 'status': 'done'}],
+    )
     rows = Datum([mock_row], datetime.now(UTC), DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS)
     mock = AsyncMock(return_value={label: replace(_snapshot(), rows=rows)})
 
@@ -1072,9 +1129,9 @@ def test_costs_returns_full_costs_block(client):
 
 
 def test_costs_route_threads_shared_now_to_all_aggregates(client):
-    """api_costs must capture one `now` and pass the SAME now to all seven
+    """api_costs must capture one `now` and pass the SAME now to all eight
     route aggregates (task 2534 step-13 added aggregate_model_role_rollup as
-    the seventh). Asserted via call-site kwargs (mirrors
+    the seventh, task 3328 read_api_error_series as the eighth). Asserted via call-site kwargs (mirrors
     test_merge_queue_uses_24h_recent_window) because the test fixture
     carries no per-project DBs, so a shared reference timestamp is not
     observable in the JSON payload. Closes the per-DB clock-skew race at
@@ -1090,6 +1147,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
     )
     mocks = {name: AsyncMock(return_value={}) for name in mock_names}
     mocks['aggregate_account_events'] = AsyncMock(return_value=[])
+    mocks['read_api_error_series'] = AsyncMock(return_value=None)
 
     with (
         patch('dashboard.api.costs.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
@@ -1102,6 +1160,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
             'dashboard.api.costs.aggregate_model_role_rollup',
             new=mocks['aggregate_model_role_rollup'],
         ),
+        patch('dashboard.api.costs.read_api_error_series', new=mocks['read_api_error_series']),
     ):
         resp = client.get('/api/v2/dashboard/costs?window=7d')
 
@@ -1117,7 +1176,7 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
         nows.append(now)
 
     assert all(n == nows[0] for n in nows), (
-        f"expected all seven aggregates to share one reference now, got {nows!r}"
+        f"expected all eight aggregates to share one reference now, got {nows!r}"
     )
 
 
@@ -1183,6 +1242,96 @@ def curator_ledger_row(client):
         ledger.with_name(ledger.name + suffix).unlink(missing_ok=True)
     if made_dir:
         ledger.parent.rmdir()
+
+
+_STORM_SIZE = 8
+
+
+@pytest.fixture()
+def api_error_storm(client):
+    """A 5xx storm the real ApiHealthGate wrote into the running app's runs DB (task 3328).
+
+    The runs DB sits under the session-scoped project root every ``client``
+    shares, so the db file (and its directory, if this fixture made it) is
+    deleted afterwards.
+    """
+    import asyncio
+    from datetime import UTC, timedelta
+
+    from shared.api_health import ApiHealthGate, Open
+    from shared.cost_store import CostStore
+    from shared.invocation_outcome import ServerError
+
+    runs_db = client.app.state.config.runs_db
+    assert not runs_db.exists(), f'{runs_db} already exists; refusing to delete it afterwards'
+    made_dirs = [d for d in (runs_db.parent, *runs_db.parent.parents) if not d.exists()]
+    started = datetime.now(UTC) - timedelta(minutes=5)
+    elapsed_secs = [0]
+
+    async def _write() -> None:
+        runs_db.parent.mkdir(parents=True, exist_ok=True)
+        async with CostStore(runs_db) as store:
+            gate = ApiHealthGate(
+                monotonic_clock=lambda: float(elapsed_secs[0]),
+                wall_clock=lambda: started + timedelta(seconds=elapsed_secs[0]),
+            )
+            gate.attach_cost_store(store, project_id='dark_factory', run_id='run-3328')
+            for i in range(_STORM_SIZE):
+                elapsed_secs[0] = i
+                await gate.report(
+                    ServerError(status=529), task_id=f't{i % 3}', account='max-a', role='implementer',
+                )
+            assert isinstance(gate.state(), Open), 'premise: the storm trips the gate'
+
+    asyncio.run(_write())
+    yield
+    for suffix in ('', '-wal', '-shm'):
+        runs_db.with_name(runs_db.name + suffix).unlink(missing_ok=True)
+    for directory in made_dirs:
+        if directory.exists() and not any(directory.iterdir()):
+            directory.rmdir()
+
+
+def test_costs_serves_the_provider_health_series(client, api_error_storm):
+    """COSTS.provider_health carries the api_error rows, over a fixed 24 h that ignores the window chip."""
+    resp = client.get('/api/v2/dashboard/costs?window=7d')
+
+    assert resp.status_code == 200
+    series = resp.json()['COSTS']['provider_health']
+    assert (series['bucket_secs'], series['hours']) == (600, 24)
+    assert len(series['failures']) == 144
+    assert sum(series['failures']) == _STORM_SIZE
+    assert any(series['degraded'])
+    assert all(event['event'] != 'api_error' for event in resp.json()['COSTS']['events'])
+
+
+@pytest.mark.large
+def test_the_strip_reads_the_provider_health_series_costs_serves(client, api_error_storm):
+    """provider_health.js reads the served series, and the render tests build its shape.
+
+    The render tests read only wire_fixtures.mjs::providerHealthSeries, and no
+    boundary scenario serves a non-null series, so here the strip's real
+    reader meets the real one.
+    """
+    series = client.get('/api/v2/dashboard/costs?window=7d').json()['COSTS']['provider_health']
+
+    reading, built = read_provider_health_in_node(series)
+
+    assert reading['tone'] in {'warn', 'bad'}, reading
+    assert f'{_STORM_SIZE} 5xx · 24h' in reading['text'], reading
+    assert _value_kinds(built) == _value_kinds(series)
+
+
+def _value_kinds(series: dict) -> dict[str, str]:
+    return {key: type(value).__name__ for key, value in series.items()}
+
+
+def test_costs_provider_health_is_null_when_unread(client):
+    with patch('dashboard.api.costs.read_api_error_series', new=AsyncMock(return_value=None)):
+        resp = client.get('/api/v2/dashboard/costs?window=7d')
+
+    assert resp.status_code == 200
+    assert resp.json()['COSTS']['provider_health'] is None
 
 
 def test_costs_by_role_includes_curator_ledger(client, curator_ledger_row):
@@ -2189,8 +2338,9 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.task_snapshot import FRESHNESS_BOUND_SECONDS
+    from dashboard.data.tasks_wire import snapshot_entry
 
-    row = {'id': 'p0/T-1', 'project': 'p0', 'status': 'in-progress'}
+    row = complete_task_row('p0/T-1', 'p0', status='in-progress')
     last_good = Datum(
         [row], datetime.now(UTC) - timedelta(minutes=5), DatumState.STALE,
         'canned offline root', FRESHNESS_BOUND_SECONDS,
@@ -2205,7 +2355,8 @@ def test_last_good_rows_do_not_veto_the_outage_flag(client):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'] == [row]
+    assert body['TASKS_SNAPSHOT']['p0']['rows'] == snapshot_entry('p0', offline)['rows']
+    assert body['TASKS_SNAPSHOT']['p0']['rows']['value'][0]['status'] == 'in-progress'
     assert body['TASKS_SNAPSHOT']['p0']['rows']['state'] == 'stale'
     assert body['TASKS_OFFLINE_PROJECTS'] == ['p0']
     assert body['TASKS_OFFLINE'] is True

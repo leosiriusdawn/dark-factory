@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _eval_config_lookup import named_eval_config
+from _git import run as _run
 from _implementer_action_oracle import ACTION_MARKER, WHOLE_PLAN_ACTION_PIN
 from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _workflow_helpers import (
@@ -41,7 +42,7 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import ImplementerIteration
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.runner import build_eval_orch_config
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_lane import MergeLane
 from orchestrator.scheduler import TaskAssignment

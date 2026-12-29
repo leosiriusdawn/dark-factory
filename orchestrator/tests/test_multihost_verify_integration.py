@@ -64,6 +64,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _drift_probes import ReplayProbe
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -76,6 +77,7 @@ from _merge_lane_fakes import (
 )
 from _orch_helpers import PYPROJECT_DEFAULT_TIMEOUT, wait_responsive
 from _verify_host_drive import runner_double
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import (
     _inject_two_host_allocator,
     _make_branch_with_file,
@@ -84,7 +86,7 @@ from test_merge_queue_concurrent_verify import (
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.fleet_heartbeat import verify_host_benches
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.liveness import (
@@ -93,7 +95,6 @@ from orchestrator.merge_lane.liveness import (
     enforce_persistent_worktree_serial_lane,
 )
 from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import (
@@ -1204,7 +1205,7 @@ _LANE_STOP_TIMEOUT = 30.0
 #: then truncates the whole session against an innocent test -- so a
 #: slow-but-correct run under a too-tight default is strictly worse than the
 #: tail it would otherwise have reported (esc-3980-1, task 3492).
-HOST_CAPSTONE_TEST_TIMEOUT = 600
+HOST_CAPSTONE_TEST_TIMEOUT = 1980
 
 
 @pytest.fixture

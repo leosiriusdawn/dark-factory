@@ -776,6 +776,42 @@ class TestAuthoringDefectIsDistinguishable:
         assert status == 'blocked'
 
     @pytest.mark.asyncio
+    async def test_an_unmet_substrate_check_escalates_undiagnosed(
+        self, schedulers: Schedulers, tmp_path: Path
+    ) -> None:
+        """A role='substrate' check (task 7150) failing at runtime.
+
+        The authoring lint guaranteed it held when it was written, so its
+        failure is the precondition REGRESSING, not a mis-authored descriptor.
+        The lint now rejects it as ``substrate_not_green``; labelling that
+        MIS-AUTHORED would send the operator to edit a correct descriptor, so
+        the escalation is the plain one."""
+        harness, session = _drive_to_l2(
+            schedulers,
+            tmp_path / 'substrate', tmp_path / 'esc',
+            marker_rel_path=_UNDELIVERED_REL_PATH,
+            check={
+                'name': 'row7150_substrate',
+                'kind': 'path',
+                'expect': 'present',
+                'role': 'substrate',
+                'paths': ['src/row7150_never_created.py'],
+            },
+            producer_id='93506', dependent_id='94506',
+        )
+        escs = await _tick_through_grace(harness, '94506')
+
+        assert len(escs) == 1, escs
+        esc = escs[0]
+        assert 'DEP_CAPABILITY_NOT_DELIVERED' in esc.summary, esc.summary
+        assert 'src/row7150_never_created.py' in esc.detail, esc.detail
+        assert 'AUTHORING DIAGNOSIS' not in esc.detail, esc.detail
+        status = next(
+            (t['status'] for t in session.tasks if str(t.get('id')) == '94506'), None,
+        )
+        assert status == 'blocked'
+
+    @pytest.mark.asyncio
     async def test_a_raising_lint_never_costs_the_escalation(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

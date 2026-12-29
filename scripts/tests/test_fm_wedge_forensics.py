@@ -450,7 +450,7 @@ def test_a_stall_with_no_systemd_stop_at_all_is_self_recovered():
 
 def test_every_stall_reports_the_watchdog_verdict_its_probe_would_have_returned():
     """The process is up and its socket stays bound throughout a stall, so
-    scripts/orchestrator-watchdog.py's probe_port passes while the /alive fetch
+    the watchdog's port probe (scripts/_supervision.py's PortAndHttp) passes while the /alive fetch
     served by the same blocked loop does not — which is its 'wedged' verdict.
     Reported in the watchdog's own word so the output collates with its
     journal lines instead of needing a translation step."""

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from _merge_lane_fakes import GateTask, VerifyTask, VerifyTasks, lane_scene_config
 from _merge_lane_fakes import verifies as verifies
+from shared.branch_names import QueuedBranch
 from test_merge_queue_frozen_prefix import _make_worker, _seed_frozen
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -52,7 +53,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     PendingGate,
-    QueuedBranch,
     RealMergeItem,
     RemergeBase,
     RemergeReason,

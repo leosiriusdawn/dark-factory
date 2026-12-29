@@ -28,6 +28,7 @@ from typing import Any, Generic, TypeVar, assert_type
 
 import pytest
 from _free_space_fakes import ScriptedFreeSpace
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -40,12 +41,13 @@ from _merge_lane_fakes import (
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _verify_cache_fixtures import TEST_CODE
 from df_pytest_child_env import workspace_child_env
+from shared.branch_names import QueuedBranch
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 import orchestrator.merge_lane as merge_lane
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     DiscardingEscalations,
     EscalationRecord,
@@ -54,7 +56,6 @@ from orchestrator.merge_lane import (
     MergeRequest,
     ProductionEscalations,
     ProductionVerifier,
-    QueuedBranch,
 )
 from orchestrator.merge_lane import ports as lane_ports
 from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base

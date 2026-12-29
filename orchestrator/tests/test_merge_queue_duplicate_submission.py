@@ -58,11 +58,12 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_census import census_for
 from _merge_lane_fakes import lane_scene_config
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeRequest
 
 pytestmark = pytest.mark.medium
 

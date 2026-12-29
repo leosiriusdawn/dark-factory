@@ -45,11 +45,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _resolution_merges import resolution_merge
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _check_plan_targets_in_tree
 
 pytestmark = pytest.mark.medium
@@ -319,7 +320,7 @@ class TestDropGuardRenameAwareness:
             spy = _RunSpy(
                 fail_when=lambda cmd: '--name-status' in cmd and '-M' in cmd,
             )
-            monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+            monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
 
             with caplog.at_level(
                 logging.WARNING, logger='orchestrator.merge_lane',
@@ -472,7 +473,7 @@ class TestDropGuardSuppressionIsContentVerified:
         )
 
         spy = _RunSpy(fail_when=lambda cmd: 'apply' in cmd)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
 
         with caplog.at_level(
             logging.WARNING, logger='orchestrator.merge_lane',

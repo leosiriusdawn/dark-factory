@@ -15,10 +15,11 @@ from collections.abc import Iterable
 
 from _workflow_helpers import FakeScheduler
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_deferred_recovery import MERGE_DEFERRED_ABANDONED_CATEGORY
-from orchestrator.merge_lane import InFlightMergeRegistry, MergeRequest, QueuedBranch
+from orchestrator.merge_lane import InFlightMergeRegistry, MergeRequest
 from orchestrator.merge_lane.intake import dedupe_merge_request
 
 

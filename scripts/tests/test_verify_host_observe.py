@@ -14,12 +14,14 @@ import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from shared.sandbox.landlock import SYS_landlock_create_ruleset
 from shared.sandbox.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
+from shared.testing_mount_ns import BWRAP
 from stand_in_daemon import fake_tool
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 OBSERVER = Path(__file__).resolve().parents[1] / 'deploy' / 'verify_host_observe.py'
 OBSERVE_TIMEOUT = cli_timeout_from_env('VERIFY_HOST_OBSERVE_TEST_TIMEOUT')
+USERNS_RESTRICTION = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
 
 ENVIRONMENT_FIELDS = {
     'time_zone', 'locale', 'locale_available', 'tzdata_legacy_installed', 'uv_version', 'node_version',
@@ -164,6 +166,35 @@ class TestAFullObservation:
         assert observed['os_id'] == os_release['ID']
         assert observed['os_version_id'] == os_release.get('VERSION_ID')
 
+    @pytest.mark.large
+    def test_the_bwrap_probe_reports_what_running_it_here_returns(self, observed: dict[str, Any]) -> None:
+        try:
+            local = subprocess.run(
+                list(_load_observer().BWRAP_PROBE), stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, timeout=OBSERVE_TIMEOUT, check=False,
+            )
+        except OSError:
+            local_rc, local_stderr = None, None
+        else:
+            local_rc, local_stderr = local.returncode, local.stderr.strip() or None
+        assert observed['bwrap_probe_rc'] == local_rc
+        assert observed['bwrap_probe_stderr'] == local_stderr
+
+    def test_the_bwrap_probe_reports_an_exit_code_exactly_when_bwrap_is_runnable(
+        self, observed: dict[str, Any],
+    ) -> None:
+        if os.access(_load_observer().BWRAP_PROBE[0], os.X_OK):
+            assert type(observed['bwrap_probe_rc']) is int
+        else:
+            assert observed['bwrap_probe_rc'] is None
+            assert observed['bwrap_probe_stderr'] is None
+        if observed['bwrap_probe_rc'] == 0:
+            assert observed['bwrap_probe_stderr'] is None
+
+    def test_the_userns_restriction_is_read_from_proc(self, observed: dict[str, Any]) -> None:
+        expected = USERNS_RESTRICTION.read_text().strip() if USERNS_RESTRICTION.exists() else None
+        assert observed['apparmor_restrict_unprivileged_userns'] == expected
+
     def test_the_json_parses_back_into_host_facts(self, observed: dict[str, Any]) -> None:
         facts = _load_observer().HostFacts.from_json(json.dumps(observed))
         assert dataclasses.asdict(facts) == observed
@@ -195,3 +226,8 @@ def test_the_landlock_probe_mirrors_the_orchestrators_constants() -> None:
     observer = _load_observer()
     assert observer.SYS_landlock_create_ruleset == SYS_landlock_create_ruleset
     assert observer.LANDLOCK_CREATE_RULESET_VERSION == LANDLOCK_CREATE_RULESET_VERSION
+
+
+def test_the_bwrap_probe_runs_the_binary_the_apparmor_profile_attaches_to() -> None:
+    observer = _load_observer()
+    assert observer.BWRAP_PROBE[0] == str(BWRAP)

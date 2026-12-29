@@ -40,12 +40,13 @@ from shared.cancel_dispositions import (
     CancelChildrenView,
     ChildRow,
 )
-from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
+from shared.declared_files import declared_files
 from shared.locking import (
     files_to_modules,
     normalize_lock,
+    strip_directory_locks,
 )
 from shared.mcp_envelope import (
     EnvelopeParseError,
@@ -80,6 +81,7 @@ from shared.status_paging import (
     walk_status_pages,
 )
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
+from shared.task_deferral import DeferralInvalidReason, DeferralRefusalCode
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
 from shared.task_metadata_wire import MetadataMode, coerce_task_metadata
@@ -99,7 +101,6 @@ from shared.task_submit import (
     parse_submit_task_result,
 )
 
-from orchestrator import git_ops
 from orchestrator.age_anchors import AgeAnchor, AgeAnchors
 from orchestrator.already_landed_tick_view import (
     AlreadyLandedGate,
@@ -125,7 +126,7 @@ from orchestrator.config import (
     PsiAdmissionConfig,
     coerce_tier,
 )
-from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_owner import derive_check_owner, render_check_descriptor
 from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
@@ -147,6 +148,7 @@ from orchestrator.eligibility_clock import EligibilityClock, EligibilityClockSto
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.first_eligible_seed import first_dispatches, seed_stamps
 from orchestrator.fm_retry import fm_retry_backoffs
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.hold_history import HoldHistory
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.lock_table import (
@@ -159,11 +161,7 @@ from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
-from orchestrator.module_charter import (
-    contested_paths,
-    derive_modules,
-    sanitize_files_for_persist,
-)
+from orchestrator.module_charter import contested_paths, derive_modules
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
 from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
@@ -373,6 +371,7 @@ __all__ = [
     'TaskAssignment',
     'Scheduler',
     'SetTaskStatusRejected',
+    'TaskStoreUnreadable',
     'TerminalExitRejection',
     'DoneGateRejection',
     'ProvenanceValidationRejection',
@@ -393,6 +392,14 @@ __all__ = [
 _STARVATION_NON_ELIGIBLE = frozenset(
     {TaskStatus.BLOCKED, TaskStatus.DEFERRED, TaskStatus.REVIEW, TaskStatus.MERGE_DEFERRED}
 )
+
+
+class TaskStoreUnreadable(RuntimeError):
+    """``Scheduler.read_tasks`` could not read the task store: never an empty answer standing in for a failure."""
+
+    def __init__(self, statuses: Iterable[str]) -> None:
+        self.statuses = tuple(statuses)
+        super().__init__(f'the task store could not be read for statuses {list(self.statuses)}')
 
 
 class SetTaskStatusRejected(Exception):
@@ -572,6 +579,47 @@ class CancelChildrenRejection(SetTaskStatusRejected):
         )
 
 
+class DeferralRejection(SetTaskStatusRejected):
+    """The deferral gate refused the write (plans/deferral-flip-condition-prd.md §5.3).
+
+    refusal is the wire code; reason_code is a deferral_invalid refusal's reason, None
+    for the other codes and for a reason this client does not know (raw keeps it).
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        refusal: DeferralRefusalCode,
+        reason_code: DeferralInvalidReason | None,
+        raw: str,
+        *,
+        old_status: str | None = None,
+        target_status: str | None = None,
+    ):
+        self.refusal = refusal
+        self.reason_code = reason_code
+        super().__init__(
+            task_id=task_id, error_code=refusal.value, raw=raw,
+            old_status=old_status, target_status=target_status,
+        )
+
+
+def _deferral_rejection(
+    rejection: ToolRejection, refusal: DeferralRefusalCode, *, task_id: str, status: str,
+) -> DeferralRejection:
+    payload = rejection.payload
+    reason = payload.get('reason_code')
+    current = payload.get('current_status') or payload.get('from_status')
+    return DeferralRejection(
+        task_id,
+        refusal,
+        DeferralInvalidReason(reason) if reason in DeferralInvalidReason else None,
+        rejection.describe() + f' payload={dict(payload)!r}',
+        old_status=str(current) if current else None,
+        target_status=status,
+    )
+
+
 def _status_write_refusal(
     rejection: ToolRejection, *, task_id: str, status: str,
 ) -> SetTaskStatusRejected:
@@ -606,6 +654,10 @@ def _status_write_refusal(
         return CancelChildrenRejection(
             task_id, CancelChildrenRefusalCode(code), payload, raw, target_status=status,
         )
+    if code is not None and code in DeferralRefusalCode:
+        return _deferral_rejection(
+            rejection, DeferralRefusalCode(code), task_id=task_id, status=status,
+        )
     return SetTaskStatusRejected(
         task_id=task_id,
         error_code=code or 'unknown',
@@ -613,6 +665,14 @@ def _status_write_refusal(
         old_status=from_status,
         target_status=status,
     )
+
+
+def _landed_payload(response: Any) -> dict:
+    """A landed set_task_status write's payload; {} when the reply carries none."""
+    payload, payload_err = parse_tool_result(response, None, dict)
+    if payload_err is not None:
+        logger.warning('set_task_status landed but its reply carried no payload: %s', payload_err)
+    return payload if isinstance(payload, dict) else {}
 
 
 _SET_TASK_STATUS_TIMEOUT_SECS = 15.0
@@ -905,6 +965,16 @@ class SchedulerCallbacks:
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
 
+    ``api_dispatch_throttle()`` answers True while the provider is degraded
+    (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.throttles_dispatch``);
+    dispatch is then held to one in-flight probe (PRD
+    plans/server-side-api-error-handling-prd.md decision 10: throttle, not halt).
+    ``api_deferring_tasks()`` lists the tasks waiting out the outage in a
+    steward deferral
+    (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.deferring_task_ids``).
+    A deferring task makes no invocations, so none of them is the in-flight
+    probe.
+
     ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
     this lock holder's merge request wait in a halted lane" (task 12013).
     """
@@ -925,6 +995,8 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    api_dispatch_throttle: Callable[[], bool] | None = None
+    api_deferring_tasks: Callable[[], AbstractSet[str]] | None = None
     halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
 
 
@@ -1032,9 +1104,9 @@ def _build_delivered_check_escalation(
     site (:meth:`Scheduler._compute_delivered_check_cache`) rather than
     passed in from delta's minimal per-tick ``fail_detail_by_dep`` shape,
     so the escalation can name the pattern/script/args/paths/expect that
-    delta's dispatch-gate cache does not persist. The per-kind subject
-    field comes from ``shared.capability_manifest.CHECK_SUBJECT_FIELD``,
-    so a new check kind never renders a field its descriptor lacks.
+    delta's dispatch-gate cache does not persist. The descriptor lines
+    come from
+    ``orchestrator/delivered_check_owner.py::render_check_descriptor``.
 
     Renders the failure only. The check's owner, declaration sites, remedy and
     re-pend line are appended at filing time by
@@ -1053,18 +1125,7 @@ def _build_delivered_check_escalation(
         f'Delivered check {name!r} (kind={kind}) failed against main@{sha12}.',
         f'Dependency: task {dep_id} (status={dep_status}).',
     ]
-    # Name the field the descriptor ACTUALLY has. The former grep/script
-    # binary emitted a bare `pattern: None` for any third kind, into a body
-    # that routes straight to a human.
-    subject_field = CHECK_SUBJECT_FIELD.get(kind or '', 'pattern')
-    if subject_field != 'paths':
-        # kind='path' is its own subject, and `paths:` is already emitted
-        # unconditionally below — printing it twice would be its own defect.
-        lines.append(f'{subject_field}: {check.get(subject_field)}')
-    if kind == 'script':
-        lines.append(f'args: {check.get("args", [])}')
-    lines.append(f'paths: {check.get("paths", [])}')
-    lines.append(f'expect: {check.get("expect")}')
+    lines.extend(render_check_descriptor(check))
     lines.append('observed: FAILED')
     detail = '\n'.join(lines)
     return summary, detail
@@ -1137,7 +1198,7 @@ class SchedulerFacade(Protocol):
         reopen_reason: str | None = ...,
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
-    ) -> None: ...
+    ) -> dict | None: ...
     async def mark_done(
         self,
         task_id: str,
@@ -1181,6 +1242,8 @@ class SchedulerFacade(Protocol):
         self, arguments: dict, *, timeout: float = ...,
     ) -> SubmitOutcome: ...
     async def get_tasks(self, *, statuses: Iterable[str] | None = ...) -> list[dict]: ...
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]: ...
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]: ...
     async def get_statuses(
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
@@ -1560,21 +1623,14 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
-def _row_files(task: Mapping[str, Any]) -> list[Any]:
-    """*task*'s row ``metadata.files`` as written; empty unless a list."""
-    metadata = task.get('metadata') or {}
-    files = metadata.get('files', []) if isinstance(metadata, dict) else []
-    return files if isinstance(files, list) else []
-
-
-def _declared_file_set(files: list[Any]) -> frozenset[str]:
+def _declared_file_set(files: list[str] | tuple[str, ...]) -> frozenset[str]:
     """*files* as the set ``metadata.files`` would record: its file-level entries."""
-    return frozenset(sanitize_files_for_persist(files))
+    return frozenset(strip_directory_locks(files))
 
 
 def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
     """The declared file set of *task*'s row ``metadata.files``."""
-    return _declared_file_set(_row_files(task))
+    return _declared_file_set(declared_files(task.get('metadata')))
 
 
 def _landing_scoped_reset(metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -1853,6 +1909,11 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Tasks admitted while the provider-degradation throttle was on: the
+        # probes.  Liveness is this set intersected with _dispatched, which
+        # release() discards, so no dispatch-ending path can strand it; a
+        # probe api_deferring_tasks lists leaves it for good.
+        self._api_probes: set[str] = set()
         # Claims held by nothing before them whose row _confirm_claim is still
         # re-reading; held_task_ids withholds them from the claimant lease.
         self._unconfirmed_claims: set[str] = set()
@@ -2671,6 +2732,8 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[False] = False,
     ) -> list[dict]: ...
     @overload
@@ -2678,12 +2741,16 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[True],
     ) -> list[dict] | None: ...
     async def get_tasks(
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: bool = False,
     ) -> list[dict] | None:
         """Fetch tasks from fused-memory/taskmaster.
@@ -2694,6 +2761,8 @@ class Scheduler:
                 argument is omitted and the server returns the full task tree —
                 byte-identical to the previous behaviour.  Pass
                 ``ACTIVE_TASK_STATUSES`` on hot paths to shrink the payload.
+            ids: Optional task ids to restrict the read to; omitted when ``None``.
+            fields: Optional field projection (e.g. ``'metadata.prd_path'``); omitted when ``None``.
             distinguish_failure: When True, a read FAILURE (exception or parse
                 error) returns ``None`` instead of the legacy fail-safe ``[]`` —
                 letting the caller distinguish "fm is unreadable" from "the
@@ -2705,6 +2774,10 @@ class Scheduler:
             arguments: dict = {'project_root': self._project_root}
             if statuses is not None:
                 arguments['statuses'] = list(statuses)
+            if ids is not None:
+                arguments['ids'] = list(ids)
+            if fields is not None:
+                arguments['fields'] = list(fields)
             result = await self.dispatch_tool(
                 'get_tasks',
                 arguments,
@@ -2725,6 +2798,18 @@ class Scheduler:
                 'Failed to fetch tasks: %s: %s', type(e).__name__, e,
             )
         return None if distinguish_failure else []
+
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]:
+        """The rows of *statuses*, raising :class:`TaskStoreUnreadable` where :meth:`get_tasks` would answer ``[]``."""
+        asked = list(statuses)
+        tasks = await self.get_tasks(statuses=asked, distinguish_failure=True)
+        if tasks is None:
+            raise TaskStoreUnreadable(asked)
+        return tasks
+
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]:
+        """*task*'s lock keys, cache-first as dispatch reads them: the public face of :meth:`_get_modules`."""
+        return self._get_modules(dict(task))
 
     def blocked_writes_suppressed(self, task_id: str, /) -> bool:
         """True while a Table-B action teardown
@@ -2748,8 +2833,11 @@ class Scheduler:
         superseded_by: Sequence[int] | None = None,
         co_cancelled: Sequence[int] | None = None,
         cancel_reason: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Update task status via fused-memory.
+        agent_id: str | None = None,
+        client_op_id: str | None = None,
+        expected_stamped_at: str | None = None,
+    ) -> dict | None:
+        """Update task status via fused-memory; a landed write returns its payload.
 
         Terminal-state enforcement lives on the server (fused-memory
         TaskInterceptor) — this method just forwards the call. Pass
@@ -2795,7 +2883,9 @@ class Scheduler:
         this value. These writes now classify as ORCHESTRATOR rather than
         HUMAN in ``shared/src/shared/agent_identity.py::AgentIdentity.actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
-        changes.
+        changes. A caller with its own identity, such as the deferral sweep,
+        overrides it with ``agent_id``, and may pin ``client_op_id`` and a
+        deferral CAS ``expected_stamped_at`` the same way.
 
         ``children`` / ``superseded_by`` / ``co_cancelled`` (task 8145) are a
         cancel's cancel-with-children arguments, sent only when given, before
@@ -2810,8 +2900,12 @@ class Scheduler:
             'id': task_id,
             'status': status,
             'project_root': self._project_root,
-            'agent_id': ORCHESTRATOR_MCP_IDENTITY,
+            'agent_id': agent_id or ORCHESTRATOR_MCP_IDENTITY,
         }
+        if client_op_id is not None:
+            arguments['client_op_id'] = client_op_id
+        if expected_stamped_at is not None:
+            arguments['expected_stamped_at'] = expected_stamped_at
         if done_provenance is not None:
             arguments['done_provenance'] = done_provenance
         if reopen_reason is not None:
@@ -2842,7 +2936,7 @@ class Scheduler:
                 'set_task_status(%s, blocked): suppressed by action-teardown — skipping write',
                 task_id,
             )
-            return
+            return None
 
         maybe_inject_client_op_id('tools/call', {'name': 'set_task_status', 'arguments': arguments})
         backoffs = fm_retry_backoffs()
@@ -2872,7 +2966,7 @@ class Scheduler:
                 if status == TaskStatus.BLOCKED:
                     self._record_blocked_transition(task_id)
                     self._maybe_fire_park_stop_trip()
-                return  # success
+                return _landed_payload(response)
             if rejection.is_transient:
                 last_rejection = f'{rejection.error_type}: {rejection.describe()}'
                 logger.info(
@@ -2894,7 +2988,7 @@ class Scheduler:
                     'set_task_status(%s, %s) rejected by fused-memory: %s',
                     task_id, status, rejection.describe(),
                 )
-                return
+                return None
             raise _status_write_refusal(rejection, task_id=task_id, status=status.value)
 
         raise RuntimeError(
@@ -3607,7 +3701,7 @@ class Scheduler:
         delivered-check result against an unresolved ref.
         """
         try:
-            rc, out, err = await git_ops._run(
+            rc, out, err = await run_in_worktree_triple(
                 ['git', '-C', self._project_root, 'rev-parse', 'main']
             )
         except Exception as e:
@@ -8967,6 +9061,11 @@ class Scheduler:
         the scope admits (the harness passes MAIN_HEALTH_FIX when only the
         reserved run slot is free).
 
+        While the provider is degraded (``api_dispatch_throttle``) it admits
+        one probe at a time: it returns ``None`` before reading any task while
+        a task admitted during the degradation is still dispatched and has not
+        deferred its steward (``api_deferring_tasks``).
+
         Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
@@ -9003,6 +9102,15 @@ class Scheduler:
             return None
 
         await self._project_pin_journal()
+
+        live_probes = self._live_api_probes()
+        if live_probes:
+            logger.debug(
+                'acquire_next() short-circuit: provider degraded, probe %s in flight',
+                sorted(live_probes),
+            )
+            return None
+        api_throttled = live_probes is not None
 
         # Tick clock starts HERE, not at the phase loop: the get_tasks preamble
         # below is a real per-tick cost (an ~11.6MB MCP payload on this repo)
@@ -9096,6 +9204,8 @@ class Scheduler:
                 if r is not _CONTINUE:
                     terminal_phase = label
                     assignment = r.assignment
+                    if api_throttled and assignment is not None:
+                        self._api_probes.add(assignment.task_id)
                     return assignment
             return None
         finally:
@@ -9103,6 +9213,40 @@ class Scheduler:
             self._emit_tick_telemetry(
                 ctx, tick_started, phase_ms, terminal_phase, assignment, scope,
             )
+
+    def _live_api_probes(self) -> frozenset[str] | None:
+        """This tick's live probes while the provider-degradation throttle is on, else None.
+
+        A live probe was admitted during THIS degradation, is still
+        dispatched, and has never been listed by ``api_deferring_tasks``.  A
+        deferring probe produces no evidence, so it leaves the probe set for
+        good, and its steward, once started, never takes the slot back.  An
+        unthrottled tick empties the set.
+
+        Fails OPEN, one way for both callbacks: a raising callback is logged
+        and the tick is unthrottled, so a policy bug can never halt dispatch.
+        """
+        callbacks = self._callbacks
+        throttled = False
+        deferring: AbstractSet[str] = frozenset()
+        reading = 'api_dispatch_throttle'
+        try:
+            if callbacks.api_dispatch_throttle is not None:
+                throttled = bool(callbacks.api_dispatch_throttle())
+            if throttled and callbacks.api_deferring_tasks is not None:
+                reading = 'api_deferring_tasks'
+                deferring = callbacks.api_deferring_tasks()
+        except Exception:
+            logger.warning(
+                '%s raised — dispatching unthrottled this tick', reading, exc_info=True,
+            )
+            throttled = False
+        if not throttled:
+            self._api_probes.clear()
+            return None
+        self._api_probes &= self._dispatched
+        self._api_probes -= deferring
+        return frozenset(self._api_probes)
 
     def _settle_reserve_hold(self, ctx: TickContext) -> None:
         """Keep the tick's reserve holds for :attr:`last_tick_reserve_hold`, and record any as one event.
@@ -9473,15 +9617,15 @@ class Scheduler:
     async def _persist_files_metadata(
         self, task_id: str, files: list[str],
     ) -> frozenset[str] | None:
-        """Persist file-level paths as ``metadata['files']`` via a
-        Stage-2-preserving read-modify-write.
+        """Persist file-level paths as ``metadata['files']`` alone, in merge mode.
 
-        Sibling keys attached by Stage-2 reconciliation (``memory_hints``,
-        ``_causation_id``) survive because the merge policy is
-        ``{**fresh_md, 'files': honest}`` — existing keys win except ``files``.
+        Merge mode keeps every key the payload omits: Stage-2's
+        ``memory_hints`` and ``_causation_id``, and the passthrough-only
+        records fused-memory refuses to receive through ``update_task``
+        (``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_PASSTHROUGH_ONLY_REFUSALS``).
 
         ``files`` must be file-level paths (not depth-coarsened module paths).
-        Directory entries are stripped via ``sanitize_files_for_persist`` so that the
+        Directory entries are stripped via ``strip_directory_locks`` so that the
         persisted ``metadata.files`` field always holds genuine file paths —
         making it genuinely idempotent at all lock depths.  On restart
         ``_get_modules`` can re-derive the correct module lock from a file-level
@@ -9494,9 +9638,7 @@ class Scheduler:
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
-        fresh = await self.get_task(task_id)
-        fresh_md = (fresh.get('metadata') or {}) if isinstance(fresh, dict) else {}
-        honest = sanitize_files_for_persist(files)
+        honest = strip_directory_locks(files)
         dropped = sorted(set(files) - set(honest))
         if dropped:
             logger.debug(
@@ -9509,9 +9651,8 @@ class Scheduler:
                 'ies' if len(dropped) > 1 else 'y',
                 dropped,
             )
-        merged = {**fresh_md, 'files': honest}
         try:
-            await self.update_task(task_id, merged, metadata_mode='merge')
+            await self.update_task(task_id, {'files': honest}, metadata_mode='merge')
         except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s: metadata.files persist failed (non-critical — '
@@ -9775,8 +9916,8 @@ class Scheduler:
             # widen cannot leave metadata.files under-declared.  Mirrors commit
             # 4e6e501cc5's _write_module_cache hoist (below).  Best-effort:
             # in-memory refinement already applied; return True even on update
-            # failure.  Shares the same read-modify-write logic as the requeue
-            # branch (see _persist_files_metadata below).
+            # failure.  The same persist as the requeue branch
+            # (_persist_files_metadata).
             recorded = await self._persist_files_metadata(task_id, files_to_persist)
             # Emit set_to_plan to signal the DURABLE persist (lock_released
             # above signals the in-memory release; this signals durability).
@@ -9845,13 +9986,6 @@ class Scheduler:
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
-        # Read-modify-write so memory_hints / _causation_id attached by Stage-2
-        # reconciliation survive the blast-radius-failure files write (task 1511).
-        # get_task already swallows MCP errors → None, so the isinstance guard
-        # degrades gracefully to the prior {'files': files_to_persist} write
-        # (see _persist_files_metadata).  This is intentionally backend-only —
-        # the scheduler holds no per-task in-memory metadata to merge with.
-        # Merge policy: {**fresh_md, 'files': honest} — Stage-2 sibling keys survive.
         recorded = await self._persist_files_metadata(task_id, files_to_persist)
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, needed_modules, source_files=recorded)
@@ -11253,7 +11387,7 @@ class Scheduler:
 
     def _modules_from_files(self, task: dict) -> list[str]:
         """*task*'s lock keys derived from ``metadata.files``; empty when it lists none that derive."""
-        files = _row_files(task)
+        files = declared_files(task.get('metadata'))
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))

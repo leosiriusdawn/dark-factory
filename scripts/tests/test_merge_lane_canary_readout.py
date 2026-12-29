@@ -194,6 +194,24 @@ def test_the_readout_values_follow_the_fixture(project, tmp_path):
     assert '- direct_only: 1' in text
 
 
+@pytest.mark.defect('review:12492:efce0cd8b094')
+def test_an_extract_with_no_sweep_verdict_leaves_the_red_main_row_unmeasured(project, tmp_path):
+    root, shas, extract = project
+    # The retired main-tip sweep writes no verdict line; the lane's resource
+    # audit lines are all that a post-deploy extract carries.
+    extract.write_text('\n'.join(line for line in journal(shas) if HARNESS not in line) + '\n', encoding='utf-8')
+    out = tmp_path / 'canary.md'
+
+    rc = run_readout(root, extract, out)
+
+    text = out.read_text(encoding='utf-8')
+    assert rc == 0
+    assert '| chain-attributed red-main episodes | not measured | = 0 | FALSE |' in text
+    assert '| speculation accounting violations | 0 | = 0 | holds |' in text
+    assert '- red-main episodes: not measured: the journal extract holds no main-tip sweep verdict' in text
+    assert 'verifies started on red' not in text
+
+
 def test_the_window_is_half_open(project, tmp_path):
     root, _shas, extract = project
     out = tmp_path / 'canary.md'

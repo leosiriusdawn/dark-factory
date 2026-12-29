@@ -18,6 +18,11 @@ So a sibling helper module is unimportable from these tests without this line,
 and the failure surfaces at COLLECTION as a bare ModuleNotFoundError rather
 than as anything resembling the invariant under test.
 
+AND THE DIRECTORY'S ONE LOADER PER HYPHEN-NAMED WATCHDOG: ``load_orchestrator_watchdog``
+and ``load_dashboard_watchdog``. Each returns a callable that execs a fresh module
+copy, because both watchdogs read their environment knobs at import and a test
+monkeypatches the environment before it loads.
+
 AND THREE FIXTURES, each the DIRECTORY-WIDE single home for something all three
 members of the module-config guard family had a verbatim copy of before task
 4320: ``root_config`` (anchoring ``ORCH_CONFIG_PATH`` at this worktree's own
@@ -46,7 +51,9 @@ the file immediately and loudly.
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
+import types
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -277,3 +284,34 @@ def executed_for_touched(
         return executed[0]
 
     return _executed
+
+
+def _load_script(module_name: str, path: Path) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None, f'Could not build spec from {path}'
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def load_orchestrator_watchdog() -> Callable[[], types.ModuleType]:
+    """Load a fresh copy of scripts/orchestrator-watchdog.py per call."""
+    path = REPO_ROOT / 'scripts' / 'orchestrator-watchdog.py'
+
+    def _load() -> types.ModuleType:
+        return _load_script('orchestrator_watchdog', path)
+
+    return _load
+
+
+@pytest.fixture
+def load_dashboard_watchdog() -> Callable[[], types.ModuleType]:
+    """Load a fresh copy of scripts/dashboard-watchdog.py per call."""
+    path = REPO_ROOT / 'scripts' / 'dashboard-watchdog.py'
+
+    def _load() -> types.ModuleType:
+        return _load_script('dashboard_watchdog', path)
+
+    return _load

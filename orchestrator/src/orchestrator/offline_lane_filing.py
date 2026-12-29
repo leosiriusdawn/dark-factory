@@ -9,6 +9,8 @@ from datetime import datetime
 from types import MappingProxyType
 from typing import Any
 
+from orchestrator.failing_test_owner import FailingTest, owner_metadata
+
 MAX_TESTS_SHOWN = 10
 FAILURE_LINE_MAX_CHARS = 300
 HEAD_PREFIX_CHARS = 12
@@ -217,15 +219,18 @@ def build_lane_fix_task_arguments(
         'details': details,
         'priority': priority,
         'planning_mode': True,
-        'metadata': _lane_metadata(
-            command=command,
-            leg=leg,
-            nodes=[test.node for test in tests],
-            first_red_head=earliest.first_red_head,
-            last_green_head=earliest.last_green_head,
-            passes=passes,
-            prior_task_ids=prior_task_ids,
-        ),
+        'metadata': {
+            **_lane_metadata(
+                command=command,
+                leg=leg,
+                nodes=[test.node for test in tests],
+                first_red_head=earliest.first_red_head,
+                last_green_head=earliest.last_green_head,
+                passes=passes,
+                prior_task_ids=prior_task_ids,
+            ),
+            **owner_metadata([FailingTest.parse(test.node) for test in tests]),
+        },
     }
 
 

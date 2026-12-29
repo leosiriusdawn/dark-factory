@@ -40,8 +40,9 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     SubmitterLane,
     TerminalOutcomeRecord,
-    TerminalOutcomeRetention,
     _InFlightEntry,
+    abandoned_reason,
+    raised_reason,
 )
 from orchestrator.merge_pool_facts import queued_request_fields
 from orchestrator.task_priority import (
@@ -138,7 +139,6 @@ async def enqueue_merge_request(
     req: MergeRequest,
     event_store: EventStore | None,
     *,
-    retention: TerminalOutcomeRetention | None = None,
     registry: InFlightMergeRegistry | None = None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
@@ -182,12 +182,11 @@ async def enqueue_merge_request(
 
     Registers a single ``req.result.add_done_callback`` that, when the future
     settles (resolved, cancelled, or exception), emits a ``merge_finalized``
-    event and records the outcome into *retention* (when provided).  The one
-    exception is the merge worker's shutdown outcome
+    event.  The one exception is the merge worker's shutdown outcome
     (``orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown``,
     task 6310): the journal keeps that request and the next start re-enqueues
     it under the same request_id, so it is suspended, not terminal, and the
-    callback emits ``merge_suspended`` and records nothing.  The callback is
+    callback emits ``merge_suspended`` instead.  The callback is
     fire-and-forget: any exception, its classification's included, is logged
     as a warning and never propagates.
 
@@ -216,7 +215,7 @@ async def enqueue_merge_request(
         if _is_suspended(req, fut):
             _emit_merge_suspended(event_store, req, fut.result().reason, absorbing=absorbing)
             return
-        _record_terminal(req, fut, event_store, retention, absorbing=absorbing, queued_at=queued_at)
+        _record_terminal(req, fut, event_store, absorbing=absorbing, queued_at=queued_at)
 
     req.result.add_done_callback(_on_finalized)
     receipt = await _put_holding(queue, req, hold)
@@ -392,17 +391,16 @@ def _record_terminal(
     req: MergeRequest,
     fut: asyncio.Future,
     event_store: EventStore | None,
-    retention: TerminalOutcomeRetention | None,
     *,
     absorbing: _InFlightEntry | None,
     queued_at: float,
 ) -> None:
-    """Record *req*'s terminal outcome in *retention* and emit its merge_finalized row.
+    """Emit the merge_finalized row for *req*'s terminal outcome.
 
     *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
     ids the row lists; *queued_at* is the monotonic time of that enqueue.
 
-    Each tier is fail-open: an error is logged as a warning and never propagates.
+    Fail-open: an error is logged as a warning and never propagates.
     """
     try:
         record = _terminal_record(req, fut)
@@ -413,18 +411,6 @@ def _record_terminal(
             req.request_id, req.task_id, exc_info=True,
         )
         return
-    # --- in-memory hot tier (recorded before durable tier so a DB failure
-    #     does not also degrade the O(1) lookup ring) --------------------
-    if retention is not None:
-        try:
-            retention.record(record)
-        except Exception:
-            logger.warning(
-                'enqueue_merge_request: _on_finalized retention.record failed '
-                'for request_id=%s task_id=%s',
-                req.request_id, req.task_id, exc_info=True,
-            )
-    # --- durable tier ----------------------------------------------------
     if event_store is not None:
         try:
             event_store.emit(
@@ -462,11 +448,12 @@ def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeR
         'snapshot_tip': req.snapshot_tip,
         'generation': req.generation,
         'lane': req.lane,
+        'route': req.route,
     }
     if fut.cancelled():
-        return TerminalOutcomeRecord(state='abandoned', **identity)
-    if fut.exception() is not None:
-        return TerminalOutcomeRecord(state='error', **identity)
+        return TerminalOutcomeRecord(state='abandoned', reason=abandoned_reason(fut), **identity)
+    if (exc := fut.exception()) is not None:
+        return TerminalOutcomeRecord(state='error', reason=raised_reason(exc), **identity)
     outcome: MergeOutcome = fut.result()
     return TerminalOutcomeRecord.of_outcome(outcome=outcome, **identity)
 
@@ -476,7 +463,6 @@ async def _enqueue_holding_slot(
     req: MergeRequest,
     event_store: EventStore | None,
     registry: InFlightMergeRegistry | None,
-    retention: TerminalOutcomeRetention | None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
@@ -492,7 +478,7 @@ async def _enqueue_holding_slot(
     holds_slot = registry is not None and registry.primary_entry(branch, req.result) is not None
     try:
         return await enqueue_merge_request(
-            queue, req, event_store, retention=retention, registry=registry,
+            queue, req, event_store, registry=registry,
             task_priority=task_priority, hold=hold, pipeline_depth=pipeline_depth,
         )
     except BaseException:
@@ -554,7 +540,6 @@ async def register_and_enqueue_merge_request(
     event_store: EventStore | None,
     registry: InFlightMergeRegistry | None,
     *,
-    retention: TerminalOutcomeRetention | None = None,
     task_priority: TaskPriorityLookup | None = None,
     pipeline_depth: Callable[[], int] | None = None,
 ) -> bool:
@@ -573,12 +558,7 @@ async def register_and_enqueue_merge_request(
     explicitly to avoid a leak — the same guard
     ``dedupe_merge_request`` uses (:func:`_enqueue_holding_slot`).
 
-    When *retention* is provided it is forwarded to the single
-    :func:`enqueue_merge_request` chokepoint so the dominant workflow path
-    populates the in-memory ring alongside the MCP path (see
-    :func:`dedupe_merge_request`).  Existing call sites in
-    workflow.py pass only positional args so this keyword-only param is
-    backwards-compatible. *pipeline_depth* is forwarded to the same
+    *pipeline_depth* is forwarded to the :func:`enqueue_merge_request`
     chokepoint for merge_queued's ``queue_depth``.
 
     Returns True if the registry slot was newly acquired (caller's branch was
@@ -597,7 +577,7 @@ async def register_and_enqueue_merge_request(
     # Frozen before any await: the holder may release while the enqueue awaits.
     holder = None if acquired else _other_holder(registry, req)
     await _enqueue_holding_slot(
-        queue, req, event_store, registry, retention, task_priority,
+        queue, req, event_store, registry, task_priority,
         pipeline_depth=pipeline_depth,
     )
     if holder is not None:
@@ -847,11 +827,11 @@ async def dedupe_merge_request(
     git_ops: _FindInflightWorktreeP | None = None,
     *,
     liveness_secs: int = INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
-    retention: TerminalOutcomeRetention | None = None,
     live_snapshot: Callable[[], dict] | None = None,
     classifier_git_ops: GitOps | None = None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> MergeDispatchResult:
     """De-dup gate for the merge_request MCP chokepoint.
 
@@ -876,17 +856,10 @@ async def dedupe_merge_request(
     :func:`enqueue_merge_request` directly.  This function is the
     ``merge_request`` MCP tool's entry point only.
 
-    When *retention* is provided it is forwarded to the single
-    :func:`enqueue_merge_request` chokepoint so the MCP path populates
-    the ring alongside the workflow path (see
-    :func:`register_and_enqueue_merge_request`).  Deduplicated requests
-    are NOT recorded — their terminal outcome is owned by the in-flight
-    entry's callback.  However, when *retention* is supplied and an in-flight
-    registry entry is available (and the slot is not reaped as stale; see
-    *live_snapshot* below), the deduplicated request's ``request_id`` is
-    registered as an alias onto the in-flight entry's ``request_id`` via
-    :meth:`TerminalOutcomeRetention.record_alias`, so callers polling the
-    deduplicated id will resolve to the primary outcome once it is recorded.
+    A deduplicated request gets no terminal record of its own: its id is
+    recorded on the in-flight entry (``registry.record_deduplicated``) and
+    published in the primary's ``merge_finalized`` ``absorbed_request_ids``
+    (PRD plans/merge-status-durable-non-landed-prd.md D7).
 
     *live_snapshot* (keyword-only, default None): a zero-argument callable
     that returns the live worker snapshot dict (same shape as
@@ -952,9 +925,14 @@ async def dedupe_merge_request(
     *pipeline_depth* (keyword-only, default None; task 5622) is the merge
     worker's depth accessor, read for merge_queued's ``queue_depth`` only when
     the request is dispatched.
+
+    *task_priority* (keyword-only, default None; task 10118) is the
+    scheduler's tier lookup, read into merge_queued's ``tier``, ``base_tier``
+    and ``pinned`` only when the request is dispatched.
     """
     submission = _Submission(
-        queue, req, event_store, registry, retention, live_snapshot, hold, pipeline_depth,
+        queue, req, event_store, registry, live_snapshot, hold, pipeline_depth,
+        task_priority,
     )
     decided = await _registry_fast_path(submission, git_ops, classifier_git_ops)
     if decided is None and git_ops is not None:
@@ -972,12 +950,13 @@ class _Submission:
     req: MergeRequest
     event_store: EventStore | None
     registry: InFlightMergeRegistry
-    retention: TerminalOutcomeRetention | None
     live_snapshot: Callable[[], dict] | None
     hold: IntakeHold | None = None
     """Taken only when the submission is dispatched (:func:`_dispatch`)."""
     pipeline_depth: Callable[[], int] | None = None
     """Read for merge_queued's ``queue_depth`` only when the submission is dispatched."""
+    task_priority: TaskPriorityLookup | None = None
+    """Read for merge_queued's tier and pin only when the submission is dispatched."""
 
     @property
     def branch(self) -> str:
@@ -1213,17 +1192,16 @@ def _dedupe_onto_entry(
 ) -> MergeDispatchResult:
     """Deduplicate the submission onto the branch's in-flight entry.
 
-    The caller's request_id is registered as an alias onto the primary
-    entry's request_id, so a poll on the deduplicated id resolves to the primary
-    terminal outcome (the deduplicated request never gets its own terminal
-    record).  A stale slot is never deduplicated onto: it is reaped and
-    dispatched fresh, and that request gets its own terminal record.
+    The caller's request_id is recorded on the in-flight entry
+    (``registry.record_deduplicated``), so the primary's ``merge_finalized``
+    row lists it in ``absorbed_request_ids`` and a poll on the deduplicated id
+    resolves to the primary terminal outcome (the deduplicated request never
+    gets its own terminal record).  A stale slot is never deduplicated onto: it
+    is reaped and dispatched fresh, and that request gets its own terminal
+    record.
     """
     branch = submission.branch
     eta = submission.registry.eta_seconds(branch)
-    retention = submission.retention
-    if retention is not None and entry is not None and entry.request_id is not None:
-        retention.record_alias(submission.req.request_id, entry.request_id)
     submission.registry.record_deduplicated(branch, submission.req.request_id)
     emit_merge_deduplicated(submission.event_store, submission.req, source='registry', eta=eta)
     result = MergeDispatchResult(
@@ -1260,10 +1238,10 @@ async def _disk_scan_path(
     )
     if reap_reason is None:
         # ALIVE: deduplicate without enqueuing or reaping.
-        # No alias is registered here: the primary request_id belongs to
-        # a different process, so there is no in-process registry entry
-        # to alias onto.  Callers polling the deduplicated id fall through
-        # to the event-store / git-authority tiers on a ring miss.
+        # No in-process entry records the deduplicated id: the primary
+        # request belongs to a different process, so there is no registry
+        # entry to record it on.  Callers polling the deduplicated id fall
+        # through to the event-store / git-authority tiers.
         logger.info(
             'dedupe_merge_request: request_id=%s deduplicated onto the live merge '
             'worktree %s for branch %r (source=worktree)',
@@ -1402,8 +1380,9 @@ async def _dispatch(submission: _Submission) -> MergeDispatchResult:
     """Enqueue the submission, which already holds its branch's slot."""
     receipt = await _enqueue_holding_slot(
         submission.queue, submission.req, submission.event_store,
-        submission.registry, submission.retention, hold=submission.hold,
+        submission.registry, hold=submission.hold,
         pipeline_depth=submission.pipeline_depth,
+        task_priority=submission.task_priority,
     )
     return MergeDispatchResult(
         dispatched=True,

@@ -22,19 +22,22 @@ import types
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel
+from shared.api_health import ApiHealthGate
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
+from orchestrator.verify_hosts import HostPool
 
 if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
@@ -205,7 +208,7 @@ def wire_live_status_from_get_task(scheduler_mock: MagicMock) -> None:
 # test_whole_tree_scan_timeout_guard.py::TestTimeoutConstants reads the real
 # pyproject with `tomllib` at runtime and fails if the two disagree.  Do NOT
 # add a second copy -- import this one.
-PYPROJECT_DEFAULT_TIMEOUT = 420
+PYPROJECT_DEFAULT_TIMEOUT = 1980
 
 # task 5147: the per-test budget VERIFY passes -- the `--timeout` token in
 # orchestrator/orchestrator.yaml's `test_command`.  A slow test loosens safely
@@ -524,7 +527,11 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #
 # TIMEOUT = 180 + 190 x 4.71 = 1074.9s, rounded UP the 60s pyproject grid to
 # 1080 (the same rounding rule the offline lane's `@pytest.mark.timeout(120)`
-# comment works, and the same `required_timeout_secs` call Row 7 makes).
+# comment works, and the same `required_timeout_secs` call Row 7 makes).  The
+# spawn derivation still prices the scene at 1080, but since task 15546 first
+# raised PYPROJECT_DEFAULT_TIMEOUT past it the never-narrow floor below binds,
+# so the constant equals PYPROJECT_DEFAULT_TIMEOUT: the larger of the two, as
+# TestDeepLandingSceneBudget pins.
 #
 # DELIBERATELY NOT DERIVED FROM DEEP_GATE_SCENE_TEST_TIMEOUT despite both
 # being deep merge-queue scenes.  That constant is scoped to ONE class in a
@@ -538,9 +545,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #
 # THREE CEILINGS it sits under, not two, all pinned by
 # TestDeepLandingSceneBudget:
-#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
+#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- the constant is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
-#   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
+#   * `>= PYPROJECT_DEFAULT_TIMEOUT` -- the never-narrow rule
 #     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
@@ -550,10 +557,9 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #     300, so a value can now clear the verify edge while narrowing the
 #     ambient one.  That is not hypothetical -- the same commit recorded its
 #     own casualty, HEAVY_BARRIER_TEST_TIMEOUT, left at 300 below the default
-#     it used to equal until task 5572 re-derived it to 540.  1080 clears 420
-#     today, so this pin changes
-#     nothing now; it exists so a future re-derivation landing somewhere like
-#     360 cannot satisfy the verify edge and reproduce that gap in silence;
+#     it used to equal until task 5572 re-derived it to 540.  Since task 15546
+#     this is the floor that binds: the ini default (PYPROJECT_DEFAULT_TIMEOUT)
+#     exceeds the spawn derivation (1080);
 #   * `<= verify_command_timeout_secs` (7200, orchestrator/orchestrator.yaml)
 #     -- a per-test backstop larger than the whole verify run's own budget
 #     could never fire, so it would be no backstop at all.
@@ -576,7 +582,7 @@ DEEP_LANDING_PARK_WAIT_SECS = 60
 DEEP_LANDING_ADOPT_WAIT_SECS = 120
 DEEP_LANDING_SCENE_SPAWN_BUDGET = 190
 DEEP_LANDING_SCENE_BOUNDED_WAIT_SECS = DEEP_LANDING_PARK_WAIT_SECS + DEEP_LANDING_ADOPT_WAIT_SECS
-DEEP_LANDING_SCENE_TEST_TIMEOUT = 1080
+DEEP_LANDING_SCENE_TEST_TIMEOUT = 1980
 DEEP_LANDING_SCENE_BUDGET = SpawnBudget(
     DEEP_LANDING_SCENE_SPAWN_BUDGET,
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
@@ -1325,8 +1331,12 @@ async def reap_leaked_aiosqlite_connections() -> int:
     return closed
 
 
+def _no_remote_verify_runner(host: object) -> NoReturn:
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+
+
 def _init_harness_state_for_test(h: Harness) -> None:
-    """Initialise task-1327 AFK-hardening digest counters on a __new__-built Harness.
+    """Initialise the state every __new__-built Harness needs: digest counters, the api-health policy and the no-remote-host verify pool.
 
     Fixtures that construct ``Harness`` via ``Harness.__new__(Harness)`` and
     manually set only the attributes their tests exercise must call this helper
@@ -1344,8 +1354,24 @@ def _init_harness_state_for_test(h: Harness) -> None:
     """
     # task 1449: delegates to canonical method so no values are duplicated here
     h._init_digest_state()
+    # Task 3327: every invocation the harness makes reports to its
+    # provider-health policy.  Harness.__init__ builds the gate from
+    # config.api_health; fixtures set h.config only after this call, so the
+    # gate starts at the package-default thresholds and the policy retunes it
+    # from the late-bound config at each report, as it does in production.
+    h._api_health = ApiHealthPolicy(ApiHealthGate(), lambda: h.config.api_health)
     # Unprepared, so it never reads the config it holds: fixtures set h.config later.
     h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
+    # The pool Harness.__init__ builds when no remote verify host is configured.
+    h._host_pool = HostPool(
+        (), runner_for=_no_remote_verify_runner, quarantine=set(),
+        on_unavailable=lambda _host, _exc: None,
+    )
+    # Task 11735: what reload_config's verify-host reconcile reads, as
+    # Harness.__init__ leaves them with no remote host and no merge worker.
+    h._deployed_sha = None
+    h._merge_worker = None
+    h._declared_remote_hosts = 0
 
 
 _LANE_TIMING_INPUTS = (

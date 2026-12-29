@@ -1,7 +1,7 @@
 """T2: verify-admission config knobs + green-tier reload registration
 (task 2390; PRD plans/verify-oversubscription-control-prd.md).
 
-Fixtures are kept MODULE-LOCAL (not conftest.py) — a conftest.py edit trips
+Fixtures are kept out of conftest.py — a conftest.py edit trips
 verify.py's has_conftest and forces the merge-time verify to fall back to
 running the full owning-package suite instead of a scoped subset (mirrors
 test_config_psi_admission_reload.py's stated rationale).
@@ -15,12 +15,12 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
 
 import pytest
 import yaml
 from _gate_fixtures import TEST_DEPLOYED_SHA
 from _loop_settle import settle
+from _yaml_reload_harness import yaml_reload_harness
 from pydantic import ValidationError
 
 from orchestrator.config import (
@@ -28,12 +28,7 @@ from orchestrator.config import (
     OrchestratorConfig,
     apply_reload,
     diff_config,
-    load_config,
 )
-from orchestrator.deployed_sha import DeployedSha
-from orchestrator.event_store import EventStore
-from orchestrator.harness import Harness
-from orchestrator.run_store import RunStore
 from orchestrator.verify import admission_policy
 from orchestrator.verify_admission_gate import (
     AdmissionGate,
@@ -271,44 +266,23 @@ _LAPTOP_RUNNER = {
 }
 
 
-def _write_admission_yaml(
-    path: Path, slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
-) -> None:
-    fields: dict[str, Any] = {
+def _admission_doc(
+    slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
         'verify_admission_slots_dir': str(slots_dir),
         'verify_admission_task_slots': task_slots,
         'verify_admission_order': 'arrival',
     }
     if runners:
-        fields['verify_runners'] = list(runners)
-    path.write_text(yaml.safe_dump(fields))
+        doc['verify_runners'] = list(runners)
+    return doc
 
 
-def _make_reload_harness(
-    tmp_path: Path, monkeypatch, *,
-    runners: tuple[dict[str, str], ...] = (), deployed_sha: DeployedSha | None = None,
-) -> tuple[Harness, Path]:
-    """A Harness whose config the REAL load_config() reads off an on-disk YAML,
-    so a later YAML edit plus ``harness.reload_config()`` is the operator's path.
-
-    With *runners* and a *deployed_sha*, Harness.__init__ builds its HostPool
-    over those remote hosts, as production does.
-
-    Mirrors test_config_reload_integration_gate.py::_make_reload_harness (copied,
-    not imported: a test file never imports another test file).
-    """
-    config_path = tmp_path / 'orchestrator.yaml'
-    _write_admission_yaml(config_path, tmp_path / 'slots', task_slots=1, runners=runners)
-    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
-    if runners:
-        # conftest.py's autouse env sets ORCH_VERIFY_RUNNERS='[]', which ranks above the YAML.
-        monkeypatch.delenv('ORCH_VERIFY_RUNNERS')
-
-    harness = Harness(load_config(), deployed_sha=deployed_sha)
-    harness._run_store = MagicMock(spec=RunStore)
-    harness._run_id = 'run-test-0001'
-    harness.event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
-    return harness, config_path
+def _write_admission_yaml(
+    path: Path, slots_dir: Path, *, task_slots: int, runners: tuple[dict[str, str], ...] = (),
+) -> None:
+    path.write_text(yaml.safe_dump(_admission_doc(slots_dir, task_slots=task_slots, runners=runners)))
 
 
 class _Legs:
@@ -349,7 +323,9 @@ class TestReloadReoffersQueuedTurns:
     @pytest.mark.asyncio
     @pytest.mark.defect('explore:20261202T072310:1')
     async def test_a_raised_slot_count_grants_both_queued_waiters(self, tmp_path, monkeypatch):
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(
+            tmp_path, monkeypatch, _admission_doc(tmp_path / 'slots', task_slots=1),
+        )
         gate = gate_for(Path(harness.config.verify_admission_slots_dir))
         legs = _Legs(gate, lambda: admission_policy(harness.config))
 
@@ -374,8 +350,10 @@ class TestReloadReoffersQueuedTurns:
     async def test_a_raised_slot_count_grants_a_remote_hosts_queued_waiter(
         self, tmp_path, monkeypatch,
     ):
-        harness, config_path = _make_reload_harness(
-            tmp_path, monkeypatch, runners=(_LAPTOP_RUNNER,), deployed_sha=TEST_DEPLOYED_SHA,
+        harness, config_path = yaml_reload_harness(
+            tmp_path, monkeypatch,
+            _admission_doc(tmp_path / 'slots', task_slots=1, runners=(_LAPTOP_RUNNER,)),
+            deployed_sha=TEST_DEPLOYED_SHA,
         )
         pool = harness._host_pool
         assert pool.hosts == (_LAPTOP,)

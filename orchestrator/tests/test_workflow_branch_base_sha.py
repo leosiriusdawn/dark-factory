@@ -81,7 +81,7 @@ def _make_workflow(
 
 async def _setup(wf: TaskWorkflow) -> None:
     """Dispatch-time setup, with the .task/ contamination scan stubbed."""
-    with patch('orchestrator.workflow._run', new=AsyncMock(return_value=(0, '', ''))):
+    with patch('orchestrator.workflow.run_in_worktree_triple', new=AsyncMock(return_value=(0, '', ''))):
         await wf._setup_worktree_and_artifacts('101')
 
 

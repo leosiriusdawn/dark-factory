@@ -5,8 +5,8 @@
 module boundary, the pre-verify disk guard, the merge gate decision (narrow
 or full, docs/narrow-merge-gate.md), task-file derivation and the wire spec,
 the runner pool, dispatch with the ENOSPC and infra-transient retry
-budgets, flake-observation recording, and then exactly one of the land-time
-cross-check of a remote green
+budgets, flake-observation recording, harness-gate would-take recording, and
+then exactly one of the land-time cross-check of a remote green
 (``orchestrator/src/orchestrator/merge_lane/verify_cross_check.py``), the
 red-verify outcome
 (``orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py``), or
@@ -20,7 +20,7 @@ import dataclasses
 import functools
 import logging
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, MutableMapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -34,6 +34,7 @@ from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.harness_gate_would_take import record_would_take
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
 from orchestrator.merge_lane.known_red import Cover, MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
@@ -41,10 +42,6 @@ from orchestrator.merge_lane.known_red_pass import dispatch_cover, unowned_ids, 
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import VerdictSink, verdict_facts
 from orchestrator.merge_lane.ports import VerifyPort
-from orchestrator.merge_lane.retry_verify_env import (
-    assemble_retry_verify_env,
-    build_attempt0_payload,
-)
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_lane.verify_cross_check import CrossCheck, cross_check_remote_green
 from orchestrator.merge_lane.verify_failure_outcome import (
@@ -197,18 +194,15 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
-    shadow_baseline_sink: dict[str, str] | None = None,
     quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
@@ -237,18 +231,15 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
-    shadow_baseline_sink: dict[str, str] | None = None,
     quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
@@ -276,18 +267,15 @@ async def run_post_merge_verify(
     req: MergeRequest,
     merge_wt: Path,
     *,
-    timeouts: dict[str, int],
-    enospc_retries: dict[str, int],
+    timeouts: MutableMapping[str, int],
+    enospc_retries: MutableMapping[str, int],
     max_timeouts: int,
     max_enospc: int,
     verifier: VerifyPort,
-    max_narrowed: int = 1,
-    narrowed_retries: dict[str, int] | None = None,
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
     verdict_sink: VerdictSink | None = None,
-    shadow_baseline_sink: dict[str, str] | None = None,
     quarantine_divergent: Callable[[str, str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
     runner: VerifyRunner | None = None,
@@ -323,17 +311,6 @@ async def run_post_merge_verify(
             Required: the worker passes its own (``PRODUCTION_VERIFIER`` in
             production), so a verifier's cross-check and dry-run always run
             through that same verifier.
-        max_narrowed: Budget for the classified-infra-transient retry loop
-            (task 2835) when this call's failed-only retry was actually
-            NARROWED — the D2 producer built a payload from attempt-0's own
-            result and merged ``retry_env``.  A non-narrowed retry (flag off,
-            a payload that could not be built or corroborated, or a remote
-            dispatch) always uses ``max_enospc`` instead.
-        narrowed_retries: Per-task counter dict for the narrowed budget
-            above, mirroring ``enospc_retries`` but DECOUPLED from it (an
-            earlier ENOSPC event never starves a narrowed retry, and vice
-            versa).  ``None`` (default) is normalized to a fresh, throwaway
-            ``{}`` local to this call.
         on_result: Optional callback invoked with the final
             :class:`~orchestrator.verify.VerifyResult` BEFORE the pass/fail
             branch.  Used by :class:`SpeculativeMergeWorker` to capture warm
@@ -347,12 +324,6 @@ async def run_post_merge_verify(
             verify that raises hand it nothing, and a failed delivery is logged,
             never raised.  The lane's in-flight verify passes a
             ``observation.py::VerdictCapture``.
-        shadow_baseline_sink: Optional mutable out-param (PRD
-            verify-retry-failed-only D4, §5.4).  When supplied AND this call
-            actually narrowed the retry, the attempt-0 ``debug_verdicts`` ∪
-            ``release_verdicts`` map is copied into it, so the worker can union
-            it with the PARTIAL narrowed-retry warm output before storing the
-            warm shadow baseline (no phantom ``only_cold`` divergence).
         quarantine_divergent: The divergence-quarantine sink for the land-time
             cross-check (task 2822): on a remote PASS / local trust-anchor FAIL
             split it is handed the remote's name and the bench reason
@@ -471,10 +442,8 @@ async def run_post_merge_verify(
         effective_module_configs=effective_module_configs,
         timeouts=timeouts, enospc_retries=enospc_retries,
         max_timeouts=max_timeouts, max_enospc=max_enospc, verifier=verifier,
-        max_narrowed=max_narrowed,
-        narrowed_retries={} if narrowed_retries is None else narrowed_retries,
         event_store=event_store, merge_sha=merge_sha, on_result=on_result,
-        verdict_sink=verdict_sink, shadow_baseline_sink=shadow_baseline_sink,
+        verdict_sink=verdict_sink,
         quarantine_divergent=quarantine_divergent, keep_worktrees=keep_worktrees,
         runner=runner, escalation_queue=escalation_queue, halt_hook=halt_hook,
         dry_run_handles=dry_run_handles,
@@ -495,18 +464,15 @@ class _PostMergeVerify:
     req: MergeRequest
     merge_wt: Path
     effective_module_configs: list[ModuleConfig]
-    timeouts: dict[str, int]
-    enospc_retries: dict[str, int]
+    timeouts: MutableMapping[str, int]
+    enospc_retries: MutableMapping[str, int]
     max_timeouts: int
     max_enospc: int
     verifier: VerifyPort
-    max_narrowed: int
-    narrowed_retries: dict[str, int]
     event_store: EventStore | None
     merge_sha: str
     on_result: Callable[[VerifyResult], None] | None
     verdict_sink: VerdictSink | None
-    shadow_baseline_sink: dict[str, str] | None
     quarantine_divergent: Callable[[str, str], None] | None
     keep_worktrees: Collection[Path] | None
     runner: VerifyRunner | None
@@ -549,6 +515,11 @@ class _PostMergeVerify:
         return self.req.task_id
 
     @property
+    def _own_gate_base(self) -> str | None:
+        """The delta base of a verify whose gate this dispatcher decides; None with no narrow_gate_base or for a history leg."""
+        return self.narrow_gate_base if self.history_leg_command is None else None
+
+    @property
     def archive_root(self) -> Path:
         return verify_logs_dir(self.req.config.project_root)
 
@@ -574,14 +545,11 @@ class _PostMergeVerify:
         """
         if self.decided_gate is not None:
             return self.decided_gate.decision
-        if (
-            self.narrow_gate_base is None
-            or self.history_leg_command is not None
-            or not self.req.config.narrow_merge_gate.enabled
-        ):
+        base_sha = self._own_gate_base
+        if base_sha is None or not self.req.config.narrow_merge_gate.enabled:
             return None
         return await narrow_merge_gate_decision(
-            self.merge_wt, self.req.config, base_sha=self.narrow_gate_base, merge_sha=self.merge_sha,
+            self.merge_wt, self.req.config, base_sha=base_sha, merge_sha=self.merge_sha,
         )
 
     def _under_gate(self, decision: NarrowGateDecision | None) -> _PostMergeVerify:
@@ -679,6 +647,7 @@ class _PostMergeVerify:
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
@@ -812,7 +781,7 @@ class _PostMergeVerify:
         max_retries=0 inside the pool: post-merge verify hangs are usually
         deterministic, so only the two classified retries below re-dispatch.
         An ENOSPC red takes the prune-and-retry; any other infra-transient
-        red the bounded (possibly narrowed) retry loop — never both.  A
+        red the bounded retry loop — never both.  A
         REMOTE run's disk-full red (:func:`infra_red` is ``DISK_FULL``, so an
         unscoped-gate red carrying disk-full text stays a red) raises
         ``RunnerUnavailable('host_disk_pressure')`` instead (task 7038):
@@ -877,11 +846,8 @@ class _PostMergeVerify:
     ) -> list[VerifyResult]:
         """The bounded retry of a classified infra-transient red (task ν, verify-scope-inversion-prd.md).
 
-        A NARROWED (failed-only) retry earns its own budget
-        (max_narrowed/narrowed_retries, task 2835), decoupled from the legacy
-        enospc_retries/max_enospc budget so an unrelated earlier ENOSPC can
-        never starve it; a non-narrowed retry shares the legacy budget.
-        reverify_member_solo never sets retry_failed_only; its budget is
+        Every retry re-runs the full gate on the
+        enospc_retries/max_enospc budget.  reverify_member_solo's budget is
         pinned by
         orchestrator/tests/test_merge_queue_train_attribution.py::TestReverifyMemberSoloContract::test_persistent_infra_transient_red_earns_one_full_retry
 
@@ -889,63 +855,19 @@ class _PostMergeVerify:
         storm-escape): a retry whose fresh category flips to a deterministic
         red exits at once and falls through to the generic block.
         """
-        narrowed_spec = await self._narrowed_retry_spec(first, spec)
-        narrowed = narrowed_spec is not None
-        if narrowed_spec is not None:
-            spec = narrowed_spec
-        retries, budget = (
-            (self.narrowed_retries, self.max_narrowed) if narrowed
-            else (self.enospc_retries, self.max_enospc)
-        )
+        retries, budget = self.enospc_retries, self.max_enospc
         attempts: list[VerifyResult] = []
         verify = first
         while _infra_transient_red(verify) and retries.get(self.task_id, 0) < budget:
             retries[self.task_id] = retries.get(self.task_id, 0) + 1
             logger.warning(
                 'Task %s: post-merge verify classified infra-transient '
-                '(category=%s); retrying verify (attempt=%d, budget=%d, narrowed=%s)',
-                self.task_id, verify.category, retries[self.task_id], budget, narrowed,
+                '(category=%s); retrying verify (attempt=%d, budget=%d)',
+                self.task_id, verify.category, retries[self.task_id], budget,
             )
             verify = await self._redispatch(pool, spec, retries[self.task_id])
             attempts.append(verify)
         return attempts
-
-    async def _narrowed_retry_spec(
-        self, attempt0_result: VerifyResult, spec: MergeVerifySpec,
-    ) -> MergeVerifySpec | None:
-        """The retry's spec narrowed to attempt-0's did-not-pass subset, or None to retry FULL.
-
-        Failed-only merge-verify retry PRODUCER (PRD verify-retry-failed-only
-        D2, re-wired in task 3059), built from THIS call's own attempt-0
-        result: build_attempt0_payload, then the INV-3 tree-OID corroboration
-        in assemble_retry_verify_env.  Guarded by req.retry_failed_only (D1,
-        task 2833).  Every fail-safe route returns None, so the retry runs
-        FULL on the legacy budget; a REMOTE dispatch skips the producer
-        altogether (verify_runner.py::MergeVerifySpec).  On a narrowed retry
-        the attempt-0 verdict map is copied into the shadow-baseline sink
-        (D4, §5.4) — only here, so an uncorroborated tree never seeds a stale
-        baseline.
-        """
-        if not self.req.retry_failed_only or self.runner is not None:
-            return None
-        # spec.verify_env is attempt-0's OWN build environment; threading it
-        # makes the `cargo nextest list` probe model the same build the verify
-        # performs — without it a warm lane's probe compiles cold.
-        attempt0 = await build_attempt0_payload(
-            self.merge_wt, attempt0_result, verify_env=spec.verify_env
-        )
-        if attempt0 is None:
-            return None
-        retry_env = await assemble_retry_verify_env(
-            self.git_ops, self.req, self.merge_wt, attempt0
-        )
-        if retry_env is None:
-            return None
-        if self.shadow_baseline_sink is not None:
-            self.shadow_baseline_sink.update(
-                {**attempt0.debug_verdicts, **attempt0.release_verdicts}
-            )
-        return dataclasses.replace(spec, verify_env={**spec.verify_env, **retry_env})
 
     async def _record_observations(self, attempts: list[VerifyResult]) -> None:
         """Record EVERY attempt's flake observations, oldest first (task ε).
@@ -1053,6 +975,19 @@ class _PostMergeVerify:
             'runner': self._verdict_host(verify, dispatched),
         })
 
+    async def _record_harness_would_take(
+        self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
+    ) -> None:
+        """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
+        base_sha = self._own_gate_base
+        if base_sha is None:
+            return
+        await record_would_take(
+            self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
+            base_sha=base_sha, merge_sha=self.merge_sha, verdict=verify,
+            runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
+        )
+
     def _verdict_host(self, verify: VerifyResult, dispatched: VerifyResult) -> str:
         """The host whose verdict *verify* is: the handed remote for its own dispatched verdict, else local."""
         return self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
@@ -1086,7 +1021,7 @@ class _PostMergeVerify:
             event_store=self.event_store, escalation_queue=self.escalation_queue,
             dry_run_handles=self.dry_run_handles,
             main_health_probe_handles=self.main_health_probe_handles,
-            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
+            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha, merge_sha=self.merge_sha or None,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
             own_members=self.chain_items,
             on_main_probe_answer=(

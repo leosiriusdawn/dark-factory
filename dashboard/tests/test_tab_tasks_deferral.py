@@ -34,12 +34,14 @@ from _deferral_fixture import (
     raw_rows,
     second_project_fixture,
     status_map,
+    write_fixture_escalations,
 )
 from _jsx_source_helpers import ScriptTagCollector, assert_script_loads_before
 from shared.process_identity import capture
 
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import collect_tasks_with_counts
+from dashboard.data.escalation_corpus import corpus_queues, serve_corpus
 
 _CELL_SRC = '/static/redux/deferral_cell.js'
 _JS_DIR = Path(__file__).parent / 'js'
@@ -87,10 +89,10 @@ async def _collected_entry(
     """*fixture* served to the real collector for one root: its label and wire entry."""
     root.mkdir(parents=True, exist_ok=True)
     canned = CannedMCP(rows=raw_rows(fixture), status_map=status_map(fixture))
+    config = DashboardConfig(project_root=root)
+    await serve_corpus(corpus_queues(config), now=NOW, wait_seconds=None)
     with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-        snapshots = await collect_tasks_with_counts(
-            client, DashboardConfig(project_root=root), now=NOW,
-        )
+        snapshots = await collect_tasks_with_counts(client, config, now=NOW)
     ((label, snapshot),) = snapshots.items()
     return label, snapshot.to_wire()
 
@@ -115,6 +117,7 @@ async def render_payload(tmp_path, dummy_client, monkeypatch) -> dict[str, Any]:
     assert live_holder is not None
     first = deferral_fixture(now=NOW, live_holder=live_holder)
     second = second_project_fixture(now=NOW)
+    write_fixture_escalations(tmp_path / 'alpha')
     first_label, first_entry = await _collected_entry(first, tmp_path / 'alpha', dummy_client)
     second_label, second_entry = await _collected_entry(second, tmp_path / 'beta', dummy_client)
     return {

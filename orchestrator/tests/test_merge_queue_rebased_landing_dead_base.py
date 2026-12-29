@@ -55,6 +55,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -70,6 +71,7 @@ from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import REGISTERED_MODULE, NarrowGateRecorder, scene_config_with_registry
 from _orch_helpers import wait_responsive
 from _verify_result_doubles import real_verify_result
+from shared.branch_names import QueuedBranch
 from test_merge_queue_concurrent_verify import (
     _gated_runner,
     _inject_two_host_allocator,
@@ -79,9 +81,9 @@ from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import LeaseActivity, QueuedBranch
+from orchestrator.merge_lane.types import LeaseActivity
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig

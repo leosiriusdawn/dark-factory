@@ -30,6 +30,7 @@ from shared.task_text_fingerprint import TaskTextDrift
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.roles import ARCHITECT, ARCHITECT_PLAN_TOOLS_RECIPE
 from orchestrator.artifacts import Plan
+from orchestrator.branch_growth import BranchTouched, GrowthFiring
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.plan_descope import DoneStepIntegrityVerdict
 from orchestrator.review_lineage import RetiredReview
@@ -182,6 +183,8 @@ _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
         integrity_refusal=_SPOT_INTEGRITY_REFUSAL,
         rulings=_SPOT_RULINGS,
         retired_reviews=_SPOT_RETIRED_REVIEWS,
+        growth=GrowthFiring(branch_commits=27, reviewed_at_commits=4, threshold=20),
+        branch_touched=BranchTouched.read(('a.py', 'orchestrator/x.py')),
     ),
     'completion': _dispatch('build_plan_completion_prompt', _SPOT_TASK, _SPOT_PLAN),
     'completion_with_optional_sections': _dispatch(

@@ -26,6 +26,7 @@ from escalation.models import Escalation
 
 from orchestrator import workflow
 from orchestrator.event_store import EventStore
+from orchestrator.failing_test_owner import failing_tests_of_verify
 from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
@@ -66,8 +67,8 @@ livelock for every task whose verify runs against a red main."""
 AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[str | None]]
 
 #: Told ``(verdict, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned: the
-#: PREEXISTING verdict, with what main was seen failing, and the task the auto-heal ensured, None when
-#: none was (tasks 12439, 15254).
+#: PREEXISTING verdict, with what main failed twice, and the task the auto-heal ensured, None when
+#: none was (tasks 12439, 15254, 15275).
 ConfirmedBreak = Callable[[MainProbeVerdict, str | None], Awaitable[None]]
 """The lane's response to a confirmed, still-fresh pre-existing break."""
 
@@ -121,6 +122,7 @@ def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOut
             verify.category or '', verify.cause_hint, probe_sha,
         ),
         disposition=MergeFailureDisposition.MAIN_RED,
+        failing_tests=failing_tests_of_verify(verify.failing_test_ids, verify.failing_test_ids_by_module),
     )
 
 
@@ -259,7 +261,9 @@ async def classify_main_health_red(
     if not verdict.is_preexisting:
         return None
     outcome = _build_main_health_outcome(verify, verdict.main_sha)
-    _emit_merge_attempt(event_store, req.task_id, OutcomeKind.main_health_red)
+    _emit_merge_attempt(
+        event_store, req.task_id, OutcomeKind.main_health_red, main_sha=verdict.main_sha,
+    )
     return outcome
 
 
@@ -444,6 +448,7 @@ async def _run_deferred_main_health_probe(
         event_store, req.task_id, OutcomeKind.main_health_red,
         origin_host='local' if origin_is_local else 'remote',
         probe_host='local',
+        main_sha=verdict.main_sha,
     )
     fix_task_id: str | None = None
     if auto_heal is not None:

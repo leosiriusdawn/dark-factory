@@ -121,7 +121,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.DEFERRED,
             TaskStatus.PENDING,
-        ),  # planning-mode commit fused-memory/src/fused_memory/server/tools.py::create_mcp_server.commit_planning
+        ),  # planning-mode commit fused-memory/src/fused_memory/server/tools.py::create_mcp_server.commit_planning; deferral sweep deferral_sweep.py::run_deferral_sweep_pass
         # block
         (
             TaskStatus.IN_PROGRESS,

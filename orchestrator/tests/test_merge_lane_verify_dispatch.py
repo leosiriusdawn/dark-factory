@@ -37,6 +37,7 @@ from _merge_lane_fakes import (
 )
 from _narrow_remote_host import DOCS_CHANGE, seeded_decision
 from _orch_helpers import wait_responsive
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Evidence, MergeEvidenceViolation
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -89,7 +90,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     NoHost,
     ParkedDispatch,
-    QueuedBranch,
     RealMergeItem,
     RemergeBase,
     RemergeReason,
@@ -424,8 +424,8 @@ class _Scene:
             halt=self.halt,
             lane_context=LaneVerifyContext(
                 retry_budgets=lambda: VerifyRetryBudgets(
-                    timeouts={}, enospc_retries={}, narrowed_retries={},
-                    max_timeouts=3, max_enospc=1, max_narrowed=2,
+                    timeouts={}, enospc_retries={},
+                    max_timeouts=3, max_enospc=1,
                 ),
                 event_store=lambda: event_store,
                 escalation_queue=lambda: self.escalations,

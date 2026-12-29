@@ -12,9 +12,12 @@ import logging
 from pathlib import Path
 
 import pytest
+from shared.session_trigger import SessionCause, SessionTrigger, SpawnSite, TriggerKind
 
-from orchestrator.artifacts import AGENT_SESSION_SCHEMA_VERSION, TaskArtifacts
+from orchestrator.artifacts import AGENT_SESSION_SCHEMA_VERSION, AgentSession, TaskArtifacts
 from orchestrator.invocation_sidecar import InvocationSidecar
+
+FIRST_ATTEMPT = SessionCause(TriggerKind.FIRST_ATTEMPT).at(SpawnSite.IMPLEMENTER_ITERATION)
 
 
 @pytest.fixture
@@ -30,6 +33,7 @@ def _open(
     resuming: bool,
     planned_session_id: str,
     planned_resume_count: int = 0,
+    trigger: SessionTrigger = FIRST_ATTEMPT,
 ) -> InvocationSidecar:
     return InvocationSidecar.open(
         artifacts,
@@ -38,6 +42,7 @@ def _open(
         planned_session_id=planned_session_id,
         planned_resume_count=planned_resume_count,
         resuming=resuming,
+        trigger=trigger,
     )
 
 
@@ -61,7 +66,7 @@ def test_a_resuming_open_names_the_resumed_session_at_once(artifacts: TaskArtifa
     assert session.resume_count == 3
     assert session.task_id == '42'
     assert session.role == 'implementer'
-    assert session.schema_version == AGENT_SESSION_SCHEMA_VERSION == 2
+    assert session.schema_version == AGENT_SESSION_SCHEMA_VERSION == 3
     assert sidecar.started_session_id == 'r1'
 
 
@@ -100,6 +105,52 @@ def test_a_cap_hit_rearm_of_the_planned_session_keeps_its_count(artifacts: TaskA
     assert session is not None
     assert (session.session_id, session.resume_count) == ('r1', 3)
     assert count == 3
+
+
+def test_record_start_persists_the_sessions_trigger(artifacts: TaskArtifacts):
+    trigger = SessionCause(TriggerKind.TASK_VERIFY_RED, event_id=7).at(SpawnSite.DEBUGGER)
+    sidecar = _open(artifacts, resuming=False, planned_session_id='s1', trigger=trigger)
+
+    sidecar.record_start('s1')
+
+    session = artifacts.read_agent_session()
+    assert session is not None
+    assert session.trigger is not None
+    assert session.trigger == trigger.to_event_data()
+    assert SessionTrigger.from_event_data(session.trigger) == trigger
+
+
+def test_a_resuming_open_persists_the_resumed_trigger(artifacts: TaskArtifacts):
+    trigger = SessionCause(TriggerKind.REVIEW_ISSUES, review_cycle=1).at(
+        SpawnSite.IMPLEMENTER_ITERATION,
+    ).resumed('r1')
+
+    _open(artifacts, resuming=True, planned_session_id='r1', trigger=trigger)
+
+    session = artifacts.read_agent_session()
+    assert session is not None
+    assert session.trigger == trigger.to_event_data()
+
+
+def test_a_v2_mapping_reads_no_trigger():
+    session = AgentSession.from_mapping({
+        'session_id': 'sess-v2', 'role': 'debugger', 'started_at': 'now',
+        'owner_pid': 1, 'task_id': '42', 'resume_count': 1, 'schema_version': 2,
+    })
+
+    assert session.trigger is None
+    assert session.schema_version == 2
+
+
+def test_every_write_emits_schema_version_3(artifacts: TaskArtifacts):
+    artifacts.write_agent_session('s0', 'implementer', 'now', task_id='42')
+    untriggered = artifacts.read_agent_session()
+    _open(artifacts, resuming=True, planned_session_id='r1')
+    triggered = artifacts.read_agent_session()
+
+    assert untriggered is not None and triggered is not None
+    assert (untriggered.schema_version, triggered.schema_version) == (3, 3)
+    assert untriggered.trigger is None
 
 
 def test_without_artifacts_nothing_is_written_but_the_session_is_tracked(caplog):

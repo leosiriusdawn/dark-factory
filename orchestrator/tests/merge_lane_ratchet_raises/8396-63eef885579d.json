@@ -1,0 +1,12 @@
+{
+  "task_id": "8396",
+  "reason": "net-additive selector wiring test: orchestrator/tests/test_task_selector_wiring.py drives the workflow's post-rebase re-verify through TaskWorkflow._rebase_before_enqueue (the pattern test_workflow_verify_cache.py uses for the same site) and the harness's workflow build through Harness._run_slot (the pattern test_harness_host_pool.py uses), +1 private_reads each; neither site has a public entry that reaches it",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6259,
+      "current": 6261
+    }
+  ]
+}

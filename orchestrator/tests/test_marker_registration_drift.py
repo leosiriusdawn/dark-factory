@@ -46,10 +46,9 @@ omitted:
 * ``pytest.param(marks=...)`` and ``item.add_marker(...)`` are not swept —
   zero uses under ``orchestrator/tests/`` today (grep-verified);
 * an aliased pytest import (``import pytest as _pytest``) would not be
-  recognised as a marker application — two such aliases exist today
-  (test_overlap_footprint.py, test_multihost_verify_integration.py) but both
-  use the alias only for ``.raises``, never ``.mark``, so this is a real but
-  currently-inert gap;
+  recognised as a marker application — one such alias exists today, in
+  test_multihost_verify_integration.py, but it is used only for ``.raises``,
+  never ``.mark``, so this is a real but currently-inert gap;
 * sibling packages (shared, fused-memory, escalation) have their own markers
   (e.g. ``integration``) and no equivalent guard, except for ``defect`` and
   ``criterion``: ``TestDefectMarkersRegisteredInEveryMember`` requires both in
@@ -107,10 +106,9 @@ def _applied_marker_names(source: str) -> frozenset[str]:
     ``pytest.param(marks=...)`` and ``item.add_marker(...)`` are not swept —
     zero uses under ``orchestrator/tests/`` today (grep-verified); nor is a
     marker applied through an aliased pytest import
-    (``import pytest as _pytest``) — two such aliases exist today
-    (test_overlap_footprint.py, test_multihost_verify_integration.py) but
-    both use the alias only for ``.raises``, never ``.mark``, so this is a
-    real but currently-inert gap.
+    (``import pytest as _pytest``) — one such alias exists today, in
+    test_multihost_verify_integration.py, but it is used only for
+    ``.raises``, never ``.mark``, so this is a real but currently-inert gap.
 
     LOUD ON FAILURE — the OPPOSITE of ``pytest_markers``' fail-safe polarity:
     a ``SyntaxError`` from ``ast.parse`` is left to propagate rather than

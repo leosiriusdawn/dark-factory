@@ -13,7 +13,8 @@ same three steps over a :class:`~orchestrator.merge_lane.cas_cursor.CasCursor`:
 How a gate runs stays with the caller: a train awaits it inline, while a
 single branch parks it across ``_finalize_inflight`` calls and may turn it
 into a re-dispatch.  The caller reaches main and its own ``merge_attempt``
-emitter through a :class:`CasLoopPorts` adapter.
+emitter through a :class:`CasLoopPorts` adapter, which also hears of every
+retry spent, so a landing can keep its count across a restart.
 """
 from __future__ import annotations
 
@@ -42,6 +43,10 @@ class CasLoopPorts(Protocol):
         self, kind: OutcomeKind, *, attempt: int, gate_clearance: GateClearance | None = None,
     ) -> None:
         """Emit one ``merge_attempt`` row for this landing."""
+        ...
+
+    def retry_spent(self, cursor: CasCursor) -> None:
+        """A retry was spent: *cursor* carries the new total."""
         ...
 
 
@@ -105,4 +110,6 @@ def _spend_or_exhaust(
     spent = cursor.spend(budget)
     if isinstance(spent, CasExhausted):
         ports.record(OutcomeKind.cas_exhausted, attempt=spent.attempt)
+    else:
+        ports.retry_spent(spent)
     return spent

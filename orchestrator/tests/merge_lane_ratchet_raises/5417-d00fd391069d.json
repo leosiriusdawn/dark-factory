@@ -1,0 +1,18 @@
+{
+  "task_id": "5417",
+  "reason": "net-additive: harness_gate_would_take.py gains full_gate_record and RedClass, the would-take row's full-gate verdict record; no existing path changes",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py",
+      "baseline": 8,
+      "current": 13
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7274,
+      "current": 7279
+    }
+  ]
+}

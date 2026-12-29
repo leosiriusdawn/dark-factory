@@ -36,10 +36,10 @@ from _lane_episode_fakes import Clock, FakeLedgerClient
 from _merge_lane_fakes import lane_scene_config
 from _orch_helpers import make_placeholder_future, pydantic_spec
 from escalation.models import Escalation
+from shared.branch_names import QueuedBranch
 
 from orchestrator import guard_state
 from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import (
     EPISODES_FILE,

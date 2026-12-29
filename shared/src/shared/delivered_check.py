@@ -1,4 +1,4 @@
-"""The typed models of a task's ``metadata.delivered_checks`` entries and its ``metadata.delivered_checks_stamp``."""
+"""The typed models of a task's ``metadata.delivered_checks`` entries and its ``metadata.delivered_checks_stamp``, and the sweep's default per-check bound."""
 
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ from pydantic import (
     model_validator,
 )
 
+from shared.declared_checks import PRODUCER, ROLE_FIELD, CheckRole
 from shared.delivered_check_premise import CheckPremise
 
 __all__ = [
+    'DEFAULT_SWEEP_CHECK_TIMEOUT_SECS',
     'MECHANICAL_CHECK_KINDS',
     'CheckFieldsBase',
     'DeliveredCheckMeta',
@@ -25,6 +27,9 @@ __all__ = [
     'MechanicalCheckKind',
     'check_kind_conditional_fields',
 ]
+
+DEFAULT_SWEEP_CHECK_TIMEOUT_SECS: Final[int] = 120
+"""Default of the orchestrator's ``delivered_checks.check_timeout_secs``, the per-check bound the scheduler's sweep applies, so a script entry's ``timeout_secs`` above it is never reached."""
 
 _PREMISE_FIELD: Final = 'premise'
 
@@ -137,7 +142,7 @@ class CheckFieldsBase(BaseModel):
     """Shared check-descriptor fields (PRD §Contract).
 
     Base for ``shared/src/shared/capability_manifest.py::DeliveredCheck`` and
-    :class:`DeliveredCheckMeta`, factoring out the seven descriptor fields
+    :class:`DeliveredCheckMeta`, factoring out the eight descriptor fields
     common to both so a future field
     addition only needs to change in one place — the per-kind
     cross-field *rules* were already centralized in
@@ -152,6 +157,11 @@ class CheckFieldsBase(BaseModel):
     ``premise`` is the optional dated claim a world-claim check rests on, valid
     on every kind and left out of a dump when absent; ``docs/task-authoring.md``
     §3.3 holds its rules.
+
+    ``role`` names whether the check asserts a PRODUCER deliverable (the
+    default, left out of a dump so stamped digests stay stable) or a SUBSTRATE
+    precondition the task relies on; ``docs/task-authoring.md`` §3.3 holds its
+    rules.
     """
 
     model_config = ConfigDict(extra='forbid')
@@ -163,12 +173,15 @@ class CheckFieldsBase(BaseModel):
     args: list[str] = Field(default_factory=list)
     timeout_secs: int | None = None
     premise: CheckPremise | None = None
+    role: CheckRole = PRODUCER
 
     @model_serializer(mode='wrap')
-    def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+    def _omit_default_annotations(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         dumped = handler(self)
         if self.premise is None:
             dumped.pop(_PREMISE_FIELD, None)
+        if self.role == PRODUCER:
+            dumped.pop(ROLE_FIELD, None)
         return dumped
 
 

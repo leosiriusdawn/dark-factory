@@ -354,17 +354,6 @@ _ALLOWED_RENAMERS = {
         'own docstring says the mechanism is copied \'(β does the same)\' — '
         'same shared artifact root, same mkstemp + os.replace, same candidacy. '
         'Migrate the two together or the copy-from-a-neighbour habit survives.',
-    ('scripts/dashboard-watchdog.py', 'save_state'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — the same constraint already '
-        'recorded above for fleet_files.atomic_write_text, so that '
-        'argument is not restated. This is a ``#!/usr/bin/env python3`` '
-        'systemd/cron oneshot; verified by reading its imports (contextlib, '
-        'json, os, subprocess, sys, tempfile, time, urllib) that it pulls in '
-        'nothing outside the stdlib, so a module-scope `from shared import '
-        'safe_io` would need an install or a sys.path graft it does not have. '
-        'This is NOT a blanket \'scripts/ cannot import shared\': '
-        'scripts/legibility/census.py does exactly that, via a '
-        '__file__-relative sys.path insert.',
     ('scripts/legibility/codebook.py', 'dump'):
         'Out of task 3223 enumerated scope; left alone deliberately. '
         'mkstemp(prefix=\'.codebook-\') + os.replace of a canonical '
@@ -382,8 +371,8 @@ _ALLOWED_RENAMERS = {
         'pre-replace seam, and the payload is decompressed bytes on disk '
         'rather than a str already in memory.',
     ('scripts/_watchdog_state.py', 'atomic_write_json'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — as dashboard-watchdog.save_state '
-        'above, and fleet_files.atomic_write_text before it. A flat '
+        'STDLIB-ONLY STANDALONE ENTRYPOINT — as fleet_files.atomic_write_text '
+        'above. A flat '
         'stdlib sibling that scripts/orchestrator-watchdog.py, a '
         '``#!/usr/bin/env python3`` systemd/cron oneshot, imports from its own '
         'directory; verified by reading both files\' imports that they are '
@@ -414,9 +403,9 @@ _ALLOWED_RENAMERS = {
     # folded into a merge resolution is an unreviewed change arriving on the
     # one path nobody diffs, which is the opposite of what this guard is for.
     ('scripts/render_systemd_unit.py', 'main'):
-        'STDLIB-ONLY STANDALONE ENTRYPOINT — the class of dashboard-watchdog.'
-        'save_state and _watchdog_state.atomic_write_json above, and of '
-        'fleet_files.atomic_write_text before them, but under a HARDER '
+        'STDLIB-ONLY STANDALONE ENTRYPOINT — the class of '
+        '_watchdog_state.atomic_write_json and fleet_files.atomic_write_text '
+        'above, but under a HARDER '
         'constraint than any of them: setup-host.sh invokes it as bare '
         '``python3 <abs path>`` (never ``uv run``) while BOOTSTRAPPING the '
         'host, so at that moment there is no venv and no workspace install for '
@@ -467,7 +456,7 @@ _ALLOWED_RENAMERS = {
     # --- task 7045
     ('shared/src/shared/_pytest_inject/_df_defect_plugin.py', '_write_atomically'):
         'STDLIB-ONLY INJECTED PLUGIN — the class of fleet_files.atomic_write_text, '
-        'dashboard-watchdog.save_state and render_systemd_unit.main above, so '
+        '_watchdog_state.atomic_write_json and render_systemd_unit.main above, so '
         'that argument is not restated. verify loads this module into TARGET '
         'projects\' pytest runs via ``-p _df_defect_plugin``, merging only its '
         'own directory onto PYTHONPATH (orchestrator/src/orchestrator/'
@@ -485,6 +474,30 @@ _ALLOWED_RENAMERS = {
         'test_atomic_write_text_helpers_only_delegate inspects, so this entry '
         'silences no delegate check. A migration candidate only if targets ever '
         'gain ``shared``. Added by task 7045.',
+    # --- task 15445
+    ('orchestrator/src/orchestrator/verify_cache/units/client_setup.py', 'write_client_conf'):
+        'BYTES PAYLOAD. The client conf is read by the compiled C client '
+        '(df_verify_units_client.c) as NUL-framed bytes '
+        '(verify_cache/units/tagged_fields.py::encode): os.fsencode-d paths and '
+        'strace arguments, which need not be UTF-8, and the policy file\'s raw '
+        'bytes, which the client compares byte for byte to detect a stale conf. '
+        'atomic_write_text takes a str and encodes it, so it cannot carry these '
+        'bytes exactly. Its sibling text writers in units/collector.py delegate '
+        'to atomic_write_text. A migration candidate if safe_io ever gains a '
+        'bytes writer. Added by task 15445.',
+    # --- task 15447
+    ('orchestrator/src/orchestrator/verify_cache/units/decide.py', 'write_decision'):
+        'DIRECTORY PUBLISH, not a file write. A unit\'s decision is a directory, '
+        '<session>/decided/<key>/, holding decision.json and, for a held unit, '
+        'the held descriptor, the expected command bytes and outputs/. The '
+        'compiled client (df_verify_units_client.c) takes the directory\'s '
+        'existence as "decided" and then reads its files, so every file must be '
+        'present before the name appears: write_decision fills a mkdtemp '
+        'staging directory and renames it into place whole. atomic_write_text '
+        'publishes one file at a time, and takes str where the held descriptor, '
+        'command and outputs are bytes, so it cannot give that guarantee. '
+        'Inside the private staging directory, decision.json still goes '
+        'through atomic_write_text. Added by task 15447.',
 }
 
 

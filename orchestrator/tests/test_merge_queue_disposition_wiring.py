@@ -4,7 +4,7 @@ failure path + every I4 surface.
 
 Boundary rows as tests:
   row1 (steps 1-2):   MAIN_RED — classify_main_health_red stamps disposition.
-  I4 surfacing (steps 3-4): _render_skew_surfaces pure helper.
+  I4 surfacing (steps 3-4): render_skew_surfaces, tested in test_merge_skew_directive.py.
   rows 2/3/4 (steps 5-6):   _classify_disposition_for_outcome async wrapper.
   I4 on the real outcome (steps 7-8): run_post_merge_verify wiring.
 
@@ -30,6 +30,7 @@ import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from _merge_queue_harness import drive_verify_and_advance
 from _orch_helpers import make_placeholder_future
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -37,6 +38,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.disposition import (
     MergeFailureDisposition,
     SkewEvidence,
+    WeakEvidenceReason,
 )
 from orchestrator.merge_lane.inflight_verify import resolve_dispatch_time_merge_base
 from orchestrator.merge_lane.main_health_probe import (
@@ -44,7 +46,7 @@ from orchestrator.merge_lane.main_health_probe import (
     classify_main_health_red,
 )
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
-from orchestrator.merge_lane.types import OutcomeKind, QueuedBranch
+from orchestrator.merge_lane.types import OutcomeKind
 from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,
@@ -224,70 +226,6 @@ class TestClassifyMainHealthRedSetsDisposition:
 
 
 # ---------------------------------------------------------------------------
-# Step-3/4 [I4 surfacing content] — _render_skew_surfaces pure helper
-# ---------------------------------------------------------------------------
-
-
-class TestRenderSkewSurfaces:
-    """_render_skew_surfaces(disposition, evidence) is a pure helper: only
-    INTEGRATION_SKEW (with non-None evidence) yields a non-empty reason_suffix
-    + failure_diagnostic dict; every other disposition/evidence combination
-    returns ('', None)."""
-
-    def test_integration_skew_with_evidence_renders_surfaces(self) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        evidence = SkewEvidence(
-            implicated_commits=('abc123deadbeef',),
-            failing_tests=('tests/test_foo.py::test_bar',),
-            overlap_files=('a/b.py',),
-        )
-        reason_suffix, failure_diagnostic = _render_skew_surfaces(
-            MergeFailureDisposition.INTEGRATION_SKEW, evidence,
-        )
-
-        assert 'integration_skew' in reason_suffix, reason_suffix
-        assert 'abc123deadbeef' in reason_suffix, reason_suffix
-        assert 'a/b.py' in reason_suffix, reason_suffix
-        assert 'port landed commit' in reason_suffix, reason_suffix
-        assert 'do not hunt your own diff' in reason_suffix, reason_suffix
-
-        assert failure_diagnostic is not None
-        assert all(isinstance(v, str) for v in failure_diagnostic.values()), (
-            f'failure_diagnostic must be dict[str,str]; got {failure_diagnostic!r}'
-        )
-        joined = ' '.join(failure_diagnostic.values())
-        assert 'integration_skew' in joined, joined
-        assert 'abc123deadbeef' in joined, joined
-        assert 'a/b.py' in joined, joined
-        assert 'tests/test_foo.py::test_bar' in joined, joined
-
-    @pytest.mark.parametrize('disposition', [
-        MergeFailureDisposition.MAIN_RED,
-        MergeFailureDisposition.BRANCH_BUG,
-        MergeFailureDisposition.INDETERMINATE,
-    ])
-    def test_non_skew_dispositions_render_nothing(
-        self, disposition: MergeFailureDisposition,
-    ) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        evidence = SkewEvidence(
-            implicated_commits=('abc123',),
-            failing_tests=('t',),
-            overlap_files=('f.py',),
-        )
-        assert _render_skew_surfaces(disposition, evidence) == ('', None)
-
-    def test_integration_skew_with_none_evidence_renders_nothing(self) -> None:
-        from orchestrator.merge_lane.verify_failure_outcome import _render_skew_surfaces
-
-        assert _render_skew_surfaces(
-            MergeFailureDisposition.INTEGRATION_SKEW, None,
-        ) == ('', None)
-
-
-# ---------------------------------------------------------------------------
 # Step-5/6 [boundary rows 2/3/4 at the classify-wrapper level]
 # ---------------------------------------------------------------------------
 
@@ -353,7 +291,7 @@ _TIMED_OUT_FAILURE = VerifyResult(
 class TestClassifyDispositionForOutcome:
     """_classify_disposition_for_outcome(verify, *, req, merge_base_sha,
     main_sha, event_store) thinly wraps classify_merge_failure_disposition +
-    _render_skew_surfaces, with a belt-and-suspenders fail-open (I3) atop the
+    render_skew_surfaces, with a belt-and-suspenders fail-open (I3) atop the
     classifier's own fail-open."""
 
     def test_row2_integration_skew(self, tmp_path: Path) -> None:
@@ -522,9 +460,14 @@ class TestRunPostMergeVerifyDispositionWiring:
     to the returned MergeOutcome.  Absent base facts (default None) skips
     classification entirely — byte-identical to today (I3)."""
 
-    def test_base_facts_supplied_with_implicated_landing_yields_integration_skew(
-        self, tmp_path: Path,
-    ) -> None:
+    @staticmethod
+    def _drive_skew_scene(
+        tmp_path: Path, *, confirm_landing_on_main: bool,
+    ) -> tuple[MergeOutcome | None, str]:
+        """A landing on src/x.py between merge-base and main, with the branch
+        green pre-merge. With *confirm_landing_on_main* real main's HEAD is the
+        landing, so the citation is confirmed; otherwise it stays the
+        unresolvable MAIN_SHA."""
         repo = tmp_path / 'repo'
         repo.mkdir()
         _init_git_repo(repo)
@@ -533,6 +476,8 @@ class TestRunPostMergeVerifyDispositionWiring:
 
         config = _make_config(repo)
         git_ops = _make_git_ops(repo)
+        if confirm_landing_on_main:
+            git_ops.get_main_sha = AsyncMock(return_value=landing_sha)
         merge_wt = tmp_path / 'merge-wt'
         merge_wt.mkdir()
         task_wt = tmp_path / 'task-wt'
@@ -551,6 +496,12 @@ class TestRunPostMergeVerifyDispositionWiring:
             merge_base_sha=merge_base_sha,
             main_sha=landing_sha,
         ))
+        return outcome, landing_sha
+
+    def test_base_facts_supplied_with_implicated_landing_yields_integration_skew(
+        self, tmp_path: Path,
+    ) -> None:
+        outcome, landing_sha = self._drive_skew_scene(tmp_path, confirm_landing_on_main=True)
         assert outcome is not None
         assert outcome.disposition == MergeFailureDisposition.INTEGRATION_SKEW, (
             f'Expected INTEGRATION_SKEW; got {outcome.disposition!r}'
@@ -562,8 +513,20 @@ class TestRunPostMergeVerifyDispositionWiring:
         assert 'src/x.py' in outcome.failure_diagnostic.get('overlap_files', ''), (
             outcome.failure_diagnostic
         )
+        assert outcome.failure_diagnostic['evidence_strength'] == 'strong'
         assert 'port landed commit' in outcome.reason, outcome.reason
         assert landing_sha in outcome.reason
+
+    def test_unconfirmed_landing_renders_the_weak_tier(self, tmp_path: Path) -> None:
+        outcome, landing_sha = self._drive_skew_scene(tmp_path, confirm_landing_on_main=False)
+        assert outcome is not None
+        assert outcome.disposition == MergeFailureDisposition.INTEGRATION_SKEW
+        assert 'integration_skew (weak evidence' in outcome.reason, outcome.reason
+        assert 'citation_not_confirmed_on_main' in outcome.reason, outcome.reason
+        assert 'port landed commit' not in outcome.reason, outcome.reason
+        assert landing_sha in outcome.reason
+        assert outcome.failure_diagnostic is not None
+        assert outcome.failure_diagnostic['evidence_strength'] == 'weak'
 
     def test_base_facts_supplied_no_implicated_landing_yields_branch_bug(
         self, tmp_path: Path,
@@ -600,7 +563,7 @@ class TestRunPostMergeVerifyDispositionWiring:
             f'Expected BRANCH_BUG; got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
     def test_base_facts_supplied_timed_out_verify_stays_indeterminate(
@@ -633,7 +596,7 @@ class TestRunPostMergeVerifyDispositionWiring:
             f'candidate files; got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
     def test_base_facts_absent_skips_classification_byte_identical(
@@ -660,7 +623,7 @@ class TestRunPostMergeVerifyDispositionWiring:
         )
         assert outcome.failure_diagnostic is None
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
-        assert 'port landed commit' not in outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
 
 
 # ---------------------------------------------------------------------------
@@ -899,8 +862,7 @@ class TestRunPostMergeVerifyRealMainHeadFilter:
             f'got {outcome.disposition!r}'
         )
         assert outcome.failure_diagnostic is None
-        assert 'port landed commit' not in outcome.reason, outcome.reason
-        assert 'do not hunt your own diff' not in outcome.reason, outcome.reason
+        assert 'integration_skew' not in outcome.reason, outcome.reason
         assert outcome.reason.startswith('Post-merge verification failed'), outcome.reason
 
 
@@ -942,6 +904,10 @@ class TestEmitMergeAttemptSkewEvidence:
                 implicated_commits=('a' * 40,),
                 failing_tests=('src/x.py::test_bar',),
                 overlap_files=('src/x.py',),
+                weak_reasons=frozenset({
+                    WeakEvidenceReason.GUARD_CLASS_FAILURE,
+                    WeakEvidenceReason.CITATION_NOT_CONFIRMED_ON_MAIN,
+                }),
             ),
         )
         assert data['disposition'] == 'integration_skew'
@@ -949,6 +915,22 @@ class TestEmitMergeAttemptSkewEvidence:
         assert data['failing_tests'] == ['src/x.py::test_bar']
         assert data['implicated_commits'] == ['a' * 40]
         assert data['overlap_files'] == ['src/x.py']
+        assert data['weak_evidence_reasons'] == [
+            'citation_not_confirmed_on_main', 'guard_class_failure',
+        ]
+
+    def test_strong_bundle_records_no_weak_reasons(self, tmp_path: Path):
+        data = self._emit_and_read(
+            tmp_path,
+            disposition=MergeFailureDisposition.INTEGRATION_SKEW,
+            skew_evidence=SkewEvidence(
+                implicated_commits=('a' * 40,),
+                failing_tests=('src/x.py::test_bar',),
+                overlap_files=('src/x.py',),
+                weak_reasons=frozenset(),
+            ),
+        )
+        assert data['weak_evidence_reasons'] == []
 
     def test_evidence_keys_written_on_adjudicated_indeterminate_row(
         self, tmp_path: Path,
@@ -965,12 +947,19 @@ class TestEmitMergeAttemptSkewEvidence:
                 # The whole point: zero node-shaped ids DESPITE cited landings.
                 failing_tests=(),
                 overlap_files=('test_reify_audit_ptodo.sh',),
+                weak_reasons=frozenset({
+                    WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+                    WeakEvidenceReason.GUARD_CLASS_FAILURE,
+                }),
             ),
         )
         assert data['disposition'] == 'indeterminate'
         assert data['failing_tests'] == []
         assert data['implicated_commits'] == ['b' * 40]
         assert data['overlap_files'] == ['test_reify_audit_ptodo.sh']
+        assert data['weak_evidence_reasons'] == [
+            'guard_class_failure', 'no_node_shaped_test_id',
+        ]
 
     def test_lists_are_bounded_and_truncation_records_the_true_total(
         self, tmp_path: Path,
@@ -991,6 +980,7 @@ class TestEmitMergeAttemptSkewEvidence:
             disposition=MergeFailureDisposition.INTEGRATION_SKEW,
             skew_evidence=SkewEvidence(
                 implicated_commits=shas, failing_tests=tests, overlap_files=files,
+                weak_reasons=frozenset(),
             ),
         )
         cap = _MAX_EVENT_EVIDENCE_ITEMS
@@ -1050,16 +1040,14 @@ def _guard_landing_repo(repo: Path) -> tuple[str, str]:
 
 class TestClassifyDispositionForOutcomeObservedEvidence:
     """The wrapper returns the GATHERED bundle as its 4th element — the one the
-    emit needs on BOTH paths — while still feeding the ADJUDICATED bundle to
-    ``_render_skew_surfaces`` (so only INTEGRATION_SKEW renders the directive)."""
+    emit needs on BOTH paths. ``render_skew_surfaces`` gates on the
+    disposition, so only INTEGRATION_SKEW renders the directive."""
 
     def test_i7_degraded_indeterminate_still_returns_the_gathered_bundle(
         self, tmp_path: Path,
     ) -> None:
-        """The new capability, and the reason the wrapper hands back
-        ``observed_evidence`` rather than the adjudicated ``evidence``: an I7
-        degrade cited real landings, and that is exactly what the census needs
-        to be able to read."""
+        """An I7 degrade cited real landings, and that bundle is exactly what
+        the census needs to be able to read, though no directive renders."""
         from orchestrator.merge_lane.verify_failure_outcome import _classify_disposition_for_outcome
 
         repo = tmp_path / 'repo'
@@ -1083,8 +1071,8 @@ class TestClassifyDispositionForOutcomeObservedEvidence:
 
         disposition, diag, reason_suffix, observed = asyncio.run(_run())
         assert disposition == MergeFailureDisposition.INDETERMINATE
-        # No directive and no diagnostic — _render_skew_surfaces saw the
-        # adjudicated (None) bundle, so its contract is untouched.
+        # No directive and no diagnostic — render_skew_surfaces gates on the
+        # INDETERMINATE disposition, whatever bundle was gathered.
         assert diag is None
         assert reason_suffix == ''
         # ...but the gathered bundle IS handed back, with the honest signature
@@ -1107,6 +1095,10 @@ class TestMergeOutcomeSkewEvidenceField:
     def test_accepts_a_bundle(self) -> None:
         evidence = SkewEvidence(
             implicated_commits=('a' * 40,), failing_tests=(), overlap_files=('g.sh',),
+            weak_reasons=frozenset({
+                WeakEvidenceReason.NO_NODE_SHAPED_TEST_ID,
+                WeakEvidenceReason.GUARD_CLASS_FAILURE,
+            }),
         )
         assert MergeOutcome('blocked', reason='x', skew_evidence=evidence).skew_evidence \
             is evidence

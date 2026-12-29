@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _iteration_log_fixtures import disk_lines
 from _replanning_review_stub import ReplanningReviewStub
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
     PLAN,
@@ -60,7 +62,7 @@ from orchestrator.config import (
     SandboxConfig,
 )
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import AdvanceOutcome, GitOps, _run
+from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.scheduler import BlastRadiusResult, TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import (
@@ -1553,6 +1555,9 @@ def _make_dismissing_steward(queue: EscalationQueue, task_id: str) -> type:
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             assert pending, 'expected at least one pending L0 escalation to dismiss'
@@ -1618,6 +1623,9 @@ def _make_resolve_then_dismiss_chained_steward(
             self._outcome_channel = channel
 
         def set_wip_probe(self, probe) -> None:
+            pass
+
+        def set_cause_resolver(self, resolver) -> None:
             pass
 
         async def start(self) -> None:
@@ -2365,7 +2373,7 @@ class TestGhostLoopGuard:
 
         # 2. Advance main so the worktree HEAD becomes a stale ancestor
         (config.project_root / 'other.py').write_text('x = 1\n')
-        from orchestrator.git_ops import _run
+        from _git import run as _run
         await _run(['git', 'add', '-A'], cwd=config.project_root)
         await _run(['git', 'commit', '-m', 'Advance main'], cwd=config.project_root)
 
@@ -2496,7 +2504,7 @@ class TestGhostLoopGuard:
         # main with an unrelated commit (worktree branch HEAD remains on the
         # base commit, which is now reachable from main).
         (config.project_root / 'other.py').write_text('x = 1\n')
-        from orchestrator.git_ops import _run
+        from _git import run as _run
         await _run(['git', 'add', '-A'], cwd=config.project_root)
         await _run(['git', 'commit', '-m', 'Advance main'], cwd=config.project_root)
 
@@ -5612,6 +5620,9 @@ def _make_l1_escalating_steward(
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             for esc in pending:
@@ -5920,7 +5931,7 @@ class TestAmendOverwriteHaltsLoop:
         # mirrors what the production _amend body does after validation
         # fails.
         amend_calls: list[int] = []
-        async def _amend_overwrites_plan(in_scope, amendment_round):
+        async def _amend_overwrites_plan(in_scope, amendment_round, **kwargs):
             amend_calls.append(amendment_round)
             assert workflow.artifacts is not None
             plan_path = workflow.artifacts.artifact_path('plan.json')
@@ -6015,7 +6026,7 @@ class TestAmendmentUncommittedWorkGuard:
 
         # _amend leaves the worktree dirty (uncommitted file) and returns True —
         # exactly the data-loss condition the guard must recover.
-        async def _amend_leaves_dirty(in_scope, amendment_round):
+        async def _amend_leaves_dirty(in_scope, amendment_round, **kwargs):
             (wt / 'amended.py').write_text(
                 f'# amendment round {amendment_round}\n'
             )
@@ -7039,6 +7050,9 @@ def _make_done_setting_steward(
             self._outcome_channel = channel
 
         def set_wip_probe(self, probe) -> None:
+            pass
+
+        def set_cause_resolver(self, resolver) -> None:
             pass
 
         async def start(self) -> None:
@@ -8843,7 +8857,7 @@ class TestBuildSpawnEnv:
             capturing_invoke_with_cap_retry,
         )
 
-        await workflow._invoke(ARCHITECT, build_prompt=fixed_prompt('x'), cwd=config.project_root)
+        await workflow._invoke(ARCHITECT, build_prompt=fixed_prompt('x'), cwd=config.project_root, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert len(captured_calls) == 1
         architect_kwargs = captured_calls[0]
@@ -8852,7 +8866,7 @@ class TestBuildSpawnEnv:
         assert architect_spawn_env['CLAUDE_SPAWN_PARENT_ID'] == workflow.session_id
         assert workflow._architect_spawn_session_id == architect_kwargs['session_id']
 
-        await workflow._invoke(IMPLEMENTER, build_prompt=fixed_prompt('y'), cwd=config.project_root)
+        await workflow._invoke(IMPLEMENTER, build_prompt=fixed_prompt('y'), cwd=config.project_root, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert len(captured_calls) == 2
         implementer_kwargs = captured_calls[1]

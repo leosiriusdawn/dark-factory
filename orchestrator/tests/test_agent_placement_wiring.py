@@ -23,6 +23,7 @@ from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
 from _run_slot_driver import build_slot_harness, run_slot_with
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _steward_helpers import _make_escalation, _make_result
 from _workflow_helpers import fixed_prompt
 from escalation.queue import EscalationQueue
@@ -228,7 +229,9 @@ class TestTaskWorkflowInvoke:
             patch('orchestrator.workflow.resolve_route', return_value=_DECISION),
             patch('orchestrator.workflow.invoke_with_cap_retry', new=dispatch),
         ):
-            await workflow._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await workflow._invoke(
+                IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER,
+            )
         cost_store.save_invocation.assert_awaited_once()
         return dict(dispatch.call_args.kwargs), dict(cost_store.save_invocation.call_args.kwargs)
 

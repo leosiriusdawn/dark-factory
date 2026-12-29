@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
+from shared.branch_names import QueuedBranch
 from shared.merge_rejoin_record import RecordedVerifyFailure, RejoinKind, RejoinStamp
 
 from orchestrator.event_store import EventType
@@ -30,10 +31,10 @@ from orchestrator.merge_lane import (
     InFlightMergeRegistry,
     MergeBlockCategory,
     MergeOutcome,
-    QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.landed_disposition import LandedDisposition
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinStep, RejoinWrite
 from orchestrator.recovered_merge_owner import (
     REJOIN_ON,
@@ -182,7 +183,7 @@ def queue(tmp_path: Path) -> EscalationQueue:
 
 @pytest.fixture
 def reconcile_landing() -> AsyncMock:
-    return AsyncMock(return_value='marked_done')
+    return AsyncMock(return_value=LandedDisposition.MARKED_DONE)
 
 
 def _owner(
@@ -312,6 +313,26 @@ class TestDurableFailureBlocksAndEscalates:
         assert _open_l1s(queue) == []
 
 
+# What a recovered landed merge settles as, for every disposition of
+# merge_lane/worker.py::reconcile_landed_row: LANDED when the task is left done
+# or resting in a status its steward owns, LANDING_NOT_DONE otherwise.
+_SETTLED_BY_DISPOSITION: dict[LandedDisposition, Settled] = {
+    LandedDisposition.MARKED_DONE: Settled.LANDED,
+    LandedDisposition.ALREADY_DONE_PRUNED: Settled.LANDED,
+    LandedDisposition.SKIPPED_PARKED: Settled.LANDED,
+    LandedDisposition.SKIPPED: Settled.LANDING_NOT_DONE,
+    LandedDisposition.STALE_CONFLICT: Settled.LANDING_NOT_DONE,
+    LandedDisposition.DELIVERED_CHECKS_WITHHELD: Settled.LANDING_NOT_DONE,
+    LandedDisposition.PRUNED_NOT_LANDED: Settled.LANDING_NOT_DONE,
+    LandedDisposition.PRUNED_STALE_EVIDENCE: Settled.LANDING_NOT_DONE,
+}
+
+
+def test_every_disposition_has_an_expected_settled_outcome() -> None:
+    """A new disposition must be given its expected settled outcome above."""
+    assert set(_SETTLED_BY_DISPOSITION) == set(LandedDisposition)
+
+
 @pytest.mark.asyncio
 class TestLandingDrivesTheLandedOutboxDoneWrite:
     @pytest.mark.parametrize('outcome', [
@@ -343,17 +364,11 @@ class TestLandingDrivesTheLandedOutboxDoneWrite:
         assert settled == Settled.LANDING_UNRECORDED
         assert store.writes == []
 
-    @pytest.mark.parametrize('disposition,settled', [
-        ('marked_done', Settled.LANDED),
-        ('already_done_pruned', Settled.LANDED),
-        ('skipped_parked', Settled.LANDED),
-        ('skipped', Settled.LANDING_NOT_DONE),
-        ('stale_conflict', Settled.LANDING_NOT_DONE),
-        ('delivered_checks_withheld', Settled.LANDING_NOT_DONE),
-        ('pruned_not_landed', Settled.LANDING_NOT_DONE),
-    ])
+    @pytest.mark.parametrize(
+        'disposition,settled', list(_SETTLED_BY_DISPOSITION.items()), ids=str,
+    )
     async def test_only_a_done_write_or_a_resting_task_settles_as_landed(
-        self, queue: EscalationQueue, disposition: str, settled: Settled,
+        self, queue: EscalationQueue, disposition: LandedDisposition, settled: Settled,
     ) -> None:
         owner = _owner(FakeTaskStore('in-progress'), queue, AsyncMock(return_value=disposition))
 

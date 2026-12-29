@@ -10,14 +10,13 @@ value handed across a port is never mutated by the other side.
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import dataclasses
 import functools
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -33,21 +32,28 @@ from typing import (
     assert_never,
 )
 
-from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from escalation.merge_status_answer import map_terminal_state
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from shared.merge_outcomes import OutcomeKind as OutcomeKind
+from shared.merge_state import MergeState
 
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
+from orchestrator.failing_test_owner import FailingTest
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import (
+    ConflictBase,
     ConflictEvidence,
     MergeBlockCategory,
+    StaleCandidate,
+    conflict_base_payload,
     conflict_event_payload,
+    conflict_reason,
 )
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
@@ -58,7 +64,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     VouchingVerdict,
     finalized_fields,
 )
-from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
+from orchestrator.merge_verify_facts import ChainDepthReason, ChainTruncationReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_timing
@@ -106,12 +112,17 @@ class MergeBounceRegistry:
     as the 1688 thrash signature (which is sha-independent), realized here by
     mirroring :class:`MainHealthAutoHealRegistry`.
 
+    The counts live in *counts*, so the counter is restart-durable when that
+    mapping is (the worker hands it
+    ``durable_state.py::LaneDurableState.counters(BudgetKind.CONFLICT_BOUNCE)``,
+    task 11061); without one it counts in memory.
+
     Thread safety: no synchronisation needed — the registry is owned by the
     merge worker and accessed only from asyncio tasks in the same event loop.
     """
 
-    def __init__(self) -> None:
-        self._bounces: dict[str, int] = {}
+    def __init__(self, counts: MutableMapping[str, int] | None = None) -> None:
+        self._bounces: MutableMapping[str, int] = {} if counts is None else counts
 
     def count(self, branch: str) -> int:
         """Return the number of bounces recorded for *branch* (0 if none)."""
@@ -147,6 +158,27 @@ def _cancel_args(future: asyncio.Future | None) -> tuple[Any, ...]:
     except asyncio.CancelledError as cancelled:
         return cancelled.args
     return ()
+
+
+NO_STATED_CANCEL_CAUSE = 'cancelled with no stated cause'
+
+
+def abandoned_reason(future: asyncio.Future) -> str:
+    """The reason a cancelled *future*'s terminal record states: its cancel message's cause."""
+    args = _cancel_args(future)
+    if not args:
+        return NO_STATED_CANCEL_CAUSE
+    match args[0]:
+        case OperatorMergeCancel() | LastWaiterDetached() as typed:
+            return typed.describe()
+        case message:
+            return f'cancelled: {message}'
+
+
+def raised_reason(error: BaseException) -> str:
+    """The reason the terminal record of a future that raised *error* states."""
+    text = str(error)
+    return f'{type(error).__name__}: {text}' if text else type(error).__name__
 
 
 @dataclass
@@ -238,11 +270,10 @@ assert a specific numeric value for ETA."""
 
 @dataclass
 class TerminalOutcomeRecord:
-    """Immutable record of a MergeRequest's terminal outcome.
+    """The terminal record of one settled MergeRequest.
 
-    Stored in the TerminalOutcomeRetention ring for O(1) hot-path lookups.
-    The event store (merge_finalized rows) is the durable tier, so ring
-    eviction is lossless — evicted ids fall through to event-store queries.
+    Serialized by :meth:`merge_finalized_data` as the ``merge_finalized`` row,
+    the durable record ``merge_status`` reads.
     """
 
     request_id: str
@@ -252,28 +283,43 @@ class TerminalOutcomeRecord:
     """Terminal state: MergeOutcome.status value, 'abandoned' (cancelled), or 'error'."""
     snapshot_tip: str | None = None
     merge_sha: str | None = None
-    finished_at: float = field(default_factory=time.time, kw_only=True)
     superseded_by: str | None = field(default=None, kw_only=True)
     """request_id of the gen-(n+1) request that supersedes this one (α1/γ2 provenance)."""
     generation: int = field(default=1, kw_only=True)
     """Generation of the merge request that produced this record (γ2 provenance)."""
     reason: str | None = field(default=None, kw_only=True)
-    """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
+    """Why the request settled as it did; ``None`` only on a landed state, never on one merge_status shows as not done."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) — ``1`` when
-    a deep merge-ahead chain walk landed this item, or it was an entry adopted
-    on a green chain tip (tasks 7810, 10995), else None.
-
-    Carried here because this ring and the ``merge_finalized`` row are two
-    tiers of ONE record: the ring is documented as lossless on eviction
-    precisely because an evicted id falls through to the durable row, so a
-    field on one tier and not the other would break that equivalence."""
+    """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) into the row:
+    ``1`` when a deep merge-ahead chain walk landed this item, or it was an
+    entry adopted on a green chain tip (tasks 7810, 10995), else None."""
     vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+    """Mirrors :attr:`MergeOutcome.vouched_by` into the row."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
+    stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
+    row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.conflict_evidence`, for the same two-tier reason (task 5733)."""
+    """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
+    conflict_base: ConflictBase | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_base` into the row (task 10719)."""
+    route: MergeRoute | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeRequest.route` into the row as ``source`` (task 7925)."""
+
+    def __post_init__(self) -> None:
+        self.reason = self.reason or None
+        if self.reason is not None or map_terminal_state(self.state) is MergeState.done:
+            return
+        if self.superseded_by is not None:
+            self.reason = f'superseded by {self.superseded_by}'
+            return
+        self.reason = f'no reason was stated for this {self.state!r} outcome'
+        logger.warning(
+            'terminal record invariant: a non-landed %r record states no reason '
+            '(request_id=%s task_id=%s)',
+            self.state, self.request_id, self.task_id,
+        )
 
     @classmethod
     def of_outcome(
@@ -286,6 +332,7 @@ class TerminalOutcomeRecord:
         generation: int,
         outcome: MergeOutcome,
         lane: MergeLaneName | None,
+        route: MergeRoute | None,
     ) -> TerminalOutcomeRecord:
         """The record of a request that resolved with *outcome*."""
         return cls(
@@ -297,17 +344,28 @@ class TerminalOutcomeRecord:
             merge_sha=outcome.merge_sha,
             superseded_by=outcome.superseded_by,
             generation=generation,
-            reason=outcome.reason or None,
+            reason=outcome.reason,
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
+            stale_candidate=outcome.stale_candidate,
             conflict_evidence=outcome.conflict_evidence,
+            conflict_base=outcome.conflict_base,
+            route=route,
         )
 
     def merge_finalized_data(
         self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
     ) -> dict[str, Any]:
-        """The ``merge_finalized`` payload: the one serializer of this record."""
+        """The ``merge_finalized`` payload: the one serializer of this record.
+
+        A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
+        (:meth:`StaleCandidate.to_event_payload`); a conflict adds
+        ``conflict_base_sha``, ``conflict_base_relation`` and
+        ``conflict_base_depth`` (:meth:`ConflictBase.to_event_payload`); every
+        other row is unchanged.
+        """
+        stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
             'request_id': self.request_id,
             'branch': self.branch,
@@ -319,162 +377,14 @@ class TerminalOutcomeRecord:
             'reason': self.reason,
             'landed_via_chain': self.landed_via_chain,
             'lane': self.lane,
+            'source': None if self.route is None else self.route.value,
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
+            **stale,
             **conflict_event_payload(self.conflict_evidence),
+            **conflict_base_payload(self.conflict_base),
         }
-
-
-class TerminalOutcomeRetention:
-    """Bounded in-memory ring of recent terminal merge outcomes.
-
-    Backed by a ``collections.deque(maxlen=maxlen)`` for eviction and three
-    dict indexes for O(1) lookups:
-
-    * ``_index`` — keyed by ``request_id`` (primary).
-    * ``_by_branch`` — keyed by ``branch`` (secondary, newest-wins).
-    * ``_by_task`` — keyed by ``task_id`` (secondary, newest-wins).
-
-    When the ring is full, the oldest entry is evicted from all three indexes
-    atomically using an identity guard — so evicting an old record never drops
-    a secondary-index entry that is now owned by a newer live record (see
-    ``record()`` docstring).
-
-    A fourth ``_aliases`` ordered dict maps deduplicated/absorbed request_ids to
-    the primary request_id whose terminal record they should resolve to.
-    Aliases resolve lazily through ``_index``; a dangling alias (primary
-    evicted or not-yet-recorded) returns None — matching the ring's existing
-    lossless eviction contract.  ``_aliases`` is capped at ``maxlen * 4``
-    entries; when the cap is exceeded the oldest alias is dropped first
-    (FIFO), as oldest entries are the most likely to be dangling and the
-    least likely to be polled (see ``record_alias()`` docstring).
-
-    The event store is the durable tier so eviction is lossless — α3's
-    merge_status falls through to event-store queries for evicted ids.
-    """
-
-    def __init__(self, maxlen: int = 200) -> None:
-        self._maxlen = maxlen
-        self._ring: collections.deque[TerminalOutcomeRecord] = collections.deque(maxlen=maxlen)
-        self._index: dict[str, TerminalOutcomeRecord] = {}
-        self._by_branch: dict[str, TerminalOutcomeRecord] = {}
-        self._by_task: dict[str, TerminalOutcomeRecord] = {}
-        # OrderedDict so oldest alias can be FIFO-trimmed when the cap is hit.
-        self._aliases: collections.OrderedDict[str, str] = collections.OrderedDict()
-
-    def record(self, rec: TerminalOutcomeRecord) -> None:
-        """Append *rec* to the ring, evicting the oldest entry from all indexes if full.
-
-        Eviction uses an identity guard on each index: ``if index[key] is evicted``
-        before deleting, so a newer record that already claimed the same
-        branch/task_id key is never accidentally removed (Case B in the
-        eviction-discipline tests).  The secondary-index prune runs BEFORE the
-        new record is indexed, so a new record with the same branch/task_id
-        replaces rather than loses its secondary entry.
-        """
-        if len(self._ring) == self._ring.maxlen:
-            # Capture the about-to-be-evicted entry before appending.
-            evicted = self._ring[0]
-            self._ring.append(rec)
-            # Only remove each index entry if it still points to *evicted* — a
-            # newer record that already claimed the same key must be preserved.
-            if self._index.get(evicted.request_id) is evicted:
-                del self._index[evicted.request_id]
-            if self._by_branch.get(evicted.branch) is evicted:
-                del self._by_branch[evicted.branch]
-            if self._by_task.get(evicted.task_id) is evicted:
-                del self._by_task[evicted.task_id]
-        else:
-            self._ring.append(rec)
-        self._index[rec.request_id] = rec
-        self._by_branch[rec.branch] = rec
-        self._by_task[rec.task_id] = rec
-
-    def get(self, request_id: str) -> TerminalOutcomeRecord | None:
-        """Return the record for *request_id*, or None if evicted / not yet recorded.
-
-        When *request_id* is not in ``_index``, falls back to alias resolution:
-        ``_aliases[request_id]`` → ``_index[primary]``.  A direct ``_index`` hit
-        always takes precedence over an alias for the same id.  A dangling alias
-        (primary evicted or not-yet-recorded) returns None — lossless fall-through.
-        """
-        rec = self._index.get(request_id)
-        if rec is not None:
-            return rec
-        primary = self._aliases.get(request_id)
-        if primary is not None:
-            return self._index.get(primary)
-        return None
-
-    def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-        """Register *alias_id* as an alias for *primary_request_id*.
-
-        Aliases resolve lazily through ``_index`` in ``get()``, so the primary
-        record need not be recorded before the alias is registered — useful when
-        a deduplicated request_id is registered at dedupe time before the primary
-        finalises.  Dangling aliases (primary evicted or never recorded) return
-        None, matching the ring's lossless eviction contract.
-
-        ``_aliases`` is capped at ``maxlen * 4`` entries (default 800).  When
-        the cap is exceeded the oldest alias is dropped first (FIFO); oldest
-        aliases are most likely dangling and least likely to be polled.  The
-        cap prevents unbounded growth proportional to total dedupe traffic
-        for long-running orchestrator processes.
-        """
-        self._aliases[alias_id] = primary_request_id
-        _cap = self._maxlen * 4
-        while len(self._aliases) > _cap:
-            self._aliases.popitem(last=False)  # drop oldest alias FIFO
-
-    def get_by_branch(self, branch: str) -> TerminalOutcomeRecord | None:
-        """Return the most-recently recorded record for *branch*, or None if unknown."""
-        return self._by_branch.get(branch)
-
-    def get_by_task(self, task_id: str) -> TerminalOutcomeRecord | None:
-        """Return the most-recently recorded record for *task_id*, or None if unknown."""
-        return self._by_task.get(task_id)
-
-    def forget(self, request_id: str) -> bool:
-        """Remove *request_id* from every lookup; return whether it had a record.
-
-        The "sticky per-task result cleared" retirement primitive (task ε):
-        after a ``merge_cancel`` the retirement path calls this so an immediate
-        resubmit observes a clean ring rather than the cancelled corpse's
-        ``'abandoned'`` record shadowing the branch/task.
-
-        Pops *request_id* from ``_index``; when a record was present, removes
-        it from ``_by_branch`` / ``_by_task`` under the SAME object-identity
-        guard ``record()`` uses for eviction (delete a secondary key only when
-        it still ``is`` that record) so a newer record that already claimed the
-        same branch/task key is never clobbered.  Also drops every alias whose
-        key OR value equals *request_id* (a deduplicated id resolving to it, or an
-        alias registered under it).  The deque slot is left untouched — the
-        lossy-eviction contract tolerates a missing ``_index`` entry, so the
-        stale deque record simply becomes unreachable and ages out normally.
-
-        Returns True when a record was removed from ``_index``; False when
-        *request_id* had no direct record (aliases keyed by / pointing at it
-        are dropped regardless of the return value).
-        """
-        rec = self._index.pop(request_id, None)
-        if rec is not None:
-            # Identity-guarded secondary-index removal (mirrors record()'s
-            # eviction guard): only drop the key while it still points to *rec*.
-            if self._by_branch.get(rec.branch) is rec:
-                del self._by_branch[rec.branch]
-            if self._by_task.get(rec.task_id) is rec:
-                del self._by_task[rec.task_id]
-        # Drop aliases where *request_id* is the alias key or its resolution
-        # target — a stale deduplicated id must not resolve to a forgotten record.
-        if self._aliases:
-            stale = [
-                k for k, v in self._aliases.items()
-                if k == request_id or v == request_id
-            ]
-            for k in stale:
-                del self._aliases[k]
-        return rec is not None
 
 
 class InFlightEntryObserver(Protocol):
@@ -689,7 +599,8 @@ class InFlightMergeRegistry:
         Returns the remaining waiter count (0 when the last waiter detaches).
 
         When the count reaches zero the entry is considered abandoned:
-        ``primary_future`` is cancelled (if not already done), which fires
+        ``primary_future`` is cancelled (if not already done) with a
+        :class:`LastWaiterDetached` message naming *request_id*, which fires
         the existing acquire-time release done-callback (slot freed) and
         makes the existing ``_request_abandoned`` checkpoint return True at
         the next worker poll — dropping the queued work with ZERO worker code
@@ -724,7 +635,7 @@ class InFlightMergeRegistry:
         if not entry.waiters:
             pf = entry.primary_future
             if pf is not None and not pf.done():
-                pf.cancel()
+                pf.cancel(LastWaiterDetached(request_id))
         return len(entry.waiters)
 
     def re_snapshot(self, branch: str, new_tip: str) -> bool:
@@ -924,9 +835,11 @@ class MergeCancelRefusal(StrEnum):
     NOT_LIVE = 'not_live'
     """The lane holds no undecided request under that id."""
     FINALIZE_WINDOW = 'finalize_window'
-    """The request is landing; a cancel could abandon a merge that still lands."""
+    """The request is landing, or is a declared merge train whose CAS is in
+    progress or whose outcome is decided; a cancel could abandon a merge that
+    still lands."""
     TRAIN_CANCEL_UNSUPPORTED = 'train_cancel_unsupported'
-    """The request is, or is being stacked into, a merge train; see
+    """The request is a coalesce train, or a single being stacked into one; see
     ``worker.py::_train_cancel_refusal``."""
 
 
@@ -937,9 +850,10 @@ class MergeCancelVerdict:
     *task_id*/*branch* name the request the lane found, so the caller can
     retire it by branch, *state* is the ``snapshot()`` wire state it was in,
     and *awaited_by_workflow* is the request's own flag; all are empty when
-    nothing was found.  *lane_disposes_worktree* is True when the lane is still
-    re-verifying in the request's merge worktree and disposes of it itself once
-    that returns, so the caller must not reap it.
+    nothing was found.  *lane_disposes_worktree* is True when the lane disposes
+    of the request's merge worktree itself, so the caller must not reap it: for
+    every merge train, and for a single the lane is still re-verifying in its
+    merge worktree.
     """
 
     request_id: str
@@ -969,6 +883,19 @@ class OperatorMergeCancel:
     @classmethod
     def carried_by(cls, error: asyncio.CancelledError) -> OperatorMergeCancel | None:
         return next((arg for arg in error.args if isinstance(arg, cls)), None)
+
+    def describe(self) -> str:
+        return f"cancelled by an operator's merge_cancel of {self.request_id}"
+
+
+@dataclass(frozen=True)
+class LastWaiterDetached:
+    """The message :meth:`InFlightMergeRegistry.detach` cancels a primary future with when its last waiter detaches."""
+
+    request_id: str
+
+    def describe(self) -> str:
+        return f'abandoned: its last waiter, {self.request_id}, detached'
 
 
 @dataclass
@@ -1005,118 +932,8 @@ class WaiterRecord:
     registry slot / find the in-flight worktree) from a request_id alone (task
     ε).  Back-compat optional (the ``_waiters`` dict is keyed by request_id)."""
     task_id: str | None = None
-    """Task id of this waiter's merge, the ``_by_task`` retention-index key that
-    retirement clears (task ε).  Back-compat optional."""
-
-
-@dataclass(frozen=True)
-class QueuedBranch:
-    """A merge-queue branch name in both its bare and full-ref shapes.
-
-    ``full_name`` is the branch's real git ref; ``bare_id`` is that ref with
-    the configured prefix stripped (``'task/4778'`` -> ``'4778'``), or the
-    ref itself for a branch outside the prefix namespace (``'docs/x'``).
-
-    Bare/full pairing lives only in this class's two constructors
-    (parse-don't-validate, ``plans/merge-queue-reliability-prd.md`` DD7) —
-    construct instances through them rather than the dataclass constructor
-    directly. :meth:`parse` serves task ids, bare or prefixed, and pairs
-    them in the prefix namespace via
-    :func:`shared.branch_names.canonical_queued_branch_name`. :meth:`of_ref`
-    serves a name already known to be a full ref, inside or outside that
-    namespace. A raw external name, which could be either, is resolved
-    against the live refs by
-    ``orchestrator/src/orchestrator/merge_lane/branch_resolution.py::resolve_queued_branch``.
-    Git refs should always be built from ``.full_name``; task/branch
-    bookkeeping keys should use ``.bare_id``.
-
-    Frozen (immutable) so two independently-parsed values compare equal by
-    field value (and hash identically), regardless of which shape the raw
-    input arrived in.
-
-    Consumed in production as of task ν (``plans/merge-queue-reliability-prd.md``
-    scope 5): :attr:`MergeRequest.branch` and :attr:`GroupMergeRequest.tip_branch`
-    are typed ``QueuedBranch``, parsed at every construction boundary; consumers
-    build git refs from ``.full_name`` and bookkeeping keys from ``.bare_id``.
-    ν narrowed the original spec — ``canonical_queued_branch_name`` (this type's
-    delegate) and ``GitOps.resolve_queued_branch_ref``'s try-both are RETAINED
-    (still load-bearing for raw-input and str-branch callers); only the
-    orchestrator-internal journal strip/re-add and re-exports were removed. Do
-    not add further ad hoc prefix-stripping/prepending call sites; route them
-    through :meth:`parse` or :meth:`of_ref` instead.
-    """
-
-    bare_id: str
-    full_name: str
-
-    def __post_init__(self) -> None:
-        """Reject the grossest incoherent pairs: full_name must end with bare_id.
-
-        :meth:`parse` and :meth:`of_ref` always produce this shape —
-        ``full_name`` is ``branch_prefix + bare_id``, or equals ``bare_id``
-        for a ref outside the prefix namespace — so
-        ``full_name.endswith(bare_id)`` holds for every prefix. This guard
-        never rejects their output for a non-empty bare id.
-
-        This is a partial, not complete, realization of "mixed shape
-        unrepresentable" (PRD DD7): ``__post_init__`` has no ``branch_prefix``
-        to check against, so it cannot enforce the stronger invariant
-        (``full_name`` is ``branch_prefix + bare_id``, or ``bare_id`` itself)
-        — only the weaker ``endswith`` consequence of it. A pathological hand-built pair can
-        still slip through, e.g. ``QueuedBranch(bare_id='778',
-        full_name='task/4778')`` satisfies ``endswith`` even though
-        ``bare_id`` is a truncation of the real id. ``parse()`` and
-        ``of_ref()`` are the intended constructors and always satisfy it;
-        this guard exists to catch gross incoherence (e.g. an unrelated or
-        wrongly-prefixed ``full_name``) in pairs built by bypassing it.
-
-        A degenerate empty ``bare_id`` is rejected outright rather than
-        left to the ``endswith`` check above, since every string trivially
-        ends with ``''`` — the ``endswith`` check alone cannot catch it.
-        This is reachable via ``parse('', branch_prefix)`` or
-        ``parse(branch_prefix, branch_prefix)`` (both strip to ``''``); no
-        current caller passes either, but an empty task id is meaningless,
-        so it is refused rather than silently producing a
-        ``QueuedBranch(bare_id='', full_name=branch_prefix)``.
-        """
-        if not self.bare_id:
-            raise ValueError(
-                f'QueuedBranch is incoherent: bare_id is empty '
-                f'(full_name={self.full_name!r})',
-            )
-        if not self.full_name.endswith(self.bare_id):
-            raise ValueError(
-                f'QueuedBranch is incoherent: full_name={self.full_name!r} '
-                f'does not end with bare_id={self.bare_id!r}',
-            )
-
-    @classmethod
-    def parse(cls, raw: str, branch_prefix: str) -> QueuedBranch:
-        """Parse *raw* (bare or already-prefixed) into a canonical QueuedBranch.
-
-        *raw* may arrive bare (``'4778'``) or already prefixed
-        (``'task/4778'``); both parse to the same value. ``full_name`` is
-        computed by delegating to
-        :func:`shared.branch_names.canonical_queued_branch_name` — the
-        existing single source of truth for the prepend-unless-present rule
-        — rather than reimplementing it here; ``bare_id`` is derived by
-        :func:`shared.branch_names.bare_queued_branch_id`, the inverse
-        direction of that same rule. This and :meth:`of_ref` are the ONLY
-        places branch-prefix *pairing* logic should live — callers should not
-        reimplement prefix stripping/prepending elsewhere.
-        """
-        full_name = canonical_queued_branch_name(raw, branch_prefix)
-        bare_id = bare_queued_branch_id(raw, branch_prefix)
-        return cls(bare_id=bare_id, full_name=full_name)
-
-    @classmethod
-    def of_ref(cls, ref: str, branch_prefix: str) -> QueuedBranch:
-        """Return the branch whose full git ref is exactly *ref*.
-
-        A task ref (``'task/4778'``) gives the same value as :meth:`parse`;
-        a ref outside the prefix namespace (``'docs/x'``) is its own bare id.
-        """
-        return cls(bare_id=ref.removeprefix(branch_prefix), full_name=ref)
+    """Task id of this waiter's merge, which retirement names on its
+    ``worktree_reaped`` event (task ε).  Back-compat optional."""
 
 
 @dataclass(frozen=True)
@@ -1220,39 +1037,21 @@ class MergeRequest:
     lane_assignment: LaneAssignment | None = field(default=None, kw_only=True)
     """What the queue decided about :attr:`lane` at intake; None while the narrow
     merge gate is off.  Not journaled: a re-enqueue classifies the request again."""
-    retry_failed_only: bool = field(default=False, kw_only=True)
-    """Caller-vouched flag routing this request's post-merge verify retries to
-    a failed-tests-only re-run instead of a full re-verify (PRD
-    docs/prds/verify-retry-failed-only.md task D1).
-
-    Threaded from ``merge_request(retry_failed_only=...)`` (escalation server)
-    onto the ``MergeRequest`` the merge worker dequeues, so it is visible on
-    ``req`` inside the worker's post-merge verify retry path
-    (:func:`orchestrator.merge_lane.post_merge_verify.run_post_merge_verify`).
-
-    When set, DF BUILDS THE SUBSET ITSELF (task 3059): on a classified
-    infra-transient attempt-0 red it derives the {did-not-pass} set from that
-    attempt's own per-test results plus a ``cargo nextest list`` planned probe,
-    corroborates the content-tree OID against reify's
-    ``target/reify-verify-attempt.json`` stamp, and ships the resulting
-    ``REIFY_VERIFY_RETRY_*`` contract in the retry's ``verify_env``.  reify's
-    ``verify.sh`` is the CONSUMER of that contract, not the producer of the
-    subset.  Every fail-safe route (no sidecar, no plan, a rebased tree) falls
-    back to a FULL re-verify.
-
-    Default ``False`` remains a strict no-op: no payload is built, no probe is
-    run, and every retry path behaves byte-identically."""
     awaited_by_workflow: bool = field(default=False, kw_only=True)
-    """True when a TaskWorkflow awaits this request's result and parks the task
-    at merge-deferred on a 'superseded' outcome
-    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``).
+    """True when a TaskWorkflow awaits this request's result: a single whose
+    workflow parks the task at merge-deferred on a 'superseded' outcome
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_superseded``),
+    or a declared train, which its tip workflow awaits
+    (``TaskWorkflow._maybe_enqueue_group_merge``, task 7309).
 
-    The coalescing pass absorbs only such requests: a coalesce train lands only
+    The coalescing pass absorbs only such singles: a coalesce train lands only
     once every member is merge-deferred, and only a workflow parks a task
     there. The default covers the MCP ``merge_request``, the stranded-branch
     reaper and journal recovery, whose submitters never park. Not journaled: a
-    recovered request's workflow died with the process. Read only on single
-    requests; a GroupMergeRequest is never a coalesce candidate."""
+    recovered request's workflow died with the process. The coalescing pass
+    reads it only on singles; a GroupMergeRequest is never a coalesce
+    candidate. ``MergeLane.cancel_request`` reports it, so the escalation
+    server files no second L1 for a cancel the awaiting workflow escalates."""
     submitted_by_settle: bool = field(default=False, kw_only=True)
     """True only on the first submission after the settle at merge entry
     (``orchestrator/src/orchestrator/queued_work_settle.py``): the task's own
@@ -1264,24 +1063,16 @@ class MergeRequest:
     (``merge_lane/intake_buffers.py::_keeps_its_place``): a settled request
     joins its lane at its first-enqueue age instead of at the back.
 
-    Restart disposition (INV-15): dropped. The journal
-    (``merge_lane/queue_store.py::PersistedMergeRequest``) carries neither this
-    flag nor ``merge_first_enqueued_at``, so a request recovered at start-up
-    says False and joins its lane at the back in recovery order, as every
-    recovered request does. Owner: task 11062, the merge lane's register of
-    restart state."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
     route: MergeRoute | None = field(default=None, kw_only=True)
     """The door this request entered by; None for an ordinary workflow merge phase.
 
-    Restart disposition (INV-15): replaced. The journal does not carry it; a
-    request rebuilt at start-up says :attr:`MergeRoute.RESTART_RECOVERY`."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
     held_lock_keys: tuple[str, ...] = field(default=(), kw_only=True)
     """Lock keys taken for this request's task at intake because no workflow
     held them (task 10214); empty when nothing was taken.
 
-    Restart disposition (INV-15): kept. The journal
-    (``merge_lane/queue_store.py::PersistedMergeRequest.held_lock_keys``)
-    carries them, so a restart restores the hold its request had."""
+    Its restart disposition (INV-15) is in ``merge_lane/restart_state.py``."""
 
     @property
     def first_enqueued_at(self) -> float:
@@ -1423,11 +1214,14 @@ class GroupMergeRequest(MergeRequest):
     declared train, whose tip workflow re-fires it."""
 
 
+MergeOutcomeStatus: TypeAlias = Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+
+
 @dataclass
 class MergeOutcome:
     """Result delivered to the caller via the Future."""
 
-    status: Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+    status: MergeOutcomeStatus
     reason: str = ''
     conflict_details: str = ''
     recovery_branch: str | None = None
@@ -1505,9 +1299,32 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    conflict_base: ConflictBase | None = None
+    """The commit the merge was attempted on; set only on a ``conflict`` outcome, by :meth:`conflicted`, and ``None`` there when no sha named it."""
+    stale_candidate: StaleCandidate | None = None
+    """The tip a red verify merged and the tip its branch has moved to since,
+    set only on a ``blocked`` red whose branch has moved past the verified tip
+    (task 3962). The workflow re-verifies at the new tip instead of
+    escalating."""
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""
+    failing_tests: tuple[FailingTest, ...] = ()
+    """The confirmed main break's failing tests, for the fix-main filer's owner lookup.
+    Set only by the main-health probe (task 12715)."""
+
+    @classmethod
+    def conflicted(
+        cls, *, details: str, evidence: ConflictEvidence | None, base: ConflictBase | None,
+    ) -> MergeOutcome:
+        """The one constructor of a ``conflict`` outcome: its facts, and the reason rendered from them."""
+        return cls(
+            'conflict',
+            reason=conflict_reason(base, evidence),
+            conflict_details=details,
+            conflict_evidence=evidence,
+            conflict_base=base,
+        )
 
     def landed_on(self, verdict: VouchingVerdict | None) -> MergeOutcome:
         """This outcome, landed on *verdict*'s green rather than its own verify.
@@ -1763,15 +1580,6 @@ class Decided:
     merge_result: MergeResult | None = None
 
 
-ChainTruncationReason: TypeAlias = Literal[
-    'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
-    'merge_error', 'lane_base_mismatch',
-]
-CHAIN_FAULT_REASONS: frozenset[ChainTruncationReason] = frozenset(
-    {'merge_error', 'lane_base_mismatch'},
-)
-
-
 @dataclass
 class ChainResult:
     """Result of a deep merge-ahead chain build (``plans/deep-merge-ahead-prd.md``
@@ -1810,11 +1618,15 @@ class ChainResult:
       ``head_merge_commit``, or could not be read, so nothing was stacked —
       a lane-provisioning fault, distinct from ``'merge_error'``, which is
       an ITEM's merge failing).  **Only ``'merge_error'`` and
-      ``'lane_base_mismatch'`` denote genuine faults**
-      (``CHAIN_FAULT_REASONS``) — conflict / train_request /
-      stacked_on_unlanded_base / already_merged are benign caps and are
-      deliberately NOT collapsed into them, so a reader of truncation reasons
-      is not inflated with non-faults.
+      ``'lane_base_mismatch'`` denote genuine faults** — conflict /
+      train_request / stacked_on_unlanded_base / already_merged are benign
+      caps and are deliberately NOT collapsed into them, so a reader of
+      truncation reasons is not inflated with non-faults.  The vocabulary is
+      ``orchestrator/src/orchestrator/merge_verify_facts.py::ChainTruncationReason``
+      and its faults ``::CHAIN_FAULT_REASONS``.  The chain arm carries it, with
+      ``truncated_at``, onto the ``merge_verify`` event as
+      ``chain_truncated_reason`` / ``chain_truncated_at``, the same way
+      ``build_ms`` becomes ``chain_build_ms``.
     * ``lane`` / ``lane_warm`` — the ONE scratch worktree holding ``tip``.
     * ``build_ms`` — wall-clock milliseconds the build cost, stamped by
       ``_build_planned_chain``'s build (``_build_deep_chain``) rather than by

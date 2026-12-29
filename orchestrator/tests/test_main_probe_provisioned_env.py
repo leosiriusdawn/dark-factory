@@ -302,7 +302,7 @@ async def test_the_mu_fork_flake_gate_reruns_in_a_merge_provisioned_tree_and_cac
     tmp_path: Path, provision: str, expected_seen: list[str | None],
 ):
     """Each guard call probes main's red-module baseline once, then re-runs the red test in isolation on main
-    once per ``verify.py::_SWEEP_CONFIRM_MAX_ATTEMPTS`` (2) while it stays red: three runs per uncached call."""
+    once per ``verify.py::_ISOLATED_RERUN_MAX_ATTEMPTS`` (2) while it stays red: three runs per uncached call."""
     repo, main_sha = _seeded_main(tmp_path, MU_SEED)
     config, git_ops = provisioned_config(repo, provision)
     seen: list[str | None] = []

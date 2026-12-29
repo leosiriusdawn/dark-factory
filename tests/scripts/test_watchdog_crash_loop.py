@@ -1,23 +1,21 @@
-"""Tests for scripts/_watchdog_crash_loop.py, the orchestrator watchdog's crash-loop detector (task 8270).
+"""Tests for scripts/_watchdog_crash_loop.py, the pure crash-loop rule (task 8270).
 
 The module is imported by name, so ``crash_loop`` is the sys.modules instance:
-the same object scripts/orchestrator-watchdog.py's from-import binds. The
-pure core (status, growth, observation, alarm text) needs no I/O at all.
-Every I/O test hands the detector tmp_path as its repo_dir, so its state and
-queue land under tmp_path by construction, and the escalation submit runs a
-recording fake uv rather than the real one.
+the same object scripts/_supervision.py's from-import binds. Status parsing,
+growth, observation and alarm text need no I/O. The engine's crash-loop gate,
+which samples, pages and persists through a Host, is pinned in
+tests/scripts/test_supervision.py.
 """
 
 import dataclasses
 import importlib.util
-import json
 import pathlib
 import sys
 import types
 
 import _watchdog_crash_loop as crash_loop
 import pytest
-from fake_uv import argv_flag, recorded_argvs, write_fake_uv
+from _systemd import UnitShow
 
 # Resolves because the root conftest.py appends the repo root to sys.path.
 from df_pytest_isolation import synthetic_unit
@@ -39,17 +37,12 @@ UnitRestartStatus = crash_loop.UnitRestartStatus
 
 @pytest.fixture(autouse=True)
 def _no_path_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An ambient override would move a test's state, queue or uv out of tmp_path."""
+    """An ambient override would change the queue or uv the path tests expect."""
     for name in (
-        "ORCH_RESTART_RATE_STATE",
         "ORCH_CRASH_LOOP_QUEUE_DIR",
         "ORCH_WATCHDOG_UV_BIN",
     ):
         monkeypatch.delenv(name, raising=False)
-
-
-def _discard(_msg: str) -> None:
-    pass
 
 
 def _status(n: int | None, result: str | None = "success") -> UnitRestartStatus:
@@ -88,6 +81,33 @@ def _assign(obj: object, field: str, value: object) -> None:
 def test_unit_restart_status_is_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         _assign(_status(3), "n_restarts", 4)
+
+
+def _show(**props: str) -> UnitShow:
+    return UnitShow(UNIT, types.MappingProxyType({prop: (value,) for prop, value in props.items()}))
+
+
+def test_restart_status_reads_both_props() -> None:
+    status = crash_loop.restart_status(_show(NRestarts="7", Result="start-limit-hit"))
+
+    assert status == UnitRestartStatus(n_restarts=7, result="start-limit-hit")
+
+
+@pytest.mark.parametrize(
+    ("props", "expected"),
+    [
+        ({"Result": "success"}, UnitRestartStatus(n_restarts=None, result="success")),
+        ({"NRestarts": "2"}, UnitRestartStatus(n_restarts=2, result=None)),
+    ],
+)
+def test_a_missing_prop_reads_none_in_that_field(
+    props: dict[str, str], expected: UnitRestartStatus
+) -> None:
+    assert crash_loop.restart_status(_show(**props)) == expected
+
+
+def test_no_answer_is_the_unknown_status() -> None:
+    assert crash_loop.restart_status(None) == crash_loop.UNKNOWN_RESTART_STATUS
 
 
 @pytest.mark.parametrize(
@@ -329,11 +349,6 @@ def test_observe_unit_does_not_mutate_its_input() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_alarm_sentinel_names_the_unit() -> None:
-    alarm = crash_loop.CrashLoopAlarm(UNIT, AlarmKind.RESTART_RATE, 5, WINDOW)
-    assert alarm.task_sentinel == f"orchestrator-crash-loop-{UNIT}"
-
-
 def test_rate_alarm_text_carries_the_count_and_the_recipe() -> None:
     alarm = crash_loop.CrashLoopAlarm(UNIT, AlarmKind.RESTART_RATE, 7, WINDOW)
 
@@ -411,20 +426,6 @@ def test_alarm_window_knob(
 # ---------------------------------------------------------------------------
 
 
-def test_restart_rate_state_path_defaults_under_repo_dir(tmp_path: pathlib.Path) -> None:
-    assert crash_loop.restart_rate_state_path(str(tmp_path)) == str(
-        tmp_path / "data" / "orchestrator" / "watchdog-restart-rate.json"
-    )
-
-
-def test_restart_rate_state_path_override_is_read_per_call(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    override = str(tmp_path / "elsewhere.json")
-    monkeypatch.setenv("ORCH_RESTART_RATE_STATE", override)
-    assert crash_loop.restart_rate_state_path(str(tmp_path)) == override
-
-
 def test_crash_loop_queue_dir_defaults_to_the_repos_escalation_queue(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
@@ -440,388 +441,3 @@ def test_watchdog_uv_bin_is_absolute_by_default(monkeypatch: pytest.MonkeyPatch)
     assert crash_loop.watchdog_uv_bin() == "/home/leo/.local/bin/uv"
     monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", "/opt/uv")
     assert crash_loop.watchdog_uv_bin() == "/opt/uv"
-
-
-# ---------------------------------------------------------------------------
-# State IO: load_restart_histories / save_restart_histories
-# ---------------------------------------------------------------------------
-
-
-def test_histories_round_trip_through_the_state_file(tmp_path: pathlib.Path) -> None:
-    path = str(tmp_path / "state" / "restart-rate.json")
-    histories = {
-        UNIT: UnitRestartHistory(
-            samples=((T - 60, 2), (T, 5)),
-            sampling_since=T - 86400,
-            last_escalation_epoch=T,
-            start_limit_paged=True,
-        ),
-        synthetic_unit("reify"): UnitRestartHistory(),
-    }
-
-    assert crash_loop.save_restart_histories(path, histories, _discard) is True
-
-    assert crash_loop.load_restart_histories(path, _discard) == histories
-    on_disk = json.loads(pathlib.Path(path).read_text())
-    assert set(on_disk) == set(histories)
-    assert on_disk[UNIT]["samples"] == [[T - 60, 2], [T, 5]]
-
-
-def test_save_reports_a_write_that_did_not_land(tmp_path: pathlib.Path) -> None:
-    blocker = tmp_path / "a-file"
-    blocker.write_text("")
-    logged: list[str] = []
-
-    landed = crash_loop.save_restart_histories(
-        str(blocker / "restart-rate.json"), {UNIT: UnitRestartHistory()}, logged.append
-    )
-
-    assert landed is False
-    assert logged
-
-
-def test_load_missing_file_is_empty_and_silent(tmp_path: pathlib.Path) -> None:
-    logged: list[str] = []
-    assert crash_loop.load_restart_histories(str(tmp_path / "absent.json"), logged.append) == {}
-    assert logged == []
-
-
-def test_load_corrupt_file_is_empty_and_logged_once(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "restart-rate.json"
-    path.write_text('{"orchestrator-')
-    logged: list[str] = []
-
-    assert crash_loop.load_restart_histories(str(path), logged.append) == {}
-    assert len(logged) == 1
-
-
-def test_load_drops_unusable_parts_of_a_hand_edited_entry(tmp_path: pathlib.Path) -> None:
-    path = tmp_path / "restart-rate.json"
-    path.write_text(
-        json.dumps(
-            {
-                UNIT: {
-                    "samples": [
-                        [T - 60, 2],
-                        ["soon", 3],
-                        [T - 30, True],
-                        [T - 20],
-                        [T - 10, 4, 9],
-                        "junk",
-                        [T, 5],
-                    ],
-                    "sampling_since": T - 600,
-                    "last_escalation_epoch": -5,
-                    "start_limit_paged": True,
-                },
-                synthetic_unit("reify"): {"last_escalation_epoch": True},
-                synthetic_unit("hive"): {"last_escalation_epoch": "yesterday"},
-                synthetic_unit("broken"): ["not", "a", "dict"],
-            }
-        )
-    )
-
-    histories = crash_loop.load_restart_histories(str(path), _discard)
-
-    assert histories[UNIT] == UnitRestartHistory(
-        samples=((T - 60, 2), (T, 5)),
-        sampling_since=T - 600,
-        last_escalation_epoch=None,
-        start_limit_paged=True,
-    )
-    assert histories[synthetic_unit("reify")].last_escalation_epoch is None
-    assert histories[synthetic_unit("hive")].last_escalation_epoch is None
-    assert synthetic_unit("broken") not in histories
-
-
-# ---------------------------------------------------------------------------
-# The page: crash_loop_submit_argv / file_crash_loop_escalation
-# ---------------------------------------------------------------------------
-
-_RATE_ALARM = crash_loop.CrashLoopAlarm(UNIT, AlarmKind.RESTART_RATE, 6, WINDOW)
-
-
-def test_submit_argv_is_the_born_at_l2_shape(tmp_path: pathlib.Path) -> None:
-    repo = str(tmp_path)
-    queue = str(tmp_path / "q")
-
-    argv = crash_loop.crash_loop_submit_argv(
-        _RATE_ALARM, uv_bin="/x/uv", repo_dir=repo, queue_dir=queue
-    )
-
-    assert argv == [
-        "/x/uv",
-        "run",
-        "--no-sync",
-        "--project",
-        str(tmp_path / "escalation"),
-        "escalation",
-        "submit",
-        "--queue-dir",
-        queue,
-        "--task",
-        f"orchestrator-crash-loop-{UNIT}",
-        "--severity",
-        "critical",
-        "--category",
-        "infra_issue",
-        "--summary",
-        _RATE_ALARM.summary(),
-        "--detail",
-        _RATE_ALARM.detail(),
-        "--agent-role",
-        "orchestrator-watchdog",
-    ]
-
-
-def test_file_escalation_runs_submit_once_and_logs_the_sentinel(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    uv, record = write_fake_uv(tmp_path)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-    logged: list[str] = []
-
-    filed = crash_loop.file_crash_loop_escalation(
-        _RATE_ALARM, repo_dir=str(tmp_path), log=logged.append
-    )
-
-    assert filed is True
-    assert recorded_argvs(record) == [
-        crash_loop.crash_loop_submit_argv(
-            _RATE_ALARM,
-            uv_bin=str(uv),
-            repo_dir=str(tmp_path),
-            queue_dir=str(tmp_path / "data" / "escalations"),
-        )
-    ]
-    assert any("filed" in m and _RATE_ALARM.task_sentinel in m for m in logged), logged
-
-
-def test_file_escalation_reports_a_failed_submit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    uv, _record = write_fake_uv(tmp_path, exit_code=3)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-    logged: list[str] = []
-
-    filed = crash_loop.file_crash_loop_escalation(
-        _RATE_ALARM, repo_dir=str(tmp_path), log=logged.append
-    )
-
-    assert filed is False
-    assert any("exited 3" in m for m in logged), logged
-
-
-def test_file_escalation_survives_a_missing_uv(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(tmp_path / "no-such-uv"))
-    logged: list[str] = []
-
-    filed = crash_loop.file_crash_loop_escalation(
-        _RATE_ALARM, repo_dir=str(tmp_path), log=logged.append
-    )
-
-    assert filed is False
-    assert logged
-
-
-def test_file_escalation_survives_undecodable_submit_output(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """subprocess.run(text=True) decodes after the child exits, so the page may have landed."""
-
-    def undecodable(*_args, **_kwargs):
-        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-
-    monkeypatch.setattr(crash_loop.subprocess, "run", undecodable)
-    logged: list[str] = []
-
-    filed = crash_loop.file_crash_loop_escalation(
-        _RATE_ALARM, repo_dir=str(tmp_path), log=logged.append
-    )
-
-    assert filed is False
-    assert any("UnicodeDecodeError" in m and _RATE_ALARM.task_sentinel in m for m in logged)
-
-
-# ---------------------------------------------------------------------------
-# crash_loop_pass: one tick over every unit
-# ---------------------------------------------------------------------------
-
-OTHER = synthetic_unit("reify")
-
-
-def _reader(answers: dict[str, UnitRestartStatus]):
-    def read_status(unit: str) -> UnitRestartStatus:
-        return answers[unit]
-
-    return read_status
-
-
-def _tick(
-    tmp_path: pathlib.Path,
-    answers: dict[str, UnitRestartStatus],
-    now: int,
-    log: list[str] | None = None,
-) -> dict[str, UnitRestartStatus]:
-    return crash_loop.crash_loop_pass(
-        list(answers),
-        _reader(answers),
-        repo_dir=str(tmp_path),
-        log=(log if log is not None else []).append,
-        now=now,
-        alarm_count=COUNT,
-        window_secs=WINDOW,
-    )
-
-
-def _state(tmp_path: pathlib.Path) -> dict:
-    return json.loads(
-        pathlib.Path(crash_loop.restart_rate_state_path(str(tmp_path))).read_text()
-    )
-
-
-def test_pass_pages_once_for_a_restart_burst(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    uv, record = write_fake_uv(tmp_path)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-
-    _tick(tmp_path, {UNIT: _status(0)}, T)
-    _tick(tmp_path, {UNIT: _status(5)}, T + 600)
-
-    calls = recorded_argvs(record)
-    assert len(calls) == 1
-    argv = calls[0]
-    assert argv_flag(argv, "--task") == f"orchestrator-crash-loop-{UNIT}"
-    assert argv_flag(argv, "--severity") == "critical"
-    assert argv_flag(argv, "--category") == "infra_issue"
-    assert argv_flag(argv, "--agent-role").startswith("orchestrator-")
-    assert argv_flag(argv, "--queue-dir") == str(tmp_path / "data" / "escalations")
-
-    logged: list[str] = []
-    _tick(tmp_path, {UNIT: _status(6)}, T + 660, logged)
-
-    assert len(recorded_argvs(record)) == 1
-    unit_state = _state(tmp_path)[UNIT]
-    assert unit_state["samples"] == [[T, 0], [T + 600, 5], [T + 660, 6]]
-    assert unit_state["last_escalation_epoch"] == T + 600
-    assert any("not re-filing" in m and UNIT in m for m in logged), logged
-
-
-def test_pass_pages_start_limit_hit_once(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    uv, record = write_fake_uv(tmp_path)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-
-    _tick(tmp_path, {UNIT: _status(2, "start-limit-hit")}, T)
-    assert len(recorded_argvs(record)) == 1
-
-    _tick(tmp_path, {UNIT: _status(2, "start-limit-hit")}, T + 2000)
-    assert len(recorded_argvs(record)) == 1
-
-
-def test_pass_retries_a_start_limit_hit_page_that_failed_to_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A broken submit must not mark the episode paged: the unit stays down meanwhile."""
-    uv, record = write_fake_uv(tmp_path, exit_code=3)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-    stuck = {UNIT: _status(10, "start-limit-hit")}
-
-    _tick(tmp_path, stuck, T)
-    assert len(recorded_argvs(record)) == 1
-    assert _state(tmp_path)[UNIT]["start_limit_paged"] is False
-
-    logged: list[str] = []
-    _tick(tmp_path, stuck, T + 60, logged)
-    assert len(recorded_argvs(record)) == 1
-    assert any("not re-filing" in m and "attempt" in m for m in logged), logged
-
-    _tick(tmp_path, stuck, T + WINDOW)
-    assert len(recorded_argvs(record)) == 2
-
-    write_fake_uv(tmp_path, exit_code=0)
-
-    _tick(tmp_path, stuck, T + 2 * WINDOW)
-    assert len(recorded_argvs(record)) == 3
-    assert _state(tmp_path)[UNIT]["start_limit_paged"] is True
-
-    _tick(tmp_path, stuck, T + 3 * WINDOW)
-    assert len(recorded_argvs(record)) == 3
-
-
-def test_pass_keeps_the_attempt_stamped_when_filing_raises(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A raise after the decision must not unstamp it, or every tick would re-page."""
-    attempts: list[crash_loop.CrashLoopAlarm] = []
-
-    def raising_file(alarm, **_kwargs):
-        attempts.append(alarm)
-        raise RuntimeError("boom after submit")
-
-    monkeypatch.setattr(crash_loop, "file_crash_loop_escalation", raising_file)
-
-    _tick(tmp_path, {UNIT: _status(0)}, T)
-    _tick(tmp_path, {UNIT: _status(5)}, T + 600)
-
-    assert len(attempts) == 1
-    unit_state = _state(tmp_path)[UNIT]
-    assert unit_state["samples"] == [[T, 0], [T + 600, 5]]
-    assert unit_state["last_escalation_epoch"] == T + 600
-
-    _tick(tmp_path, {UNIT: _status(6)}, T + 660)
-
-    assert len(attempts) == 1
-
-
-def test_pass_returns_every_status_and_one_unit_cannot_blind_the_rest(
-    tmp_path: pathlib.Path,
-) -> None:
-    def read_status(unit: str) -> UnitRestartStatus:
-        if unit == UNIT:
-            raise RuntimeError("systemd went away")
-        return _status(1)
-
-    logged: list[str] = []
-    statuses = crash_loop.crash_loop_pass(
-        [UNIT, OTHER],
-        read_status,
-        repo_dir=str(tmp_path),
-        log=logged.append,
-        now=T,
-        alarm_count=COUNT,
-        window_secs=WINDOW,
-    )
-
-    assert statuses == {OTHER: _status(1)}
-    assert _state(tmp_path)[OTHER]["samples"] == [[T, 1]]
-    assert any(UNIT in m and "systemd went away" in m for m in logged), logged
-
-
-def test_pass_returns_statuses_when_the_state_cannot_be_written(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    blocker = tmp_path / "a-file"
-    blocker.write_text("")
-    monkeypatch.setenv("ORCH_RESTART_RATE_STATE", str(blocker / "restart-rate.json"))
-    answers = {UNIT: _status(0), OTHER: _status(2, "exit-code")}
-
-    assert _tick(tmp_path, answers, T) == answers
-
-
-def test_pass_with_every_status_unknown_files_nothing_but_saves(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    uv, record = write_fake_uv(tmp_path)
-    monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(uv))
-    unknown = crash_loop.UNKNOWN_RESTART_STATUS
-
-    statuses = _tick(tmp_path, {UNIT: unknown, OTHER: unknown}, T)
-
-    assert statuses == {UNIT: unknown, OTHER: unknown}
-    assert recorded_argvs(record) == []
-    assert set(_state(tmp_path)) == {UNIT, OTHER}

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _git import run as _run
 from _git_fault_shim import fail_git
 from _stacked_repo import (
     D_FILE,
@@ -37,7 +38,6 @@ from _stacked_repo import (
 )
 
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger, StackRecordState
-from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
     CARRIED_TIP_REF_NAMESPACE,
     CarryEvidence,

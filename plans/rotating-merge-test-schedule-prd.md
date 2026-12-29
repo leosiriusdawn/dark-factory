@@ -741,8 +741,9 @@ class MainRedRelease:
   - All of those checks fail twice on the root: the book is armed and the arm returns `MainRedRelease`.
   - Some do: those are armed and the task-fault outcome names only the rest.
   - None do, or the control has a problem or is over budget: today's path, main probe included; a probe that
-    confirms arms those of the red's checks main's probe was seen failing: main's own printed failures on the
-    signature path, every red id on the id-diff path. A signature cache hit, which carries no ids, arms nothing.
+    confirms arms those of the red's checks main failed twice: in the probe's run and again in its confirm
+    gate's isolated re-run, each matched by its repo-relative id. A gate that could not re-run, a check that
+    passed its re-run, and a signature cache hit arm nothing.
 - **How a release reaches the lane.** `red_verify_outcome` and `_PostMergeVerify.run` return
   `MergeOutcome | MainRedRelease | None`. `run_post_merge_verify` keeps `MergeOutcome | None` for a call with no
   book and returns the wider type only when given one (an overload on `book`), so every existing caller and
@@ -1012,7 +1013,7 @@ lane and the runner, the schedule against the book. Fakes answer by tree; no row
 | 30 | Armed, then passes without a fix | T failed twice on a root; the next move runs F and T passes | The entry is cleared at that move; the row is `UNSETTLED` or `ENVIRONMENT`, not `SCHEDULE` |
 | 31 | A restart between arming and filing; during a control | (a) T armed, search running, no fix task, restart. (b) The orchestrator stops while R's control runs | (a) A fresh book lists T; a verify failing only T passes over it; the search runs again; the fix task is filed once. (b) R is recovered as a waiting request and verified again; it is not blocked by the interrupted verdict |
 | 32 | The book cannot be loaded | Tables unreadable at start | Empty book, `ok: false`, one level-1 escalation; the next red on main is a first sighting |
-| 33 | Cannot be attributed | No root; or the control is over budget | Nothing is armed by the control; today's path; a confirming probe arms, with source `PROBE`, the checks it saw failing on main |
+| 33 | Cannot be attributed | No root; or the control is over budget | Nothing is armed by the control; today's path; a confirming probe arms, with source `PROBE`, the checks main's isolated confirm re-run failed again |
 | 34 | A root older than the break | T armed from S5; R4 was built on S3, an ancestor | R4's cover does not list T; the control runs on S3: a pass there blocks R4, two failures move `first_red_sha` back and release R4 |
 | 35 | The fix lands; a direct-commit fix | T armed. (a) X's verify passes T and lands. (b) A direct commit fixes T while R5 holds an unlanded pass over T | (a) cleared `PASSED_AT_LANDING`; the leak row closes with requests exposed. (b) R5's re-read finds no cover; R5 is requeued unblamed |
 | 36 | The causing landing is named | 5 lane landings in the range; T passes on the first two and fails twice on the third; a second armed file's search names the same landing | At most 4 trees run per search; class `SCHEDULE` naming the third landing; both entries share one episode and one fix task; nothing is written to the landing's task |

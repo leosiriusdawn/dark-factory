@@ -582,6 +582,22 @@ class TestStripDirectoryLocks:
         files = ['', '   ', 'src/foo.py']
         assert strip_directory_locks(files) == ['src/foo.py']
 
+    def test_extensionless_tracked_file_is_preserved(self):
+        """The write-path half of dark_factory #3248.
+
+        Every ``metadata.files`` write path calls this. While extension-less
+        files classified as directories, it erased them on every persist, so
+        a correctly declared charter decayed to empty behind the task's back.
+        """
+        assert strip_directory_locks(['hooks/project-checks']) == ['hooks/project-checks'], (
+            'strip_directory_locks erased a real tracked file from '
+            'metadata.files; the charter would decay to empty on next persist'
+        )
+
+    def test_extensionless_file_beside_a_python_file_preserves_both(self):
+        result = strip_directory_locks(['hooks/pre-commit', 'shared/src/shared/locking.py'])
+        assert result == ['hooks/pre-commit', 'shared/src/shared/locking.py']
+
 
 class TestFileExtensionsDriftGuard:
     """Pin shared.locking.FILE_EXTENSIONS to the canonical extension vector.

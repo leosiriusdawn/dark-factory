@@ -452,3 +452,19 @@
     /usr/share, the distribution's architecture-independent data (locales,
     time zones, certificates), which df_access_classes.py::PLATFORM_PATHS
     ignores with everything beneath it because the toolchain covers it.
+
+- id: inv12-merge-lane-restart-drops-by-design
+  date: 2026-12-26
+  source: plans/merge-pool-batches-prd.md
+  covers: >-
+    Merge-lane in-memory state that an orchestrator restart ends by
+    construction, after which every waiting request is re-read from the merge
+    journal: chain reservations, the look-ahead hold, speculation permits,
+    in-flight entries and their verifies, the running culprit scan, a declared
+    train mid-landing, coalescing in progress, the restart drain's admission
+    halt, a recovered request's dead awaiting workflow and its pre-rebased
+    mark (it is rebased again, as main has usually moved), main-probe turns,
+    verify leases, allocator slots and host benches, and loop supervision; the
+    entries are listed in
+    orchestrator/src/orchestrator/merge_lane/restart_state.py (Leo, 2026-11-20,
+    PRD L13).

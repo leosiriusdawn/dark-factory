@@ -29,6 +29,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
@@ -43,7 +44,6 @@ from orchestrator.git_ops import (
     WarmLaneLockContention,
     WarmLaneUnavailable,
     WorktreeInfo,
-    _run,
 )
 from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as RecordState

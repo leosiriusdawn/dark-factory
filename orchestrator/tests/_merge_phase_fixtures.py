@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler
@@ -34,7 +35,7 @@ from orchestrator.config import (
     SandboxConfig,
     TimeoutsConfig,
 )
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.resume_resolution import CarriedResolution
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
@@ -250,7 +251,7 @@ def _time_the_wait(workflow: TaskWorkflow) -> dict[str, float]:
 
 
 def _fake_git_run(*, head: str = 'BRANCH-HEAD-SHA'):
-    """Async stand-in for ``orchestrator.workflow._run`` (the merge-entry
+    """Async stand-in for ``orchestrator.workflow.run_in_worktree_triple`` (the merge-entry
     ``git rev-parse HEAD``)."""
 
     async def _stub(cmd, cwd=None, **kwargs):
@@ -290,7 +291,7 @@ def _stub_merge_internals(
 
     Returns the ``_submit_to_merge_queue`` mock.
     """
-    monkeypatch.setattr('orchestrator.workflow._run', _fake_git_run())
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', _fake_git_run())
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
         AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -354,6 +355,9 @@ def _make_silent_steward() -> type:
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def start(self) -> None:
             self.started = True

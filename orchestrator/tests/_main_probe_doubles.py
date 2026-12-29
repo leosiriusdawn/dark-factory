@@ -54,6 +54,8 @@ class MainProbeHarness:
     :meth:`patched`.
 
     ``leg_categories[prefix]`` is that module's recorded failing-leg categories on main.
+    ``module_output[prefix]`` is the test output that module's main-side run prints
+    (default ``''``), so an isolated confirm re-run can name the failures it reproduced.
 
     ``scoped_result``, when set, is what every main-side ``run_scoped_verification``
     answers (an exception is raised instead), for the signature probe. A
@@ -66,6 +68,7 @@ class MainProbeHarness:
         self.main_ids: dict[str, list[str] | None | Exception] = {}
         self.whole_tree_ids: list[str] | None = None
         self.leg_categories: dict[str, list[str]] = {}
+        self.module_output: dict[str, str] = {}
         self.scoped_result: VerifyResult | Exception | None = None
         self.worktree_error: Exception | None = None
         self.worktrees: list[tuple[WorktreeKind, str, bool]] = []
@@ -115,8 +118,8 @@ class MainProbeHarness:
         if isinstance(outcome, Exception):
             raise outcome
         return VerifyResult(
-            passed=not outcome, test_output='', lint_output='', type_output='',
-            summary='main side', failing_test_ids=outcome,
+            passed=not outcome, test_output=self.module_output.get(module_config.prefix, ''),
+            lint_output='', type_output='', summary='main side', failing_test_ids=outcome,
             failing_test_ids_by_module=(
                 None if outcome is None else {module_config.prefix: outcome}
             ),

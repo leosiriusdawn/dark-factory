@@ -51,12 +51,13 @@ from escalation.grant_delivery import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.locking import strip_directory_locks
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, UnlimitedHolderLocksConfig
 from orchestrator.harness import _REBLOCK_GUARD_THRESHOLD, Harness
 from orchestrator.lock_table import ModuleLockTable
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 
 # ``_row`` / ``LIVE_CLAIMANT`` / ``TTL_SECS`` are the SHARED definitions in
 # ``_orch_helpers`` (task 3540 review amendment).  They were cloned here and in
@@ -1084,7 +1085,7 @@ class TestGrantedFilesFoldOnRepend:
         is allowed directory charters, which ``module_charter.derive_modules``
         strips again at derive time.
         """
-        assert sanitize_files_for_persist([_DIR_GRANT]) == [], (
+        assert strip_directory_locks([_DIR_GRANT]) == [], (
             'fixture premise: _DIR_GRANT must classify as a DIRECTORY under '
             'the production predicate, or this test asserts nothing'
         )
@@ -1112,7 +1113,7 @@ class TestGrantedFilesFoldOnRepend:
         # `is_file_path` / FILE_EXTENSIONS change propagate here instead of
         # leaving this test asserting a stale hand-written list.
         assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/b.py']}
-        assert writes[0].args[1]['files'] == sanitize_files_for_persist(union)
+        assert writes[0].args[1]['files'] == strip_directory_locks(union)
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
     async def test_an_all_directory_grant_widens_the_plan_and_writes_no_metadata(
@@ -1146,7 +1147,7 @@ class TestGrantedFilesFoldOnRepend:
             'plan.json IS widened by a directory grant — it is the durable '
             'half and the entry is stripped again at derive time'
         )
-        honest = sanitize_files_for_persist(union)
+        honest = strip_directory_locks(union)
         assert honest == ['pkg/a.py'], (
             'fixture premise: the grant must sanitize away entirely, leaving '
             'metadata.files exactly as it already was'

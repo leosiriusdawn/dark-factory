@@ -1170,7 +1170,7 @@ _NEVER_WRITTEN = 'no rows ever written from this call site'
 _OWNER_LIVENESS_SUFFIX: Mapping[OwnerLiveness, str] = MappingProxyType({
     OwnerLiveness.DONE: ' *** OWNER DONE, DEBT CYCLE NOT CLOSED (invariant breach) ***',
     OwnerLiveness.CLOSED: ' *** OWNER CANCELLED OR GONE (invariant breach) ***',
-    OwnerLiveness.DEFERRED: ' (deferred: filed, never released)',
+    OwnerLiveness.DEFERRED: ' (deferred: half-filed, or held by its deferral)',
     OwnerLiveness.OPEN: '',
 })
 

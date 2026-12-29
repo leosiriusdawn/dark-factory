@@ -57,6 +57,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _git import run as _run
 from shared.testing_own_time import (
     OwnTimeExceeded,
     Reading,
@@ -87,7 +88,7 @@ from test_merge_verify_lease_guard import (  # fixtures used by name
 # a later change to one silently stops testing what the other still claims.
 from test_verify_cancel import chunk_skipped_locks
 
-from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, _run
+from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
     lane_lock_holder_pids,

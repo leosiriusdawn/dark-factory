@@ -51,6 +51,8 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _git import run as _run
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     ENC,
     _archive_root,
@@ -68,7 +70,7 @@ from shared.transcript_archive import _archival_failures, _reset_archival_failur
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.config import TranscriptArchiveConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 
 pytestmark = pytest.mark.medium
@@ -176,7 +178,7 @@ async def _producer_invoke(
         new_callable=AsyncMock,
         side_effect=_side_effect,
     ):
-        result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+        result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
     return result, captured['sid'], captured['src']
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -24,16 +24,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _defect_records_fake import FakeDefectRecords
+from _git import run as _run
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
+from _write_authority_floor import write_authority_refusal
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
+from shared.declared_files import declared_files
 from shared.defects import PlanCheck
-from shared.locking import normalize_lock
-from shared.task_metadata_wire import MetadataMode, write_modes
+from shared.locking import normalize_lock, strip_directory_locks
+from shared.task_metadata_wire import MetadataMode, coerce_task_metadata, write_modes
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
@@ -45,7 +48,7 @@ from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.artifacts import IterationEntry, TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lock_table import UncontestedAcquisition
 from orchestrator.mcp.verdict_tools import (
@@ -56,12 +59,13 @@ from orchestrator.mcp.verdict_tools import (
 )
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.module_charter import sanitize_files_for_persist
+from orchestrator.module_charter import derive_modules
 from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
+    TaskStoreUnreadable,
 )
 from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.task_write import MetadataWriteFailed
@@ -132,6 +136,17 @@ class FakeScheduler:
         self.submit_task_calls: list[tuple[dict, float]] = []
         # declare_defect / record_defect_outcome, folded into task_data.
         self.defect_records = FakeDefectRecords(self.task_data)
+        # Rider offers (task 8438): read_tasks raises read_tasks_error when it is
+        # set; lock_keys_for derives at lock_depth with the task-<id> fallback,
+        # as scheduler.py::Scheduler.lock_keys_for does on a cache miss. Every
+        # dispatch_tool call is recorded, and dispatch_tool_replies answers a
+        # tool by name after the defect-record delegation: a dict as is, a
+        # callable with the call's arguments.
+        self.read_tasks_error: TaskStoreUnreadable | None = None
+        self.read_tasks_calls: list[list[str]] = []
+        self.lock_depth = 12
+        self.dispatch_tool_calls: list[tuple[str, dict]] = []
+        self.dispatch_tool_replies: dict[str, dict | Callable[[dict], dict]] = {}
 
     async def set_task_status(
         self,
@@ -229,6 +244,20 @@ class FakeScheduler:
         """Return all tracked task data as a list."""
         return list(self.task_data.values())
 
+    async def read_tasks(self, *, statuses: Iterable[str]) -> list[dict]:
+        """The tracked rows whose status is in *statuses*; raises ``read_tasks_error`` when it is set."""
+        asked = list(statuses)
+        self.read_tasks_calls.append(asked)
+        if self.read_tasks_error is not None:
+            raise self.read_tasks_error
+        return [row for row in self.task_data.values() if row.get('status') in asked]
+
+    def lock_keys_for(self, task: Mapping[str, Any], /) -> list[str]:
+        """*task*'s keys derived from ``metadata.files`` at ``lock_depth``, else ``task-<id>``."""
+        files = declared_files(coerce_task_metadata(task.get('metadata')))
+        task_id = str(task.get('id', ''))
+        return derive_modules(list(files), self.lock_depth, task_id=task_id) or [f'task-{task_id}']
+
     async def get_statuses(
         self, ids: list[str] | None = None,
     ) -> tuple[dict[str, str], Exception | None]:
@@ -260,9 +289,11 @@ class FakeScheduler:
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = 15
     ) -> dict:
+        self.dispatch_tool_calls.append((name, arguments))
         if self.defect_records.handles(name):
             return await self.defect_records.dispatch(name, arguments)
-        return {}
+        reply = self.dispatch_tool_replies.get(name, {})
+        return reply(arguments) if callable(reply) else reply
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
         """Record the call; the fake files nothing, so it never claims a SubmittedTask."""
@@ -330,7 +361,7 @@ class FakeMetadataBackend:
     """Merge-faithful ``metadata`` backend for workflow tests (task 3579).
 
     Unlike ``FakeScheduler`` — whose ``update_task`` records call arguments and
-    persists nothing — this fake keeps a real ``blob`` and models BOTH:
+    persists nothing — this fake keeps a real ``blob`` and models:
 
     - fused-memory's #1827 ``metadata_mode`` contract.  The mode is resolved by
       ``shared/src/shared/task_metadata_wire.py::write_modes``, the one resolver
@@ -346,14 +377,22 @@ class FakeMetadataBackend:
     - the scheduler-side ``metadata.files`` persist that
       ``scheduler.py::Scheduler.handle_blast_radius_expansion(persist_files=...)``
       performs via ``scheduler.py::Scheduler._persist_files_metadata``, whose
-      ``merged = {**fresh_md, 'files': honest}`` (where
-      ``honest = sanitize_files_for_persist(files)``) is reached from BOTH the
+      merge-mode ``{'files': honest}`` (where
+      ``honest = strip_directory_locks(files)``) is reached from BOTH the
       successful-refinement branch and the lock-conflict/requeue branch
       (task 2868) of ``handle_blast_radius_expansion``.  The only non-persist
       path is the no-op early return when the depth-normalised module set is
       unchanged, modelled here too.
+    - fused-memory's write-authority floor for the passthrough-only keys
+      (``done_provenance``, ``defects``, ``defect_test_retirements``), from
+      ``_write_authority_floor.py``: outside ``'replace'`` a carried key is
+      refused even unchanged, and under ``'replace'`` each must be carried
+      exactly as stored.  A refused write is recorded and leaves the blob
+      untouched, like a set ``refusal`` below.
 
-    NOT modelled: the corrupt-existing-blob guard (``'merge'``/``'additive'``
+    NOT modelled: the status-owned (``deferral``, ``cancel_reason``) and
+    ``declared_scope`` floors, because an unchanged echo of those passes in
+    production too; the corrupt-existing-blob guard (``'merge'``/``'additive'``
     raise ``TaskmasterError`` rather than clobber a non-dict blob), the legacy
     ``memory_hints`` shape normalisation, and the lock-table/``set_task_status``
     side-effects of the requeue branch — no workflow test drives any of them,
@@ -417,6 +456,9 @@ class FakeMetadataBackend:
         if self.refusal is not None:
             raise self.refusal
         payload = json.loads(metadata) if isinstance(metadata, str) else metadata
+        floor_refusal = write_authority_refusal(task_id, self.blob, payload, mode)
+        if floor_refusal is not None:
+            raise floor_refusal
         match mode:
             case 'merge':
                 self.blob = {**self.blob, **payload}
@@ -450,7 +492,7 @@ class FakeMetadataBackend:
         if persist_files is not None:
             self.blob = {
                 **self.blob,
-                'files': sanitize_files_for_persist(persist_files),
+                'files': strip_directory_locks(persist_files),
             }
         return self.blast_radius_result
 
@@ -684,6 +726,7 @@ class FakeBriefing:
         worktree=None, context: str | None = None, *, text_drift=None,
         integrity_refusal=None, rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        growth=None, branch_touched=None,
     ) -> str:
         return f'Revalidate: {task.get("title", "")}'
 
@@ -781,6 +824,9 @@ def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             assert pending, 'expected at least one pending L0 escalation to resolve'
@@ -820,6 +866,9 @@ def _make_status_setting_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
@@ -1220,6 +1269,7 @@ class AgentStub:
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
         claude_md_in_system_prompt: bool = False,
+        pytest_record_dir: Path | None = None,
         canon_root: str = '',
         codex_auth: CodexAuth = CodexAuth.ANY,
     ) -> AgentResult:

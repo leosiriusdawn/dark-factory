@@ -311,8 +311,8 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # target carry a finding. That matters because verify.run_full_verification
 # asyncio-gathers over ALL module_configs.values(), not just those a diff
 # touches, and this file sets merge_verify_breadth: "full" — so a red
-# lint_command here blocks every merge, review checkpoint and main-tip sweep
-# repo-wide, on branches with no defect.
+# lint_command here blocks every merge and review checkpoint repo-wide, on
+# branches with no defect.
 #
 # RULE-SET / LANDING-ORDER NOTE. The measurement above passes the members'
 # rule set as EXPLICIT --select flags because task 3457's root [tool.ruff]
@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py df_observation_file.py df_test_environment.py df_child_trace.py df_child_trace_writes.py df_verify_units.py df_pytest_scratch_temp.py df_pytest_stable_ids.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -455,7 +455,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # verify.run_full_verification asyncio-gathers over module_configs.values().
 #
 # So skills/**/*.py ruff cleanliness is ALREADY enforced on every review
-# checkpoint, run_main_tip_sweep and merge full-verify — through a module
+# checkpoint and merge full-verify — through a module
 # config's test_command, NOT through any lint_command. The "strictly stronger
 # gate" 3485 said registering would buy is therefore ALREADY HELD. Registering
 # would buy a redundant second ruff pass, and pay for it twice over: (i) a
@@ -508,7 +508,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 #   tests/scripts/test_merge_marker_search_snippets.py — EXECUTES every
 #       merge-marker search in skills/**/*.md against a shadowed fixture history (task 5774).
 # So the union includes orchestrator/tests/ — the fleet's largest suite —
-# duplicated on every review checkpoint, main-tip sweep and merge full-verify.
+# duplicated on every review checkpoint and merge full-verify.
 # That is far worse than the single-suite duplication 3485 assumed, and it
 # kills option (b) on cost alone. Naming the individual files instead avoids
 # the bulk cost but is NOT MONOTONE in the diff — it would replace the fleet
@@ -1783,6 +1783,26 @@ verify_cache:
   remote_task_mode: log
   remote_merge_mode: log
 
+# Task-role test selector (task 8396; docs/task-role-pytest-floor.md, "The task selector").
+# Log first, per Leo 2026-11-04: every task verify records what the selector would have
+# run and still runs the floor. Turning it `on` is task 8397's human gate; the code
+# default is off. The other knobs keep their code defaults. A blanket trigger runs
+# whole legs whenever the diff touches a matching path: every leg (scope all), or only
+# the leg owning the path (scope owner).
+task_test_selector:
+  mode: log
+  blanket_triggers:
+    - {glob: 'uv.lock', scope: all}
+    - {glob: '*/uv.lock', scope: owner}
+    - {glob: 'package.json', scope: all}
+    - {glob: 'package-lock.json', scope: all}
+    - {glob: '*/package*.json', scope: owner}
+    - {glob: 'df_pytest_isolation.py', scope: all}
+    - {glob: '*defaults.yaml', scope: owner}
+    - {glob: 'dark-factory-orchestrator.yaml', scope: all}
+    - {glob: '*/orchestrator.yaml', scope: owner}
+    - {glob: '*prompts/*', scope: owner}
+
 # ── Lever C (multi-host post-merge verify): remote verify host, prefer_remote ──
 # ENABLED 2026-09-30 (task 5053 = D1; plans/merge-lane-throughput-prd.md). A remote
 # verify host joins this project's merge-verify pool. The host is declared in the private
@@ -2225,3 +2245,18 @@ shadow_eval:
     - architect-codex-gpt6.3-astra
   control: implementer-opus-xhigh-control
   daily_budget_usd: 300.0
+
+# The landing test probe (task 12338): after each landing, run the pre-edit
+# versions of the tests it edited against the landed source and record which
+# fail, in data/orchestrator/landing_test_probe.db. Never gates a merge. Restart
+# tier. What it does and what a row means: docs/landing-test-probe.md.
+landing_test_probe:
+  enabled: true
+  provision_command: "uv sync --all-packages --frozen --quiet"
+  pytest_command: [uv, run, --no-sync, python, -m, pytest, -n, "0", --timeout=300]
+
+# Follow-up riders in observe mode (plans/followup-riders-prd.md, task 8438): offers are recorded only.
+# The shadow and offer flips are Leo's after the observation report of task 8441 (PRD leaf δ).
+riders:
+  enabled: true
+  mode: observe

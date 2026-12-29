@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _harness_store_paths import point_harness_stores_at
 from _merge_lane_fakes import FakeVerifier, VerifyScript, lane_scene_config
@@ -23,10 +24,12 @@ from _orch_helpers import (
     wait_responsive,
 )
 from escalation.models import BORN_AT_L2_SEVERITIES
+from shared.branch_names import QueuedBranch
 
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.shadow import (
     _WARM_COLD_SHADOW_SENTINEL,
     _WARM_COLD_SHADOW_UNPARSEABLE_SENTINEL,
@@ -46,7 +49,6 @@ from orchestrator.merge_lane.worker import (
     PRODUCTION_VERIFIER,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     SpeculativeMergeWorker,
     _maybe_schedule_shadow_compare,
 )
@@ -1955,6 +1957,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \
@@ -2015,6 +2019,8 @@ class TestHarnessStartMergeWorkerPassesEscalationQueue:
         # so a MagicMock crashes construction (task 1918).
         config.no_landings_breaker_window_samples = 30
         config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+        # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+        config.api_health = ApiHealthConfig()
 
         with patch('orchestrator.harness.McpLifecycle'), \
              patch('orchestrator.harness.Scheduler'), \

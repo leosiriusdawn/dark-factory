@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from _escalation_server_factory import StubHarnessOps, call_tool, dark_factory_server
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import _init_harness_state_for_test, wait_responsive
 from escalation.queue import EscalationQueue
@@ -46,7 +47,7 @@ from shared.uuid_prefix_guard import UuidPrefixGuardMiddleware
 from orchestrator.attempt_register import AttemptOrigin, AttemptRegister
 from orchestrator.config import GitConfig, load_config
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError, _run
+from orchestrator.git_ops import GitOps, InteractiveWorktreeLimitError
 from orchestrator.harness import Harness
 from orchestrator.lock_table import Edge
 from orchestrator.mcp import ops_tools
@@ -586,8 +587,8 @@ async def test_no_slot_non_in_progress_status_not_parked(queue, status):
     """The park trigger stays narrow: ONLY 'in-progress' is ever parked.
 
     Regression guard against widening the guard in ``release_workflow`` from a
-    positive ``cur == 'in-progress'`` equality test into anything negative
-    (``cur not in TERMINAL_STATUSES`` and friends).  Three statuses in this
+    positive ``current_status == TaskStatus.IN_PROGRESS`` equality test into
+    anything negative (``current_status not in TERMINAL_STATUSES`` and friends).  Three statuses in this
     list would be actively harmful to park, and the fourth reason is fail-safe:
 
     - ``merge-deferred``: derails atomic merge trains.  The group-merge status

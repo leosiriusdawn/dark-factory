@@ -33,6 +33,7 @@ from _orch_helpers import wait_responsive
 from _parked_task_store import single_request, submit_single
 from _recording_event_store import _RecordingEventStore
 from _scene_git import commit, git, gitops_task_branch, task_branch_worktree
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -43,7 +44,6 @@ from orchestrator.merge_lane import (
     MergeLane,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     UnawaitedLanding,
     UnawaitedLandingKind,
 )

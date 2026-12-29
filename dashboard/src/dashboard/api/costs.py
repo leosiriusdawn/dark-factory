@@ -1,8 +1,9 @@
 """`/api/v2/dashboard/costs` — the COSTS payload over every project's cost DB.
 
-Seven aggregates read the per-project runs DBs that
-``dashboard.project_dbs.cost_sources`` resolves, concurrently and over one
-parsed window; each leg degrades on its own through ``safe_gather_result``.
+Eight aggregates read the per-project runs DBs that
+``dashboard.project_dbs.cost_sources`` resolves, concurrently and against one
+``now``; each leg degrades on its own through ``safe_gather_result``.  Seven
+read the parsed window; the provider-health series always spans the last 24 h.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from dashboard.data.costs import (
 )
 from dashboard.data.db import DbPool
 from dashboard.data.model_role import aggregate_model_role_rollup
+from dashboard.data.provider_health import read_api_error_series
 from dashboard.data.utils import safe_gather_result
 from dashboard.project_dbs import cost_sources
 
@@ -40,7 +42,9 @@ async def api_costs(request: Request) -> JSONResponse:
     window = parse_window(request.query_params)
     dbs = await cost_sources(config, pool)
     now = app_clock(request.app)()
-    summary, by_project, by_account, by_role, trend, events, by_model_role = await asyncio.gather(
+    (
+        summary, by_project, by_account, by_role, trend, events, by_model_role, provider_health,
+    ) = await asyncio.gather(
         aggregate_cost_summary(dbs, days=window.days, now=now),
         aggregate_cost_by_project(dbs, days=window.days, now=now),
         aggregate_cost_by_account(dbs, days=window.days, now=now),
@@ -48,6 +52,7 @@ async def api_costs(request: Request) -> JSONResponse:
         aggregate_cost_trend(dbs, days=window.days, now=now),
         aggregate_account_events(dbs, days=window.days, now=now),
         aggregate_model_role_rollup(dbs, days=window.days, now=now),
+        read_api_error_series(dbs, now=now),
         return_exceptions=True,
     )
     shaped = redux_api.shape_costs(
@@ -60,5 +65,6 @@ async def api_costs(request: Request) -> JSONResponse:
         by_model_role=safe_gather_result(
             by_model_role, {'rows': [], 'turn_cap_saturation': {}}, 'costs/by_model_role',
         ),
+        provider_health=safe_gather_result(provider_health, None, 'costs/provider_health'),
     )
     return JSONResponse(with_window(shaped, window))

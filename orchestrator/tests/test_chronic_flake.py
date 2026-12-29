@@ -1319,3 +1319,62 @@ class TestSchedulerClientFindsTasksByMetadata:
         )
         assert (rows, error) == ([row], None)
         assert scheduler.calls[0][1]['include_value'] is True
+
+
+class TestSchedulerClientMergesTaskMetadata:
+    """``merge_task_metadata``: the failing-test owner index's one write, a metadata-only
+    ``update_task``.  Never raises; a failure comes back as the returned exception."""
+
+    def _client(self, scheduler):
+        from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+        return SchedulerChronicFlakeTaskClient(scheduler, '/proj')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('additive', 'mode'), [(True, 'additive'), (False, 'merge')])
+    async def test_dispatches_update_task_with_the_metadata_mode(self, additive, mode):
+        scheduler = _StubScheduler(mcp_tool_envelope({'success': True, 'task_id': '42'}))
+
+        error = await self._client(scheduler).merge_task_metadata(
+            '42', {'failing_test_keys': ['tests/x.py::t']}, additive=additive,
+        )
+
+        assert error is None
+        assert [call[:2] for call in scheduler.calls] == [(
+            'update_task',
+            {
+                'id': '42', 'project_root': '/proj',
+                'metadata': {'failing_test_keys': ['tests/x.py::t']}, 'metadata_mode': mode,
+            },
+        )]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'envelope',
+        [
+            mcp_tool_envelope({'error': 'task 42 not found', 'error_type': 'TaskNotFoundError'}),
+            {'error': 'task 42 not found', 'error_type': 'TaskNotFoundError'},
+            _mcp_is_error_body('update_task'),
+            _JSONRPC_PROTOCOL_ERROR,
+            None,
+        ],
+        ids=['structured_tool_error', 'bare_structured_tool_error', 'mcp_is_error',
+             'jsonrpc_protocol_error', 'none'],
+    )
+    async def test_an_error_envelope_is_returned(self, envelope):
+        error = await self._client(_StubScheduler(envelope)).merge_task_metadata(
+            '42', {'k': 'v'}, additive=True,
+        )
+        assert isinstance(error, Exception)
+
+    @pytest.mark.asyncio
+    async def test_a_raising_dispatch_is_returned_not_raised(self):
+        raised = RuntimeError('mcp down')
+        error = await self._client(_StubScheduler(raises=raised)).merge_task_metadata(
+            '42', {'k': 'v'}, additive=True,
+        )
+        assert error is raised
+
+    def test_satisfies_the_owner_index_protocol_statically(self):
+        from orchestrator.failing_test_owner import OwnerIndexClient
+        client: OwnerIndexClient = self._client(_StubScheduler())
+        assert client is not None

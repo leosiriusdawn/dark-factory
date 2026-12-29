@@ -257,6 +257,7 @@ def _inputs(
     activity: Datum[TaskActivity] | None = None,
     documents: Datum[Any] | None = None,
     liveness: Datum[Any] | None = None,
+    hold_escalations: Datum[Any] | None = None,
 ) -> PrdViewInputs:
     status_map = (
         {task_id: status for task_id, (status, _, _) in tasks.items()}
@@ -275,6 +276,9 @@ def _inputs(
         activity=activity or _fresh(NO_ACTIVITY, ACTIVITY_AS_OF, ACTIVITY_BOUND),
         documents=documents or _fresh(MappingProxyType({}), DOCUMENTS_AS_OF, DOCUMENTS_BOUND),
         liveness=liveness or _fresh(MappingProxyType({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND),
+        hold_escalations=hold_escalations or _fresh(
+            MappingProxyType({}), SNAPSHOT_AS_OF, SNAPSHOT_BOUND,
+        ),
     )
 
 
@@ -501,6 +505,7 @@ def test_the_view_lists_each_input_with_its_own_provenance():
         fresh_at('activity', ACTIVITY_AS_OF),
         fresh_at('signals', DOCUMENTS_AS_OF),
         fresh_at('liveness', SNAPSHOT_AS_OF),
+        fresh_at('hold_escalations', SNAPSHOT_AS_OF),
     ]
 
 
@@ -520,7 +525,7 @@ def test_an_input_past_its_own_bound_at_now_is_judged_stale():
     assert datum.reason == 'active_rows: measured 31s before it was served, past the 30s freshness bound'
     assert datum.value is not None
     assert [state.state for state in datum.value.inputs] == [
-        DatumState.FRESH, DatumState.STALE, *[DatumState.FRESH] * 5,
+        DatumState.FRESH, DatumState.STALE, *[DatumState.FRESH] * 6,
     ]
 
 
@@ -554,7 +559,7 @@ def test_unknown_documents_make_an_unknown_view_naming_the_signals_input():
     validate_datum(datum, NOW)
 
 
-@pytest.mark.parametrize('name', ['escalations', 'activity', 'liveness'])
+@pytest.mark.parametrize('name', ['escalations', 'activity', 'liveness', 'hold_escalations'])
 def test_an_unknown_escalations_activity_or_liveness_input_makes_an_unknown_view(name):
     inputs = dataclasses.replace(_inputs(), **{name: unknown_datum('boom', 60)})
     datum = build_prd_view(inputs, now=NOW)

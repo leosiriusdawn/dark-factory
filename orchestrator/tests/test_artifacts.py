@@ -24,6 +24,7 @@ from _review_payloads import blocking_review, pass_review
 from escalation.disposition import ReviewerDisposition
 from shared import safe_io
 from shared.defects import IssueKind, IssueKindFlag, RulingSubject
+from shared.session_trigger import SessionCause, TriggerKind
 
 from orchestrator.artifacts import (
     LANE_SYMLINKED_ARTIFACTS,
@@ -985,7 +986,7 @@ class TestAgentSession:
         # v2 fields exposed as attributes.
         assert data.task_id == 't-42'
         assert data.resume_count == 0
-        assert data.schema_version == 2
+        assert data.schema_version == 3
 
     def test_read_returns_none_when_missing(self, artifacts: TaskArtifacts):
         assert artifacts.read_agent_session() is None
@@ -1010,16 +1011,16 @@ class TestAgentSession:
         data = artifacts.read_agent_session()
         assert data is not None
         assert data.resume_count == 3
-        assert data.schema_version == 2
+        assert data.schema_version == 3
 
-    def test_write_emits_v2_on_disk(self, artifacts: TaskArtifacts):
-        """The on-disk JSON always carries schema_version:2 and the two new
-        keys — the delivered-check contract shape for this task."""
+    def test_write_emits_the_current_version_on_disk(self, artifacts: TaskArtifacts):
+        """The on-disk JSON always carries the current schema_version (3 since
+        task 12339 added the trigger) and the two v2 keys."""
         artifacts.write_agent_session(
             'sess-d', 'architect', 'now', task_id='t-9', resume_count=1,
         )
         raw = json.loads(artifacts.artifact_path('agent_session.json').read_text())
-        assert raw['schema_version'] == 2
+        assert raw['schema_version'] == 3
         assert 'task_id' in raw
         assert 'resume_count' in raw
 
@@ -1300,6 +1301,12 @@ class TestJsonSidecarReadersFailSafe:
                 lambda ta: ta.read_agent_session(),
                 None,
                 id='agent_session',
+            ),
+            pytest.param(
+                'session_cause.json',
+                lambda ta: ta.read_session_cause(),
+                None,
+                id='session_cause',
             ),
             pytest.param(
                 'reconcile_state.json',
@@ -3043,7 +3050,7 @@ _LANE_ARTIFACT_NAMES = (
 )
 _TASK_ARTIFACT_NAMES = (
     'plan.json', 'plan.lock', 'iterations.jsonl', 'reviews', 'verdicts',
-    'review_state.json', 'reconcile_state.json',
+    'review_state.json', 'reconcile_state.json', 'session_cause.json',
 )
 _PLAN = {'steps': [{'id': 'step-1', 'status': 'pending', 'commit': None}]}
 _VERDICT = {
@@ -4164,3 +4171,32 @@ class TestWriteJsonDelegatesToSharedSafeIo:
         assert [c['kwargs'].get('fsync') for c in calls] == [True]
         assert calls[0]['path'] == artifacts.artifact_path('verdicts') / 'judge.json'
         assert artifacts.read_verdict('judge') is not None
+
+
+class TestSessionCause:
+    """The task's pass cause, persisted in the task root (task 12339)."""
+
+    def test_an_absent_file_reads_none(self, artifacts: TaskArtifacts):
+        assert artifacts.read_session_cause() is None
+
+    def test_a_written_cause_reads_back(self, artifacts: TaskArtifacts):
+        cause = SessionCause(TriggerKind.REVIEW_ISSUES, review_cycle=2, event_id=17)
+
+        artifacts.write_session_cause(cause)
+
+        assert artifacts.read_session_cause() == cause
+
+    def test_a_cause_breaking_its_kinds_rule_reads_none_with_a_warning(
+        self, artifacts: TaskArtifacts, caplog,
+    ):
+        artifacts.artifact_path('session_cause.json').write_text(
+            json.dumps({'kind': 'review_issues', 'review_cycle': 0}),
+        )
+
+        with caplog.at_level('WARNING'):
+            assert artifacts.read_session_cause() is None
+
+        assert any(
+            'session_cause.json' in r.getMessage() and 'review_cycle' in r.getMessage()
+            for r in caplog.records if r.levelname == 'WARNING'
+        )

@@ -32,6 +32,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _merge_lane_fakes import (
     FakeVerifier,
     LaneRun,
@@ -66,7 +67,7 @@ from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
 from orchestrator.dispatch_base import MergerDisposition
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.lock_table import EdgeKind
 from orchestrator.mcp.verdict_tools import _submit_merge_disposition, _submit_review_verdict
 from orchestrator.merge_lane import MergeLane
@@ -808,6 +809,9 @@ class _ResolvingSteward:
         self._channel = channel
 
     def set_wip_probe(self, probe: object) -> None:
+        pass
+
+    def set_cause_resolver(self, resolver) -> None:
         pass
 
     async def start(self) -> None:

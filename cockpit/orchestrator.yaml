@@ -10,7 +10,7 @@
 # misclassification — see task 2446 / precedent 1852.
 
 # Verification commands
-test_command: "uv run --directory cockpit pytest tests/ --tb=short -q"
+test_command: "uv run --directory cockpit pytest tests/ --tb=short -q --timeout=300"
 # bare-MagicMock config gate (also runs in merge-queue verify; see hooks/project-checks).
 # NOTE: `--directory cockpit` scopes only the `uv run ruff` invocation; the
 # chained `python3 fused-memory/scripts/...` call is a separate process whose
@@ -81,41 +81,29 @@ type_check_command: "uv run --directory cockpit pyright src/ tests/"
 # tests/scripts/orchestrator.yaml's then-declared value, so the floor is
 # precedent rather than a fresh guess. The gated floor is min_budget(W) = 200.
 #
-# (3) WHAT THIS ACTUALLY BUYS — AND IT BUYS MORE HERE THAN ON ANY SIBLING: a
-# narrowing from the repo-root warm ceiling
+# (3) WHAT THIS ACTUALLY BUYS: a narrowing from the repo-root warm ceiling
 # (dark-factory-orchestrator.yaml::verify_command_timeout_secs) to the 600
-# below. The reason it is worth more here is (5a) below: on every other module
-# this is the OUTER of two bounds, but on cockpit it is the only one.
+# below. As on every sibling, it is the OUTER of two bounds; see (5a).
 #
 # (4) COUNT THE RETRIES (rule (c)): a task-path hang costs up to
-# (verify_timeout_retries + 1) x 600s. That bites hardest on this module
-# precisely because of (5a): with no per-test cap underneath it, a hung cockpit
-# test occupies the full 600s on every attempt rather than being cut short by
-# pytest-timeout first.
+# (verify_timeout_retries + 1) x 600s. A single hung cockpit test is cut short
+# first, at 300s, by the `--timeout=300` the test_command passes (5a).
 #
-# (5a) ON THIS MODULE IT IS THE ONLY WALL-CLOCK BOUND THAT EXISTS. Every sibling
-# passes `--timeout=300` to pytest, so a single hung TEST is capped there and
-# this budget is a second, outer bound. cockpit passes no `--timeout` at all AND
-# cockpit/pyproject.toml sets no `timeout` ini value, so nothing bounds a hung
-# cockpit test at any level. This declaration is consequently cockpit's sole
-# wall-clock bound.
-#
-# That is a REASON TO CLOSE THE `--timeout` GAP SEPARATELY, NOT A SUBSTITUTE FOR
-# CLOSING IT. The two knobs are independent: `--timeout` is pytest's PER-TEST
-# cap, this is the PER-COMMAND budget, and a 600s command budget still lets one
-# hung test consume the whole 600s. Deliberately NOT done here: cockpit is the
-# sole member of TIMEOUT_GUARD_EXCLUSIONS in
-# tests/scripts/test_fallback_verify_config.py, whose documented deletion
-# condition is "once cockpit's test_command carries --timeout>=300". This task
-# does not satisfy that condition and does not touch test_command, so the
-# carve-out stays; removing it here would make
-# test_per_module_merge_verify_raises_per_test_timeout fail.
+# (5a) THE PER-TEST CAP IS `--timeout=300`, AS ON EVERY SIBLING (task 15546).
+# The test_command passes `--timeout=300` to pytest, so a single hung TEST is
+# capped there and this budget is a second, outer bound. The two knobs are
+# independent: `--timeout` is pytest's PER-TEST cap, this is the PER-COMMAND
+# budget. Because the command-line value overrides the ini value, the
+# `timeout` in cockpit/pyproject.toml no longer governs cockpit under verify;
+# it bounds a bare local run only. tests/scripts/test_fallback_verify_config.py::
+# test_per_module_merge_verify_raises_per_test_timeout judges this leg like
+# every other.
 #
 # (6) verify_cold_command_timeout_secs deliberately unset: a cold verify does
 # NOT inherit this warm value; see docs/module-verify-budgets.md, rule (b).
-# This interacts with (5a): on a merge-cold cockpit verify there is no per-test
-# cap AND the command bound is config.merge_verify_cold_command_timeout_secs,
-# not the 600 below.
+# On a merge-cold cockpit verify the per-test cap is still the test_command's
+# `--timeout=300` (5a), but the command bound is
+# config.merge_verify_cold_command_timeout_secs, not the 600 below.
 #
 # (7) RAISE THEM TOGETHER (rule (g)). If this suite grows enough to approach
 # 600s, RE-MEASURE and raise BOTH this value and

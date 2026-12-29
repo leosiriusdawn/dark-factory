@@ -1,0 +1,66 @@
+{
+  "task_id": "7309",
+  "reason": "net-additive: task 7309 makes merge_cancel safe for declared merge trains -- abandonment checkpoints in _do_train_merge, the raced train verify in _run_verify_reaped, the pre-CAS checkpoint and landing window in _TrainCasPorts.advance, the predecessor park's cancel exit, and one abandoned-request drop; the 5248 all-trains refusal is replaced; policy and vocabulary live in the new merge_lane/train_cancel.py",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1540,
+      "current": 1551
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_await_unadvanced_predecessor",
+      "baseline": 4,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_log_park_end",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_TrainCasPorts::advance",
+      "baseline": 0,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_do_train_merge",
+      "baseline": 38,
+      "current": 41
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_run_verify_reaped",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_train_cancel_refusal",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_operator_merge_cancel.py",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7361,
+      "current": 7375
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6251,
+      "current": 6253
+    }
+  ]
+}

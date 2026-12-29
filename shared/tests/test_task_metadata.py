@@ -47,6 +47,7 @@ from shared.followup_hold_records import (
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
+from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RiderLedger
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
 from shared.task_metadata import (
@@ -1322,6 +1323,7 @@ class TestSliceTable:
             DEFECTS_METADATA_KEY: (DefectDeclaration, 'list'),
             DEFECT_TEST_RETIREMENTS_METADATA_KEY: (Retirement, 'list'),
             FOLLOWUP_ITEMS_METADATA_KEY: (FollowupItem, 'list'),
+            RIDER_LEDGER_METADATA_KEY: (RiderLedger, 'dict'),
         }
 
     def test_an_injected_slice_validates_and_leaves_the_table_unchanged(self):
@@ -1974,6 +1976,18 @@ class TestParseMetadataFailurePolicy:
 
         dumped = model.model_dump()
         assert dumped['prd_path'] == blob['prd_path']
+
+    def test_the_refile_link_keys_emit_no_unknown_key_warning(self):
+        """Task 3124: a refile links its cancelled source and its destination
+        across projects through these two "<pid>:<id>" keys."""
+        from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
+
+        blob = {REFILED_AS_KEY: 'dark_factory:12', CROSS_REPO_REFILE_OF_KEY: 'reify:5638'}
+        model, warnings = parse_metadata(blob, direction='read')
+
+        assert [w for w in warnings if w.code == 'unknown_key'] == []
+        assert model.model_dump()['refiled_as'] == 'dark_factory:12'
+        assert model.model_dump()['cross_repo_refile_of'] == 'reify:5638'
 
     # Table-driven over the FULL _BLESSED_METADATA_KEYS frozenset (imported
     # directly), rather than the hand-maintained partial sample above. Every

@@ -25,11 +25,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
+from shared.branch_names import QueuedBranch
 from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.task_write import MetadataWriteFailed
 
 

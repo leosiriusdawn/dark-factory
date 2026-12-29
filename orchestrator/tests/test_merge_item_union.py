@@ -31,10 +31,11 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _merge_queue_harness import drive_verify_and_advance
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.types import InflightEntry, QueuedBranch
+from orchestrator.merge_lane.types import InflightEntry
 from orchestrator.merge_lane.worker import (
     DecidedItem,
     GroupMergeRequest,

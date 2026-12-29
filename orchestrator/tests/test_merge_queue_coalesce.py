@@ -42,9 +42,9 @@ from _merge_lane_fakes import (
     pinned_batch_size,
 )
 from _orch_helpers import make_placeholder_future, wait_responsive
+from shared.branch_names import QueuedBranch
 
 from orchestrator.merge_lane.landing_evidence import LandingEvidenceVerdict
-from orchestrator.merge_lane.types import QueuedBranch
 
 pytestmark = pytest.mark.medium
 
@@ -304,7 +304,7 @@ async def _make_branch_with_file(
     """Create a worktree branch with one committed file and return its path."""
     worktree = (await git_ops.create_worktree(branch_name)).path
     (worktree / filename).write_text(content)
-    from orchestrator.git_ops import _run
+    from _git import run as _run
     await _run(['git', 'add', '-A'], cwd=worktree)
     # Use the git_ops.commit method if available, else manual
     await git_ops.commit(worktree, f'Add {filename}')
@@ -1160,8 +1160,9 @@ class TestEndToEndWiring:
         coalesce_config: OrchestratorConfig,
         tmp_path: Path,
     ):
+        from _git import run as _run
+
         from orchestrator.event_store import EventStore
-        from orchestrator.git_ops import _run
         from orchestrator.merge_lane.types import TrainCallbacks
         from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
@@ -2639,10 +2640,10 @@ class TestCoalesceRedriveEndToEnd:
         """After coalesce-train derail: on-main member → done, off-main member → pending."""
         import contextlib
 
+        from _git import run as _run
         from _workflow_helpers import FakeScheduler
 
         from orchestrator.event_store import EventStore
-        from orchestrator.git_ops import _run
         from orchestrator.harness import build_train_callback_factory
         from orchestrator.merge_lane.worker import (
             GroupMergeRequest,
@@ -2910,7 +2911,7 @@ class TestCoalesceAfterHealthyMerge:
         coalesce_config: OrchestratorConfig,
         tmp_path: Path,
     ):
-        from orchestrator.git_ops import _run
+        from _git import run as _run
 
         async with _healthy_burst(git_ops, coalesce_config, tmp_path) as burst:
             db_path, warm_req, follower_reqs, mark_done_calls = burst
@@ -3012,8 +3013,9 @@ class TestCoalesceAfterHealthyMerge:
         two candidates.  That is a healthy outcome, not a lost train: every
         item lands, through the chain, and no train forms.
         """
+        from _git import run as _run
+
         from orchestrator.config import MergeDeepConfig
-        from orchestrator.git_ops import _run
 
         deep_config = coalesce_config.model_copy(
             update={'merge_deep': MergeDeepConfig(chain_cap=6)},

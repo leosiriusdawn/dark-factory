@@ -101,7 +101,6 @@ Args:
 - description: free text for the request (optional).
 - wait_secs: 0 (default) returns at once with the queued or attached shape. Above 0 the call blocks up to a server-side clamp, then returns the outcome, or the queued shape if the merge has not finished by then; the timeout never cancels the request.
 - verified_green: vouch only that you ran a passing verify of this branch against its own base. The tip is then treated as verified; the merge worker's own gate still runs.
-- retry_failed_only: a caller vouch for post-merge verify retries; currently a no-op.
 - lane: 'high' or 'normal'. Omitted, it inherits the task's metadata.merge_lane, which costs a task read; an explicit value skips that read and wins even when it is 'normal'. 'docs' is assigned only by the queue.
 
 Replies, by status:

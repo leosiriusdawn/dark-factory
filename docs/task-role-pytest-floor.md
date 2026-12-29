@@ -123,17 +123,77 @@ decoder; readers never re-derive a selection from the plan.
   `touched_kept` for a touched test, `repo_wide_kept` for a guard-family member
   or a merge-screen check, none for a consumer test of a touched behavioural
   artifact. Any other file of that leg decodes as `narrowed_out`.
-- The selector is `task-floor-v1` in mode `off`: the floor above is the whole
-  selection. Task 8396's history selector fills `graph_sha`, `wf_days` and
-  `would_skip` when it lands.
+- With `task_test_selector.mode: off`, or when the selector's input cannot be
+  read, the selector is `task-floor-v1`: the floor above is the whole
+  selection. Otherwise it is the task selector below, and the record also
+  carries what that selector would have selected.
+
+### The task selector
+
+The task selector, `task-c1-v1` (task 8396), decides every registered
+module's task-role test leg from three separate dimensions:
+
+- history (`orchestrator/src/orchestrator/task_selector_history.py`): the test
+  files with a test that failed in isolation within `window_days` (28), and the
+  modules whose leg ran green in a passed merge verify within `staleness_hours`;
+- reachability (`orchestrator/src/orchestrator/task_selector_reach.py`): the
+  test files that import a touched file, directly or transitively, through
+  module-level or function-local imports (never `TYPE_CHECKING` ones), read
+  from a reverse-import index built at main's head;
+- policy (`orchestrator/src/orchestrator/task_selector_policy.py`): the
+  `blanket_triggers` whose path a diff touches, each running every leg or only
+  the leg that owns the path.
+
+`orchestrator/src/orchestrator/task_selector.py::select_leg` combines them. A
+leg runs whole when the plan already runs it whole, a blanket trigger fires for
+it, the history or the index cannot be read, or its leg ran green in no passed
+merge verify within `staleness_hours`. Otherwise it is narrowed to the floor,
+plus new files, the guard family, the hot files and the reachable ones, unless
+that selection names every collectable test under the leg's roots: the leg then
+runs whole for `covers_leg`, as a diff the root conftest reaches usually does.
+That is a superset of the floor,
+so `on` widens a narrowed leg; it never narrows one further. The no-module
+fallback is `verify_task_tests_only_selection`'s, never this selector's.
+
+In `log` mode the record's `selector` carries `would_select`, the would-be legs,
+and `full_reasons`, why each whole would-be leg would not narrow, while the
+verify still runs the floor. A `log` selector that fails is logged and leaves
+the floor plan, recorded as `task-floor-v1`. In `on` mode the verify runs that
+selection, and a selector failure fails the verify. The
+dispatcher computes the input once per verify
+(`orchestrator/src/orchestrator/task_selector_source.py::TaskSelectorSource`)
+and a remote host receives it on the verify spec, so it reads no selector
+config of its own.
+
+The `task-selector-index` harness service attempts a build at most once per
+`index_refresh_secs`, failed attempts included, when main has moved past the
+newest index, through a niced
+`orchestrator task-selector index --commit <main head>` subprocess. A verify
+only reads the newest stored index.
+
+The `task-selector-governor` service stops an `on` selector that misses. Every
+hour, while the configured mode is `on`, it prices consecutive 7-day windows
+counting back from that tick, as many as the longest streak (three by default)
+(`orchestrator/src/orchestrator/selection_recall.py::window_metrics`). A run of
+windows in which every task verify ran `on` and in which det escapes per 100
+landings, merge-side recall or registry drift breached its
+`task_test_selector.governor` threshold writes a demotion
+(`orchestrator/src/orchestrator/task_selector_governor.py::stop_verdict`). A
+demotion caps the selector at `log` until an operator runs `orchestrator
+task-selector resume`, which is refused until `resume_after_days` have passed.
+OPERATIONS.md §11b is the runbook.
+
+### The change-recall readout
 
 Merge-gate red nodes are attributed to the task verify before them, and to
 their cause, in runs.db's `red_node_attribution` table
-(`orchestrator/src/orchestrator/red_node_attribution.py`).
+(`orchestrator/src/orchestrator/red_node_attribution.py`), with what that
+verify's selector would have done with the red test.
+`orchestrator/src/orchestrator/selection_recall.py` defines each metric in its
+module docstring, the would-be ones included.
 `uv run python scripts/selection_recall_weekly.py --project-root <root>`
-refreshes that table and renders the weekly change-recall report that task
-8396's governor and task 8397's gate read. Its module docstring defines each
-metric.
+refreshes that table and renders the weekly change-recall report, with its
+would-be section, that task 8397's gate reads.
 
 ## When to revisit
 

@@ -1,4 +1,5 @@
-"""``own_work_base``: the base whose ``...HEAD`` range is the branch's own work.
+"""``own_work_base``: the base whose ``...HEAD`` range is the branch's own work;
+``commits_above``: how many commits sit above a base.
 
 Every test runs against real git repositories under ``tmp_path``: the
 answer is git's, so a fake would only test the fake.
@@ -11,7 +12,7 @@ from pathlib import Path
 import pytest
 from _merged_in_branch import MergedInBranch, branch_with_main_merged_in, git
 
-from orchestrator.branch_base import own_work_base
+from orchestrator.branch_base import commits_above, own_work_base
 
 pytestmark = pytest.mark.medium
 
@@ -100,3 +101,48 @@ class TestOwnWorkBase:
             await own_work_base(merged.worktree, 'main', merged.creation_sha)
 
         assert not [r for r in caplog.records if r.name == 'orchestrator.branch_base']
+
+
+def _commit_n(checkout: Path, n: int) -> None:
+    for i in range(n):
+        (checkout / f'grown_{i}.py').write_text(f'g = {i}\n')
+        git(checkout, 'add', f'grown_{i}.py')
+        git(checkout, 'commit', '-q', '-m', f'grow {i}')
+
+
+@pytest.mark.asyncio
+class TestCommitsAbove:
+    async def test_counts_the_commits_above_the_base(self, tmp_path: Path):
+        merged = branch_with_main_merged_in(tmp_path)
+        base = git(merged.worktree, 'rev-parse', 'HEAD')
+        _commit_n(merged.worktree, 4)
+
+        assert await commits_above(merged.worktree, base) == 4
+
+    async def test_head_at_the_base_is_zero(self, tmp_path: Path):
+        merged = branch_with_main_merged_in(tmp_path)
+
+        assert await commits_above(merged.worktree, git(merged.worktree, 'rev-parse', 'HEAD')) == 0
+
+    async def test_from_the_own_work_base_main_merged_in_is_not_counted(self, tmp_path: Path):
+        merged = branch_with_main_merged_in(tmp_path)
+
+        base = await own_work_base(merged.worktree, 'main', merged.creation_sha)
+
+        # The branch's one own commit plus the merge commit; main's commit is below the base.
+        assert await commits_above(merged.worktree, base) == 2
+        assert await commits_above(merged.worktree, merged.creation_sha) == 3
+
+    async def test_an_unresolvable_base_is_none_and_logged(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ):
+        merged = branch_with_main_merged_in(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.branch_base'):
+            count = await commits_above(merged.worktree, 'no-such-ref')
+
+        assert count is None
+        [warning] = [r for r in caplog.records if r.name == 'orchestrator.branch_base']
+        assert warning.levelno == logging.WARNING
+        assert 'no-such-ref' in warning.getMessage()
+        assert 'fatal:' in warning.getMessage()

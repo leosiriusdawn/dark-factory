@@ -13,6 +13,7 @@ import pytest
 from _boundary_payloads import CANNED_SCHEDULER_STATE, T0, canned_prd_roots
 from _canned_mcp import CannedMCP, _raw_row
 from _dt_helpers import fixed_clock, installed_clock
+from _tasks_wire_node import expand_tasks_snapshot
 from fastapi.testclient import TestClient
 
 from dashboard.app import app
@@ -71,6 +72,11 @@ def _rows_by_uid(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {row['id']: row for row in rows}
 
 
+def _held_rows(body: dict[str, Any]) -> dict[str, Any]:
+    """ROOT's rows Datum as the client holds it, once ``static/redux/tasks_wire.js`` has expanded the served entry."""
+    return expand_tasks_snapshot(body['TASKS_SNAPSHOT'])[ROOT]['rows']
+
+
 def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
     assert 'created_at' in row
     assert 'created_at_source' in row
@@ -80,14 +86,27 @@ def _assert_pair_absent_as_none(row: dict[str, Any]) -> None:
 
 class TestTheTasksRouteServesFilingTime:
     def test_the_tasks_rows_carry_the_served_pair(self, client, tmp_path):
+        """The pairs off the row default are served verbatim on the compact wire."""
         with _served(client, _substrate(), tmp_path):
             body = _get(client)
 
         rows = body['TASKS_SNAPSHOT'][ROOT]['rows']
         assert rows['state'] == 'fresh', rows['reason']
+        by_uid = _rows_by_uid(rows['value'])
+        for task_id in (PENDING, UNBACKFILLED):
+            row = by_uid[task_uid(ROOT, task_id)]
+            assert (row['created_at'], row['created_at_source']) == SERVED_PAIRS[task_id]
+
+    @pytest.mark.large
+    def test_a_tasks_row_at_the_default_source_lands_with_its_pair(self, client, tmp_path):
+        """A ``stamped`` source is the row default, so only the expanded row the client holds carries it."""
+        with _served(client, _substrate(), tmp_path):
+            body = _get(client)
+
+        rows = _held_rows(body)
+        assert rows['state'] == 'fresh', rows['reason']
         served = _pairs_by_uid(rows['value'])
-        for task_id in (IN_PROGRESS, PENDING, UNBACKFILLED):
-            assert served[task_uid(ROOT, task_id)] == SERVED_PAIRS[task_id]
+        assert served[task_uid(ROOT, IN_PROGRESS)] == SERVED_PAIRS[IN_PROGRESS]
 
     def test_the_terminal_window_carries_the_served_pair(self, client, tmp_path):
         with _served(client, _substrate(), tmp_path):

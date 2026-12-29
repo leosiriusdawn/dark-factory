@@ -23,6 +23,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _git import run as _run
 from _merge_deep_scene import (
     StackedFrontier,
     _create_branch_editing,
@@ -51,7 +52,7 @@ from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import (
     ChainResult,

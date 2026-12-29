@@ -761,10 +761,15 @@ class TestDeepLandingSceneBudget:
         )
 
     def test_the_timeout_is_the_budget_priced_and_rounded_to_the_grid(self) -> None:
-        """``ceil(required_timeout_secs(bounded, budget) / 60) * 60``, re-derived here.
+        """The larger of ``ceil(required_timeout_secs(bounded, budget) / 60) * 60`` and the ini default.
 
         Both inputs are the constants above, so neither literal can drift from
-        what it was derived from.
+        what it was derived from.  The ini default is the never-narrow floor
+        :meth:`test_the_timeout_never_narrows_the_ini_default` holds the
+        constant to.  Once task 15546 first raised it past the 1080 derivation,
+        "equals its derivation" and "never
+        below the ini default" could not both hold, so the expected value is the larger of
+        the two and the failure names which one binds.
 
         Sized against the BUDGET and not against the raw measurement, which is
         what lets the per-class ``_within_spawn_budget`` fixture in
@@ -776,17 +781,23 @@ class TestDeepLandingSceneBudget:
         bounded = float(DEEP_LANDING_SCENE_BOUNDED_WAIT_SECS)
         timeout = DEEP_LANDING_SCENE_TEST_TIMEOUT
         required = _orch_helpers.required_timeout_secs(bounded, budget)
-        expected = math.ceil(required / 60) * 60
+        derived = math.ceil(required / 60) * 60
+        expected = max(derived, PYPROJECT_DEFAULT_TIMEOUT)
+        binding = 'the spawn derivation' if derived >= PYPROJECT_DEFAULT_TIMEOUT else 'the ini default'
 
         assert timeout == expected, (
-            f'DEEP_LANDING_SCENE_TEST_TIMEOUT is {timeout}, but '
+            f'DEEP_LANDING_SCENE_TEST_TIMEOUT is {timeout}, but the larger of '
+            'its two floors is '
+            f'{expected}, set by {binding}. The spawn derivation: '
             f'{bounded}s of bounded wait plus DEEP_LANDING_SCENE_SPAWN_BUDGET '
             f'({budget} spawns x '
-            f'{_orch_helpers.MEASURED_SPAWN_LATENCY_SECS}s) = {required}s '
-            f'rounds up the 60s pyproject grid to {expected}. The three '
-            'constants are a SET -- moving a budget without re-deriving the '
-            'timeout leaves the marker sized for a scene that no longer '
-            'exists, which is the exact failure this task was filed to fix.'
+            f'{_orch_helpers.MEASURED_SPAWN_LATENCY_SECS}s) = {required}s, '
+            f'rounded up the 60s pyproject grid to {derived}. The never-narrow '
+            f'floor: PYPROJECT_DEFAULT_TIMEOUT ({PYPROJECT_DEFAULT_TIMEOUT}). '
+            'The constants are a SET -- moving a budget or the ini default '
+            'without re-deriving the timeout leaves the marker sized for a '
+            'scene that no longer exists, which is the exact failure task 5582 '
+            'was filed to fix.'
         )
 
     def test_the_timeout_never_inverts_the_verify_budget(self) -> None:
@@ -822,10 +833,12 @@ class TestDeepLandingSceneBudget:
         and, in the same breath, recorded a LATENT GAP where it had not been
         applied -- ``HEAVY_BARRIER_TEST_TIMEOUT`` stayed at 300, below the
         default it used to equal, until task 5572 closed it by re-deriving the
-        constant to 540.  1080 clears 420 today, so this pin
-        changes no number; it exists so a future re-derivation cannot land
-        somewhere like 360 that satisfies the verify edge while silently
-        reproducing that gap.
+        constant to 540.  Since task 15546 first raised the ini default
+        (PYPROJECT_DEFAULT_TIMEOUT) past the 1080 the spawn derivation prices, this floor is the one that
+        sets the constant (see
+        :meth:`test_the_timeout_is_the_budget_priced_and_rounded_to_the_grid`);
+        it also stops a re-derivation landing between the verify edge and the
+        ini default in silence.
 
         :class:`TestDeepGateSceneBudget` pins only the verify edge because the
         rule this honours postdates it.  That is out of scope here and is NOT

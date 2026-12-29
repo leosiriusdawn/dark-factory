@@ -51,7 +51,8 @@ try:
         GitConfig,
         OrchestratorConfig,
     )
-    from orchestrator.git_ops import GitOps, _run  # type: ignore[reportMissingImports]
+    from orchestrator.git_ops import GitOps
+    from orchestrator.git_run import run_in_worktree_triple as _run
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
@@ -156,7 +157,6 @@ def _stub_harness(
     """
     harness = types.SimpleNamespace(
         _merge_worker=None,
-        _terminal_retention=None,
         git_ops=git_ops,
     )
     if faulty_read_task is not None:
@@ -334,7 +334,7 @@ class TestMergeStatusGitAuthority:
         """When branch ref is gone (tip=None), find_merge_marker finds the merge commit.
 
         This is the canonical 4352 lost-record shape: task merged to main,
-        branch+worktree deleted, retention ring/event store record lost —
+        branch+worktree deleted, event store record lost —
         but the merge commit is findable on main via git log.
 
         Verifies:
@@ -476,7 +476,6 @@ class TestMergeStatusGitAuthority:
         )
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=stub_git,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -497,7 +496,6 @@ class TestMergeStatusGitAuthority:
         # Harness with NO git_ops attribute at all
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         config = OrchestratorConfig(
@@ -1155,10 +1153,9 @@ class TestMergeStatusGitAuthorityIntegration:
         )
         assert rc != 0, f'Branch should be gone (non-zero rc) but rc={rc}, sha={sha_out!r}'
 
-        # --- Step 4: server with NO event_store (ring/event-store miss) ---
+        # --- Step 4: server with NO event_store (event-store miss) ---
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -1386,7 +1383,6 @@ class TestMergeStatusGitAuthorityIntegration:
         # --- Step 5: server with NO event_store ---
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
@@ -1485,7 +1481,6 @@ class TestMergeStatusGitAuthorityIntegration:
 
         stub_harness = types.SimpleNamespace(
             _merge_worker=None,
-            _terminal_retention=None,
             git_ops=git_ops,
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')

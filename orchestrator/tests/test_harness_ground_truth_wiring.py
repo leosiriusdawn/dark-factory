@@ -185,24 +185,19 @@ class TestReconcileSweepDelegatesToGroundTruth:
 # ---------------------------------------------------------------------------
 # task 2243 (W10-θ2) step-17(b) — LifecycleRegistry registration parity.
 #
-# η (task 2241) already registers the three loop sweeps this task migrates
-# ('stranded-reconcile', 'main-tip-sweep', 'deterministic-recon-sweep') as
-# BackgroundServices in _build_lifecycle_registry (harness.py, commit
-# d4c714d900) — test_harness_lifecycle_registry.py's
-# test_all_eleven_enabled_matches_canonical_order already covers the full
-# eleven-name canonical order as part of η's own suite.  This is θ2's own
-# narrower confirmation, scoped to just the three sweeps this task's
-# migration concerns (the analysis's "confirm LifecycleRegistry (η)
-# registration" — a parity assertion, not new registration).
+# η (task 2241) registers the loop sweeps this task migrated as
+# BackgroundServices in _build_lifecycle_registry;
+# test_harness_lifecycle_registry.py covers the full canonical order.  This
+# is θ2's own narrower confirmation, scoped to its two sweeps
+# ('stranded-reconcile', 'deterministic-recon-sweep').
 # ---------------------------------------------------------------------------
 
 
 class TestLifecycleRegistryReconcileSweepsRegistered:
-    def test_three_migrated_sweeps_registered_in_lifecycle_registry(
+    def test_two_migrated_sweeps_registered_in_lifecycle_registry(
         self, mock_orch_config,
     ):
         mock_orch_config.stranded_reconcile_enabled = True
-        mock_orch_config.main_tip_sweep_enabled = True
         mock_orch_config.deterministic_recon_sweep_enabled = True
         mock_orch_config.deterministic_recon_sweep_interval_secs = 900.0
 
@@ -215,6 +210,4 @@ class TestLifecycleRegistryReconcileSweepsRegistered:
 
         assert h._lifecycle is not None
         names = {s.name for s in h._lifecycle.services}
-        assert {
-            'stranded-reconcile', 'main-tip-sweep', 'deterministic-recon-sweep',
-        } <= names
+        assert {'stranded-reconcile', 'deterministic-recon-sweep'} <= names

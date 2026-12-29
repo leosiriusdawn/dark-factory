@@ -1,0 +1,18 @@
+{
+  "task_id": "3962",
+  "reason": "stale_candidate reads ancestry and containment error-aware (review:3962:6b304ac160e5)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/stale_candidate.py",
+      "baseline": 5,
+      "current": 7
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6748,
+      "current": 6750
+    }
+  ]
+}

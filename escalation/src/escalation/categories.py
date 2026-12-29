@@ -23,6 +23,7 @@ from enum import StrEnum, unique
 class EscalationCategory(StrEnum):
     ADJUDICATOR_CONFIG_DEFECT = 'adjudicator_config_defect'
     ALREADY_LANDED = 'already_landed'
+    API_DEGRADED = 'api_degraded'
     BACKGROUND_SERVICE_FAILING = 'background_service_failing'
     BRANCH_RESET = 'branch_reset'
     BYPASS_DONE = 'bypass_done'
@@ -39,6 +40,10 @@ class EscalationCategory(StrEnum):
     CURATOR_SCHEMA_TOOL_DENIED = 'curator_schema_tool_denied'
     CURATOR_ZERO_OUTPUT_HANG = 'curator_zero_output_hang'
     CURATOR_ZOT_DUPLICATE = 'curator_zot_duplicate'
+    # The deferral sweep (task 6526): orchestrator/src/orchestrator/deferral_notices.py files each.
+    DEFERRAL_FLIP_STUCK = 'deferral_flip_stuck'
+    DEFERRAL_HOLDER_LOST = 'deferral_holder_lost'
+    DELIVERED_CHECK_FLIPPED = 'delivered_check_flipped'
     DEPENDENCY_CAPABILITY = 'dependency_capability'
     DEPENDENCY_DISCOVERED = 'dependency_discovered'
     DESCOPE_DISPOSITION_NOT_HONOURED = 'descope_disposition_not_honoured'

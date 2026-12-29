@@ -18,12 +18,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_lane_fakes import FakeVerifier, fails, lane_scene_config
 from _orch_helpers import make_placeholder_future, pydantic_spec
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, MergeResult
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 from orchestrator.merge_lane.main_health_probe import MAIN_HEALTH_RED_REASON_PREFIX
-from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import (
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,
@@ -150,6 +150,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=patched_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert result.status == 'blocked'
         assert result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
@@ -183,6 +184,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=mhr_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'main-health-red must NOT get tagged; got {result.reason!r}'
@@ -208,6 +210,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(return_value=transient_outcome),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'empty failure_category must NOT be tagged; got {result.reason!r}'
@@ -227,6 +230,7 @@ class TestTrainVerifyFailedReasonTagging:
             new=AsyncMock(side_effect=AssertionError('should not reach verify')),
         ):
             result = await _do_train_merge(host, req)
+        assert isinstance(result, MergeOutcome)
 
         assert not result.reason.startswith(TRAIN_VERIFY_FAILED_REASON_PREFIX), (
             f'rebase-conflict must NOT use the new prefix; got {result.reason!r}'

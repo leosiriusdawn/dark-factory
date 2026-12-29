@@ -263,7 +263,12 @@ _CORE_UNION_PAIRS = [
         'requeue: train re-drive harness.py::build_train_callback_factory, '
         'workflow.py::TaskWorkflow._revert_withheld_member',
     ),
-    (TaskStatus.DEFERRED, TaskStatus.PENDING, 'requeue: planning-mode commit fused-memory/src/fused_memory/server/tools.py::create_mcp_server.commit_planning'),
+    (
+        TaskStatus.DEFERRED,
+        TaskStatus.PENDING,
+        'requeue: planning-mode commit fused-memory/src/fused_memory/server/tools.py::create_mcp_server.commit_planning, '
+        'deferral sweep deferral_sweep.py::run_deferral_sweep_pass',
+    ),
     # block
     (
         TaskStatus.IN_PROGRESS,

@@ -26,10 +26,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 
 pytestmark = pytest.mark.medium
 

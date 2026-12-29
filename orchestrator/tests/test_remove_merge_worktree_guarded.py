@@ -32,11 +32,12 @@ import shutil
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _git_fixtures import seed_repo
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
     lane_lock_path,
@@ -96,7 +97,7 @@ def _raise_emfile_spawn(*_a, **_k):
     """Simulate the SECOND OSError escape: the git removal that cannot spawn.
 
     ``_run`` raises before the child ever executes in two ways --
-    :class:`~orchestrator.git_ops.WorktreeMissing` (a ``FileNotFoundError``,
+    :class:`~orchestrator.git_run.WorktreeMissing` (a ``FileNotFoundError``,
     hence an ``OSError``) when its ``cwd`` has vanished, and a bare
     ``OSError`` out of ``asyncio.create_subprocess_exec`` under EMFILE/
     ENOMEM. EMFILE is the pointed case: fd exhaustion fails the lane-lock

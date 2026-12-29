@@ -18,7 +18,8 @@ import pytest
 import restamp_degenerate_branch_bases as restamp
 from committed_git_repo import committed_repo
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from shared.mcp_session import MCP_PROTOCOL_VERSION
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -160,7 +161,7 @@ def test_a_failed_marker_scan_is_a_git_error_not_eligible(
     git(repo, 'branch', 'task/101', commit_on(repo, 'other.txt', 'feat(900): unrelated'))
 
     async def unreadable(branch: str) -> str | None:
-        raise GitQueryFailed(f'scan for {branch} failed')
+        raise GitQueryError(f'scan for {branch} failed')
 
     monkeypatch.setattr(git_ops, 'find_merge_marker_checked', unreadable)
 

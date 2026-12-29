@@ -956,8 +956,19 @@ def _load_dashboard_watchdog() -> types.ModuleType:
     spec = importlib.util.spec_from_file_location('dashboard_watchdog', _DASHBOARD_WATCHDOG_PATH)
     assert spec is not None and spec.loader is not None, _DASHBOARD_WATCHDOG_PATH
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as mp:
+        # sys.path[0] when ExecStart runs the watchdog directly, so `from _systemd import` resolves.
+        mp.syspath_prepend(str(_DASHBOARD_WATCHDOG_PATH.parent))
+        spec.loader.exec_module(module)
     return module
+
+
+def _engine_page_severity() -> str:
+    """The severity every supervision-engine page, the dashboard's restart-ceiling alarm among them, is filed under."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.syspath_prepend(str(_DASHBOARD_WATCHDOG_PATH.parent))
+        supervision = importlib.import_module('_supervision')
+    return supervision.PAGE_SEVERITY
 
 
 def _assert_executor_never_claims_or_closes(alarm: Escalation) -> None:
@@ -1073,7 +1084,7 @@ class TestExecutorIdentity:
             id='esc-dashboard-watchdog-restart-ceiling-1',
             task_id=watchdog.ESCALATION_TASK_SENTINEL,
             agent_role=watchdog.ESCALATION_AGENT_ROLE,
-            severity=watchdog.ESCALATION_SEVERITY,
+            severity=_engine_page_severity(),
             category='infra_issue', summary='restart ceiling hit', level=2,
         )
         _assert_executor_never_claims_or_closes(alarm)

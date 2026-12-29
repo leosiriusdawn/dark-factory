@@ -36,7 +36,9 @@ from pydantic_settings import (
     PydanticBaseSettingsSource,
     SettingsConfigDict,
 )
+from shared import task_deferral
 from shared.billing_mode import BillingMode, bills_api_key
+from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
@@ -46,6 +48,7 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
 )
+from shared.rider_ledger import RiderMode
 from shared.roles import DISPATCHABLE_ROLES, RoleName, UnknownRole, config_role
 from shared.secret_env import redact_secret_env_values
 from shared.task_claimant import (
@@ -61,6 +64,7 @@ from shared.yaml_memo import load_yaml_file
 from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.build_canon_config import BuildCanonConfig
 
 # Strictly one-way (config -> config_census_ignore): the census-ignore grammar
@@ -76,6 +80,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.env_probe_seam import require_project_root
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.landing_probe.settings import LandingTestProbeConfig
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.mcp_connect_limit import (
     MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
@@ -93,6 +98,7 @@ from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.steward_session_mode import StewardSessionMode
+from orchestrator.task_selector_config import TaskTestSelectorConfig
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_budget import derive_registry_lane_timing
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
@@ -1241,7 +1247,7 @@ class DeliveredChecksConfig(BaseModel):
         ),
     )
     check_timeout_secs: float = Field(
-        default=120.0,
+        default=float(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS),
         gt=0,
         description=(
             'Per-check wall-clock timeout (seconds) for each run_delivered_check '
@@ -4733,6 +4739,36 @@ class ShadowEvalConfig(BaseModel):
         return self
 
 
+class RidersConfig(BaseModel):
+    """Follow-up riders (plans/followup-riders-prd.md §4.1, §3 decision 14), under ``riders:``.
+
+    A medium-or-higher host is offered held follow-ups whose lock keys fit inside its own at its
+    plan boundary. Task 8438 delivers ``observe`` only: the offers are recorded and nothing rides.
+    """
+
+    enabled: bool = Field(default=False, description='Master switch; off reads no pool and records no offer.')
+    mode: RiderMode = Field(
+        default=RiderMode.OBSERVE,
+        description='observe records offers only; shadow and offer need the rider pass of task 8439.',
+    )
+    shadow_sample: _SampleRate = Field(
+        default=0.2, description='The share of hosts whose rider pass runs in shadow mode.',
+    )
+    exclude_prd_hosts: bool = Field(
+        default=False, description='When true, a PRD host (metadata.prd_path) is offered no riders.',
+    )
+    max_offers: int = Field(default=5, ge=1, description='The most riders one host is offered.')
+
+    @field_validator('mode')
+    @classmethod
+    def _delivered_modes_only(cls, mode: RiderMode) -> RiderMode:
+        if mode is not RiderMode.OBSERVE:
+            raise ValueError(
+                f'riders.mode={mode.value} needs the rider pass of task 8439; only observe is delivered'
+            )
+        return mode
+
+
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')
 
 
@@ -5657,6 +5693,23 @@ class OrchestratorConfig(BaseSettings):
             'revalidates (task 7708).'
         ),
     )
+    plan_growth_revalidation_commits: int = Field(
+        default=20,
+        ge=0,
+        description=(
+            'Task 5732: re-run the architect revalidation pass at an EXECUTE '
+            'iteration head once the task\'s own work carries this many more '
+            'commits than when an architect last authored or reviewed the plan, '
+            'so the plan\'s files are re-declared against the work actually '
+            'done. At most once per task unless the architect requests another '
+            '(update_plan_metadata(request_growth_revalidation=True)). 0 '
+            'disables. The default is set against the drift curve measured on '
+            '2026-09-21 (share of landed tasks touching an undeclared path: '
+            '4.1% under 5 commits, 14.3% at 10-20, 40.0% at 20-40, 84.2% at '
+            '40+), so it fires only in the 20-40 and 40+ strata. Each firing '
+            'is one architect run (mean $3.91).'
+        ),
+    )
 
     # Lever C — replace architect+implementer with a single SIMPLE_TASK
     # (sonnet) agent when the classifier matches a trivial doc/comment/
@@ -5738,6 +5791,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     shadow_eval: ShadowEvalConfig = Field(default_factory=ShadowEvalConfig)
+    riders: RidersConfig = Field(default_factory=RidersConfig)
 
     # Worktree identity guard (Fix C) — on crash-recovery / worktree reuse,
     # compare the worktree's stored title against the live DB task's title and
@@ -6065,22 +6119,17 @@ class OrchestratorConfig(BaseSettings):
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
-    # Periodic full-suite + lint + typecheck sweep of the current main tip in
-    # a throwaway detached worktree, completely off the merge hot-path so
-    # per-merge latency is untouched.  When main has advanced since the last
-    # sweep, runs run_full_verification (all subprojects in parallel) against a
-    # _mainsweep-<hex> worktree pinned at that SHA and escalates (L1,
-    # infra_issue) on drift.  Catches test-suite drift that scoped per-merge
-    # verify misses (tasks 1829 / esc-1749-16).  SHA dedup avoids redundant
-    # full builds when main hasn't advanced within the interval.
-    main_tip_sweep_enabled: bool = Field(default=True)
-    main_tip_sweep_interval_secs: float = Field(default=1800.0)
-    # The sweep builds WARM (CoW-seeded from the warm-lane base) by default and
-    # COLD, as the ground-truth control, at most once per this many seconds since
-    # the last cold sweep that reached a verdict (persisted in runs.db; task 5812,
-    # superseding task 2567's always-cold sweep).  0 = every sweep cold.
-    # Restart-only (not in RELOADABLE_FIELDS), like the rest of the family.
-    main_tip_sweep_cold_interval_secs: float = Field(default=86400.0, ge=0.0)
+    # The deferral sweep (orchestrator/src/orchestrator/deferral_sweep.py).
+    # Restart-only: read once at registration. The interval bound keeps an
+    # expiry from going overdue between passes (plans/deferral-flip-condition-prd.md
+    # decision 7).
+    deferral_sweep_enabled: bool = Field(default=True)
+    deferral_sweep_interval_secs: float = Field(
+        default=task_deferral.DEFAULT_SWEEP_INTERVAL_SECS,
+        gt=0,
+        le=task_deferral.LAPSE_OVERDUE_AFTER_SECS / 2,
+    )
+    deferral_flip_failure_streak: int = Field(default=5, ge=1)
 
     # Periodic deterministic-strand reconciliation sweep (task 2074).
     # Defensive/non-blocking background recovery sweep for deterministic
@@ -6093,51 +6142,18 @@ class OrchestratorConfig(BaseSettings):
     # state, auto-resolving when the stated failure is now contradicted by a
     # healthy unit.  This is the recovery subsystem that task 2066 explicitly
     # scoped OUT (2066 only prevented NEW strands inside DeterministicRunner).
-    # Auto-on, zero manual wiring — mirrors main_tip_sweep_enabled's
-    # operator kill-switch convention.
+    # Auto-on, zero manual wiring, with an operator kill switch: set to False
+    # to disable without a code change.
     deterministic_recon_sweep_enabled: bool = Field(default=True)
     deterministic_recon_sweep_interval_secs: float = Field(default=900.0)
 
     # Generalized escalation-revalidation sweep (task 2114): single operator
     # kill-switch gating the harness auto-closing STALE OPEN escalations on
-    # POSITIVE, fail-safe evidence — (a) the escalation's subject task has
-    # become terminal (done/cancelled), read via scheduler.get_statuses and
-    # closed as a new Source C inside _run_deterministic_recon_sweep; and
-    # (b) a main-tip-sweep infra_issue escalation's swept SHA is superseded
-    # by a later clean full-verify PASS, closed as a self-heal inside
-    # _run_main_tip_sweep's passed branch.  Default-on, mirrors
-    # main_tip_sweep_enabled's operator kill-switch convention.
+    # POSITIVE, fail-safe evidence: the escalation's subject task has become
+    # terminal (done/cancelled), read via scheduler.get_statuses and closed as
+    # a new Source C inside _run_deterministic_recon_sweep.  Default-on; set
+    # to False to disable without a code change.
     escalation_revalidation_enabled: bool = Field(default=True)
-
-    # Current-tip re-confirmation gate for the main-tip sweep's CRITICAL/L1
-    # filer (task 2558).  A single red-main observation is never sufficient to
-    # file a destructive-intervention alarm: before submitting, _run_main_tip_sweep
-    # requires BOTH task 2370's confirm_main_tip_failure_is_real subset re-run
-    # AND that the current main tip is STILL the observed bad SHA (re-resolved
-    # via git_ops.get_main_sha() == swept_sha).  This closes the "evidence since
-    # mutated" gap (main advancing past the observed SHA during the minutes-long
-    # verify), the survey §1.7 "last-green rewind named a commit that also
-    # failed" precedent.  Default-on, mirrors main_tip_sweep_enabled's operator
-    # kill-switch convention; set to False to restore legacy single-observation
-    # filing (tip arm disabled — byte-identical post-2370 behavior).
-    main_tip_sweep_rerun_confirm_enabled: bool = Field(default=True)
-
-    # Isolated PRE-FILTER gating the main-tip sweep's full-suite retry (task
-    # 3095).  When a first-pass sweep fails, run_main_tip_sweep used to
-    # unconditionally re-run the WHOLE suite a second time in the same
-    # worktree — minutes of background CPU that itself worsens the contention
-    # it is trying to measure.  With this on, the sweep first re-runs just the
-    # first-pass failing node-ids, scoped + forced-serial + generous-timeout,
-    # in the already-pinned worktree: a deterministic reproduction SKIPS the
-    # expensive full retry, while a non-reproduction (or any unconfirmable
-    # outcome) still pays for it, so a genuine full-verify PASS remains the
-    # precondition for the harness's escalation self-heal.  The pre-filter is
-    # a COST gate only and never suppresses — the harness's fresh-worktree
-    # confirm_main_tip_failure_is_real gate remains the sole suppression
-    # authority.  Default-on, mirrors main_tip_sweep_rerun_confirm_enabled's
-    # operator kill-switch convention; set to False to restore byte-identical
-    # pre-3095 behavior (unconditional full retry).
-    main_tip_sweep_isolated_prefilter_enabled: bool = Field(default=True)
 
     # Category allowlist narrowing the terminal-subject auto-close (task 2724).
     # The subject-terminal Source-C close (criterion a above) used to fire for
@@ -6171,8 +6187,7 @@ class OrchestratorConfig(BaseSettings):
     # active on hosts that have it.  This is independent of warm_lane_disk_guard
     # (the reactive acquire-time burst gate, defaults False/opt-in) and
     # warm_lane_pool (gc reclaims both _lane-* and _spec-*).
-    # Operator kill-switch (mirrors main_tip_sweep_enabled; set to False to
-    # disable without a code change).  Default: True (MUST be on automatically
+    # Operator kill-switch (set to False to disable without a code change).  Default: True (MUST be on automatically
     # — the whole point of this task is to close the ε gap with zero manual
     # wiring, unlike the reactive gate that requires explicit enabling).
     warm_lane_gc_enabled: bool = Field(
@@ -6193,7 +6208,7 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     # The PTODO liveness sweep (task 5796): orchestrator/src/orchestrator/ptodo_liveness_sweep.py.
-    # Restart-only, like the main_tip_sweep_* family: absent from RELOADABLE_FIELDS.
+    # Restart-only: absent from RELOADABLE_FIELDS.
     ptodo_liveness_sweep_enabled: bool = Field(
         default=False,
         description=(
@@ -6227,7 +6242,7 @@ class OrchestratorConfig(BaseSettings):
     # are PROVISIONAL (PRD §11); calibration is a follow-up task.
     # Kill-switch for operators to disable a flapping breaker without a code change
     # (because the breaker HALTS dispatch, operators must be able to turn it off
-    # without a code change — mirrors main_tip_sweep_enabled).
+    # without a code change).
     no_landings_breaker_enabled: bool = Field(default=True)
     no_landings_breaker_interval_secs: float = Field(default=60.0)
     no_landings_breaker_window_samples: int = Field(
@@ -6866,6 +6881,14 @@ class OrchestratorConfig(BaseSettings):
     # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
     defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
 
+    # The landing test probe (task 12338, docs/landing-test-probe.md). Restart
+    # tier: enabled and interval_secs are read when the lifecycle registry is built.
+    landing_test_probe: LandingTestProbeConfig = Field(default_factory=LandingTestProbeConfig)
+
+    # Provider-degradation breaker and its open-state consumer rules
+    # (plans/server-side-api-error-handling-prd.md C4, task 3327).
+    api_health: ApiHealthConfig = Field(default_factory=ApiHealthConfig)
+
     # The leaf-owner execution path switch and its trial arms (task 5372,
     # docs/leaf-owner-trial.md).
     leaf_owner_path: LeafOwnerPathConfig = Field(default_factory=LeafOwnerPathConfig)
@@ -6917,6 +6940,9 @@ class OrchestratorConfig(BaseSettings):
     # An absent stanza is OFF for both roles.
     verify_cache: VerifyCacheConfig = Field(default_factory=VerifyCacheConfig)
 
+    # The task-role test selector (task 8396, docs/task-role-pytest-floor.md). Off by default.
+    task_test_selector: TaskTestSelectorConfig = Field(default_factory=TaskTestSelectorConfig)
+
     # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
     merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
 
@@ -6931,6 +6957,16 @@ class OrchestratorConfig(BaseSettings):
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
     # archive root against project_root (not the worktree).
     transcript_archive: TranscriptArchiveConfig = Field(default_factory=TranscriptArchiveConfig)
+
+    record_agent_pytest_runs: bool = Field(
+        default=True,
+        description=(
+            'Agent sessions dispatched by TaskWorkflow record their own pytest runs into '
+            'the verify outcome store as stage worktree (task 12334, '
+            'orchestrator/src/orchestrator/agent_pytest_runs.py). False is the kill switch. '
+            'Read at each invocation, so green tier.'
+        ),
+    )
 
     # Value/h scheduler scoring (P2/P3 — age boost, CPM weighting).
     age_alpha: float = Field(
@@ -8478,6 +8514,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Verify-result cache (task 5652): read per verify decision, so green tier;
     # each role's mode is its own leaf, so a task-only edit applies alone.
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
+    # The task-role test selector (task 8396): read per verify and per background tick, so green tier.
+    _submodel_leaf_paths('task_test_selector', TaskTestSelectorConfig),
     # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
     _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
     # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).
@@ -8504,6 +8542,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
     # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
+    # Read at each dispatch's plan boundary (workflow.py::TaskWorkflow._offer_riders), so green tier.
+    _submodel_leaf_paths('riders', RidersConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
     # which is why the old age_alpha / cpm_beta constants were never tuned.
@@ -8526,6 +8566,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('shadow_eval', ShadowEvalConfig),
     # Defect tests: green tier, so the human gate flips mode without a restart (PRD Config).
     _submodel_leaf_paths('defect_tests', DefectTestsConfig),
+    # Provider-health breaker: green tier. ApiHealthPolicy reads every leaf at call
+    # time and retunes the live gate's thresholds at each report.
+    _submodel_leaf_paths('api_health', ApiHealthConfig),
     # Leaf-owner path: green tier, read at each dispatch, so adoption flips
     # trial_arms to 'off' without a restart (docs/leaf-owner-trial.md).
     _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
@@ -8571,6 +8614,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Flat field read at use by the brief, the EXECUTE cap and resolve_route off
         # the shared live object (task 5385), like pre_merge_reverify.
         'implementer_brief_variant',
+        # Read at each iteration head off the shared live config, like implementer_brief_variant (task 5732).
+        'plan_growth_revalidation_commits',
         # Read at each dispatch through invocation_scope off the shared live config (task 10454).
         'claude_md_in_system_prompt',
         # EASY-backfill admission (task 3823 / PRD C7).  Explicit literals, not
@@ -8824,6 +8869,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # leaf compared by equality, so widening/narrowing the allowlist reloads
         # cleanly (order-independent, no spurious diffs) with no new reload code.
         'escalation_revalidation_allowlist',
+        # Agent pytest recording (task 12334): read by TaskWorkflow._invoke at
+        # each invocation, so its kill switch applies from the next one.
+        'record_agent_pytest_runs',
         # Read per review off the shared live config
         # (workflow.py::TaskWorkflow._check_blocker_severity), so a reload is a
         # live kill switch for the blocker severity check (task 12182).

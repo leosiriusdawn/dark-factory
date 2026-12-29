@@ -110,7 +110,7 @@ class ParkingScheduler(Protocol):
 
     async def get_status(self, task_id: str, /) -> str | None: ...
 
-    async def set_task_status(self, task_id: str, status: TaskStatus, /) -> None: ...
+    async def set_task_status(self, task_id: str, status: TaskStatus, /) -> dict | None: ...
 
     def note_workflow_cancelled(self, tid: str, /) -> None: ...
 
@@ -355,8 +355,8 @@ def register_ops_tools(
         # and won't trip park-stop (threshold is 15 blocked-transitions/hour).
         parked = None
         if slot_cleared:
-            cur = await scheduler.get_status(task_id)
-            if cur == 'in-progress':
+            current_status = await scheduler.get_status(task_id)
+            if current_status == TaskStatus.IN_PROGRESS:
                 if slots.is_active(task_id):
                     # Re-check liveness AFTER the status read.  `get_status` is
                     # an MCP round-trip that yields the event loop, and the
@@ -435,9 +435,10 @@ def register_ops_tools(
         re-verifies once the queue is un-halted.  Reversed by unhalt_merge_queue.
 
         Operator-only: this tool appears in no agent role's allow-list, so
-        autonomous orchestrator agents cannot call it.  The halt is in-memory and
-        transient — a process restart clears it (a fresh process starts
-        un-halted).  ``reason`` is required for audit.
+        autonomous orchestrator agents cannot call it.  The halt survives a process
+        restart, with its reason, holder and since_ts (task 11061), until
+        unhalt_merge_queue lifts it or an escalation halt raised on top of it
+        is resolved, which clears every halt.  ``reason`` is required for audit.
         """
         if not reason or not reason.strip():
             return {'halted': False, 'error': 'reason is required for audit'}

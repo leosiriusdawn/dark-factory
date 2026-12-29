@@ -1381,7 +1381,7 @@ def _parse_reason(raw: object, *, superseded_by: list[int] | None = None) -> Can
     return parse_cancel_reason(raw, task_ids=(_REASON_TASK,), superseded_by=superseded_by)
 
 
-def test_the_reason_kinds_are_the_seven_and_callers_send_all_but_legacy():
+def test_the_reason_kinds_are_the_eight_and_callers_send_all_but_legacy():
     assert {kind.value for kind in CancelReasonKind} == {
         'superseded_by',
         'folded_into',
@@ -1389,9 +1389,36 @@ def test_the_reason_kinds_are_the_seven_and_callers_send_all_but_legacy():
         'wont_fix',
         'false_positive',
         'moot',
+        'refiled',
         'legacy',
     }
     assert set(CancelReasonKind) - {CancelReasonKind.LEGACY} == CALLER_REASON_KINDS
+
+
+# A refiled task's cancel (task 3124): an untargeted caller kind, because the
+# pointer to the destination lives in metadata.refiled_as, a "<pid>:<id>" ref
+# that a same-project int `target` cannot spell.
+_REFILE_NOTE = 'moved to dark_factory:12'
+
+
+def test_a_refiled_reason_parses_with_its_note():
+    parsed = _parse_reason({'kind': 'refiled', 'note': _REFILE_NOTE})
+
+    assert parsed == CancelReason(kind=CancelReasonKind.REFILED, note=_REFILE_NOTE)
+
+
+def test_a_refiled_reason_naming_a_target_is_refused_as_field_not_allowed():
+    with pytest.raises(CancelReasonInvalid) as caught:
+        _parse_reason({'kind': 'refiled', 'note': _REFILE_NOTE, 'target': 12})
+
+    payload = caught.value.to_error_dict(task_id=str(_REASON_TASK))
+    assert payload['error'] == 'cancel_reason_invalid'
+    assert payload['reason_code'] == 'field_not_allowed'
+    assert payload['field'] == 'cancel_reason.target'
+
+
+def test_a_required_refusal_accepts_refiled():
+    assert 'refiled' in cancel_reason_required_error('42')['accepted_kinds']
 
 
 @pytest.mark.parametrize(

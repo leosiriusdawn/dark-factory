@@ -38,6 +38,7 @@ import re
 from pathlib import Path
 
 import pytest
+from _git import run as _run
 from _interrupt_points import expire_deadline_once
 from _merge_deep_scene import (
     _commit_seed_script,
@@ -55,7 +56,7 @@ from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _seed_script_stubs import BLOCKING_TARGET_MODE_SEED_SCRIPT, arm_seed_block
 
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.liveness import release_chain_build_lane
 from orchestrator.merge_lane.worker import (

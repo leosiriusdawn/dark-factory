@@ -6,7 +6,7 @@ unit — so the suite is portable across CI and dev machines that may lack
 
 Module loading: scripts/ is not a package / not on sys.path, so we load
 check_fused_memory_unit_parity.py via importlib.util.spec_from_file_location,
-mirroring the pattern in tests/scripts/test_orchestrator_watchdog.py::_load_watchdog.
+mirroring the pattern in tests/scripts/conftest.py::_load_script.
 """
 
 import ast

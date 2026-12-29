@@ -18,6 +18,7 @@ import pytest
 from _merge_lane_fakes import RecordingEscalations, lane_scene_config
 from _reviewer_trial_mining_fixtures import build_synthetic_runs_db
 from escalation.categories import EscalationCategory
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.reviewer_trial.mining import mine_fn_candidates
@@ -27,7 +28,6 @@ from orchestrator.merge_lane.types import (
     DecidedItem,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
     RealMergeItem,
     RemergeBase,
     RemergeReason,

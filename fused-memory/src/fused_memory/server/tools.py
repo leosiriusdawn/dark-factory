@@ -19,15 +19,18 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, TypeAdapter
 from shared.agent_identity import AgentIdentity, parse_agent_identity
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.delivered_check_siblings import NO_SIBLINGS
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.pin_vocab import PinActor
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
+from shared.rider_ledger import OfferedRider, RiderMode
 from shared.scheduler_overrides import (
     OverrideStore,
     OverrideValidationError,
@@ -116,6 +119,7 @@ from fused_memory.middleware.delivered_check_polarity_gate import (
     gate_submission,
     gate_update,
     lint_checks,
+    read_sibling_claims,
     with_polarity_warnings,
 )
 from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
@@ -171,6 +175,7 @@ from fused_memory.middleware.task_interceptor import (
     interceptor_write_succeeded,
     update_metadata_payload,
 )
+from fused_memory.middleware.task_refile import TaskRefile
 from fused_memory.middleware.task_text_write_guard import TASK_TEXT_FP_KEY, text_fp_of
 from fused_memory.middleware.trigger_chain_guard import trigger_chain_open_error
 from fused_memory.models.enums import (
@@ -284,6 +289,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_guard_clusters,
 )
 from fused_memory.server.read_deadline import ReadDeadline
+from fused_memory.server.refile_tools import register_refile_tools
 from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.related_notes import (
     RELATED_NOTES_UNAVAILABLE_KEY,
@@ -1163,6 +1169,18 @@ def _maybe_kwargs(sentinel: object, **pairs: object) -> dict:
     (JSON cannot carry Python's ``_UNSET`` object across the wire).
     """
     return {k: v for k, v in pairs.items() if v is not sentinel}
+
+
+_RIDER_OFFERS: TypeAdapter[list[OfferedRider]] = TypeAdapter(list[OfferedRider])
+
+
+def _parse_rider_offers(offers: object) -> list[OfferedRider]:
+    """The ``apply_rider_verdicts`` offer list: a JSON list, or a str holding one.
+
+    Raises ``ValueError`` (pydantic's ``ValidationError`` or ``json.JSONDecodeError``) on any
+    other shape, which the tool's ``mcp_tool_errors`` turns into an ``{error, error_type}`` reply.
+    """
+    return _RIDER_OFFERS.validate_python(json.loads(offers) if isinstance(offers, str) else offers)
 
 
 # Cap on the un-paginated full-population get_statuses response (task 3064).
@@ -9607,6 +9625,11 @@ def create_mcp_server(
         except ValueError as e:
             return {'error': str(e), 'error_type': 'ValidationError'}
 
+    register_refile_tools(
+        mcp, TaskRefile(task_interceptor, _kp), normalize_root=_normalize_project_root,
+        resolve_agent=lambda agent_id, ctx: _resolve_identity(agent_id, None, ctx)[0].raw,
+    )
+
     def _reject_if_ticket_id(name: str, value: object) -> dict | None:
         """Return a ValidationError dict if ``value`` is a ticket-shaped id.
 
@@ -10281,9 +10304,12 @@ def create_mcp_server(
             deferral: What ends the hold. REQUIRED to enter ``deferred``, refused
                 with any other status. One of
                 ``{'kind': 'carried_by', 'carrier_task_id': <id>}``,
-                ``{'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>}``
-                or ``{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>,
-                'grace_secs': <600..86400, optional>}``; each may add ``reason``.
+                ``{'kind': 'until_condition', 'condition': <text>, 'expires_at': <ISO, optional>}``,
+                ``{'kind': 'held_by_session', 'holder_pid': <your $CLAUDE_PID>,
+                'grace_secs': <600..86400, optional>}`` or
+                ``{'kind': 'until_escalation', 'escalation_id': <esc-id>}`` (held until that
+                escalation is ruled; it must be pending in this project's queue, else
+                ``escalation_not_found`` / ``escalation_not_pending``); each may add ``reason``.
                 On a row already ``deferred`` it re-stamps (replaces) the record
                 without a status change. Every successful write echoes the
                 stored record as ``deferral`` (entry, re-stamp) or the removed
@@ -10442,6 +10468,44 @@ def create_mcp_server(
             tag=tag,
             **claimant_kwargs,
         )
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def apply_rider_verdicts(
+        project_root: ProjectRoot,
+        host_id: int,
+        # `Any`, not `list[dict] | str`, on purpose: the get_tasks(statuses: Any) precedent. A
+        # narrower annotation lets pydantic refuse a malformed payload as a raw ToolError before
+        # this tool can answer it with an {error, error_type} reply.
+        offers: Any,
+        mode: str = RiderMode.OBSERVE.value,
+    ) -> dict[str, Any]:
+        """Record a host's rider offers on each rider's metadata.rider_ledger (plans/followup-riders-prd.md §4.4).
+
+        The orchestrator harness is the one caller, at a host's plan boundary; recon stages are
+        denied it. Only the observe arm is delivered: each offer adds one to rider_ledger.offers
+        and stamps last_host and last_offered_at. Nothing else changes; metadata.files is never
+        written. mode 'shadow' and 'offer' are refused (RiderModeNotDelivered, task 8439).
+
+        Args:
+        - project_root: absolute path of the project root. host_id: the host task.
+        - offers: a list of {rider_id, rank} (rank 1-based), or a JSON string of one.
+        - mode: 'observe' (default).
+
+        Reply: {host_id, outcomes: [{rider_id, applied, reason}]}, one per offer in order.
+        applied is 'offered', or 'skipped' with reason 'not_found' or 'ledger_malformed' (left
+        as stored). A malformed payload or mode is an {error, error_type} reply.
+        """
+        _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        result = await task_interceptor.apply_rider_verdicts(
+            _normalized,
+            host_id=host_id,
+            offers=_parse_rider_offers(offers),
+            mode=RiderMode(mode),
+        )
+        return result.model_dump(mode='json')
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -11710,7 +11774,9 @@ def create_mcp_server(
         and the payload names each offending check, its diagnosis code
         (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped`` /
         ``unevaluable_descriptor``, plus the ``vacuous_present_self_referential``
-        and ``vacuous_present_comment_only`` refinements) and the remedy. Repair
+        and ``vacuous_present_comment_only`` refinements, and
+        ``substrate_not_green`` for a ``role='substrate'`` check that does not
+        hold at the authoring tree) and the remedy. Repair
         the descriptor and re-commit; ``shared.delivered_check_polarity`` holds
         the rules, ``fused_memory.middleware.delivered_check_polarity_gate`` the
         write-path gate every task write shares, and ``docs/task-authoring.md``
@@ -11726,9 +11792,13 @@ def create_mcp_server(
         could not be evaluated at all (no git, root not a repo, unresolvable
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
-        ``absent_overbroad`` and ``filename_self_scoped`` warnings (each is
-        genuinely undecidable at authoring time, so it is advisory by
-        design). Each entry is ``{task_id, name, code, severity, message}``.
+        ``absent_overbroad``, ``absent_overbroad_sibling``,
+        ``present_anchor_moved_by_sibling``, ``filename_self_scoped`` and
+        ``timeout_above_sweep_bound`` warnings (each is advisory by design:
+        whether it bites is undecidable at authoring time, or rests on a
+        runtime a declared value does not measure). For the two sibling codes the lint consults the
+        ``expect=absent`` descriptors of the project's other non-terminal
+        tasks, batch members included; a task is never its own sibling. Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
 
@@ -11810,6 +11880,23 @@ def create_mcp_server(
         # lock-charter rejection. Rules and rationale:
         # fused_memory.middleware.delivered_check_polarity_gate.
         polarity_warnings: list[dict[str, Any]] = []
+        # The other open tasks' removal claims (task 7150), read once and only
+        # when a released batch carries checks; a failed read judges without.
+        siblings = NO_SIBLINGS
+        if target_status == 'pending' and any(
+            extract_delivered_checks(task.get('metadata') if isinstance(task, dict) else None)
+            for task in tasks_data
+        ):
+            siblings = await read_sibling_claims(
+                lambda limit, offset: task_interceptor.find_tasks_by_metadata(
+                    project_root,
+                    DELIVERED_CHECKS_METADATA_KEY,
+                    statuses=sorted(s.value for s in ACTIVE),
+                    limit=limit,
+                    offset=offset,
+                    include_value=True,
+                )
+            )
         for tid, task in zip(ids, tasks_data, strict=False):
             meta = task.get('metadata') if isinstance(task, dict) else None
             dirs = directory_locks(extract_files(meta))
@@ -11824,6 +11911,7 @@ def create_mcp_server(
                 files=extract_files(meta),
                 project_root=project_root,
                 task_id=tid,
+                siblings=siblings,
             )
             if verdict.rejection is not None:
                 return verdict.rejection

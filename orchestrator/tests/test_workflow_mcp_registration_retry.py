@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _transcript_records import (
     USER,
     WITH_PLAN_TOOLS,
@@ -197,7 +198,7 @@ class TestMcpLossResumeRecovery:
             new_callable=AsyncMock,
             side_effect=dispatch,
         ) as mock_invoke:
-            result = await workflow._invoke(SIMPLE_TASK, build_prompt, cwd)
+            result = await workflow._invoke(SIMPLE_TASK, build_prompt, cwd, trigger=DIRECT_INVOKE_TRIGGER)
         return result, mock_invoke, dispatch, store
 
     async def test_a_startup_loss_is_recovered_by_resuming_the_same_session(
@@ -412,7 +413,7 @@ class TestMcpLossResumeRecovery:
             # as a concurrent reviewer's would.
             await workflow._invoke_session(
                 IMPLEMENTER, fixed_prompt('q'), cwd,
-                resume=SessionResume(session_id=other_sid, prompt='go on', prior_resume_count=4),
+                resume=SessionResume(session_id=other_sid, prompt='go on', prior_resume_count=4), trigger=DIRECT_INVOKE_TRIGGER,
             )
             assert workflow._last_invoke_resume_count == 5
             return 'p'
@@ -427,7 +428,7 @@ class TestMcpLossResumeRecovery:
                 InvocationSidecar, 'open', wraps=InvocationSidecar.open,
             ) as opened,
         ):
-            result = await workflow._invoke(SIMPLE_TASK, build_prompt, cwd)
+            result = await workflow._invoke(SIMPLE_TASK, build_prompt, cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert result.success is True
         first_sid = dispatch.session_ids[0]

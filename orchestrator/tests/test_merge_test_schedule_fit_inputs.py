@@ -321,14 +321,13 @@ class TestExposure:
     @pytest.mark.parametrize(
         'row',
         [
-            {'retry_scope': 'failed_only', 'schedule': _REST_BLOCK},
             {'units': [leg_unit(UnitOutcome.CACHE_HIT)], 'schedule': _REST_BLOCK},
             {'units': [leg_unit(leg=Leg.LINT)], 'schedule': _REST_BLOCK},
             {'units_recorded': False, 'schedule': _REST_BLOCK},
             {'schedule': unavailable_block()},
             {'scheduled': False},
         ],
-        ids=['failed-only-retry', 'replayed-test-leg', 'lint-leg-only', 'no-units', 'plan-unavailable', 'no-block'],
+        ids=['replayed-test-leg', 'lint-leg-only', 'no-units', 'plan-unavailable', 'no-block'],
     )
     def test_a_row_that_examined_no_file_exposes_nothing(self, row):
         events = FakeEventRows()

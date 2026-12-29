@@ -65,12 +65,13 @@ from _verify_result_doubles import (
     real_verify_result,
 )
 from _wait_hygiene_scan import suppressed_result_wait_items
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.remerge_base import RemergeClaim
-from orchestrator.merge_lane.types import QueuedBranch, RemergeBase, RemergeReason
+from orchestrator.merge_lane.types import RemergeBase, RemergeReason
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
 from orchestrator.merge_lane.worker import (
     MERGE_WORKER_SHUTDOWN_REASON,
@@ -1845,7 +1846,7 @@ class TestSingleHostSerialByteIdentical:
         assert outcome_b.status == 'done', f'Item B: expected done, got {outcome_b}'
 
         # Both files must be on main
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2024,7 +2025,7 @@ class TestOverlapSignal:
         assert outcome_b.status == 'done', f'N+1: expected done, got {outcome_b}'
 
         # Both files on main (submission order preserved)
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2118,7 +2119,7 @@ class TestLastItemOfBurstFinalizes:
 
         assert outcome.status == 'done', f'expected done, got {outcome}'
 
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -2284,7 +2285,7 @@ class TestChainInvalidationUnderOverlap:
         )
 
         # ── Main state: N+1 landed, N never did ─────────────────────────────
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -3410,7 +3411,7 @@ class TestRunnerUnavailableHeadCascade:
         gated_remote.cancel_verify.assert_called()
 
         # ── Main has both files (submission order preserved) ──────────────────
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'],
             cwd=git_ops.project_root,
@@ -5444,7 +5445,7 @@ class TestRedispatchSpeculativeConservation:
             f'Expected zero merge_resource_leak escalations, got {leak_escalations!r}'
         )
 
-        from orchestrator.git_ops import _run as _git_run
+        from _git import run as _git_run
         _, main_files, _ = await _git_run(
             ['git', 'ls-tree', '-r', '--name-only', 'main'], cwd=git_ops.project_root,
         )

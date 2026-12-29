@@ -264,6 +264,9 @@ def _recording_steward(constructions: list[str]) -> type:
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pass
 

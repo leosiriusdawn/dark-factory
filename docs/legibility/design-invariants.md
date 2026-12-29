@@ -248,7 +248,7 @@ no task filed at all. (tasks 3778, 4091, 4201, 4484)
 **House pattern**: `asyncio.to_thread` at the boundary
 (`fused-memory/src/fused_memory/middleware/task_interceptor.py::_apply_status_transition`;
 `middleware/task_curator.py::curate_batch_prepared`); the async
-subprocess runner `orchestrator/src/orchestrator/git_ops.py::_run`;
+subprocess runner `orchestrator/src/orchestrator/git_run.py::run_in_worktree`;
 hoist the loop-invariant probe out of the body and bound the fan-out with
 an explicit cap that logs what it dropped (no silent truncation); loop-lag
 heartbeat firing above a threshold (INV-4 applied to scheduling).

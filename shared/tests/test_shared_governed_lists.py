@@ -122,7 +122,10 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
     dispositions={
         'cancel_dispositions': Policy('inv12-task-metadata-blessed-keys'),
         'cancel_reason': Policy('inv12-task-metadata-blessed-keys'),
+        'cross_repo_refile_of': Policy('inv12-task-metadata-blessed-keys'),
         'execution_path': Policy('inv12-task-metadata-blessed-keys'),
+        'failing_test_keys': Policy('inv12-task-metadata-blessed-keys'),
+        'failing_test_sightings': Policy('inv12-task-metadata-blessed-keys'),
         'filed_from_project': Policy('inv12-task-metadata-blessed-keys'),
         'gate_escalated_preconditions': Policy('inv12-task-metadata-blessed-keys'),
         'merge_carrier_hold': Policy('inv12-task-metadata-blessed-keys'),
@@ -133,6 +136,7 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
         'premise_correction': Policy('inv12-task-metadata-blessed-keys'),
         'ptodo_fingerprints': Policy('inv12-task-metadata-blessed-keys'),
         'pure_gate_from': Policy('inv12-task-metadata-blessed-keys'),
+        'refiled_as': Policy('inv12-task-metadata-blessed-keys'),
         'review_suggestions_not_filed': Policy('inv12-task-metadata-blessed-keys'),
         'superseded_by': Policy('inv12-task-metadata-blessed-keys'),
         'trigger_chain': Policy('inv12-task-metadata-blessed-keys'),

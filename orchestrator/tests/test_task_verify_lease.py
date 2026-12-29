@@ -285,7 +285,7 @@ def _stub_merge_phase_preamble(mp: pytest.MonkeyPatch, workflow) -> None:
     mp.setattr(workflow.git_ops, 'rebase_onto_main', AsyncMock(return_value=True))
     # git rev-parse HEAD in the preamble — return a stub head SHA.
     mp.setattr(
-        'orchestrator.workflow._run', AsyncMock(return_value=(0, 'headsha\n', '')),
+        'orchestrator.workflow.run_in_worktree_triple', AsyncMock(return_value=(0, 'headsha\n', '')),
     )
 
 

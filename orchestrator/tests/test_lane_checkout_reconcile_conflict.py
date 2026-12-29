@@ -31,11 +31,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _git import run as _run
 from _workflow_helpers import _build_harness, _init_git_repo
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import GitConfig, OrchestratorConfig
-from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_detach_refusal import lane_detach_refused_sentinel
 from orchestrator.startup_steps import EntryFailures

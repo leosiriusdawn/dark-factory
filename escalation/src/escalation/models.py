@@ -6,6 +6,9 @@ Consumer-per-level contract (invariant):
   L2  level=2  producer: auto-watcher     consumer: human (direct, bypasses auto-watcher)
 
 Escalations are born at L2 when their severity is in BORN_AT_L2_SEVERITIES.
+The exception is an informational harness-sentinel notice, filed in-process at
+level 2 with severity 'info': the deferral sweep's deferral_holder_lost,
+orchestrator/src/orchestrator/deferral_notices.py::file_holder_notice.
 All other escalations start at L0 (level=0) and are promoted by handlers.
 
 L2 cluster fields (default-empty; L0/L1 are unaffected):
@@ -961,8 +964,11 @@ def parse_filable_level(level: object) -> Literal[0, 1] | None:
 # still declares the check) was withdrawn; like 'moot-terminal-subject' it is
 # neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
+# Named so a caller precomputing a close (fused-memory's refile preview, task
+# 3124) spells it from here rather than retyping the literal.
+MOOT_TERMINAL_SUBJECT: str = 'moot-terminal-subject'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
-    'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
+    'benign', 'actionable', MOOT_TERMINAL_SUBJECT, 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
     NOTE_TO_FILE_CLASS, 'stale-premise',
 })
@@ -997,6 +1003,7 @@ class Sentinel(StrEnum):
     # Exact dunder sentinels (one record family each).
     ANCHOR_COVERAGE_LOW = '__anchor_coverage_low__'
     ANCHORLESS_RATE = '__anchorless_rate__'
+    API_DEGRADED = '__api_degraded__'
     BACKFILL_OVERSTAY_RATE = '__backfill_overstay_rate__'
     CONTINUITY_PROBE = '__continuity_probe__'
     DESCOPE_GATE_GIT_ERROR_STORM = '__descope_gate_git_error_storm__'
@@ -1255,7 +1262,9 @@ class Escalation:
     # passthroughs that need no change.
     index_health: IndexHealthState | None = None
     # Task 7514 — the dependency that declares the failing delivered check, for
-    # `dependency_capability` escalations filed by the harness.  None for every
+    # `dependency_capability` escalations filed by the harness, and for
+    # `delivered_check_flipped` records (task 15422), where the owner is the
+    # record's own task.  None for every
     # other escalation kind; legacy JSON (pre-field) deserialises to None via the
     # from_dict __dataclass_fields__ filter — zero migration, same pattern as
     # train_state / index_health above.

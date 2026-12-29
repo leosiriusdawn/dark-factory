@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.config import MergeScreenConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.task_selector import TaskSelectorInput
 from orchestrator.task_verify_spec import (
     CollapsedOverride,
     TaskVerifySpec,
@@ -28,6 +29,11 @@ from orchestrator.verify_selection import SelectorMode
 from orchestrator.verify_spec_shared import VerifyCommand
 
 _TIP = 'a' * 40
+_SELECTOR_INPUT = TaskSelectorInput(
+    mode=SelectorMode.LOG, graph_sha='g' * 40, registry_sha='r' * 64, wf_days=28,
+    new_files=frozenset({'m/new.py'}), hot=frozenset({'m/tests/test_hot.py'}), fresh_modules=None,
+    reachable=frozenset({'m/tests/test_reached.py'}), blanket={'n': 'uv.lock'},
+)
 
 
 def _spec(**overrides) -> TaskVerifySpec:
@@ -78,6 +84,7 @@ class TestShape:
             'verify_cache',
             'tests_only_selection',
             'merge_screen_manifest',
+            'task_selector',
         }
 
     def test_tests_only_selection_defaults_to_off(self):
@@ -85,6 +92,9 @@ class TestShape:
 
     def test_merge_screen_manifest_defaults_to_the_kill_switch(self):
         assert _spec().merge_screen_manifest is None
+
+    def test_task_selector_defaults_to_none(self):
+        assert _spec().task_selector is None
 
     def test_is_frozen(self):
         spec = _spec()
@@ -121,6 +131,11 @@ class TestInvariants:
 
     def test_full_hex_tip_sha_is_accepted(self):
         assert _spec(tip_sha='0123456789abcdef' * 2 + '01234567').tip_sha.startswith('0123')
+
+    @pytest.mark.parametrize('value', [_SELECTOR_INPUT.to_dict(), 'log', SelectorMode.LOG])
+    def test_a_task_selector_that_is_not_an_input_is_rejected_naming_it(self, value: object):
+        with pytest.raises(TypeError, match='TaskVerifySpec.task_selector must be'):
+            _spec(task_selector=value)
 
     @pytest.mark.parametrize('manifest', ['', '/etc/merge_screen.yaml', '../merge_screen.yaml'])
     def test_merge_screen_manifest_must_be_a_repo_relative_path(self, manifest: str):
@@ -188,6 +203,32 @@ class TestCodec:
         with pytest.raises(TypeError, match='merge_screen_manifest'):
             spec_from_dict(document)
 
+    def test_round_trip_preserves_the_task_selector_input(self):
+        spec = _spec(task_selector=_SELECTOR_INPUT)
+
+        assert spec_to_dict(spec)['task_selector'] == _SELECTOR_INPUT.to_dict()
+        assert task_spec_from_json(task_spec_to_json(spec)) == spec
+
+    def test_no_task_selector_is_carried_as_null(self):
+        spec = _spec()
+
+        assert spec_to_dict(spec)['task_selector'] is None
+        assert task_spec_from_json(task_spec_to_json(spec)) == spec
+
+    def test_a_document_missing_task_selector_is_rejected(self):
+        document = spec_to_dict(_spec())
+        del document['task_selector']
+
+        with pytest.raises(TypeError, match='task_selector'):
+            spec_from_dict(document)
+
+    def test_an_extra_key_in_the_task_selector_is_rejected(self):
+        document = spec_to_dict(_spec(task_selector=_SELECTOR_INPUT))
+        document['task_selector'] = {**document['task_selector'], 'would_skip': []}
+
+        with pytest.raises(TypeError, match='TaskSelectorInput.*would_skip'):
+            spec_from_dict(document)
+
     def test_extra_key_in_a_verify_command_is_rejected(self):
         document = spec_to_dict(_spec())
         document['verify_commands'][0]['timeout_secs'] = 5
@@ -213,6 +254,8 @@ class TestCodec:
         ('tests_only_selection', None),
         ('merge_screen_manifest', 5),
         ('merge_screen_manifest', ['scripts/merge_screen.yaml']),
+        ('task_selector', 'log'),
+        ('task_selector', ['log']),
     ])
     def test_mistyped_field_is_rejected_naming_it(self, field: str, wire_value: object):
         document = {**spec_to_dict(_spec()), field: wire_value}
@@ -268,6 +311,22 @@ class TestBuild:
         )
 
         assert spec.merge_screen_manifest == manifest
+
+    def test_carries_the_task_selector_input_it_is_given(self, tmp_path: Path):
+        spec = build_task_verify_spec(
+            _host_config(tmp_path), self._modules(), ['f.py'],
+            force_workspace=False, attempt_id=3, task_id='6667', tip_sha='b' * 40, task_selector=_SELECTOR_INPUT,
+        )
+
+        assert spec.task_selector == _SELECTOR_INPUT
+
+    def test_carries_no_task_selector_by_default(self, tmp_path: Path):
+        spec = build_task_verify_spec(
+            _host_config(tmp_path), self._modules(), ['f.py'],
+            force_workspace=False, attempt_id=3, task_id='6667', tip_sha='b' * 40,
+        )
+
+        assert spec.task_selector is None
 
     def test_zero_modules_ship_the_global_command(self, tmp_path: Path):
         spec = build_task_verify_spec(

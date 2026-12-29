@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _iteration_log_fixtures import disk_lines
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 from _workflow_helpers import FakeScheduler
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.testing import make_gate_mock
@@ -60,6 +61,7 @@ def _make_workflow(tmp_path: Path) -> _Rig:
     assignment.modules = [_DECLARED]
 
     cfg = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    cfg.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     cfg.fused_memory.project_id = 'dark_factory'
     cfg.fused_memory.url = 'http://localhost:8002'
     cfg.lock_depth = 12
@@ -675,7 +677,7 @@ async def _run_amendment_pass(wf: TaskWorkflow, *, overwrite_plan: bool = False)
         ),
         patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
     ):
-        return await wf._amend(_SUGGESTIONS, 1)
+        return await wf._amend(_SUGGESTIONS, 1, cause=DIRECT_REVIEW_CAUSE)
 
 
 @pytest.mark.asyncio
@@ -767,7 +769,7 @@ class TestAmendmentPassScopeRequest:
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
             for amendment_round in (1, 2, 3):
-                assert await wf._amend(_SUGGESTIONS, amendment_round) is True
+                assert await wf._amend(_SUGGESTIONS, amendment_round, cause=DIRECT_REVIEW_CAUSE) is True
 
         first, wedged, after_the_wedge = _scope_drift_kwargs(rig.amender_prompt)
         assert first is None

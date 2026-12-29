@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from shared.task_fields import dependency_ids
 from shared.task_metadata import GATE_ESCALATED_AT_KEY, Milestone
+from shared.task_statuses import TaskStatus
 
 from orchestrator.dependency_verdict import deps_verdict
 from orchestrator.scheduler import TaskAssignment
@@ -29,7 +30,7 @@ def is_held_pure_gate(task: Mapping[str, Any]) -> bool:
     """Whether *task* is a blocked pure gate whose gate escalation has been filed."""
     metadata = task.get('metadata')
     return (
-        task.get('status') == 'blocked'
+        task.get('status') == TaskStatus.BLOCKED
         and isinstance(metadata, dict)
         and metadata.get('task_kind') == 'deterministic'
         and metadata.get('before_done') is None

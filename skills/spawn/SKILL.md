@@ -74,7 +74,7 @@ The skill ships with a helper script — `$DARK_FACTORY_ROOT/skills/spawn/spawn-
 
 ```
 Bash(
-  command="$DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' '<prompt>'",
+  command="${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' '<prompt>'",
   run_in_background=true
 )
 ```
@@ -83,7 +83,7 @@ To hand over a long brief, write it to an absolute path outside the repo and pas
 
 ```
 Bash(
-  command="$DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' --prompt-file <abs-path>",
+  command="${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' --prompt-file <abs-path>",
   run_in_background=true
 )
 ```
@@ -92,7 +92,7 @@ To pin the spawned session's model, prefix the command with `CLAUDE_SPAWN_MODEL=
 
 ```
 Bash(
-  command="CLAUDE_SPAWN_MODEL=haiku $DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' '<prompt>'",
+  command="CLAUDE_SPAWN_MODEL=haiku ${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' '<prompt>'",
   run_in_background=true
 )
 ```
@@ -101,12 +101,13 @@ To set its reasoning effort as well, add `CLAUDE_SPAWN_EFFORT=<level>` (see the 
 
 ```
 Bash(
-  command="CLAUDE_SPAWN_MODEL=fable CLAUDE_SPAWN_EFFORT=xhigh $DARK_FACTORY_ROOT/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' --prompt-file <abs-path>",
+  command="CLAUDE_SPAWN_MODEL=fable CLAUDE_SPAWN_EFFORT=xhigh ${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh <cwd> <skip_perms> '<title>' --prompt-file <abs-path>",
   run_in_background=true
 )
 ```
 
 Where:
+- `${DARK_FACTORY_ROOT:?}` is the dark-factory checkout root, which is not set in every session. The `:?` makes the shell refuse the command before anything runs when the root is unset or empty, printing `DARK_FACTORY_ROOT: parameter null or not set`; without it the path would collapse to `/skills/spawn/spawn-claude.sh`. Either failure exits `127`: see "A `127` from the calling shell" under [Verification](#verification).
 - `<cwd>` is an absolute path that exists.
 - `<skip_perms>` is the literal string `true` or `false`.
 - `<title>` is the terminal-window title — programmatic callers should follow the `<role>:<project>#<task-id> <short-slug>` convention documented in [Arguments](#arguments) above (existing call sites are migrating to it; not all have yet). Pass `''` only for a genuinely ad-hoc interactive spawn with no meaningful title.
@@ -160,7 +161,7 @@ Callers do not need to scrub the namespace themselves — prefixing an invocatio
 **What the lane changes.**
 
 - **Host.** The session is a T3 thread titled `<title>`, in the live T3 project whose workspace root contains `<cwd>` (the deepest one, from `t3_project_list`). `<cwd>` is either that root or a worktree T3 lists for the project, and the thread runs bound to it. No terminal, no sentinel, no `claude` argv.
-- **Transport.** The lane talks to T3's `/mcp` endpoint with this host's MCP credential. On the T3 host a missing or expired credential is self-paired through the local `t3` CLI. Elsewhere, or to repair one, run `spawn_t3_lane.py pair` (`pair --code <code>` off the T3 host); `spawn_t3_lane.py status` prints the credential's state. Both run as `PYTHONPATH=$DARK_FACTORY_ROOT/orchestrator/src python3 $DARK_FACTORY_ROOT/orchestrator/src/orchestrator/spawn_t3_lane.py <verb>`.
+- **Transport.** The lane talks to T3's `/mcp` endpoint with this host's MCP credential. On the T3 host a missing or expired credential is self-paired through the local `t3` CLI. Elsewhere, or to repair one, run `spawn_t3_lane.py pair` (`pair --code <code>` off the T3 host); `spawn_t3_lane.py status` prints the credential's state. Both run as `PYTHONPATH=$DARK_FACTORY_ROOT/orchestrator/src python3 ${DARK_FACTORY_ROOT:?}/orchestrator/src/orchestrator/spawn_t3_lane.py <verb>`.
 - **Identity transport.** No `CLAUDE_SPAWN_*` env var reaches a T3 thread, so `$CLAUDE_SPAWN_SESSION_ID` and `$CLAUDE_SPAWN_RESULT_FILE` are **absent** inside a T3-spawned session. The registry record is bound through `T3CODE_THREAD_ID`, which T3 sets in the thread: the lane writes the record's thread pointer when it stamps the record, and the child's first SessionStart hook binds the record through it. Transcript discovery is the fallback. The record's `display.kind` is `t3` with `display.t3_thread_id` and `display.t3_environment_id`.
 - **Vocabularies.** `CLAUDE_SPAWN_MODEL` passes through as the thread's model (T3 resolves aliases). Permissions are the thread's runtime mode, picked by `skip_permissions`, not `--dangerously-skip-permissions`.
 - **Provider instance.** T3 takes a model only together with a provider instance, so a spawn with `CLAUDE_SPAWN_MODEL` runs on the first of: (1) `CLAUDE_SPAWN_T3_PROVIDER`, an instance id named for this launch (a per-launch input like `CLAUDE_SPAWN_MODEL`, scrubbed from the child); (2) the project's live Claude instance — the instance of its default model selection when that is an enabled Claude instance, else the only enabled Claude instance; (3) `claudeAgent`. Enablement and defaults are read from `$T3CODE_HOME/userdata/settings.json` (`orchestrator/src/orchestrator/spawn_t3_provider.py`); with no model the thread takes the project's default model and instance. `spawn_t3_lane.py provider --cwd <root>` prints the choice without launching.
@@ -187,7 +188,7 @@ A thread that has merely settled (idle, waiting on a human) is not finished. A c
 **A T3-spawned session finding its own record.** With the env vars absent, a skill that needs its own record or result file runs
 
 ```
-PYTHONPATH=$DARK_FACTORY_ROOT/orchestrator/src python3 $DARK_FACTORY_ROOT/orchestrator/src/orchestrator/spawn_t3_lane.py self-record
+PYTHONPATH=$DARK_FACTORY_ROOT/orchestrator/src python3 ${DARK_FACTORY_ROOT:?}/orchestrator/src/orchestrator/spawn_t3_lane.py self-record
 ```
 
 which prints `slug=<slug|none> parent=<slug|none>`. The result file is `<fleet_root>/sessions/<slug>/result.md`, with `fleet_root` = `$CLAUDE_FLEET_ROOT` if set, else `~/.claude/fleet`. `slug=none` means no record: skip fail-soft.
@@ -216,7 +217,7 @@ A T3 thread outlives the turn that does the work, so a T3-hosted session may end
 4. Perform the act.
    - **archive:** mark your own record exited,
      ```
-     python3 $DARK_FACTORY_ROOT/orchestrator/src/orchestrator/session_registry.py exit --record <own record dir> --code 0
+     python3 ${DARK_FACTORY_ROOT:?}/orchestrator/src/orchestrator/session_registry.py exit --record <own record dir> --code 0
      ```
      where the record dir is `<fleet_root>/sessions/<slug>` from `self-record` (the recipe above). THEN call `t3_thread_organize` with action `"archive"` as your final tool call, with nothing after it: the detach kills this process, so its success cannot be observed from inside.
    - **settle:** call `t3_thread_organize` with action `"settle"`, read `settlesWhenTurnEnds: true` in its answer, then end the turn with no further tool call and no question pending. The settle applies only if this turn completes normally; a failed or interrupted turn, or one parked on a question, leaves the thread in the inbox. That happens silently and needs nothing further.
@@ -235,11 +236,13 @@ The background task's completion is a reliable **liveness** signal: it tells you
 |-----------|---------|
 | `0..125`  | The spawned `claude` session's own exit code (t3 lane, child mode: `0` when the thread finished, `1` when its run failed; see [T3 lane](#t3-lane)). Liveness only — a `0` means the process exited cleanly, not that the work succeeded or is complete; check `result.md` for the outcome. |
 | `126`     | No usable launcher. Emulator lanes: no terminal emulator found (or `tmux` missing under `CLAUDE_SPAWN_BACKEND=tmux`) — prompt the user for `$CLAUDE_TERMINAL_CMD` and retry; suggest they export it in their shell profile for future sessions. T3 lane: `python3` or T3's `server-runtime.json` missing; this host's MCP credential unpaired, expired or not self-pairable (the message names the `t3-mcp-*` reason — run `spawn_t3_lane.py pair`, see [T3 lane](#t3-lane)); T3's environment descriptor unreachable or incompatible; or (child mode) the T3 server unreachable beyond its grace. |
-| `127`     | Launcher failed to start the session (the emulator binary errored before running the payload — no sentinel was ever written, or the sentinel never settled to a numeric exit code within the launch grace). T3 lane: the thread launch failed (stderr carries T3's detail), T3 does not offer the requested effort for the model (nothing launched; stderr lists the offered levels) or lists no effort option for a non-Claude model (nothing launched), a launched thread T3 does not report at the requested effort (stderr names the thread, which **is still running** — do not spawn again; archive or reconfigure that thread), the thread was deleted (`thread_not_found`), or the lane module faulted during the join (stderr says JOIN LOST; the thread may still be running). Surface the error to the caller. |
+| `127`     | Launcher failed to start the session (the emulator binary errored before running the payload — no sentinel was ever written, or the sentinel never settled to a numeric exit code within the launch grace). T3 lane: the thread launch failed (stderr carries T3's detail), T3 does not offer the requested effort for the model (nothing launched; stderr lists the offered levels) or lists no effort option for a non-Claude model (nothing launched), a launched thread T3 does not report at the requested effort (stderr names the thread, which **is still running** — do not spawn again; archive or reconfigure that thread), the thread was deleted (`thread_not_found`), or the lane module faulted during the join (stderr says JOIN LOST; the thread may still be running). Surface the error to the caller. A `127` can also be the calling shell's own, with the launcher never run: see "A `127` from the calling shell" below. |
 | `129`     | Terminal window closed while the session was still alive (SIGHUP reached the running session) — **or** a session that had *already finished cleanly* raced its own window teardown and still surfaced as 129 (see "The 129-on-clean-exit race" below). Inconclusive by construction: never read `129` as "the session failed" or "the work was lost" — read `result.md`. |
 | `144`     | Claude never started. On the t3 lane: the thread did not leave its preparing/queued/starting state within the started-grace (default 300s there), or its status became failed, cancelled or rolled_back before any transcript naming the record appeared (once a transcript exists the thread has started, and a later failed run is exit `1` from the join). Elsewhere: no new transcript appeared under `~/.claude/projects/<encoded-cwd>/` and no `claude` process was detected within the started-grace window; the background started-watchdog marked the session-registry record `failed-to-start` and emitted a loud caller-visible line on the spawn's stderr. This is the silent-no-transcript hang (2026-07-06 incident), now surfaced within grace instead of hanging. Additive; all existing codes retain their meaning. |
 | `145`     | The selected lane refused an input it cannot honour — nothing was launched. Today only the t3 lane refuses: `CLAUDE_SPAWN_CLAUDE_ARGS`, `CLAUDE_SPAWN_EFFORT` without `CLAUDE_SPAWN_MODEL`, a disabled provider instance, or a `<cwd>` refused as `cwd-outside-projects`, `project-archived` or `cwd-not-project-worktree`; see [T3 lane](#t3-lane). The message names the input and whether the lane was chosen explicitly or by `auto`. Caller bug or lane mismatch: fix the input, or set `CLAUDE_SPAWN_BACKEND=tmux` or `wm`. |
 | `2`       | Bad usage — caller bug, not user-recoverable. Includes a relative or unreadable `--prompt-file` path, an unknown `CLAUDE_SPAWN_BACKEND` value, an unknown `CLAUDE_SPAWN_EFFORT` level (on every lane), and an unknown `CLAUDE_SPAWN_T3_END` value or one that contradicts `CLAUDE_SPAWN_SELF_EXIT=1` on the T3 lane. |
+
+**A `127` from the calling shell.** When the shell cannot run the launcher at all, the shell itself exits `127`. Its stderr is then the shell's own error line (`bash: line N: ...`, or `/bin/bash: line 1: ...` in the Bash tool): either `DARK_FACTORY_ROOT: parameter null or not set` from the guard, or `<path>/spawn-claude.sh: No such file or directory`, where a path starting `/skills/` means the root was empty. It is not "command not found", which bash prints only for a bare name with no slash. That shell line is the one test: a `127` whose stderr has no such line came from the launcher, and the launcher's own messages, when it prints any, start `spawn-claude.sh:` (its T3 helper's start `spawn_t3_lane:`). The launcher never ran, so nothing was launched or recorded and no session needs cleaning up. Spawn again with the root set inside the same Bash command, as its own statement: `export DARK_FACTORY_ROOT=<checkout>; ${DARK_FACTORY_ROOT:?}/skills/spawn/spawn-claude.sh ...`, or name the launcher by its absolute checkout path, `<checkout>/skills/spawn/spawn-claude.sh ...`. A `DARK_FACTORY_ROOT=<checkout> ${DARK_FACTORY_ROOT:?}/...` prefix fails the same way, because the shell expands the command word before the prefix takes effect, and an `export` in an earlier Bash call does not carry over. `<checkout>` is the real dark-factory checkout, not the `~/.claude/skills/spawn` link, from which the launcher derives the wrong repo root (task 15397).
 
 The transcript path used by the `144` check encodes the session's `cwd` by replacing every `/` and `.` with `-`, matching `session_registry.transcript_path_for_cwd` byte-for-byte — e.g. `/home/leo/src/dark-factory` → `~/.claude/projects/-home-leo-src-dark-factory/`. The started-grace window defaults to ~90s and is tunable via `$SPAWN_STARTED_GRACE_SECS`.
 

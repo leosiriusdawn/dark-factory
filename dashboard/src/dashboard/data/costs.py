@@ -21,6 +21,7 @@ import sqlite3
 from datetime import datetime, timedelta
 
 import aiosqlite
+from shared.cost_store import API_ERROR_EVENT_TYPE
 from shared.invocation_attempts import invocation_key_sql, returned_attempt_sql
 
 from dashboard.data.db import with_db
@@ -522,7 +523,9 @@ async def get_account_events(
     *limit* caps the number of rows returned (default 200).
     reserve_served rows are left out: one is written per protected-window
     call, so they would push cap and failover rows off the list
-    (plans/allowance-reserve-by-account-prd.md §6.6).
+    (plans/allowance-reserve-by-account-prd.md §6.6).  api_error rows are left
+    out for the same reason (one per provider 5xx); the provider-health strip
+    reads them (``dashboard/src/dashboard/data/provider_health.py``).
     """
     since = _cutoff(days, now=now)
 
@@ -532,10 +535,10 @@ async def get_account_events(
             '       details, created_at '
             '  FROM account_events '
             ' WHERE created_at >= ? '
-            "   AND event_type != 'reserve_served' "
+            "   AND event_type NOT IN ('reserve_served', ?) "
             ' ORDER BY created_at DESC'
             ' LIMIT ?',
-            (since, limit),
+            (since, API_ERROR_EVENT_TYPE, limit),
         )
         return [
             {

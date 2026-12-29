@@ -419,7 +419,7 @@ def _public_exception_types(module):
 
 
 class TestBD2Completeness:
-    """Every exception exported by the four BD-2 modules has an EXPLICIT
+    """Every exception exported by the five BD-2 modules has an EXPLICIT
     ``_DISPOSITION_TABLE`` row — never just the fallback default."""
 
     def test_every_exported_exception_has_an_explicit_row(self):
@@ -427,15 +427,16 @@ class TestBD2Completeness:
         import shared.usage_gate as usage_gate
 
         import orchestrator.git_ops as git_ops
+        import orchestrator.git_run as git_run
         import orchestrator.verify as verify
         from orchestrator.workflow_types import _lookup_disposition
 
         exc_types = [
             t
-            for module in (git_ops, verify, cli_invoke, usage_gate)
+            for module in (git_ops, git_run, verify, cli_invoke, usage_gate)
             for t in _public_exception_types(module)
         ]
-        assert exc_types, 'sanity: the 4 BD-2 modules must export at least one exception'
+        assert exc_types, 'sanity: the 5 BD-2 modules must export at least one exception'
 
         missing = [t for t in exc_types if _lookup_disposition(t) is None]
         assert not missing, (
@@ -461,6 +462,27 @@ class TestBD2Completeness:
         assert disp.counts_against_requeue_cap is False
         assert disp.escalate_to_human is False
         assert disp.category is FailureCategory.NONE
+
+    def test_git_query_error_blocks_and_escalates_and_its_read_subclass_shares_the_row(self):
+        """A git query that could not answer is a BLOCK the journal names as such.
+
+        ``GitReadFailed`` raises from merge-lane reads; it inherits the row
+        rather than needing its own.
+        """
+        from orchestrator.git_run import GitQueryError
+        from orchestrator.merge_lane.git_read import GitReadFailed
+        from orchestrator.workflow_types import BlockClass, RequeueKind, _lookup_disposition
+
+        disp = _lookup_disposition(GitQueryError)
+
+        assert disp is not None
+        assert disp.requeue_kind is RequeueKind.BLOCK
+        assert disp.escalate_to_human is True
+        assert disp.counts_against_requeue_cap is True
+        assert disp.category is FailureCategory.NONE
+        assert disp.block_class is BlockClass.AGENT_FAILURE
+        assert disp.reason_prefix == 'Git query could not answer'
+        assert _lookup_disposition(GitReadFailed) == disp
 
     def test_lane_lock_self_owned_leak_requeues_loudly_without_counting_against_cap(
         self,
@@ -631,7 +653,7 @@ class TestBD2Completeness:
         future reader can't mistake the completeness check's success for
         "classify_failure honors this row."
         """
-        from orchestrator.git_ops import WorktreeMissing
+        from orchestrator.git_run import WorktreeMissing
         from orchestrator.workflow_types import _disposition_table, classify_failure
 
         exc = WorktreeMissing('/some/worktree/path')

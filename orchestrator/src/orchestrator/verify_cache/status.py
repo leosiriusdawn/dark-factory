@@ -1,15 +1,27 @@
 """What `orchestrator verify-cache status` prints: each role's mode, the
 registry's recorded greens by tier, its per-test recordings by module, and the
-kill switch."""
+kill switch. And what `orchestrator verify-cache units status` prints: each
+test-unit class's state, counts and pins, and each host's canary."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
+from typing import Any
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache.registry import PolicyState, RegistryError, RegistrySummary
+from orchestrator.verify_cache.units.store import (
+    ClassRecord,
+    ClassSummary,
+    HostRecord,
+    Pin,
+    TestUnitSummary,
+)
 from orchestrator.verify_evidence import UnitTier
+
+#: What a class, or the whole store, reads as before any verify has written for it (INV-13).
+NOTHING_RECORDED_YET = 'nothing recorded yet'
 
 
 def render_status(modes: VerifyCacheConfig, summary: RegistrySummary | RegistryError, now: datetime) -> list[str]:
@@ -40,3 +52,114 @@ def _policy_line(policy: PolicyState, now: datetime) -> str:
         f'policy: DISABLED until {policy.disabled_until.isoformat()} — {policy.reason} '
         f'(streak {policy.streak}, leaks: {", ".join(policy.leaks)})'
     )
+
+
+def render_units_status(summary: TestUnitSummary | RegistryError, now: datetime) -> list[str]:
+    """The test-unit report's lines; an unreadable registry claims no states and no counts."""
+    if isinstance(summary, RegistryError):
+        return [f'test units: {summary.path} UNREADABLE — {summary.cause}']
+    header = f'test units: {summary.path} ({"present" if summary.exists else "absent"})'
+    lines = [header if summary.written else f'{header} — {NOTHING_RECORDED_YET}']
+    for class_summary in summary.classes.values():
+        lines.extend(_class_lines(class_summary, now))
+    lines.extend(_host_line(host) for host in summary.hosts)
+    return lines
+
+
+def _class_lines(summary: ClassSummary, now: datetime) -> list[str]:
+    name = summary.unit_class.value
+    if not summary.written:
+        return [f'{name}: {summary.state} — {NOTHING_RECORDED_YET}']
+    record = summary.record
+    parts = [
+        f'{summary.state}' if record is None else f'{record.state} since {record.state_since.isoformat()}',
+        f'recordings {summary.recordings} of {summary.units} units, builds {summary.builds}, pins {len(summary.pins)}',
+    ]
+    if record is not None:
+        parts.append(f'clean period since {record.period_start.isoformat()}: '
+                     f'{record.merge_verifies} merge verifies, {record.checks} checks')
+        if record.inhibition is not None:
+            parts.append(f'inhibited ({record.inhibition.reason}) since {record.inhibition.since.isoformat()}')
+    return [f'{name}: ' + '; '.join(parts), *(_pin_line(pin, now) for pin in summary.pins)]
+
+
+def _pin_line(pin: Pin, now: datetime) -> str:
+    task = 'not filed' if pin.task is None else f'task {pin.task.project}#{pin.task.task_id}'
+    return f'  pin {pin.subject_kind} {pin.subject}: {pin.divergence}, {task}, {_age(pin.age(now))} old'
+
+
+def _host_line(host: HostRecord) -> str:
+    if host.canary_failing_since is not None:
+        canary = f'FAILING since {host.canary_failing_since.isoformat()}'
+        if host.canary_passed_at is not None:
+            canary += f', last passed {host.canary_passed_at.isoformat()}'
+    elif host.canary_passed_at is not None:
+        canary = f'passed {host.canary_passed_at.isoformat()}'
+    else:
+        canary = 'never run'
+    return f'host {host.host}: canary {canary}; {host.unusable_streak} verifies in a row without the cache'
+
+
+def _age(age: timedelta) -> str:
+    if age.days:
+        return f'{age.days}d'
+    if age.seconds >= 3600:
+        return f'{age.seconds // 3600}h'
+    return f'{max(age.seconds, 0) // 60}m'
+
+
+def units_status_json(summary: TestUnitSummary | RegistryError, now: datetime) -> dict[str, Any]:
+    """The test-unit report as one JSON object; an unreadable registry gives its cause and no classes."""
+    if isinstance(summary, RegistryError):
+        return {'registry': str(summary.path), 'unreadable': summary.cause}
+    return {
+        'registry': str(summary.path),
+        'exists': summary.exists,
+        'nothing_recorded_yet': not summary.written,
+        'classes': {unit_class.value: _class_json(entry, now) for unit_class, entry in summary.classes.items()},
+        'hosts': [_host_json(host) for host in summary.hosts],
+    }
+
+
+def _class_json(summary: ClassSummary, now: datetime) -> dict[str, Any]:
+    return {
+        'state': summary.state.value,
+        'nothing_recorded_yet': not summary.written,
+        'recordings': summary.recordings,
+        'units': summary.units,
+        'builds': summary.builds,
+        'record': None if summary.record is None else _record_json(summary.record),
+        'pins': [
+            {
+                'subject_kind': pin.subject_kind.value, 'subject': pin.subject, 'divergence': pin.divergence.value,
+                'task': None if pin.task is None else {'project': pin.task.project, 'task_id': pin.task.task_id},
+                'pinned_at': pin.pinned_at.isoformat(), 'age_seconds': pin.age(now).total_seconds(),
+            }
+            for pin in summary.pins
+        ],
+    }
+
+
+def _record_json(record: ClassRecord) -> dict[str, Any]:
+    inhibition = record.inhibition
+    return {
+        'state_since': record.state_since.isoformat(),
+        'period_start': record.period_start.isoformat(),
+        'merge_verifies': record.merge_verifies,
+        'checks': record.checks,
+        'missed_inputs': [instant.isoformat() for instant in record.missed_inputs],
+        'returns_to_log': [instant.isoformat() for instant in record.returns_to_log],
+        'filings': [{'day': filing.day.isoformat(), 'filed': filing.filed} for filing in record.filings],
+        'inhibition': None if inhibition is None else {
+            'reason': inhibition.reason.value, 'since': inhibition.since.isoformat(),
+        },
+    }
+
+
+def _host_json(host: HostRecord) -> dict[str, Any]:
+    return {
+        'host': host.host,
+        'canary_passed_at': None if host.canary_passed_at is None else host.canary_passed_at.isoformat(),
+        'canary_failing_since': None if host.canary_failing_since is None else host.canary_failing_since.isoformat(),
+        'unusable_streak': host.unusable_streak,
+    }

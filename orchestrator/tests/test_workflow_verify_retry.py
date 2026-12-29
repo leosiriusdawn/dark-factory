@@ -374,7 +374,7 @@ class TestDebuggerReceivesAttemptContext:
         monkeypatch.setattr(workflow, '_inter_iteration_rebase', AsyncMock(return_value=None))
         prompt_builders: list = []
 
-        async def record_dispatch(role, build_prompt, cwd, output_schema=None):
+        async def record_dispatch(role, build_prompt, cwd, output_schema=None, **_kwargs):
             prompt_builders.append(build_prompt)
             return AgentResult(success=True, output='')
 

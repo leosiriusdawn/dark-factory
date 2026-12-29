@@ -32,6 +32,7 @@ from _typecheck_scene import (
     traced_checks,
     traced_type_module,
 )
+from shared.branch_names import QueuedBranch
 
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
@@ -40,7 +41,6 @@ from orchestrator.merge_lane import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 from orchestrator.merge_lane.gates import PostMergePyrightResult, note_queue_verified_main_tip
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER

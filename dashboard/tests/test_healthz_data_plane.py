@@ -665,7 +665,10 @@ def test_watchdog_probes_the_shallow_endpoint_not_healthz(monkeypatch):
     import pathlib
 
     monkeypatch.delenv('DASHBOARD_WATCHDOG_PROBE_URL', raising=False)
-    watchdog_path = pathlib.Path(__file__).parents[2] / 'scripts' / 'dashboard-watchdog.py'
+    scripts_dir = pathlib.Path(__file__).parents[2] / 'scripts'
+    # sys.path[0] when ExecStart runs the watchdog directly, so `from _systemd import` resolves.
+    monkeypatch.syspath_prepend(str(scripts_dir))
+    watchdog_path = scripts_dir / 'dashboard-watchdog.py'
     spec = importlib.util.spec_from_file_location('dashboard_watchdog', watchdog_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

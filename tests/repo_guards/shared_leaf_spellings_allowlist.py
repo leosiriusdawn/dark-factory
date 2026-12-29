@@ -2,8 +2,8 @@
 
 The rule: a tracked non-test file spells a shared-leaf fact (a store path, the
 landing-merge subject, a recon-stage prefix, a wire error code, the MCP
-initialize handshake, the override-store DDL or a capability-manifest sidecar or
-``.md`` twin suffix) outside its home module, and the spelling is tolerated only
+initialize handshake, the override-store DDL, a capability-manifest sidecar or
+``.md`` twin suffix, or a fleet-state file path) outside its home module, and the spelling is tolerated only
 until its owner repoints it at the home.
 
 Each key is ``<relpath>::<family>::<literal>`` (shared_leaf_spellings_scan.py::finding_keys).

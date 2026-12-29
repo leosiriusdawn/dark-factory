@@ -20,6 +20,7 @@ from _git_fixtures import seed_repo
 from _known_red_fakes import evidence, make_book
 from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, lane_scene_pins, passes
 from _scene_git import commit, git
+from shared.branch_names import QueuedBranch
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -37,7 +38,7 @@ from orchestrator.merge_lane.post_merge_verify import (
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.merge_lane.tested_tree import TestedTree as BuiltTree
 from orchestrator.merge_lane.tested_tree import TreeMember
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.merge_test_schedule.record import ScheduleTree
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids, seed_main_baseline

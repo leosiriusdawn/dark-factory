@@ -24,7 +24,14 @@ from orchestrator.narrow_gate_plan import GLOBAL_FORM_PREFIX, NarrowGateDecision
 from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify_cmd import parse_config_command, render
 from orchestrator.verify_plan import PlannedRun, ScopeKind, ScreenNote, VerifyPlan
-from orchestrator.verify_selection import SelectionReason
+from orchestrator.verify_selection import (
+    LegDisposition,
+    LegSelection,
+    SelectionReason,
+    SelectorContext,
+    SelectorMode,
+    WouldFullReason,
+)
 from orchestrator.verify_spec_shared import VerifyCommand
 
 pytestmark = pytest.mark.medium
@@ -98,6 +105,10 @@ def _every_shape_plan() -> VerifyPlan:
         ),
         needs_pipeline_guard_check=True,
         screen_notes=(ScreenNote('check-a', 'could not run'),),
+        selector=SelectorContext(
+            'task-c1-v1', SelectorMode.LOG, 'g' * 40, 'r' * 64, 28,
+            (LegSelection('pkg', LegDisposition.RAN_FULL),), {'pkg': WouldFullReason.PLAN_FULL},
+        ),
     )
 
 

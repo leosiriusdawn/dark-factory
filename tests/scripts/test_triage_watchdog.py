@@ -10,7 +10,6 @@ The module is imported by name, so ``triage`` is the sys.modules instance: the
 same object scripts/orchestrator-watchdog.py's from-import binds.
 """
 
-import importlib.util
 import json
 import os
 import pathlib
@@ -18,9 +17,12 @@ import stat
 import subprocess
 import time
 import types
+import urllib.request
+from collections.abc import Callable
 
 import _triage_watchdog as triage
 import pytest
+from fake_watchdog_host import FakeHost, offline_urlopen
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.triage_rollout_status import (
     UNVERSIONED_WITNESSES,
@@ -30,11 +32,12 @@ from fused_memory.maintenance.triage_rollout_status import RendererVerdict as St
 from orchestrator.agents.related_notes import RELATED_NOTES_KEY
 from orchestrator.fleet_heartbeat import RendererWitnessVerdict
 from orchestrator.fleet_heartbeat import renderer_verdict as producer_verdict
+from shared.fleet_coordination import FLEET_DEPLOY_CLOCK
+from systemd_doubles import recording_journal
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
-WATCHDOG_PATH = REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "fused-memory-triage.sh"
 UV_BIN = "/opt/fake/uv"
 
@@ -47,14 +50,6 @@ def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathli
     fleet.mkdir()
     monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet))
     return fleet
-
-
-def _load_watchdog() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("orchestrator_watchdog", WATCHDOG_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _repo(tmp_path: pathlib.Path) -> pathlib.Path:
@@ -453,40 +448,42 @@ def test_print_triage_status_with_no_watch_recorded_says_so(tmp_path, capsys):
 # (g) wiring into orchestrator-watchdog.py
 # ---------------------------------------------------------------------------
 
-TIMER_PASSES = (
-    "main",
-    "fused_memory_liveness_pass",
-    "staleness_pass",
-    "fused_memory_staleness_pass",
-)
-
-
-def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
-    wdog = _load_watchdog()
-    calls: list[str] = []
-    for name in TIMER_PASSES:
-        monkeypatch.setattr(wdog, name, lambda name=name: calls.append(name))
-    monkeypatch.setattr(wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass"))
+def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]):
+    """The supervision passes run on the injected host first, so no subprocess runs outside it."""
+    wdog = load_orchestrator_watchdog()
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, *_a, **_k: pytest.fail(f"a pass ran {argv} outside the host")
+    )
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
+    host = FakeHost()
+    monkeypatch.setattr(
+        wdog, "unit_parity_pass", lambda *_: host.calls.append(("unit_parity_pass", ()))
+    )
     triage_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     def record(*args: object, **kwargs: object) -> None:
-        calls.append("triage_watchdog_pass")
+        host.calls.append(("triage_watchdog_pass", ()))
         triage_calls.append((args, kwargs))
 
     monkeypatch.setattr(wdog, "triage_watchdog_pass", record)
 
-    assert wdog._cli([]) == 0
+    assert wdog._cli([], host=host) == 0
 
-    assert calls == [*TIMER_PASSES, "unit_parity_pass", "triage_watchdog_pass"]
+    names = [name for name, _args in host.calls]
+    assert names[-2:] == ["unit_parity_pass", "triage_watchdog_pass"]
+    before_observers = host.calls[: names.index("unit_parity_pass")]
+    assert ("read_clock", (FLEET_DEPLOY_CLOCK,)) in before_observers, (
+        "the fleet staleness pass ran before the observers"
+    )
     assert triage_calls == [((wdog.REPO_DIR, wdog.log), {"uv_bin": wdog.watchdog_uv_bin()})]
 
 
 @pytest.mark.parametrize("report_rc", [0, 1])
-def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatch, report_rc):
-    wdog = _load_watchdog()
+def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatch, report_rc, load_orchestrator_watchdog: Callable[[], types.ModuleType]):
+    wdog = load_orchestrator_watchdog()
     order: list[str] = []
-    monkeypatch.setattr(wdog, "report", lambda: report_rc)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
+    monkeypatch.setattr(wdog, "report", lambda _host: report_rc)
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: order.append("print_unit_parity"))
     row_args: list[tuple[object, ...]] = []
 
@@ -499,7 +496,7 @@ def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatc
         wdog, "triage_watchdog_pass", lambda *_a, **_k: pytest.fail("the triage pass must not run under --report"),
     )
 
-    assert wdog._cli(["--report"]) == report_rc
+    assert wdog._cli(["--report"], host=FakeHost()) == report_rc
     assert order == ["print_unit_parity", "print_triage_status"]
     assert row_args == [(wdog.REPO_DIR, wdog.log)]
 

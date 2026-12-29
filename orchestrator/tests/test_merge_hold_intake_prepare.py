@@ -138,6 +138,14 @@ class TestPrepare:
         assert rig.holds.derived_from == [['a.py', 'b.py', 'c.py']]
         assert prepared.keys == ('key:a.py', 'key:b.py', 'key:c.py')
 
+    async def test_a_plain_string_declaration_is_held_as_one_file(self) -> None:
+        rig = _Rig(_Tasks(TaskFound({'metadata': {'files': 'a.py'}})), _BranchFiles(['c.py']))
+
+        prepared = await rig.prepare()
+
+        assert prepared is not None
+        assert rig.holds.derived_from == [['a.py', 'c.py']]
+
     async def test_an_unreadable_task_holds_its_changed_files_only(self) -> None:
         rig = _Rig(_Tasks(TaskReadFailed('store down')), _BranchFiles(['b.py']))
 

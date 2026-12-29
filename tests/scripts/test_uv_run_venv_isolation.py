@@ -15,7 +15,7 @@ Python code that BUILDS a ``uv run`` argv or command string is invisible to a
 text scan of shell and is NOT swept.  Three such sites are pinned at their own
 seams:
 tests/scripts/test_dashboard_watchdog.py::test_b4_ceiling_escalation_runs_uv_without_syncing_the_shared_venv,
-tests/scripts/test_watchdog_crash_loop.py::test_submit_argv_is_the_born_at_l2_shape
+tests/scripts/test_watchdog_host.py::TestFilePage::test_a_page_runs_escalation_submit_with_every_field
 and scripts/tests/test_sitting_nightly_prepare.py::test_the_prepare_command_never_syncs_the_shared_root_venv.
 Any other Python-built ``uv run`` is checked by nothing, whatever it passes.
 Command examples in markdown are not swept, apart from the one unit copy-source

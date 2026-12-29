@@ -533,6 +533,26 @@ def test_a_deferral_whose_holder_is_dead_is_served_as_needing_a_human(bodies):
     assert held['detail']['needs_human_refs'] == [{'task_id': 311, 'reason': 'holder_dead'}]
 
 
+def test_a_hold_on_a_ruled_escalation_is_served_from_the_projects_own_queue(bodies):
+    ruled = _lanes_row(bodies['prd_lanes'], 'escalation_ruled')
+    assert ruled['lane'] == 'stuck'
+    assert ruled['state_line'] == '1 deferral needs a human: #392 (escalation ruled)'
+    assert ruled['detail']['needs_human_refs'] == [{'task_id': 392, 'reason': 'escalation_ruled'}]
+
+
+def test_a_hold_on_a_pending_escalation_is_served_parked(bodies):
+    parked = _lanes_row(bodies['prd_lanes'], 'parked_by_escalation')
+    assert parked['lane'] == 'parked'
+    assert parked['detail']['needs_human_refs'] == []
+
+
+def test_a_hold_on_an_escalation_the_full_queue_lacks_is_served_missing(bodies):
+    missing = _lanes_row(bodies['prd_lanes'], 'escalation_unfiled')
+    assert missing['detail']['needs_human_refs'] == [
+        {'task_id': 393, 'reason': 'escalation_missing'},
+    ]
+
+
 def test_the_served_lanes_partition_the_served_rows(bodies):
     value = _lanes_view(bodies['prd_lanes'])['value']
     listed = Counter(key for entry in value['lanes'] for key in entry['prd_keys'])

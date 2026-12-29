@@ -5,19 +5,27 @@ merge-lane-policy PRD (``plans/merge-lane-policy-prd.md`` D10) keys on:
 ``runner_reason`` says why a verify ran on the host it ran on,
 ``base_relation`` says what the verified merge was built on,
 ``chain_depth_reason`` says why the deep policy chose the verify's depth, and
-``anchor_reason`` says which base decision the dispatch ran under.
+``anchor_reason`` says which base decision the dispatch ran under, and
+``chain_truncated_reason`` / ``chain_truncated_at`` say where the verify's
+chain build stopped short, and why.
 """
 from __future__ import annotations
 
 import dataclasses
+import typing
 
 import pytest
 
 from orchestrator.merge_verify_facts import (
+    CHAIN_FAULT_REASONS,
+    CHAIN_TRUNCATION_REASONS,
     BaseRelation,
     ChainDepthBasis,
     ChainDepthReason,
     ChainMembers,
+    ChainTruncation,
+    ChainTruncationReason,
+    ChainTruncationViolation,
     MergeVerifyDispatchFacts,
     RemergeReason,
     RunnerReason,
@@ -83,6 +91,7 @@ class TestMergeVerifyDispatchFacts:
         assert fields == {
             'runner_reason': 'remote_busy', 'base_relation': 'stacked',
             'chain_depth_reason': None, 'anchor_reason': None,
+            'chain_truncated_reason': None, 'chain_truncated_at': None,
         }
         assert type(fields['runner_reason']) is str
         assert type(fields['base_relation']) is str
@@ -90,7 +99,7 @@ class TestMergeVerifyDispatchFacts:
     def test_event_fields_of_no_facts_are_present_and_null(self) -> None:
         assert MergeVerifyDispatchFacts().event_fields() == {
             'runner_reason': None, 'base_relation': None, 'chain_depth_reason': None,
-            'anchor_reason': None,
+            'anchor_reason': None, 'chain_truncated_reason': None, 'chain_truncated_at': None,
         }
 
     def test_as_retry_marks_the_held_host_and_keeps_the_base(self) -> None:
@@ -202,6 +211,71 @@ class TestAnchorReasonOnTheRow:
         assert facts.event_fields()['anchor_reason'] == 'no_permit'
 
 
+_CONFLICT_AT_B3 = ChainTruncation(reason='conflict', at_task_id='b3')
+
+
+class TestChainTruncationOnTheRow:
+    def test_event_fields_write_the_reason_and_the_first_request_left_out(self) -> None:
+        fields = MergeVerifyDispatchFacts().truncated_by(_CONFLICT_AT_B3).event_fields()
+        assert fields['chain_truncated_reason'] == 'conflict'
+        assert fields['chain_truncated_at'] == 'b3'
+        assert type(fields['chain_truncated_reason']) is str
+        assert type(fields['chain_truncated_at']) is str
+
+    def test_truncated_by_is_a_new_frozen_value(self) -> None:
+        original = MergeVerifyDispatchFacts(runner_reason=RunnerReason.REMOTE_BUSY)
+        truncated = original.truncated_by(_CONFLICT_AT_B3)
+        assert truncated is not original
+        assert original.truncation is None
+        assert truncated.truncation == _CONFLICT_AT_B3
+        assert truncated.runner_reason is RunnerReason.REMOTE_BUSY
+        pytest.raises(
+            dataclasses.FrozenInstanceError, setattr, truncated, 'truncation', None,
+        )
+
+    def test_truncation_survives_covering_reasons_and_retry(self) -> None:
+        facts = (
+            MergeVerifyDispatchFacts(runner_reason=RunnerReason.PREFER_REMOTE_FREE)
+            .truncated_by(_CONFLICT_AT_B3)
+            .covering(ChainMembers(('mr-a', 'mr-b'), ('b1', 'b2')))
+            .with_chain_depth_reason(_cost_rule_reason())
+            .with_anchor_reason(RemergeReason.LIVE_TIP)
+            .as_retry()
+        )
+        assert facts.truncation == _CONFLICT_AT_B3
+        fields = facts.event_fields()
+        assert (fields['chain_truncated_reason'], fields['chain_truncated_at']) == ('conflict', 'b3')
+
+
+class TestChainTruncationInvariants:
+    def test_of_nothing_is_no_truncation(self) -> None:
+        assert ChainTruncation.of(None, None) is None
+
+    def test_of_a_reason_and_a_task_is_that_truncation(self) -> None:
+        assert ChainTruncation.of('conflict', 'b3') == _CONFLICT_AT_B3
+
+    @pytest.mark.parametrize(
+        ('reason', 'at'), [('conflict', None), (None, 'b3')], ids=['no_task', 'no_reason'],
+    )
+    def test_a_half_recorded_truncation_is_refused(
+        self, reason: ChainTruncationReason | None, at: str | None,
+    ) -> None:
+        with pytest.raises(ChainTruncationViolation) as raised:
+            ChainTruncation.of(reason, at)
+        assert isinstance(raised.value, ValueError)
+        message = str(raised.value)
+        assert 'truncated_together' in message
+        assert f'reason={reason!r}' in message and f'at_task_id={at!r}' in message
+
+    def test_an_unknown_reason_is_refused_by_name(self) -> None:
+        with pytest.raises(ChainTruncationViolation, match='gremlins'):
+            dataclasses.replace(_CONFLICT_AT_B3, reason='gremlins')
+
+    def test_an_empty_task_id_is_refused(self) -> None:
+        with pytest.raises(ChainTruncationViolation, match='at_task_id'):
+            ChainTruncation(reason='conflict', at_task_id='')
+
+
 class TestClosedVocabulary:
     def test_runner_reason_values(self) -> None:
         assert {r.value for r in RunnerReason} == {
@@ -217,3 +291,14 @@ class TestClosedVocabulary:
 
     def test_chain_depth_basis_values(self) -> None:
         assert {b.value for b in ChainDepthBasis} == {'cost_rule'}
+
+    def test_chain_truncation_reason_values(self) -> None:
+        reasons = set(typing.get_args(ChainTruncationReason))
+        assert reasons == {
+            'conflict', 'train_request', 'stacked_on_unlanded_base', 'already_merged',
+            'merge_error', 'lane_base_mismatch',
+        }
+        assert reasons == CHAIN_TRUNCATION_REASONS
+
+    def test_only_merge_error_and_lane_base_mismatch_are_faults(self) -> None:
+        assert {'merge_error', 'lane_base_mismatch'} == CHAIN_FAULT_REASONS

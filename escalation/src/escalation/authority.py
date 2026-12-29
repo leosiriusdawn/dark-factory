@@ -655,9 +655,10 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
     # The three task-2630 carve-out classes; L2_AUTO_CLOSE_ALLOWLIST below
     # orders them for the auto-watcher.
     #
-    # superseded_main_sweep mirrors harness._close_superseded_main_sweep_escalations:
-    # it requires BOTH a newer sweep-escalation id (``esc-...``) AND proof the
-    # failing tip is an ancestor of a now-green main.
+    # superseded_main_sweep serves only orchestrator-main-sweep records
+    # already superseded by a newer sweep escalation: it requires BOTH that
+    # newer sweep-escalation id (``esc-...``) AND proof the failing tip is an
+    # ancestor of a now-green main.
     PolicyRow(
         'superseded_main_sweep', PolicyMatch(agent_role=_role('orchestrator-main-sweep')),
         _actions(_A.CLOSE_ONLY),

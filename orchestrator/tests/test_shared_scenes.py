@@ -12,9 +12,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 import pytest
+from _git import run as _run
 from _shared_scenes import Shared, SharedScenes, SpawnCharge, frozen_record
-
-from orchestrator.git_ops import _run
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 

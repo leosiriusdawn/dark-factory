@@ -40,6 +40,11 @@ from orchestrator.agents.related_tasks import (
     dependency_refs,
     render_dependency_line,
 )
+from orchestrator.agents.revalidation_briefing import (
+    branch_touched_action,
+    branch_touched_section,
+    revalidation_reason,
+)
 from orchestrator.agents.review_briefing import (
     ReviewSubject,
     amendment_scope_section,
@@ -61,6 +66,7 @@ from orchestrator.artifacts import (
     format_issue_section,
 )
 from orchestrator.base_staleness import BaseStaleness
+from orchestrator.branch_growth import BranchTouched, GrowthFiring
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_rulings import (
     Ruling,
@@ -371,7 +377,8 @@ unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
 live model's ``model_fields``, so a field added to ``CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
-``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
+``premise`` and ``role`` are the cross-kind fields, rendered by
+:func:`_delivered_check_premise` and :func:`_delivered_check_role`.
 """
 
 _DELIVERED_CHECK_LIST_FIELDS = {'paths': 'whole tree', 'args': 'none'}
@@ -462,7 +469,9 @@ Deliver the BEHAVIOUR each capability names. Satisfying a pattern with a comment
 docstring, or a variable named after the thing is a defect, not a pass. If a
 descriptor cannot be satisfied by the work this task should do, escalate it
 (`escalate_blocker(category='design_concern')`) rather than writing the string to
-make the check match. The descriptor contract lives in `docs/task-authoring.md` §3.3
+make the check match. A check whose role is `substrate` asserts a precondition this
+task relies on, not a deliverable: it is green before the task starts and must stay
+green. The descriptor contract lives in `docs/task-authoring.md` §3.3
 — read it there rather than inferring it from these bullets.
 """
 
@@ -489,9 +498,11 @@ def _delivered_check_bullet(check: dict) -> str:
             for name in group
             if name in check
         ]
-    premise = _delivered_check_premise(check)
-    if premise is not None:
-        fields.append(premise)
+    fields += [
+        segment
+        for segment in (_delivered_check_premise(check), _delivered_check_role(check))
+        if segment is not None
+    ]
     return f'- name: `{check.get("name")}` — ' + ', '.join(fields)
 
 
@@ -503,6 +514,13 @@ def _delivered_check_premise(check: dict) -> str | None:
     if isinstance(premise, dict) and 'stated' in premise and 'as_of' in premise:
         return f'premise: `{premise["stated"]}` (as of {premise["as_of"]})'
     return f'premise: `{premise}`'
+
+
+def _delivered_check_role(check: dict) -> str | None:
+    """Render a check's ``role`` when it declares one; an absent role is a producer."""
+    if 'role' not in check:
+        return None
+    return f'role: `{check["role"]}`'
 
 
 def _delivered_check_field(check: dict, name: str) -> str:
@@ -808,13 +826,19 @@ Build the plan using the plan-tools MCP tools, as your role instructions direct,
         integrity_refusal: DoneStepIntegrityVerdict | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        growth: GrowthFiring | None = None,
+        branch_touched: BranchTouched | None = None,
     ) -> str:
-        """Build prompt for the architect to revalidate a plan after blast-radius requeue.
+        """Build prompt for the architect to revalidate a plan after a blast-radius requeue or branch growth.
 
-        The task was planned in a prior session but requeued because module
-        locks were contended.  Main has since advanced (the contending task
-        merged).  The architect reviews the existing plan against the changes
-        and either confirms, updates, or recreates it.
+        Requeue (*growth* None): the task was planned in a prior session but
+        requeued because module locks were contended, and main has since
+        advanced. Growth: the task's own work has grown past the threshold
+        since an architect last reviewed the plan (task 5732). Either way the
+        architect reviews the existing plan against the changes and either
+        confirms, updates, or recreates it. The trigger framing, the
+        *branch_touched* section and its Action item are
+        ``orchestrator/agents/revalidation_briefing.py``'s.
 
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the PLAN audience;
         *retired_reviews* are the lock-scoped view, ``orchestrator/workflow.py::TaskWorkflow._retired_reviews_since``.
@@ -861,9 +885,7 @@ Build the plan using the plan-tools MCP tools, as your role instructions direct,
 {prior_proposal_section}
 # Plan Revalidation
 
-You created a plan for this task in a prior session, but the task was requeued
-because another task held locks on modules you need. That task has since merged
-to main, so the files it touched may have changed.
+{revalidation_reason(growth)}
 
 Your job: review your previous plan against the current state of the codebase
 and either confirm it, update it, or recreate it from scratch.
@@ -878,7 +900,7 @@ and either confirm it, update it, or recreate it from scratch.
 
 {files_section}
 
-{refusal_section}{_retired_review_section(retired_reviews)}{rulings_section}## Action
+{branch_touched_section(branch_touched)}{refusal_section}{_retired_review_section(retired_reviews)}{rulings_section}## Action
 
 1. Read the overlapping files (if any) to understand what changed.
 2. Decide whether your plan is still valid.
@@ -888,7 +910,7 @@ and either confirm it, update it, or recreate it from scratch.
       `remove_plan_step(step_id)`, `replace_plan_step(step_id, step_type, description)`,
       and/or `add_plan_step(...)` to adjust the plan in place.
    c. **Plan is invalid**: call `create_plan(...)` to start fresh, then add steps as usual.
-4. Ensure the `files` list is exhaustive — it drives concurrency locks.
+4. Ensure the `files` list is exhaustive — it drives concurrency locks.{branch_touched_action(branch_touched)}
 5. Keep every step with status "done" with its commit. If the revised plan
    genuinely drops one (e.g. `create_plan` replaced the steps), record it with
    `record_descoped_step(step_id, commit, disposition, authority, note)`:

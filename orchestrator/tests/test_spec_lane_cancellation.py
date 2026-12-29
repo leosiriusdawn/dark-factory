@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _git import run as _run
 from _interrupt_points import expire_deadline_once, wait_until_exists
 from _seed_script_stubs import (
     BLOCKING_TARGET_MODE_SEED_SCRIPT,
@@ -30,7 +31,8 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 
-from orchestrator.git_ops import GitOps, WorktreeMissing, _run
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import WorktreeMissing
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
 pytestmark = pytest.mark.medium

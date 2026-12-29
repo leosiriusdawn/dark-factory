@@ -4,7 +4,8 @@ One table in the project's ``runs.db``, ``red_node_attribution``, holds one row
 per ``flake_occurrence`` row it attributes, keyed on that row's id. It appears on
 first write via ``CREATE TABLE IF NOT EXISTS``, as the flake ledger's tables do,
 and only this module writes or reads it. Recording upserts, so a main-health
-verdict that lands after the first attribution re-attributes in place.
+verdict that lands after the first attribution re-attributes in place. Opening a
+table that predates a column adds it (``_ADDED_COLUMNS``), keeping every row.
 
 No public entry point raises: like ``flake_ledger.py`` (its B12 contract), each
 logs with ``exc_info`` and returns ``None`` or ``[]``.
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -38,7 +39,9 @@ CREATE TABLE IF NOT EXISTS red_node_attribution (
     skipped_at_prev_role      INTEGER,              -- NULL when unknown
     skip_reason_at_prev_role  TEXT,                 -- a SelectionReason
     diff_caused               TEXT,                 -- a DiffCause; NULL for unconfirmable
-    attributed_at             TEXT NOT NULL
+    attributed_at             TEXT NOT NULL,
+    would_skip_at_prev_role   INTEGER,              -- NULL when unknown or the selector was off
+    would_reason_at_prev_role TEXT                  -- a SelectionReason
 );
 CREATE INDEX IF NOT EXISTS idx_red_node_attribution_observed ON red_node_attribution(observed_at);
 """
@@ -46,6 +49,13 @@ CREATE INDEX IF NOT EXISTS idx_red_node_attribution_observed ON red_node_attribu
 _COLUMNS = (
     'occurrence_id', 'task_id', 'merge_sha', 'observed_at', 'test_file', 'prev_role_plan_id',
     'skipped_at_prev_role', 'skip_reason_at_prev_role', 'diff_caused',
+    'would_skip_at_prev_role', 'would_reason_at_prev_role',
+)
+
+#: Columns added after the table first shipped, with their declarations, oldest first.
+_ADDED_COLUMNS = (
+    ('would_skip_at_prev_role', 'INTEGER'),
+    ('would_reason_at_prev_role', 'TEXT'),
 )
 
 
@@ -87,7 +97,8 @@ class PrevRoleSelection:
 @dataclass(frozen=True)
 class RedNodeAttribution:
     """One red node; ``skipped_at_prev_role`` is None when there was no prior task
-    verify or the red's test file is unresolved."""
+    verify or the red's test file is unresolved, and the ``would_*`` pair, what that
+    verify's selector would have done, is None then and when its selector was off."""
 
     occurrence_id: int
     task_id: str | None
@@ -98,6 +109,8 @@ class RedNodeAttribution:
     skipped_at_prev_role: bool | None
     skip_reason_at_prev_role: SelectionReason | None
     diff_caused: DiffCause | None
+    would_skip_at_prev_role: bool | None = None
+    would_reason_at_prev_role: SelectionReason | None = None
 
 
 def attribute_red_node(
@@ -123,7 +136,17 @@ def attribute_red_node(
         skipped_at_prev_role=None if selection is None else not selection.selected,
         skip_reason_at_prev_role=None if selection is None else selection.reason,
         diff_caused=diff_cause(occurrence.verdict, main_side=main_side, runner_fault=runner_fault),
+        would_skip_at_prev_role=None if selection is None else selection.would_skip,
+        would_reason_at_prev_role=None if selection is None else selection.would_reason,
     )
+
+
+def resolve_test_file(test_id: str, prefixes: Sequence[str], exists: Callable[[str], bool]) -> str | None:
+    """The one existing repo file *test_id* names, as given or under a verify module prefix; None unless exactly one."""
+    file = test_id.partition('::')[0]
+    candidates = dict.fromkeys((file, *(f'{prefix}/{file}' for prefix in prefixes if prefix)))
+    found = [candidate for candidate in candidates if exists(candidate)]
+    return found[0] if len(found) == 1 else None
 
 
 def _repo_node_id(test_id: str, test_file: str) -> str:
@@ -179,11 +202,13 @@ def _row_values(row: RedNodeAttribution) -> tuple[object, ...]:
         None if row.skipped_at_prev_role is None else int(row.skipped_at_prev_role),
         None if row.skip_reason_at_prev_role is None else str(row.skip_reason_at_prev_role),
         None if row.diff_caused is None else str(row.diff_caused),
+        None if row.would_skip_at_prev_role is None else int(row.would_skip_at_prev_role),
+        None if row.would_reason_at_prev_role is None else str(row.would_reason_at_prev_role),
     )
 
 
 def _from_row(row: tuple) -> RedNodeAttribution:
-    occurrence_id, task_id, merge_sha, observed_at, test_file, plan_id, skipped, reason, cause = row
+    occurrence_id, task_id, merge_sha, observed_at, test_file, plan_id, skipped, reason, cause, would_skip, would_reason = row
     return RedNodeAttribution(
         occurrence_id=occurrence_id,
         task_id=task_id,
@@ -194,6 +219,8 @@ def _from_row(row: tuple) -> RedNodeAttribution:
         skipped_at_prev_role=None if skipped is None else bool(skipped),
         skip_reason_at_prev_role=None if reason is None else SelectionReason(reason),
         diff_caused=None if cause is None else DiffCause(cause),
+        would_skip_at_prev_role=None if would_skip is None else bool(would_skip),
+        would_reason_at_prev_role=None if would_reason is None else SelectionReason(would_reason),
     )
 
 
@@ -208,7 +235,24 @@ def _open(db_path: Path) -> sqlite3.Connection:
     try:
         apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
         conn.executescript(_SCHEMA)
+        _add_missing_columns(conn)
     except BaseException:
         conn.close()
         raise
     return conn
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    """Add each of ``_ADDED_COLUMNS`` the table lacks; a concurrent opener that added it first is no error."""
+    for name, declaration in _ADDED_COLUMNS:
+        if name in _table_columns(conn):
+            continue
+        try:
+            conn.execute(f'ALTER TABLE red_node_attribution ADD COLUMN {name} {declaration}')
+        except sqlite3.OperationalError:
+            if name not in _table_columns(conn):
+                raise
+
+
+def _table_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute('PRAGMA table_info(red_node_attribution)')}

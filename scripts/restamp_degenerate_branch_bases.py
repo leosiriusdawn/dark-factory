@@ -57,7 +57,8 @@ import _checkout as _checkout
 from _task_db_scan import UNREADABLE_STORE_ERRORS, decode_metadata, tasks_db_path
 from migrate_metadata_modules_to_files import DEFAULT_SERVER, call_tool_with_retry
 from orchestrator.config import load_config
-from orchestrator.git_ops import CitationPatternInvalid, GitOps, GitQueryFailed
+from orchestrator.git_ops import CitationPatternInvalid, GitOps
+from orchestrator.git_run import GitQueryError
 from shared.mcp_envelope import write_failure_reason
 from shared.mcp_session import McpToolCaller, McpToolSession
 from shared.tasks_db_readonly import connect_ro
@@ -122,7 +123,7 @@ async def judge_branch(
             str(task_id), pattern_template=git_ops.config.commit_citation_pattern,
         ):
             return verdict(Exclusion.CITATION)
-    except (GitQueryFailed, CitationPatternInvalid):
+    except (GitQueryError, CitationPatternInvalid):
         return verdict(Exclusion.GIT_ERROR)
     return verdict(None)
 
