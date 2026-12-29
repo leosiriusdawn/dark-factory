@@ -1841,9 +1841,8 @@ through the **B3 low-risk gate** instead of spawning an interactive
   sub-agent hands its `request_id` back to the watcher, which resumes
   polling it to terminal in a fresh background sub-agent. Only an entry
   still queued at the ceiling is cancelled. A submission superseded by a
-  successor (a generation advance or a coalesce train) that has not
-  resolved by the ceiling is handed back and resumed the same way, never
-  cancelled.
+  coalesce train that has not resolved by the ceiling is handed back and
+  resumed the same way, never cancelled.
 - Anything else (drift, an aborted low-risk attempt, a capped budget) is
   left pending, written to the project's `afk-digest.md`, and recorded as
   a decision for the next human return-triage pass. A handed-off merge
@@ -2979,13 +2978,10 @@ and lifts the same way. The lane's budgets sit in
 `data/orchestrator/guards/merge_lane/lane_state.json`: the per-task verify
 timeout and full-disk counters, the per-request landing
 retries (lost CASes and gate re-verifies, docs-lane landings included), and
-the per-branch conflict bounces and chain generations. They keep today's
+the per-branch conflict bounces. They keep today's
 clear points (a requeue still starts a request's landing retries afresh) and
-drop after 7 days untouched, so a restart never refunds a spent budget. The
-recent-verify window comes back with its probe round, minus any outcome older
-than 8 hours, so a restarted lane does not act on stale flakiness.
-`get_merge_queue` shows a waiting entry's `bounces` and the window as
-`speculation.recent_verify`.
+drop after 7 days untouched, so a restart never refunds a spent budget.
+`get_merge_queue` shows a waiting entry's `bounces`.
 
 Nothing but a clear point or the 7-day bound resets a budget now. A task abandoned at
 dequeue after `MAX_POST_MERGE_VERIFY_TIMEOUTS` stays abandoned at every later
@@ -2993,8 +2989,8 @@ submission until its `verify_timeout` row is 7 days untouched, and the abandon
 itself does not touch the row. Once its hang is fixed, give it a fresh budget
 by hand: stop the orchestrator, delete from `lane_state.json` the entry whose
 `value` reads `"kind": "verify_timeout", "subject": "<task id>"` (the entry's
-key is opaque; deleting the whole file refunds every budget and empties the
-recent-verify window), then start it. The other budgets reset the same way.
+key is opaque; deleting the whole file refunds every budget), then start it.
+The other budgets reset the same way.
 Edit the file only while the orchestrator is stopped: a running process merges
 its own cached rows back over the file at its next write.
 
@@ -3795,8 +3791,8 @@ rebased onto overlapping changes
 (`orchestrator/src/orchestrator/merge_lane/gates.py::_disjoint_skip_blockers`).
 
 **Not covered.** A branch that is not a task, a task that was mid-work at a
-stop, reservations, architect-desync submissions (their workflow holds the
-files) and auto-chain successors (kill-switch off).
+stop, reservations, and architect-desync submissions (their workflow holds
+the files).
 
 ### A merge phase stranded before enqueue (`merge_phase_stranded`, task 4589)
 
