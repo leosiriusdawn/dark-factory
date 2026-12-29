@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from shared.followup_hold_records import PromotionCause
 from shared.followup_items import FollowupItem
 from shared.rider_ledger import (
+    CALLER_RELEASE_REASONS,
     RIDER_LEDGER_METADATA_KEY,
     RIDER_OF_METADATA_KEY,
     CarriedHost,
@@ -22,9 +23,13 @@ from shared.rider_ledger import (
     RiderLedger,
     RiderMode,
     RiderOutcome,
+    RiderRelease,
+    RiderReleaseReason,
     RiderSkip,
+    RiderStamp,
     RiderVerdictKind,
     changed_rider_keys,
+    promotion_is_deferrable,
     read_rider_ledger,
 )
 from shared.task_metadata import parse_metadata, registered_slices
@@ -49,6 +54,9 @@ def _full_ledger() -> RiderLedger:
         merged_keys=('k0',),
         deliverable_at=_AT,
         deferred_promotion=DeferredPromotion(by=PromotionCause.DEPENDENT, ref='4242', at=_AT, guard='rider'),
+        waited_on_host=True,
+        releases=1,
+        last_release_reason='host_stalled',
     )
 
 
@@ -69,7 +77,10 @@ def test_every_ledger_field_has_a_default() -> None:
     assert ledger.deliverable_at is None
     assert ledger.deferred_promotion is None
     assert ledger.merged_keys == ()
-    assert len(RiderLedger.model_fields) == 9
+    assert ledger.waited_on_host is False
+    assert ledger.releases == 0
+    assert ledger.last_release_reason is None
+    assert len(RiderLedger.model_fields) == 12
 
 
 def test_the_ledger_is_frozen() -> None:
@@ -84,7 +95,7 @@ def test_the_ledger_refuses_an_unknown_key() -> None:
         RiderLedger.model_validate({'offers': 1, 'surplus': True})
 
 
-@pytest.mark.parametrize('field', ['offers', 'declines'])
+@pytest.mark.parametrize('field', ['offers', 'declines', 'releases'])
 def test_the_ledger_counters_refuse_negatives(field: str) -> None:
     with pytest.raises(ValidationError):
         RiderLedger.model_validate({field: -1})
@@ -96,8 +107,8 @@ def _assert_only_changed(before: RiderLedger, after: RiderLedger, **changed: obj
     assert after.model_dump() == {**before.model_dump(), **changed}
 
 
-def test_merged_keys_are_written_only_when_there_are_some() -> None:
-    """An orchestrator still on the release before this field refuses it as an unknown key."""
+def test_a_ledger_no_host_ever_carried_dumps_only_the_first_release_keys() -> None:
+    """An orchestrator still on the release before a field refuses it as an unknown key."""
     ledger = RiderLedger(offers=1, last_host=11, last_offered_at=_AT)
 
     assert ledger.model_dump(mode='json', exclude_none=True) == {
@@ -127,8 +138,61 @@ def test_carried_returns_a_new_ledger_stamped_with_the_carry() -> None:
     original = _full_ledger()
 
     _assert_only_changed(
-        original, original.carried(at=_LATER, merged_keys=('k1', 'k2')), carried_at=_LATER, merged_keys=('k1', 'k2'),
+        original, original.carried(at=_LATER, merged_keys=('k1', 'k2'), waited_on_host=False),
+        carried_at=_LATER, merged_keys=('k1', 'k2'), waited_on_host=False,
     )
+    assert RiderLedger().carried(at=_AT, merged_keys=(), waited_on_host=True).waited_on_host is True
+
+
+def test_the_carry_stamps_are_dumped_only_once_set() -> None:
+    dumped = RiderLedger(offers=1).carried(at=_AT, merged_keys=(), waited_on_host=False).model_dump(mode='json')
+
+    assert {'merged_keys', 'waited_on_host', 'releases', 'last_release_reason'}.isdisjoint(dumped)
+
+
+def test_the_first_deliverability_stamp_stands_until_it_is_withdrawn() -> None:
+    original = _full_ledger()
+
+    assert original.deliverable(_LATER) == original
+    _assert_only_changed(original, original.undeliverable(), deliverable_at=None)
+    _assert_only_changed(original, original.undeliverable().deliverable(_LATER), deliverable_at=_LATER)
+
+
+def test_the_first_deferred_cause_is_kept() -> None:
+    first = DeferredPromotion(by=PromotionCause.CITATION, ref='F-1', at=_AT, guard='rider')
+    second = DeferredPromotion(by=PromotionCause.PACK, ref=None, at=_LATER, guard='rider')
+
+    deferring = RiderLedger(offers=1).deferring(first)
+
+    assert deferring.deferred_promotion == first
+    assert deferring.deferring(second) == deferring
+
+
+_CARRY_ENDED = {
+    'carried_at': None, 'merged_keys': (), 'waited_on_host': False, 'deliverable_at': None, 'deferred_promotion': None,
+}
+
+
+def _without_empty(dumped: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in dumped.items() if value}
+
+
+def test_closing_clears_the_carry_and_keeps_the_history() -> None:
+    before = _full_ledger()
+
+    closed = before.closed()
+
+    assert before == _full_ledger()
+    assert _without_empty(closed.model_dump()) == _without_empty({**before.model_dump(), **_CARRY_ENDED})
+
+
+def test_a_release_also_counts_and_names_its_reason() -> None:
+    before = _full_ledger()
+
+    released = before.released(RiderReleaseReason.STEPS_UNDONE)
+
+    assert released == before.closed().model_copy(update={'releases': 2, 'last_release_reason': 'steps_undone'})
+    assert RiderLedger.model_validate(released.model_dump(mode='json')) == released
 
 
 def test_read_rider_ledger_answers_an_empty_ledger_when_the_key_is_absent() -> None:
@@ -161,6 +225,11 @@ def test_a_deferred_promotion_accepts_every_deferrable_cause(cause: PromotionCau
 def test_a_deferred_promotion_refuses_human_and_rider(cause: PromotionCause) -> None:
     with pytest.raises(ValidationError, match='decision 11'):
         DeferredPromotion(by=cause, ref=None, at=_AT, guard='rider')
+
+
+@pytest.mark.parametrize('cause', list(PromotionCause))
+def test_a_promotion_is_deferrable_unless_a_human_or_a_close_makes_it(cause: PromotionCause) -> None:
+    assert promotion_is_deferrable(cause) is (cause not in {PromotionCause.HUMAN, PromotionCause.RIDER})
 
 
 def test_a_deferred_promotion_names_only_the_rider_guard() -> None:
@@ -327,6 +396,42 @@ def test_the_apply_result_round_trips_its_wire_dict() -> None:
 
     assert result.model_dump(mode='json') == wire
     assert RiderApplyResult.model_validate(wire) == result
+
+
+def test_the_release_reasons() -> None:
+    assert {reason.value for reason in RiderReleaseReason} == {
+        'steps_undone', 'step_removed', 'file_dropped', 'records_lost', 'not_deliverable',
+        'host_not_merged', 'host_cancelled', 'host_stalled', 'close_failed', 'human',
+    }
+    assert {reason.value for reason in CALLER_RELEASE_REASONS} == {
+        'human', 'steps_undone', 'step_removed', 'file_dropped', 'records_lost',
+    }
+
+
+@pytest.mark.parametrize('host', [None, _carried_host()], ids=['no-host', 'host'])
+def test_a_release_round_trips(host: CarriedHost | None) -> None:
+    release = RiderRelease(host_id=500, rider_id=7, released=True, host=host)
+
+    assert RiderRelease.model_validate_json(release.model_dump_json()) == release
+
+
+def test_a_stamp_round_trips() -> None:
+    stamp = RiderStamp(host_id=500, rider_id=7, stamped=False)
+
+    assert stamp.model_dump(mode='json') == {'host_id': 500, 'rider_id': 7, 'stamped': False}
+    assert RiderStamp.model_validate_json(stamp.model_dump_json()) == stamp
+
+
+@pytest.mark.parametrize(
+    ('model', 'wire'),
+    [(RiderRelease, {'host_id': 500, 'rider_id': 7, 'released': True, 'host': None}),
+     (RiderStamp, {'host_id': 500, 'rider_id': 7, 'stamped': True})],
+    ids=['release', 'stamp'],
+)
+def test_a_reply_record_refuses_an_unknown_key(model: type[RiderRelease] | type[RiderStamp], wire: dict[str, object]) -> None:
+    assert model.model_validate(wire).rider_id == 7
+    with pytest.raises(ValidationError):
+        model.model_validate({**wire, 'surplus': True})
 
 
 def test_rider_ledger_is_a_dict_slice_of_its_model() -> None:
