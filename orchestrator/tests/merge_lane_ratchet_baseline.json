@@ -134,7 +134,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1585, "function_local_imports": 4, "lines": 17875, "prose_lines": 9888, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1582, "function_local_imports": 4, "lines": 17881, "prose_lines": 9885, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 870, "prose_lines": 361, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 251, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/batch_rule.py": {"cognitive": 36, "function_local_imports": 0, "lines": 416, "prose_lines": 52, "reexport_names": 0},
@@ -258,6 +258,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_clean_lane_retaining_artifacts": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_cleanup_leftover_branch": 9,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_clear_foreign_meta_root": 0,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::_collapse_lost_no_work": 1,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_commit_paths": 2,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_commits_its_train_did_not_stack": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_compare_touched_paths_to_main": 49,
@@ -468,7 +469,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::reap_interactive_worktrees": 46,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::reap_merge_verify_survivors": 8,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::rebase_onto_main": 5,
-    "orchestrator/src/orchestrator/git_ops.py::GitOps::rebase_preserving_task_commits": 24,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::rebase_preserving_task_commits": 20,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::rebind_branch_to_head": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::reclaim_leaked": 5,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::reclaim_worktree_build_artifacts": 9,
