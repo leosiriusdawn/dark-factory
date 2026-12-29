@@ -375,6 +375,7 @@ from orchestrator.reserve_work_class import (
 from orchestrator.resume_record import ResumeRecord
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.review_phase1 import run_phase1
 from orchestrator.review_trigger import ReviewTrigger
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.run_reports import HarnessReport, TaskReport
@@ -2256,7 +2257,11 @@ class Harness:
 
         # Review checkpoints
         self.review_checkpoint: ReviewCheckpoint | None = (
-            ReviewCheckpoint(config, self.mcp, self.usage_gate, agent_cgroups=self.agent_cgroups)
+            ReviewCheckpoint(
+                config, self.mcp, self.usage_gate,
+                phase1=functools.partial(run_phase1, config, self.git_ops),
+                agent_cgroups=self.agent_cgroups,
+            )
             if config.review.enabled else None
         )
         # Starts the review checkpoint a merge landing makes due, one at a time.

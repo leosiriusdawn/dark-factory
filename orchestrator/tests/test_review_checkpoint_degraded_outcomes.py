@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _review_landings import record_landing
+from _review_phase1 import phase1_runner
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
@@ -29,7 +30,6 @@ from orchestrator.review_checkpoint import (
     ReviewCheckpoint,
     ReviewOutcome,
 )
-from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
 
@@ -76,7 +76,7 @@ def _make_checkpoint(
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
-    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     cp.event_store = EventStore(tmp_path / 'runs.db', 'run-A')
     return cp
 
@@ -93,12 +93,6 @@ def reviewer(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         structured_output={'findings': [], 'summary': 'ok'},
     ))
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return reviewer
 
 

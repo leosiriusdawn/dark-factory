@@ -43,7 +43,6 @@ from orchestrator.review_checkpoint import ReviewOutcome
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.steward import TaskSteward
 from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
-from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
 pytestmark = pytest.mark.medium
@@ -304,12 +303,6 @@ class TestEssentialWorkIsServedByTheReserve:
     async def test_the_review_checkpoint_completes_on_the_reserve(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(
-            'orchestrator.review_checkpoint.run_full_verification',
-            AsyncMock(return_value=VerifyResult(
-                passed=True, summary='OK', test_output='', lint_output='', type_output='',
-            )),
-        )
         monkeypatch.setattr(
             'orchestrator.review_checkpoint.ReviewCheckpoint._save_report', lambda *a, **kw: None,
         )

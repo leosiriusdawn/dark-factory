@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from _review_phase1 import phase1_result
+
 from orchestrator.review_checkpoint import ReviewOutcome, ReviewReport
-from orchestrator.verify import VerifyResult
 
 
 def review_report(
@@ -17,9 +18,7 @@ def review_report(
     return ReviewReport(
         review_id=review_id,
         mode='focused',
-        phase1=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        ),
+        phase1=phase1_result(),
         outcome=outcome,
         briefing_missing=False,
         findings_count=findings_count,

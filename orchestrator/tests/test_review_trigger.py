@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
@@ -24,6 +24,7 @@ from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_con
 from _orch_helpers import wait_responsive
 from _review_checkpoint_root import review_scratch_root
 from _review_landings import record_landing
+from _review_phase1 import phase1_runner
 from shared.cli_result import AgentResult
 
 from orchestrator.config import GitConfig, OrchestratorConfig, ReviewConfig
@@ -34,7 +35,6 @@ from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.review_trigger import ReviewTrigger
-from orchestrator.verify import VerifyResult
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
@@ -87,12 +87,6 @@ class _Reports:
 def reviewer(monkeypatch: pytest.MonkeyPatch) -> _Reviewer:
     reviewer = _Reviewer()
     monkeypatch.setattr('orchestrator.review_checkpoint.invoke_with_cap_retry', reviewer)
-    monkeypatch.setattr(
-        'orchestrator.review_checkpoint.run_full_verification',
-        AsyncMock(return_value=VerifyResult(
-            passed=True, summary='OK', test_output='', lint_output='', type_output='',
-        )),
-    )
     return reviewer
 
 
@@ -110,7 +104,7 @@ def root() -> Iterator[Path]:
 def _checkpoint(config: OrchestratorConfig, store: EventStore) -> ReviewCheckpoint:
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
-    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None)
+    checkpoint = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
     checkpoint.event_store = store
     return checkpoint
 
