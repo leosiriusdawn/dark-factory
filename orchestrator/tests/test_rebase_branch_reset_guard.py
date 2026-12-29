@@ -47,7 +47,7 @@ from _stacked_repo import (
 )
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.branch_stack import BaseEdge, EdgeKind
+from orchestrator.branch_stack import BaseEdge, EdgeKind, holds_no_unlanded_work
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo
 from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
@@ -522,6 +522,28 @@ class TestWipeOfMergeCommits:
         assert await rev_parse(wt, 'HEAD') == merge
         assert (wt / own_file).read_text() == own_content
 
+    @pytest.mark.parametrize('edited', ['S', 'T'], ids=['older', 'newer'])
+    async def test_one_edited_merge_beside_an_unchanged_one_is_restored(
+        self, git_ops: GitOps, edited: str,
+    ):
+        for name in ('S', 'T'):
+            await _queue_task(git_ops, name)
+        wt = await add_worktree(git_ops, 'N', 'main')
+        older = await _merge_writing(
+            wt, 'task/S', writes={'own.txt': 'own\n'} if edited == 'S' else {},
+        )
+        newer = await _merge_writing(
+            wt, 'task/T', writes={'own.txt': 'own\n'} if edited == 'T' else {},
+        )
+        await _land_by_merge(git_ops, 'S', 'T')
+        assert (await git(wt, 'rev-list', 'main..HEAD')).split() == [newer, older]
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert await rev_parse(wt, 'HEAD') == newer
+        assert (wt / 'own.txt').read_text() == 'own\n'
+
     async def test_an_early_start_base_whose_task_landed_rebased_is_exempt(
         self, git_ops: GitOps,
     ):
@@ -560,6 +582,32 @@ class TestWipeOfMergeCommits:
             await git_ops.rebase_preserving_task_commits(wt)
 
         assert await rev_parse(wt, 'HEAD') == base
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('landed_first', ['older', 'newer'])
+async def test_a_range_holds_unlanded_work_until_every_ordinary_commit_lands(
+    git_ops: GitOps, landed_first: str,
+):
+    """Asked of the predicate itself: a real rebase keeps the commit that has
+    not landed, so it never reaches the guard's wipe check."""
+    wt = await add_worktree(git_ops, 'N', 'main')
+    own = {
+        name: await commit_files(wt, {f'{name}.txt': f'{name}\n'}, f'N: {name} commit')
+        for name in ('older', 'newer')
+    }
+    await commit_files(git_ops.project_root, {'moved.txt': 'moved\n'}, 'main moves')
+
+    async def holds_none() -> bool:
+        return await holds_no_unlanded_work(
+            _run, git_ops.project_root, upstream='main', head='task/N',
+        )
+
+    await git(git_ops.project_root, 'cherry-pick', own.pop(landed_first))
+    assert await holds_none() is False
+
+    await git(git_ops.project_root, 'cherry-pick', *own.values())
+    assert await holds_none() is True
 
 
 # ---------------------------------------------------------------------------
