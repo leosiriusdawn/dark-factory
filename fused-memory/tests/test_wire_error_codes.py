@@ -36,6 +36,7 @@ from fused_memory.backends.defect_records import (
     DefectWriteRefused,
     StoredDefectRecordsMalformed,
 )
+from fused_memory.backends.row_patch import RowPatchError
 from fused_memory.backends.task_backend_errors import (
     AppendUnsupportedFieldError,
     CancelReasonWriteAuthorityError,
@@ -93,6 +94,8 @@ WIRE_CODES: dict[type[BaseException], str] = {
     NoFieldsToUpdateError: 'NoFieldsToUpdateError',
     IllegalTransitionError: 'IllegalTransitionError',
     StatusCensusUnavailable: 'StatusCensusUnavailable',
+    # backends/row_patch.py
+    RowPatchError: 'RowPatchError',
     # backends/defect_records.py
     DefectWriteRefused: 'DefectWriteRefused',
     DefectEventInvalid: 'DefectEventInvalid',
