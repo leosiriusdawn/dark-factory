@@ -84,9 +84,9 @@ NON_TERMINAL_OUTCOMES: frozenset[OutcomeKind] = frozenset({
 """The non-terminal subset of :class:`OutcomeKind` — attempt/merge still live.
 
 ``cas_retry``/``gate_retry``: the attempt continues (a retry is queued).
-``post_merge_generation_chained``: the gen-(n+1) request is enqueued by
-``orchestrator/src/orchestrator/merge_lane/worker.py::_maybe_auto_chain_generation``
-BEFORE this emit, so the merge is still live.
+``post_merge_generation_chained``: no code emits it; task 15568 decides when the
+member goes.  A row that carries it was written with a successor request already
+enqueued, so its merge was still live.
 ``plan_files_narrowed``: a mid-submission waypoint — enqueue / ``merge_queued``
 follows in the same flow.
 """

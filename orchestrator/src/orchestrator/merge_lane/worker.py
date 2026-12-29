@@ -148,14 +148,12 @@ from orchestrator.merge_lane.finalize_head_liveness import (
 )
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
-    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _check_post_merge_pyright,
     _elapsed_ms,
     _emit_merge_attempt,
     _finalize_advanced_merge,
-    _GenerationChainContext,
     _map_advance_failure,
     _resolve_second_parent,
     _reverify_rebased_tree,
@@ -167,7 +165,6 @@ from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
     SUBMITTER_LANES,
-    enqueue_merge_request,
     normalize_lane,
     pipeline_depth_field,
 )
@@ -293,11 +290,6 @@ from orchestrator.merge_lane.speculation_controller import (
 )
 from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
 from orchestrator.merge_lane.tested_tree import TestedTree
-from orchestrator.merge_lane.tip_relation import (
-    TipRelation,
-    classify_tip_relation,
-    resolve_divergent,
-)
 from orchestrator.merge_lane.train_cancel import (
     TrainAbandoned,
     TrainAbandonPoint,
@@ -448,14 +440,6 @@ Two cases produce this prefix:
   name in :class:`MergeBounceRegistry`, so a clean rebase that advances the
   HEAD still counts toward the cap.
 """
-
-MAX_AUTO_CHAINED_GENERATIONS = 2
-"""Maximum number of consecutive auto-chained generations per branch lineage (γ2 / PRD D3).
-
-When the branch tip advances during verify (tip-advanced pathology), the worker
-auto-chains a gen-(n+1) MergeRequest for the delta.  After this many consecutive
-advances the chain is broken and the request is escalated to humans via a 'blocked'
-outcome using the :data:`POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX`.  Not configurable."""
 
 _DEAD_BASE_COMMITS_CAP = 256
 """FIFO cap for the INV-3 dead-base ledger (``_dead_base_commits``).
@@ -930,149 +914,6 @@ def _emit_train_event(
     if data:
         payload.update(data)
     event_store.emit(event_type, task_id=task_id, phase='merge', data=payload)
-
-
-async def _maybe_auto_chain_generation(
-    req: MergeRequest,
-    advanced_sha: str,
-    git_ops: GitOps,
-    event_store: EventStore | None,
-    *,
-    merged_branch_tip: str | None,
-    counts: MutableMapping[str, int],
-    queue: asyncio.Queue,
-    max_auto_generations: int,
-    task_priority: TaskPriorityLookup | None = None,
-) -> MergeOutcome | None:
-    """Check whether a post-merge equivalence failure was caused by a tip advance,
-    and if so, enqueue a gen-(n+1) MergeRequest for the delta (γ2).
-
-    Returns:
-    - ``MergeOutcome('superseded', ...)`` if the tip advanced and the chain is
-      within the bound — a gen-(n+1) request has been placed on *queue*.
-    - ``MergeOutcome('blocked', ...)`` if the chain-generation bound is exceeded
-      (consecutive tip advances > *max_auto_generations*) — the branch counter
-      is reset.  Uses POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX so the
-      existing workflow blocked-handler routes to _mark_blocked(escalate_to_human=True).
-    - ``None`` if the tip has NOT advanced (genuine drop; caller should block
-      as before).
-
-    The *counts* dict is mutated in-place: incremented on a chain, reset on
-    bound-exceeded.  A clean 'done' landing pops the branch key (handled by
-    the caller: _finalize_advanced_merge).
-
-    NOTE: this function is only reachable when :data:`AUTO_CHAIN_GENERATIONS_ENABLED`
-    is ``True`` (the kill-switch in _finalize_advanced_merge gates the call site).
-    The in-flight-registry SLOT HANDOFF for gen-(n+1) (re-acquiring the branch
-    slot without tripping the gen-1 done-callback double-release, plus threading
-    InFlightMergeRegistry from the harness into the workers) belongs to γ3's
-    ATTACH_AND_CHAIN scope and is the second precondition guarded by the
-    kill-switch.
-
-    KNOWN RACE (accepted until γ3 slot-handoff lands):
-    :func:`_inflight_entry_is_stale` has a sub-tick window in this code path.
-    After gen-1's future resolves as ``'superseded'`` and gen_next is enqueued,
-    the registry slot still holds gen-1's request_id until the done-callback
-    ``_release`` fires (scheduled via ``call_soon``).  An inbound
-    ``merge_request`` arriving in that window sees a registry slot pointing at
-    gen-1's id (absent from the live snapshot, which now shows gen_next's id),
-    causing :func:`_inflight_entry_is_stale` to judge the slot stale and reap
-    it — dispatching a third concurrent request alongside *gen_next* (double
-    dispatch).  Resolving this requires γ3's ATTACH_AND_CHAIN to update the
-    registry entry's ``request_id`` to gen_next atomically with the enqueue,
-    so the slot always tracks the live generation.  While the kill-switch is
-    OFF (the production default) this code path is unreachable, so the race is
-    accepted.
-    """
-    if not merged_branch_tip:
-        return None
-
-    # Rev-parse the branch's current HEAD in its worktree.
-    rc, head_out, _ = await run_in_worktree_triple(['git', 'rev-parse', 'HEAD'], cwd=req.worktree)
-    if rc != 0:
-        # Fail-open: treat as genuine drop so the caller blocks as today.
-        return None
-    current_head = head_out.strip()
-
-    if current_head == merged_branch_tip:
-        # Tip has not moved — genuine drop.
-        return None
-
-    # Classify the topological relationship.
-    rel = await classify_tip_relation(current_head, merged_branch_tip, git_ops)
-    if rel is TipRelation.DIVERGENT:
-        rel = await resolve_divergent(current_head, merged_branch_tip, git_ops)
-
-    if rel is not TipRelation.SUPERSET:
-        # SUBSET (patch-contained) or SAME: no new content — genuine drop.
-        return None
-
-    # Tip advanced.  Enforce the per-branch generation bound.
-    new_count = counts.get(req.branch.bare_id, 0) + 1
-    if new_count > max_auto_generations:
-        counts.pop(req.branch.bare_id, None)
-        return MergeOutcome(
-            'blocked',
-            reason=(
-                f'{POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX}: '
-                f'branch tip advanced past the merged snapshot for the '
-                f'{max_auto_generations}-generation auto-chain bound '
-                f'(consecutive tip advances). Manual review required.'
-            ),
-        )
-
-    # Within bound — build the gen-(n+1) request and enqueue it.
-    gen_next = dataclasses.replace(
-        req,
-        result=asyncio.get_running_loop().create_future(),
-        request_id=f'mr-{uuid.uuid4().hex[:8]}',
-        generation=req.generation + 1,
-        snapshot_tip=current_head,
-        pre_rebased=False,
-    )
-
-    # Set the counter BEFORE enqueue so the cleanup callback can safely
-    # pop it on any terminal path — including if the worker finalizes
-    # gen_next before the post-await resumes (closes the set-after-pop race).
-    counts[req.branch.bare_id] = new_count
-
-    # Register a fire-and-forget cleanup callback that pops the per-branch
-    # lineage counter on EVERY terminal outcome EXCEPT 'superseded'.
-    # 'superseded' means _maybe_auto_chain_generation already enqueued a
-    # gen-(n+2) successor and incremented counts[branch] for it; popping
-    # there would reset the MAX_AUTO_CHAINED_GENERATIONS bound to 0 every
-    # generation.  This is a SECOND, independent add_done_callback alongside
-    # the _on_finalized registered by enqueue_merge_request (which emits
-    # merge_finalized) — both coexist on gen_next.result.  The callback fires whichever path
-    # finalizes gen_next.
-    _branch = req.branch.bare_id  # close over the bare branch name (dict key)
-    def _cleanup_chain_counter(fut: asyncio.Future) -> None:
-        try:
-            if fut.cancelled():
-                # Cancellation — lineage ends; pop the counter.
-                counts.pop(_branch, None)
-            elif fut.exception() is not None:
-                # Unhandled exception — lineage ends; pop the counter.
-                counts.pop(_branch, None)
-            else:
-                outcome: MergeOutcome = fut.result()
-                if outcome.status != 'superseded':
-                    # Terminal that doesn't hand off to a gen-(n+2) successor
-                    # (e.g. 'done', 'blocked', 'conflict', 'cancelled', …):
-                    # release the lineage counter.  'done' is also caught here
-                    # but is already popped by _finalize_advanced_merge — the
-                    # pop() is idempotent so both callbacks are harmless.
-                    counts.pop(_branch, None)
-                # 'superseded': lineage continues; keep the counter.
-        except Exception:
-            logger.warning(
-                '_maybe_auto_chain_generation: _cleanup_chain_counter failed '
-                'for branch=%s', _branch, exc_info=True,
-            )
-
-    gen_next.result.add_done_callback(_cleanup_chain_counter)
-    await enqueue_merge_request(queue, gen_next, event_store, task_priority=task_priority)
-    return MergeOutcome('superseded', superseded_by=gen_next.request_id, merge_sha=advanced_sha)
 
 
 _FINALIZE_WINDOW_STATES = frozenset({ItemLifecycleState.FINALIZING})
@@ -1820,11 +1661,11 @@ async def classify_and_merge(
     CONVERGENCE, not a preserved divergence.  Pre-kappa, ``_do_merge``
     preferred ``snapshot_tip`` over worktree HEAD while ``_merger_loop``'s
     inline copy used worktree HEAD unconditionally.  Non-speculative
-    ``_merger_loop`` requests CAN carry a ``snapshot_tip`` — e.g. the
-    auto-chain-generation successor built by ``_maybe_auto_chain_generation``
-    (:1669, ``snapshot_tip=current_head``) is enqueued generically and may be
-    dispatched to either worker — so unifying the basis here is a deliberate
-    fix, not an oversight.  See
+    ``_merger_loop`` requests CAN carry a ``snapshot_tip`` — the submitters in
+    ``escalation/src/escalation/server.py`` and
+    ``orchestrator/src/orchestrator/workflow.py`` record the branch tip they
+    submitted — so unifying the basis here is a deliberate fix, not an
+    oversight.  See
     ``test_non_speculative_request_honors_snapshot_tip`` in
     test_merge_guard_pipeline.py.
 
@@ -3842,11 +3683,6 @@ async def _do_train_merge(
     # merge_wt has already been cleaned up above (caller contract for finalize).
     # t0 is passed as started_monotonic so finalize's duration_ms is accurate
     # for the whole train attempt, not just the post-advance window.
-    #
-    # PRD D9: trains are bit-identical, multi-waiter merges — γ2 auto-chaining
-    # applies ONLY to single-branch MergeRequest paths.  chain_ctx=None is
-    # passed explicitly here so the invariant is visible at the call site and
-    # not left implicit.
     outcome = await _finalize_advanced_merge(
         git_ops, req, event_store,
         merge_commit_fallback=merge_commit,
@@ -3858,7 +3694,6 @@ async def _do_train_merge(
         log_label=' (train)',
         train_id=req.train_id,
         member_task_ids=req.member_task_ids,
-        chain_ctx=None,  # PRD D9: trains never auto-chain
         advanced_sha=adv_outcome.advanced_sha,
     )
     if outcome.status != 'done':
@@ -4519,11 +4354,9 @@ class ItemLifecycle:
 
         Raises ``ValueError`` if *request_id* is already registered — a
         duplicate ``register()`` call is a programming error. The
-        request_id namespace is per-attempt: conflict auto-chain
-        regeneration mints a NEW request_id for a fresh attempt
-        (``_maybe_auto_chain_generation``) rather than re-registering an
-        existing one, so a genuine duplicate here means two callers raced
-        to register the same attempt.
+        request_id namespace is per-attempt: every attempt carries its own
+        request_id, so a genuine duplicate here means two callers raced to
+        register the same attempt.
 
         Deliberately ``ValueError``, not :class:`IllegalLifecycleTransition`:
         the latter models an illegal EDGE in ``_LEGAL_TRANSITIONS`` (or a
@@ -4739,11 +4572,10 @@ unmerged, to re-anchor on that commit at its own dispatch.  It also adds
 GATE_REVERIFY -> QUEUED: a head whose rebased commit gets no worktree is
 re-queued to merge afresh.
 
-TERMINAL is absorbing (empty out-set): conflict auto-chain regeneration
-mints a NEW request_id for the regenerated attempt
-(``_maybe_auto_chain_generation``), so a request's lifecycle is always
-forward-to-TERMINAL under its OWN id — a "restart" is a different registry
-key entirely, never a backward edge on this one.
+TERMINAL is absorbing (empty out-set): every attempt carries its own
+request_id, so a request's lifecycle is always forward-to-TERMINAL under its
+OWN id — a "restart" is a different registry key entirely, never a backward
+edge on this one.
 """
 
 
@@ -5481,13 +5313,6 @@ class SpeculativeMergeWorker:
         self._post_merge_verify_enospc_retries: MutableMapping[str, int] = durable.counters(
             BudgetKind.VERIFY_FULL_DISK,
         )
-        # γ2 per-branch generation auto-chain counter, bounded by the
-        # module-level MAX_AUTO_CHAINED_GENERATIONS.  Incremented on each
-        # consecutive tip-advance equivalence failure; popped on a clean
-        # 'done' landing or bound-exceeded escalation.  Restart-durable.
-        self._generation_chain_counts: MutableMapping[str, int] = durable.counters(
-            BudgetKind.CHAIN_GENERATION,
-        )
         # task 2828 amend (reviewer_comprehensive, robustness): per-task
         # consecutive contended-lease requeue counter.  Incremented each time
         # merge_verify_lease raises MergeVerifyLeaseContended and the item is
@@ -5761,7 +5586,6 @@ class SpeculativeMergeWorker:
         # Where the merger waits, before its look-ahead pop, for the chain
         # decision on the speculative item it just queued (task 7720).
         self._lookahead_hold = LookaheadHold()
-        self._task_priority = task_priority
         # The lane buffers, the redispatch park and the suffix-conflict state.
         # Every port re-reads the live worker attribute on each call.
         self._intake = MergeIntake(
@@ -12581,7 +12405,7 @@ class SpeculativeMergeWorker:
                             merge_wt=merge_result.merge_worktree,
                             base_sha=base_for_merge, speculative=speculative,
                             started_monotonic=t0,
-                            merged_branch_tip=branch_head,  # γ2: branch tip at merge time
+                            merged_branch_tip=branch_head,  # the tip this merge was built from
                             cap_permit=cap_permit,
                         )
                         await self._verifier_queue.put(_real_item)
@@ -14052,7 +13876,7 @@ class SpeculativeMergeWorker:
                 request=req, merge_result=result.merge_result,
                 merge_wt=result.merge_wt,
                 base_sha=base_sha, speculative=speculative,
-                merged_branch_tip=result.branch_tip,  # γ2: parity with merger loop
+                merged_branch_tip=result.branch_tip,  # the tip this re-merge was built from
                 started_monotonic=started_monotonic,
             )
         return DecidedItem(
@@ -14160,7 +13984,7 @@ class SpeculativeMergeWorker:
                     request=req, merge_result=retry.merge_result,
                     merge_wt=retry.merge_wt,
                     base_sha=retry_main, speculative=False,
-                    merged_branch_tip=retry.branch_tip,  # γ2: parity with merger loop
+                    merged_branch_tip=retry.branch_tip,  # the tip this retry was built from
                     started_monotonic=started_monotonic,
                 )
 
@@ -15105,7 +14929,7 @@ class SpeculativeMergeWorker:
         merge_queue.py extraction bar asks for a straight factoring or none at
         all, and this is not one: the head path owns a CAS RETRY LOOP, an
         ephemeral/warm ``merge_wt`` to dispose, ``_maybe_schedule_shadow_compare``,
-        ``promote_warm_base_if_due``, a ``_GenerationChainContext`` and a
+        ``promote_warm_base_if_due`` and a
         ``started_monotonic`` — none of which a link has (it has no
         ``RealMergeItem`` at all, only a queued ``MergeRequest`` and a SHA).
         A landed link does tell the drift check, uncounted: the tip link's
@@ -15211,10 +15035,6 @@ class SpeculativeMergeWorker:
                     timeouts=self._post_merge_verify_timeouts,
                     enospc_retries=self._post_merge_verify_enospc_retries,
                     log_label=' (deep chain)',
-                    # None, matching trains (PRD D9): γ2 generation auto-chaining
-                    # is an equivalence-gate-FAILURE interceptor, and a link that
-                    # reaches here was verified as part of the green tip.
-                    chain_ctx=None,
                     merged_branch_tip=branch_tip,
                     advanced_sha=adv_outcome.advanced_sha,
                     typecheck_coverage=tip_coverage,
@@ -16264,13 +16084,6 @@ class SpeculativeMergeWorker:
             timeouts=self._post_merge_verify_timeouts,
             enospc_retries=self._post_merge_verify_enospc_retries,
             log_label=' (speculative)',
-            chain_ctx=_GenerationChainContext(
-                queue=self._queue,
-                counts=self._generation_chain_counts,
-                max_auto_generations=MAX_AUTO_CHAINED_GENERATIONS,
-                maybe_auto_chain_generation=_maybe_auto_chain_generation,
-                task_priority=self._task_priority,
-            ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
             typecheck_coverage=candidate.typecheck_coverage,

@@ -209,12 +209,12 @@ class _InFlightEntry:
     snapshot_tip: str | None = None
     """Git SHA of the branch tip at acquire time (PRD §7.2 snapshot_tip)."""
     generation: int = 1
-    """Monotonically increasing generation counter; incremented on each
-    re-snapshot that triggers a new merge attempt (γ2)."""
+    """1 on every entry: nothing advances it."""
     verifying: bool = False
-    """True once the merge worker has entered the post-merge verify phase.
-    Used by :func:`decide_attach_action` to choose ATTACH_AND_CHAIN vs
-    RESNAPSHOT for SUPERSET incoming submissions (γ2)."""
+    """Whether the entry's merge is in its verify phase, as
+    :meth:`InFlightMergeRegistry.set_verifying` last said.
+    :func:`decide_attach_action` reads it to choose ATTACH_AND_CHAIN over
+    RESNAPSHOT for a SUPERSET submission."""
     waiters: list[WaiterRecord] = field(default_factory=list)
     """Ordered list of waiters; dispatcher is waiter #1 (seeded by
     :meth:`InFlightMergeRegistry.acquire`).  Empty ⟺ released."""
@@ -284,9 +284,9 @@ class TerminalOutcomeRecord:
     snapshot_tip: str | None = None
     merge_sha: str | None = None
     superseded_by: str | None = field(default=None, kw_only=True)
-    """request_id of the gen-(n+1) request that supersedes this one (α1/γ2 provenance)."""
+    """Mirrors :attr:`MergeOutcome.superseded_by` into the row."""
     generation: int = field(default=1, kw_only=True)
-    """Generation of the merge request that produced this record (γ2 provenance)."""
+    """:attr:`MergeRequest.generation` of the request that produced this record."""
     reason: str | None = field(default=None, kw_only=True)
     """Why the request settled as it did; ``None`` only on a landed state, never on one merge_status shows as not done."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
@@ -466,8 +466,8 @@ class InFlightMergeRegistry:
         - *submitted_tip*: branch tip SHA at submit time; used for
           tip-relation classification downstream.
         - *snapshot_tip*: branch tip SHA snapshotted at dispatch time
-          (often the same as *submitted_tip*); stored on the entry for
-          re-snapshot / gen-2 chaining (γ2).
+          (often the same as *submitted_tip*); stored on the entry, where a
+          later submission's tip is classified against it.
 
         The dispatcher is seeded as waiter #1 in ``entry.waiters``; the
         entry invariant is ``in-flight ⟺ len(waiters) ≥ 1``.
@@ -612,7 +612,7 @@ class InFlightMergeRegistry:
         Returns 0 for a branch not in-flight (no-op, safe to call).
         Unknown *request_id* is a no-op returning the unchanged count.
 
-        **Resolution race guard (γ2/task 1640 wiring invariant):**
+        **Resolution race guard:**
         ``primary_future`` may be cancelled by ``detach()`` while the worker
         has already passed an ``_request_abandoned`` checkpoint (returning
         False) but has not yet called ``req.result.set_result()`` /
@@ -620,13 +620,12 @@ class InFlightMergeRegistry:
         ``InvalidStateError``.
 
         The established codebase convention — ``if not req.result.done():
-        req.result.set_result(...)`` — is already present at every
-        production resolution site (e.g. lines 3054-3055, 3065-3066,
-        4456-4457) and degrades a detach-cancel race to a safe no-op.
-        **All new worker resolution paths introduced by γ2 (task 1640) MUST
-        use the same guard.**  No ``await`` may appear between an
-        ``_request_abandoned`` checkpoint returning False and the subsequent
-        resolution call.
+        req.result.set_result(...)``, as in
+        ``worker.py::SpeculativeMergeWorker._resolve_or_drop_abandoned`` —
+        degrades a detach-cancel race to a safe no-op.  **Every worker
+        resolution path MUST use the same guard.**  No ``await`` may appear
+        between an ``_request_abandoned`` checkpoint returning False and the
+        subsequent resolution call.
         """
         entry = self._slots.get(branch)
         if entry is None:
@@ -642,8 +641,7 @@ class InFlightMergeRegistry:
         """Update the snapshot tip for *branch* to *new_tip*.
 
         Returns True on success; False if *branch* is not in-flight.
-        The generation counter is NOT incremented here — the caller (γ2
-        worker wiring) increments it when triggering a new merge attempt.
+        Only the tip moves: the entry keeps its request, future and waiters.
         """
         entry = self._slots.get(branch)
         if entry is None:
@@ -942,7 +940,7 @@ class MergeContent:
     ``plans/one-merge-request-per-task-prd.md`` D5/D11).
 
     ``content_seq`` counts those replacements; it is distinct from
-    :attr:`MergeRequest.generation`, which counts auto-chained merges.
+    :attr:`MergeRequest.generation`, which is 1 on every request.
     """
 
     branch: QueuedBranch
@@ -1029,8 +1027,8 @@ class MergeRequest:
     snapshot_tip: str | None = field(default=None, kw_only=True)
     """Optional git ref / SHA of the snapshot tip used by α3 merge-status lookups."""
     generation: int = field(default=1, kw_only=True)
-    """Generation counter for auto-chained merges (γ2).  Gen-1 is the original;
-    each auto-chain increments by 1.  Bounded by MAX_AUTO_CHAINED_GENERATIONS."""
+    """1 on every request: nothing starts a later generation.  It stays because the
+    journal stores it and the lane's rows publish it."""
     lane: MergeLaneName = field(default='normal', kw_only=True)
     """Priority lane for this request.  Lanes are picked in :data:`MergeLaneName`
     order; within a lane FIFO order is preserved."""
@@ -1248,7 +1246,8 @@ class MergeOutcome:
     called.  Lets callers distinguish a disk-guard short-circuit from an actual
     verification failure in log messages."""
     superseded_by: str | None = None
-    """request_id of the gen-(n+1) request that supersedes this one (γ2)."""
+    """The ``coalesce-*`` train id that absorbed this request, set by
+    ``worker.py::SpeculativeMergeWorker._maybe_coalesce_waiting_singles``."""
     dedupe_fingerprint: str = ''
     """Carries the preexisting-main-break dedupe fingerprint so the workflow
     can fold N concurrent failing merges into one parent escalation via
@@ -1460,7 +1459,7 @@ class RealMergeItem:
     base_sha: str                      # main SHA at merge time (actual or speculative)
     speculative: bool                  # True → merged against pending N's SHA
     started_monotonic: float | None = None  # time.monotonic() at entry; None → unset, _elapsed_ms returns None
-    merged_branch_tip: str | None = None  # γ2: branch HEAD rev-parsed by the merger; passed to _finalize_advanced_merge
+    merged_branch_tip: str | None = None  # branch HEAD rev-parsed by the merger; passed to _finalize_advanced_merge
     cap_permit: CapPermit | None = None  # θ: merge-ahead-cap token owned by PermitLedger; non-None for non-speculative, non-train successful merges (Mechanism 1)
     permit: SpecPermit | None = None  # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     # Where a recovery re-merge was anchored, stamped only at _remerge's single

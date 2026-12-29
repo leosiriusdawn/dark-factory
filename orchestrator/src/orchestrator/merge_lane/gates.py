@@ -9,9 +9,8 @@ Verify EXECUTION (``merge_lane/post_merge_verify.py::run_post_merge_verify``
 and its cluster) lives outside this module — this module owns gate POLICY,
 not verify execution (PRD Open Q1).
 Where a gate needs a worker function, the worker injects it: the re-verify
-through ``_reverify_rebased_tree``'s *run_post_merge_verify*, the γ2
-auto-chain through :class:`_GenerationChainContext`.  This module never
-imports the worker.
+through ``_reverify_rebased_tree``'s *run_post_merge_verify*.  This module
+never imports the worker.
 """
 
 from __future__ import annotations
@@ -78,26 +77,8 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
-    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
-
-
-AUTO_CHAIN_GENERATIONS_ENABLED: bool = False
-"""Kill-switch for the γ2 generation auto-chaining producer.
-
-MUST remain False until the sole remaining γ3 precondition lands:
-  1. ✓ DONE (task/1717): The workflow.py 'superseded' consumer handler — the
-     single-task merge consumer in ``_submit_to_merge_queue`` now parks
-     'superseded' outcomes as merge-deferred via ``_handle_superseded`` instead
-     of falling through to ``_mark_blocked`` with an empty reason.
-  2. The gen-(n+1) registry slot handoff via ATTACH_AND_CHAIN (re-acquiring the
-     branch slot in InFlightMergeRegistry for the chained request without tripping
-     the gen-1 done-callback double-release).
-
-While False, _finalize_advanced_merge ignores chain_ctx on equivalence failures
-and returns 'blocked' exactly as before γ2, so no 'superseded' outcome can reach
-the workflow consumer."""
 
 
 # Maximum number of characters to include in the detail field of a
@@ -803,28 +784,6 @@ class PostMergePyrightResult:
         return bool(self.timed_out_subprojects)
 
 
-@dataclasses.dataclass(frozen=True)
-class _GenerationChainContext:
-    """Bundle passed from a worker into _finalize_advanced_merge for γ2 auto-chaining.
-
-    Carries the worker's queue, the per-branch generation counter dict, the
-    configured maximum, the worker's ``_maybe_auto_chain_generation`` so
-    _finalize_advanced_merge can delegate to it without a direct worker
-    reference, and the scheduler's tier lookup for the chained request.
-
-    Defaulting to None in _finalize_advanced_merge preserves the function's
-    behaviour for trains (_do_train_merge passes None, per PRD D9) and all
-    existing callers.
-    """
-
-    queue: asyncio.Queue
-    counts: MutableMapping[str, int]  # per-branch chain counter
-    max_auto_generations: int
-    maybe_auto_chain_generation: Callable[..., Awaitable[MergeOutcome | None]]
-    task_priority: TaskPriorityLookup | None = None
-    """The scheduler's tier lookup, recorded on the chained request's merge_queued row."""
-
-
 async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
     """Return the second parent (``sha^2``) of a merge commit, or None.
 
@@ -940,25 +899,20 @@ class GateVerdict:
 
 @dataclasses.dataclass(frozen=True)
 class Gate:
-    """A single post-advance gate: a name, a run callable, and an optional
-    failure interceptor.
+    """A single post-advance gate: a name and a run callable.
 
     *run* takes a :class:`_PostAdvanceContext` and returns a
-    :class:`GateVerdict`.  *on_blocked*, consulted only when *run* blocks,
-    may return a substitute :class:`MergeOutcome` (e.g. the γ2 auto-chain's
-    ``'superseded'``) to short-circuit the default outcome, or ``None`` to
-    fall through to the ``'blocked'`` outcome built from the verdict.
-    ``None`` (the default) means "no interceptor" — a pure registration.
+    :class:`GateVerdict`; a blocked verdict becomes the landing's
+    ``'blocked'`` outcome.
     """
 
     name: str
     run: Callable[[_PostAdvanceContext], Awaitable[GateVerdict]]
-    on_blocked: Callable[[_PostAdvanceContext], Awaitable[MergeOutcome | None]] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
 class _PostAdvanceContext:
-    """Everything a post-advance gate (or its on_blocked hook) needs.
+    """Everything a post-advance gate needs.
 
     Bundles the post-``advance_main`` state :func:`_finalize_advanced_merge`
     computes once — notably ``resolved_merged_tip`` and
@@ -977,8 +931,6 @@ class _PostAdvanceContext:
     started_monotonic: float | None
     train_id: str | None
     member_task_ids: list[str] | None
-    chain_ctx: _GenerationChainContext | None
-    merged_branch_tip: str | None
     log_label: str
     post_landing_typecheck: PostLandingTypecheck = PostLandingTypecheck.ran
 
@@ -1018,39 +970,6 @@ async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     )
 
 
-async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeOutcome | None:
-    """γ2: on equivalence-gate failure, try to auto-chain a gen-(n+1) request.
-
-    Returns the chained ``'superseded'`` (or bound-exceeded ``'blocked'``)
-    outcome when the kill-switch is on and the branch tip advanced mid-verify;
-    ``None`` when auto-chaining does not apply (no *chain_ctx*, kill-switch
-    off, or the tip genuinely did not advance), so the caller falls through
-    to the default ``'blocked'`` outcome built from the gate's verdict.
-    """
-    if ctx.chain_ctx is None or not AUTO_CHAIN_GENERATIONS_ENABLED:
-        return None
-
-    chained = await ctx.chain_ctx.maybe_auto_chain_generation(
-        ctx.req, ctx.advanced_sha, ctx.git_ops, ctx.event_store,
-        merged_branch_tip=ctx.merged_branch_tip or ctx.resolved_merged_tip,
-        counts=ctx.chain_ctx.counts,
-        queue=ctx.chain_ctx.queue,
-        max_auto_generations=ctx.chain_ctx.max_auto_generations,
-        task_priority=ctx.chain_ctx.task_priority,
-    )
-    if chained is None:
-        return None
-
-    _emit_merge_attempt(
-        ctx.event_store, ctx.req.task_id,
-        OutcomeKind.post_merge_generation_chained,
-        duration_ms=_elapsed_ms(ctx.started_monotonic),
-        train_id=ctx.train_id,
-        member_task_ids=ctx.member_task_ids,
-    )
-    return chained
-
-
 async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
     """Decision-3 post-merge unscoped type-check gate, skipped for a covered landing."""
     if ctx.post_landing_typecheck is not PostLandingTypecheck.ran:
@@ -1085,7 +1004,7 @@ async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
 
 
 POST_ADVANCE_GATES: list[Gate] = [
-    Gate('equivalence', _run_equivalence_gate, on_blocked=_auto_chain_on_equivalence_blocked),
+    Gate('equivalence', _run_equivalence_gate),
     Gate('pyright', _run_pyright_gate),
 ]
 """Declarative post-advance gate chain, run in order by
@@ -1109,7 +1028,6 @@ async def _finalize_advanced_merge(
     log_label: str = '',
     train_id: str | None = None,
     member_task_ids: list[str] | None = None,
-    chain_ctx: _GenerationChainContext | None = None,
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
     typecheck_coverage: TypecheckCoverage | None = None,
@@ -1133,17 +1051,6 @@ async def _finalize_advanced_merge(
     MergeWorker and SpeculativeMergeWorker pass ``None`` (no behavior
     change); ``_do_train_merge`` passes the request's train metadata so
     ``merge_attempt`` events stay tagged for downstream reconciliation.
-
-    *chain_ctx* + *merged_branch_tip* enable γ2 generation auto-chaining
-    when :data:`AUTO_CHAIN_GENERATIONS_ENABLED` is ``True``.  While the
-    kill-switch is ``False`` (the default, pending γ3), equivalence failures
-    always return ``'blocked'`` and no ``'superseded'`` outcome is produced.
-    When enabled and *chain_ctx* is not None, :func:`_maybe_auto_chain_generation`
-    is consulted: if the branch tip advanced during verify a gen-(n+1) request
-    is enqueued and a ``'superseded'`` outcome is returned instead of ``'blocked'``.
-    On a clean ``'done'`` landing, chain_ctx.counts pops the branch key
-    (resetting the lineage counter).  Passing ``None`` (the default)
-    preserves all existing behaviour — trains pass ``None`` (PRD D9).
 
     *advanced_sha* is the post-rebase SHA actually placed on main, threaded
     from :class:`~orchestrator.git_ops.AdvanceOutcome`.advanced_sha (task
@@ -1206,8 +1113,6 @@ async def _finalize_advanced_merge(
         started_monotonic=started_monotonic,
         train_id=train_id,
         member_task_ids=member_task_ids,
-        chain_ctx=chain_ctx,
-        merged_branch_tip=merged_branch_tip,
         log_label=log_label,
         post_landing_typecheck=typecheck,
     )
@@ -1245,16 +1150,7 @@ async def _finalize_advanced_merge(
             train_id=train_id,
             member_task_ids=member_task_ids,
         )
-        # A gate's on_blocked hook (e.g. the equivalence gate's γ2
-        # auto-chain) may substitute a chained outcome; None means "no
-        # interceptor" or "interceptor declined" — fall through to the
-        # default blocked outcome built from the verdict.
-        if gate.on_blocked is not None:
-            terminal = await gate.on_blocked(ctx)
-        if terminal is None:
-            terminal = MergeOutcome(
-                'blocked', merge_sha=verdict.merge_sha, reason=reason,
-            )
+        terminal = MergeOutcome('blocked', merge_sha=verdict.merge_sha, reason=reason)
         break
 
     logger.info(
@@ -1272,10 +1168,6 @@ async def _finalize_advanced_merge(
         member_task_ids=member_task_ids,
         post_landing_typecheck=ctx.post_landing_typecheck,
     )
-    # γ2: clean landing — reset the per-branch generation chain counter
-    # so consecutive tip-advances count is cleared for this branch.
-    if chain_ctx is not None:
-        chain_ctx.counts.pop(req.branch.bare_id, None)
     # *advanced_sha* is on main and every post-advance gate passed, so it is a
     # commit a green gate run has been observed on.  For every caller but
     # _finalize_landed_by_successor it is main's tip; that caller's sha sits

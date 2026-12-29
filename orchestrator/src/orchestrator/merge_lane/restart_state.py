@@ -349,7 +349,7 @@ ENTRIES: Entries = (
         '_verifier', '_clock', '_escalation', '_merge_evidence', '_task_metadata', '_provenance_conflict_sink',
         '_train_callback_factory', '_merge_ready_predicate', '_shadow_state_path', '_reprobe_interval_s',
         '_remote_runners', '_shutdown_timeout', '_heartbeat_interval_s', '_reap_interval_s', '_reap_sweep_timeout_s',
-        '_task_priority', '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
+        '_max_loop_restarts', '_loop_restart_window_s', '_restart_clock', 'main_fix_filer'), WIRED),
     *_held('worker.py', 'SpeculativeMergeWorker', (
         '_batch_state', '_rate_window', '_scan_queue', '_drift', '_landed_outbox', '_lifecycle', '_host_quarantine',
         '_host_allocator', '_dead_base_commits', '_lineage_shadow', '_verify_durations', '_cancelled_dispatches',
@@ -371,8 +371,7 @@ ENTRIES: Entries = (
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_landing_keeps_the_cas_retries_it_spent_before_a_kill'))),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_timeouts',), _lane_budget('verify timeouts', RestartTest(
         BUDGETS, 'TestRetryBudgetsSurviveARestart::test_a_tasks_verify_timeouts_carry_into_the_next_process'))),
-    *_held('worker.py', 'SpeculativeMergeWorker', (
-        '_post_merge_verify_enospc_retries', '_generation_chain_counts'),
+    *_held('worker.py', 'SpeculativeMergeWorker', ('_post_merge_verify_enospc_retries',),
         _lane_budget('its budget kind', LANE_STATE_ROWS)),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_probe_history',), PROBE_WINDOW),
     *_held('worker.py', 'SpeculativeMergeWorker', ('_coalesce_derailed_task_ids',), Restored('coalesce_derailed_task_ids.json', RestartTest(

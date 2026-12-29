@@ -76,9 +76,6 @@ class BudgetKind(enum.StrEnum):
     VERIFY_FULL_DISK = 'verify_full_disk'
     """Full-disk verify retries, per task id."""
 
-    CHAIN_GENERATION = 'chain_generation'
-    """Auto-chained generations, per branch."""
-
 
 def _row_key(kind: BudgetKind, subject: str) -> str:
     """The opaque key of one counter's row; the row's value carries its fields."""

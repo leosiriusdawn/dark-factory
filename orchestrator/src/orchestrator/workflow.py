@@ -2408,15 +2408,15 @@ class TaskWorkflow:
         )
 
     async def _handle_superseded(self, result: MergeOutcome) -> WorkflowOutcome:
-        """Park a single-task workflow whose merge was absorbed by a coalesced train or γ2 chain.
+        """Park a single-task workflow whose merge was absorbed by a coalesced train.
 
         Mirrors the PARK sequence of :meth:`_enter_merge_deferred` without the
         train-only ``_maybe_enqueue_group_merge()`` trigger — a superseded single
         task is not necessarily a train member, so that path must not be invoked.
 
-        The absorbing request's ``mark_member_done`` callback (or the γ2 chain's
-        terminal handler) is responsible for flipping status merge-deferred→done
-        with merged provenance once the absorbing request lands.
+        The absorbing train's ``mark_member_done`` callback is responsible for
+        flipping status merge-deferred→done with merged provenance once the
+        train lands.
         """
         self._enter_phase(WorkflowState.MERGE_DEFERRED)
         await self.scheduler.set_task_status(self.task_id, TaskStatus.MERGE_DEFERRED)
@@ -15416,8 +15416,6 @@ class TaskWorkflow:
                     # a silent drop.  Leave attached=False so control falls
                     # through to register_and_enqueue_merge_request, giving the
                     # new tip its own merge+verify on its own future.
-                    # Full registry slot-handoff (gen-(n+1) coordination) remains
-                    # γ3 / task-1641 scope; this removes the silent no-op.
                     logger.info(
                         f'Task {self.task_id}: ATTACH_AND_CHAIN — SUPERSET delta '
                         f're-enqueued independently for its own merge+verify pass.'
