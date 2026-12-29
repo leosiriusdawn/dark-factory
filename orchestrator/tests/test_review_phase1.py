@@ -303,6 +303,17 @@ class TestALegsCommandTimeout:
         assert _logged(project.repo, 'suite-ran')() is not None
         assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
 
+    @pytest.mark.parametrize(('configured_retries', 'runs'), [(2, 2), (1, 2), (0, 1)])
+    async def test_a_timed_out_run_is_retried_at_most_once(
+        self, project: Project, configured_retries: int, runs: int,
+    ) -> None:
+        await project.run(
+            test_command='exec sleep infinity', verify_command_timeout_secs=0.0,
+            verify_timeout_retries=configured_retries,
+        )
+
+        assert len([log for log in _leg_logs(project.repo) if log.name.startswith('test.')]) == runs
+
 
 def _module(test_command: str, *, budget: float) -> str:
     return f'test_command: "{test_command}"\nverify_command_timeout_secs: {budget}\n'
