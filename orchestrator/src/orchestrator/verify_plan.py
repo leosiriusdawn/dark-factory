@@ -1202,7 +1202,7 @@ def _scan_leg(
     worktree_reader: Callable[[str], str | None],
 ) -> _LegScan:
     if list_py_under is None:
-        return _LegScan(files=None, guard_family=())
+        return _LegScan(files=None, guard_family=whole_tree_guard_family(roots, None, worktree_reader))
     listed = {root: list_py_under(root) for root in roots}
     return _LegScan(
         files=frozenset(path for paths in listed.values() for path in paths),
