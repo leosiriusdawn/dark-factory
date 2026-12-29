@@ -104,7 +104,7 @@ def test_the_ledger_counters_refuse_negatives(field: str) -> None:
 def _assert_only_changed(before: RiderLedger, after: RiderLedger, **changed: object) -> None:
     assert after is not before
     assert before == _full_ledger()
-    assert after.model_dump() == {**before.model_dump(), **changed}
+    assert after == before.model_copy(update=changed)
 
 
 def test_a_ledger_no_host_ever_carried_dumps_only_the_first_release_keys() -> None:
@@ -173,25 +173,18 @@ _CARRY_ENDED = {
 }
 
 
-def _without_empty(dumped: dict[str, object]) -> dict[str, object]:
-    return {key: value for key, value in dumped.items() if value}
-
-
 def test_closing_clears_the_carry_and_keeps_the_history() -> None:
-    before = _full_ledger()
+    original = _full_ledger()
 
-    closed = before.closed()
-
-    assert before == _full_ledger()
-    assert _without_empty(closed.model_dump()) == _without_empty({**before.model_dump(), **_CARRY_ENDED})
+    _assert_only_changed(original, original.closed(), **_CARRY_ENDED)
 
 
 def test_a_release_also_counts_and_names_its_reason() -> None:
-    before = _full_ledger()
+    original = _full_ledger()
 
-    released = before.released(RiderReleaseReason.STEPS_UNDONE)
+    released = original.released(RiderReleaseReason.STEPS_UNDONE)
 
-    assert released == before.closed().model_copy(update={'releases': 2, 'last_release_reason': 'steps_undone'})
+    _assert_only_changed(original, released, **_CARRY_ENDED, releases=2, last_release_reason='steps_undone')
     assert RiderLedger.model_validate(released.model_dump(mode='json')) == released
 
 
