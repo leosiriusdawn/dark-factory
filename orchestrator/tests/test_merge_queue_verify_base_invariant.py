@@ -848,6 +848,9 @@ class TestReanchorDivergenceAtTheWorker:
         assert entry.item.remerge_base == RemergeBase(None, RemergeReason.TIP_VACATED)
         worker._inflight.append(entry)
         assert worker.verify_base_divergences() == ()
+        assert entry.verify_task is not None
+        await entry.verify_task
+        assert entry.status is InflightStatus.VERIFIED_PENDING_LANDING
 
     async def test_a_live_tip_reanchor_on_the_frozen_tip_records_no_divergence(
         self, git_ops: GitOps, config: OrchestratorConfig,
