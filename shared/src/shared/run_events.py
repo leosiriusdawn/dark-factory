@@ -207,11 +207,11 @@ class EventType(StrEnum):
     #                reader treat data['chain_items'] as unconditionally
     #                present and lets the deep-canary predicate count deep
     #                verifies as `chain_items >= 2`.
-    #                SUPERSEDES reliance on `depth` as a depth signal: a
-    #                firing speculation probe (task 2359) relabels `depth`
-    #                into an attribution fact about a stack that was never
-    #                verified (see ProbePlacement's known-limitation note), so
-    #                probe-era `depth` values are excluded from calibration.
+    #                SUPERSEDES reliance on `depth` as a depth signal: rows
+    #                written while the speculation probe ran (task 2359,
+    #                deleted by task 9133) carry a `depth` relabelled to a
+    #                stack that was never verified, so probe-era `depth`
+    #                values are excluded from calibration.
     #                `chain_items` is derived from the tree that actually ran
     #                and carries no such caveat.  PRD OQ#4 (task 3188 ε):
     #                `depth` keeps being emitted alongside `chain_items` for

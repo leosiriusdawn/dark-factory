@@ -3514,12 +3514,12 @@ class VerifyRunnerPool:
         must never be mistaken for verify time; η1 reads it alongside
         drain-time.  Non-``None`` implies ``chain_items >= 2``.
 
-        ``chain_items`` SUPERSEDES ``depth`` as the honest depth signal: a
-        firing speculation probe (task 2359) relabels ``depth`` into an
-        attribution fact about a stack that was never verified, whereas
-        ``chain_items`` is derived from the tree that actually ran.  See the
-        ``merge_verify`` doc-comment in ``event_store.py`` for the full field
-        note.
+        ``chain_items`` SUPERSEDES ``depth`` as the honest depth signal: it is
+        derived from the tree that actually ran, whereas rows written while the
+        speculation probe ran (task 2359, deleted by task 9133) carry a
+        ``depth`` relabelled to a stack that was never verified.  See the
+        ``merge_verify`` field contract in ``shared/src/shared/run_events.py``
+        for the full field note.
 
         ``dispatch_facts`` (task 8523) supplies ``runner_reason`` and
         ``base_relation``; both keys are always present, None when the caller

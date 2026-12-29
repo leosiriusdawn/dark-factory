@@ -1,8 +1,7 @@
 """The merge lane's restart-durable scheduling state (task 11061; PRD ``plans/merge-pool-batches-prd.md`` L12, row κ).
 
-The budgets the lane spends between landings, the recent-verify window its
-probe placement reads, and an operator's halt used to live in process RAM, so
-every redeploy refunded the budgets, forgot the flake signal and silently
+The budgets the lane spends between landings and an operator's halt used to
+live in process RAM, so every redeploy refunded the budgets and silently
 lifted the halt.  :class:`LaneDurableState` keeps them in two JSON sidecars in
 the project's guards directory
 (``orchestrator/src/orchestrator/guard_state.py::guard_path``, part
@@ -10,8 +9,7 @@ the project's guards directory
 
 * ``lane_state.json`` is one :class:`~orchestrator.guard_state.PersistentMap`
   holding every per-subject budget counter (:class:`BudgetCounters`, one view
-  per :class:`BudgetKind`) and the recent-verify window
-  (:class:`ProbeHistory`).  A row untouched for
+  per :class:`BudgetKind`).  A row untouched for
   :data:`MERGE_QUEUE_RESIDENCY_BOUND` drops on its own; each counter's clear
   points stay with the code that owns its budget.
 * ``operator_halt.json`` holds the operator halt
@@ -24,8 +22,6 @@ worker gets.
 """
 from __future__ import annotations
 
-import collections
-import dataclasses
 import enum
 import json
 import logging
@@ -44,11 +40,6 @@ MERGE_QUEUE_RESIDENCY_BOUND = timedelta(days=7)
 generous outer bound on a task's merge-queue residency, not a tuning dial,
 since no marker may outlive its task."""
 
-RECENT_VERIFY_MAX_AGE = timedelta(hours=8)
-"""The oldest verify outcome a restart loads into the recent-verify window:
-older flakiness says nothing about the host the lane starts on."""
-
-_PROBE_HISTORY_ROW = 'probe_history'
 _OPERATOR_HALT_ROW = 'operator_halt'
 
 
@@ -131,102 +122,6 @@ class BudgetCounters(MutableMapping[str, int]):
         return sum(1 for _ in self)
 
 
-@dataclasses.dataclass(frozen=True)
-class _VerifyOutcome:
-    passed: bool
-    at: datetime
-
-    def to_wire(self) -> dict[str, object]:
-        return {'passed': self.passed, 'at': self.at.isoformat()}
-
-
-def _outcome_from_wire(entry: object) -> _VerifyOutcome | None:
-    """One stored outcome, or None when it is malformed or naively stamped."""
-    if not isinstance(entry, dict):
-        return None
-    passed, at = entry.get('passed'), entry.get('at')
-    if not isinstance(passed, bool) or not isinstance(at, str):
-        return None
-    try:
-        stamped = datetime.fromisoformat(at)
-    except ValueError:
-        return None
-    return _VerifyOutcome(passed, stamped) if stamped.tzinfo is not None else None
-
-
-def _stored_outcomes(row: object) -> list[_VerifyOutcome]:
-    """The stored window's well-formed outcomes; a window that is not a list holds none."""
-    entries = row.get('outcomes') if isinstance(row, dict) else None
-    if not isinstance(entries, list):
-        return []
-    loaded = (_outcome_from_wire(entry) for entry in entries)
-    return [outcome for outcome in loaded if outcome is not None]
-
-
-def _stored_round(row: object) -> int:
-    value = row.get('round') if isinstance(row, dict) else None
-    return value if _is_count(value) else 0
-
-
-class ProbeHistory:
-    """The recent-verify window and the speculation probe's round counter.
-
-    A restart loads the newest *window* outcomes no older than
-    :data:`RECENT_VERIFY_MAX_AGE`, and the round where the last process left
-    it.  Every :meth:`record` and :meth:`take_round` persists.
-    """
-
-    def __init__(self, rows: PersistentMap, *, window: int, now: Callable[[], datetime]) -> None:
-        self._rows = rows
-        self._now = now
-        self._window = window
-        stored = rows.get(_PROBE_HISTORY_ROW)
-        oldest_kept = now() - RECENT_VERIFY_MAX_AGE
-        self._outcomes: collections.deque[_VerifyOutcome] = collections.deque(
-            (o for o in _stored_outcomes(stored) if o.at >= oldest_kept), maxlen=window,
-        )
-        self._round = _stored_round(stored)
-
-    @property
-    def window(self) -> int:
-        return self._window
-
-    @property
-    def probe_round(self) -> int:
-        """The round :meth:`take_round` hands out next."""
-        return self._round
-
-    def record(self, passed: bool) -> None:
-        """Add one verify outcome, evicting the oldest past the window."""
-        self._outcomes.append(_VerifyOutcome(passed, self._now()))
-        self._write()
-
-    def fail_rate(self) -> float | None:
-        """Failed over recorded outcomes, or None before any is recorded."""
-        if not self._outcomes:
-            return None
-        return sum(1 for o in self._outcomes if not o.passed) / len(self._outcomes)
-
-    def take_round(self) -> int:
-        """The current probe round; the next call gets the one after it."""
-        current = self._round
-        self._round += 1
-        self._write()
-        return current
-
-    def to_wire(self) -> dict[str, object]:
-        return {
-            'outcomes': [o.passed for o in self._outcomes],
-            'fail_rate': self.fail_rate(),
-            'probe_round': self._round,
-        }
-
-    def _write(self) -> None:
-        self._rows[_PROBE_HISTORY_ROW] = {
-            'outcomes': [o.to_wire() for o in self._outcomes], 'round': self._round,
-        }
-
-
 def _operator_halt_from_row(row: object) -> OperatorHalt:
     if not isinstance(row, Mapping):
         raise ValueError(f'the stored operator halt {row!r} is not a record')
@@ -283,14 +178,14 @@ class LaneDurableState:
     def __init__(
         self, directory: Path | None, *, now: Callable[[], datetime] | None = None,
     ) -> None:
-        self._now = now or _utc_now
+        clock = now or _utc_now
         self._rows = PersistentMap(
             _sidecar(directory, 'lane_state.json'),
             ttl=MERGE_QUEUE_RESIDENCY_BOUND,
-            now=self._now,
+            now=clock,
         )
         self.operator_halt = PersistedOperatorHalt(
-            _sidecar(directory, 'operator_halt.json'), now=self._now,
+            _sidecar(directory, 'operator_halt.json'), now=clock,
         )
 
     @classmethod
@@ -302,6 +197,3 @@ class LaneDurableState:
 
     def counters(self, kind: BudgetKind) -> BudgetCounters:
         return BudgetCounters(self._rows, kind)
-
-    def probe_history(self, *, window: int) -> ProbeHistory:
-        return ProbeHistory(self._rows, window=window, now=self._now)

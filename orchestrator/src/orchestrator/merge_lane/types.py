@@ -1895,11 +1895,9 @@ class VerifyBaseFacts:
     a failure against (task 2383 β).
 
     ``main_sha`` is the item's FROZEN merge-time ``base_sha``, never a fresh
-    read of main (task 2357) — or, when a variable-depth probe fires, the
-    deeper cumulative tip it probed (task 2359), a relabel that never touches
-    the item.  ``merge_base_sha`` is ``git merge-base`` of ``main_sha`` and
-    the item's ``merged_branch_tip``; ``None`` (unresolvable) skips
-    classification, degrading to INDETERMINATE (I3, fail-open).
+    read of main (task 2357).  ``merge_base_sha`` is ``git merge-base`` of
+    ``main_sha`` and the item's ``merged_branch_tip``; ``None`` (unresolvable)
+    skips classification, degrading to INDETERMINATE (I3, fail-open).
     """
 
     main_sha: str
