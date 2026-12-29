@@ -26,8 +26,6 @@ from orchestrator.review_pre_test import (
     run_pre_test_commands,
 )
 from orchestrator.verify import VerifyResult, provision_background_tree, run_full_verification
-from orchestrator.verify_categories import FailureCategory
-from orchestrator.verify_evidence import module_leg_of
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +38,16 @@ _MAX_TIMEOUT_RETRIES = 1  # docs/module-verify-budgets.md, rule (h)
 
 @dataclass(frozen=True)
 class KilledLeg:
-    """A verify leg killed at its command timeout, with the end of what it had printed; ``log`` is its whole output."""
+    """One run of a verify leg killed at its command timeout, with the end of what it had printed.
+
+    ``log`` is its whole output; ``run_again`` is True when a later run of the leg replaced its result.
+    """
 
     unit: str
     reason: str
     output_tail: str
     log: Path | None
+    run_again: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +55,7 @@ class KilledLeg:
             'reason': self.reason,
             'output_tail': self.output_tail,
             'log': None if self.log is None else str(self.log),
+            'run_again': self.run_again,
         }
 
 
@@ -100,7 +103,7 @@ async def run_phase1(
             max_retries=min(config.verify_timeout_retries, _MAX_TIMEOUT_RETRIES),
             event_store=event_store, leg_logs=leg_logs,
         )
-    killed_legs = await asyncio.to_thread(_killed_legs, verify, leg_logs)
+    killed_legs = await asyncio.to_thread(_killed_legs, verify)
     return Phase1Result(
         commit=sha, verify=verify, provisioned=provisioned, pre_test=pre_test, killed_legs=killed_legs,
     )
@@ -111,17 +114,13 @@ def _new_leg_logs(project_root: Path, sha: str) -> LegLogs:
     return LegLogs(verify_logs_dir(project_root) / 'review-phase1' / f'{stamp}-{sha[:12]}')
 
 
-def _killed_legs(verify: VerifyResult, leg_logs: LegLogs) -> tuple[KilledLeg, ...]:
-    killed = []
-    for unit in verify.units or ():
-        module_leg = module_leg_of(unit.unit)
-        if module_leg is None or unit.failure is None or unit.failure.category is not FailureCategory.INFRA_TIMEOUT:
-            continue
-        log = leg_logs.last_run(*module_leg)
-        killed.append(KilledLeg(
-            unit=unit.unit, reason=unit.failure.cause_hint, output_tail=_log_tail(log), log=log,
-        ))
-    return tuple(killed)
+def _killed_legs(verify: VerifyResult) -> tuple[KilledLeg, ...]:
+    return tuple(
+        KilledLeg(
+            unit=run.unit, reason=run.reason, output_tail=_log_tail(run.log), log=run.log, run_again=run.run_again,
+        )
+        for run in verify.killed_runs
+    )
 
 
 def _log_tail(log: Path | None) -> str:
@@ -176,12 +175,17 @@ tree's environment and not from the code under review.
 
 def _killed_leg_section(leg: KilledLeg) -> str:
     full_log = '' if leg.log is None else f'Full log: `{leg.log}`\n'
+    superseded = (
+        'It was run again, and the status above counts only the last run.' if leg.run_again
+        else 'It was not run again.'
+    )
     return f"""
 ### Killed leg `{leg.unit}`
 
 {leg.reason}
 
 It was killed before it reported a result, so its output stops where it died.
+{superseded}
 {full_log}""" + (_output_tail(f'Output of `{leg.unit}`', leg.output_tail, _KILLED_TAIL_CHARS) or 'No output was kept.\n')
 
 

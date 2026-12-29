@@ -542,10 +542,11 @@ For a normal task, `TaskWorkflow._drive()`
    bundles e2e tests serve) run first, in that worktree, fail-soft: a failed
    or timed-out command is reported to the reviewer and in the saved report,
    never aborting the review
-   (`orchestrator/src/orchestrator/review_pre_test.py`). A leg killed at its
-   command timeout reaches the reviewer and the saved report with its last
-   output and the path of its log. If the worktree cannot be made, the review
-   does not run, and the next landing checks again.
+   (`orchestrator/src/orchestrator/review_pre_test.py`). Each leg run killed
+   at its command timeout, one that a retry replaced included, reaches the
+   reviewer and the saved report with its last output and the path of its log.
+   If the worktree cannot be made, the review does not run, and the next landing
+   checks again.
 7. **MERGE.** `_submit_to_merge_queue()` hands the branch to the merge lane
    (§5).
 8. **DONE.** `_finalise_merged_done()` refreshes `metadata.files` from the

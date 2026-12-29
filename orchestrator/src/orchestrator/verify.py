@@ -127,7 +127,7 @@ from orchestrator.isolated_rerun_reach import (
     require_pytest_rerun_call_sites,
 )
 from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
-from orchestrator.leg_logs import LegLogs
+from orchestrator.leg_logs import KilledRun, LegLogs
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -5717,6 +5717,9 @@ class CheckRun:
     # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
     # None when no single command ran (skipped, or segmented: see segments[].resources).
     resources: 'CommandResources | None' = None
+    # The file this run streamed to, kept out of ``to_dict``; None when it
+    # streamed nowhere, or segmented (each segment has its own).
+    stream_log: 'Path | None' = None
 
     def __post_init__(self) -> None:
         if self.carried_over and self.cmd is None:
@@ -6167,6 +6170,9 @@ class VerifyResult:
     # Task 12439: the dispatcher's known-red cover for this verify, carried to its landing the way
     # schedule_dispatch rides; None outside merge_known_red.mode on.
     known_red_cover: WireCover | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 15583: every leg run killed at its command timeout, in run order, those a retry
+    # replaced included (`units` holds only each leg's last run). Off-wire: the paths are this host's.
+    killed_runs: tuple[KilledRun, ...] = remote_gate.off_wire_field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -8884,6 +8890,19 @@ def _lint_error_tally(output: str) -> str | None:
     return tallies[-1].strip()[:200] if tallies else None
 
 
+def _killed_runs(module_prefix: str | None, ran: Sequence[CheckRun]) -> tuple[KilledRun, ...]:
+    """The runs among *ran*, one module's checks in the order they ran, that hit their command timeout."""
+    return tuple(
+        KilledRun(
+            unit=verify_evidence.module_leg_name(module_prefix, check.label),
+            reason=_extract_cause_hint(check.output),
+            log=check.stream_log,
+            run_again=any(later.label == check.label and later.cmd is not None for later in ran[index + 1:]),
+        )
+        for index, check in enumerate(ran) if check.timed_out
+    )
+
+
 @_holding_worktree_in_use
 async def run_verification(
     worktree: Path,
@@ -9495,15 +9514,17 @@ async def run_verification(
                         segment_dicts,
                     )
                     resources = None
+                    stream_log = None
                 else:
                     segment_dicts = None
+                    stream_log = _stream_log_path(label, current_attempt)
                     capture = await captures.enter_async_context(allocate_command_capture())
                     outcome = await _run_cmd(
                         cmd,
                         worktree,
                         timeout,
                         env=leg_env or None,
-                        log_path=_stream_log_path(label, current_attempt),
+                        log_path=stream_log,
                         **_scope_kw,
                         **_clock_kw,
                         **_plugin_kw,
@@ -9639,6 +9660,7 @@ async def run_verification(
             ),
             launch_refused=launch_refused,
             resources=resources,
+            stream_log=stream_log,
         )
 
     async def _run_or_skip_timed(
@@ -10050,6 +10072,7 @@ async def run_verification(
             )
             for check in attempt.checks if check.cmd is not None
         ),
+        killed_runs=_killed_runs(module_prefix, ran),
         cache_record=CacheRecord(
             role=role, modes=config.verify_cache,
             legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases, attested=attested),
@@ -10331,6 +10354,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         command_resources=_aggregate_command_resources(results),
         attempt_summaries=tuple(s for r in results for s in (r.attempt_summaries or ())) or None,
         units=_aggregate_units(results),
+        killed_runs=tuple(run for r in results for run in r.killed_runs),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
         junit_reports=tuple(report for r in results for report in r.junit_reports),
         build_cache=fold_build_cache(r.build_cache for r in results if r.build_cache is not None),

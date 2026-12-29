@@ -49,7 +49,7 @@ _BROKEN_SETUP = PreTestCommandResult(
 
 _KILLED = KilledLeg(
     unit='module:alpha:test', reason='ran out of its budget', output_tail='smoke-phase-tail',
-    log=Path('/srv/logs/alpha/test.run-1.log'),
+    log=Path('/srv/logs/alpha/test.run-1.log'), run_again=True,
 )
 
 
@@ -220,6 +220,7 @@ async def test_a_killed_leg_reaches_the_prompt_and_the_saved_report(
         'reason': 'ran out of its budget',
         'output_tail': 'smoke-phase-tail',
         'log': '/srv/logs/alpha/test.run-1.log',
+        'run_again': True,
     }]
 
 
