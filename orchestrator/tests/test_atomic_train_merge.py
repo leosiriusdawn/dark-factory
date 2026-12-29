@@ -40,10 +40,10 @@ from shared.task_statuses import TaskStatus
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import AdvanceOutcome, GitOps, TrainMembership
 from orchestrator.merge_lane import MergeLane
+from orchestrator.merge_lane.gates import POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_lane.worker import (
     ABANDONED_REASON_PREFIX,
-    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     PRODUCTION_VERIFIER,
     TRAIN_REBASE_CONFLICT_REASON_PREFIX,
     GroupMergeRequest,

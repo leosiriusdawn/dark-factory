@@ -74,6 +74,7 @@ from orchestrator.git_ops import (
 from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
+    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     DropGuardResult,
     _check_plan_files_touched_in_branch,
     _reverify_rebased_tree,
@@ -13839,10 +13840,7 @@ class TestFinalizeAdvancedMerge:
 
     async def test_equivalence_failure_blocks_no_push(self) -> None:
         """(b) equivalence returns non-empty → blocked with equiv prefix; push NOT called."""
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _finalize_advanced_merge,
-        )
+        from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
         git_ops = self._make_git_ops()
         req = self._make_req()
@@ -14465,10 +14463,7 @@ class TestFinalizeAdvancedMerge:
         RED until step-10: currently merge_sha is not set on the blocked outcome
         (MergeOutcome('blocked', ...) — defaults to None).
         """
-        from orchestrator.merge_lane.worker import (
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
-            _finalize_advanced_merge,
-        )
+        from orchestrator.merge_lane.worker import _finalize_advanced_merge
 
         ADVANCED = 'deadbeef1234'
 
@@ -17917,8 +17912,6 @@ class TestTrainEquivalenceNeverAutoChains:
         PRD D9: trains are bit-identical single-waiter merges; the γ2 chain
         mechanism applies ONLY to single-branch MergeRequest paths.
         """
-        from orchestrator.merge_lane.worker import POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX
-
         req = await _make_stacked_train(git_ops, config)
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # The patch below still reaches the train's equivalence gate under an

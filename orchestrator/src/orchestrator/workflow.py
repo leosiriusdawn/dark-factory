@@ -325,6 +325,8 @@ from orchestrator.merge_halt_escalation import (
 from orchestrator.merge_lane import gates as merge_gates
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.gates import (
+    DROPPED_PLAN_TARGETS_REASON_PREFIX,
+    POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
     PlanFilesTouchedResult,
     check_descope_dispositions,
     declaration_coverage,
@@ -15570,10 +15572,6 @@ class TaskWorkflow:
         from orchestrator.merge_lane import (
             MAIN_HEALTH_RED_REASON_PREFIX,
             TRANSIENT_INFRA_REASON_PREFIX,
-        )
-        from orchestrator.merge_lane.worker import (
-            DROPPED_PLAN_TARGETS_REASON_PREFIX,
-            POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
         )
         if (
             merge_phase
