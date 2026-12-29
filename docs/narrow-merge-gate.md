@@ -338,19 +338,12 @@ for a narrow one. Every pass-tail consumer reads that one predicate:
 
 Docs and comments items never join a train, which would make them pay the full
 gate they were routed away from. `narrow_gate_delta.py::train_exclusions` is
-the rule's one home, and it reads no git while the gate is off. Both train
-formers take their ids from it:
-
-- **The workflow's train former.** Its anchor is the forming task itself, so it
-  passes the ids to
-  `orchestrator/src/orchestrator/merge_lane/train_selection.py::select_train_members`
-  as `excluded=`. An excluded anchor forms no train, and an excluded candidate
-  is skipped.
-- **The worker's coalesce pass.** Its anchor is only the head of its buffer.
-  The pass drops narrow items in its audited exclusion split, with reason
-  `merge_lane/worker.py::COALESCE_EXCLUDED_NARROW_MERGE_GATE`, before it picks
-  an anchor. A docs-only head therefore still lets the code singles behind it
-  form a train.
+the rule's one home, and it reads no git while the gate is off. The workflow's
+train former takes its ids from it. Its anchor is the forming task itself, so it
+passes the ids to
+`orchestrator/src/orchestrator/merge_lane/train_selection.py::select_train_members`
+as `excluded=`. An excluded anchor forms no train, and an excluded candidate is
+skipped.
 
 Queue order is the docs lane's, described next.
 
