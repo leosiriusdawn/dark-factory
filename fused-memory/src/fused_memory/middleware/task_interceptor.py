@@ -4398,6 +4398,8 @@ class TaskInterceptor:
         non-blank stamp; unlike ``shared.task_claimant.has_live_claimant`` it
         does NOT check heartbeat freshness, so a stale stamp refuses too —
         conservative by design, since refusing only degrades to ``create``.
+        A target some host carries as a rider (``metadata.rider_of``) is
+        refused as ``target_is_carried``: its host closes it as it was filed.
         A target whose metadata carries a non-blank ``branch_base_sha`` is
         also refused (``target_has_branch``).
         Every abort returns None so the caller degrades to ``create`` instead
@@ -4525,6 +4527,14 @@ class TaskInterceptor:
                 decision.target_id,
                 target_status,
                 refused_reason,
+            )
+        elif target_metadata.get(RIDER_OF_METADATA_KEY) is not None:
+            # Its host's plan carries it as filed, and the host's landing closes it.
+            refused_reason = COMBINE_REFUSED_CARRIED
+            logger.warning(
+                'combine-guard: target %s is a rider host %s carries — aborting combine; its host '
+                'would close it without the added work',
+                decision.target_id, target_metadata[RIDER_OF_METADATA_KEY],
             )
         elif target_is_claimed:
             # Status alone has the same TOCTOU shape one level down: a target
@@ -8192,11 +8202,13 @@ def _combine_audit_path() -> Path:
 # the per-status breakdown for free. A token per status would make this
 # vocabulary track the status enum and force a consumer update every time a
 # status is added. The third marks a target already dispatched into a branch;
-# the fourth a follow-up holder, which is pending forever and never a target.
+# the fourth a follow-up holder, which is pending forever and never a target;
+# the fifth a rider its host carries.
 COMBINE_REFUSED_NOT_PENDING = 'target_not_pending'
 COMBINE_REFUSED_CLAIMED = 'target_claimed'
 COMBINE_REFUSED_HAS_BRANCH = 'target_has_branch'
 COMBINE_REFUSED_HOLDER = 'target_is_holder'
+COMBINE_REFUSED_CARRIED = 'target_is_carried'
 # A within-batch combine whose target sibling was not created (task 8416).
 # Hyphenated, unlike the tokens above, because it is also the justification
 # prefix of the create the combine degrades to. Its target was a candidate,
