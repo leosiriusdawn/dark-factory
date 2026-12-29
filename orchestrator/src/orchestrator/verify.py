@@ -8268,8 +8268,8 @@ def _is_verify_cold(worktree: Path, module_prefix: str | None = None) -> bool:
 
     A worktree is considered cold when its ``.task/`` scratch directory exists
     but the ``verify_warmed`` marker inside it does not.  Paths without
-    ``.task/`` (e.g., the project root used by review checkpoints) are treated
-    as warm so that review-checkpoint verifies always use the standard timeout.
+    ``.task/`` (e.g., a review's Phase 1 worktree) are treated as warm, so that
+    review-checkpoint verifies always use the standard timeout.
 
     When *module_prefix* is provided the check uses a per-subproject marker
     (``verify_warmed_{prefix}``), so one subproject completing successfully
@@ -10337,18 +10337,17 @@ async def run_full_verification(
     max_retries: int | None = None,
     event_store: 'EventStore | None' = None,
 ) -> VerifyResult:
-    """Run verification for ALL subprojects against the project root.
+    """Run verification for ALL subprojects of the tree at *project_root*.
 
     Unlike run_scoped_verification, this runs full (unscoped) test suites
-    for every subproject that has an orchestrator.yaml. Used by review
-    checkpoints to check integration health across the whole codebase.
+    for every subproject that has an orchestrator.yaml. Its production caller
+    is ``review_phase1.py::run_phase1``, which passes a review's Phase 1
+    worktree to check integration health across the whole codebase.
 
     *role* is threaded to every internal :func:`run_verification` call
     (both the per-subproject fan-out and the no-subproject global-fallback
-    branch).  Defaults to ``'task'``, which keeps the primary production
-    caller ``review_checkpoint.py`` (and every other existing caller)
-    byte-identical.  ``review_checkpoint.py`` passes ``role='background'`` so
-    its fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
+    branch).  Defaults to ``'task'``.  ``run_phase1`` passes
+    ``role='background'`` so its fan-out runs in the nice-19/ionice-idle CPU tier.  Admission,
     however, comes from the SHARED task pool (``verify_admission_task_slots``
     — no dedicated background pool exists), so at the default single slot a
     background leg can add latency to task verifies while it holds the slot.
@@ -10376,17 +10375,10 @@ async def run_full_verification(
 
     **Staleness note**: the reuse path reads a load_config-time snapshot, so a
     subproject whose ``orchestrator.yaml`` is added or merged *after* startup
-    is absent from full verification for the remainder of the run.  This is an
-    intentional trade-off: the snapshot eliminates the redundant filesystem walk
-    on the hot production review-checkpoint path, where the vast majority of
-    runs see a stable module set.  A mid-run addition is rare; documenting the
-    trade-off and providing an explicit escape hatch is the right balance.
-
-    To force fresh discovery (e.g. after a merge that introduces a new module),
-    pass ``force_rediscover=True``.  The primary production caller
-    ``review_checkpoint.py`` does **not** pass this flag — it keeps the fast
-    snapshot path.  The ``force_rediscover`` parameter is keyword-only so call
-    sites that opt in must state the intent explicitly.
+    is absent from it for the remainder of the run.  Pass
+    ``force_rediscover=True`` for fresh discovery.  ``run_phase1`` never takes
+    the reuse path: its worktree is not ``config.project_root``, so its module
+    configs are those of the commit it verifies.
     """
     resolved = project_root.resolve()
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
