@@ -10367,6 +10367,7 @@ async def run_full_verification(
 
     *max_retries* overrides ``config.verify_timeout_retries`` for every
     internal :func:`run_verification`; ``None`` keeps the config default.
+    ``run_phase1`` caps it, by docs/module-verify-budgets.md rule (h).
 
     *leg_logs* streams each run of each leg to a file of its own there, for a
     tree without a ``.task/``; see :func:`run_verification`.

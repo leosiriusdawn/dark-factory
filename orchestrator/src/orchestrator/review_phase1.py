@@ -35,6 +35,7 @@ _TEST_TAIL_CHARS = 3000
 _LINT_TAIL_CHARS = 2000
 _TYPE_TAIL_CHARS = 2000
 _KILLED_TAIL_CHARS = 3000
+_MAX_TIMEOUT_RETRIES = 1  # docs/module-verify-budgets.md, rule (h)
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,9 @@ async def run_phase1(
             env=config.verify_env,
         )
         verify = await run_full_verification(
-            tree, config, role='background', event_store=event_store, leg_logs=leg_logs,
+            tree, config, role='background',
+            max_retries=min(config.verify_timeout_retries, _MAX_TIMEOUT_RETRIES),
+            event_store=event_store, leg_logs=leg_logs,
         )
     killed_legs = await asyncio.to_thread(_killed_legs, verify, leg_logs)
     return Phase1Result(
