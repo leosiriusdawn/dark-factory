@@ -34,8 +34,17 @@ from _git import run as _run
 from _git_fixtures import seed_repo
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from _seed_script_stubs import seed_default_warm_base
+from _stacked_repo import (
+    add_worktree,
+    build_base_on_main,
+    commit_files,
+    create_stacked_worktree,
+    git,
+    rev_parse,
+)
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.branch_stack import BaseEdge, EdgeKind
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo
 from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
@@ -385,6 +394,78 @@ class TestRebasePreservingTaskCommitsGuard:
         # The (simulated-failed) restore never actually happened — HEAD is
         # left wherever the wipe left it, NOT back at pre_head.
         assert await _head_sha(wt) != pre_head
+
+
+# ---------------------------------------------------------------------------
+# Merge commits in the wiped range, dropped by a real rebase (task 15586)
+# ---------------------------------------------------------------------------
+
+
+async def _queue_task(git_ops: GitOps, name: str) -> str:
+    """A branch task/<name> off main with one commit adding its own file, after
+    which main moves, so landing that commit gives it a new sha."""
+    wt = await add_worktree(git_ops, name, 'main')
+    tip = await commit_files(wt, {f'{name}.txt': f'{name}\n'}, f'{name}: own work')
+    await commit_files(git_ops.project_root, {f'moved-{name}.txt': 'moved\n'}, 'main moves')
+    return tip
+
+
+async def _start_early_on(git_ops: GitOps, *queued: str) -> Path:
+    """task/N's worktree on the early-start base merging each *queued* task's
+    branch into main, with no commit of its own."""
+    edges = [BaseEdge(name, await _queue_task(git_ops, name), EdgeKind.LOCK) for name in queued]
+    base = await build_base_on_main(git_ops, *edges)
+    return await create_stacked_worktree(git_ops, 'N', base)
+
+
+async def _merge_writing(worktree: Path, *branches: str, writes: dict[str, str]) -> str:
+    """Merge *branches* into *worktree*'s branch as one commit that also writes
+    *writes*, which must resolve any conflict the merge stops on."""
+    await _run(['git', 'merge', '--no-ff', '--no-commit', *branches], cwd=worktree)
+    merge = await commit_files(worktree, writes, f'merge {", ".join(branches)} by hand')
+    parents = (await git(worktree, 'rev-list', '--parents', '-1', merge)).split()[1:]
+    assert len(parents) == 1 + len(branches), 'the scene needs one merge commit'
+    return merge
+
+
+async def _land_by_merge(git_ops: GitOps, *names: str) -> None:
+    for name in names:
+        await git(git_ops.project_root, 'merge', '--no-ff', '-m', f'land {name}', f'task/{name}')
+
+
+@pytest.mark.asyncio
+class TestWipeOfMergeCommits:
+    """``git rebase`` drops merge commits, so a branch whose commits over main
+    are merges collapses onto main.  That is a wipe only when a dropped merge
+    carried a change of its own."""
+
+    @pytest.mark.parametrize('queued', [('S',), ('S', 'T')], ids=['one-task', 'two-tasks'])
+    async def test_a_branch_holding_only_its_early_start_base_is_rebased_onto_main(
+        self, git_ops: GitOps, queued: tuple[str, ...],
+    ):
+        wt = await _start_early_on(git_ops, *queued)
+        await _land_by_merge(git_ops, *queued)
+        assert await _commits_over_main(wt) == len(queued), 'one base merge per queued task'
+
+        assert await git_ops.rebase_preserving_task_commits(wt) is True
+
+        assert await rev_parse(wt, 'HEAD') == await rev_parse(wt, 'main')
+
+    async def test_an_edited_merge_over_landed_commits_is_restored(self, git_ops: GitOps):
+        """The only ordinary commit in the range is on main already, so what
+        the rebase loses is the merge's own edit."""
+        s1 = await _queue_task(git_ops, 'S')
+        wt = await add_worktree(git_ops, 'N', 'main')
+        merge = await _merge_writing(wt, 'task/S', writes={'own.txt': 'own\n'})
+        await commit_files(git_ops.project_root, {'moved-again.txt': 'moved\n'}, 'main moves')
+        await git(git_ops.project_root, 'cherry-pick', s1)
+        assert (await git(wt, 'cherry', 'main', 'HEAD')).split() == ['-', s1]
+
+        with pytest.raises(BranchResetError):
+            await git_ops.rebase_preserving_task_commits(wt)
+
+        assert await rev_parse(wt, 'HEAD') == merge
+        assert (wt / 'own.txt').read_text() == 'own\n'
 
 
 # ---------------------------------------------------------------------------
