@@ -2236,8 +2236,8 @@ class BranchResetError(RuntimeError):
     zeroed". :meth:`GitOps.rebase_preserving_task_commits` adds the missing
     POST-CONDITION: if the branch carried commits beyond its rebase
     baseline before the rebase (*n_before* > 0) and carries none after —
-    and that isn't just a patch-id dedup of work already applied there,
-    see the guard method's docstring — the wipe is detected and a
+    and they held work the baseline lacks, by the per-commit rule in the
+    guard method's docstring — the wipe is detected and a
     ``git reset --hard`` back to the pre-rebase HEAD is attempted before
     this is raised.
 
@@ -11031,9 +11031,9 @@ class GitOps:
         the branch carries beyond a *baseline* ref BEFORE the rebase
         (*n_before*, via ``rev-list --count <baseline>..HEAD``) and again
         AFTER (*n_after*). If the rebase reports success but the branch had
-        committed work that vanished (``n_before > 0`` and ``n_after == 0``)
-        and that isn't just a patch-id dedup of work already applied at the
-        baseline (see below), something collapsed the branch onto the
+        commits that vanished (``n_before > 0`` and ``n_after == 0``) and
+        any of them held work the baseline lacks (the per-commit rule
+        below), something collapsed the branch onto the
         baseline's (or an unrelated) tip and silently destroyed that work —
         restore the pre-rebase HEAD and raise :class:`BranchResetError`
         instead of returning success.
@@ -11057,15 +11057,16 @@ class GitOps:
         * A partial drop (``n_after > 0`` but less than *n_before*) does NOT
           fire — only the total wipe does.
         * A total wipe (``n_after == 0``) is still not automatically treated
-          as a reset: if every one of the branch's pre-rebase commits is
-          patch-id-equivalent to a commit already applied at the baseline
-          (per ``git cherry``) — e.g. a re-dispatched task whose work
-          previously landed, or cherry-picked content — ``git rebase``
-          legitimately skipped replaying them; that's a dedup, not a wipe,
-          and the guard returns ``True`` without touching HEAD. Any
-          uncertainty in that determination (the ``git cherry`` call itself
-          failing, or producing no output) fails toward treating it as a
-          wipe rather than silently trusting it.
+          as a reset: the guard returns ``True`` without touching HEAD when
+          every pre-rebase commit over the baseline is proven to hold no
+          work the baseline lacks
+          (``orchestrator/src/orchestrator/branch_stack.py::holds_no_unlanded_work``).
+          An ordinary commit is proven by a patch-equivalent at the baseline,
+          e.g. a re-dispatched task whose work previously landed. A merge is
+          proven by being identical to git's own merge of its two parents, as
+          an early-start base is, which ``git rebase`` drops once its queued
+          tasks land. A merge resolved by hand, edited, or with more than two
+          parents counts as work. Any failed or empty read counts as a wipe.
         * Both commit counts fail-safe to ``0`` on a git error or unparseable
           output (mirroring the ``rev-list --count`` + int-parse idiom used
           by ``get_rebase_distance``/``_branch_has_commits_beyond_main``): an
@@ -11139,27 +11140,15 @@ class GitOps:
             except ValueError:
                 n_after = 0
             if n_after == 0:
-                # Candidate wipe — but a rebase that legitimately dedups
-                # against patch-equivalent commits already applied at the
-                # baseline also collapses commits-over-baseline to zero.
-                # `git cherry` marks each pre-rebase commit '-' (already
-                # applied at baseline_sha) or '+' (genuinely unique); only
-                # a confirmed all-'-' result exempts this from being
-                # treated as a wipe.
-                rc, cherry_out, _ = await _run(
-                    ['git', 'cherry', baseline_sha, pre_rebase_head], cwd=worktree,
-                )
-                cherry_lines = cherry_out.strip().splitlines() if rc == 0 else []
-                already_landed = bool(cherry_lines) and all(
-                    line.startswith('-') for line in cherry_lines
-                )
-                if already_landed:
+                if await self._collapse_lost_no_work(
+                    worktree, baseline_sha, pre_rebase_head,
+                ):
                     logger.info(
                         'rebase_preserving_task_commits: %s collapsed to 0 '
-                        'commits over baseline %s but all %d pre-rebase '
-                        "commit(s) are patch-id dedups already applied "
-                        'there — treating as a legitimate rebase, not a '
-                        'wipe',
+                        'commits over baseline %s but each of its %d '
+                        'pre-rebase commit(s) is a patch-id duplicate of one '
+                        'there or a merge with no change of its own — '
+                        'treating as a legitimate rebase, not a wipe',
                         worktree, baseline_sha, n_before,
                     )
                     return True
@@ -11181,6 +11170,23 @@ class GitOps:
                 )
 
         return True
+
+    async def _collapse_lost_no_work(
+        self, worktree: Path, baseline_sha: str, pre_rebase_head: str,
+    ) -> bool:
+        """Did a rebase that dropped every commit of
+        ``<baseline_sha>..<pre_rebase_head>`` lose no work?  An unreadable
+        answer is ``False``."""
+        try:
+            return await branch_stack.holds_no_unlanded_work(
+                _run, worktree, upstream=baseline_sha, head=pre_rebase_head,
+            )
+        except branch_stack.StackInspectionError as exc:
+            logger.warning(
+                'rebase_preserving_task_commits: cannot tell whether %s lost '
+                'work, so treating its collapse as a wipe: %s', worktree, exc,
+            )
+            return False
 
     async def merge_tree_conflicts(
         self,
