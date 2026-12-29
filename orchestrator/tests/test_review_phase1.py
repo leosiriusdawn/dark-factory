@@ -304,6 +304,59 @@ class TestALegsCommandTimeout:
         assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
 
 
+def _module(test_command: str, *, budget: float) -> str:
+    return f'test_command: "{test_command}"\nverify_command_timeout_secs: {budget}\n'
+
+
+@pytest.mark.asyncio
+class TestKilledLegs:
+    _HANGS = 'echo build-phase; echo smoke-phase; exec sleep infinity'
+
+    async def _run_past_the_budget(
+        self, project: Project, *once_logged: str, **overrides: Any,
+    ) -> Phase1Result:
+        return await _run_stepping_the_clock(
+            project, _BUDGET + 1, once_logged=once_logged, verify_timeout_retries=0, **overrides,
+        )
+
+    async def test_a_leg_killed_at_its_timeout_is_kept_with_its_last_output(self, project: Project) -> None:
+        result = await self._run_past_the_budget(project, 'smoke-phase', test_command=self._HANGS)
+
+        [killed] = result.killed_legs
+        assert killed.unit == 'module:__global__:test'
+        assert 'timed out' in killed.reason
+        assert 'smoke-phase' in killed.output_tail
+        assert killed.log is not None
+        assert killed.log.exists()
+
+    async def test_a_kill_beside_a_red_leg_is_still_kept(self, project: Project) -> None:
+        result = await self._run_past_the_budget(
+            project, 'smoke-phase', test_command=self._HANGS, lint_command='exit 1',
+        )
+
+        assert not result.verify.timed_out
+        assert [killed.unit for killed in result.killed_legs] == ['module:__global__:test']
+
+    async def test_a_killed_module_is_told_apart_from_the_ones_that_finished(self, project: Project) -> None:
+        commit_on_main(project.repo, {
+            'alpha/orchestrator.yaml': _module('echo alpha-phase; exec sleep infinity', budget=_BUDGET),
+            'beta/orchestrator.yaml': _module('echo beta-ran', budget=_BUDGET * 100),
+        }, 'modules')
+
+        result = await self._run_past_the_budget(project, 'alpha-phase', 'beta-ran')
+
+        [killed] = result.killed_legs
+        assert killed.unit == 'module:alpha:test'
+        assert 'alpha-phase' in killed.output_tail
+        assert 'beta-ran' not in killed.output_tail
+
+    @pytest.mark.parametrize('command', ['true', 'exit 1'])
+    async def test_a_leg_that_reported_its_own_result_is_not_a_killed_one(
+        self, project: Project, command: str,
+    ) -> None:
+        assert (await project.run(test_command=command)).killed_legs == ()
+
+
 _COMMIT = 'd' * 40
 _CHECKOUT = Path('/srv/live-checkout')
 _PASSED = Phase1Result(
