@@ -10087,7 +10087,7 @@ async def run_verification(
             else:
                 logger.info(log_msg, result.category, hint_part, log_ref)
         else:
-            # Legacy format — no log path available (merge-queue, review-checkpoint,
+            # Legacy format — no attempt log to name (merge-queue, review-checkpoint,
             # or path outside .task/).
             detail_tail = f' — {cause_hint}' if cause_hint else ''
             if timed_out:

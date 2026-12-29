@@ -479,6 +479,15 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
 
+**A review checkpoint's Phase 1 keeps its logs in the same tree**, at
+`review-phase1/<stamp>-<sha12>/<module>/<leg>.run-<n>.log`
+(`orchestrator/src/orchestrator/leg_logs.py::LegLogs`), where `<sha12>` is the
+commit it measured and `<module>` is `__global__` for the project-wide commands.
+Green and red legs alike get one file per run, so a retry never overwrites the
+run it repeats. Each file is streamed while its leg runs, so the log of a leg
+killed at its command timeout stops where the leg died. These directories hold no
+plan, summary or junit, and the retention above covers them.
+
 ### The per-test outcome store (`data/orchestrator/verify_outcomes.db`)
 
 Every test a recorded verify leg ran, kept past the verify-logs junit
