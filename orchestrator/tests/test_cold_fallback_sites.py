@@ -140,20 +140,27 @@ def _warm_pool_git_ops(repo: Path, stores: ReportedStores) -> GitOps:
 
 class TestWarmSeedSites:
     @pytest.mark.asyncio
-    async def test_a_main_probe_whose_seed_refuses_files_one_l1(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ('kind', 'site'),
+        [
+            (WorktreeKind.MAIN_PROBE, ColdFallbackSite.MAIN_PROBE_SEED),
+            (WorktreeKind.REVIEW_PHASE1, ColdFallbackSite.REVIEW_PHASE1_SEED),
+        ],
+    )
+    async def test_a_warm_seeded_tree_whose_seed_refuses_files_one_l1_at_its_own_site(
+        self, tmp_path: Path, kind: WorktreeKind, site: ColdFallbackSite,
+    ) -> None:
         repo = make_seed_test_repo(tmp_path)
         await commit_seed_script(repo, _REFUSING_SEED_SCRIPT)
         stores = bound_reporter(tmp_path / 'stores')
         git_ops = _warm_pool_git_ops(repo, stores)
         head = await _head(repo)
 
-        async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, head, warm_seed=True):
+        async with git_ops.ephemeral_worktree(kind, head, warm_seed=True):
             pass
 
         [record] = stores.all_pending()
-        assert stores.pending(
-            ColdFallbackSite.MAIN_PROBE_SEED, ShortfallReason.SEED_FAILED,
-        ) == [record]
+        assert stores.pending(site, ShortfallReason.SEED_FAILED) == [record]
 
     @pytest.mark.asyncio
     async def test_a_seed_sigtermed_by_orchestrator_shutdown_files_nothing(
