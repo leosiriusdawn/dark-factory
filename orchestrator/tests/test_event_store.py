@@ -979,18 +979,6 @@ class TestMergeFinalizedSupersededBy:
         assert store_b.merge_finalized_superseded_by('coalesce-nope', cross_run=True) == []
         assert store_b.merge_finalized_superseded_by('', cross_run=True) == []
 
-    def test_resolves_a_generation_successor_request_id(self, tmp_path: Path) -> None:
-        """Auto-chain supersession uses the same key: gen-(n+1)'s request id."""
-        store = EventStore(tmp_path / 'runs.db', 'run-A')
-        _emit_finalized(
-            store, request_id='mr-gen1', task_id='T', branch='b', state='superseded',
-            superseded_by='mr-gen2',
-        )
-
-        rows = store.merge_finalized_superseded_by('mr-gen2', cross_run=True)
-
-        assert [r['request_id'] for r in rows] == ['mr-gen1']
-
 
 class TestMergeFinalizedAbsorbing:
     """EventStore.merge_finalized_absorbing — a loser's request_id resolves to its primary's row."""

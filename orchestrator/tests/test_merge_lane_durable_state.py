@@ -79,16 +79,43 @@ class TestBudgetCounters:
             assert dict(restarted.counters(kind)) == {'subject-a': count}
 
     def test_a_removal_is_durable_across_a_restart(self, tmp_path: Path) -> None:
-        first = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        first = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
         first['task/591'] = 2
         first['task/592'] = 1
         first.pop('task/591')
-        second = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        second = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
         del second['task/592']
 
-        third = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CHAIN_GENERATION)
+        third = LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)
 
         assert dict(third) == {}
+
+    def test_rows_of_retired_kinds_are_read_by_no_budget(self, tmp_path: Path) -> None:
+        """A sidecar an older lane wrote keeps its live counts; the retired rows are inert."""
+        LaneDurableState(tmp_path, now=_at(_T0)).counters(BudgetKind.CONFLICT_BOUNCE)['task/591'] = 1
+        sidecar = tmp_path / 'lane_state.json'
+        stored = json.loads(sidecar.read_text(encoding='utf-8'))
+        [live_row] = stored.values()
+        written_at = live_row['updated_at']
+        stored[json.dumps(['chain_generation', 'task/591'])] = {
+            'value': {'kind': 'chain_generation', 'subject': 'task/591', 'count': 2},
+            'updated_at': written_at,
+        }
+        stored['probe_history'] = {
+            'value': {'outcomes': [{'passed': True, 'at': written_at}], 'round': 0},
+            'updated_at': written_at,
+        }
+        sidecar.write_text(json.dumps(stored), encoding='utf-8')
+
+        restarted = LaneDurableState(tmp_path, now=_at(_T0))
+
+        assert {kind: dict(restarted.counters(kind)) for kind in BudgetKind} == {
+            kind: {'task/591': 1} if kind is BudgetKind.CONFLICT_BOUNCE else {}
+            for kind in BudgetKind
+        }
+        restarted.counters(BudgetKind.VERIFY_TIMEOUT)['591'] = 3
+        reloaded = LaneDurableState(tmp_path, now=_at(_T0))
+        assert dict(reloaded.counters(BudgetKind.VERIFY_TIMEOUT)) == {'591': 3}
 
     def test_a_row_untouched_past_the_residency_bound_reads_as_absent(
         self, tmp_path: Path,

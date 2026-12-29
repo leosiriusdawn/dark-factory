@@ -41,7 +41,6 @@ def test_merge_gates_exports_moved_public_symbols() -> None:
         _check_post_merge_pyright,
         _commit_is_linear,
         _finalize_advanced_merge,
-        _GenerationChainContext,
         _map_advance_failure,
         _normalize_plan_path,
         _rebase_delta_touched_overlap,
@@ -57,7 +56,6 @@ def test_merge_gates_exports_moved_public_symbols() -> None:
         'DropGuardResult': DropGuardResult,
         'PlanFilesTouchedResult': PlanFilesTouchedResult,
         'PostMergePyrightResult': PostMergePyrightResult,
-        '_GenerationChainContext': _GenerationChainContext,
         '_OVERLAP_GIT_ERROR_SENTINEL': _OVERLAP_GIT_ERROR_SENTINEL,
         '_check_plan_targets_in_tree': _check_plan_targets_in_tree,
         '_normalize_plan_path': _normalize_plan_path,
@@ -247,7 +245,7 @@ def test_gate_verdict_value_type() -> None:
 
 
 def test_gate_and_context_construct() -> None:
-    """Gate defaults on_blocked=None; _PostAdvanceContext bundles the
+    """Gate is a name and a run callable; _PostAdvanceContext bundles the
     documented fields verbatim (single typed argument for gate callables)."""
     from orchestrator.merge_lane.gates import Gate, GateVerdict, _PostAdvanceContext
 
@@ -257,7 +255,6 @@ def test_gate_and_context_construct() -> None:
     gate = Gate(name='x', run=_spy_run)
     assert gate.name == 'x'
     assert gate.run is _spy_run
-    assert gate.on_blocked is None
 
     git_ops = MagicMock()
     req = MagicMock()
@@ -272,8 +269,6 @@ def test_gate_and_context_construct() -> None:
         started_monotonic=0.0,
         train_id=None,
         member_task_ids=None,
-        chain_ctx=None,
-        merged_branch_tip=None,
         log_label='',
     )
     assert ctx.git_ops is git_ops
@@ -286,14 +281,11 @@ def test_gate_and_context_construct() -> None:
     assert ctx.started_monotonic == 0.0
     assert ctx.train_id is None
     assert ctx.member_task_ids is None
-    assert ctx.chain_ctx is None
-    assert ctx.merged_branch_tip is None
     assert ctx.log_label == ''
 
 
 def test_post_advance_gates_registry_shape() -> None:
-    """POST_ADVANCE_GATES is [equivalence, pyright], in order; only the
-    equivalence gate carries the γ2 auto-chain on_blocked hook."""
+    """POST_ADVANCE_GATES is [equivalence, pyright], in order."""
     from orchestrator.merge_lane.gates import POST_ADVANCE_GATES, Gate
 
     assert isinstance(POST_ADVANCE_GATES, list)
@@ -303,9 +295,6 @@ def test_post_advance_gates_registry_shape() -> None:
     equivalence_gate, pyright_gate = POST_ADVANCE_GATES
     assert callable(equivalence_gate.run)
     assert callable(pyright_gate.run)
-    assert equivalence_gate.on_blocked is not None
-    assert callable(equivalence_gate.on_blocked)
-    assert pyright_gate.on_blocked is None
 
 
 @pytest.mark.asyncio
@@ -331,8 +320,6 @@ class TestGateFunctions:
             started_monotonic=0.0,
             train_id=None,
             member_task_ids=None,
-            chain_ctx=None,
-            merged_branch_tip=None,
             log_label='',
         )
         defaults.update(overrides)
@@ -466,8 +453,8 @@ class TestFinalizeDrivesRegistry:
     RED against the still-inline body: ``test_finalize_runs_registered_gate``
     and ``test_finalize_logs_gate_names_per_landing`` fail today because the
     inline _finalize_advanced_merge never reads POST_ADVANCE_GATES at all.
-    The remaining two tests pin the existing equivalence-block / γ2-chain
-    behavior so it survives the coming registry-driven rewrite unchanged.
+    The remaining tests pin the existing block behavior so it survives the
+    coming registry-driven rewrite unchanged.
     """
 
     def _make_finalize_args(self, **overrides: object) -> dict:
@@ -564,7 +551,7 @@ class TestFinalizeDrivesRegistry:
             _finalize_advanced_merge,
         )
 
-        args = self._make_finalize_args(chain_ctx=None)
+        args = self._make_finalize_args()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
@@ -593,8 +580,8 @@ class TestFinalizeDrivesRegistry:
         """Second-gate-in-chain path: equivalence passes, pyright blocks.
 
         This is the case the registry refactor changes the most — a
-        terminal built from a gate WITHOUT an on_blocked hook, reached only
-        after a prior gate in the chain has already run and passed.
+        terminal built from a later gate's verdict, reached only after a
+        prior gate in the chain has already run and passed.
         """
         from orchestrator.merge_lane.gates import (
             POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
@@ -604,7 +591,7 @@ class TestFinalizeDrivesRegistry:
         broken_pyright = MagicMock(
             broken=True, failing_subprojects=['pkg'], detail='pyright-detail',
         )
-        args = self._make_finalize_args(chain_ctx=None)
+        args = self._make_finalize_args()
         with (
             patch(
                 'orchestrator.merge_lane.gates._check_post_merge_equivalence',
@@ -632,38 +619,6 @@ class TestFinalizeDrivesRegistry:
         )
         assert 'equivalence' in gate_lines[0]
         assert 'pyright' in gate_lines[0]
-
-    async def test_finalize_gamma2_chain_via_registry(self) -> None:
-        from orchestrator.merge_lane.gates import _finalize_advanced_merge, _GenerationChainContext
-        from orchestrator.merge_lane.types import MergeOutcome
-
-        chained_outcome = MergeOutcome('superseded', merge_sha='chained-sha')
-        maybe_chain_mock = AsyncMock(return_value=chained_outcome)
-        chain_ctx = _GenerationChainContext(
-            queue=MagicMock(), counts={}, max_auto_generations=3,
-            maybe_auto_chain_generation=maybe_chain_mock,
-        )
-        event_store = MagicMock()
-        args = self._make_finalize_args(
-            chain_ctx=chain_ctx, merged_branch_tip='trusted-tip', event_store=event_store,
-        )
-
-        with (
-            patch(
-                'orchestrator.merge_lane.gates._check_post_merge_equivalence',
-                AsyncMock(return_value=['f.py']),
-            ),
-            patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
-        ):
-            outcome = await _finalize_advanced_merge(**args)
-
-        assert outcome is chained_outcome
-        maybe_chain_mock.assert_awaited_once()
-
-        emitted = [call.kwargs['data']['outcome'] for call in event_store.emit.call_args_list]
-        assert emitted == ['post_merge_equivalence_failed', 'post_merge_generation_chained'], (
-            f'expected the equivalence-failed emit before the chained emit, got: {emitted}'
-        )
 
     async def test_finalize_merge_sha_falls_back_to_merge_commit_fallback_when_advanced_sha_none(
         self,
