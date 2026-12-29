@@ -997,6 +997,7 @@ class WorktreeKind(Enum):
     MERGE_SCREEN = '_mergescreen-'
     CULPRIT_SCAN = '_culpritscan-'
     SUBSET_REPLAY = '_subsetreplay-'
+    REVIEW_PHASE1 = '_reviewphase1-'
 
 
 #: The retired main-tip sweep's band (task 12492): nothing mints it, but leaked
@@ -1009,6 +1010,7 @@ RETIRED_MAIN_SWEEP_PREFIX = '_mainsweep-'
 #: that module must not import this one.
 _WARM_SEED_SITES: Mapping[WorktreeKind, ColdFallbackSite] = {
     WorktreeKind.MAIN_PROBE: ColdFallbackSite.MAIN_PROBE_SEED,
+    WorktreeKind.REVIEW_PHASE1: ColdFallbackSite.REVIEW_PHASE1_SEED,
 }
 
 
@@ -1080,6 +1082,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
     WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
     WorktreeKind.SUBSET_REPLAY.value: 'merge-schedule-replay',
+    WorktreeKind.REVIEW_PHASE1.value: 'review-phase1',
 }
 
 
@@ -3644,8 +3647,9 @@ class GitOps:
                 subprocess. Every cold fallback is logged at DEBUG with its
                 reason. While :meth:`pool_in_use`, a cold fallback is also
                 reported (``cold_fallback.py``); with no pool in use the cold
-                build is deliberate.  Only ``MAIN_PROBE`` may pass True: any
-                other kind raises ``ValueError`` before anything is minted.
+                build is deliberate.  Only a kind in ``_WARM_SEED_SITES`` may
+                pass True: any other raises ``ValueError`` before anything is
+                minted.
                 Default ``False``: cold.
 
         Yields:
@@ -3799,9 +3803,8 @@ class GitOps:
     async def _warm_seed_fail_soft(self, path: Path, kind: WorktreeKind, sha: str) -> None:
         """:meth:`_attempt_warm_seed`, logging an unseeded *path* as a COLD fallback.
 
-        At DEBUG: its one caller, the main probe, is on a hot path.  While
-        :meth:`pool_in_use`, the fallback is also reported; with no pool in
-        use it is deliberate.
+        At DEBUG: the main probe is on a hot path.  While :meth:`pool_in_use`,
+        the fallback is also reported; with no pool in use it is deliberate.
         """
         shortfall = await self._attempt_warm_seed(path)
         if shortfall is not None:
