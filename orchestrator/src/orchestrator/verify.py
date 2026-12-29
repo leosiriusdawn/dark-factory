@@ -8772,6 +8772,11 @@ async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bo
     return await _provision_main_tip_worktree(worktree, config, role='merge')
 
 
+async def provision_background_tree(worktree: Path, config: OrchestratorConfig) -> bool:
+    """Provision a tree a background verify will measure: ``provision_merge_tree`` in the background role."""
+    return await _provision_main_tip_worktree(worktree, config, role='background')
+
+
 @dataclass(frozen=True)
 class _ProvisionedTree:
     """An ephemeral main-tip worktree, and whether its provisioning succeeded.
