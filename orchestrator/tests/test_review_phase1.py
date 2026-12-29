@@ -1,0 +1,291 @@
+"""A review's Phase 1 verifies one commit in its own throwaway worktree, and its prompt section says so.
+
+Driven over real git repos with real shell commands as the project's checks;
+nothing is patched.
+"""
+
+from __future__ import annotations
+
+import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _provisioning_marker import PROVISION, PROVISIONED
+from _review_merge_repo import commit_on_main, git_out
+from _seed_script_stubs import (
+    CURRENT_LOCKING_SEED_SCRIPT,
+    commit_seed_script,
+    make_seed_test_repo,
+    warm_pool_git_config,
+)
+from _worktree_registrations import registered_worktree_paths
+
+from orchestrator.config import OrchestratorConfig, ReviewConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.review_phase1 import Phase1Result, render_phase1, run_phase1
+from orchestrator.review_pre_test import PreTestCommandResult
+from orchestrator.verify import VerifyResult
+
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
+
+_BAND = WorktreeKind.REVIEW_PHASE1.value
+_SEED = RepoSeed(files=(('app.txt', 'first'),), message='init')
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What the project's test command found in the tree it ran in."""
+
+    cwd: Path
+    head: str
+    role: str
+    app: str
+    files: frozenset[str]
+
+
+@dataclass(frozen=True)
+class Project:
+    repo: Path
+    seen_dir: Path
+
+    @property
+    def test_command(self) -> str:
+        out = shlex.quote(str(self.seen_dir))
+        return (
+            f'pwd > {out}/cwd; git rev-parse HEAD > {out}/head; '
+            f'printf %s "$DF_VERIFY_ROLE" > {out}/role; '
+            f'cat app.txt > {out}/app; find . -path ./.git -prune -o -type f -print > {out}/files'
+        )
+
+    def config(self, **overrides: Any) -> OrchestratorConfig:
+        return OrchestratorConfig(**{
+            'project_root': self.repo,
+            'test_command': self.test_command,
+            'lint_command': 'true',
+            'type_check_command': 'true',
+            'concurrent_verify': False,
+            'verify_use_cgroup_scope': False,
+            **overrides,
+        })
+
+    def git_ops(self) -> GitOps:
+        config = self.config()
+        return GitOps(config.git, self.repo)
+
+    async def run(
+        self, commit: str | None = None, *, event_store: EventStore | None = None, **overrides: Any,
+    ) -> Phase1Result:
+        return await run_phase1(self.config(**overrides), self.git_ops(), commit, event_store)
+
+    @property
+    def ran(self) -> bool:
+        return (self.seen_dir / 'files').exists()
+
+    def seen(self) -> Seen:
+        def read(name: str) -> str:
+            return (self.seen_dir / name).read_text().strip()
+
+        return Seen(
+            cwd=Path(read('cwd')), head=read('head'), role=read('role'), app=read('app'),
+            files=frozenset(line.removeprefix('./') for line in read('files').splitlines()),
+        )
+
+
+def _project(tmp_path: Path, repo: Path) -> Project:
+    seen_dir = tmp_path / 'seen'
+    seen_dir.mkdir()
+    return Project(repo, seen_dir)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Project:
+    return _project(tmp_path, seed_repo(tmp_path / 'repo', _SEED))
+
+
+@pytest.mark.asyncio
+class TestTheMeasuredTree:
+    async def test_the_given_commit_is_measured_not_mains_tip(self, project: Project) -> None:
+        given = git_out(project.repo, 'rev-parse', 'main')
+        commit_on_main(project.repo, {'app.txt': 'second'}, 'second')
+
+        result = await project.run(given)
+
+        assert result.verify.passed
+        assert result.commit == given
+        assert (project.seen().head, project.seen().app) == (given, 'first')
+
+    async def test_no_commit_means_mains_tip(self, project: Project) -> None:
+        tip = commit_on_main(project.repo, {'app.txt': 'second'}, 'second')
+
+        result = await project.run(None)
+
+        assert result.commit == tip
+        assert (project.seen().head, project.seen().app) == (tip, 'second')
+
+    async def test_the_tree_is_a_throwaway_apart_from_the_main_checkout(self, project: Project) -> None:
+        (project.repo / 'stray.txt').write_text('untracked')
+
+        await project.run()
+
+        seen = project.seen()
+        assert seen.cwd.parent == project.git_ops().worktree_base
+        assert seen.cwd.name.startswith(_BAND)
+        assert 'app.txt' in seen.files
+        assert 'stray.txt' not in seen.files
+        assert not seen.cwd.exists()
+        assert registered_worktree_paths(project.repo) == {str(project.repo.resolve())}
+
+    async def test_the_tree_is_seeded_from_the_warm_base(self, tmp_path: Path) -> None:
+        repo = make_seed_test_repo(tmp_path)
+        await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+        warm = _project(tmp_path, repo)
+
+        await run_phase1(warm.config(), GitOps(warm_pool_git_config(), repo), None, None)
+
+        assert 'target/seeded.bin' in warm.seen().files
+
+    async def test_a_tree_leaked_by_a_dead_orchestrator_is_removed(self, project: Project) -> None:
+        leaked = project.git_ops().worktree_base / f'{_BAND}dead'
+        leaked.parent.mkdir(parents=True, exist_ok=True)
+        git_out(project.repo, 'worktree', 'add', '--detach', str(leaked), 'HEAD')
+
+        await project.run()
+
+        assert not leaked.exists()
+        assert registered_worktree_paths(project.repo) == {str(project.repo.resolve())}
+
+    async def test_an_unresolvable_main_branch_raises_and_mints_nothing(self, project: Project) -> None:
+        git_out(project.repo, 'branch', '-m', 'main', 'trunk')
+
+        with pytest.raises(RuntimeError) as raised:
+            await project.run()
+
+        assert 'main' in str(raised.value)
+        assert str(project.repo) in str(raised.value)
+        assert not project.ran
+        assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
+
+
+@pytest.mark.asyncio
+class TestWhatRunsInTheTree:
+    async def test_the_verify_runs_as_background(self, project: Project) -> None:
+        await project.run()
+
+        assert project.seen().role == 'background'
+
+    async def test_pre_test_commands_run_there_between_provisioning_and_the_checks(
+        self, project: Project,
+    ) -> None:
+        commands = [f'cp {PROVISIONED} built.txt', 'pwd > where.txt']
+
+        result = await project.run(
+            verify_cold_preprovision_command=PROVISION,
+            review=ReviewConfig(pre_test_commands=commands),
+            test_command=(
+                f'{project.test_command}; '
+                'test "$(cat built.txt)" = background && test "$(cat where.txt)" = "$PWD"'
+            ),
+        )
+
+        assert result.verify.passed, result.verify.test_output
+        assert [ran.command for ran in result.pre_test] == commands
+        assert not any(ran.failed for ran in result.pre_test)
+
+    async def test_a_failing_pre_test_command_is_recorded_and_the_checks_still_run(
+        self, project: Project,
+    ) -> None:
+        result = await project.run(
+            review=ReviewConfig(pre_test_commands=['echo setup-broke; exit 7']),
+        )
+
+        [failed] = result.pre_test
+        assert (failed.returncode, failed.failed) == (7, True)
+        assert 'setup-broke' in failed.output_tail
+        assert project.ran
+        assert result.verify.passed
+
+    @pytest.mark.parametrize(('command', 'provisioned'), [('exit 3', False), ('true', True)])
+    async def test_the_result_says_whether_provisioning_worked_and_the_checks_run_either_way(
+        self, project: Project, command: str, provisioned: bool,
+    ) -> None:
+        result = await project.run(verify_cold_preprovision_command=command)
+
+        assert result.provisioned is provisioned
+        assert project.ran
+
+    @pytest.mark.real_verify_admission
+    async def test_one_background_admission_plan_is_recorded_on_the_event_store(
+        self, project: Project, tmp_path: Path,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', run_id='t')
+
+        await project.run(
+            event_store=store,
+            verify_admission_slots_dir=str(tmp_path / 'slots'),
+            verify_admission_nice_background='nice -n 10',
+            verify_clock_stop_enabled=False,
+        )
+
+        [row] = store.fetch_events_by_type(EventType.verify_admission_plan)
+        assert row['data']['role'] == 'background'
+
+
+_COMMIT = 'd' * 40
+_CHECKOUT = Path('/srv/live-checkout')
+_PASSED = Phase1Result(
+    commit=_COMMIT,
+    verify=VerifyResult(
+        passed=True, summary='all-green-summary', test_output='test-tail',
+        lint_output='lint-tail', type_output='type-tail',
+    ),
+    provisioned=True,
+)
+_FAILED = replace(_PASSED, verify=replace(_PASSED.verify, passed=False, summary='two-red-summary'))
+
+
+def _render(result: Phase1Result) -> str:
+    return render_phase1(result, checkout=_CHECKOUT)
+
+
+def _missing(text: str, needles: Sequence[str]) -> list[str]:
+    return [needle for needle in needles if needle not in text]
+
+
+class TestRendering:
+    def test_a_pass_names_its_commit_and_checkout_and_omits_the_output(self) -> None:
+        text = _render(_PASSED)
+
+        assert _missing(text, [_COMMIT, str(_CHECKOUT), 'PASSED', 'all-green-summary']) == []
+        assert 'FAILED' not in text
+        assert _missing(text, ['test-tail', 'lint-tail', 'type-tail']) == [
+            'test-tail', 'lint-tail', 'type-tail',
+        ]
+
+    def test_a_failure_carries_the_tail_of_each_output(self) -> None:
+        long = replace(_FAILED, verify=replace(
+            _FAILED.verify, test_output='HEAD-OF-TESTS' + 'x' * 5000 + 'test-tail',
+        ))
+
+        text = _render(long)
+
+        assert _missing(text, [
+            _COMMIT, str(_CHECKOUT), 'FAILED', 'two-red-summary', 'test-tail', 'lint-tail', 'type-tail',
+        ]) == []
+        assert 'HEAD-OF-TESTS' not in text
+
+    def test_a_failed_pre_test_commands_output_appears(self) -> None:
+        setup = PreTestCommandResult(
+            command='npm run build', returncode=7, timed_out=False, duration_secs=1.0,
+            output_tail='setup-broke',
+        )
+
+        assert _missing(_render(replace(_FAILED, pre_test=(setup,))), ['npm run build', 'setup-broke']) == []
+
+    def test_only_an_unprovisioned_result_mentions_provisioning(self) -> None:
+        assert 'provision' in _render(replace(_FAILED, provisioned=False)).lower()
+        assert 'provision' not in _render(_FAILED).lower()
