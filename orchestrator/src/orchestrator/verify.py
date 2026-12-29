@@ -11710,7 +11710,8 @@ async def _run_scoped_verification_body(
                 # executes; a module whose only run is "no files under
                 # prefix" is dropped entirely (mirrors scope_module_config's
                 # `return None` "caller must skip this subproject" contract).
-                plan = verify_plan.derive_verify_plan(
+                plan = await asyncio.to_thread(
+                    verify_plan.derive_verify_plan,
                     existing_files, module_configs, config,
                     _worktree_reader(worktree, cache=_content_cache), role=role,
                     list_py_under=worktree_py_lister(worktree),
