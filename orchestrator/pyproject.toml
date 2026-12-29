@@ -443,7 +443,6 @@ pytest_add_cli_args_test_selection = [
     "tests/test_merge_queue_resource_audit.py",
     "tests/test_merge_queue_restart_hook.py",
     "tests/test_merge_queue_single_writer_asserts.py",
-    "tests/test_merge_queue_speculative_probe.py",
     "tests/test_merge_queue_store.py",
     "tests/test_merge_queue_supervisor.py",
     "tests/test_merge_queue_train_attribution.py",

@@ -378,11 +378,10 @@ class TestRunInflightVerifyDepthWiring:
 # step-9 RED / step-10 GREEN (task 3185, PRD γ): VerifyDispatcher.dispatch computes a
 # TRUTHFUL chain_items and threads it through _run_inflight_verify.
 #
-# chain_items is a fact about the TREE ACTUALLY VERIFIED, so it is derived from
-# _verify_frontier_depth() directly and NEVER from the local `depth` variable,
-# which a firing ProbePlacement may have relabelled into an attribution fact
-# about a stack that was never verified.  That divergence is the whole point of
-# the field — see ProbePlacement's KNOWN PHASE-1 LIMITATION note.
+# chain_items counts the items in the TREE ACTUALLY VERIFIED: the dispatching
+# item, plus any chain links built on it.  depth is the frontier height the
+# item dispatched at.  They answer different questions, so neither is ever
+# derived from the other.
 # ---------------------------------------------------------------------------
 
 
@@ -440,7 +439,7 @@ class TestDispatchItemComputesTruthfulChainItems:
         return worker
 
     async def _dispatch_kwargs(
-        self, tmp_path: Path, *, frontier: int, speculative: bool, probe=None,
+        self, tmp_path: Path, *, frontier: int, speculative: bool,
     ) -> dict:
         """Drive VerifyDispatcher.dispatch far enough to capture _run_inflight_verify's kwargs."""
         from orchestrator.verify_runner import HostLease
@@ -457,8 +456,6 @@ class TestDispatchItemComputesTruthfulChainItems:
             speculative=speculative,
         )
         worker = self._worker_with_frontier(frontier)
-        if probe is not None:
-            worker._probe_verify_placement = lambda _i: probe  # type: ignore[method-assign]
 
         captured: dict = {}
 
@@ -521,30 +518,6 @@ class TestDispatchItemComputesTruthfulChainItems:
             )
             assert captured['chain_items'] == 1, f'frontier={frontier}'
             assert captured['depth'] == frontier, 'the height still rides `depth`'
-
-    async def test_a_firing_probe_relabels_depth_but_not_chain_items(
-        self, tmp_path: Path,
-    ) -> None:
-        """The assertion that encodes "supersedes reliance on the broken label".
-
-        A firing ProbePlacement overrides the dispatched ``depth`` (that is its
-        entire job — an attribution fact about an already-built stack), but the
-        probe never redirected what is VERIFIED, so no chain item was added and
-        ``chain_items`` stays at the one item this dispatch actually exercises.
-
-        The point is if anything sharper in chain-item units: ``depth`` is
-        relabelled all the way to the probe's 5 while ``chain_items`` does not
-        move off 1 — the two fields visibly answer different questions.
-        """
-        from orchestrator.merge_lane.worker import ProbePlacement
-
-        captured = await self._dispatch_kwargs(
-            tmp_path, frontier=1, speculative=True,
-            probe=ProbePlacement(depth=5, base='f' * 40),
-        )
-
-        assert captured['depth'] == 5             # relabelled, as today
-        assert captured['chain_items'] == 1       # one item verified, untouched
 
 
 # ---------------------------------------------------------------------------

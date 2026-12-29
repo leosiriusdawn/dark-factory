@@ -185,10 +185,9 @@ class TestMayChain:
 # ═══════════════════════════════════════════════════════════════════════════
 # step-11: RED — the deep GATE, and the kill-switch byte-identity guarding it
 #
-# `_deep_chain_placement(item)` is the deep policy hook: the deep twin of
-# `_probe_verify_placement` (merge_queue.py:11988), structured identically —
-# an eligibility guard (PRD D5's `may_chain`), then a HOISTED zero-cost
-# kill-switch guard, then the pure policy, then (step-14) the bounded git work.
+# `_deep_chain_placement(item)` is the deep policy hook: an eligibility guard
+# (PRD D5's `may_chain`), then a HOISTED zero-cost kill-switch guard, then the
+# pure policy, then (step-14) the bounded git work.
 #
 # Everything below asserts a NEGATIVE — the gate declines — so each test also
 # proves the decline COSTS NOTHING: no `build_chain`, no `_spec-` lane, and,
@@ -1042,13 +1041,11 @@ class TestDeepChainPlacementBuild:
 # ═══════════════════════════════════════════════════════════════════════════
 # step-15: RED — the dispatch REDIRECT itself.
 #
-# THE genuinely novel capability of γ. Task 2359's variable-depth probe only
-# ever RELABELLED a dispatch's depth/base attribution — its own docstring
-# calls that the "KNOWN PHASE-1 LIMITATION", because the verify still
-# exercised the dispatching item's own (shallow) tree. These tests pin the
-# thing that closes it: `_run_inflight_verify(item, lease, chain=<ChainResult>)`
-# verifies the CHAIN TIP, inside the CHAIN LANE, and neither the item's own
-# merge commit nor its own merge worktree is exercised at all.
+# THE genuinely novel capability of γ: the dispatch changes WHICH TREE is
+# verified, not how the round is labelled.
+# `_run_inflight_verify(item, lease, chain=<ChainResult>)` verifies the CHAIN
+# TIP, inside the CHAIN LANE, and neither the item's own merge commit nor its
+# own merge worktree is exercised at all.
 # ═══════════════════════════════════════════════════════════════════════════
 
 
@@ -2064,7 +2061,7 @@ def _round_transcript(scene: _DeepScene, idx: int) -> dict:
 
     Absolute paths and SHAs differ between two fixture repos, so the
     comparison is made on the FACTS instead: was a chain handed down, what
-    depth/base/chain_items were labelled, was the item's OWN merge commit the
+    depth/chain_items were labelled, was the item's OWN merge commit the
     thing verified, and which pool lane did the verify run in.
     """
     rec = scene.calls[idx]
@@ -2074,7 +2071,6 @@ def _round_transcript(scene: _DeepScene, idx: int) -> dict:
         'chain': rec['chain'],
         'chain_items': rec['chain_items'],
         'depth': rec['depth'],
-        'probe_base': rec['probe_base'],
         'verified_the_items_own_merge_commit':
             posted['merge_sha'] == item.merge_result.merge_commit,
         'verify_worktree_name': Path(posted['merge_wt']).name,
