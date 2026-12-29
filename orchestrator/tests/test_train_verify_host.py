@@ -89,7 +89,6 @@ class _Train:
 
     request: GroupMergeRequest
     mark_member_done: AsyncMock
-    redrive_member: AsyncMock
 
     @property
     def tip(self) -> str:
@@ -105,7 +104,6 @@ async def _stacked_train(
     assert stacked.survivors == names, stacked
     tip = QueuedBranch.parse(names[-1], _GIT.branch_prefix)
     mark_member_done = AsyncMock()
-    redrive_member = AsyncMock()
     request = GroupMergeRequest(
         task_id=names[-1],
         branch=tip,
@@ -121,9 +119,8 @@ async def _stacked_train(
         tip_task_id=names[-1],
         status_check=AsyncMock(return_value=dict.fromkeys(names, 'merge-deferred')),
         mark_member_done=mark_member_done,
-        redrive_member=redrive_member,
     )
-    return _Train(request, mark_member_done, redrive_member)
+    return _Train(request, mark_member_done)
 
 
 async def _single(scene: _Scene, name: str) -> MergeRequest:
@@ -460,7 +457,6 @@ async def test_an_unreachable_remote_moves_the_train_verify_to_local(
     assert train.mark_member_done.await_args_list == [
         call(member, outcome.merge_sha) for member in train.request.member_task_ids
     ]
-    train.redrive_member.assert_not_awaited()
     assert [name for name, _ in store.events if name == 'train_derailed'] == []
     (laptop,) = [host for host in lane.snapshot()['hosts'] if host['name'] == 'laptop']
     assert (laptop['quarantined'], laptop['quarantine_class'], laptop['slot_state']) == (

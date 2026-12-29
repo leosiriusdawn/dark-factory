@@ -284,7 +284,6 @@ class TestAdmissionUnstacks:
 class _Train:
     request: GroupMergeRequest
     mark_member_done: AsyncMock
-    redrive_member: AsyncMock
 
 
 def _train(
@@ -296,7 +295,6 @@ def _train(
 ) -> _Train:
     tip = members[-1]
     mark_member_done = AsyncMock()
-    redrive_member = AsyncMock()
     request = GroupMergeRequest(
         task_id=tip,
         branch=QueuedBranch.parse(tip, config.git.branch_prefix),
@@ -312,9 +310,8 @@ def _train(
         tip_task_id=tip,
         status_check=AsyncMock(return_value=statuses),
         mark_member_done=mark_member_done,
-        redrive_member=redrive_member,
     )
-    return _Train(request, mark_member_done, redrive_member)
+    return _Train(request, mark_member_done)
 
 
 async def _run_through_merger(

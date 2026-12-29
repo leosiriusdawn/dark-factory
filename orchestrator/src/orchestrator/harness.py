@@ -1637,7 +1637,7 @@ def build_train_callback_factory(
                 # already takes, and the member's only one. NOT applied to
                 # that else branch, which stamps nothing.
                 block = await _delivered_checks_withhold(
-                    mid, site='coalesce-derail-found-on-main',
+                    mid, site='parked-member-found-on-main',
                 )
                 if block is not None:
                     # Forward the statuses probed above so the revert inherits
@@ -1648,7 +1648,7 @@ def build_train_callback_factory(
                     # mirroring that arm's fail-open policy.
                     await _revert_withheld_member(
                         mid, train_id=train_id,
-                        site='coalesce-derail-found-on-main',
+                        site='parked-member-found-on-main',
                         reason=block.reason,
                         current_statuses=statuses if err is None else None,
                     )
@@ -1681,7 +1681,7 @@ def build_train_callback_factory(
                 # Race-condition guard: re-check the current status from the
                 # probe we just issued.  If the member has advanced to a live
                 # status (e.g. 'in-progress') in the window between the
-                # _redrive_coalesce_members snapshot and this flip, the live
+                # re-drive's status snapshot and this flip, the live
                 # workflow already owns the transition — skip the clobber.
                 # When err is not None (transient backend error) we fall
                 # through conservatively and attempt the flip, mirroring the

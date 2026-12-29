@@ -9,7 +9,7 @@ scheduler.py). This module is the CONSUMER of that exception: it converts a
 rejection into a deduped, born-at-L2 ``provenance_conflict`` escalation
 (INV-4: storm escape is ``dedupe_count``, never log spam) plus an in-memory
 "terminal-for-this-tick" memo so the four orchestrator done-writers (dispatch
-gate, stranded sweep, landed-outbox reconcile, coalesce re-drive) do not
+gate, stranded sweep, landed-outbox reconcile, parked-member re-drive) do not
 re-attempt the same rejected write on every dispatch tick.
 
 INV-5: one helper, not N copies — every done-writer site shares a single

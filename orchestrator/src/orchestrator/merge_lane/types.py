@@ -38,7 +38,6 @@ from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from shared.merge_outcomes import OutcomeKind as OutcomeKind
 from shared.merge_state import MergeState
 
-from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.failing_test_owner import FailingTest
@@ -838,9 +837,6 @@ class MergeCancelRefusal(StrEnum):
     """The request is landing, or is a declared merge train whose CAS is in
     progress or whose outcome is decided; a cancel could abandon a merge that
     still lands."""
-    TRAIN_CANCEL_UNSUPPORTED = 'train_cancel_unsupported'
-    """The request is a coalesce train, or a single being stacked into one; see
-    ``worker.py::_train_cancel_refusal``."""
 
 
 @dataclass(frozen=True)
@@ -1091,7 +1087,7 @@ class LaneMetadataWrite:
 class RelaneOutcome:
     """What an operator's ``merge_relane`` did to a waiting merge (task 5246).
 
-    ``relaned`` is True when the addressed request, or for a coalesced member
+    ``relaned`` is True when the addressed request, or for a train member
     the train carrying it (``via_train``), now belongs to ``lane``.
     ``request_id`` and ``from_lane`` name that queue entry, and ``task_ids``
     lists the tasks it carries: the request's own task, or every member of
@@ -1134,8 +1130,8 @@ class TrainCallbacks:
     Holds async callables captured over a live scheduler + train_id so
     the merge worker (a pure git engine with no scheduler import) can flip
     member tasks done after a train advance.  Built by
-    :func:`harness.build_train_callback_factory` and consumed by task γ when
-    it constructs :class:`GroupMergeRequest` inside SpeculativeMergeWorker.
+    :func:`harness.build_train_callback_factory` and consumed by
+    ``SpeculativeMergeWorker.redrive_abandoned_members``.
     """
 
     status_check: Callable[[list[str]], Awaitable[dict[str, str]]]
@@ -1145,8 +1141,8 @@ class TrainCallbacks:
     """Async callback: mark a single member task done with the merge SHA."""
 
     redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = None
-    """Async callback: re-drive an absorbed member that is still merge-deferred
-    after a coalesce-train derail.  Signature: (mid, found_on_main, sha) -> None.
+    """Async callback: hand back a member still parked merge-deferred that no
+    train will land.  Signature: (mid, found_on_main, sha) -> None.
     found_on_main=True → mark done with found_on_main provenance (double-landing
     guard); False → flip to pending so the scheduler re-dispatches a solo merge.
     None when the callback is not available (back-compat with existing callers
@@ -1189,18 +1185,6 @@ class GroupMergeRequest(MergeRequest):
 
     mark_member_done: Callable[[str, str], Awaitable[None]]
     """Async callback: mark a single member task done with the merge SHA."""
-
-    redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = field(
-        default=None, kw_only=True,
-    )
-    """Optional async callback: re-drive an absorbed member still merge-deferred
-    after a coalesce-train derail.  Signature: (mid, found_on_main, sha) -> None.
-    None when not wired (back-compat with existing test constructions)."""
-
-    member_pre_stack_tips: tuple[PreStackTip, ...] = field(default=(), kw_only=True)
-    """The tip each stacked member had before the coalescing pass stacked it,
-    so a train that does not land can hand its members back.  Empty on a
-    declared train, whose tip workflow re-fires it."""
 
 
 MergeOutcomeStatus: TypeAlias = Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
@@ -2489,7 +2473,7 @@ class VerifyInFlightKind(StrEnum):
 
     ``verify``: a dispatched verify (ordinary or speculative); ``gate_reverify``
     and ``finalizing``: the finalize head's re-verify and landing;
-    ``train``: a coalesce/declared train held by the merger, whose verify runs
+    ``train``: a declared train held by the merger, whose verify runs
     inline there; ``merging`` and ``dispatching``: any other item the lane
     holds mid-merge or mid-dispatch, about to start a verify.
     """

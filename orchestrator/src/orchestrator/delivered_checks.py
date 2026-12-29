@@ -366,7 +366,7 @@ async def verify_delivered_checks_on_main(
     - ``Harness._already_landed_dispatch_gate`` — all three evidence arms
       (ancestry / merge-marker / content-equivalent);
     - ``Harness.build_train_callback_factory``'s ``mark_member_done`` and
-      ``redrive_member`` closures (train-member flip; coalesce-derail redrive);
+      ``redrive_member`` closures (train-member flip; parked-member re-drive);
     - ``TaskWorkflow._finalise_recovery_done`` — the single funnel for all six
       recovery stamps (3x journal ``kind='merged'`` + 3x fallback
       ``kind='found_on_main'``);

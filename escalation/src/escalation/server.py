@@ -5460,11 +5460,6 @@ def create_server(
                     'cancel now could abandon a merge that still lands. Poll '
                     'merge_status for its outcome.'
                 ),
-                MergeCancelRefusal.TRAIN_CANCEL_UNSUPPORTED: (
-                    f'Request {request_id!r} is, or is being stacked into, a '
-                    'coalesce merge train, which cannot be cancelled (coalescing '
-                    "is being removed, task 13389). Wait for the train's outcome."
-                ),
             }
             state = (
                 _map_live_state(verdict.state) if verdict.state is not None
@@ -5542,7 +5537,7 @@ def create_server(
                                 Rendered at import from shared/src/shared/merge_state.py::CANCEL_STATES.
             reason    (str|None) — None on success; non-None string on every other path.
             code      (str)   — the lane's refusal, a MergeCancelRefusal value
-                                ('not_live' | 'finalize_window' | 'train_cancel_unsupported').
+                                ('not_live' | 'finalize_window').
 
         Branch order (every path returns; the one raise is a breached
         merge_status_answer.py invariant on path 1, which surfaces as a tool
@@ -5559,9 +5554,9 @@ def create_server(
              get_merge_queue / merge_status list for it: its tip workflow blocks
              and files the merge_cancelled_by_operator L1, and its other members
              stay merge-deferred until a human unblocks the tip.  The lane
-             refuses a request mid-CAS (a train's landing included), a train
-             whose outcome is decided, or a coalesce train: cancelled False with
-             the lane's state and a ``code`` naming the refusal
+             refuses a request mid-CAS (a train's landing included) or a train
+             whose outcome is decided: cancelled False with the lane's state and
+             a ``code`` naming the refusal
              (orchestrator.merge_lane.MergeCancelRefusal).  A current-run
              outcome returns that state with 'Request already finalized; cannot
              cancel.'; an epistemic answer returns its state with the reason's hint.

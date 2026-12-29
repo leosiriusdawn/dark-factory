@@ -69,7 +69,6 @@ class _Scene:
 class _Train:
     request: GroupMergeRequest
     mark_member_done: AsyncMock
-    redrive_member: AsyncMock
 
 
 async def _member_worktree(git_ops: GitOps, member: str) -> Path:
@@ -99,7 +98,6 @@ async def _stacked_train_scene(tmp_path: Path, **config_overrides: Any) -> _Scen
 def _train(scene: _Scene, *, train_id: str = 'train-5070') -> _Train:
     tip = QueuedBranch.parse(_TIP, scene.config.git.branch_prefix)
     mark_member_done = AsyncMock()
-    redrive_member = AsyncMock()
     request = GroupMergeRequest(
         task_id=_TIP,
         branch=tip,
@@ -115,9 +113,8 @@ def _train(scene: _Scene, *, train_id: str = 'train-5070') -> _Train:
         tip_task_id=_TIP,
         status_check=AsyncMock(return_value=dict.fromkeys(_MEMBERS, 'merge-deferred')),
         mark_member_done=mark_member_done,
-        redrive_member=redrive_member,
     )
-    return _Train(request, mark_member_done, redrive_member)
+    return _Train(request, mark_member_done)
 
 
 async def _run_train(

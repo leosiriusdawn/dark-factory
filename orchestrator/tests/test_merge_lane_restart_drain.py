@@ -301,7 +301,6 @@ async def _stacked_train(scene: _Scene) -> GroupMergeRequest:
         tip_task_id=_MEMBERS[-1],
         status_check=AsyncMock(return_value=dict.fromkeys(_MEMBERS, 'merge-deferred')),
         mark_member_done=AsyncMock(),
-        redrive_member=AsyncMock(),
     )
 
 
