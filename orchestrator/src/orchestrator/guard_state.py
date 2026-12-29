@@ -400,13 +400,10 @@ class PersistentSet(MutableSet[str]):
         """Batch-insert via :meth:`update`, so this too is one write.
 
         ``MutableSet`` supplies a ``__ior__`` that loops calling ``add``,
-        which would write per element.  Overriding it is what the production
-        batch call site actually depends on, since it uses ``|=`` rather than
-        ``update``:
-        ``orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._mark_coalesce_derailed``.
-        It also keeps the batched write for a caller whose attribute is
-        declared as the ABC — the narrow type that lets a test substitute a
-        plain ``set``.
+        which would write per element.  Overriding it keeps the batched write
+        for a caller that spells the batch ``|=`` rather than ``update``, as a
+        caller whose attribute is declared as the ABC — the narrow type that
+        lets a test substitute a plain ``set`` — must.
         """
         self.update(value)
         return self

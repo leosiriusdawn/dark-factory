@@ -200,7 +200,7 @@ def _alarm_dedupe_live_original(
 
 def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -> bool:
     """Whether *req* is the queue entry an operator named: by its own request id,
-    or by a task id it carries — its own, or a coalesced member's (task 5246)."""
+    or by a task id it carries — its own, or a train member's (task 5246)."""
     if request_id is not None:
         return req.request_id == request_id
     return req.task_id == task_id or (
@@ -442,7 +442,7 @@ class MergeIntake:
         return tuple(self._lane_buffers[lane])
 
     def is_hidden(self, request_id: str) -> bool:
-        """Hidden from the pick, the suffix bounce, batch building and coalescing: chain-reserved or in scan."""
+        """Hidden from the pick, the suffix bounce and batch building: chain-reserved or in scan."""
         return self._is_chain_reserved(request_id) or self._is_in_scan(request_id)
 
     def pool_order(self) -> tuple[PoolEntry, ...]:
@@ -462,7 +462,7 @@ class MergeIntake:
     def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
         """The undecided request of *task_id* waiting in a halted lane's buffer, or None.
 
-        :func:`answers_to` matches, so a coalesced train member matches by its
+        :func:`answers_to` matches, so a train member matches by its
         own task id.  A request already picked (merging or verifying) is not in
         a buffer, so it never counts: its wait ends on its own (task 12013).
         """
@@ -739,11 +739,9 @@ class MergeIntake:
         unit tests run without an event loop.
 
         MQ-reliability kappa (task 2169): every item in a lane buffer got
-        there via :meth:`buffer_owned_request` (fresh drain) or the coalesce
-        QUEUE SURGERY (the worker's ``_maybe_coalesce_waiting_singles``
-        GroupMergeRequest, registered directly at LANE_BUFFERED and placed by
-        :meth:`replace_lane`) — both leave the registry at LANE_BUFFERED, so a
-        pop here is always a LANE_BUFFERED->MERGING transition. This is the
+        there via :meth:`buffer_owned_request`, which leaves the registry at
+        LANE_BUFFERED, so a pop here is always a LANE_BUFFERED->MERGING
+        transition. This is the
         ONLY place that picks from the lane buffers (``_acquire_next_request``'s
         regular pick and the merger loop's speculative look-ahead both call
         this method), so wiring the transition here covers both paths in one
@@ -801,7 +799,7 @@ class MergeIntake:
         (task 5246).
 
         Runs on the merger task, the buffers' owner, so it never lands inside
-        an await that holds a view of them (the coalescing pass does).  The
+        an await that holds a view of them.  The
         aging position, not the tail, because a moved request has no arrival
         slot in its new lane: placing it by first submission (the key
         :meth:`pop_next_pickable` orders conflicting requests by) means a
@@ -934,7 +932,7 @@ class MergeIntake:
             )
 
     def replace_lane(self, lane: str, requests: Iterable[MergeRequest]) -> None:
-        """Rebuild *lane*'s buffer as *requests*, in order (the coalesce queue surgery)."""
+        """Rebuild *lane*'s buffer as *requests*, in order."""
         self._assert_merger_owns('_lane_buffers')
         self._lane_buffers[lane] = collections.deque(requests)
 
