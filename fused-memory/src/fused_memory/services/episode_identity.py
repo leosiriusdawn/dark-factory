@@ -503,10 +503,11 @@ class EpisodeIdentityReconciler:
     async def _dedup_episode_edges(
         self, write: EpisodeWriteResult, *, group_id: str
     ) -> tuple[int, frozenset[str]]:
-        """Delete all but the first of the write's edges sharing one fact between one node pair.
+        """Delete all but one of the write's edges sharing one fact between one node pair.
 
-        Edges are grouped by (source node, target node, normalized fact). The
-        delete is irreversible, so a kept edge's uuid is never passed to it.
+        Edges are grouped by (source node, target node, normalized fact), and
+        each group keeps its first active edge, else its first. The delete is
+        irreversible, so a kept edge's uuid is never passed to it.
         Returns the number of edges ``bulk_remove_edges`` removed and the uuids
         it was given.
         """
@@ -514,24 +515,19 @@ class EpisodeIdentityReconciler:
         if not edges:
             return 0, frozenset()
 
-        # Group edges by (source_node_uuid, target_node_uuid, normalized_fact)
-        seen: dict[tuple[str, str, str], str] = {}   # key → first uuid
-        duplicates: list[str] = []
-
+        survivors: dict[tuple[str, str, str], Any] = {}
         for edge in edges:
             src_uuid = getattr(edge, 'source_node_uuid', '') or ''
             tgt_uuid = getattr(edge, 'target_node_uuid', '') or ''
             fact_norm = self._normalize_fact(getattr(edge, 'fact', '') or '')
-            edge_uuid = getattr(edge, 'uuid', '') or ''
             key = (src_uuid, tgt_uuid, fact_norm)
+            survivor = survivors.setdefault(key, edge)
+            if edge_is_active(edge) and not edge_is_active(survivor):
+                survivors[key] = edge
 
-            if key in seen:
-                duplicates.append(edge_uuid)
-            else:
-                seen[key] = edge_uuid
-
-        kept = set(seen.values())
-        doomed = [uuid for uuid in dict.fromkeys(duplicates) if uuid not in kept]
+        kept = {getattr(edge, 'uuid', '') or '' for edge in survivors.values()}
+        listed = dict.fromkeys(getattr(edge, 'uuid', '') or '' for edge in edges)
+        doomed = [uuid for uuid in listed if uuid not in kept]
         if not doomed:
             return 0, frozenset()
 

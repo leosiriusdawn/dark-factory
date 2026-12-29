@@ -831,6 +831,26 @@ class TestDedupEpisodeEdges:
         )
         assert stats.edges_deduped == 1
 
+    @pytest.mark.asyncio
+    async def test_an_active_twin_is_kept_over_an_invalidated_one_listed_first(
+        self, graphiti, reconciler,
+    ):
+        """A third active edge restates the node pair, so the later passes would not restore e-old."""
+        graphiti.bulk_remove_edges = AsyncMock(return_value=1)
+        result = MockAddEpisodeResult(edges=[
+            _copy_of_stored_edge(),
+            _copy_of_stored_edge(uuid='e-twin'),
+            MockEdge(fact='Alpha replaced Beta', uuid='e-new',
+                     source_node_uuid='n-a', target_node_uuid='n-b'),
+            _copy_of_stored_edge(invalid_at=datetime(2026, 1, 1, tzinfo=UTC)),
+        ])
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_awaited_once_with(['e-old'], group_id=GROUP)
+        graphiti.update_edge.assert_not_awaited()
+        assert stats.edges_deduped == 1
+
 
 def _copy_of_stored_edge(*, uuid: str = 'e-old', invalid_at: datetime | None = None) -> MockEdge:
     """One of the objects graphiti_core may return for one stored edge."""
