@@ -26,11 +26,12 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
 from pydantic import ValidationError
 from shared.declared_files import declared_files
+from shared.followup_hold_records import PromotionCause
 from shared.followup_items import (
     FOLLOWUP_ITEMS_METADATA_KEY,
     MAX_FOLLOWUP_ITEMS,
@@ -43,6 +44,7 @@ from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     RIDER_OF_METADATA_KEY,
     CarriedHost,
+    DeferredPromotion,
     OfferedRider,
     RiderApplied,
     RiderApplyResult,
@@ -55,6 +57,7 @@ from shared.rider_ledger import (
     RiderSkip,
     RiderStamp,
     RiderVerdictKind,
+    promotion_is_deferrable,
     read_rider_ledger,
 )
 from shared.task_fields import dependency_ids
@@ -64,7 +67,7 @@ from shared.task_transitions import ActorClass
 
 from fused_memory.backends.row_patch import RowPatch
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskNotFoundError
-from fused_memory.middleware.followup_hold import HoldEmit, held_by
+from fused_memory.middleware.followup_hold import HoldEmit, PromotionDeferral, held_by, promote
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.riders_block import CarriedRider, with_riders_block
 from fused_memory.models.reconciliation import EventType
@@ -74,9 +77,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['apply_rider_verdicts', 'release_rider', 'stamp_rider_deliverability']
+__all__ = ['apply_rider_verdicts', 'release_rider', 'rider_promotion_guard', 'stamp_rider_deliverability']
 
 _METADATA_SOURCE: Final = 'rider_carry'
+_GUARD: Final = 'rider'
 
 
 @dataclass(frozen=True)
@@ -162,7 +166,7 @@ async def _row_or_none(tm: TaskBackendProtocol, project_root: str, task_id: int)
         return None
 
 
-def _ledger_or_none(rider_id: int, metadata: Mapping[str, Any]) -> RiderLedger | None:
+def _ledger_or_none(rider_id: object, metadata: Mapping[str, Any]) -> RiderLedger | None:
     try:
         return read_rider_ledger(metadata)
     except ValidationError:
@@ -185,7 +189,7 @@ async def release_rider(
     The rider loses ``rider_of``, the edge its carry added and the carry's ledger stamps; the host
     loses the items the carry added and the rider's line in its ``Riders:`` block. Both rows change
     in one write, or neither does, and then one ``rider_released`` event is emitted. The rider's
-    status is neither read nor written. A rider *host_id* does not carry is left alone, whichever
+    status is neither read nor written, and a promotion the carry deferred is applied. A rider *host_id* does not carry is left alone, whichever
     host the caller meant, and the reply describes the host as it stands.
     """
     async with write_lock:
@@ -200,7 +204,8 @@ async def release_rider(
                 [*(_released_patch(rider, host_id, reason) for rider in ending), *([text] if text else [])],
                 actor=ActorClass.ORCHESTRATOR,
             )
-            await _emit_released(emit, host_id, rider_id, reason)
+            for rider in ending:
+                await _after_release(tm, project_root, host_id, rider, reason, emit)
         after = await _row_or_none(tm, project_root, host_id)
     return RiderRelease(
         host_id=host_id,
@@ -272,8 +277,48 @@ def _host_without(
     return RowPatch(host_id, details=details, metadata=_bundle_metadata(kept))
 
 
-async def _emit_released(emit: HoldEmit, host_id: int, rider_id: int, reason: RiderReleaseReason) -> None:
-    await emit(EventType.rider_released, {'host': host_id, 'rider': rider_id, 'reason': reason.value})
+async def _after_release(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    host_id: int,
+    rider: _CarriedRow,
+    reason: RiderReleaseReason,
+    emit: HoldEmit,
+) -> None:
+    """Journal a release that landed, then apply the promotion the carry deferred, if any.
+
+    A promotion that fails is only logged: the repromote sweep finds dependents and citations again.
+    """
+    await emit(EventType.rider_released, {'host': host_id, 'rider': rider.rider_id, 'reason': reason.value})
+    deferred = None if rider.ledger is None else rider.ledger.deferred_promotion
+    if deferred is None:
+        return
+    try:
+        await promote(tm, project_root, rider.rider_id, by=deferred.by, ref=deferred.ref, emit=emit)
+    except Exception:
+        logger.warning(
+            'rider_carry: the %s promotion of released rider %s failed', deferred.by, rider.rider_id, exc_info=True,
+        )
+
+
+def rider_promotion_guard(task: Mapping[str, object], by: str, ref: str | None) -> PromotionDeferral | None:
+    """The promotion guard that keeps a carried rider held until its carry ends (decision 11).
+
+    The first cause it defers is recorded on the rider's ledger, and :func:`release_rider` applies
+    it; a rider that lands with its host needs no promotion. The server registers it at start.
+    """
+    metadata = _metadata_of(task)
+    host_id = metadata.get(RIDER_OF_METADATA_KEY)
+    cause = PromotionCause(by)
+    if host_id is None or not promotion_is_deferrable(cause):
+        return None
+    ledger = _ledger_or_none(task.get('id'), metadata)
+    stamp = None
+    if ledger is not None and ledger.deferred_promotion is None:
+        stamp = _ledger_metadata(ledger.deferring(
+            DeferredPromotion(by=cause, ref=ref, at=datetime.now(UTC).isoformat(), guard=_GUARD),
+        ))
+    return PromotionDeferral(guard=_GUARD, reason=f'host {host_id} carries this rider', stamp=stamp)
 
 
 async def _record_offer(

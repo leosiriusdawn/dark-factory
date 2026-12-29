@@ -53,7 +53,10 @@ from shared.rider_ledger import (
     RiderReleaseReason,
 )
 
-from fused_memory.middleware.followup_hold import register_promotion_guard, unregister_promotion_guard
+from fused_memory.middleware.followup_hold import (
+    register_promotion_guard,
+    unregister_promotion_guard,
+)
 from fused_memory.middleware.rider_carry import rider_promotion_guard
 from fused_memory.models.reconciliation import EventType
 
