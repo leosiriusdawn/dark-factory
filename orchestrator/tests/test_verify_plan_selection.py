@@ -794,6 +794,63 @@ class TestOnModeSelector:
         assert run.cmd == parse_config_command(ARTIFACT_SCRIPTS_MC.test_command or '')
 
 
+class _RecordingTree:
+    """A lister and a reader over *contents*, recording every path each was asked for."""
+
+    def __init__(self, contents: dict[str, str]) -> None:
+        self.contents = contents
+        self.listed: list[str] = []
+        self.read: list[str] = []
+
+    def list_py_under(self, root: str) -> list[str]:
+        self.listed.append(root)
+        return sorted(path for path in self.contents if path.startswith(f'{root}/'))
+
+    def reader(self, path: str) -> str | None:
+        self.read.append(path)
+        return self.contents.get(path)
+
+    def plan(self, files: list[str], modules: list[ModuleConfig], **kwargs: Any) -> VerifyPlan:
+        return derive_verify_plan(
+            files, modules, None, self.reader, role='task', list_py_under=self.list_py_under, **kwargs,
+        )
+
+
+class TestOneGuardScanPerPlan:
+    @pytest.mark.parametrize('mode', [SelectorMode.LOG, SelectorMode.ON])
+    def test_the_floor_and_the_selector_share_one_scan_of_the_leg(self, mode: SelectorMode):
+        tree = _RecordingTree(CONTENTS)
+
+        tree.plan([SOURCE, TOUCHED_TEST], [ARTIFACT_ORCH_MC], task_selector=selector_input(mode))
+
+        assert tree.listed == ['orchestrator/tests']
+        # Only the guard scan reads the bystander; the deselection probe also reads the leg's targets.
+        assert tree.read.count(BYSTANDER) == 1
+
+    def test_each_leg_is_scanned_on_its_own_roots(self):
+        scripts_guard = 'scripts/tests/test_scripts_guard.py'
+        tree = _RecordingTree({**CONTENTS, scripts_guard: GUARD_CONTENT})
+
+        plan = tree.plan(
+            [SOURCE, 'scripts/some_tool.py'], [ARTIFACT_ORCH_MC, ARTIFACT_SCRIPTS_MC], task_selector=selector_input(),
+        )
+
+        assert sorted(tree.listed) == ['orchestrator/tests', 'scripts/tests', 'tests/scripts']
+        assert pytest_run(plan).kept_by == ((GUARD_A, REPO_WIDE), (GUARD_B, REPO_WIDE))
+        assert pytest_run(plan, 'scripts').kept_by == ((scripts_guard, REPO_WIDE),)
+
+    def test_a_later_plan_scans_the_tree_again(self):
+        new_guard = 'orchestrator/tests/test_tree_guard_new.py'
+        tree = _RecordingTree(dict(CONTENTS))
+        first = tree.plan([SOURCE], [ARTIFACT_ORCH_MC])
+
+        tree.contents[new_guard] = GUARD_CONTENT
+        second = tree.plan([SOURCE], [ARTIFACT_ORCH_MC])
+
+        assert pytest_run(first).scoped_targets == GUARD_FAMILY
+        assert pytest_run(second).scoped_targets == (*GUARD_FAMILY, new_guard)
+
+
 class TestRestrictedPlanSelector:
     def _plan(self) -> VerifyPlan:
         return task_plan([SOURCE], [ARTIFACT_ORCH_MC, NEVER_CACHED_MC], task_selector=selector_input())
