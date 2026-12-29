@@ -1603,83 +1603,6 @@ class EarlyStartConfig(BaseModel):
     )
 
 
-class SpeculationProbeConfig(BaseModel):
-    """Variable-depth speculative verify placement (task 2359, sibling of
-    task 2340's depth telemetry).
-
-    Lets the EXISTING second verify slot occasionally target a DEEPER
-    already-built speculative stack (cumulative depth d, d in
-    ``probe_depths``) instead of the adjacent depth-1 stack. A passing
-    depth-d probe produces a genuine depth>=2 ``merge_verify`` record
-    (labelled via task 2340's ``depth`` field), so
-    ``scripts/analyze_speculation_depth.py`` can print a multi-point
-    P(pass|depth) curve.
-
-    ``probe_fraction=0.0`` (the default) disables the mechanism entirely:
-    :func:`orchestrator.merge_lane.worker.select_probe_depth` always returns
-    ``None`` at fraction<=0, so dispatch falls through to the unchanged
-    ``_verify_frontier_depth()`` path -- byte-identical to pre-task-2359
-    behaviour.
-
-    ``suppress_flake_rate`` is a per-verify rolling FAIL-rate threshold (see
-    ``SpeculativeMergeWorker._recent_verify_fail_rate``): probing is
-    suppressed whenever that rate is at or above this value, so a thrashing
-    pipeline is never handed MORE speculative load.
-
-    A depth-d stack only exists to probe when the operator has separately
-    raised ``speculation_depth`` (the existing merge-ahead knob) so the
-    merger builds >= d items ahead; under the default K=2, the built stack
-    stays shallow and every probe safely no-op-falls-back to the adjacent
-    depth-1 path (see ``SpeculativeMergeWorker._available_built_depth``).
-
-    All fields are green-tier hot-tunable via RELOADABLE_FIELDS — an
-    operator may adjust the probe rate/depths/suppression threshold via
-    ``mcp__escalation__reload_config`` without a process restart.
-    """
-
-    probe_fraction: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=1.0,
-        description=(
-            'Fraction of second-slot dispatch rounds that probe a deeper '
-            'already-built speculative stack instead of the adjacent '
-            'depth-1 stack. 0.0 (default) disables probing entirely -- '
-            'byte-identical to pre-task-2359 behaviour.'
-        ),
-    )
-    probe_depths: list[int] = Field(
-        default_factory=lambda: [2, 3, 5, 8],
-        description=(
-            'Candidate cumulative stack depths cycled through on probe '
-            'rounds, in order. Must be non-empty; every entry must be a '
-            'positive integer.'
-        ),
-    )
-    suppress_flake_rate: float = Field(
-        default=0.30,
-        ge=0.0,
-        le=1.0,
-        description=(
-            'Per-verify rolling FAIL-rate threshold (see '
-            'SpeculativeMergeWorker._recent_verify_fail_rate) at or above '
-            'which probing is suppressed for the round, so a thrashing '
-            'pipeline is never given more speculative load.'
-        ),
-    )
-
-    @field_validator('probe_depths', mode='after')
-    @classmethod
-    def _validate_probe_depths(cls, v: list[int]) -> list[int]:
-        if not v:
-            raise ValueError('probe_depths must not be empty')
-        if any(d <= 0 for d in v):
-            raise ValueError(
-                f'probe_depths entries must all be positive integers; got {v!r}'
-            )
-        return v
-
-
 class _RoleModeFields(NamedTuple):
     """The VerifyCacheConfig fields holding one verify role's modes."""
 
@@ -1747,8 +1670,7 @@ class MergeDeepConfig(BaseModel):
 
     ``chain_cap`` is the KILL SWITCH and nothing else (task 8528): 0 (the
     shipped default) means no chain code runs on any dispatch path, so
-    behaviour is byte-identical to pre-PRD merging — the ``probe_fraction=0.0``
-    precedent in :class:`SpeculationProbeConfig`. Any positive value turns
+    behaviour is byte-identical to pre-PRD merging. Any positive value turns
     chains on and bounds nothing. The batch rule of
     plans/merge-pool-batches-prd.md 6.5 sizes and fills each batch, within the
     caps in ``merge_evidence`` (task 11055); that PRD is the one canonical
@@ -6892,11 +6814,6 @@ class OrchestratorConfig(BaseSettings):
     # _run_slot eligibility guard only when a recovered session is present.
     session_resume: SessionResumeConfig = Field(default_factory=SessionResumeConfig)
 
-    # Variable-depth speculative verify placement (task 2359, sibling of task
-    # 2340's depth telemetry). An absent stanza in orchestrator.yaml yields
-    # the disabled-by-default instance (probe_fraction=0.0, byte-identical).
-    speculation_probe: SpeculationProbeConfig = Field(default_factory=SpeculationProbeConfig)
-
     # Deep merge-ahead chains (task 3183, plans/deep-merge-ahead-prd.md α).
     # An absent stanza in orchestrator.yaml yields the kill-switch instance
     # (chain_cap=0, byte-identical current merge behaviour); the shipped
@@ -8482,11 +8399,6 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # particular is the narrow kill switch for the only part that writes to the
     # escalation queue, and a kill switch behind a restart is not one.
     _submodel_leaf_paths('recovery_emission', RecoveryEmissionConfig),
-    # Variable-depth speculative verify placement (task 2359) — a new
-    # dedicated submodel, same whole-submodel-group idiom: every probe knob
-    # (probe_fraction/probe_depths/suppress_flake_rate) is green-tier
-    # hot-reloadable with no separate RELOADABLE_FIELDS edit.
-    _submodel_leaf_paths('speculation_probe', SpeculationProbeConfig),
     # Deep merge-ahead chains (task 3183, PRD alpha, decision #7) — a new
     # dedicated submodel, same whole-submodel-group idiom: chain_cap (the kill
     # switch; the batch rule sizes batches) and any later knob are green-tier
