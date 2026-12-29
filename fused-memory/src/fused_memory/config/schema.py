@@ -997,6 +997,20 @@ class FollowupHoldConfig(BaseModel):
     )
 
 
+class RiderCarryConfig(BaseModel):
+    """The sweep that ends carries their host can no longer deliver (plans/followup-riders-prd.md §3 decision 18)."""
+
+    carry_sweep_interval_secs: float = Field(
+        default=3600.0,
+        gt=0,
+        description=(
+            'RESTART-ONLY: seconds between two passes of the rider carry sweep over every known '
+            'project; the first pass runs at startup '
+            '(server/background_loops.py::start_rider_carry_sweep).'
+        ),
+    )
+
+
 class ManifestResyncConfig(BaseModel):
     """The periodic capability-manifest re-sync sweep (fused_memory/server/manifest_resync.py)."""
 
@@ -4621,6 +4635,7 @@ class FusedMemoryConfig(BaseSettings):
     taskmaster: TaskmasterConfig | None = Field(default=None)
     task_metadata: TaskMetadataConfig = Field(default_factory=TaskMetadataConfig)
     followup_hold: FollowupHoldConfig = Field(default_factory=FollowupHoldConfig)
+    riders: RiderCarryConfig = Field(default_factory=RiderCarryConfig)
     manifest_resync: ManifestResyncConfig = Field(default_factory=ManifestResyncConfig)
     # Restart-only: not in config/reload.py RELOADABLE_FIELDS, though the interceptor
     # reads it per call (docs/task-authoring.md §3.4).

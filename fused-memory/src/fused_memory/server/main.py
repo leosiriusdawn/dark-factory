@@ -66,6 +66,7 @@ from fused_memory.server.background_loops import (
     start_manifest_resync_sweep,
     start_mem0_retry_loop,
     start_remint_sweep,
+    start_rider_carry_sweep,
     thread_monitor_loop,
 )
 from fused_memory.server.boundary_guards import install_boundary_guards
@@ -995,6 +996,10 @@ async def run_server():
         _wire_audit_trail_archive(task_interceptor, memory_service)
 
     if taskmaster is not None:
+        from fused_memory.middleware.followup_hold import register_promotion_guard
+        from fused_memory.middleware.rider_carry import rider_promotion_guard
+
+        register_promotion_guard(rider_promotion_guard)
         await backfill_followup_holds_at_startup(config, task_interceptor, _known_projects_map.values())
 
     # Machine-derived topic clusters (task 3135). Built in both branches above
@@ -1193,6 +1198,10 @@ async def run_server():
         start_followup_repromote_sweep(config, task_interceptor, _known_projects_map.values())
         if taskmaster is not None else None
     )
+    rider_carry_task: asyncio.Task[None] | None = (
+        start_rider_carry_sweep(config, task_interceptor.reconcile_carries, _known_projects_map.values())
+        if taskmaster is not None else None
+    )
     manifest_resync_task: asyncio.Task[None] | None = (
         start_manifest_resync_sweep(config, task_interceptor, _known_projects_map.values())
         if taskmaster is not None else None
@@ -1359,6 +1368,10 @@ async def run_server():
             followup_repromote_task.cancel()
             with contextlib.suppress(BaseException):
                 await followup_repromote_task
+        if rider_carry_task is not None:
+            rider_carry_task.cancel()
+            with contextlib.suppress(BaseException):
+                await rider_carry_task
         if manifest_resync_task is not None:
             manifest_resync_task.cancel()
             with contextlib.suppress(BaseException):
