@@ -169,3 +169,21 @@ async def test_a_combine_aimed_at_a_carried_rider_creates_its_candidate_instead(
     assert await world.row(rider) == before
     [audit] = combine_audit_records()
     assert audit['refused_reason'] == 'target_is_carried'
+
+
+@pytest.mark.asyncio
+async def test_a_combine_target_with_no_metadata_is_no_rider(world: RiderWorld, curator_script: CuratorScript) -> None:
+    created = await world.stack.backend.add_task(project_root=world.root, title='Bare')
+    target = str(created['id'])
+    curator_script.decisions.append(CuratorDecision(
+        action='combine', target_id=target, target_fingerprint='Bare', justification='the same helper',
+        rewritten_task=RewrittenTask(
+            title='Bare and b', description='Both.', details='- a\n- b', files=['src/bare.py'], priority='low',
+        ),
+    ))
+
+    _, resolved = await world.stack.submit(
+        title='Tidy b', description='One observation.', priority='medium', metadata={'files': ['src/bare.py']},
+    )
+
+    assert (resolved['status'], resolved['task_id']) == ('combined', target)

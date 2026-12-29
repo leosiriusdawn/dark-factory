@@ -4528,13 +4528,13 @@ class TaskInterceptor:
                 target_status,
                 refused_reason,
             )
-        elif target_metadata.get(RIDER_OF_METADATA_KEY) is not None:
+        elif (host_id := (coerce_task_metadata(target_metadata) or {}).get(RIDER_OF_METADATA_KEY)) is not None:
             # Its host's plan carries it as filed, and the host's landing closes it.
             refused_reason = COMBINE_REFUSED_CARRIED
             logger.warning(
                 'combine-guard: target %s is a rider host %s carries — aborting combine; its host '
                 'would close it without the added work',
-                decision.target_id, target_metadata[RIDER_OF_METADATA_KEY],
+                decision.target_id, host_id,
             )
         elif target_is_claimed:
             # Status alone has the same TOCTOU shape one level down: a target
