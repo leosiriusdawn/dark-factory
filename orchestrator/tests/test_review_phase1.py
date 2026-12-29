@@ -31,7 +31,7 @@ from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
-from orchestrator.review_phase1 import Phase1Result, render_phase1, run_phase1
+from orchestrator.review_phase1 import KilledLeg, Phase1Result, render_phase1, run_phase1
 from orchestrator.review_pre_test import PreTestCommandResult
 from orchestrator.verify import VerifyResult
 
@@ -407,6 +407,29 @@ class TestRendering:
         )
 
         assert _missing(_render(replace(_FAILED, pre_test=(setup,))), ['npm run build', 'setup-broke']) == []
+
+    def test_a_killed_leg_appears_with_its_reason_last_output_and_log(self) -> None:
+        killed = KilledLeg(
+            unit='module:alpha:test', reason='ran out of its budget', output_tail='smoke-phase',
+            log=Path('/srv/logs/alpha/test.run-1.log'),
+        )
+
+        text = _render(replace(_FAILED, killed_legs=(killed,)))
+
+        assert _missing(text, [killed.unit, killed.reason, killed.output_tail, str(killed.log)]) == []
+
+    def test_a_killed_leg_that_left_no_output_is_still_named(self) -> None:
+        killed = KilledLeg(
+            unit='module:alpha:test', reason='ran out of its budget', output_tail='', log=None,
+        )
+
+        text = _render(replace(_FAILED, killed_legs=(killed,)))
+
+        assert _missing(text, [killed.unit, killed.reason, 'killed']) == []
+        assert 'None' not in text
+
+    def test_a_result_without_a_killed_leg_mentions_none(self) -> None:
+        assert 'killed' not in _render(_FAILED).lower()
 
     def test_only_an_unprovisioned_result_mentions_provisioning(self) -> None:
         assert 'provision' in _render(replace(_FAILED, provisioned=False)).lower()
