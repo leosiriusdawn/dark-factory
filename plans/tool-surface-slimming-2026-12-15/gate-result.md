@@ -10,7 +10,8 @@ Measured 2026-12-29, about 22:50Z, for task 14141 (the closing gate of `plans/to
 - The shorter tool descriptions saved another 0.55G of the 0.63G projected.
 - No slimmed tool fails often enough to cancel its saving.
 - No role reached for a hidden tool five times.
-- One lever missed its projection without a ruling to explain it: hiding `Glob` saved 17M of 96M. Task 15014 already covers it.
+- One lever saved under half its projection with no ruling behind it: hiding `Glob` saved 17M of 96M. Task 15014 already covers it.
+- **The three follow-up tasks are parked.** Each waits on task 11167, the holder for low-priority follow-ups, so none runs until someone promotes it.
 
 | Unused share of input | Sessions | Input | Schemas only | All-in |
 |---|---|---|---|---|
@@ -20,6 +21,22 @@ Measured 2026-12-29, about 22:50Z, for task 14141 (the closing gate of `plans/to
 | Post-deploy shares at the baseline's mix of session types | | | 1.83% | **2.33%** |
 
 "All-in" adds the names of on-demand tools and the MCP server instructions to the schemas. The last row counts Workflow seats at their old share, because none ran in the window. Without them the like-for-like change is 3.82% to 2.09%.
+
+## Filed tasks
+
+What the gate's three filing rules produced:
+
+- **Failed calls over break-even:** none.
+- **Lever under half its projection:** no new task. Lever 6 (`Glob`) is task 15014, open since 12-22. Levers 7 and 9 are PRD rulings: D5 kept ScheduleWakeup, and D7 chose not to build the operator-only server.
+- **Hidden tool reached for five times by one role:** none.
+
+| Task | What it fixes | Found by |
+|---|---|---|
+| 15014 | `Glob` is still offered to the implementer, debugger, steward, merge-fix, simple-task and integration reviewer. They called it once in about 3,500 sessions since 12-16, but their prompts still tell them to use it. Worth up to 51M more, which would take lever 6 to about 70% | Task 14137 |
+| 15594 | `/review` does not name the seat definitions, so its Workflow seats keep the tools and listings lever 3 removes | This gate |
+| 14145 | `tool_surface_report.py` misses the watcher's transcripts and prints two role prompts as "unknown" | This gate, merged into an open task |
+
+Two other session types also missed on `Glob`, and 15014 leaves both alone. The planner (27M) keeps it because it calls it, in 21 of 1,856 sessions since 12-16. The watcher (1M) keeps it because its skill lists it, though it has not called it in 393 sessions.
 
 ## When each change went live
 
@@ -87,7 +104,7 @@ Savings are in tokens at the study's request volume, so they compare directly wi
 | 12. Resettled adjudicator without tools | 3M | 3.5M | 118% | |
 | Shorter descriptions for the twelve heavy tools | 629M | 552M | 88% | |
 
-**Lever 3 has not reached Workflow seats.** The 77 that ran came from `/review`, which does not name the seat definitions. They still carried Skill, ListAgents, t3-code and the full skill listing. Their 3M is ReportFindings leaving through the user setting, less a slightly longer listing.
+**Lever 3 has not reached Workflow seats.** The 77 that ran came from `/review` and still carried Skill, ListAgents, t3-code and the full skill listing. Their 3M is ReportFindings leaving through the user setting, less a slightly longer listing.
 
 ## The twelve slimmed tools: failed calls
 
