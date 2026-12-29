@@ -10,6 +10,7 @@ from datetime import datetime
 
 import pytest
 from _rider_carry_fixtures import HOST_DETAILS, HOST_TEXT, RiderWorld, rider_item_key
+from _rider_carry_fixtures import rider_guard as rider_guard
 from _rider_carry_fixtures import world as world
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -229,3 +230,117 @@ async def test_an_unreadable_ledger_does_not_stop_the_release(world: RiderWorld)
     assert await world.rider_of(rider) is None
     assert await world.dependencies(rider) == {await world.holder()}
     assert await world.ledger(rider) == {'offers': 'many'}
+
+
+# -- the promotions a carry defers (decision 11) ----------------------------------------------------
+
+
+async def _depend_on(world: RiderWorld, task: int, dependency: int) -> None:
+    answer = await world.stack.call('add_dependency', id=str(task), depends_on=str(dependency))
+    assert 'error' not in answer, answer
+
+
+async def _cite(world: RiderWorld, task: int, finding: str) -> None:
+    answer = await world.stack.call('update_task', id=str(task), metadata={'x_finding_key': finding}, metadata_mode='merge')
+    assert 'error' not in answer, answer
+
+
+async def _assert_deferred(world: RiderWorld, rider: int, *, by: str, ref: str) -> None:
+    assert await world.is_held(rider)
+    assert await world.promotion(rider) is None
+    deferred = (await world.ledger(rider))['deferred_promotion']
+    assert datetime.fromisoformat(deferred.pop('at')).utcoffset() is not None
+    assert deferred == {'by': by, 'ref': ref, 'guard': 'rider'}
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_row_8r_a_dependent_of_a_carried_rider_waits_for_its_carry(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+    dependent = await world.file_host('Build on a')
+
+    await _depend_on(world, dependent, rider)
+
+    await _assert_deferred(world, rider, by='dependent', ref=str(dependent))
+    assert await world.rider_of(rider) == host
+    [event] = await world.events(EventType.followup_promotion_deferred)
+    assert (event['task_id'], event['by'], event['ref'], event['guard']) == (
+        str(rider), 'dependent', str(dependent), 'rider',
+    )
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_the_first_deferred_cause_stands(world: RiderWorld) -> None:
+    _, rider = await world.carried('Tidy a')
+
+    await _cite(world, rider, 'F-1')
+    first = await world.ledger(rider)
+    await _depend_on(world, await world.file_host('Build on a'), rider)
+
+    await _assert_deferred(world, rider, by='citation', ref='F-1')
+    assert await world.ledger(rider) == first
+    assert len(await world.events(EventType.followup_promotion_deferred)) == 2
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_a_human_removal_of_the_holder_edge_is_not_deferred(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+
+    answer = await world.stack.call('remove_dependency', id=str(rider), depends_on=str(await world.holder()))
+
+    assert 'error' not in answer, answer
+    assert await world.promotion(rider) == {'by': 'human', 'ref': 'remove_dependency'}
+    assert await world.rider_of(rider) == host
+    assert await world.dependencies(rider) == {host}
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_a_held_task_no_host_carries_is_promoted_as_before(world: RiderWorld) -> None:
+    held = await world.file_rider('Tidy a')
+
+    await _cite(world, held, 'F-1')
+
+    assert await world.promotion(held) == {'by': 'citation', 'ref': 'F-1'}
+    assert not await world.is_held(held)
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_an_unreadable_ledger_still_defers(world: RiderWorld) -> None:
+    _, rider = await world.carried('Tidy a')
+    await world.corrupt_metadata(rider, RIDER_LEDGER_METADATA_KEY, {'offers': 'many'})
+
+    await _cite(world, rider, 'F-1')
+
+    assert await world.is_held(rider)
+    assert await world.ledger(rider) == {'offers': 'many'}
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_row_9d_a_release_applies_the_deferred_promotion(world: RiderWorld) -> None:
+    host, rider = await world.carried('Tidy a')
+    await _cite(world, rider, 'F-1')
+
+    await world.release(host, rider, RiderReleaseReason.STEPS_UNDONE)
+
+    assert await world.promotion(rider) == {'by': 'citation', 'ref': 'F-1'}
+    assert await world.dependencies(rider) == set()
+    assert await world.stack.dependencies_satisfied(str(rider))
+    assert 'deferred_promotion' not in await world.ledger(rider)
+    assert await world.events(EventType.followup_promoted) == [{'task_id': str(rider), 'by': 'citation', 'ref': 'F-1'}]
+
+
+@pytest.mark.usefixtures('rider_guard')
+async def test_a_promotion_that_fails_leaves_the_release_standing(
+    world: RiderWorld, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host, rider = await world.carried('Tidy a')
+    await _cite(world, rider, 'F-1')
+
+    async def refused(*args: object, **kwargs: object) -> None:
+        raise RuntimeError('task table locked')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.stack.backend, 'drop_edges_with_metadata', refused)
+        answer = await world.release(host, rider, RiderReleaseReason.HUMAN)
+
+    assert answer.released
+    await world.assert_released(rider, 'human')

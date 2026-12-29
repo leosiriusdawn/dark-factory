@@ -15,6 +15,7 @@ Import the fixtures in the explicit re-export form (``_submit_stack``'s module d
 ``world`` needs ``curator_creates`` and ``passthrough_main_checkout`` beside it:
 
     from _rider_carry_fixtures import RiderWorld
+    from _rider_carry_fixtures import rider_guard as rider_guard
     from _rider_carry_fixtures import world as world
     from _submit_stack import curator_creates as curator_creates
     from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
@@ -38,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
+import pytest
 import pytest_asyncio
 from _fm_git_repos import _init_git_repo, git_stdout
 from _submit_stack import Stack, built_stack
@@ -51,6 +53,8 @@ from shared.rider_ledger import (
     RiderReleaseReason,
 )
 
+from fused_memory.middleware.followup_hold import register_promotion_guard, unregister_promotion_guard
+from fused_memory.middleware.rider_carry import rider_promotion_guard
 from fused_memory.models.reconciliation import EventType
 
 HOST_TEXT = 'The host an implementer works on.'
@@ -187,6 +191,11 @@ class RiderWorld:
         [holder] = await self.stack.holder_ids()
         return int(holder)
 
+    async def promotion(self, rider: int) -> dict[str, Any] | None:
+        """The rider's recorded promotion, ``by`` and ``ref`` only."""
+        promoted = (await self.metadata(rider))[FOLLOWUP_HOLD_METADATA_KEY].get('promoted')
+        return None if promoted is None else {'by': promoted['by'], 'ref': promoted['ref']}
+
     async def is_held(self, task_id: int) -> bool:
         return str(task_id) in await self.stack.held_ids()
 
@@ -243,3 +252,13 @@ async def rider_world(tmp_path: Path) -> AsyncIterator[RiderWorld]:
 async def world(tmp_path: Path) -> AsyncIterator[RiderWorld]:
     async with rider_world(tmp_path) as built:
         yield built
+
+
+@pytest.fixture
+def rider_guard() -> Iterator[None]:
+    """The rider promotion guard registered, as a deployed server registers it at start."""
+    register_promotion_guard(rider_promotion_guard)
+    try:
+        yield
+    finally:
+        unregister_promotion_guard(rider_promotion_guard)
