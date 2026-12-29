@@ -58,6 +58,8 @@ from shared.rider_ledger import (
     OfferedRider,
     RiderApplyResult,
     RiderMode,
+    RiderRelease,
+    RiderReleaseReason,
     RiderStamp,
     changed_rider_keys,
 )
@@ -2793,6 +2795,20 @@ class TaskInterceptor:
             rider_id=rider_id,
             deliverable=deliverable,
             now=datetime.now(UTC),
+        )
+
+    async def release_rider(
+        self, project_root: str, *, host_id: int, rider_id: int, reason: RiderReleaseReason,
+    ) -> RiderRelease:
+        """End *host_id*'s carry of the rider without landing it; see ``rider_carry.release_rider``."""
+        return await rider_carry.release_rider(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(resolve_project_id(project_root)),
+            project_root=project_root,
+            host_id=host_id,
+            rider_id=rider_id,
+            reason=reason,
+            emit=self.hold_emit(project_root),
         )
 
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:

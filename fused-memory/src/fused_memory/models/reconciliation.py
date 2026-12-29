@@ -40,6 +40,10 @@ class EventType(StrEnum):
     holder_protected = 'holder_protected'
     followup_promoted = 'followup_promoted'
     followup_promotion_deferred = 'followup_promotion_deferred'
+    rider_closed = 'rider_closed'
+    rider_released = 'rider_released'
+    rider_close_failed = 'rider_close_failed'
+    rider_reconciled = 'rider_reconciled'
 
 
 LEDGER_EVENT_TYPES: Final = frozenset({
@@ -49,10 +53,14 @@ LEDGER_EVENT_TYPES: Final = frozenset({
     EventType.holder_protected,
     EventType.followup_promoted,
     EventType.followup_promotion_deferred,
+    EventType.rider_closed,
+    EventType.rider_released,
+    EventType.rider_close_failed,
+    EventType.rider_reconciled,
 })
-"""Events that restate a task's own followup_hold record, or refuse a write to a holder (the
-follow-up holder's ``followup_holder_protected``, any registered holder's ``holder_protected``),
-so reconciliation has no work for them; ``fused_memory/recon_state/event_buffer.py::EventBuffer.push``
+"""Events that restate a task's own followup_hold or rider records, report one carry sweep
+(``rider_reconciled``), or refuse a write to a holder (the follow-up holder's
+``followup_holder_protected``, any registered holder's ``holder_protected``), so reconciliation has no work for them; ``fused_memory/recon_state/event_buffer.py::EventBuffer.push``
 stores each as a recorded row outside the backlog."""
 
 

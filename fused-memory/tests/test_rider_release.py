@@ -14,7 +14,12 @@ from _rider_carry_fixtures import world as world
 from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY
-from shared.rider_ledger import RIDER_LEDGER_METADATA_KEY, RIDER_OF_METADATA_KEY, RiderRelease, RiderReleaseReason
+from shared.rider_ledger import (
+    RIDER_LEDGER_METADATA_KEY,
+    RIDER_OF_METADATA_KEY,
+    RiderRelease,
+    RiderReleaseReason,
+)
 from shared.task_text_fingerprint import task_text_fingerprint
 
 from fused_memory.backends.row_patch import RowPatchError
@@ -112,7 +117,7 @@ async def test_an_item_the_other_rider_also_carries_stays(world: RiderWorld) -> 
 
 async def test_the_hosts_own_items_stay(world: RiderWorld) -> None:
     own = {'summary': 'Own work', 'files': ['seed.txt']}
-    host = await world.file_host(**{FOLLOWUP_ITEMS_METADATA_KEY: [own]})
+    host = await world.file_host(followup_items=[own])
     own_keys = await world.item_keys(host)
     rider = await world.file_rider('Tidy a')
     await world.carry(host, rider)

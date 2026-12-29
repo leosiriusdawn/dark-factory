@@ -50,6 +50,8 @@ from shared.rider_ledger import (
     RiderLedger,
     RiderMode,
     RiderOutcome,
+    RiderRelease,
+    RiderReleaseReason,
     RiderSkip,
     RiderStamp,
     RiderVerdictKind,
@@ -58,18 +60,21 @@ from shared.rider_ledger import (
 from shared.task_fields import dependency_ids
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_text_fingerprint import task_text_fingerprint
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.row_patch import RowPatch
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskNotFoundError
-from fused_memory.middleware.followup_hold import held_by
+from fused_memory.middleware.followup_hold import HoldEmit, held_by
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.riders_block import CarriedRider, with_riders_block
+from fused_memory.models.reconciliation import EventType
 
 if TYPE_CHECKING:
-    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol, TaskStore
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['apply_rider_verdicts', 'stamp_rider_deliverability']
+__all__ = ['apply_rider_verdicts', 'release_rider', 'stamp_rider_deliverability']
 
 _METADATA_SOURCE: Final = 'rider_carry'
 
@@ -144,18 +149,131 @@ async def _carried_ledger(
     tm: TaskBackendProtocol, project_root: str, host_id: int, rider_id: int,
 ) -> RiderLedger | None:
     """The ledger of a rider *host_id* carries, or None when it carries no such rider or the ledger does not parse."""
+    row = await _row_or_none(tm, project_root, rider_id)
+    if row is None or _metadata_of(row).get(RIDER_OF_METADATA_KEY) != host_id:
+        return None
+    return _ledger_or_none(rider_id, _metadata_of(row))
+
+
+async def _row_or_none(tm: TaskBackendProtocol, project_root: str, task_id: int) -> Mapping[str, Any] | None:
     try:
-        row = await tm.get_task(str(rider_id), project_root)
+        return await tm.get_task(str(task_id), project_root)
     except TaskNotFoundError:
         return None
-    metadata = raw_metadata_dict(row.get('metadata'), source=_METADATA_SOURCE)
-    if metadata.get(RIDER_OF_METADATA_KEY) != host_id:
-        return None
+
+
+def _ledger_or_none(rider_id: int, metadata: Mapping[str, Any]) -> RiderLedger | None:
     try:
         return read_rider_ledger(metadata)
     except ValidationError:
         logger.warning('rider_carry: task %s has a malformed %s', rider_id, RIDER_LEDGER_METADATA_KEY, exc_info=True)
         return None
+
+
+async def release_rider(
+    tm: TaskStore,
+    *,
+    write_lock: asyncio.Lock,
+    project_root: str,
+    host_id: int,
+    rider_id: int,
+    reason: RiderReleaseReason,
+    emit: HoldEmit,
+) -> RiderRelease:
+    """End the carry of *rider_id* by *host_id* without landing it: the rider goes back to the held pool.
+
+    The rider loses ``rider_of``, the edge its carry added and the carry's ledger stamps; the host
+    loses the items the carry added and the rider's line in its ``Riders:`` block. Both rows change
+    in one write, or neither does, and then one ``rider_released`` event is emitted. The rider's
+    status is neither read nor written. A rider *host_id* does not carry is left alone, whichever
+    host the caller meant, and the reply describes the host as it stands.
+    """
+    async with write_lock:
+        host = await _row_or_none(tm, project_root, host_id)
+        riders = await _carried_rows(tm, project_root, host_id)
+        ending = [rider for rider in riders if rider.rider_id == rider_id]
+        staying = [rider for rider in riders if rider.rider_id != rider_id]
+        if ending:
+            text = None if host is None else _host_without(host_id, host, ending, staying)
+            await tm.apply_row_patches(
+                project_root,
+                [*(_released_patch(rider, host_id, reason) for rider in ending), *([text] if text else [])],
+                actor=ActorClass.ORCHESTRATOR,
+            )
+            await _emit_released(emit, host_id, rider_id, reason)
+        after = await _row_or_none(tm, project_root, host_id)
+    return RiderRelease(
+        host_id=host_id,
+        rider_id=rider_id,
+        released=bool(ending),
+        host=None if host is None or after is None else _host_record(
+            after, details_before=host.get('details'), items=_items_or_none(after) or (),
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _CarriedRow:
+    """A rider's row as its host's lookup read it; ``ledger`` is None when the stored one does not parse."""
+
+    rider_id: int
+    row: Mapping[str, Any]
+    ledger: RiderLedger | None
+
+    @property
+    def line(self) -> CarriedRider:
+        """The rider as its line in the host's ``Riders:`` block names it."""
+        return CarriedRider(rider_id=self.rider_id, title=self.row['title'], item_keys=_readable_item_keys(self.row))
+
+    @property
+    def merged_keys(self) -> frozenset[str]:
+        return frozenset(self.ledger.merged_keys) if self.ledger is not None else frozenset()
+
+    @property
+    def carried_edge(self) -> bool:
+        """Whether the edge onto the host is the carry's own, not one the rider had before it."""
+        return self.ledger is None or not self.ledger.waited_on_host
+
+
+def _released_patch(rider: _CarriedRow, host_id: int, reason: RiderReleaseReason) -> RowPatch:
+    return _carry_ended(rider, host_id, None if rider.ledger is None else rider.ledger.released(reason))
+
+
+def _carry_ended(rider: _CarriedRow, host_id: int, ended: RiderLedger | None) -> RowPatch:
+    """What every end of a carry writes on its rider, whose ledger becomes *ended*.
+
+    A ledger that does not parse is left as stored: the carry still ends.
+    """
+    return RowPatch(
+        rider.rider_id,
+        metadata={} if ended is None else _ledger_metadata(ended),
+        clear_keys=frozenset({RIDER_OF_METADATA_KEY}),
+        drop_edges=frozenset({host_id}) if rider.carried_edge else frozenset(),
+    )
+
+
+def _host_without(
+    host_id: int, host: Mapping[str, Any], ending: Sequence[_CarriedRow], staying: Sequence[_CarriedRow],
+) -> RowPatch:
+    """The host's patch once *ending* are gone: its ``Riders:`` block names *staying*, and the ending riders' items go.
+
+    An item a staying rider also carries stays. A bundle that does not parse is left as stored.
+    """
+    details = with_riders_block(host.get('details'), [rider.line for rider in staying])
+    items = _items_or_none(host)
+    gone = frozenset[str]().union(*(rider.merged_keys for rider in ending)) - {
+        key for rider in staying for key in rider.line.item_keys
+    }
+    kept = [item for item in items or () if item.key not in gone]
+    if items is None or len(kept) == len(items):
+        return RowPatch(host_id, details=details)
+    if not kept:
+        return RowPatch(host_id, details=details, clear_keys=frozenset({FOLLOWUP_ITEMS_METADATA_KEY}))
+    return RowPatch(host_id, details=details, metadata=_bundle_metadata(kept))
+
+
+async def _emit_released(emit: HoldEmit, host_id: int, rider_id: int, reason: RiderReleaseReason) -> None:
+    await emit(EventType.rider_released, {'host': host_id, 'rider': rider_id, 'reason': reason.value})
 
 
 async def _record_offer(
@@ -234,30 +352,27 @@ def _carried_already(
 async def _read_offered(
     tm: TaskBackendProtocol, project_root: str, host_id: int, rider_id: int, *, at: str,
 ) -> _OfferedRow | RiderSkip:
-    try:
-        row = await tm.get_task(str(rider_id), project_root)
-    except TaskNotFoundError:
+    row = await _row_or_none(tm, project_root, rider_id)
+    if row is None:
         return RiderSkip.NOT_FOUND
-    metadata = raw_metadata_dict(row.get('metadata'), source=_METADATA_SOURCE)
-    try:
-        ledger = read_rider_ledger(metadata)
-    except ValidationError:
-        logger.warning(
-            'rider_carry: task %s has a malformed %s; offer from host %s not recorded',
-            rider_id, RIDER_LEDGER_METADATA_KEY, host_id, exc_info=True,
-        )
+    metadata = _metadata_of(row)
+    ledger = _ledger_or_none(rider_id, metadata)
+    if ledger is None:
         return RiderSkip.LEDGER_MALFORMED
     return _OfferedRow(rider_id=rider_id, row=row, metadata=metadata, ledger=ledger.offered(host_id=host_id, at=at))
 
 
 def _items_open_to_riders(host: Mapping[str, Any]) -> tuple[FollowupItem, ...] | None:
     """The host's items, or None when it can carry nothing: it is finished, or its bundle does not parse."""
-    if host.get('status') in TERMINAL:
-        return None
+    return None if host.get('status') in TERMINAL else _items_or_none(host)
+
+
+def _items_or_none(row: Mapping[str, Any]) -> tuple[FollowupItem, ...] | None:
+    """The items a task row stands for, or None when its bundle does not parse."""
     try:
-        return _items_of(host.get('title'), raw_metadata_dict(host.get('metadata'), source=_METADATA_SOURCE))
+        return _items_of(row.get('title'), _metadata_of(row))
     except FollowupBundleInvalid as exc:
-        logger.warning('rider_carry: host %s can carry no rider: %s', host.get('id'), exc)
+        logger.warning('rider_carry: the follow-up items of task %s do not parse: %s', row.get('id'), exc)
         return None
 
 
@@ -333,39 +448,53 @@ async def _write_host(
     this is a repeated call, and the text before the carry is the stored text without them.
     """
     stored = host.get('details')
-    riders = await _carried_riders(tm, project_root, host_id)
+    riders = [rider.line for rider in await _carried_rows(tm, project_root, host_id)]
     details = with_riders_block(stored, riders)
     before = stored if details != stored else with_riders_block(
         stored, [rider for rider in riders if rider.rider_id not in carried],
     )
-    bundle = {FOLLOWUP_ITEMS_METADATA_KEY: [item.model_dump(mode='json') for item in items]} if items else {}
     await tm.update_task(
-        str(host_id), project_root, metadata=json.dumps(bundle), metadata_mode='merge', details=details,
+        str(host_id), project_root,
+        metadata=json.dumps(_bundle_metadata(items) if items else {}), metadata_mode='merge', details=details,
     )
-    description = host.get('description')
+    return _host_record({**host, 'details': details}, details_before=before, items=items)
+
+
+def _host_record(
+    host: Mapping[str, Any], *, details_before: str | None, items: tuple[FollowupItem, ...],
+) -> CarriedHost:
+    """*host* as written, holding *items*, and its text fingerprint while its details were *details_before*."""
+    description, details = host.get('description'), host.get('details') or ''
     return CarriedHost(
-        text_fp_before=task_text_fingerprint(description, before),
+        text_fp_before=task_text_fingerprint(description, details_before),
         text_fp_after=task_text_fingerprint(description, details),
         details=details,
         followup_items=items,
     )
 
 
-async def _carried_riders(tm: TaskBackendProtocol, project_root: str, host_id: int) -> list[CarriedRider]:
+async def _carried_rows(tm: TaskBackendProtocol, project_root: str, host_id: int) -> list[_CarriedRow]:
     """Every rider the store says *host_id* carries, whichever call carried it."""
     found = await tm.find_tasks_by_metadata(project_root, RIDER_OF_METADATA_KEY, host_id, include_rows=True)
     return [
-        CarriedRider(rider_id=row['task_id'], title=row['title'], item_keys=_readable_item_keys(row))
+        _CarriedRow(
+            rider_id=row['task_id'], row={**row, 'id': row['task_id']},
+            ledger=_ledger_or_none(row['task_id'], _metadata_of(row)),
+        )
         for row in found['results']
     ]
 
 
 def _readable_item_keys(row: Mapping[str, Any]) -> tuple[str, ...]:
-    try:
-        items = _items_of(row.get('title'), raw_metadata_dict(row.get('metadata'), source=_METADATA_SOURCE))
-    except FollowupBundleInvalid:
-        return ()
-    return tuple(item.key for item in items)
+    return tuple(item.key for item in _items_or_none(row) or ())
+
+
+def _metadata_of(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    return raw_metadata_dict(row.get('metadata'), source=_METADATA_SOURCE)
+
+
+def _bundle_metadata(items: Sequence[FollowupItem]) -> dict[str, Any]:
+    return {FOLLOWUP_ITEMS_METADATA_KEY: [item.model_dump(mode='json') for item in items]}
 
 
 def _items_of(title: object, metadata: Mapping[str, Any]) -> tuple[FollowupItem, ...]:
