@@ -53,6 +53,7 @@ from fused_memory.backends.task_backend_errors import (
     MetadataTooDeepError,
     NoFieldsToUpdateError,
     PinnedPriorityRefusedError,
+    RiderWriteAuthorityError,
     StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
@@ -68,7 +69,6 @@ from fused_memory.middleware.followup_hold import (
     PromotionDeferredError,
 )
 from fused_memory.middleware.path_hold import PathHoldUnavailableError
-from fused_memory.middleware.rider_carry import RiderModeNotDelivered
 
 WIRE_CODES: dict[type[BaseException], str] = {
     TaskmasterError: 'TaskmasterError',
@@ -84,6 +84,7 @@ WIRE_CODES: dict[type[BaseException], str] = {
     LegacyCancelReasonRefusedError: 'LegacyCancelReasonRefusedError',
     DeclaredScopeWriteAuthorityError: 'DeclaredScopeWriteAuthorityError',
     PinnedPriorityRefusedError: 'PinnedPriorityRefusedError',
+    RiderWriteAuthorityError: 'RiderWriteAuthorityError',
     FollowupItemsRefusedError: 'FollowupItemsRefusedError',
     DependencyCycle: 'DependencyCycle',
     MetadataNotAnObjectError: 'MetadataNotAnObjectError',
@@ -110,8 +111,6 @@ WIRE_CODES: dict[type[BaseException], str] = {
     PromotionDeferredError: 'PromotionDeferredError',
     # middleware/path_hold.py
     PathHoldUnavailableError: 'PathHoldUnavailableError',
-    # middleware/rider_carry.py
-    RiderModeNotDelivered: 'RiderModeNotDelivered',
     # shared/task_metadata_wire.py
     WriteModeError: 'WriteModeError',
     # shared/declared_files.py
@@ -217,6 +216,10 @@ _ERROR_DICT_CASES: list[tuple[type[TaskmasterError | WriteModeError], Callable[[
     (
         PinnedPriorityRefusedError,
         lambda cls: cls('42', "priority='pinned' is effective-only"),
+    ),
+    (
+        RiderWriteAuthorityError,
+        lambda cls: cls('42', ('rider_of',)),
     ),
     (
         FollowupItemsRefusedError,

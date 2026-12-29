@@ -21,14 +21,9 @@ def test_the_code_defaults(code_default_config: object) -> None:
     assert riders.max_offers == 5
 
 
-@pytest.mark.parametrize('mode', ['shadow', 'offer'])
-def test_an_undelivered_mode_is_refused_naming_the_rider_pass(mode: str) -> None:
-    with pytest.raises(ValidationError, match='8439'):
-        RidersConfig.model_validate({'mode': mode})
-
-
-def test_observe_is_accepted() -> None:
-    assert RidersConfig.model_validate({'mode': 'observe'}).mode is RiderMode.OBSERVE
+@pytest.mark.parametrize('mode', list(RiderMode))
+def test_every_mode_is_accepted(mode: RiderMode) -> None:
+    assert RidersConfig.model_validate({'mode': mode.value}).mode is mode
 
 
 @pytest.mark.parametrize('shadow_sample', [-0.01, 1.01])
@@ -64,6 +59,17 @@ def test_a_max_offers_edit_reloads_live(code_default_config: object) -> None:
     assert 'riders.max_offers' in result['applied']
     assert 'riders.max_offers' not in result['restart_required']
     assert live.riders.max_offers == 3
+
+
+def test_a_mode_edit_from_observe_to_shadow_reloads_live(code_default_config: object) -> None:
+    live = OrchestratorConfig()
+    fresh = OrchestratorConfig(riders=RidersConfig(mode=RiderMode.SHADOW))
+
+    result = apply_reload(live, fresh)
+
+    assert result['reloaded'] is True
+    assert 'riders.mode' in result['applied']
+    assert live.riders.mode is RiderMode.SHADOW
 
 
 @pytest.mark.medium

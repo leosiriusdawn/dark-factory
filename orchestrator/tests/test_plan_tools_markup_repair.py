@@ -44,6 +44,7 @@ import subprocess
 import tempfile
 import textwrap
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -71,11 +72,14 @@ from orchestrator.artifacts import (
 from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_repair, plan_tools
 from orchestrator.mcp.markup_sink import MarkupChannels
+from orchestrator.plan_riders import opened_pass
 
 pytestmark = pytest.mark.medium
 
 #: A well-formed defect ref for the probes of the defect declaration tools.
 _PROBE_DEFECT_REF = mint_redmain_ref('0123456789abcdef')
+_PROBE_RIDER = 8601
+_PROBE_RIDER_STEP = 'rider-step'
 
 # ---------------------------------------------------------------------------
 # The four REAL specimen shapes, measured on the 28 corrupted live plans.
@@ -140,6 +144,7 @@ _EXPECTED_PAIRS = {
     ('reuse', 'where'),
     ('reuse', 'how'),
     ('dropped_files', 'reason'),
+    ('_riders', 'note'),
 }
 
 #: Which plan-tools entry point AUTHORED each collection, i.e. whose parameter
@@ -151,6 +156,7 @@ _ORIGINATING_TOOL = {
     'design_decisions': plan_tools._add_design_decision,
     'reuse': plan_tools._add_reuse_item,
     'dropped_files': plan_tools._drop_plan_file,
+    '_riders': plan_tools._decline_rider,
 }
 
 
@@ -171,7 +177,7 @@ def _tool_params(fn) -> tuple[str, ...]:
 #: recovered tail into any of them is silent-wrong-value corruption of the
 #: artifact that the lock charter and the merge gate both consume.
 _NON_PROSE_PARAMS = frozenset(
-    {'task_id', 'files', 'path', 'prereq_id', 'step_id', 'step_type'}
+    {'task_id', 'files', 'path', 'prereq_id', 'step_id', 'step_type', 'rider_id', 'step_ids'}
 )
 
 #: The tool name a fact reports as ``tool`` for each collection — its SCHEMA
@@ -184,6 +190,7 @@ _COLLECTION_SCHEMA_TOOL_NAME = {
     'design_decisions': 'add_design_decision',
     'reuse': 'add_reuse_item',
     'dropped_files': 'drop_plan_file',
+    '_riders': 'decline_rider',
 }
 
 #: The ``TaskArtifacts`` plan-mutating methods that plan-tools impls call:
@@ -353,8 +360,28 @@ def _head_sha(repo: Path) -> str:
     ).stdout.strip()
 
 
+@dataclass(frozen=True)
+class _ProbeOffer:
+    rider_id: int
+    files: tuple[str, ...]
+    keys: frozenset[str] = frozenset({'pkg'})
+    item_count: int = 1
+
+
+def _offer_probe_rider(artifacts: TaskArtifacts) -> None:
+    """Offer the plan on disk rider :data:`_PROBE_RIDER` and add its step, as an open rider pass has them."""
+    plan = opened_pass(
+        artifacts.read_plan(), [_ProbeOffer(_PROBE_RIDER, ('b.py',))], host_keys={'pkg'}, host_item_count=0,
+    )
+    plan['steps'].append({
+        'id': _PROBE_RIDER_STEP, 'type': 'impl', 'description': 'A rider step.', 'status': 'pending',
+        'commit': None, 'rider_id': _PROBE_RIDER,
+    })
+    artifacts.write_plan(plan)
+
+
 def _seed_plan_through_real_writers(root) -> TaskArtifacts:
-    """Build a plan by calling the five REAL writer tools; return its artifacts.
+    """Build a plan by calling the REAL writer tools; return its artifacts.
 
     The single source of the seeding shape. Both :func:`_observed_plan_keys`
     and :func:`_alternate_writer_changed_the_cell` build their fixture plan
@@ -380,6 +407,8 @@ def _seed_plan_through_real_writers(root) -> TaskArtifacts:
     plan_tools._add_design_decision(artifacts, 'A decision.', 'A rationale.')
     plan_tools._add_reuse_item(artifacts, 'A thing', 'somewhere.py', 'By importing it.')
     plan_tools._drop_plan_file(artifacts, 'c.py', 'A drop reason.')
+    _offer_probe_rider(artifacts)
+    plan_tools._decline_rider(artifacts, str(_PROBE_RIDER), 'other', 'A rider note.')
     return artifacts
 
 
@@ -396,7 +425,7 @@ def _observed_plan_keys(root) -> dict[str | None, set[str]]:
 
     observed: dict[str | None, set[str]] = {None: set(plan)}
     for collection in (
-        'prerequisites', 'steps', 'design_decisions', 'reuse', 'dropped_files',
+        'prerequisites', 'steps', 'design_decisions', 'reuse', 'dropped_files', '_riders',
     ):
         items = plan[collection]
         assert items, f'{collection} came back empty — the writers did not run'
@@ -518,6 +547,10 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = _head_sha(artifacts.worktree)
         elif name == 'disposition':
             kwargs[name] = 'orphan'
+        elif name == 'rider_id':
+            kwargs[name] = str(_PROBE_RIDER)
+        elif name == 'step_ids':
+            kwargs[name] = _PROBE_RIDER_STEP
         elif name == 'authority':
             kwargs[name] = f'Probe marker for {tool_name}.{name}.'
         elif name == 'files':
@@ -639,7 +672,7 @@ class TestRepairableFieldTable:
         assert pairs == _EXPECTED_PAIRS
         # 'reuse' contributes three of the nine, so a set of pairs alone would
         # not catch a duplicated row: pin the record count too.
-        assert len(table) == len(_EXPECTED_PAIRS) == 10
+        assert len(table) == len(_EXPECTED_PAIRS) == 11
 
     # There is deliberately NO test pinning ``schema_params`` against
     # ``inspect.signature`` of the originating tool. The table now DERIVES that
@@ -2714,6 +2747,24 @@ def _descope_recorded(plan: dict, sha: str) -> None:
     assert plan['_rescoped_note'] == 'Descoped.'
 
 
+def _rider_accepted(plan: dict, _sha: str) -> None:
+    assert [(v['rider_id'], v['verdict']) for v in plan['_riders']] == [(_PROBE_RIDER, 'accept')]
+
+
+def _rider_declined(plan: dict, _sha: str) -> None:
+    assert [(v['rider_id'], v['note']) for v in plan['_riders']] == [(_PROBE_RIDER, 'Declined.')]
+
+
+def _accept_probe_rider(artifacts: TaskArtifacts) -> dict:
+    _offer_probe_rider(artifacts)
+    return plan_tools._accept_rider(artifacts, str(_PROBE_RIDER), _PROBE_RIDER_STEP)
+
+
+def _decline_probe_rider(artifacts: TaskArtifacts) -> dict:
+    _offer_probe_rider(artifacts)
+    return plan_tools._decline_rider(artifacts, str(_PROBE_RIDER), 'other', 'Declined.')
+
+
 #: ``(id, call, expected-response-subset, on-disk-mutation-check)`` for every
 #: plan-tools entry point that OPENS an existing plan. Each of the last three
 #: also takes the sha :func:`on_branch` committed, for the rows that record one. ``_create_plan`` is
@@ -2794,6 +2845,18 @@ READ_PATH_CASES = [
         ),
         lambda sha: {'status': 'ok', 'step_id': 'step-1', 'commit': sha, 'descoped_steps': 1},
         _descope_recorded,
+    ),
+    (
+        'accept_rider',
+        lambda a, _sha: _accept_probe_rider(a),
+        lambda _sha: {'status': 'ok', 'rider_id': _PROBE_RIDER, 'verdict': 'accept', 'added_files': ['b.py']},
+        _rider_accepted,
+    ),
+    (
+        'decline_rider',
+        lambda a, _sha: _decline_probe_rider(a),
+        lambda _sha: {'status': 'ok', 'rider_id': _PROBE_RIDER, 'verdict': 'decline', 'reason': 'other'},
+        _rider_declined,
     ),
     (
         # Contract A1's DELIBERATELY divergent envelope — ``ok`` plus ``status``

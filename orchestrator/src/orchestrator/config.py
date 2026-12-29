@@ -4733,13 +4733,19 @@ class RidersConfig(BaseModel):
     """Follow-up riders (plans/followup-riders-prd.md §4.1, §3 decision 14), under ``riders:``.
 
     A medium-or-higher host is offered held follow-ups whose lock keys fit inside its own at its
-    plan boundary. Task 8438 delivers ``observe`` only: the offers are recorded and nothing rides.
+    plan boundary. In shadow and offer mode the architect then answers them in one extra pass
+    (``workflow.py::TaskWorkflow._run_rider_pass``).
     """
 
     enabled: bool = Field(default=False, description='Master switch; off reads no pool and records no offer.')
     mode: RiderMode = Field(
         default=RiderMode.OBSERVE,
-        description='observe records offers only; shadow and offer need the rider pass of task 8439.',
+        description=(
+            'observe records offers only. shadow also runs the rider pass on a sampled share of hosts, '
+            'records its verdicts and cost, and applies nothing. offer runs it on every host with offers '
+            'and carries the accepted riders; do not switch it on before task 8440 lands, because until '
+            'then nothing closes or releases a carried rider.'
+        ),
     )
     shadow_sample: _SampleRate = Field(
         default=0.2, description='The share of hosts whose rider pass runs in shadow mode.',
@@ -4748,15 +4754,6 @@ class RidersConfig(BaseModel):
         default=False, description='When true, a PRD host (metadata.prd_path) is offered no riders.',
     )
     max_offers: int = Field(default=5, ge=1, description='The most riders one host is offered.')
-
-    @field_validator('mode')
-    @classmethod
-    def _delivered_modes_only(cls, mode: RiderMode) -> RiderMode:
-        if mode is not RiderMode.OBSERVE:
-            raise ValueError(
-                f'riders.mode={mode.value} needs the rider pass of task 8439; only observe is delivered'
-            )
-        return mode
 
 
 _MODULE_VERIFY_TIMEOUTS = ('verify_command_timeout_secs', 'verify_cold_command_timeout_secs')

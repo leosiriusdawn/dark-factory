@@ -722,7 +722,10 @@ class TestReportStuckRequests:
             f'__merge_request_stuck__{healthy.request_id}',
         ]
         assert len(_stuck_warnings(caplog)) == 2, caplog.text
-        failures = [r for r in caplog.records if r.levelno == logging.ERROR]
+        failures = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR and r.name == 'orchestrator.merge_lane'
+        ]
         assert len(failures) == 1, caplog.text
         assert failing.request_id in failures[0].getMessage()
         assert failures[0].exc_info is not None

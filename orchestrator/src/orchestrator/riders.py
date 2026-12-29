@@ -32,12 +32,22 @@ from shared.followup_hold_records import (
     FOLLOWUP_HOLDER_METADATA_KEY,
     FollowupHold,
 )
-from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupBundleInvalid, task_items
+from shared.followup_items import (
+    FOLLOWUP_ITEMS_METADATA_KEY,
+    MAX_FOLLOWUP_ITEMS,
+    FollowupBundleInvalid,
+    FollowupItem,
+    task_items,
+)
 from shared.mcp_envelope import parse_tool_result, tool_write_failure
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
+    RIDER_OF_METADATA_KEY,
+    OfferedRider,
     RiderApplied,
     RiderApplyResult,
+    RiderDecline,
+    RiderOutcome,
     read_rider_ledger,
 )
 from shared.spawned_from import spawned_from_id
@@ -48,6 +58,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.config import coerce_tier
 from orchestrator.module_charter import derive_modules
+from orchestrator.plan_riders import RiderVerdict
 
 __all__ = [
     'HostView',
@@ -55,12 +66,15 @@ __all__ = [
     'RiderOffer',
     'RiderRelation',
     'SkipReason',
+    'applied_outcomes',
+    'apply_result',
+    'host_item_count',
     'host_view',
     'may_take_riders',
     'offerable',
     'pending_host_views',
-    'recorded_rider_ids',
     'select_rider_offers',
+    'wire_offers',
 ]
 
 logger = logging.getLogger(__name__)
@@ -72,7 +86,6 @@ _HOST_TIERS: Final = frozenset({PriorityTier.CRITICAL.value, PriorityTier.HIGH.v
 _RELATION_RANK: Final[Mapping[RiderRelation, int]] = {'sibling': 0, 'child': 1, 'none': 2}
 #: An absent, naive or unparseable ``pending_since`` sorts as oldest, as fused-memory's packer reads it.
 _OLDEST: Final = datetime.min.replace(tzinfo=UTC)
-_RIDER_OF_KEY: Final = 'rider_of'
 _PRD_PATH_KEY: Final = 'prd_path'
 _PENDING_SINCE_KEY: Final = 'pending_since'
 _SPAWNED_FROM_KEY: Final = 'spawned_from'
@@ -118,9 +131,16 @@ class RiderOffer:
     rank: int
     keys: frozenset[str]
     files: tuple[str, ...]
-    item_count: int
     relation: RiderRelation
     declines: int
+    title: str
+    description: str
+    items: tuple[FollowupItem, ...]
+
+    @property
+    def item_count(self) -> int:
+        """How many observations the rider stands for; one when it names none."""
+        return max(1, len(self.items))
 
 
 @dataclass(frozen=True)
@@ -128,8 +148,10 @@ class _HeldRider:
     """A row :func:`offerable` accepted, with the records it parsed to accept it, so no rule parses them twice."""
 
     rider_id: int
+    title: str
+    description: str
     files: tuple[str, ...]
-    item_count: int
+    items: tuple[FollowupItem, ...]
     declines: int
     spawned_from: str | None
     pending_since: datetime
@@ -233,14 +255,37 @@ def select_rider_offers(
     return tuple(replace(candidate.offer, rank=rank) for rank, candidate in enumerate(ranked, start=1))
 
 
-def recorded_rider_ids(body: object) -> frozenset[int]:
-    """The riders whose offer the ``apply_rider_verdicts`` JSON-RPC *body* says it recorded.
+def host_item_count(task: Mapping[str, Any]) -> int:
+    """How many follow-up items *task* stands for itself; a bundle that does not parse reads as full, so nothing joins it."""
+    metadata = coerce_task_metadata(task.get('metadata')) or {}
+    try:
+        return len(task_items(title=_text_field(task, 'title'), files=declared_files(metadata), metadata=metadata))
+    except FollowupBundleInvalid as exc:
+        _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
+        return MAX_FOLLOWUP_ITEMS
 
-    The reply is validated through its one shared model,
-    ``shared/src/shared/rider_ledger.py::RiderApplyResult``, and an offer counts as recorded when
-    its outcome is ``RiderApplied.OFFERED``. Raises :class:`RiderLedgerWriteFailed` when *body*
-    is not a successful reply or the reply does not validate, so an outcome this build does not
-    know is a recorded write failure, never a silently empty set.
+
+def wire_offers(offers: Iterable[RiderOffer], verdicts: Iterable[RiderVerdict] = ()) -> list[dict[str, Any]]:
+    """The ``offers`` argument of ``apply_rider_verdicts``: each of *offers* with its one of *verdicts*, if any."""
+    answers = {verdict.rider_id: verdict for verdict in verdicts}
+    return [_wire_offer(offer, answers.get(offer.rider_id)) for offer in offers]
+
+
+def _wire_offer(offer: RiderOffer, answer: RiderVerdict | None) -> dict[str, Any]:
+    offered = OfferedRider(
+        rider_id=offer.rider_id,
+        rank=offer.rank,
+        verdict=None if answer is None else answer.verdict,
+        reason=None if answer is None or answer.accepted else RiderDecline(answer.reason),
+    )
+    return offered.model_dump(mode='json', exclude_none=True)
+
+
+def apply_result(body: object) -> RiderApplyResult:
+    """The ``apply_rider_verdicts`` reply in the JSON-RPC *body*, validated through its one shared model.
+
+    Raises :class:`RiderLedgerWriteFailed` when *body* is not a successful reply or the reply does
+    not validate, so an outcome this build does not know is a recorded write failure.
     """
     failure = tool_write_failure(body)
     if failure is not None:
@@ -249,10 +294,16 @@ def recorded_rider_ids(body: object) -> frozenset[int]:
     if envelope_error is not None or reply is None:
         raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied with no result: {envelope_error!r}')
     try:
-        result = RiderApplyResult.model_validate(reply)
+        return RiderApplyResult.model_validate(reply)
     except ValidationError as exc:
         raise RiderLedgerWriteFailed(f'apply_rider_verdicts replied off its model: {exc}') from exc
-    return frozenset(outcome.rider_id for outcome in result.outcomes if outcome.applied is RiderApplied.OFFERED)
+
+
+def applied_outcomes(result: RiderApplyResult) -> dict[int, RiderOutcome]:
+    """The outcomes the store wrote, by rider id: every one but the SKIPPED."""
+    return {
+        outcome.rider_id: outcome for outcome in result.outcomes if outcome.applied is not RiderApplied.SKIPPED
+    }
 
 
 def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider | None:
@@ -263,7 +314,7 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
     metadata = coerce_task_metadata(task.get('metadata'))
     if not metadata:
         return None
-    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(_RIDER_OF_KEY) is not None:
+    if metadata.get(FOLLOWUP_HOLDER_METADATA_KEY) is not None or metadata.get(RIDER_OF_METADATA_KEY) is not None:
         return None
     if str(task.get('id')) in depended_on or not _held_now(task, metadata):
         return None
@@ -271,7 +322,7 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
     if not files:
         return None
     try:
-        items = task_items(title=_title(task), files=files, metadata=metadata)
+        items = task_items(title=_text_field(task, 'title'), files=files, metadata=metadata)
     except (FollowupBundleInvalid, ValidationError) as exc:
         _warn_malformed_once(task, FOLLOWUP_ITEMS_METADATA_KEY, exc)
         return None
@@ -282,8 +333,10 @@ def _held_rider(task: Mapping[str, Any], *, depended_on: Set[str]) -> _HeldRider
         return None
     return _HeldRider(
         rider_id=rider_id,
+        title=_text_field(task, 'title'),
+        description=_text_field(task, 'description'),
         files=files,
-        item_count=max(1, len(items)),
+        items=items,
         declines=ledger.declines,
         spawned_from=spawned_from_id(metadata.get(_SPAWNED_FROM_KEY)),
         pending_since=_pending_since(metadata),
@@ -300,9 +353,11 @@ def _candidate(held: _HeldRider, host: HostView, *, lock_depth: int) -> _Candida
         rank=0,
         keys=keys,
         files=held.files,
-        item_count=held.item_count,
         relation=_relation(held.spawned_from, host),
         declines=held.declines,
+        title=held.title,
+        description=held.description,
+        items=held.items,
     )
     return _Candidate(offer=offer, pending_since=held.pending_since)
 
@@ -374,6 +429,6 @@ def _int_id(task: Mapping[str, Any]) -> int | None:
         return None
 
 
-def _title(task: Mapping[str, Any]) -> str:
-    title = task.get('title')
-    return title if isinstance(title, str) else ''
+def _text_field(task: Mapping[str, Any], field: str) -> str:
+    text = task.get(field)
+    return text if isinstance(text, str) else ''
