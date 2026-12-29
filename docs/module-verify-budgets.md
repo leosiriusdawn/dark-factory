@@ -129,20 +129,23 @@ leg, so every Phase 1 leg streams to a file named by
 question came from charging those waits to the budget, not from a budget measured
 to be short: reify's green test leg of 2026-12-27 took 6329 s, 824 s of it marked
 waits, so about 5505 s would have counted. How much of the earlier kills was
-waiting is unknown, because their output was discarded. A raise would also cross
-rule (g)'s ceiling, and reify's `docs/prds/offline-deep-test-lane.md` ("Why the
-re-size, and not either remedy DA6 originally offered", item (b)) left higher
-walls for a background run to a human ruling. It weighed a far larger raise, but
-its reason holds for any: one hung heavy test stalls the run for the whole wall.
+waiting is unknown, because their output was discarded. Raising a budget already
+at rule (g)'s ceiling (the project-wide one and the `orchestrator` module's)
+would also cross it; every other module's budget sits below it. And reify's
+`docs/prds/offline-deep-test-lane.md` ("Why the re-size, and not either remedy
+DA6 originally offered", item (b)) left higher walls for a background run to a
+human ruling. It weighed a far larger raise, but its reason holds for any: one
+hung heavy test stalls the run for the whole wall.
 
 **A pure timeout is retried at most once**
 (`review_phase1.py::_MAX_TIMEOUT_RETRIES`); a lower `verify_timeout_retries`
-still applies. In both projects' `verify_admission_plan` events up to 2026-12-29,
-five Phase 1 module legs were rerun after a timeout. The first retry reached a
-verdict in three (two green, one red) and was killed again in two. A second retry
-ran once and reached a red about 5.9 h after the first grant. Each retry can hold
-a slot of the admission pool it shares with task verifies for a whole budget, and
-a killed leg now reports its last output without one.
+still applies. In the `verify_admission_plan` events of dark-factory and reify up
+to 2026-12-29, five Phase 1 module legs were rerun after a timeout. The first
+retry reached a verdict in three (two green, one red) and was killed again in
+two. A second retry ran once and reached a red about 5.9 h after the first grant.
+Each retry can hold a slot of the admission pool it shares with task verifies for
+a whole budget, and a killed run now reports its last output without one. It is
+reported even when its retry reaches a verdict.
 
 If the logs of killed legs later show unmarked work filling the whole budget,
-that is the evidence for a raise: escalate with it, as rule (g) says.
+that is the evidence for a raise, to be made or escalated as rule (g) says.
