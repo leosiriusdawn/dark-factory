@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
-from orchestrator.review_phase1 import render_phase1
+from orchestrator.review_phase1 import KilledLeg, render_phase1
 from orchestrator.review_pre_test import PreTestCommandResult
 from orchestrator.verify import VerifyResult
 
@@ -44,6 +45,11 @@ _FAILING = phase1_result(
 _BROKEN_SETUP = PreTestCommandResult(
     command='npm run build', returncode=7, timed_out=False, duration_secs=1.0,
     output_tail='setup-broke-tail',
+)
+
+_KILLED = KilledLeg(
+    unit='module:alpha:test', reason='ran out of its budget', output_tail='smoke-phase-tail',
+    log=Path('/srv/logs/alpha/test.run-1.log'), run_again=True,
 )
 
 
@@ -174,6 +180,7 @@ async def test_the_prompt_and_the_saved_report_carry_the_result(
         saved['phase1_passed'], saved['phase1_summary'],
     ) == ('e' * 40, False, False, 'seven-smokes-red')
     assert 'pre_test_commands' not in saved
+    assert 'phase1_killed_legs' not in saved
 
 
 async def test_a_failed_pre_test_command_reaches_the_prompt_and_the_saved_report(
@@ -193,6 +200,28 @@ async def test_a_failed_pre_test_command_reaches_the_prompt_and_the_saved_report
     assert (saved['command'], saved['returncode'], saved['timed_out'], saved['output_tail']) == (
         'npm run build', 7, False, 'setup-broke-tail',
     )
+
+
+async def test_a_killed_leg_reaches_the_prompt_and_the_saved_report(
+    repo: Path, tmp_path: Path, store: EventStore, reviewer: AsyncMock,
+) -> None:
+    phase1 = phase1_runner(replace(_FAILING, killed_legs=(_KILLED,)))
+
+    report = await _checkpoint(repo, tmp_path, store, phase1).run_focused()
+
+    prompt = _prompt(reviewer)
+    assert (
+        prompt.index('## Phase 1 Results')
+        < prompt.index(_KILLED.output_tail)
+        < prompt.index('## Review Briefing')
+    )
+    assert _saved(tmp_path, report)['phase1_killed_legs'] == [{
+        'unit': 'module:alpha:test',
+        'reason': 'ran out of its budget',
+        'output_tail': 'smoke-phase-tail',
+        'log': '/srv/logs/alpha/test.run-1.log',
+        'run_again': True,
+    }]
 
 
 async def test_a_capped_review_still_reports_the_result(

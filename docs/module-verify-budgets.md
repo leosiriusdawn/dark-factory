@@ -43,7 +43,8 @@ pure-timeout failure: the attempt loop in `verify.py` stops only on
 `attempt.passed or not attempt.pure_timeout_failure or retries >= max_retries`.
 On the task path a genuine hang therefore costs up to
 `(verify_timeout_retries + 1) x` the module budget before it surfaces. The merge
-verify and the background sweep pass `max_retries=0` and pay the budget once.
+verify passes `max_retries=0` and pays the budget once; review Phase 1 retries
+at most once (rule (h)).
 A narrowing ratio between two budgets is unaffected: the multiplier divides out.
 
 ## (d) The full gather and the admission slot
@@ -112,3 +113,39 @@ table entry; most are in
 A raise past ruling D17's ceiling
 (`scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING`) is
 not made: escalate instead.
+
+## (h) Review Phase 1
+
+A review checkpoint's Phase 1
+(`orchestrator/src/orchestrator/review_phase1.py::run_phase1`) runs the full
+gather of rule (d) under role `background`. Task 15583 decided two things about
+its budget.
+
+**It has no command timeout of its own.** Each leg gets its module's
+`verify_command_timeout_secs`, and with `verify_clock_stop_enabled` set, the
+waits the leg marks do not count against it. Clock-stop works only on a streamed
+leg, so every Phase 1 leg streams to a file named by
+`orchestrator/src/orchestrator/leg_logs.py::LegLogs`. The kills that raised the
+question came from charging those waits to the budget, not from a budget measured
+to be short: reify's green test leg of 2026-12-27 took 6329 s, 824 s of it marked
+waits, so about 5505 s would have counted. How much of the earlier kills was
+waiting is unknown, because their output was discarded. Raising a budget already
+at rule (g)'s ceiling (the project-wide one and the `orchestrator` module's)
+would also cross it; every other module's budget sits below it. And reify's
+`docs/prds/offline-deep-test-lane.md` ("Why the re-size, and not either remedy
+DA6 originally offered", item (b)) left higher walls for a background run to a
+human ruling. It weighed a far larger raise, but its reason holds for any: one
+hung heavy test stalls the run for the whole wall.
+
+**A pure timeout is retried at most once**
+(`review_phase1.py::_MAX_TIMEOUT_RETRIES`); a lower `verify_timeout_retries`
+still applies. In the `verify_admission_plan` events of dark-factory and reify up
+to 2026-12-29, five Phase 1 module legs were rerun after a timeout. The first
+retry reached a verdict in three (two green, one red) and was killed again in
+two. A second retry ran once and reached a red about 5.9 h after the first grant.
+Each retry can hold a slot of the admission pool it shares with task verifies for
+a whole budget, and a killed run now reports its last output without one. It is
+reported even when its retry reaches a verdict.
+
+If the logs of killed legs later show unmarked work filling the whole budget,
+that is the evidence for a raise, to be made or escalated as rule (g) says.
