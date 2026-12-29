@@ -24,8 +24,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
@@ -40,6 +40,7 @@ from shared.followup_items import (
     merge_items,
     task_items,
 )
+from shared.mcp_envelope import write_failure_reason
 from shared.rider_ledger import (
     RIDER_LEDGER_METADATA_KEY,
     RIDER_OF_METADATA_KEY,
@@ -61,23 +62,42 @@ from shared.rider_ledger import (
     read_rider_ledger,
 )
 from shared.task_fields import dependency_ids
+from shared.task_metadata import DoneProvenance
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_text_fingerprint import task_text_fingerprint
 from shared.task_transitions import ActorClass
 
-from fused_memory.backends.row_patch import RowPatch
+from fused_memory.backends.row_patch import RowPatch, RowPatchError
 from fused_memory.backends.task_backend_errors import DependencyCycle, TaskNotFoundError
-from fused_memory.middleware.followup_hold import HoldEmit, PromotionDeferral, held_by, promote
+from fused_memory.middleware.followup_hold import (
+    HoldEmit,
+    PromotionDeferral,
+    emit_promoted,
+    held_by,
+    promote,
+    promotion_drop,
+)
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.middleware.riders_block import CarriedRider, with_riders_block
 from fused_memory.models.reconciliation import EventType
 
 if TYPE_CHECKING:
+    from fused_memory.backends.edge_drop import EdgeDrop
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol, TaskStore
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['apply_rider_verdicts', 'release_rider', 'rider_promotion_guard', 'stamp_rider_deliverability']
+__all__ = [
+    'ClosedRider',
+    'FlipHost',
+    'HostSettlement',
+    'HostTransition',
+    'apply_rider_verdicts',
+    'close_or_release_riders_for',
+    'release_rider',
+    'rider_promotion_guard',
+    'stamp_rider_deliverability',
+]
 
 _METADATA_SOURCE: Final = 'rider_carry'
 _GUARD: Final = 'rider'
@@ -275,6 +295,213 @@ def _host_without(
     if not kept:
         return RowPatch(host_id, details=details, clear_keys=frozenset({FOLLOWUP_ITEMS_METADATA_KEY}))
     return RowPatch(host_id, details=details, metadata=_bundle_metadata(kept))
+
+
+@dataclass(frozen=True)
+class HostTransition:
+    """The status a host is about to land on, and the done provenance resolved for it, if any."""
+
+    host_id: int
+    status: str
+    provenance: Mapping[str, Any] | None = None
+
+    @property
+    def ends_carries(self) -> bool:
+        return self.status in TERMINAL
+
+    @property
+    def landed_commit(self) -> str | None:
+        """The commit on main that carries the host's work, or None when it did not land by one.
+
+        It was checked against main when the provenance was resolved, so no reader checks it again.
+        """
+        provenance = self.provenance or {}
+        if self.status != TaskStatus.DONE or provenance.get('kind') not in DoneProvenance.COMMIT_REQUIRED_KINDS:
+            return None
+        return provenance.get('commit')
+
+
+@dataclass(frozen=True)
+class ClosedRider:
+    """A rider its host's landing closed: the row before it, and the provenance it was closed with."""
+
+    rider_id: int
+    before: Mapping[str, Any]
+    provenance: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class HostSettlement:
+    """What :func:`close_or_release_riders_for` did: the host write's own answer, and the riders it settled."""
+
+    result: Mapping[str, Any]
+    closed: tuple[ClosedRider, ...] = ()
+    released: tuple[int, ...] = ()
+
+
+FlipHost = Callable[[Sequence[RowPatch]], Awaitable[Mapping[str, Any]]]
+"""Performs the host's own write with the given patches in its write unit, and answers as that write does."""
+
+
+@dataclass(frozen=True)
+class _Ending:
+    """How one rider's carry is to end: closed with *commit*, or released for *reason*; exactly one is set."""
+
+    rider: _CarriedRow
+    commit: str | None = None
+    reason: RiderReleaseReason | None = None
+
+    def patch(self, host_id: int) -> RowPatch:
+        if self.reason is not None:
+            return _released_patch(self.rider, host_id, self.reason)
+        return _closed_patch(self.rider, host_id, self.provenance)
+
+    @property
+    def provenance(self) -> dict[str, Any]:
+        """A rider lands by its host's commit, whatever kind recorded that landing for the host."""
+        return {'kind': 'merged', 'commit': self.commit}
+
+
+async def close_or_release_riders_for(
+    tm: TaskBackendProtocol,
+    project_root: str,
+    transition: HostTransition,
+    *,
+    flip_host: FlipHost,
+    emit: HoldEmit,
+) -> HostSettlement:
+    """End every carry of a host that lands on ``done`` or ``cancelled``, in the write that lands it.
+
+    A rider is closed ``done`` with the host's commit when the host landed by one, the rider is
+    stamped deliverable and it is still pending; otherwise it is released with the reason that
+    failed. The riders' patches go to *flip_host*, which puts them in the host's write unit, so
+    either the host and its riders all land or none does. The caller holds the project's write lock.
+
+    A rider never decides its host's outcome. One whose patch the store refuses is demoted, from a
+    close to a release and then to being left carried for :func:`reconcile_carries`, and the write
+    is tried again; a refused host text is given up. Any other failure is the host's own and
+    propagates, or is answered in band, with every rider still carried.
+
+    Any other status, and a host that carries nothing, is one plain ``flip_host(())``.
+    """
+    riders = await _riders_to_settle(tm, project_root, transition)
+    if not riders:
+        return HostSettlement(result=await flip_host(()))
+    host_id = transition.host_id
+    judged = [_judged(rider, transition) for rider in riders]
+    failures = {
+        ending.rider.rider_id: f'the rider is {ending.rider.row["status"]}, not pending'
+        for ending in judged if ending.reason is RiderReleaseReason.CLOSE_FAILED
+    }
+    host = await _row_or_none(tm, project_root, host_id)
+    result, landed = await _flip_with_endings(host_id, host, judged, flip_host=flip_host, failures=failures)
+    if write_failure_reason(result) is not None:
+        return HostSettlement(result=result)
+    for rider_id, error in failures.items():
+        await emit(EventType.rider_close_failed, {'host': host_id, 'rider': rider_id, 'error': error})
+    for ending in landed:
+        await _after_ending(tm, project_root, host_id, ending, emit)
+    return HostSettlement(
+        result=result,
+        closed=tuple(
+            ClosedRider(ending.rider.rider_id, before=ending.rider.row, provenance=ending.provenance)
+            for ending in landed if ending.reason is None
+        ),
+        released=tuple(ending.rider.rider_id for ending in landed if ending.reason is not None),
+    )
+
+
+async def _flip_with_endings(
+    host_id: int,
+    host: Mapping[str, Any] | None,
+    judged: Sequence[_Ending],
+    *,
+    flip_host: FlipHost,
+    failures: dict[int, str],
+) -> tuple[Mapping[str, Any], list[_Ending]]:
+    """The host write's answer and the endings that landed with it, each refused one demoted and noted in *failures*.
+
+    Every retry drops the host's text or demotes one rider, and a rider is demoted at most twice.
+    """
+    endings = {ending.rider.rider_id: ending for ending in judged}
+    writes_text = host is not None
+    while True:
+        released = [ending.rider for ending in endings.values() if ending.reason is not None]
+        patches = [ending.patch(host_id) for ending in endings.values()]
+        if released and host is not None and writes_text:
+            staying = [ending.rider for ending in judged if ending.rider not in released]
+            patches.append(_host_without(host_id, host, released, staying))
+        try:
+            return await flip_host(patches), list(endings.values())
+        except RowPatchError as refused:
+            logger.warning('rider_carry: host %s lands without one of its patches: %s', host_id, refused)
+            if refused.task_id == host_id and writes_text:
+                writes_text = False
+            elif (demoted := endings.pop(refused.task_id, None)) is None:
+                raise
+            else:
+                failures[refused.task_id] = str(refused)
+                if demoted.reason is None:
+                    endings[refused.task_id] = _Ending(demoted.rider, reason=RiderReleaseReason.CLOSE_FAILED)
+
+
+async def _riders_to_settle(
+    tm: TaskBackendProtocol, project_root: str, transition: HostTransition,
+) -> list[_CarriedRow]:
+    """The riders the transition ends the carry of; none when they cannot be read, which the sweep repairs."""
+    if not transition.ends_carries:
+        return []
+    try:
+        return await _carried_rows(tm, project_root, transition.host_id)
+    except Exception:
+        logger.warning(
+            'rider_carry: the riders of host %s are unreadable, so it lands without settling them',
+            transition.host_id, exc_info=True,
+        )
+        return []
+
+
+def _judged(rider: _CarriedRow, transition: HostTransition) -> _Ending:
+    """How *rider*'s carry ends with this transition, from what was read alone."""
+    if transition.status == TaskStatus.CANCELLED:
+        return _Ending(rider, reason=RiderReleaseReason.HOST_CANCELLED)
+    if transition.landed_commit is None:
+        return _Ending(rider, reason=RiderReleaseReason.HOST_NOT_MERGED)
+    if rider.ledger is None or rider.ledger.deliverable_at is None:
+        return _Ending(rider, reason=RiderReleaseReason.NOT_DELIVERABLE)
+    if rider.row['status'] != TaskStatus.PENDING:
+        return _Ending(rider, reason=RiderReleaseReason.CLOSE_FAILED)
+    return _Ending(rider, commit=transition.landed_commit)
+
+
+def _closed_patch(rider: _CarriedRow, host_id: int, provenance: Mapping[str, Any]) -> RowPatch:
+    """The rider done with *provenance*, and promoted by its host when it is still held."""
+    ended = _carry_ended(rider, host_id, None if rider.ledger is None else rider.ledger.closed())
+    promotion = _rider_promotion(rider, host_id)
+    if promotion is not None:
+        ended = replace(
+            ended,
+            metadata={**ended.metadata, **promotion.metadata},
+            drop_edges=ended.drop_edges | {promotion.depends_on},
+        )
+    return replace(ended, status=TaskStatus.DONE.value, audit_fields={'done_provenance': provenance})
+
+
+def _rider_promotion(rider: _CarriedRow, host_id: int) -> EdgeDrop | None:
+    return promotion_drop(rider.row, PromotionCause.RIDER, str(host_id))
+
+
+async def _after_ending(
+    tm: TaskBackendProtocol, project_root: str, host_id: int, ending: _Ending, emit: HoldEmit,
+) -> None:
+    """Journal an ending that landed; a release then has its deferred promotion applied."""
+    rider = ending.rider
+    if ending.reason is not None:
+        await _after_release(tm, project_root, host_id, rider, ending.reason, emit)
+        return
+    await emit(EventType.rider_closed, {'host': host_id, 'rider': rider.rider_id, 'commit': ending.commit})
+    if _rider_promotion(rider, host_id) is not None:
+        await emit_promoted(emit, rider.rider_id, PromotionCause.RIDER, str(host_id))
 
 
 async def _after_release(

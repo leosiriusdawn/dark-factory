@@ -981,7 +981,7 @@ async def _stamp_human_release(
         metadata=json.dumps(_promoted_record(record, PromotionCause.HUMAN, _UPDATE_REF)),
         metadata_mode='merge',
     )
-    await _emit_promoted(emit, task_id, PromotionCause.HUMAN, _UPDATE_REF)
+    await emit_promoted(emit, task_id, PromotionCause.HUMAN, _UPDATE_REF)
     row = await _live_row(tm, project_root, task_id)
     seeds = [] if row is None else _dependent_seeds(task_id, _local_dependencies(row))
     return [int(task_id), *(await _promote_frontier(tm, project_root, seeds, emit)).promoted]
@@ -1059,8 +1059,8 @@ async def _promote_frontier(
                 continue
             seen.add(task_id)
             row = await _live_row(tm, project_root, task_id)
-            record = None if row is None else _current_hold(row)
-            if row is None or record is None:
+            drop = None if row is None else promotion_drop(row, cause, ref)
+            if row is None or drop is None:
                 continue
             deferral = _first_deferral(row, cause, ref)
             if deferral is not None:
@@ -1071,16 +1071,27 @@ async def _promote_frontier(
                     )
                 await _emit_deferred(emit, task_id, cause, ref, deferral)
                 continue
-            promotable.append((EdgeDrop(task_id, record.holder, _promoted_record(record, cause, ref)), cause, ref))
+            promotable.append((drop, cause, ref))
         if not promotable:
             break
         remaining = await tm.drop_edges_with_metadata(project_root, [drop for drop, _, _ in promotable])
         level = []
         for drop, cause, ref in promotable:
-            await _emit_promoted(emit, drop.task_id, cause, ref)
+            await emit_promoted(emit, drop.task_id, cause, ref)
             promoted.append(drop.task_id)
             level.extend(_dependent_seeds(drop.task_id, remaining.get(drop.task_id, [])))
     return _Walk(promoted=tuple(promoted), deferred=deferred)
+
+
+def promotion_drop(row: Mapping[str, object], cause: PromotionCause, ref: str | None) -> EdgeDrop | None:
+    """What promoting *row* writes on it, its holder edge and its stamped record; None when it is not held now.
+
+    A writer that puts it in a write of its own must emit :func:`emit_promoted` once that lands.
+    """
+    record = _current_hold(row)
+    if record is None:
+        return None
+    return EdgeDrop(int(str(row['id'])), record.holder, _promoted_record(record, cause, ref))
 
 
 def _dependent_seeds(task_id: int | str, dependencies: Iterable[object]) -> list[_Seed]:
@@ -1088,7 +1099,7 @@ def _dependent_seeds(task_id: int | str, dependencies: Iterable[object]) -> list
     return [(int(str(dependency)), PromotionCause.DEPENDENT, str(task_id)) for dependency in dependencies]
 
 
-async def _emit_promoted(emit: HoldEmit, task_id: int | str, cause: PromotionCause, ref: str | None) -> None:
+async def emit_promoted(emit: HoldEmit, task_id: int | str, cause: PromotionCause, ref: str | None) -> None:
     await emit(EventType.followup_promoted, {'task_id': str(task_id), 'by': cause.value, 'ref': ref})
 
 
