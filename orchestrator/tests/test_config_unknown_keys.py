@@ -43,13 +43,21 @@ def _write_yaml(tmp_path: Path, data, name: str = 'orchestrator.yaml') -> Path:
     return p
 
 
-# --- retired sections (task 12326) -------------------------------------------
+# --- retired sections (tasks 12326, 9133) ------------------------------------
 
 
 def test_a_fairness_block_is_an_unknown_key(tmp_path):
     """The retired fairness section is reported, so an operator deletes it."""
     p = _write_yaml(tmp_path, {'fairness': {'skip_threshold': 3}})
     assert 'fairness' in [uk.path for uk in census_unknown_config_keys(p)]
+
+
+def test_a_speculation_probe_block_is_an_unknown_key(tmp_path):
+    """The retired probe section is reported; a leftover stanza gives no other notice."""
+    p = _write_yaml(
+        tmp_path, {'speculation_probe': {'probe_fraction': 0.0, 'suppress_flake_rate': 0.4}},
+    )
+    assert 'speculation_probe' in [uk.path for uk in census_unknown_config_keys(p)]
 
 
 def test_the_shipped_config_has_no_unknown_keys():
