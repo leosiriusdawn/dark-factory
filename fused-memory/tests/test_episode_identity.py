@@ -765,6 +765,98 @@ class TestDedupEpisodeEdges:
         assert removed == 0
         graphiti.bulk_remove_edges.assert_not_called()
 
+    @pytest.mark.defect('explore:20261229T213603:1')
+    @pytest.mark.asyncio
+    async def test_one_uuid_listed_twice_as_an_active_edge_deletes_nothing(
+        self, graphiti, reconciler,
+    ):
+        result = MockAddEpisodeResult(edges=[_copy_of_stored_edge(), _copy_of_stored_edge()])
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_not_awaited()
+        assert stats.edges_deduped == 0
+
+    @pytest.mark.defect('explore:20261229T213603:1')
+    @pytest.mark.asyncio
+    async def test_one_uuid_listed_twice_as_invalidated_is_restored_exactly_once(
+        self, graphiti, reconciler,
+    ):
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+        result = MockAddEpisodeResult(edges=[
+            _copy_of_stored_edge(invalid_at=stamp), _copy_of_stored_edge(invalid_at=stamp),
+        ])
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_not_awaited()
+        graphiti.update_edge.assert_awaited_once_with(
+            'e-old', group_id=GROUP, clear_invalid_at=True,
+        )
+        assert stats.sibling_edges_restored == 1
+
+    @pytest.mark.asyncio
+    async def test_the_last_copy_of_a_uuid_is_the_one_the_passes_read(
+        self, graphiti, reconciler,
+    ):
+        """graphiti_core saves the list in order, so the last copy is what the store holds."""
+        result = MockAddEpisodeResult(edges=[
+            _copy_of_stored_edge(),
+            _copy_of_stored_edge(invalid_at=datetime(2026, 1, 1, tzinfo=UTC)),
+        ])
+
+        await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.update_edge.assert_awaited_once_with(
+            'e-old', group_id=GROUP, clear_invalid_at=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_deleted_duplicate_is_not_acted_on_by_the_later_passes(
+        self, graphiti, reconciler,
+    ):
+        graphiti.bulk_remove_edges = AsyncMock(return_value=1)
+        stamp = datetime(2026, 1, 1, tzinfo=UTC)
+        result = MockAddEpisodeResult(edges=[
+            _copy_of_stored_edge(invalid_at=stamp),
+            _copy_of_stored_edge(uuid='e-twin', invalid_at=stamp),
+            _copy_of_stored_edge(invalid_at=stamp),
+        ])
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_awaited_once_with(['e-twin'], group_id=GROUP)
+        graphiti.update_edge.assert_awaited_once_with(
+            'e-old', group_id=GROUP, clear_invalid_at=True,
+        )
+        assert stats.edges_deduped == 1
+
+    @pytest.mark.asyncio
+    async def test_an_active_twin_is_kept_over_an_invalidated_one_listed_first(
+        self, graphiti, reconciler,
+    ):
+        """A third active edge restates the node pair, so the later passes would not restore e-old."""
+        graphiti.bulk_remove_edges = AsyncMock(return_value=1)
+        result = MockAddEpisodeResult(edges=[
+            _copy_of_stored_edge(),
+            _copy_of_stored_edge(uuid='e-twin'),
+            MockEdge(fact='Alpha replaced Beta', uuid='e-new',
+                     source_node_uuid='n-a', target_node_uuid='n-b'),
+            _copy_of_stored_edge(invalid_at=datetime(2026, 1, 1, tzinfo=UTC)),
+        ])
+
+        stats = await run_locked(reconciler, graphiti, result, group_id=GROUP)
+
+        graphiti.bulk_remove_edges.assert_awaited_once_with(['e-old'], group_id=GROUP)
+        graphiti.update_edge.assert_not_awaited()
+        assert stats.edges_deduped == 1
+
+
+def _copy_of_stored_edge(*, uuid: str = 'e-old', invalid_at: datetime | None = None) -> MockEdge:
+    """One of the objects graphiti_core may return for one stored edge."""
+    return MockEdge(fact='Alpha uses Beta', uuid=uuid, source_node_uuid='n-a',
+                    target_node_uuid='n-b', invalid_at=invalid_at)
+
 
 class TestDedupEpisodeNodes:
     """The node-dedup pass routes each distinct touched entity name through ``_resolve_or_create_entity``.

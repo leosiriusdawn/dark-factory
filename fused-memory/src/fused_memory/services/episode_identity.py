@@ -325,6 +325,11 @@ class EpisodeWriteResult:
     def from_graphiti(cls, result: Any) -> EpisodeWriteResult:
         """Read *result*'s edges (``edges``, else ``entity_edges``), nodes and episode uuid.
 
+        An edge uuid listed more than once is read once, as its last copy:
+        graphiti_core returns ``resolved_edges + invalidated_edges`` without
+        deduping and saves them in that order, each save replacing the edge's
+        properties, so the last copy is what the store holds.
+
         ``episode_uuid`` is ``None`` unless ``result.episode.uuid`` is a
         non-empty ``str``; a property that raises counts as absent.
         """
@@ -338,9 +343,18 @@ class EpisodeWriteResult:
             uuid = None
         return cls(
             episode_uuid=uuid if isinstance(uuid, str) and uuid else None,
-            edges=tuple(edges),
+            edges=cls._last_copy_of_each_edge(edges),
             nodes=tuple(nodes),
         )
+
+    @staticmethod
+    def _last_copy_of_each_edge(edges: Collection[Any]) -> tuple[Any, ...]:
+        """One edge per uuid, in first-listed order; an edge without one is kept as it is."""
+        by_identity: dict[str | int, Any] = {}
+        for edge in edges:
+            uuid = getattr(edge, 'uuid', None)
+            by_identity[uuid if isinstance(uuid, str) and uuid else id(edge)] = edge
+        return tuple(by_identity.values())
 
     @property
     def minted_edges(self) -> tuple[Any, ...]:
@@ -486,37 +500,40 @@ class EpisodeIdentityReconciler:
         """
         return re.sub(r'\s+', ' ', text.lower()).strip()
 
-    async def _dedup_episode_edges(self, write: EpisodeWriteResult, *, group_id: str) -> int:
-        """Delete all but the first of the write's edges sharing one fact between one node pair.
+    async def _dedup_episode_edges(
+        self, write: EpisodeWriteResult, *, group_id: str
+    ) -> tuple[int, frozenset[str]]:
+        """Delete all but one of the write's edges sharing one fact between one node pair.
 
-        Edges are grouped by (source node, target node, normalized fact).
-        Returns the number of edges ``bulk_remove_edges`` removed.
+        Edges are grouped by (source node, target node, normalized fact), and
+        each group keeps its first active edge, else its first. The delete is
+        irreversible, so a kept edge's uuid is never passed to it.
+        Returns the number of edges ``bulk_remove_edges`` removed and the uuids
+        it was given.
         """
         edges = write.edges
         if not edges:
-            return 0
+            return 0, frozenset()
 
-        # Group edges by (source_node_uuid, target_node_uuid, normalized_fact)
-        seen: dict[tuple[str, str, str], str] = {}   # key → first uuid
-        duplicates: list[str] = []
-
+        survivors: dict[tuple[str, str, str], Any] = {}
         for edge in edges:
             src_uuid = getattr(edge, 'source_node_uuid', '') or ''
             tgt_uuid = getattr(edge, 'target_node_uuid', '') or ''
             fact_norm = self._normalize_fact(getattr(edge, 'fact', '') or '')
-            edge_uuid = getattr(edge, 'uuid', '') or ''
             key = (src_uuid, tgt_uuid, fact_norm)
+            survivor = survivors.setdefault(key, edge)
+            if edge_is_active(edge) and not edge_is_active(survivor):
+                survivors[key] = edge
 
-            if key in seen:
-                duplicates.append(edge_uuid)
-            else:
-                seen[key] = edge_uuid
+        kept = {getattr(edge, 'uuid', '') or '' for edge in survivors.values()}
+        listed = dict.fromkeys(getattr(edge, 'uuid', '') or '' for edge in edges)
+        doomed = [uuid for uuid in listed if uuid not in kept]
+        if not doomed:
+            return 0, frozenset()
 
-        if not duplicates:
-            return 0
-
-        logger.info('Deduplicating %d edge(s) after add_episode', len(duplicates))
-        return await self._graphiti.bulk_remove_edges(duplicates, group_id=group_id)
+        logger.info('Deduplicating %d edge(s) after add_episode', len(doomed))
+        removed = await self._graphiti.bulk_remove_edges(doomed, group_id=group_id)
+        return removed, frozenset(doomed)
 
     async def _dedup_episode_nodes(self, write: EpisodeWriteResult, *, group_id: str) -> int:
         """Collapse exact-name duplicates of every entity name the write touched.
@@ -1847,10 +1864,11 @@ class EpisodeIdentityReconciler:
         )
         stats.corroboration_commentary_edges_removed = len(removed)
         write = write.without_edges(removed)
-        stats.edges_deduped = await self._run_pass(
+        stats.edges_deduped, deduped = await self._run_pass(
             stats, '_dedup_episode_edges',
-            self._dedup_episode_edges(write, group_id=group_id), 0,
+            self._dedup_episode_edges(write, group_id=group_id), (0, frozenset()),
         )
+        write = write.without_edges(deduped)
         stats.dependency_edges_restored = await self._run_pass(
             stats, '_restore_superseded_dependency_edges',
             self._restore_superseded_dependency_edges(write, group_id=group_id), 0,
