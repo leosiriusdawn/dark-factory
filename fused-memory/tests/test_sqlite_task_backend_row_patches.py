@@ -215,6 +215,11 @@ async def test_a_row_named_twice_is_refused(store: Store) -> None:
         await store.apply(RowPatch(rider, metadata={'x_note': 1}), RowPatch(rider, details='x'))
 
 
+async def test_audit_fields_need_a_status_to_land_with() -> None:
+    with pytest.raises(ValueError, match='lands no status'):
+        RowPatch(7, audit_fields={'done_provenance': PROVENANCE})
+
+
 async def test_a_payload_naming_a_status_owned_key_refuses_the_batch(store: Store) -> None:
     rider = await store.add('rider')
 

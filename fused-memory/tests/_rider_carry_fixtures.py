@@ -96,6 +96,14 @@ class RiderWorld:
         await self.carry(host, *riders)
         return host, *riders
 
+    async def stamp(self, host: int, rider: int, *, deliverable: bool = True) -> bool:
+        """Stamp *rider* deliverable or not for *host*; whether the store took the stamp."""
+        answer = await self.stack.interceptor.stamp_rider_deliverability(
+            self.root, host_id=host, rider_id=rider, deliverable=deliverable,
+        )
+        assert (answer.host_id, answer.rider_id) == (host, rider), answer
+        return answer.stamped
+
     async def age_carry(self, rider: int, *, days: float) -> None:
         """Rewrite the carry's start to *days* ago, straight in the store."""
         ledger = await self.ledger(rider)
