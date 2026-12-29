@@ -6,14 +6,16 @@ nothing is patched.
 
 from __future__ import annotations
 
+import asyncio
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
+from _off_loop_wait import await_off_loop
 from _provisioning_marker import PROVISION, PROVISIONED
 from _review_merge_repo import commit_on_main, git_out
 from _seed_script_stubs import (
@@ -23,6 +25,8 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _worktree_registrations import registered_worktree_paths
+from shared.project_layout import verify_logs_dir
+from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 
 from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.event_store import EventStore, EventType
@@ -241,6 +245,63 @@ class TestWhatRunsInTheTree:
 
         [row] = store.fetch_events_by_type(EventType.verify_admission_plan)
         assert row['data']['role'] == 'background'
+
+
+_BUDGET = 60.0
+
+
+def _leg_logs(repo: Path) -> list[Path]:
+    return sorted(verify_logs_dir(repo).rglob('*.log'))
+
+
+def _logged(repo: Path, text: str) -> Callable[[], Path | None]:
+    """The leg log holding *text*, once there is one."""
+    def look() -> Path | None:
+        return next((log for log in _leg_logs(repo) if text in log.read_text(errors='replace')), None)
+    return look
+
+
+async def _run_stepping_the_clock(
+    project: Project, secs: float, *, once_logged: Sequence[str],
+    then: Callable[[], None] = lambda: None, **overrides: Any,
+) -> Phase1Result:
+    """Run Phase 1 on a held clock, stepped by *secs* once every one of *once_logged* is in a leg's log, then call *then*."""
+    with held_loop_clock() as release:
+        run = asyncio.ensure_future(project.run(**{
+            'verify_clock_stop_enabled': True, 'verify_command_timeout_secs': _BUDGET, **overrides,
+        }))
+        try:
+            for text in once_logged:
+                await await_off_loop(_logged(project.repo, text), run, what=f'{text!r} is in a leg log')
+            await step_held_loop_clock(secs)
+        finally:
+            then()
+            release()
+            await asyncio.wait({run})
+    return run.result()
+
+
+@pytest.mark.asyncio
+class TestALegsCommandTimeout:
+    async def test_a_marked_wait_does_not_count_against_it(self, project: Project, tmp_path: Path) -> None:
+        go = tmp_path / 'go'
+
+        result = await _run_stepping_the_clock(
+            project, _BUDGET + 30, once_logged=['@@REIFY_CLOCK_STOP@@'], then=go.touch,
+            test_command=(
+                'echo "@@REIFY_CLOCK_STOP@@ reason=slot"; '
+                f'until [ -e {shlex.quote(str(go))} ]; do sleep 0.02; done; '
+                'echo "@@REIFY_CLOCK_START@@ waited=90"; echo suite-ran'
+            ),
+        )
+
+        assert result.verify.passed, (result.verify.summary, result.verify.test_output)
+
+    async def test_a_legs_log_outlives_the_worktree(self, project: Project) -> None:
+        await project.run(test_command='echo suite-ran')
+
+        assert _logged(project.repo, 'suite-ran')() is not None
+        assert list(project.git_ops().worktree_base.glob(f'{_BAND}*')) == []
 
 
 _COMMIT = 'd' * 40
