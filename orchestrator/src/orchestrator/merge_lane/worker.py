@@ -2745,9 +2745,9 @@ async def reconcile_landed_outbox(
     task 2155): every done-write path now consumes its row inline on
     completion. The single-branch happy path (``_finalise_merged_done``,
     workflow.py) landed first in 2681; task 2280 extended the same
-    ``MergeProvenance.consume`` call to the train paths — the
-    ``mark_member_done`` and found_on_main ``redrive_member`` callbacks in
-    ``harness.py``'s ``build_train_callback_factory``, the workflow inline
+    ``MergeProvenance.consume`` call to the train paths — the found_on_main
+    ``redrive_member`` callback in ``harness.py``'s
+    ``build_train_callback_factory``, the workflow inline
     ``_mark_member_done`` closure, and the ``_attribute_train_failure``
     solo-passer landing (both workflow.py). Each fires
     ``MergeProvenance.consume`` the moment its ``Scheduler.mark_done`` succeeds

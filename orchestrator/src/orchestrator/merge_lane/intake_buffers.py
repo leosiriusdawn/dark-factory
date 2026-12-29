@@ -932,7 +932,11 @@ class MergeIntake:
             )
 
     def replace_lane(self, lane: str, requests: Iterable[MergeRequest]) -> None:
-        """Rebuild *lane*'s buffer as *requests*, in order."""
+        """Set *lane*'s buffer to *requests*, in order.  Test seam: no production caller.
+
+        It bypasses :meth:`buffer_owned_request`, so nothing is registered in
+        the lifecycle or admitted to the journal.  Do not add a production caller.
+        """
         self._assert_merger_owns('_lane_buffers')
         self._lane_buffers[lane] = collections.deque(requests)
 

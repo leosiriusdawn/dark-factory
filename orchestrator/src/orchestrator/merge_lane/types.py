@@ -1128,17 +1128,19 @@ class TrainCallbacks:
     """Scheduler-backed callbacks for a single train, built in the harness.
 
     Holds async callables captured over a live scheduler + train_id so
-    the merge worker (a pure git engine with no scheduler import) can flip
-    member tasks done after a train advance.  Built by
+    the merge worker (a pure git engine with no scheduler import) can hand
+    back members no train will land.  Built by
     :func:`harness.build_train_callback_factory` and consumed by
-    ``SpeculativeMergeWorker.redrive_abandoned_members``.
+    ``SpeculativeMergeWorker.redrive_abandoned_members``, which reads
+    ``status_check`` and ``redrive_member``.  A landed train's members are
+    stamped through :attr:`GroupMergeRequest.mark_member_done` instead.
     """
 
     status_check: Callable[[list[str]], Awaitable[dict[str, str]]]
     """Async callback: given member_task_ids, return {task_id: status}."""
 
     mark_member_done: Callable[[str, str], Awaitable[None]]
-    """Async callback: mark a single member task done with the merge SHA."""
+    """No production caller: see :func:`harness.build_train_callback_factory`."""
 
     redrive_member: Callable[[str, bool, str | None], Awaitable[None]] | None = None
     """Async callback: hand back a member still parked merge-deferred that no

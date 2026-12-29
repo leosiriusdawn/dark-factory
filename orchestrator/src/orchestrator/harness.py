@@ -1250,19 +1250,19 @@ def build_train_callback_factory(
     """Build a per-train callback factory that captures the live scheduler.
 
     Returns a factory function ``factory(train_id) -> TrainCallbacks`` whose
-    closures mirror ``workflow._status_check`` / ``workflow._mark_member_done``
-    in ``workflow._maybe_enqueue_group_merge`` but are rooted at the harness
-    scheduler and hardened to tolerate non-task members (e.g. MCP-submitted
-    branches like 'cargo-run-prebuilt-fix') without raising.
+    closures are rooted at the harness scheduler and tolerate non-task members
+    (e.g. MCP-submitted branches like 'cargo-run-prebuilt-fix') without raising.
+    The one production consumer,
+    ``SpeculativeMergeWorker.redrive_abandoned_members``, uses only
+    ``status_check`` and ``redrive_member``.
+
+    ``mark_member_done`` HAS NO PRODUCTION CALLER. A landed train's members are
+    stamped by the ``_mark_member_done`` closure in
+    ``workflow.py::TaskWorkflow._maybe_enqueue_group_merge``: to change how a
+    landed member is stamped, edit that one.
 
     The factory is module-level (not a Harness method) so unit tests can drive
     it with a FakeScheduler without constructing a full Harness.
-
-    NOTE (task γ follow-up): once γ wires GroupMergeRequest construction through
-    this factory inside SpeculativeMergeWorker, the inline ``_status_check`` /
-    ``_mark_member_done`` closures in ``workflow._maybe_enqueue_group_merge``
-    should be retired so there is a single source of truth for train-callback
-    semantics (synthesis logic, no-op guard, merged-provenance shape).
 
     *config* (task 3057) arms the delivered-capability guard on the two
     closures that STAMP: ``mark_member_done`` (``kind='merged'``) and
@@ -1280,14 +1280,12 @@ def build_train_callback_factory(
       factory's existing ``git_ops is None`` lane-release degradation. A
       DEBUG line records it so the degradation is not silent.
 
-    A withheld flip RETURNS rather than RAISES. ``mark_member_done`` is
-    called from ``SpeculativeMergeWorker._do_train_merge``'s post-advance flip
-    loop, which collects raises into ``TRAIN_PARTIAL_FLIP``; a capability
-    withholding is NOT a partial-flip failure — the merge genuinely advanced
-    main, only this member's declared deliverable is unverifiable — and
-    raising would misclassify it and could bounce an otherwise-healthy train.
+    A withheld flip RETURNS rather than RAISES. ``MemberRedriver.redrive``
+    reports a raise from ``redrive_member`` as that member's ``ERRORED``
+    outcome, and a capability withholding is not an error: main really holds
+    the branch, only this member's declared deliverable is unverifiable.
     Returning matches the shape the existing "member has no scheduler task"
-    guard already uses, so the loop's contract is unchanged.
+    guard already uses.
 
     The withheld member is then REVERTED TO PENDING by
     ``_revert_withheld_member`` and recovered by the scheduler's normal
@@ -1319,8 +1317,8 @@ def build_train_callback_factory(
 
         Fail-safe in ALL directions: unknown metadata or an errored guard
         withholds rather than stamps, and this never propagates an exception
-        to the train-flip loop (see the factory docstring on
-        ``TRAIN_PARTIAL_FLIP``). Those fail-safe arms synthesise
+        to the caller (see the factory docstring on returning rather than
+        raising). Those fail-safe arms synthesise
         ``reason='errored'`` — accurate for all three (they ARE errors), and
         each already emits its own distinct WARNING naming the specific cause
         just above, so no diagnostic detail is lost by the collapse.
@@ -1402,14 +1400,10 @@ def build_train_callback_factory(
         ``'pending'`` would let the scheduler dispatch it a SECOND time
         concurrently. Unlike ``mark_done``, which is terminal, this write
         opens that window, so the guard belongs here rather than at one call
-        site. ``None`` (the default, used where no probe was taken) reverts
-        unconditionally, preserving the existing behaviour of the
-        post-advance flip loop, whose members the worker already gated on
-        ``'merge-deferred'`` before advancing.
+        site. ``None`` (the default: no probe was taken, or it errored) reverts
+        unconditionally.
 
-        NEVER raises: a failed recovery edge must not reach
-        ``_do_train_merge``'s post-advance flip loop as a false
-        ``TRAIN_PARTIAL_FLIP``. When the revert itself fails the member stays
+        NEVER raises. When the revert itself fails the member stays
         merge-deferred — no worse than before this edge existed — and that is
         logged rather than escalated.
         """
@@ -1527,19 +1521,12 @@ def build_train_callback_factory(
                 )
                 return statuses or {}
             # Synthesize _TRAIN_MEMBER_READY_STATUS for ids the scheduler does not
-            # know about (non-task members such as MCP-submitted branches).
-            # SpeculativeMergeWorker._do_train_merge status pre-check parks the train
-            # if any member status != 'merge-deferred'; synthesising it here lets a
-            # mixed task/non-task train pass the gate.  Synthesis only fires when
-            # Scheduler.get_statuses succeeded (err is None) to prevent advancing a
-            # train on a lie when the backend is down.
-            #
-            # TRADE-OFF: any id silently omitted by the scheduler — whether a genuine
-            # non-task MCP branch or a real scheduler task that was dropped/lost — is
-            # treated as a non-task member and synthesised ready.  A dropped real task
-            # would advance (and mark_member_done would no-op), leaving it un-flipped
-            # with a stale status.  A debug diagnostic is emitted for each synthesised
-            # id so this path does not advance trains completely silently.
+            # know about (non-task members such as MCP-submitted branches), so
+            # MemberRedriver.redrive reads them as parked and redrive_member then
+            # no-ops on them.  Synthesis only fires when Scheduler.get_statuses
+            # succeeded (err is None), so a backend outage is not read as "parked".
+            # A real task the scheduler dropped is synthesised too; the debug line
+            # below is the trace of it.
             synthesised = [mid for mid in ids if mid not in statuses]
             for mid in synthesised:
                 logger.debug(
@@ -1713,8 +1700,8 @@ def build_train_callback_factory(
 
 
 # Status synthesised for non-task train members (MCP-submitted branches with no
-# scheduler task).  Must match the value accepted by the status pre-check in
-# SpeculativeMergeWorker._do_train_merge exactly; see merge_queue.py.
+# scheduler task).  Must be the status merge_lane/member_redrive.py::MemberRedriver
+# reads as "parked", or it skips such a member before redrive_member sees it.
 _TRAIN_MEMBER_READY_STATUS: str = 'merge-deferred'
 
 
