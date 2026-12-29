@@ -163,11 +163,23 @@ The worktree's provisioning command failed, so a failure may come from the
 tree's environment and not from the code under review.
 """
     section += render_pre_test_section(result.pre_test)
+    section += ''.join(_killed_leg_section(leg) for leg in result.killed_legs)
     if not verify.passed:
         section += _output_tail('Test Output', verify.test_output, _TEST_TAIL_CHARS)
         section += _output_tail('Lint Output', verify.lint_output, _LINT_TAIL_CHARS)
         section += _output_tail('Type Check Output', verify.type_output, _TYPE_TAIL_CHARS)
     return section
+
+
+def _killed_leg_section(leg: KilledLeg) -> str:
+    full_log = '' if leg.log is None else f'Full log: `{leg.log}`\n'
+    return f"""
+### Killed leg `{leg.unit}`
+
+{leg.reason}
+
+It was killed before it reported a result, so its output stops where it died.
+{full_log}""" + (_output_tail(f'Output of `{leg.unit}`', leg.output_tail, _KILLED_TAIL_CHARS) or 'No output was kept.\n')
 
 
 def _output_tail(title: str, output: str, limit: int) -> str:

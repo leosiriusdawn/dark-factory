@@ -688,6 +688,8 @@ class ReviewCheckpoint:
         }
         if report.phase1.pre_test:
             data['pre_test_commands'] = [asdict(r) for r in report.phase1.pre_test]
+        if report.phase1.killed_legs:
+            data['phase1_killed_legs'] = [leg.to_dict() for leg in report.phase1.killed_legs]
 
         path = reports_dir / f'review-{report.review_id}.json'
         path.write_text(json.dumps(data, indent=2))
