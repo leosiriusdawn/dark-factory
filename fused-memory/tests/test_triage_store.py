@@ -73,13 +73,12 @@ from fused_memory.services.triage_observation import (
 )
 from fused_memory.services.triage_store import (
     MAX_PAGE,
-    REQUIRED_TABLES,
-    SCHEMA_VERSION,
     STORE_FILENAME,
     TriageStore,
     TriageStoreUnavailable,
     UnavailableReason,
 )
+from fused_memory.services.triage_store_schema import REQUIRED_TABLES, SCHEMA_VERSION
 
 pytestmark = pytest.mark.medium
 
@@ -1753,21 +1752,6 @@ class TestObservationEvidence:
             assert await second.trial_evidence('op-wk-s') == before
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('older', [1, 2, 3])
-    async def test_an_older_version_file_is_refused(self, tmp_path: Path, older: int):
-        first = _store(tmp_path)
-        await first.open()
-        await first.close()
-        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute(f'PRAGMA user_version = {older}')
-            raw.commit()
-
-        refusal = await _refused(_store(tmp_path))
-
-        assert SCHEMA_VERSION == 4
-        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
-
-    @pytest.mark.asyncio
     async def test_no_note_text_reaches_the_measures_or_verdicts(self, store: TriageStore):
         epoch = await _shadow(store)
         pair = _secret_pair('mem-secret-parent')
@@ -2103,19 +2087,127 @@ class TestRelatedNoteReference:
         assert evidence is not None
         assert evidence.record.related_earlier_id is None
 
+
+#: What each version added over the one before it, undone: a file of an older version is a current one without these.
+_UNDO: dict[int, tuple[str, ...]] = {
+    5: (
+        'DROP TABLE separation_checks',
+        'DROP TABLE latency_samples',
+        'DROP TABLE overdue_repair_days',
+    ),
+    4: ('ALTER TABLE trials DROP COLUMN related_earlier_id',),
+}
+
+
+def _downgrade(data_dir: Path, version: int) -> None:
+    """Turn the current, closed store file under *data_dir* into one of *version*."""
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        for added_in in range(SCHEMA_VERSION, version, -1):
+            for statement in _UNDO[added_in]:
+                raw.execute(statement)
+        raw.execute(f'PRAGMA user_version = {version}')
+        raw.commit()
+
+
+def _file_version(data_dir: Path) -> int:
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        return raw.execute('PRAGMA user_version').fetchone()[0]
+
+
+def _file_shape(data_dir: Path) -> dict[str, list[tuple]]:
+    """Every table and index in the file, each with its columns."""
+    with closing(sqlite3.connect(data_dir / STORE_FILENAME)) as raw:
+        shape = {
+            f'{kind} {name}': raw.execute(f'PRAGMA {kind}_info({name})').fetchall()
+            for kind, name in raw.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')",
+            ).fetchall()
+        }
+    return shape
+
+
+async def _created(data_dir: Path) -> None:
+    created = _store(data_dir)
+    await created.open()
+    await created.close()
+
+
+class TestSchemaUpgrade:
+    """An older file with a known path to the current schema is upgraded in place when it opens; any other is refused."""
+
     @pytest.mark.asyncio
-    async def test_a_v3_file_is_refused(self, tmp_path: Path):
+    @pytest.mark.parametrize('older', [3, 4])
+    async def test_an_older_file_opens_with_its_records_unchanged(self, tmp_path: Path, older: int):
         first = _store(tmp_path)
         await first.open()
+        epoch = await _shadow(first)
+        trial = await _settled_with(first, epoch, 'wk-u', 0, verdict=_verdict())
         await first.close()
+        _downgrade(tmp_path, older)
+
+        upgraded = _store(tmp_path)
+        await upgraded.open()
+        try:
+            assert await upgraded.current_epoch() == epoch
+            evidence = await upgraded.trial_evidence('op-wk-u')
+        finally:
+            await upgraded.close()
+
+        assert evidence is not None
+        assert evidence.record == dataclasses.replace(trial, work=WorkState.DONE)
+        assert evidence.record.related_earlier_id is None
+        assert evidence.measures == _measures()
+        assert _file_version(tmp_path) == SCHEMA_VERSION == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('older', [3, 4])
+    async def test_an_upgraded_file_has_the_shape_of_a_fresh_one(self, tmp_path: Path, older: int):
+        fresh, aged = tmp_path / 'fresh', tmp_path / 'aged'
+        for data_dir in (fresh, aged):
+            data_dir.mkdir()
+            await _created(data_dir)
+        _downgrade(aged, older)
+        assert _file_shape(aged) != _file_shape(fresh)
+
+        assert await _opens(aged)
+
+        assert _file_shape(aged) == _file_shape(fresh)
+
+    @pytest.mark.asyncio
+    async def test_an_upgraded_file_opens_again(self, tmp_path: Path):
+        await _created(tmp_path)
+        _downgrade(tmp_path, 3)
+
+        assert await _opens(tmp_path)
+        assert await _opens(tmp_path)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('version', [1, 2, SCHEMA_VERSION + 1])
+    async def test_a_version_with_no_upgrade_path_is_refused_and_left_alone(self, tmp_path: Path, version: int):
+        await _created(tmp_path)
         with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute('ALTER TABLE trials DROP COLUMN related_earlier_id')
-            raw.execute('PRAGMA user_version = 3')
+            raw.execute(f'PRAGMA user_version = {version}')
             raw.commit()
 
         refusal = await _refused(_store(tmp_path))
 
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+        assert _file_version(tmp_path) == version
+
+    @pytest.mark.asyncio
+    async def test_an_older_file_missing_a_table_is_refused_and_not_half_upgraded(self, tmp_path: Path):
+        await _created(tmp_path)
+        _downgrade(tmp_path, 3)
+        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
+            raw.execute('DROP TABLE trial_pairs')
+            raw.commit()
+        before = _file_shape(tmp_path)
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+        assert _file_version(tmp_path) == 3
+        assert _file_shape(tmp_path) == before
 
 
 class TestVerdictBeforeSettle:
