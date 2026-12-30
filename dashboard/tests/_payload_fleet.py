@@ -674,11 +674,12 @@ class FleetMcp:
     so paging, status narrowing and lookups by id are the faithful ones. Every
     other tool is answered from the root's generated tree, or from
     :class:`_ServerStatus` for fused-memory's reports of itself. A tool the
-    fleet does not answer, or a root it does not hold, RAISES rather than
-    answering ``{}``: an empty answer would let a handler serve a near-empty
-    payload that only the slack rule would ever notice. A fan-out that
-    swallows the raise as an offline server is still caught: every refused
-    tool is kept, and :func:`open_fleet_client` fails on any.
+    fleet does not answer, a root it does not hold, or a server or
+    orchestrator it does not run RAISES rather than answering ``{}``: an empty
+    answer would let a handler serve a near-empty payload that only the slack
+    rule would ever notice. Every call that raises is recorded, whatever the
+    reason, so one a fan-out swallows as an offline server still fails
+    :func:`open_fleet_client`.
     """
 
     def __init__(
@@ -718,11 +719,18 @@ class FleetMcp:
         self._refused: list[str] = []
 
     async def __call__(self, client, url, tool, args, **kwargs):
+        try:
+            return await self._answer(client, url, tool, args, **kwargs)
+        except Exception as exc:
+            self._refused.append(f'{tool} at {url}: {exc!r}')
+            raise
+
+    async def _answer(self, client, url, tool, args, **kwargs):
         if tool in _TASK_TOOLS:
+            self._root_tree(args)
             return await self._tasks(client, url, tool, args, **kwargs)
         handler = self._handlers.get(tool)
         if handler is None:
-            self._refused.append(tool)
             raise AssertionError(
                 f'the payload fleet answers no {tool!r}; answer it from the census in '
                 'dashboard/tests/_payload_fleet.py::FleetMcp',
@@ -730,7 +738,7 @@ class FleetMcp:
         return handler(url, args)
 
     def refused(self) -> tuple[str, ...]:
-        """Every tool asked for that the fleet does not answer, in the order asked."""
+        """Every call the fleet could not answer, as ``tool at url: error``, in the order asked."""
         return tuple(self._refused)
 
     def tree(self, label: str) -> _Tree:
@@ -1272,7 +1280,9 @@ def open_fleet_client(fleet: FleetCensus = CENSUS) -> Iterator[FleetClient]:
         finally:
             _clear_caches()
         assert not substrate.refused(), (
-            f'the app asked the payload fleet for {sorted(set(substrate.refused()))}, which it does '
-            'not answer; a fan-out swallowed the refusal as an offline server, so some payload '
-            'was measured empty. Answer each from the census in dashboard/tests/_payload_fleet.py::FleetMcp'
+            'the payload fleet could not answer these calls:\n'
+            + '\n'.join(f'  {call}' for call in dict.fromkeys(substrate.refused()))
+            + '\nA fan-out may have swallowed them as an offline server, so some payload was '
+            'measured partial. Answer each call in dashboard/tests/_payload_fleet.py::FleetMcp, '
+            'or hold its root in the census.'
         )
