@@ -124,6 +124,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_merge_queue_undead_speculative_base.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_speculation.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_own_work_replay.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_plan_sync_lib.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_plan_tools_server.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_queued_work_settle.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_rebase_branch_reset_guard.py': _SEEDS_ITS_OWN_REPO,

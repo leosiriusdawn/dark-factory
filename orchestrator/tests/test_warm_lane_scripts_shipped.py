@@ -63,6 +63,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = pytest.mark.medium
 
@@ -76,6 +77,8 @@ WARM_LANE_SCRIPT_DIR = Path(__file__).resolve().parents[1] / 'scripts' / 'warm-l
 #: without also hiding the interpreter this harness needs to launch it.  Same
 #: discipline as ``test_lane_state_lib.py``'s module-scope ``_BASH``.
 _BASH = shutil.which('bash') or '/bin/bash'
+
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 #: The seven project-agnostic scripts relocated by this leaf.  ``seed-warm-lane.sh``
 #: and ``refresh-warm-base.sh`` are deliberately NOT here — PRD §5 keeps those
@@ -389,11 +392,9 @@ class TestAuditFailsLoudOnAMissingLibPortable:
         for name in ('warm-lane-audit.sh', 'lib_portable.sh', 'lib_lane_state.sh'):
             shutil.copy(WARM_LANE_SCRIPT_DIR / name, tmp_path)
 
-        proc = subprocess.run(
+        proc = run_on_own_time(
             [_BASH, str(tmp_path / 'warm-lane-audit.sh'), '--help'],
-            capture_output=True,
-            text=True,
-            timeout=60,
+            budget=_CHILD_OWN_TIME_BUDGET_SECS,
             env=_sanitized_env(),
         )
 

@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -20,12 +19,15 @@ from typing import Any, NamedTuple
 import pytest
 from _golden_plan import GOLDEN_PLAN, SHAPES, GoldenPlanError, golden_plan
 from shared.testing_git_checkout import git, git_main_repo
+from shared.testing_own_time import run_on_own_time
 from test_warm_lane_scripts_shipped import _BASH, WARM_LANE_SCRIPT_DIR, _sanitized_env
 
 pytestmark = pytest.mark.medium
 
 LIB = WARM_LANE_SCRIPT_DIR / 'lib_plan_sync.sh'
 READER = WARM_LANE_SCRIPT_DIR / 'read_plan_record.py'
+
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 A_SHA = 'a1' * 20
 B_SHA = 'b2' * 20
@@ -53,11 +55,9 @@ _PUBLISH = (
 
 def _run_lib(snippet: str, *, env: dict[str, str] | None = None) -> str:
     """Run *snippet* against the sourced lib; a non-zero exit fails the test."""
-    proc = subprocess.run(
+    proc = run_on_own_time(
         [_BASH, '-c', f'set -euo pipefail\nsource {shlex.quote(str(LIB))}\n{snippet}\n'],
-        capture_output=True,
-        text=True,
-        timeout=60,
+        budget=_CHILD_OWN_TIME_BUDGET_SECS,
         env=_sanitized_env() if env is None else env,
     )
     assert proc.returncode == 0, f'rc={proc.returncode} stderr={proc.stderr!r}'
@@ -224,9 +224,9 @@ class TestUnreadableRecordIsUnknown:
 
     def test_the_reader_reports_a_record_it_cannot_open(self, tmp_path: Path) -> None:
         missing = tmp_path / 'plan.json'
-        proc = subprocess.run(
+        proc = run_on_own_time(
             [sys.executable, '-I', '-S', str(READER), str(missing)],
-            capture_output=True, text=True, timeout=60,
+            budget=_CHILD_OWN_TIME_BUDGET_SECS,
         )
         assert (proc.returncode, proc.stdout) == (4, '')
         assert proc.stderr == f'read_plan_record.py: {missing}: No such file or directory\n'
@@ -254,9 +254,9 @@ def _commit_off_branch(lane: Path, name: str, content: str | None = None) -> str
 
 
 def _is_ancestor_of_head(lane: Path, sha: str) -> bool:
-    proc = subprocess.run(
+    proc = run_on_own_time(
         ['git', '-C', str(lane), 'merge-base', '--is-ancestor', sha, 'HEAD'],
-        capture_output=True, timeout=60,
+        budget=_CHILD_OWN_TIME_BUDGET_SECS,
     )
     assert proc.returncode in (0, 1), proc.stderr
     return proc.returncode == 0
