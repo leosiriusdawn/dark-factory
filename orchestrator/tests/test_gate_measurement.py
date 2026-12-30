@@ -13,10 +13,15 @@ from typing import Any, NoReturn
 
 import pytest
 from _merge_lane_fakes import FakeClock
+from escalation.categories import EscalationCategory
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
+from escalation.queue import EscalationQueue
 from shared.run_events import EventType
 
 from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.gate_measurement import (
+    GATE_UNMEASURED_STORM_THRESHOLD,
     GATE_UNMEASURED_STORM_WINDOW_SECS,
     STDERR_TAIL_CHARS,
     UNMEASURED_POLICY,
@@ -133,9 +138,12 @@ def _reporter(
     store: EventStore | None,
     clock: FakeClock,
     *,
+    escalations: EscalationQueue | None = None,
     policy: Mapping[ProbeId, OnUnmeasured] = UNMEASURED_POLICY,
 ) -> GateUnmeasuredReporter:
-    return GateUnmeasuredReporter(event_store=store, policy=policy, clock=clock.monotonic)
+    return GateUnmeasuredReporter(
+        event_store=store, escalations=escalations, policy=policy, clock=clock.monotonic,
+    )
 
 
 def _failed(probe: ProbeId = ProbeId.drop_guard_merge_base) -> Unmeasurable:
@@ -237,3 +245,132 @@ def test_a_failed_write_is_logged_and_the_disposition_still_returned(
 
 def test_a_reporter_without_an_event_store_still_returns_the_disposition(clock: FakeClock):
     assert _reporter(None, clock).settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+
+_OVER_THRESHOLD = GATE_UNMEASURED_STORM_THRESHOLD + 1
+_DROP_GUARD_STORM = '__merge_gate_unmeasured_storm__:drop_guard'
+_EQUIVALENCE_STORM = '__merge_gate_unmeasured_storm__:post_merge_equivalence'
+
+
+@pytest.fixture
+def queue(tmp_path: Path) -> EscalationQueue:
+    return EscalationQueue(tmp_path / 'escalations')
+
+
+class _UnsubmittableQueue(EscalationQueue):
+    """An escalation queue that reads but cannot be written."""
+
+    def submit(self, *_: Any, **__: Any) -> NoReturn:
+        raise OSError('escalation store unwritable')
+
+
+class _UnreadableQueue(EscalationQueue):
+    """An escalation queue that cannot be read."""
+
+    def has_open_l1(self, *_: Any, **__: Any) -> NoReturn:
+        raise OSError('escalation store unreadable')
+
+
+def _settle_times(
+    reporter: GateUnmeasuredReporter, times: int,
+    probe: ProbeId = ProbeId.drop_guard_merge_base,
+) -> None:
+    for number in range(times):
+        reporter.settle(_failed(probe), task_id=str(number))
+
+
+def _pending_ids(queue: EscalationQueue) -> list[str]:
+    return sorted(record.task_id for record in queue.get_pending())
+
+
+def test_exceeding_the_threshold_files_one_l1_per_gate(
+    store: EventStore, clock: FakeClock, queue: EscalationQueue,
+):
+    reporter = _reporter(store, clock, escalations=queue)
+
+    _settle_times(reporter, GATE_UNMEASURED_STORM_THRESHOLD)
+    assert queue.get_pending() == []
+
+    latest = Unmeasurable(
+        ProbeId.drop_guard_rename_pairs, 'git diff failed', 128, 'fatal: unable to read tree',
+    )
+    reporter.settle(latest, task_id='42')
+    [record] = queue.get_pending()
+    assert record.task_id == _DROP_GUARD_STORM
+    assert record.level == 1
+    assert record.severity == 'blocking'
+    assert record.category == EscalationCategory.MERGE_GATE_UNMEASURED_STORM
+    assert 'drop_guard.rename_pairs' in record.detail
+    assert 'fatal: unable to read tree' in record.detail
+
+    _settle_times(reporter, 1)
+    assert _pending_ids(queue) == [_DROP_GUARD_STORM]
+
+    _settle_times(reporter, _OVER_THRESHOLD, ProbeId.equivalence_merge_base)
+    assert _pending_ids(queue) == [_DROP_GUARD_STORM, _EQUIVALENCE_STORM]
+    assert len(_rows(store)) == _OVER_THRESHOLD + 1 + _OVER_THRESHOLD
+
+
+def test_the_storm_is_filed_about_a_registered_sentinel(
+    store: EventStore, clock: FakeClock, queue: EscalationQueue,
+):
+    _settle_times(_reporter(store, clock, escalations=queue), _OVER_THRESHOLD)
+
+    [record] = queue.get_pending()
+    assert subject_for(record.task_id) == SentinelSubject(
+        Sentinel.MERGE_GATE_UNMEASURED_STORM, 'drop_guard',
+    )
+
+
+def test_failures_too_sparse_to_fill_a_window_file_nothing(
+    store: EventStore, clock: FakeClock, queue: EscalationQueue,
+):
+    reporter = _reporter(store, clock, escalations=queue)
+
+    for _ in range(_OVER_THRESHOLD):
+        _settle_times(reporter, 1)
+        clock.mono += GATE_UNMEASURED_STORM_WINDOW_SECS / GATE_UNMEASURED_STORM_THRESHOLD
+
+    assert len(_rows(store)) == _OVER_THRESHOLD
+    assert queue.get_pending() == []
+
+
+def test_a_storm_outliving_its_resolved_l1_files_another(
+    store: EventStore, clock: FakeClock, queue: EscalationQueue,
+):
+    reporter = _reporter(store, clock, escalations=queue)
+    _settle_times(reporter, _OVER_THRESHOLD)
+    [first] = queue.get_pending()
+    queue.resolve(first.id, 'git repaired')
+
+    _settle_times(reporter, 1)
+
+    [second] = queue.get_pending()
+    assert second.task_id == _DROP_GUARD_STORM
+    assert second.id != first.id
+
+
+@pytest.mark.parametrize('broken_queue', [_UnsubmittableQueue, _UnreadableQueue])
+def test_a_failed_filing_is_logged_and_the_disposition_still_returned(
+    tmp_path: Path, store: EventStore, clock: FakeClock, caplog: pytest.LogCaptureFixture,
+    broken_queue: type[EscalationQueue],
+):
+    reporter = _reporter(store, clock, escalations=broken_queue(tmp_path / 'broken'))
+    _settle_times(reporter, GATE_UNMEASURED_STORM_THRESHOLD)
+
+    with caplog.at_level(logging.WARNING):
+        assert reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
+
+    assert any(
+        record.levelno == logging.WARNING and _DROP_GUARD_STORM in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_a_storm_with_nowhere_to_file_still_returns_the_disposition(
+    store: EventStore, clock: FakeClock,
+):
+    reporter = _reporter(store, clock, escalations=None)
+    _settle_times(reporter, GATE_UNMEASURED_STORM_THRESHOLD)
+
+    assert reporter.settle(_failed(), task_id='42') is OnUnmeasured.pass_
