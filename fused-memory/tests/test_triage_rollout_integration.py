@@ -16,6 +16,8 @@ from fractions import Fraction
 from typing import Any
 
 import pytest
+from _fm_polling import poll_until
+from _triage_controller_fixtures import held_write_lock
 from _triage_gate_fixtures import (
     AVOIDANCE,
     DECEMBER_GUARDED,
@@ -23,6 +25,8 @@ from _triage_gate_fixtures import (
     SYNTHETIC,
     CohortSpec,
 )
+from _triage_observer_fixtures import throttled
+from _triage_writer_fixtures import once
 from triage_rollout_harness import (
     HEALTHY,
     NOTE_TEXT_MARK,
@@ -45,6 +49,8 @@ from fused_memory.maintenance.triage_audit import OpFlag
 from fused_memory.maintenance.triage_cohort import Arm, CohortOp, FailOpenCounts
 from fused_memory.maintenance.triage_readers import ReaderId
 from fused_memory.memory_metadata import PARENT_ID_KEY
+from fused_memory.server.triage_candidate import Check
+from fused_memory.server.triage_controller import OverrideRefusal
 from fused_memory.services.triage_evidence import Phase
 
 pytestmark = pytest.mark.medium
@@ -585,3 +591,339 @@ async def test_a_missing_reader_is_awaited_for_its_grace_and_then_stops(
         world.at(days=DECISION_DAY + 3.9)
         await world.evaluate()
         await assert_safely_stopped(world, 'evidence_expired', 'missing_reader.astra')
+
+
+# ---------------------------------------------------------------------------
+# Runtime and operations.
+# ---------------------------------------------------------------------------
+
+
+async def assert_no_transition(world: World, before: dict[str, Any]) -> None:
+    """The epoch stands exactly as in the status *before*, with no stop."""
+    now = await world.status()
+    assert (now['epoch'], now['transitions'], now['stop']) == (before['epoch'], before['transitions'], None)
+
+
+async def assert_fault_stopped(world: World, fault: str) -> None:
+    status = await world.status()
+    assert (status['epoch']['phase'], status['stop']['reason']) == ('stopped', 'fault')
+    assert [record['fault'] for record in status['faults']] == [fault]
+    ack = await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED)
+    assert ack['routed'] == 'amended'
+
+
+@pytest.mark.asyncio
+async def test_the_loop_serves_while_an_evaluation_is_held(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.POSITIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.CANARY, renderer=renderer,
+        config={'triage_rollout': {'heartbeat_seconds': 0.02}},
+    ) as world:
+        await world.prove_live(treated_writes=1)
+        world.at(days=25 / 24)
+
+        async def worker() -> dict[str, Any]:
+            return (await world.status())['beats']['worker']['detail']
+
+        with renderer.held():
+            world.controller.start()
+            await renderer.entered()
+            ticks = (await worker())['ticks']
+            assert (await world.search('rotate the key'))['results']
+            assert (await world.amend(canary_arm=Arm.CONTROL))['routed'] == 'amended'
+
+            async def ticked_again() -> bool:
+                return (await worker())['ticks'] >= ticks + 3
+
+            await poll_until(ticked_again, timeout=None)
+            assert (await worker())['evaluating'] is True
+
+        async def decided() -> str | None:
+            return (await world.status())['beats']['evaluation']['detail'].get('inputs_digest')
+
+        assert await poll_until(decided, timeout=None)
+        assert (await world.status())['beats']['evaluation']['detail']['outcome'] == 'wait'
+
+
+@pytest.mark.asyncio
+async def test_a_dead_worker_withholds_the_override_and_is_alerted_once(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        world.at(days=1 / 24)
+        await world.tick()
+        world.clock.advance(timedelta(seconds=world.config.triage_rollout.heartbeat_expiry_seconds + 1))
+        ack = await world.amend(candidate=Candidate.VETO)
+        assert ack['routed'] == 'amended'
+        assert dict(world.writer.status().refusals) == {OverrideRefusal.HEARTBEAT_STALE: 1}
+        assert world.candidate.calls == 0
+
+        raised = await world.watch()
+        assert 'worker_stale' in {finding['finding'] for finding in raised['findings']}
+        assert (raised['alerts']['enqueued'], (await world.watch())['alerts']['enqueued']) == (1, 0)
+        (filed,) = world.filed_escalations()
+        assert 'worker_stale' in filed['summary']
+
+
+@pytest.mark.asyncio
+async def test_a_baseline_with_no_writes_stops_and_never_promotes(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service) as world:
+        for days in (3, 7.5):
+            world.at(days=days)
+            await world.watch()
+            decision = await world.evaluate()
+        assert decision is not None and decision['action'] == 'stopped'
+        assert 'missing_instrumentation' in decision['reasons']
+        status = await world.status()
+        assert status['epoch']['phase'] == 'stopped'
+        assert [change['to_phase'] for change in status['transitions'][1:]] == ['stopped']
+
+
+@pytest.mark.asyncio
+async def test_writes_no_observer_saw_become_gaps_and_stop_the_baseline(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, observed=False) as world:
+        world.at(days=3)
+        for _ in range(3):
+            await world.standalone()
+        await world.evaluate()
+        assert (await world.status())['gaps'] == {'missing_offer': 3}
+        world.at(days=7.5)
+        decision = await world.evaluate()
+        assert decision is not None and decision['action'] == 'stopped'
+        assert {'missing_instrumentation', 'reconciliation'} <= set(decision['reasons'])
+
+
+@pytest.mark.asyncio
+async def test_a_dead_audit_lane_is_awaited_for_its_grace_and_then_stops(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.CANARY, renderer=renderer,
+    ) as world:
+        await world.prove_live(treated_writes=100)
+        for _ in range(4):
+            await world.amend(candidate=Candidate.PREVIEW, canary_arm=Arm.TREATED)
+        for days in (7.1, 9.9):
+            world.at(days=days)
+            await world.amend(canary_arm=Arm.CONTROL)
+            world.sweep()
+            waiting = await world.evaluate()
+            assert waiting is not None and (waiting['outcome'], waiting['reasons']) == ('wait', ['awaiting_evidence'])
+        assert 'audit_stale' in {finding['finding'] for finding in (await world.status())['findings']}
+
+        world.at(days=10.95)
+        await world.amend(canary_arm=Arm.CONTROL)
+        world.sweep()
+        await world.evaluate()
+        await assert_safely_stopped(
+            world, 'evidence_expired', 'missing_reader.opus', 'missing_reader.astra', 'unresolved_evidence.unresolved',
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_busy_store_changes_nothing_and_the_next_tick_recovers(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
+        world.at(days=1 / 24)
+        await world.tick()
+        before = await world.status()
+        with held_write_lock(world.controller.store.db_path):
+            await world.tick()
+        failed = (await world.status())['beats']['producer']['detail']['pass_errors']
+        assert 'busy' in failed.values()
+        await assert_no_transition(world, before)
+
+        await world.tick()
+        assert (await world.status())['beats']['producer']['detail']['pass_errors'] == {}
+        assert (await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED))['routed'] == 'stored'
+
+
+@pytest.mark.asyncio
+async def test_a_store_busy_for_five_ticks_is_lost_and_stops(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(
+        tmp_path, build_memory_service, phase=Phase.CANARY,
+        config={'triage_rollout': {'store_deadline_seconds': 0.2}},
+    ) as world:
+        world.at(days=1 / 24)
+        with held_write_lock(world.controller.store.db_path):
+            for _ in range(world.config.triage_rollout.failure_latch):
+                await world.tick()
+        await world.tick()
+        await assert_fault_stopped(world, 'store_lost')
+
+
+@pytest.mark.asyncio
+async def test_a_close_mid_evaluation_changes_nothing_and_the_reopened_service_evaluates_once(
+    tmp_path, build_memory_service, evidences, renderer: WarmRenderer,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY, renderer=renderer) as world:
+        await world.prove_live(treated_writes=1)
+        before = await world.status()
+        world.at(days=25 / 24)
+        with renderer.held():
+            await world.tick()
+            await renderer.entered()
+            await world.restart()
+        await assert_no_transition(world, before)
+        assert (await world.status())['beats']['evaluation'] == before['beats']['evaluation']
+
+        decision = await world.evaluate()
+        assert decision is not None and decision['outcome'] == 'wait'
+        assert await world.evaluate() is None
+        await assert_no_transition(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_service_reopened_under_other_settings_drifts_and_stops(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
+        await world.tick()
+        await world.restart(config={'write_triage': {'t_low': 0.60}})
+        await world.tick()
+        await assert_fault_stopped(world, 'drift')
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_a_promotion_reopens_on_it_without_a_second(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service) as world:
+        await write_swept_link(world, days=3)
+        await world.evaluate()
+        await write_swept_link(world, days=7.5)
+        await world.watch()
+        await world.evaluate()
+        promoted = await world.status()
+        assert promoted['epoch']['phase'] == 'shadow'
+
+        world.abandon()
+        await world.open()
+        await world.evaluate()
+        world.clock.advance(timedelta(days=1.1))
+        await world.watch()
+        await world.evaluate()
+        await assert_no_transition(world, promoted)
+
+
+async def stop_by_operator(world: World) -> None:
+    epoch_id = (await world.status())['epoch']['epoch_id']
+    stopped = await world.operator('stop', '--epoch', epoch_id)
+    assert (stopped.code, stopped.output['epoch_stopped']) == (0, True), stopped.output
+
+
+@pytest.mark.asyncio
+async def test_an_operator_stop_before_the_intent_commits_keeps_the_amendment(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        await world.tick()
+        world.candidate.on_call = once(lambda: stop_by_operator(world))
+        ack = await world.amend(candidate=Candidate.VETO)
+        assert ack['routed'] == 'amended'
+        assert (world.candidate.calls, world.writer.status().applied) == (len(Check), 0)
+        assert (await world.status())['epoch']['phase'] == 'stopped'
+
+
+@pytest.mark.asyncio
+async def test_an_operator_stop_after_the_intent_commits_leaves_its_one_standalone(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        await world.tick()
+        parent = world.earlier_record()
+        world.mem0.on_add = once(lambda: stop_by_operator(world))
+        ack = await world.amend(candidate=Candidate.VETO, parent=parent)
+        await assert_applied(world, parent, Candidate.VETO, ack)
+
+        await world.restart()
+        await world.tick()
+        assert world.mem0.adds == 1
+        assert (await world.amend(candidate=Candidate.VETO, parent=parent))['routed'] == 'amended'
+
+
+@pytest.mark.asyncio
+async def test_a_stop_names_the_live_epoch_and_a_rearm_starts_a_fresh_baseline(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.FULL) as world:
+        live = await world.status()
+        stale = await world.operator('stop', '--epoch', 'an-epoch-never-armed')
+        assert (stale.code, stale.output['refusal']) == (1, 'stale_epoch')
+        await assert_no_transition(world, live)
+
+        await stop_by_operator(world)
+        old_epoch = live['epoch']['epoch_id']
+        rearmed = await world.operator(
+            'rearm', '--expected-epoch', old_epoch, '--release', 'rel-after-the-stop',
+            '--policy-digest', live['epoch']['policy_digest'],
+        )
+        assert rearmed.code == 0, rearmed.output
+        fresh = await world.status()
+        assert fresh['epoch']['epoch_id'] == rearmed.output['epoch_id'] != old_epoch
+        assert (fresh['epoch']['phase'], fresh['stop']) == ('baseline', None)
+
+        again = await world.operator(
+            'rearm', '--expected-epoch', old_epoch, '--release', 'rel-over-the-old-epoch',
+            '--policy-digest', live['epoch']['policy_digest'],
+        )
+        assert again.code == 1
+        assert (await world.status())['epoch'] == fresh['epoch']
+
+
+@pytest.mark.asyncio
+async def test_one_throttled_call_sheds_the_worker_until_a_single_probe_reopens_it(
+    tmp_path, build_memory_service, evidences,
+) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
+        await world.tick()
+        for _ in range(3):
+            await world.amend(canary_arm=Arm.CONTROL)
+        world.candidate.fault = throttled()
+        assert (await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED))['routed'] == 'amended'
+        world.candidate.fault = None
+        calls = world.candidate.calls
+
+        world.clock.advance(timedelta(seconds=59))
+        await world.tick()
+        assert (await world.status())['beats']['producer']['detail']['shed'] is True
+        assert (await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED))['routed'] == 'amended'
+        assert world.candidate.calls == calls
+
+        world.clock.advance(timedelta(seconds=2))
+        await world.tick()
+        assert world.candidate.calls == calls + len(Check)
+        assert (await world.amend(candidate=Candidate.VETO, canary_arm=Arm.TREATED))['routed'] == 'stored'
+
+
+@pytest.mark.asyncio
+async def test_five_failed_probes_stop_the_epoch(tmp_path, build_memory_service, evidences) -> None:
+    evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
+    async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
+        await world.tick()
+        await world.amend(canary_arm=Arm.CONTROL)
+        world.candidate.fault = throttled()
+        for failed in range(1, world.config.triage_rollout.failure_latch + 1):
+            await world.tick()
+            producer = (await world.status())['beats']['producer']['detail']
+            assert producer['candidate']['failures'] == failed
+            world.clock.advance(timedelta(seconds=61))
+        await assert_fault_stopped(world, 'probe_failures')
