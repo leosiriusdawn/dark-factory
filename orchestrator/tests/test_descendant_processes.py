@@ -27,7 +27,9 @@ from orchestrator.descendant_processes import adopt_orphans, live_descendants, s
 SLEEP = 'import time; time.sleep(600)'
 
 def python(code, **options):
-    return subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.DEVNULL, **options)
+    # stderr too: a survivor holding the pytest process's pipe open would keep it waiting.
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen([sys.executable, '-c', code], **{**quiet, **options})
 
 def started(code, **options):
     """A child that has got as far as printing its line; returns that line as JSON."""
