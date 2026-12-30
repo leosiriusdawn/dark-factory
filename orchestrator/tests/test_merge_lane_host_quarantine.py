@@ -1147,6 +1147,7 @@ async def test_the_gate_reaper_l1_names_the_ssh_target_of_the_held_remote_runner
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:11735:aa6355289e96')
 async def test_retiring_a_host_resolves_its_gate_reaper_alarm(scene: _Scene) -> None:
     _over_a_remote_runner(scene)
     await scene.sweep()
@@ -1164,6 +1165,7 @@ async def test_retiring_a_host_resolves_its_gate_reaper_alarm(scene: _Scene) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:11735:aa6355289e96')
 async def test_a_retire_during_a_reaper_launch_files_no_gate_reaper_alarm(
     scene: _Scene, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
