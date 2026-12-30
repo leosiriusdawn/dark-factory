@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Which edges that an episode lists in ``entity_edges`` are gone from the graph, and which did episode dedup delete by mistake?
+
+A lost edge is a RELATES_TO uuid some Episodic node still lists although its
+graph stores neither that edge nor a ``superseded_edge_uuid`` stamp naming it.
+
+The defect leaves a trace. Until task 15596, fused_memory/services/
+episode_identity.py::EpisodeIdentityReconciler._dedup_episode_edges took the
+second mention of one edge within an episode for a duplicate and deleted the
+edge itself. The episode node keeps both mentions, so a missing uuid that one
+episode lists TWICE was deleted by that write. A missing uuid never listed
+twice had another cause. Evidence and controls:
+plans/lost-episode-edges-census-2026-12-30/report.md.
+
+Reads a COPY of the graphs only: load a dump into a throwaway FalkorDB and name
+its localhost port. The production port is refused before anything is opened.
+
+Usage::
+
+    python scripts/census_lost_episode_edges.py --port 6391 [--older-port 6392] \\
+        [--write-journal write_journal.db] [--graph NAME ...] --out-dir DIR
+
+Exit codes: 0 ran; 1 a source was unavailable or a read was incomplete, and
+nothing was written; 2 bad arguments, or a port that is production's.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+
+@dataclass(frozen=True)
+class EpisodeListing:
+    """One Episodic node and the edge uuids it lists, repeats included."""
+
+    uuid: str
+    created_at: str
+    content_chars: int
+    edge_uuids: tuple[str, ...]
+
+    @classmethod
+    def from_row(cls, row: Sequence[Any]) -> EpisodeListing:
+        uuid, created_at, content_chars, entity_edges = row
+        return cls(uuid, created_at or '', content_chars or 0, tuple(entity_edges or ()))
+
+    def listed_twice(self) -> frozenset[str]:
+        return frozenset(uuid for uuid, mentions in Counter(self.edge_uuids).items() if mentions > 1)
+
+
+@dataclass(frozen=True)
+class GraphSnapshot:
+    graph: str
+    edge_uuids: frozenset[str]
+    superseded_uuids: frozenset[str]
+    episodes: tuple[EpisodeListing, ...]
+
+
+class EdgeFate(StrEnum):
+    RELOCATED = 'relocated'
+    DELETED_ON_REQUEST = 'deleted_on_request'
+    LOST_TO_DEDUP = 'lost_to_dedup'
+    UNATTRIBUTED = 'unattributed'
+
+
+@dataclass(frozen=True)
+class MissingEdge:
+    """``carriers`` are the episodes listing the edge, oldest first; ``deleting_episode`` is known only for LOST_TO_DEDUP."""
+
+    uuid: str
+    fate: EdgeFate
+    carriers: tuple[str, ...]
+    minting_episode: str
+    deleting_episode: str | None
+
+
+def classify_missing_edges(
+    snapshot: GraphSnapshot, *, living_elsewhere: frozenset[str], deleted_on_request: frozenset[str],
+) -> tuple[MissingEdge, ...]:
+    accounted_for = snapshot.edge_uuids | snapshot.superseded_uuids
+    carriers: defaultdict[str, list[str]] = defaultdict(list)
+    last_listed_twice_by: dict[str, str] = {}
+    for episode in sorted(snapshot.episodes, key=lambda episode: (episode.created_at, episode.uuid)):
+        for uuid in frozenset(episode.edge_uuids) - accounted_for:
+            carriers[uuid].append(episode.uuid)
+        for uuid in episode.listed_twice() - accounted_for:
+            last_listed_twice_by[uuid] = episode.uuid
+
+    def fate_of(uuid: str) -> EdgeFate:
+        if uuid in living_elsewhere:
+            return EdgeFate.RELOCATED
+        if uuid in deleted_on_request:
+            return EdgeFate.DELETED_ON_REQUEST
+        if uuid in last_listed_twice_by:
+            return EdgeFate.LOST_TO_DEDUP
+        return EdgeFate.UNATTRIBUTED
+
+    def missing(uuid: str) -> MissingEdge:
+        fate = fate_of(uuid)
+        return MissingEdge(
+            uuid=uuid,
+            fate=fate,
+            carriers=tuple(carriers[uuid]),
+            minting_episode=carriers[uuid][0],
+            deleting_episode=last_listed_twice_by[uuid] if fate is EdgeFate.LOST_TO_DEDUP else None,
+        )
+
+    return tuple(missing(uuid) for uuid in sorted(carriers))
