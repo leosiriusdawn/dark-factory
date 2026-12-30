@@ -12,6 +12,7 @@ from _agent_attempt_fakes import (
     CONFLICT,
     EFFECT,
     ESCALATED,
+    GIT_STEP,
     GIVE_UP,
     LOST,
     NOW,
@@ -27,6 +28,7 @@ from _agent_attempt_fakes import (
     reserved,
     result_sealed,
     result_stored,
+    workspace_ready,
 )
 
 from orchestrator.agent_attempt_decision import Decision, RecoveryStep, decide
@@ -34,10 +36,22 @@ from orchestrator.agent_attempt_state import (
     AttemptEvent,
     AttemptRecord,
     AttemptState,
+    EffectReported,
+    Fenced,
+    HandedToOperator,
+    Held,
     HoldReason,
+    LeaseRefused,
     Owner,
+    Probed,
+    PublicationPlanned,
     Released,
     RemoteCopyReaped,
+    ResultStored,
+    Settled,
+    StartConfirmed,
+    StartIntended,
+    StepPublished,
 )
 from orchestrator.agent_execution import ProtocolIdentity
 from orchestrator.agent_protocol import ProcessState, protocol_identity
@@ -234,3 +248,60 @@ class TestCleaningUpTheWorker:
 def test_a_reservation_of_an_earlier_run_is_an_orphan_here() -> None:
     record = reserved(attempt_spec(claimant='run-0/15638-ffff0000/pid=3'))
     assert _decide(record, live_claimants=_LIVE).step is Step.RELEASE
+
+
+_EVENTS_CARRYING_OUT: dict[RecoveryStep, tuple[type[AttemptEvent], ...]] = {
+    Step.RELEASE: (Released,),
+    Step.FENCE: (Fenced,),
+    Step.PROBE: (Probed,),
+    Step.COLLECT: (ResultStored,),
+    Step.SETTLE_EFFECTS: (EffectReported,),
+    Step.PUBLISH: (PublicationPlanned, StepPublished, Settled),
+    Step.HOLD: (Held,),
+    Step.ESCALATE: (HandedToOperator,),
+    Step.REAP: (RemoteCopyReaped,),
+}
+
+
+def _reachable() -> list[tuple[AttemptRecord, frozenset[type[AttemptEvent]]]]:
+    """The records one attempt can come to, each with the kinds of event recovery could move it by."""
+    start = reserved()
+    events = (
+        workspace_ready(start), StartIntended(), StartConfirmed(), EFFECT, APPLIED, LOST, UNANSWERED,
+        *(event_of(start.ref, never_started=never) for event_of in (result_sealed, result_stored) for never in (False, True)),
+        PublicationPlanned(steps=(GIT_STEP,)), StepPublished(target=GIT_STEP.target), Settled(), UNREACHABLE, CONFLICT, ESCALATED, RETRY, GIVE_UP,
+        Released(reason='nothing ran'), RemoteCopyReaped(),
+    )
+    seen, waiting, found = {start.model_dump_json()}, [start], []
+    while waiting:
+        record, moved_by_recovery = waiting.pop(), set()
+        for by in Owner:
+            for event in events:
+                try:
+                    after = record.after(event, by=by, at=NOW, policy=POLICY)
+                except LeaseRefused:
+                    continue
+                if after is record:
+                    continue
+                if by is Owner.RECOVERY:
+                    moved_by_recovery.add(type(event))
+                # More silence than the policy bears changes no decision, so it is not followed further.
+                followed = after.unanswered_probes <= POLICY.max_unanswered_probes
+                if followed and (key := after.model_dump_json()) not in seen:
+                    seen.add(key)
+                    waiting.append(after)
+        found.append((record, frozenset(moved_by_recovery)))
+    return found
+
+
+@pytest.mark.defect('review:15638:8019649cc2c0')
+def test_recovery_can_carry_out_every_step_it_is_told_to_take() -> None:
+    reachable = _reachable()
+    assert {record.state for record, _ in reachable} == set(AttemptState)
+    impossible = {
+        (record.state, record.owner, decision.step)
+        for record, moved_by in reachable
+        for decision in (_decide(record), _decide(record, secs=1_000_000))
+        if decision.step in _EVENTS_CARRYING_OUT and moved_by.isdisjoint(_EVENTS_CARRYING_OUT[decision.step])
+    }
+    assert impossible == set()

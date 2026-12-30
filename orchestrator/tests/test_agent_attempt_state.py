@@ -387,6 +387,17 @@ class TestPublication:
         assert _refusal(record_in(S.HELD), PLAN) is Refusal.UNSETTLED
         assert _refusal(record_in(S.HELD), result_stored(record_in(S.HELD).ref)) is Refusal.UNSETTLED
 
+    @pytest.mark.defect('review:15638:8019649cc2c0')
+    def test_an_attempt_that_never_launched_has_nothing_to_publish(self) -> None:
+        starting = record_in(S.STARTING)
+        staged = _after(
+            _after(starting, result_sealed(starting.ref, never_started=True)),
+            result_stored(starting.ref, never_started=True))
+        assert _refusal(staged, PLAN) is Refusal.MISMATCH
+        held = _after(_after(staged, LOST), UNREACHABLE)
+        assert _refusal(held, PLAN) is Refusal.MISMATCH
+        assert _after(held, Released(reason='no sandbox')).state is S.RELEASED
+
 
 class TestAnEndNeedsProof:
     def test_after_the_start_intent_only_a_never_started_worker_releases_the_task(self) -> None:
