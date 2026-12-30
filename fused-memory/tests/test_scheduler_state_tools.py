@@ -10,15 +10,12 @@ from __future__ import annotations
 
 import json
 import logging
-import statistics
-import threading
-import time
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _fm_thread_cpu import median_thread_cpu_ms
 from orchestrator.config import OrchestratorConfig
 from orchestrator.pause_policy import PauseClass
 from orchestrator.pin_reservation import PinOrder
@@ -179,22 +176,6 @@ def _save_pause_row(project_root: Path, reason: str, pause_class: PauseClass) ->
 
 
 _SNAPSHOT_READ_BUDGET_MS = 50
-
-
-def _median_thread_cpu_ms(call: Callable[[], object], *, warmup: int, samples: int) -> float:
-    """Median CPU time, in ms, that ``call`` spends on the calling thread.
-
-    Time spent waiting for a CPU on a loaded host is not charged to ``call``;
-    ``TestMedianThreadCpuMs`` pins that behaviour.
-    """
-    for _ in range(warmup):
-        call()
-    deltas_ms: list[float] = []
-    for _ in range(samples):
-        started = time.thread_time()
-        call()
-        deltas_ms.append((time.thread_time() - started) * 1000)
-    return statistics.median(deltas_ms)
 
 
 # ===========================================================================
@@ -758,49 +739,6 @@ class TestGetSchedulerEventsBoundary:
 # ===========================================================================
 
 
-def _burn_60ms_of_thread_cpu() -> None:
-    started = time.thread_time()
-    while time.thread_time() - started < 0.06:
-        pass
-
-
-class TestMedianThreadCpuMs:
-    """The perf instrument charges the calling thread's CPU work, and nothing else."""
-
-    def test_time_spent_off_cpu_is_not_charged(self):
-        median_ms = _median_thread_cpu_ms(
-            lambda: time.sleep(0.06), warmup=0, samples=3,
-        )
-        assert median_ms < _SNAPSHOT_READ_BUDGET_MS, (
-            f'A 60ms sleep was charged {median_ms:.3f}ms; off-CPU time must '
-            f'not count against the {_SNAPSHOT_READ_BUDGET_MS}ms budget'
-        )
-
-    def test_cpu_work_on_other_threads_is_not_charged(self):
-        def wait_for_another_thread_to_burn_60ms():
-            worker = threading.Thread(target=_burn_60ms_of_thread_cpu)
-            worker.start()
-            worker.join()
-
-        median_ms = _median_thread_cpu_ms(
-            wait_for_another_thread_to_burn_60ms, warmup=0, samples=3,
-        )
-        assert median_ms < _SNAPSHOT_READ_BUDGET_MS, (
-            f'60ms of CPU work on another thread was charged {median_ms:.3f}ms; '
-            f'other threads in the worker must not count against the '
-            f'{_SNAPSHOT_READ_BUDGET_MS}ms budget'
-        )
-
-    def test_cpu_work_is_charged(self):
-        median_ms = _median_thread_cpu_ms(
-            _burn_60ms_of_thread_cpu, warmup=0, samples=3,
-        )
-        assert median_ms >= _SNAPSHOT_READ_BUDGET_MS, (
-            f'60ms of CPU work was charged only {median_ms:.3f}ms; it must '
-            f'trip the {_SNAPSHOT_READ_BUDGET_MS}ms budget'
-        )
-
-
 class TestSnapshotPerformance:
     """A 1500-task `read_scheduler_state` must cost under 50ms of thread CPU.
 
@@ -837,7 +775,7 @@ class TestSnapshotPerformance:
 
         # Times the sync helper: the MCP tool runs it via asyncio.to_thread, so its
         # CPU would land on a worker thread this clock does not see. Do NOT loosen the budget.
-        median_ms = _median_thread_cpu_ms(
+        median_ms = median_thread_cpu_ms(
             lambda: read_scheduler_state(tmp_path), warmup=2, samples=20,
         )
         assert median_ms < _SNAPSHOT_READ_BUDGET_MS, (
@@ -852,7 +790,7 @@ class TestSnapshotPerformance:
         served = served_scheduler_state(tmp_path)
         assert len(served.skip_counts) == n
         assert served.pause_row is not None
-        served_median_ms = _median_thread_cpu_ms(
+        served_median_ms = median_thread_cpu_ms(
             lambda: served_scheduler_state(tmp_path), warmup=2, samples=20,
         )
         assert served_median_ms < _SNAPSHOT_READ_BUDGET_MS, (
