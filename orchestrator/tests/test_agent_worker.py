@@ -261,6 +261,22 @@ class TestACancelBeforeTheStart:
         assert seal.manifest.outcome == NotLaunched(reason='the operator revoked the grant')
         assert status.phase is Phase.SEALED
 
+    async def test_one_that_comes_while_the_checkout_is_made_counts(self, worker: _Worker) -> None:
+        spec = worker.host.checkouts.spec(inputs=_MANIFEST)
+        async with worker.connection(spec) as controller:
+            await controller.send(Prepare, spec=spec)
+            await controller.ask()
+            attempt = WorkerStore(worker.root).find(RequestRef.of(spec))
+            assert attempt is not None
+            with attempt.supervision():
+                async with worker.connection(spec) as canceller:
+                    await canceller.send(Cancel, reason='changed my mind')
+                    assert (await canceller.until(Status)).phase is Phase.PREPARING
+            await controller.send_inputs(_MANIFEST, _OBJECTS)
+            seal = await controller.until(Seal)
+
+        assert seal.manifest.outcome == NotLaunched(reason='changed my mind')
+
     async def test_there_is_nothing_to_cancel_in_an_unknown_attempt(self, worker: _Worker) -> None:
         spec = worker.host.checkouts.spec()
         async with worker.connection(spec) as controller:
@@ -298,6 +314,7 @@ class TestTheConnectionItself:
                 await controller.until(Ready)
 
 
+@pytest.mark.medium
 def test_a_worker_says_who_it_is() -> None:
     identity = worker_identity()
 

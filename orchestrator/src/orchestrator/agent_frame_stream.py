@@ -57,7 +57,7 @@ class FrameStream:
         self._read_transport = read_transport
         self._side = side
         self._peer = Side.WORKER if side is Side.CONTROLLER else Side.CONTROLLER
-        self._policy = policy
+        self.policy = policy
         self._decoder = FrameDecoder(policy)
         self._arrived: Iterator[Received] = iter(())
         self._exchange = Exchange()
@@ -84,9 +84,9 @@ class FrameStream:
 
     async def _read(self) -> bytes:
         try:
-            return await asyncio.wait_for(self._reader.read(_READ_BYTES), self._policy.lease_secs)
+            return await asyncio.wait_for(self._reader.read(_READ_BYTES), self.policy.lease_secs)
         except TimeoutError:
-            raise PeerSilent(f'no byte from the {self._peer} for {self._policy.lease_secs} seconds') from None
+            raise PeerSilent(f'no byte from the {self._peer} for {self.policy.lease_secs} seconds') from None
 
     async def send(
         self, kind: type[FrameBase], *, request: RequestRef | None = None, payload: bytes = b'', **fields: Any,
@@ -102,7 +102,7 @@ class FrameStream:
                 raise ValueError(f'a {kind.__name__} needs a request: no frame has named one yet')
             frame: Any = kind(request=about, sequence=self._exchange.frames[self._side] + 1, **fields)
             after = self._exchange.after(frame, sender=self._side)
-            encoded = encode_frame(frame, self._policy, payload)
+            encoded = encode_frame(frame, self.policy, payload)
             self._writer.write(encoded)
             self._exchange = after
             await self._drained()
@@ -112,17 +112,17 @@ class FrameStream:
         while True:
             untaken = transport.get_write_buffer_size()
             try:
-                return await asyncio.wait_for(self._writer.drain(), self._policy.lease_secs)
+                return await asyncio.wait_for(self._writer.drain(), self.policy.lease_secs)
             except TimeoutError:
                 if transport.get_write_buffer_size() >= untaken:
                     raise PeerSilent(
-                        f'the {self._peer} took no byte for {self._policy.lease_secs} seconds') from None
+                        f'the {self._peer} took no byte for {self.policy.lease_secs} seconds') from None
 
     async def send_object(self, sha256: str, path: Path) -> None:
         """Send the file at *path* as the object *sha256*, in chunks; an empty file needs none."""
         offset = 0
         with await asyncio.to_thread(path.open, 'rb') as source:
-            while data := await asyncio.to_thread(source.read, self._policy.max_chunk_bytes):
+            while data := await asyncio.to_thread(source.read, self.policy.max_chunk_bytes):
                 await self.send(Chunk, object_sha256=sha256, offset=offset, payload=data)
                 offset += len(data)
 
@@ -139,7 +139,7 @@ class FrameStream:
             self._read_transport.close()
         self._writer.close()
         try:
-            await asyncio.wait_for(self._writer.wait_closed(), self._policy.lease_secs)
+            await asyncio.wait_for(self._writer.wait_closed(), self.policy.lease_secs)
         except TimeoutError:
             self._writer.transport.abort()
         except ConnectionError:
