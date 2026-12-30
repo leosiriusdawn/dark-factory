@@ -48,7 +48,7 @@ import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Protocol
@@ -58,6 +58,12 @@ try:
     import orchestrator_projects
     import yaml
     from dashboard.config import DashboardConfig
+    from shared.cli_proxy import (
+        PROXY_DIR,
+        ProxyClientFileInvalid,
+        ProxyServerConfigInvalid,
+        proxy_client_keys,
+    )
     from shared.mcp_post import mcp_server_base
     from shared.mcp_session import SyncMcpSession
     from shared.project_layout import (
@@ -243,6 +249,21 @@ def _project_root_of(config: Path) -> Path:
     if not isinstance(root, str) or not Path(root).is_absolute():
         raise _UnusableHostConfig('names no absolute project_root')
     return Path(root).resolve()
+
+
+@dataclass(frozen=True)
+class StoredKeyScan:
+    """The live values a host file stores, by label, and why any could not be read."""
+
+    keys: Mapping[str, str] = field(default_factory=dict, repr=False)
+    problems: tuple[str, ...] = ()
+
+
+def scan_cli_proxy_keys(proxy_dir: Path) -> StoredKeyScan:
+    try:
+        return StoredKeyScan(keys=proxy_client_keys(proxy_dir))
+    except (ProxyClientFileInvalid, ProxyServerConfigInvalid, OSError) as exc:
+        return StoredKeyScan(problems=(f"{proxy_dir}: the CLI proxy's client keys were not read: {exc}",))
 
 
 def swept_trees(
@@ -513,7 +534,8 @@ def _shortfall_arguments(result: SweepResult, now: datetime.datetime) -> dict[st
             'orchestrator unit files are readable and name each project. Each orchestrator creates its '
             'transcript archive when it starts, so a missing one means its project archives somewhere '
             'other than the default root (a transcript_archive.root override), or its orchestrator has '
-            'not started since it was onboarded or last deployed; restart it.'
+            'not started since it was onboarded or last deployed; restart it. A CLI proxy file named here '
+            'must parse and list its client keys.'
         ),
         'evidence': [{'observation': summary, 'measured_at': now.isoformat(), 'ref': SHORTFALL_TASK_ID}],
     }
@@ -565,6 +587,12 @@ def _parser() -> argparse.ArgumentParser:
         help="pytest's per-user base temp, swept for environment dumps (default: <tmpdir>/pytest-of-<user>)",
     )
     parser.add_argument(
+        '--cli-proxy-dir',
+        type=Path,
+        default=None,
+        help="the host CLI proxy's own files, whose client keys are swept for too (default: ~/.config/cliproxyapi)",
+    )
+    parser.add_argument(
         '--escalation-url',
         default=None,
         help="the escalation server's MCP URL (default: this checkout's configured escalation server)",
@@ -601,6 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     host_scan = scan_host_configs(args.host_configs_dir) if args.host_configs_dir else HostConfigScan()
     for problem in host_scan.problems:
         print(f'transcript_secret_sweep.py: {problem.path}: {problem.reason}', file=sys.stderr)
+    proxy_scan = scan_cli_proxy_keys(args.cli_proxy_dir or PROXY_DIR)
     unit_roots = [target.root for target in targets]
     claude_projects = args.claude_projects_dir or Path.home() / '.claude' / 'projects'
     config = SweepConfig(
@@ -612,12 +641,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         now=datetime.datetime.now(datetime.UTC),
         min_age_secs=args.min_age_secs,
-        unswept=_unit_shortfall([*unit_roots, *host_scan.roots], unit_scan, args.units_dir),
+        unswept=(
+            *_unit_shortfall([*unit_roots, *host_scan.roots], unit_scan, args.units_dir),
+            *proxy_scan.problems,
+        ),
         dry_run=args.dry_run,
     )
     result = run(
         config,
         environ=os.environ,
+        stored_secrets=proxy_scan.keys,
         post_escalation=None if args.no_escalation else functools.partial(_post_escalate_info, args.escalation_url),
     )
     print(json.dumps(result.record(), sort_keys=True))
