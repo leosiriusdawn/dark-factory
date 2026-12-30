@@ -39,6 +39,8 @@ from pathlib import Path
 
 import pytest
 from _git import run as _run
+from _git_runner_fakes import GitCall, ScriptedGitRunner, run_for_real
+from _git_runner_fakes import git_runner as git_runner
 from _interrupt_points import expire_deadline_once
 from _merge_deep_scene import (
     _commit_seed_script,
@@ -55,6 +57,7 @@ from _merge_deep_scene import (
 from _merge_deep_scene import git_repo as git_repo
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _seed_script_stubs import BLOCKING_TARGET_MODE_SEED_SCRIPT, arm_seed_block
+from shared.git_async import GitResult
 
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
@@ -1634,7 +1637,7 @@ class TestBuildChainTruncation:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _fail_rev_parse_head(monkeypatch, *, after_merge: bool) -> dict[str, int]:
+def _fail_rev_parse_head(git_runner: ScriptedGitRunner, *, after_merge: bool) -> list[GitCall]:
     """Make the next in-worktree ``git rev-parse HEAD`` report rc 1 with no stdout.
 
     Targets ``merge_branch_into_worktree``'s pre-merge read (*after_merge*
@@ -1644,28 +1647,27 @@ def _fail_rev_parse_head(monkeypatch, *, after_merge: bool) -> dict[str, int]:
     ``rev-parse HEAD`` that follows a ``git merge``" rather than by call
     index, so an extra read inside ``acquire_spec_lane`` cannot shift it.
 
-    ``_run`` reports a non-zero exit as a VALUE rather than raising, which is
-    exactly why an unchecked read yields ``''`` — so the fake must return
-    ``(1, '', ...)``, not raise.
+    Returns the list the failed read is appended to when it happens.
     """
-    from orchestrator import git_ops as _go
+    failed: list[GitCall] = []
 
-    unpatched = _run
-    state = {'merged': 0, 'failed': 0}
+    async def unreadable_head(call: GitCall) -> GitResult:
+        failed.append(call)
+        return GitResult(1, '', 'fatal: not a git repository (simulated)')
 
-    async def _fake(cmd, cwd=None, *, input_text=None):
-        if cmd[:3] == ['git', 'merge', '--no-ff']:
-            state['merged'] += 1
-            return await unpatched(cmd, cwd, input_text=input_text)
-        is_head_read = cmd == ['git', 'rev-parse', 'HEAD']
-        armed = (state['merged'] > 0) if after_merge else (state['merged'] == 0)
-        if is_head_read and armed and not state['failed']:
-            state['failed'] += 1
-            return 1, '', 'fatal: not a git repository (simulated)\n'
-        return await unpatched(cmd, cwd, input_text=input_text)
+    def arm() -> None:
+        git_runner.answer('git', 'rev-parse', 'HEAD', times=1, reply=unreadable_head)
 
-    monkeypatch.setattr(_go, '_run', _fake)
-    return state
+    async def merge_then_arm(call: GitCall) -> GitResult:
+        result = await run_for_real(call)
+        arm()
+        return result
+
+    if after_merge:
+        git_runner.answer('git', 'merge', '--no-ff', times=1, reply=merge_then_arm)
+    else:
+        arm()
+    return failed
 
 
 @pytest.mark.asyncio
@@ -1673,7 +1675,7 @@ def _fail_rev_parse_head(monkeypatch, *, after_merge: bool) -> dict[str, int]:
 class TestMergeBranchIntoWorktreeRevParseGuard:
     """An unreadable HEAD must be a loud failure, never a phantom empty sha.
 
-    ``_run`` reports a non-zero exit as a value rather than raising, so an
+    The runner reports a non-zero exit as a value rather than raising, so an
     unchecked ``git rev-parse HEAD`` yields ``''``.  ``'' != pre_merge_sha``,
     so an unguarded post-merge read would fall through to the SUCCESS arm and
     return ``merge_commit=''`` — and ``build_chain``'s ``merge_commit is
@@ -1684,18 +1686,18 @@ class TestMergeBranchIntoWorktreeRevParseGuard:
     """
 
     async def test_post_merge_rev_parse_failure_is_not_success(
-        self, git_repo: Path, monkeypatch,
+        self, git_repo: Path, git_runner: ScriptedGitRunner,
     ):
-        git_ops = _make_git_ops(git_repo)
+        git_ops = _make_git_ops(git_repo, runner=git_runner)
         await _create_branch_editing(git_repo, 'task/101', 'disjoint.txt', 'edit-101\n')
         main_sha = await _rev_parse(git_repo)
         wt = await git_ops.create_ephemeral_verify_worktree(main_sha)
         pre_head = await _rev_parse(wt)
 
-        state = _fail_rev_parse_head(monkeypatch, after_merge=True)
+        failed = _fail_rev_parse_head(git_runner, after_merge=True)
         res = await git_ops.merge_branch_into_worktree(wt, '101')
 
-        assert state['failed'] == 1          # the guard was actually exercised
+        assert len(failed) == 1              # the guard was actually exercised
         assert res.success is False
         assert res.merge_commit is None      # NOT '' — no phantom sha
         # The merge_error fault bucket, not a conflict and not the benign
@@ -1710,20 +1712,21 @@ class TestMergeBranchIntoWorktreeRevParseGuard:
         assert await _rev_parse(wt) == pre_head
 
     async def test_pre_merge_rev_parse_failure_never_merges(
-        self, git_repo: Path, monkeypatch,
+        self, git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """A base sha we cannot trust must stop the merge BEFORE it runs."""
-        git_ops = _make_git_ops(git_repo)
+        git_ops = _make_git_ops(git_repo, runner=git_runner)
         await _create_branch_editing(git_repo, 'task/101', 'disjoint.txt', 'edit-101\n')
         main_sha = await _rev_parse(git_repo)
         wt = await git_ops.create_ephemeral_verify_worktree(main_sha)
         pre_head = await _rev_parse(wt)
 
-        state = _fail_rev_parse_head(monkeypatch, after_merge=False)
+        failed = _fail_rev_parse_head(git_runner, after_merge=False)
         res = await git_ops.merge_branch_into_worktree(wt, '101')
 
-        assert state['failed'] == 1
-        assert state['merged'] == 0          # no merge was even attempted
+        assert len(failed) == 1
+        # No merge was even attempted.
+        assert git_runner.matching('git', 'merge', '--no-ff') == []
         assert res.success is False
         assert res.merge_commit is None
         assert res.conflicts is False
@@ -1733,13 +1736,13 @@ class TestMergeBranchIntoWorktreeRevParseGuard:
         assert await _rev_parse(wt) == pre_head
 
     async def test_build_chain_records_no_link_for_an_unreadable_head(
-        self, git_repo: Path, monkeypatch,
+        self, git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """The chain truncates into merge_error rather than linking an empty sha."""
         from orchestrator.merge_lane.liveness import release_chain_build_lane
         from orchestrator.merge_lane.worker import build_chain
 
-        git_ops = _make_git_ops(git_repo)
+        git_ops = _make_git_ops(git_repo, runner=git_runner)
         config = _make_config(git_repo)
         await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
         await _create_branch_editing(git_repo, 'task/102', 'b.txt', 'edit-102\n')
@@ -1749,10 +1752,10 @@ class TestMergeBranchIntoWorktreeRevParseGuard:
             _make_req('102', '102', config, git_repo),
         )
 
-        state = _fail_rev_parse_head(monkeypatch, after_merge=True)
+        failed = _fail_rev_parse_head(git_runner, after_merge=True)
         res = await build_chain(git_ops, snap, head)
 
-        assert state['failed'] == 1
+        assert len(failed) == 1
         # No link at all — and emphatically no ('101', '') phantom.
         assert res.links == []
         assert res.depth == 0

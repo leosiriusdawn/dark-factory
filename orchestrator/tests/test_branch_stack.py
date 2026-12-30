@@ -6,7 +6,8 @@ branch was stacked onto (StackBaseLedger) and computes which commits of the
 branch are therefore not its own (foreign_commit_cut).
 
 Every test runs against a REAL temp git repository; the git runner is
-orchestrator.git_ops._run, injected exactly as production injects it.
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``, injected
+exactly as production injects it.
 
 Fixture shape (``stacked`` fixture):
   main: base.txt
@@ -24,8 +25,9 @@ from pathlib import Path
 
 import pytest
 from _git import run as _run
-from _git_fault_shim import fail_git
 from _git_fixtures import GitScene, copy_scene
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _stacked_repo import (
     CONFLICTING_RESTACK_SCENE,
     D_FILE,
@@ -33,7 +35,6 @@ from _stacked_repo import (
     G_FILE,
     P_FILE,
     RESTACK_SCENE,
-    FailingGitRunner,
     ReplayScene,
     RestackScene,
     build_borrowed_conflict_replay,
@@ -44,7 +45,6 @@ from _stacked_repo import (
     build_picked_replay,
     build_reverted_line_replay,
     copy_restack_scene,
-    fail_git_calls_starting,
     make_repo,
 )
 
@@ -332,10 +332,11 @@ class TestStackBaseRead:
         assert await ledger.base_of('task/M') is None
 
     async def test_a_failing_ref_listing_is_unreadable_not_absent(
-        self, stacked: Stacked,
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
+        git_runner.fail('git', 'for-each-ref')
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.read('task/M')
 
@@ -371,22 +372,22 @@ class TestStackBaseRead:
         assert read.names(stacked.p_tip)
 
     async def test_ensure_record_writes_nothing_when_the_record_names_the_base(
-        self, stacked: Stacked,
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        recording = FailingGitRunner()
-        ledger = StackBaseLedger(stacked.repo, recording)
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
         assert read.state is StackRecordState.RECORDED
         assert read.base == stacked.p_tip
-        assert not [cmd for cmd in recording.calls if 'update-ref' in cmd]
+        assert git_runner.matching('git', 'update-ref') == []
 
     async def test_ensure_record_whose_write_fails_reads_back_without_the_base(
-        self, stacked: Stacked,
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
     ) -> None:
-        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
+        git_runner.fail('git', 'update-ref')
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
@@ -503,10 +504,11 @@ class TestBaseEdges:
         assert read.edges == frozenset()
 
     async def test_a_failing_ref_listing_is_unreadable_not_absent(
-        self, stacked: Stacked,
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, _edges(stacked))
-        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
+        git_runner.fail('git', 'for-each-ref')
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.edges_of(stacked.m_tip)
 
@@ -571,35 +573,42 @@ class TestBaseEdges:
         assert read.state is StackRecordState.UNREADABLE
         assert read.detail
 
-    async def test_a_base_is_recorded_once_and_never_edited(self, stacked: Stacked) -> None:
+    async def test_a_base_is_recorded_once_and_never_edited(
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
+    ) -> None:
         first = _edges(stacked)
         second = frozenset({BaseEdge('9', stacked.m_tip, EdgeKind.LOCK)})
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, first)
-        recording = FailingGitRunner()
-        ledger = StackBaseLedger(stacked.repo, recording)
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.record_edges(stacked.m_tip, second)
 
         edges_prefix = f'{ledger.edges_ref_prefix(stacked.m_tip)}edges/'
         assert not [
-            cmd for cmd in recording.calls
-            if cmd[1:2] == ['update-ref'] and any(arg.startswith(edges_prefix) for arg in cmd)
+            call for call in git_runner.matching('git', 'update-ref')
+            if any(arg.startswith(edges_prefix) for arg in call.argv)
         ]
         assert read.names(first)
         assert not read.names(second)
 
-    async def test_a_failing_write_reads_back_without_the_edges(self, stacked: Stacked) -> None:
-        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
+    async def test_a_failing_write_reads_back_without_the_edges(
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
+    ) -> None:
+        git_runner.fail('git', 'update-ref')
+        ledger = StackBaseLedger(stacked.repo, git_runner.triple)
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
 
         assert not read.names(_edges(stacked))
         assert read.state is StackRecordState.ABSENT
 
-    async def test_a_partial_write_reads_back_short_of_the_edges(self, stacked: Stacked) -> None:
+    async def test_a_partial_write_reads_back_short_of_the_edges(
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
+    ) -> None:
         prefix = StackBaseLedger(stacked.repo, _run).edges_ref_prefix(stacked.m_tip)
+        git_runner.fail('git', 'update-ref', f'{prefix}edges/lock/P')
         ledger = StackBaseLedger(
-            stacked.repo, FailingGitRunner('update-ref', f'{prefix}edges/lock/P'),
+            stacked.repo, git_runner.triple,
         )
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
@@ -720,11 +729,12 @@ class TestBaseEdgesPrune:
         assert _levels_naming(caplog, stacked.m_tip) == [logging.INFO]
 
     async def test_a_prune_whose_deletes_fail_warns_and_claims_nothing(
-        self, stacked: Stacked, caplog: pytest.LogCaptureFixture,
+        self, stacked: Stacked, caplog: pytest.LogCaptureFixture, git_runner: ScriptedGitRunner,
     ) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref', '-d'))
+        git_runner.fail('git', 'update-ref', '-d')
+        failing = StackBaseLedger(stacked.repo, git_runner.triple)
 
         with caplog.at_level(logging.INFO, logger='orchestrator.branch_stack'):
             await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip))
@@ -784,10 +794,13 @@ class TestBaseEdgesPrune:
         assert await ledger.base_of('task/P') == stacked.p_first
         assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
 
-    async def test_a_failing_listing_prunes_nothing(self, stacked: Stacked) -> None:
+    async def test_a_failing_listing_prunes_nothing(
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
+    ) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
+        git_runner.fail('git', 'for-each-ref')
+        failing = StackBaseLedger(stacked.repo, git_runner.triple)
 
         assert await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip)) == ()
 
@@ -1000,7 +1013,6 @@ class TestBaseOwners:
 # ---------------------------------------------------------------------------
 
 #: The argv prefix of guarded_abort's ``rebase --abort`` (RECOVERY_GIT's flags).
-_GUARDED_REBASE_ABORT = '-c rerere.enabled=false rebase --abort'
 
 
 async def _conflicting_own_commit(s: Stacked) -> tuple[Path, str, str]:
@@ -1035,12 +1047,12 @@ class TestRebaseOwnDeltaReportsItsAbort:
         assert not (await _rebase_merge_dir(x_wt)).exists()
 
     async def test_a_failed_abort_is_reported(
-        self, stacked: Stacked, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, stacked: Stacked, git_runner: ScriptedGitRunner,
     ) -> None:
         x_wt, fork, onto = await _conflicting_own_commit(stacked)
-        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', f'{_GUARDED_REBASE_ABORT}*')
+        git_runner.fail('git', 'rebase', '--abort')
 
-        result = await rebase_own_delta(_run, x_wt, onto=onto, cut=fork)
+        result = await rebase_own_delta(git_runner.triple, x_wt, onto=onto, cut=fork)
 
         assert not result.ok
         assert result.abort_failed is True
@@ -1079,11 +1091,11 @@ def conflicting_restack_scene(tmp_path: Path) -> RestackScene:
 
 async def _restack(
     scene: RestackScene, ledger: StackBaseLedger | None = None,
-    record: StackBaseRead | None = None,
+    record: StackBaseRead | None = None, run: GitRunner = _run,
 ) -> RestackResult:
     ledger = ledger or scene.ledger
     return await restack_own_delta(
-        _run, scene.d_worktree,
+        run, scene.d_worktree,
         ledger=ledger, branch='task/D', onto=scene.p_new,
         record=record or await ledger.read('task/D'), upstream=scene.p_old,
     )
@@ -1097,17 +1109,6 @@ async def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
 async def _assert_left_as_it_was(scene: RestackScene) -> None:
     assert await _rev_parse(scene.root, 'task/D') == scene.d_tip
     assert await scene.ledger.base_of('task/D') == scene.p_old
-
-
-def _runner_failing_stack_record() -> GitRunner:
-    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if cmd[1:2] == ['update-ref'] and any(
-            arg.startswith('refs/dark-factory/stack-base/') for arg in cmd[2:]
-        ):
-            return 128, '', 'fatal: injected failure'
-        return await _run(cmd, cwd=cwd)
-
-    return run
 
 
 @pytest.mark.asyncio
@@ -1177,23 +1178,23 @@ class TestRestackOwnDelta:
         await _assert_left_as_it_was(scene)
 
     async def test_a_failed_abort_blocks(
-        self, conflicting_restack_scene: RestackScene, tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, conflicting_restack_scene: RestackScene, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = conflicting_restack_scene
-        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', f'{_GUARDED_REBASE_ABORT}*')
+        git_runner.fail('git', 'rebase', '--abort')
 
-        result = await _restack(scene)
+        result = await _restack(scene, run=git_runner.triple)
 
         assert result.outcome is RestackOutcome.ABORT_FAILED
         assert result.blocks and not result.requeues
         await _git(scene.d_worktree, 'rebase', '--abort')
 
     async def test_a_record_that_does_not_read_back_rolls_the_branch_back(
-        self, restack_scene: RestackScene,
+        self, restack_scene: RestackScene, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = restack_scene
-        ledger = StackBaseLedger(scene.root, _runner_failing_stack_record())
+        git_runner.fail('git', 'update-ref', 'refs/dark-factory/stack-base/*')
+        ledger = StackBaseLedger(scene.root, git_runner.triple)
 
         result = await _restack(scene, ledger)
 
@@ -1435,23 +1436,22 @@ class TestReplayInObjectStore:
         assert replay == _conflict(scene.own_commits[0], F_FILE)
 
     async def test_commits_borrowed_from_a_recorded_base_are_never_replayed(
-        self, tmp_path: Path,
+        self, tmp_path: Path, git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await _replay_scene(tmp_path, build_borrowed_conflict_replay)
         upstream = await own_work_upstream(
             _run, scene.root, tip=scene.tip, main=scene.main,
             record=await scene.ledger.read(scene.branch),
         )
-        recording = FailingGitRunner()
 
         replay = await replay_in_object_store(
-            recording, scene.root, onto=scene.main, upstream=upstream,
+            git_runner.triple, scene.root, onto=scene.main, upstream=upstream,
             tip=scene.tip, max_commits=100,
         )
 
         assert upstream == scene.upstream
         assert replay == _CLEAN_REPLAY
-        assert [cmd[-1] for cmd in recording.calls if cmd[1:2] == ['merge-tree']] == [scene.tip]
+        assert [call.argv[-1] for call in git_runner.matching('git', 'merge-tree')] == [scene.tip]
 
     async def test_an_own_commit_main_already_picked_is_skipped(self, tmp_path: Path) -> None:
         scene = await _replay_scene(tmp_path, build_picked_replay)
@@ -1513,18 +1513,18 @@ class TestReplayInObjectStore:
         assert replay.outcome is TreeMergeOutcome.UNKNOWN
         assert '2' in re.findall(r'\d+', replay.detail)
 
-    @pytest.mark.parametrize('prefix', [
-        'rev-list --reverse --topo-order --no-merges', 'commit-tree',
+    @pytest.mark.parametrize('failing', [
+        ('rev-list', '--reverse', '--topo-order', '--no-merges'), ('commit-tree',),
     ])
     async def test_a_git_failure_is_unknown(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str,
+        self, tmp_path: Path, failing: tuple[str, ...], git_runner: ScriptedGitRunner,
     ) -> None:
         scene = await _replay_scene(tmp_path, build_clean_replay)
-        matched = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', prefix)
+        git_runner.fail('git', *failing)
 
-        replay = await _replay(scene)
+        replay = await _replay(scene, run=git_runner.triple)
 
-        assert matched.exists()
+        assert git_runner.matching('git', *failing)
         assert replay.outcome is TreeMergeOutcome.UNKNOWN
         assert 'injected failure' in replay.detail
 

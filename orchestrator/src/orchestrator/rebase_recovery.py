@@ -1082,8 +1082,8 @@ async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     the test that pins it — so a worktree it cannot inspect, or damage it
     cannot repair, degrades to an unguarded abort rather than to no abort.
     The abort's own errors still surface: ``run`` reports a non-zero exit as a
-    value, and ``git_ops._run`` still raises ``git_run.py::WorktreeMissing`` for a cwd that
-    has vanished, which is the typed exception its callers recover from.
+    value, and ``git_ops.py::GitOps._git`` still raises ``git_run.py::WorktreeMissing`` for a
+    cwd that has vanished, which is the typed exception its callers recover from.
 
     A :data:`VERDICT_BLOCKED` preflight does NOT stop the abort, and it is
     LOGGED before the abort runs.  Proceeding is the fail-safe choice;

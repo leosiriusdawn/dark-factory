@@ -18,6 +18,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _git import run as _run
 from _git_fixtures import GitScene, copy_scene, seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
+from _git_runner_fakes import gitless_runner as gitless_runner
 from _seed_script_stubs import seed_default_warm_base
 from _warm_lane_scenes import (
     LOGGING_SEED_STUB,
@@ -4991,7 +4994,7 @@ class TestResetWarmLaneReseedTrashHardening:
             'stray.txt survived git clean (genuine stray must be removed)'
         )
     async def test_reset_warm_lane_tolerates_benign_enoent(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig, gitless_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with only ENOENT warnings is treated as success (R3 tolerance).
 
@@ -5010,50 +5013,43 @@ class TestResetWarmLaneReseedTrashHardening:
             "No such file or directory"
         )
 
-        async def fake_run(cmd, cwd=None):
-            if 'clean' in cmd:
-                return (1, '', benign_stderr)
-            return (0, '', '')
+        gitless_runner.fail('git', 'clean', returncode=1, stderr=benign_stderr)
 
-        monkeypatch.setattr('orchestrator.git_ops._run', fake_run)
-
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(
+            wl_git_config_on, wl_git_repo, warm_lane_pool_size=1, runner=gitless_runner,
+        )
         # Must NOT raise
         await git_ops._reset_warm_lane(wl_git_repo, 'task/x', 'deadbeef')
 
     async def test_reset_warm_lane_raises_on_genuine_clean_failure(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig, gitless_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with Permission-denied error still raises RuntimeError (guard).
 
         Ensures benign-ENOENT tolerance does not swallow genuine clean failures.
         """
-        async def fake_run(cmd, cwd=None):
-            if 'clean' in cmd:
-                return (1, '', "warning: failed to remove 'x': Permission denied")
-            return (0, '', '')
+        gitless_runner.fail(
+            'git', 'clean', returncode=1, stderr="warning: failed to remove 'x': Permission denied",
+        )
 
-        monkeypatch.setattr('orchestrator.git_ops._run', fake_run)
-
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(
+            wl_git_config_on, wl_git_repo, warm_lane_pool_size=1, runner=gitless_runner,
+        )
         with pytest.raises(RuntimeError):
             await git_ops._reset_warm_lane(wl_git_repo, 'task/x', 'deadbeef')
 
     async def test_reset_warm_lane_raises_on_empty_clean_stderr(
-        self, wl_git_repo: Path, wl_git_config_on: GitConfig, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, wl_git_config_on: GitConfig, gitless_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with empty stderr still raises RuntimeError (unknown failure).
 
         Empty stderr means we have no diagnostic context; never silently ignore it.
         """
-        async def fake_run(cmd, cwd=None):
-            if 'clean' in cmd:
-                return (1, '', '')
-            return (0, '', '')
+        gitless_runner.fail('git', 'clean', returncode=1, stderr='')
 
-        monkeypatch.setattr('orchestrator.git_ops._run', fake_run)
-
-        git_ops = GitOps(wl_git_config_on, wl_git_repo, warm_lane_pool_size=1)
+        git_ops = GitOps(
+            wl_git_config_on, wl_git_repo, warm_lane_pool_size=1, runner=gitless_runner,
+        )
         with pytest.raises(RuntimeError):
             await git_ops._reset_warm_lane(wl_git_repo, 'task/x', 'deadbeef')
 
@@ -5088,29 +5084,6 @@ async def _add_noop_seed_to_repo(repo: Path) -> None:
     await _run(['git', 'commit', '-m', 'add no-op seed-warm-lane.sh (task-1934 test helper)'], cwd=repo)
 
 
-def _make_passthrough_run(clean_result: tuple) -> object:
-    """Return a passthrough ``_run`` wrapper that fakes only git-clean calls.
-
-    Non-clean commands are delegated to the original ``orchestrator.git_ops._run``
-    captured at factory-call time (before any monkeypatch is applied).  The fake
-    clean returns ``clean_result`` — a 3-tuple ``(rc, stdout, stderr)``.
-
-    Call this **before** applying the monkeypatch so the original is captured::
-
-        passthrough = _make_passthrough_run((1, '', some_stderr))
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough)
-    """
-    import orchestrator.git_ops as _go_module
-    orig = _go_module._run
-
-    async def passthrough(cmd, cwd=None):
-        if 'clean' in cmd:
-            return clean_result
-        return await orig(cmd, cwd=cwd)
-
-    return passthrough
-
-
 # ---------------------------------------------------------------------------
 # reset_persistent_merge_worktree reseed-trash hardening (R2 + R3) – task 1934
 # ---------------------------------------------------------------------------
@@ -5128,9 +5101,9 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
 
     Mirror of 1931's TestResetWarmLaneReseedTrashHardening; uses the create-once
     → reset-in-place two-call flow to reach the clean loop (it only runs on the
-    second call when the worktree is already registered).  The passthrough
-    monkeypatch delegates all _run calls to the original except git-clean, so
-    real reset/registration still works while the clean result is injected.
+    second call when the worktree is already registered).  The
+    scripted runner answers git clean only, so real reset/registration still
+    works while the clean result is injected.
     """
 
     async def test_reset_persistent_excludes_reseed_trash(self, wl_git_repo: Path):
@@ -5182,7 +5155,7 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
         )
 
     async def test_reset_persistent_tolerates_benign_enoent(
-        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with only ENOENT warnings is treated as success (R3 tolerance).
 
@@ -5201,25 +5174,24 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
             worktree_dir='.worktrees', push_after_advance=False,
             persistent_merge_worktree=True,
         )
-        git_ops = GitOps(cfg, wl_git_repo)
+        git_ops = GitOps(cfg, wl_git_repo, runner=git_runner)
 
         _, commit_a, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
         commit_a = commit_a.strip()
         commit_b = await _make_commit(wl_git_repo, '_1934_sentinel_b2.py')
 
-        # Create-once at A (real git — no monkeypatch yet)
+        # Create-once at A (real git)
         warm_path = await git_ops.reset_persistent_merge_worktree(commit_a)
 
-        # Now apply PASSTHROUGH: only fake git clean, delegate everything else
-        passthrough_run = _make_passthrough_run((1, '', benign_stderr))
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough_run)
+        # Now fail git clean only; every other command still reaches git
+        git_runner.fail('git', 'clean', returncode=1, stderr=benign_stderr)
 
         # Must NOT raise; must return warm_path
         result = await git_ops.reset_persistent_merge_worktree(commit_b)
         assert result == warm_path
 
     async def test_reset_persistent_raises_on_genuine_clean_failure(
-        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with Permission-denied still raises RuntimeError (guard).
 
@@ -5231,7 +5203,7 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
             worktree_dir='.worktrees', push_after_advance=False,
             persistent_merge_worktree=True,
         )
-        git_ops = GitOps(cfg, wl_git_repo)
+        git_ops = GitOps(cfg, wl_git_repo, runner=git_runner)
 
         _, commit_a, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
         commit_a = commit_a.strip()
@@ -5240,15 +5212,16 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
         # Create-once at A (real git)
         await git_ops.reset_persistent_merge_worktree(commit_a)
 
-        # Apply passthrough monkeypatch for reset-in-place call
-        passthrough_run = _make_passthrough_run((1, '', "warning: failed to remove 'x': Permission denied"))
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough_run)
+        # Fail git clean for the reset-in-place call
+        git_runner.fail(
+            'git', 'clean', returncode=1, stderr="warning: failed to remove 'x': Permission denied",
+        )
 
         with pytest.raises(RuntimeError):
             await git_ops.reset_persistent_merge_worktree(commit_b)
 
     async def test_reset_persistent_raises_on_empty_clean_stderr(
-        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with empty stderr still raises RuntimeError (guard).
 
@@ -5260,7 +5233,7 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
             worktree_dir='.worktrees', push_after_advance=False,
             persistent_merge_worktree=True,
         )
-        git_ops = GitOps(cfg, wl_git_repo)
+        git_ops = GitOps(cfg, wl_git_repo, runner=git_runner)
 
         _, commit_a, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
         commit_a = commit_a.strip()
@@ -5269,9 +5242,8 @@ class TestResetPersistentMergeWorktreeReseedTrashHardening:
         # Create-once at A (real git)
         await git_ops.reset_persistent_merge_worktree(commit_a)
 
-        # Apply passthrough monkeypatch for reset-in-place call
-        passthrough_run = _make_passthrough_run((1, '', ''))
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough_run)
+        # Fail git clean for the reset-in-place call
+        git_runner.fail('git', 'clean', returncode=1, stderr='')
 
         with pytest.raises(RuntimeError):
             await git_ops.reset_persistent_merge_worktree(commit_b)
@@ -5348,7 +5320,7 @@ class TestAcquireSpecLaneReseedTrashHardening:
         )
 
     async def test_acquire_spec_lane_tolerates_benign_enoent(
-        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch, git_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with ENOENT warnings returns warm lane, not cold fallback.
 
@@ -5370,18 +5342,15 @@ class TestAcquireSpecLaneReseedTrashHardening:
             worktree_dir='.worktrees', push_after_advance=False,
             merge_spec_warm_lane_pool=True,
         )
-        git_ops = GitOps(cfg, wl_git_repo, merge_spec_warm_lane_pool_size=1)
+        git_ops = GitOps(cfg, wl_git_repo, merge_spec_warm_lane_pool_size=1, runner=git_runner)
 
         _, merge_commit, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
         merge_commit = merge_commit.strip()
 
-        # Create-once (real git — no monkeypatch yet)
+        # Create-once (real git)
         lane, warm = await git_ops.acquire_spec_lane(merge_commit)
         assert warm is True
         await git_ops.release_spec_lane(lane, warm=True)
-
-        # Apply PASSTHROUGH monkeypatch: only fake git clean, delegate everything else
-        passthrough_run = _make_passthrough_run((1, '', benign_stderr))
 
         # Spy on _seed_warm_lane to confirm the benign path reaches it —
         # a regression that short-circuits before re-seeding would fail here.
@@ -5392,7 +5361,7 @@ class TestAcquireSpecLaneReseedTrashHardening:
             seed_calls.append(lane_path)
             return await orig_seed(lane_path, *args, **kwargs)
 
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough_run)
+        git_runner.fail('git', 'clean', returncode=1, stderr=benign_stderr)
         monkeypatch.setattr(git_ops, '_seed_warm_lane', spy_seed)
 
         # Re-acquire → must return (lane, True) NOT cold fallback (throwaway, False)
@@ -5409,7 +5378,7 @@ class TestAcquireSpecLaneReseedTrashHardening:
         )
 
     async def test_acquire_spec_lane_cold_fallback_on_genuine_clean_failure(
-        self, wl_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
+        self, wl_git_repo: Path, git_runner: ScriptedGitRunner,
     ):
         """git clean rc=1 with Permission-denied → cold fallback still taken (guard).
 
@@ -5423,7 +5392,7 @@ class TestAcquireSpecLaneReseedTrashHardening:
             worktree_dir='.worktrees', push_after_advance=False,
             merge_spec_warm_lane_pool=True,
         )
-        git_ops = GitOps(cfg, wl_git_repo, merge_spec_warm_lane_pool_size=1)
+        git_ops = GitOps(cfg, wl_git_repo, merge_spec_warm_lane_pool_size=1, runner=git_runner)
 
         _, merge_commit, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=wl_git_repo)
         merge_commit = merge_commit.strip()
@@ -5433,9 +5402,10 @@ class TestAcquireSpecLaneReseedTrashHardening:
         assert warm is True
         await git_ops.release_spec_lane(lane, warm=True)
 
-        # Apply PASSTHROUGH monkeypatch with genuine Permission-denied failure
-        passthrough_run = _make_passthrough_run((1, '', "warning: failed to remove 'x': Permission denied"))
-        monkeypatch.setattr('orchestrator.git_ops._run', passthrough_run)
+        # Genuine Permission-denied failure
+        git_runner.fail(
+            'git', 'clean', returncode=1, stderr="warning: failed to remove 'x': Permission denied",
+        )
 
         # Must take cold fallback: warm=False
         _, result_warm = await git_ops.acquire_spec_lane(merge_commit)

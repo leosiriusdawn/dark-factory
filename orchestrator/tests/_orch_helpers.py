@@ -647,7 +647,7 @@ def spawn_budget_violation(count: int, nodeid: str, *, budget: SpawnBudget) -> s
 
 #: Every asyncio entry point a git spawn can arrive through.  BOTH of them,
 #: because the measurement behind every :class:`SpawnBudget` counted both:
-#: ``git_ops._run`` reaches ``create_subprocess_exec`` and carries the bulk,
+#: ``git_run.py::run_in_worktree`` reaches ``create_subprocess_exec`` and carries the bulk,
 #: but watching ``_exec`` alone budgets a scene against a different number
 #: than its paired timeout was priced from.
 GIT_SPAWN_SEAMS = ('create_subprocess_exec', 'create_subprocess_shell')

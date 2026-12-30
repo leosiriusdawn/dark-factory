@@ -12,8 +12,10 @@ from pathlib import Path
 
 import pytest
 from _git import run as _run
-from _git_fault_shim import answer_git, fail_git
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
+from shared.git_async import GitResult
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -92,8 +94,8 @@ def _git_config(main_branch: str = 'main') -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(repo: Path) -> GitOps:
-    return GitOps(_git_config(), repo)
+def git_ops(repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+    return GitOps(_git_config(), repo, runner=git_runner)
 
 
 @pytest.mark.asyncio
@@ -180,28 +182,30 @@ class TestCommitsNamed:
             await GitOps(_git_config(), plain).commits_named(['abc1234'])
 
     async def test_an_ambiguous_token_is_omitted(
-        self, git_ops, tmp_path, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops, git_runner: ScriptedGitRunner,
     ):
-        answer_git(monkeypatch, tmp_path / 'bin', 'cat-file*', 'abc1234^{commit} ambiguous\n')
+        git_runner.answer(
+            'git', 'cat-file', reply=GitResult(0, 'abc1234^{commit} ambiguous', ''),
+        )
 
         assert await git_ops.commits_named(['abc1234']) == {}
 
     @pytest.mark.parametrize(
         ('answer', 'raised'),
         [
-            pytest.param('garbage\n', "answered 'garbage' for 'abc1234'", id='unparseable-line'),
+            pytest.param('garbage', "answered 'garbage' for 'abc1234'", id='unparseable-line'),
             pytest.param('', 'answered 0 lines for 1 tokens', id='too-few-lines'),
             pytest.param(
-                'abc1234^{commit} missing\nabc1234^{commit} missing\n',
+                'abc1234^{commit} missing\nabc1234^{commit} missing',
                 'answered 2 lines for 1 tokens',
                 id='too-many-lines',
             ),
         ],
     )
     async def test_an_answer_that_is_neither_an_oid_nor_a_miss_raises(
-        self, git_ops, tmp_path, monkeypatch: pytest.MonkeyPatch, answer: str, raised: str,
+        self, git_ops, git_runner: ScriptedGitRunner, answer: str, raised: str,
     ):
-        answer_git(monkeypatch, tmp_path / 'bin', 'cat-file*', answer)
+        git_runner.answer('git', 'cat-file', reply=GitResult(0, answer, ''))
 
         with pytest.raises(GitQueryError, match=re.escape(raised)):
             await git_ops.commits_named(['abc1234'])
@@ -233,32 +237,33 @@ class TestFaultsAreNeverReadAsFacts:
             await git_ops.resolve_rebased_citation(landed.s1)
 
     @pytest.mark.parametrize(
-        ('argv_glob', 'after', 'cite'),
+        ('argv', 'after', 'cite'),
         [
-            pytest.param('diff-tree*', 0, _cite_rebased_s1, id='diff-tree'),
-            pytest.param('log -p -1 *', 0, _cite_rebased_s1, id='target-log-p'),
-            pytest.param('patch-id*', 0, _cite_rebased_s1, id='target-patch-id'),
-            pytest.param('log -p --no-color --full-diff *', 0, _cite_rebased_s1, id='range-log-p'),
-            pytest.param('patch-id*', 1, _cite_rebased_s1, id='range-patch-id'),
-            pytest.param('log -1 --format=%s *', 0, _cite_rebased_s1, id='landed-subject'),
-            pytest.param('log --format=%H*', 0, _cite_subject_only_side, id='range-subjects'),
+            pytest.param(('diff-tree',), 0, _cite_rebased_s1, id='diff-tree'),
+            pytest.param(('log', '-p', '-1'), 0, _cite_rebased_s1, id='target-log-p'),
+            pytest.param(('patch-id',), 0, _cite_rebased_s1, id='target-patch-id'),
+            pytest.param(
+                ('log', '-p', '--no-color', '--full-diff'), 0, _cite_rebased_s1, id='range-log-p',
+            ),
+            pytest.param(('patch-id',), 1, _cite_rebased_s1, id='range-patch-id'),
+            pytest.param(('log', '-1', '--format=%s'), 0, _cite_rebased_s1, id='landed-subject'),
+            pytest.param(('log', '--format=%H*'), 0, _cite_subject_only_side, id='range-subjects'),
         ],
     )
     async def test_a_failing_git_query_mid_lookup_raises(
         self,
         repo: Path,
         git_ops: GitOps,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        argv_glob: str,
+        git_runner: ScriptedGitRunner,
+        argv: tuple[str, ...],
         after: int,
         cite: Callable[[Path], Awaitable[str]],
     ):
         """Only the one call each param names fails, so a fault the code under
         test swallowed lets the lookup go on to answer and the test fails."""
         cited = await cite(repo)
-        fail_git(monkeypatch, tmp_path / 'bin', argv_glob, after=after, times=1)
-        failing_query = re.escape(f'git {argv_glob.rstrip("*")}')
+        git_runner.fail('git', *argv, after=after, times=1)
+        failing_query = re.escape(' '.join(('git', *argv)).rstrip('*'))
 
         with pytest.raises(GitQueryError, match=f'^{failing_query}.* exited 128: fatal: injected'):
             await git_ops.resolve_rebased_citation(cited)

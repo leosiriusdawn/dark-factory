@@ -22,11 +22,14 @@ import asyncio
 import fcntl
 import os
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from _git import run as _run
 from _git_fixtures import seed_repo
+from _git_runner_fakes import GitCall, ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
+from _git_runner_fakes import gitless_runner as gitless_runner
+from shared.git_async import GitRunner, run_git
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -52,12 +55,12 @@ def _git_config(**overrides) -> GitConfig:
     )
 
 
-def _git_ops(tmp_path: Path, **config_overrides) -> GitOps:
+def _git_ops(tmp_path: Path, *, runner: GitRunner = run_git, **config_overrides) -> GitOps:
     """A pure-FS GitOps: these lease predicate/writer tests never shell out
     to git, so project_root need not be a real git repo."""
     project_root = tmp_path / 'project'
     project_root.mkdir(exist_ok=True)
-    return GitOps(_git_config(**config_overrides), project_root)
+    return GitOps(_git_config(**config_overrides), project_root, runner=runner)
 
 
 #: A pgid guaranteed to be dead: os.killpg on this must raise ProcessLookupError
@@ -216,32 +219,31 @@ class TestResetPersistentMergeWorktreeLeaseGuard:
     """
 
     async def test_foreign_live_holder_refuses_reset(
-        self, real_git_ops: GitOps, monkeypatch: pytest.MonkeyPatch,
+        self, git_repo: Path, monkeypatch: pytest.MonkeyPatch, git_runner: ScriptedGitRunner,
     ):
         from orchestrator.git_ops import MergeVerifyLeaseHeld
 
-        merge_commit_a = await _get_merge_commit(real_git_ops, 'lease-a1', 'a1.py')
-        await real_git_ops.reset_persistent_merge_worktree(merge_commit_a)
-        merge_commit_b = await _get_merge_commit(real_git_ops, 'lease-a2', 'a2.py')
+        git_ops = GitOps(_git_config(), git_repo, runner=git_runner)
+        merge_commit_a = await _get_merge_commit(git_ops, 'lease-a1', 'a1.py')
+        await git_ops.reset_persistent_merge_worktree(merge_commit_a)
+        merge_commit_b = await _get_merge_commit(git_ops, 'lease-a2', 'a2.py')
 
         # A genuinely LIVE pgid (our own test process's real pgid) recorded as
         # the holder, so the lease reads as held by a live process. To make
         # it read as FOREIGN (not self), make GitOps see a different "self"
         # pgid at compare time.
         foreign_holder = os.getpgrp()
-        write_lock_holder_pgid(real_git_ops.worktree_base, foreign_holder)
+        write_lock_holder_pgid(git_ops.worktree_base, foreign_holder)
         monkeypatch.setattr(os, 'getpgrp', lambda: foreign_holder + 1)
 
-        with (
-            patch('orchestrator.git_ops._run', new_callable=AsyncMock) as mock_run,
-            pytest.raises(MergeVerifyLeaseHeld),
-        ):
-            await real_git_ops.reset_persistent_merge_worktree(merge_commit_b)
-        mock_run.assert_not_awaited()
+        git_runner.calls.clear()
+        with pytest.raises(MergeVerifyLeaseHeld):
+            await git_ops.reset_persistent_merge_worktree(merge_commit_b)
+        assert git_runner.calls == []
 
         # Worktree must be untouched: HEAD still at merge_commit_a.
         _, head_sha, _ = await _run(
-            ['git', 'rev-parse', 'HEAD'], cwd=real_git_ops.persistent_merge_worktree_path,
+            ['git', 'rev-parse', 'HEAD'], cwd=git_ops.persistent_merge_worktree_path,
         )
         assert head_sha.strip() == merge_commit_a.strip(), (
             'a foreign live lease holder must block the reset entirely'
@@ -312,8 +314,10 @@ class TestGcReclaimDefersOnMergeVerifyLease:
     never to the sentinel.
     """
 
-    async def test_lease_held_defers_script_never_spawned(self, tmp_path: Path):
-        git_ops = _git_ops(tmp_path)
+    async def test_lease_held_defers_script_never_spawned(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ):
+        git_ops = _git_ops(tmp_path, runner=gitless_runner)
         git_ops.mark_pool_storage_present()
         git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
         script = _write_warm_lane_gc_stub(git_ops.project_root)
@@ -321,31 +325,31 @@ class TestGcReclaimDefersOnMergeVerifyLease:
 
         write_lock_holder_pgid(git_ops.worktree_base, os.getpgrp())  # live lease held
 
-        mock_run = AsyncMock(return_value=(0, '', ''))
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops._run_warm_lane_gc_reclaim()
+        rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 127, f'expected fail-soft defer sentinel while a lease is held, got {rc}'
-        mock_run.assert_not_awaited()
+        assert gitless_runner.calls == []
 
-    async def test_no_lease_reclaim_proceeds_control(self, tmp_path: Path):
+    async def test_no_lease_reclaim_proceeds_control(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ):
         """Control: with no holder-pgid recorded, the reclaim script IS spawned."""
-        git_ops = _git_ops(tmp_path)
+        git_ops = _git_ops(tmp_path, runner=gitless_runner)
         git_ops.mark_pool_storage_present()
         git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
         script = _write_warm_lane_gc_stub(git_ops.project_root)
 
         assert read_lock_holder_pgid(git_ops.worktree_base) is None
 
-        mock_run = AsyncMock(return_value=(0, '', ''))
-        with patch('orchestrator.git_ops._run', mock_run):
-            rc = await git_ops._run_warm_lane_gc_reclaim()
+        rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 0
-        mock_run.assert_awaited_once_with(
-            [str(script), 'reclaim', '--mount', str(git_ops.worktree_base)],
-            cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(
+                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
+                git_ops.project_root,
+            ),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -895,37 +899,37 @@ class TestGcReclaimIgnoresEphemeralLaneLeases:
     """
 
     async def test_reclaim_proceeds_while_an_ephemeral_lane_lease_is_held(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ):
         """(e) The hours-long cold-shadow window (merge_shadow.py) must no
         longer block warm-lane reclaim: an ephemeral-lane lease records no
         rendezvous, so the reclaim's lease gate does not fire."""
-        git_ops = _git_ops(tmp_path)
+        git_ops = _git_ops(tmp_path, runner=gitless_runner)
         git_ops.mark_pool_storage_present()
         git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
         script = _write_warm_lane_gc_stub(git_ops.project_root)
         ephemeral_wt = git_ops.worktree_base / '_merge-98c756bc'
         lane_lock_path(ephemeral_wt).parent.mkdir(parents=True, exist_ok=True)
 
-        mock_run = AsyncMock(return_value=(0, '', ''))
         async with git_ops.merge_verify_lease(lane_dir=ephemeral_wt):
-            with patch('orchestrator.git_ops._run', mock_run):
-                rc = await git_ops._run_warm_lane_gc_reclaim()
+            rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 0, (
             f'an EPHEMERAL-lane lease must not defer the warm-lane reclaim, got {rc}'
         )
-        mock_run.assert_awaited_once_with(
-            [str(script), 'reclaim', '--mount', str(git_ops.worktree_base)],
-            cwd=git_ops.project_root,
-        )
+        assert gitless_runner.calls == [
+            GitCall(
+                (str(script), 'reclaim', '--mount', str(git_ops.worktree_base)),
+                git_ops.project_root,
+            ),
+        ]
 
     async def test_reclaim_still_defers_while_a_persistent_lane_lease_is_held(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ):
         """(f) CONTROL: the reclaim's defer-to-a-real-merge-verify guard
         (including our OWN persistent-lane lease) is preserved."""
-        git_ops = _git_ops(tmp_path)
+        git_ops = _git_ops(tmp_path, runner=gitless_runner)
         git_ops.mark_pool_storage_present()
         git_ops.warm_lane_pool = WarmLanePool(worktree_base=git_ops.worktree_base, size=1)
         _write_warm_lane_gc_stub(git_ops.project_root)
@@ -933,13 +937,11 @@ class TestGcReclaimIgnoresEphemeralLaneLeases:
             parents=True, exist_ok=True,
         )
 
-        mock_run = AsyncMock(return_value=(0, '', ''))
         async with git_ops.merge_verify_lease():
-            with patch('orchestrator.git_ops._run', mock_run):
-                rc = await git_ops._run_warm_lane_gc_reclaim()
+            rc = await git_ops._run_warm_lane_gc_reclaim()
 
         assert rc == 127, (
             f'expected fail-soft defer sentinel while a PERSISTENT-lane lease '
             f'is held, got {rc}'
         )
-        mock_run.assert_not_awaited()
+        assert gitless_runner.calls == []

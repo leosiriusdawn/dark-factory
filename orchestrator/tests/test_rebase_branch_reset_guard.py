@@ -32,8 +32,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git import run as _run
-from _git_fault_shim import answer_git
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from _seed_script_stubs import seed_default_warm_base
 from _stacked_repo import (
@@ -41,10 +42,10 @@ from _stacked_repo import (
     build_base_on_main,
     commit_files,
     create_stacked_worktree,
-    fail_git_calls_starting,
     git,
     rev_parse,
 )
+from shared.git_async import GitResult
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.branch_stack import BaseEdge, EdgeKind, holds_no_unlanded_work
@@ -81,8 +82,8 @@ def git_config() -> GitConfig:
 
 
 @pytest.fixture
-def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
-    return GitOps(git_config, git_repo)
+def git_ops(git_config: GitConfig, git_repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+    return GitOps(git_config, git_repo, runner=git_runner)
 
 
 async def _assert_no_rebase_in_progress(wt_path: Path) -> None:
@@ -326,6 +327,7 @@ class TestRebasePreservingTaskCommitsGuard:
         monkeypatch,
         cherry_rc: int,
         cherry_out: str,
+        git_runner: ScriptedGitRunner,
     ):
         """Reviewer follow-up to test_guard_returns_true_on_patch_id_dedup_not_wipe:
         the patch-id dedup exemption must only apply on a CONFIRMED all-'-'
@@ -345,16 +347,10 @@ class TestRebasePreservingTaskCommitsGuard:
 
         monkeypatch.setattr(git_ops, 'rebase_onto_main', _wipe_via_reset)
 
-        import orchestrator.git_ops as git_ops_module
-
-        real_run = git_ops_module._run
-
-        async def _unreliable_cherry_run(cmd: list[str], cwd: Path | None = None):
-            if cmd[:2] == ['git', 'cherry']:
-                return cherry_rc, cherry_out, 'simulated: cherry check unreliable'
-            return await real_run(cmd, cwd=cwd)
-
-        monkeypatch.setattr(git_ops_module, '_run', _unreliable_cherry_run)
+        git_runner.answer(
+            'git', 'cherry',
+            reply=GitResult(cherry_rc, cherry_out, 'simulated: cherry check unreliable'),
+        )
 
         with pytest.raises(BranchResetError):
             await git_ops.rebase_preserving_task_commits(wt)
@@ -363,7 +359,7 @@ class TestRebasePreservingTaskCommitsGuard:
         assert await _commits_over_main(wt) == 1, 'task commit must survive'
 
     async def test_guard_branch_reset_error_reports_failed_restore(
-        self, git_ops: GitOps, git_repo: Path, monkeypatch,
+        self, git_ops: GitOps, git_repo: Path, monkeypatch, git_runner: ScriptedGitRunner,
     ):
         """Amendment review finding #3: if the recovery
         ``git reset --hard`` itself fails after a wipe is detected,
@@ -378,16 +374,10 @@ class TestRebasePreservingTaskCommitsGuard:
 
         monkeypatch.setattr(git_ops, 'rebase_onto_main', _wipe_via_reset)
 
-        import orchestrator.git_ops as git_ops_module
-
-        real_run = git_ops_module._run
-
-        async def _failing_restore_run(cmd: list[str], cwd: Path | None = None):
-            if cmd[:3] == ['git', 'reset', '--hard'] and cmd[3:] == [pre_head]:
-                return 1, '', 'simulated: recovery reset failed'
-            return await real_run(cmd, cwd=cwd)
-
-        monkeypatch.setattr(git_ops_module, '_run', _failing_restore_run)
+        git_runner.fail(
+            'git', 'reset', '--hard', pre_head, returncode=1,
+            stderr='simulated: recovery reset failed',
+        )
 
         with pytest.raises(BranchResetError) as exc_info:
             await git_ops.rebase_preserving_task_commits(wt)
@@ -555,28 +545,28 @@ class TestWipeOfMergeCommits:
 
         assert await rev_parse(wt, 'HEAD') == await rev_parse(wt, 'main')
 
-    @pytest.mark.parametrize('failing', ['merge-tree', 'rev-list --parents'])
+    @pytest.mark.parametrize('failing', [('merge-tree',), ('rev-list', '--parents')])
     async def test_a_failed_read_about_a_merge_is_a_wipe(
-        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner, failing: tuple[str, ...],
     ):
         wt = await _start_early_on(git_ops, 'S')
         await _land_by_merge(git_ops, 'S')
         base = await rev_parse(wt, 'HEAD')
-        reached = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', failing)
+        git_runner.fail('git', *failing)
 
         with pytest.raises(BranchResetError):
             await git_ops.rebase_preserving_task_commits(wt)
 
-        assert reached.exists()
+        assert git_runner.matching('git', *failing)
         assert await rev_parse(wt, 'HEAD') == base
 
     async def test_an_empty_listing_of_a_range_with_a_merge_is_a_wipe(
-        self, git_ops: GitOps, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, git_ops: GitOps, git_runner: ScriptedGitRunner,
     ):
         wt = await _start_early_on(git_ops, 'S')
         await _land_by_merge(git_ops, 'S')
         base = await rev_parse(wt, 'HEAD')
-        answer_git(monkeypatch, tmp_path / 'shim', 'rev-list --parents*', '')
+        git_runner.answer('git', 'rev-list', '--parents', reply=GitResult(0, '', ''))
 
         with pytest.raises(BranchResetError):
             await git_ops.rebase_preserving_task_commits(wt)

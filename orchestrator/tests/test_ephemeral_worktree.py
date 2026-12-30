@@ -39,21 +39,27 @@ import logging
 import os
 import subprocess
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from _drift_lanes import registered_drift_lanes
 from _git_fixtures import seed_repo
+from _git_runner_fakes import (
+    GitCall,
+    ScriptedGitRunner,
+    failed_add_leaving_its_target,
+    succeed_without_git,
+)
+from _git_runner_fakes import gitless_runner as gitless_runner
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
     make_seed_test_repo,
     warm_pool_git_config,
 )
-from _worktree_add_fakes import make_fake_run
 from _worktree_registrations import registered_worktree_paths
+from shared.git_async import GitResult
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import (
@@ -138,19 +144,6 @@ class TestWorktreeKindRegistration:
 MAIN_SHA = 'c' * 40
 
 
-def _make_fake_run(add_rcs: list[int], calls: list[list[str]]):
-    """``make_fake_run`` driven by ``git worktree add`` return codes alone.
-
-    A non-zero rc is given the ``lock contention`` stderr these tests'
-    retry assertions assume — a shape the shared retryability predicate
-    classifies as transient.
-    """
-    return make_fake_run(
-        [(rc, '', '' if rc == 0 else 'lock contention') for rc in add_rcs],
-        calls,
-    )
-
-
 class TestEphemeralWorktreeNamingAndAdd:
     """step-3 (a)/(b): yielded path naming + ``git worktree add`` argv.
 
@@ -158,17 +151,15 @@ class TestEphemeralWorktreeNamingAndAdd:
     """
 
     def test_yields_path_under_worktree_base_with_mainprobe_prefix(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> Path:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
                 return p
 
-        with patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)):
-            yielded = asyncio.run(_body())
+        yielded = asyncio.run(_body())
 
         assert yielded.parent == git_ops.worktree_base, (
             f'expected {yielded!r} to be a direct child of worktree_base={git_ops.worktree_base}'
@@ -177,18 +168,18 @@ class TestEphemeralWorktreeNamingAndAdd:
             f"expected name to start with '_mainprobe-'; got {yielded.name!r}"
         )
 
-    def test_issues_worktree_add_detach_with_sha(self, tmp_path: Path) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+    def test_issues_worktree_add_detach_with_sha(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 pass
 
-        with patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)):
-            asyncio.run(_body())
+        asyncio.run(_body())
 
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 1, f'expected exactly 1 add call; got {add_calls}'
         add_cmd = add_calls[0]
         assert '--detach' in add_cmd, f'expected --detach in add argv: {add_cmd}'
@@ -202,35 +193,35 @@ class TestEphemeralWorktreeCleanup:
     RED today: GitOps has no ``ephemeral_worktree`` method.
     """
 
-    def test_normal_exit_removes_scoped_and_never_prunes(self, tmp_path: Path) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+    def test_normal_exit_removes_scoped_and_never_prunes(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> Path:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
                 assert p.exists(), 'expected the minted path to exist inside the CM body'
                 return p
 
-        with patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)):
-            p = asyncio.run(_body())
+        p = asyncio.run(_body())
 
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(remove_calls) == 1, f'expected exactly 1 remove call; got {remove_calls}'
         assert '--force' in remove_calls[0], f'expected --force in remove argv: {remove_calls[0]}'
         assert str(p) in remove_calls[0], f'expected {p} in remove argv: {remove_calls[0]}'
-        assert not any(
-            'git' in c and 'worktree' in c and 'prune' in c for c in calls
-        ), f'CM must NEVER issue a prune argv (DD5/E1); got calls={calls}'
+        assert not gitless_runner.matching('git', 'worktree', 'prune'), (
+            'CM must NEVER issue a prune argv (DD5/E1); '
+            f'got calls={gitless_runner.calls}'
+        )
         assert not p.exists(), (
             'expected the unconditional shutil.rmtree to remove the minted '
             'directory after the CM exits'
         )
 
     def test_cleanup_runs_and_never_prunes_when_body_raises(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         captured: dict[str, Path] = {}
 
         async def _body() -> None:
@@ -238,19 +229,17 @@ class TestEphemeralWorktreeCleanup:
                 captured['path'] = p
                 raise RuntimeError('simulated body crash')
 
-        with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
-            pytest.raises(RuntimeError, match='simulated body crash'),
-        ):
+        with pytest.raises(RuntimeError, match='simulated body crash'):
             asyncio.run(_body())
 
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(remove_calls) == 1, (
             f'expected cleanup to still issue a remove when the body raises; got {remove_calls}'
         )
-        assert not any(
-            'git' in c and 'worktree' in c and 'prune' in c for c in calls
-        ), f'CM must NEVER issue a prune argv (DD5/E1); got calls={calls}'
+        assert not gitless_runner.matching('git', 'worktree', 'prune'), (
+            'CM must NEVER issue a prune argv (DD5/E1); '
+            f'got calls={gitless_runner.calls}'
+        )
         assert not captured['path'].exists(), (
             'expected cleanup (rmtree) to still run when the body raises'
         )
@@ -264,10 +253,9 @@ class TestEphemeralWorktreeRetry:
     """
 
     def test_retries_add_and_enters_body_on_eventual_success(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -275,13 +263,13 @@ class TestEphemeralWorktreeRetry:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 entered = True
 
-        with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 0], calls)),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr='lock contention', times=2,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             asyncio.run(_body())
 
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 3, f'expected exactly 3 add attempts; got {len(add_calls)}'
         # All 3 attempts must target the SAME minted path (retry reuses it;
         # it does not mint a fresh path per attempt).
@@ -299,12 +287,11 @@ class TestEphemeralWorktreeRetry:
         )
 
     def test_raises_ephemeral_worktree_error_after_exhausting_retries(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -312,17 +299,17 @@ class TestEphemeralWorktreeRetry:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 entered = True  # must never run
 
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr='lock contention')
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 1], calls)),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(EphemeralWorktreeError),
         ):
             asyncio.run(_body())
 
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 3, f'expected exactly 3 add attempts; got {len(add_calls)}'
         assert not entered, 'expected the CM body to NEVER run when add exhausts retries'
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert not remove_calls, (
             f'expected NO git worktree remove when add never succeeded; got {remove_calls}'
         )
@@ -334,7 +321,7 @@ class TestEphemeralWorktreeRetry:
         )
 
     def test_add_failure_leaves_no_leaked_directory_under_worktree_base(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """Amendment (reviewer_comprehensive robustness_resource_leak,
         git_ops.py:1188): a failed ``git worktree add`` can still leave a
@@ -348,25 +335,19 @@ class TestEphemeralWorktreeRetry:
         """
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
-
-        async def _fake_run_leaves_partial_dir(cmd, **kwargs):
-            if 'worktree' in cmd and 'add' in cmd:
-                # Simulate real `git worktree add` creating its target
-                # directory before it fails on lock contention.
-                detach_idx = cmd.index('--detach')
-                Path(cmd[detach_idx + 1]).mkdir(parents=True, exist_ok=True)
-                return (1, '', 'lock contention')
-            return (0, '', '')  # pragma: no cover — no other command expected
 
         async def _body() -> None:
             nonlocal entered
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 entered = True  # must never run
 
+        gitless_runner.answer(
+            'git', 'worktree', 'add',
+            reply=failed_add_leaving_its_target(GitResult(1, '', 'lock contention')),
+        )
         with (
-            patch('orchestrator.git_ops._run', side_effect=_fake_run_leaves_partial_dir),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(EphemeralWorktreeError),
         ):
@@ -410,15 +391,14 @@ class TestEphemeralWorktreeFlock:
 
     @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_held_during_body_and_released_after_normal_exit(
-        self, tmp_path: Path, kind: WorktreeKind,
+        self, tmp_path: Path, kind: WorktreeKind, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(a) + (c): while the CM body is running, the sibling lock file
         exists and is held exclusively (an independent second OFD's
         non-blocking LOCK_EX acquire raises BlockingIOError — models gc.sh's
         contender). After NORMAL exit, the lock file is unlinked and a
         fresh LOCK_EX|LOCK_NB acquire on a recreated file now succeeds."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         captured: dict[str, Path] = {}
 
         async def _body() -> None:
@@ -436,8 +416,7 @@ class TestEphemeralWorktreeFlock:
                 finally:
                     os.close(fd2)
 
-        with patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)):
-            asyncio.run(_body())
+        asyncio.run(_body())
 
         lock_path = captured['lock_path']
         assert not lock_path.exists(), (
@@ -454,46 +433,39 @@ class TestEphemeralWorktreeFlock:
 
     @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_acquired_before_worktree_add(
-        self, tmp_path: Path, kind: WorktreeKind,
+        self, tmp_path: Path, kind: WorktreeKind, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(b): the lock is already held BEFORE ``git worktree add`` runs.
-        A fake ``_run`` that, on the ``worktree add`` argv, tries a
+        The scripted ``worktree add`` tries a
         second-OFD LOCK_EX|LOCK_NB acquire on the derived lock path BEFORE
-        creating the ``--detach`` target records whether it was denied —
+        creating the ``--detach`` target and records whether it was denied —
         i.e. the lock was present+held before the worktree dir exists."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         observed: dict[str, bool] = {}
-
-        async def _fake_run(cmd, **kwargs):
-            calls.append(list(cmd))
-            if 'worktree' in cmd and 'add' in cmd:
-                detach_idx = cmd.index('--detach')
-                target = Path(cmd[detach_idx + 1])
-                assert not target.exists(), (
-                    'expected the worktree target to not exist yet at the '
-                    'point the lock contention is probed'
-                )
-                lock_path = target.parent / f'{target.name}.lock'
-                fd2 = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
-                try:
-                    fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    observed['denied_before_add'] = True
-                else:
-                    observed['denied_before_add'] = False
-                finally:
-                    os.close(fd2)
-                target.mkdir(parents=True, exist_ok=True)
-                return (0, '', '')
-            return (0, '', '')
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(kind, MAIN_SHA):
                 pass
 
-        with patch('orchestrator.git_ops._run', side_effect=_fake_run):
-            asyncio.run(_body())
+        async def add_probing_the_lock(call: GitCall) -> GitResult:
+            target = Path(call.argv[-2])
+            assert not target.exists(), (
+                'expected the worktree target to not exist yet at the '
+                'point the lock contention is probed'
+            )
+            fd2 = os.open(target.parent / f'{target.name}.lock', os.O_CREAT | os.O_RDWR, 0o644)
+            try:
+                fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                observed['denied_before_add'] = True
+            else:
+                observed['denied_before_add'] = False
+            finally:
+                os.close(fd2)
+            return await succeed_without_git(call)
+
+        gitless_runner.answer('git', 'worktree', 'add', reply=add_probing_the_lock)
+        asyncio.run(_body())
 
         assert observed.get('denied_before_add') is True, (
             'expected the sibling lock to already be held (LOCK_NB denied) '
@@ -503,12 +475,11 @@ class TestEphemeralWorktreeFlock:
 
     @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_lock_unlinked_after_body_exception(
-        self, tmp_path: Path, kind: WorktreeKind,
+        self, tmp_path: Path, kind: WorktreeKind, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(d): on a body-EXCEPTION exit the lock file is still unlinked
         (the finally ran)."""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         captured: dict[str, Path] = {}
 
         async def _body() -> None:
@@ -516,10 +487,7 @@ class TestEphemeralWorktreeFlock:
                 captured['lock_path'] = p.parent / f'{p.name}.lock'
                 raise RuntimeError('simulated body crash')
 
-        with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
-            pytest.raises(RuntimeError, match='simulated body crash'),
-        ):
+        with pytest.raises(RuntimeError, match='simulated body crash'):
             asyncio.run(_body())
 
         lock_path = captured['lock_path']
@@ -530,7 +498,7 @@ class TestEphemeralWorktreeFlock:
 
     @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_no_lock_file_leaks_when_add_exhausts_retries(
-        self, tmp_path: Path, kind: WorktreeKind,
+        self, tmp_path: Path, kind: WorktreeKind, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(e): when ``git worktree add`` fails on every retry (->
         EphemeralWorktreeError), no sibling ``<kind.value><hex>.lock`` file
@@ -543,23 +511,17 @@ class TestEphemeralWorktreeFlock:
         """
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-
-        async def _fake_run_leaves_partial_dir(cmd, **kwargs):
-            if 'worktree' in cmd and 'add' in cmd:
-                # Simulate real `git worktree add` creating its target
-                # directory before it fails on lock contention.
-                detach_idx = cmd.index('--detach')
-                Path(cmd[detach_idx + 1]).mkdir(parents=True, exist_ok=True)
-                return (1, '', 'lock contention')
-            return (0, '', '')  # pragma: no cover — no other command expected
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(kind, MAIN_SHA):
                 pass  # pragma: no cover — must never run
 
+        gitless_runner.answer(
+            'git', 'worktree', 'add',
+            reply=failed_add_leaving_its_target(GitResult(1, '', 'lock contention')),
+        )
         with (
-            patch('orchestrator.git_ops._run', side_effect=_fake_run_leaves_partial_dir),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(EphemeralWorktreeError),
         ):
@@ -596,12 +558,11 @@ class TestEphemeralWorktreeFlockDenied:
     """
 
     def test_flock_denied_raises_ephemeral_worktree_error_before_add(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
         fixed_uuid = uuid.UUID('11111111-2222-3333-4444-555555555555')
 
@@ -619,7 +580,6 @@ class TestEphemeralWorktreeFlockDenied:
                 entered = True  # must never run
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch('orchestrator.git_ops.uuid.uuid4', return_value=fixed_uuid),
             patch(
                 'orchestrator.git_ops.fcntl.flock',
@@ -632,7 +592,7 @@ class TestEphemeralWorktreeFlockDenied:
         assert not entered, (
             'expected the CM body to NEVER run when the flock acquire is denied'
         )
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert not add_calls, (
             f'expected NO git worktree add when the flock acquire is denied; '
             f'got {add_calls}'
@@ -684,7 +644,7 @@ class TestBothProbesRouteThroughEphemeralWorktree:
     """
 
     def test_verify_failure_is_preexisting_on_main_routes_through_cm(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         from orchestrator import verify as verify_module
 
@@ -692,7 +652,7 @@ class TestBothProbesRouteThroughEphemeralWorktree:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
 
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -706,12 +666,10 @@ class TestBothProbesRouteThroughEphemeralWorktree:
             category='task_theta_e1_mainprobe',
         )
 
-        calls: list[list[str]] = []
 
         with (
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=_PASSING_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(
                 git_ops, 'ephemeral_worktree', wraps=git_ops.ephemeral_worktree,
             ) as spied_cm,
@@ -727,12 +685,13 @@ class TestBothProbesRouteThroughEphemeralWorktree:
             'expected verify_failure_is_preexisting_on_main to build its probe '
             'worktree via git_ops.ephemeral_worktree(); got 0 calls'
         )
-        assert not any(
-            'worktree' in c and 'prune' in c for c in calls
-        ), f'probe must NEVER issue a prune argv (DD5/E1); got calls={calls}'
+        assert not gitless_runner.matching('git', 'worktree', 'prune'), (
+            'probe must NEVER issue a prune argv (DD5/E1); '
+            f'got calls={gitless_runner.calls}'
+        )
         assert any(
-            'worktree' in c and 'remove' in c and '--force' in c for c in calls
-        ), f'expected a scoped "git worktree remove --force" argv; got calls={calls}'
+            '--force' in c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')
+        ), f'expected a scoped "git worktree remove --force" argv; got calls={gitless_runner.calls}'
 
 # ---------------------------------------------------------------------------
 # amend-1: both probes' fail-safe `except EphemeralWorktreeError` handlers
@@ -752,7 +711,7 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
     """
 
     def test_verify_failure_is_preexisting_on_main_fails_safe_when_add_exhausts_retries(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, gitless_runner: ScriptedGitRunner,
     ) -> None:
         from orchestrator import verify as verify_module
 
@@ -760,7 +719,7 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
         worktree = tmp_path / 'task-wt'
         worktree.mkdir()
 
-        git_ops = GitOps(config.git, config.project_root)
+        git_ops = GitOps(config.git, config.project_root, runner=gitless_runner)
         git_ops.get_main_sha = AsyncMock(return_value=MAIN_SHA)  # type: ignore[method-assign]
         git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
 
@@ -774,12 +733,11 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             category='task_theta_amend_addfail_mainprobe',
         )
 
-        calls: list[list[str]] = []
 
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr='lock contention')
         with (
             patch.object(verify_module, 'run_scoped_verification',
                          new=AsyncMock(return_value=_PASSING_RESULT)),
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 1], calls)),
             caplog.at_level(logging.WARNING, logger='orchestrator.verify'),
         ):
             result = asyncio.run(
@@ -793,11 +751,12 @@ class TestBothProbesFailSafeOnEphemeralWorktreeError:
             f"expected the fail-safe sentinel (False, '') when "
             f'ephemeral_worktree exhausts add retries; got {result!r}'
         )
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 3, f'expected 3 add attempts; got {len(add_calls)}'
-        assert not any(
-            'worktree' in c and 'remove' in c for c in calls
-        ), f'expected no remove call when add never succeeded; got {calls}'
+        assert not gitless_runner.matching('git', 'worktree', 'remove'), (
+            'expected no remove call when add never succeeded; '
+            f'got {gitless_runner.calls}'
+        )
         assert any(
             'contagion guard disabled' in r.getMessage() for r in caplog.records
         ), (
@@ -866,27 +825,23 @@ class TestSeedWarmLaneLaneLock:
         'lane_lock', [SeedLaneLock.HELD_BY_CALLER, SeedLaneLock.LEFT_TO_SCRIPT],
     )
     def test_non_take_modes_omit_outer_flock(
-        self, tmp_path: Path, lane_lock: SeedLaneLock,
+        self, tmp_path: Path, lane_lock: SeedLaneLock, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(a): any mode but TAKE -> argv[0] is the script path and
         '<lane_dir>.lock' appears nowhere in argv."""
-        git_ops = GitOps(GitConfig(), tmp_path)
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         lane = tmp_path / '_lane-0'
         self._make_plain_base_and_script(git_ops, lane)
-        calls: list[list[str]] = []
 
-        async def _fake_run(cmd, **kwargs):
-            calls.append(list(cmd))
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=_fake_run):
-            rc = asyncio.run(
-                git_ops._seed_warm_lane(lane, '--fresh-checkout', lane_lock=lane_lock)
-            )
+        rc = asyncio.run(
+            git_ops._seed_warm_lane(lane, '--fresh-checkout', lane_lock=lane_lock)
+        )
 
         assert rc == 0, f'expected rc=0 from the fake script; got {rc}'
-        assert len(calls) == 1, f'expected exactly 1 subprocess call; got {calls}'
-        cmd = calls[0]
+        assert len(gitless_runner.calls) == 1, (
+            f'expected exactly 1 subprocess call; got {gitless_runner.calls}'
+        )
+        cmd = gitless_runner.calls[0].argv
         script_path = str(lane / 'scripts' / 'seed-warm-lane.sh')
         lane_lock_file = str(lane) + '.lock'
         assert cmd[0] == script_path, (
@@ -897,27 +852,25 @@ class TestSeedWarmLaneLaneLock:
             f'expected {lane_lock_file!r} to be absent from argv; got {cmd!r}'
         )
 
-    def test_default_take_includes_outer_flock(self, tmp_path: Path) -> None:
+    def test_default_take_includes_outer_flock(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """(b): default (lane_lock=TAKE) -> argv begins with
         'flock -x -w 30 -E 124 <lane_dir>.lock' then the script."""
-        git_ops = GitOps(GitConfig(), tmp_path)
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         lane = tmp_path / '_lane-0'
         self._make_plain_base_and_script(git_ops, lane)
-        calls: list[list[str]] = []
 
-        async def _fake_run(cmd, **kwargs):
-            calls.append(list(cmd))
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=_fake_run):
-            rc = asyncio.run(git_ops._seed_warm_lane(lane, '--fresh-checkout'))
+        rc = asyncio.run(git_ops._seed_warm_lane(lane, '--fresh-checkout'))
 
         assert rc == 0, f'expected rc=0 from the fake script; got {rc}'
-        assert len(calls) == 1, f'expected exactly 1 subprocess call; got {calls}'
-        cmd = calls[0]
+        assert len(gitless_runner.calls) == 1, (
+            f'expected exactly 1 subprocess call; got {gitless_runner.calls}'
+        )
+        cmd = gitless_runner.calls[0].argv
         lane_lock = str(lane) + '.lock'
         script_path = str(lane / 'scripts' / 'seed-warm-lane.sh')
-        assert cmd[:6] == ['flock', '-x', '-w', '30', '-E', '124'], (
+        assert cmd[:6] == ('flock', '-x', '-w', '30', '-E', '124'), (
             f'expected the outer flock -x -w 30 -E 124 prefix; got {cmd!r}'
         )
         assert cmd[6] == lane_lock, (
@@ -928,7 +881,7 @@ class TestSeedWarmLaneLaneLock:
         )
 
     def test_symlink_base_caller_held_lock_keeps_inner_gen_flock(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """(c): a symlink base (target -> .gen.N) with HELD_BY_CALLER still
         includes the INNER 'flock -s <gen>.lock' wrapper — only the OUTER
@@ -943,34 +896,30 @@ class TestSeedWarmLaneLaneLock:
         (base_dir / '.gen.0.lock').touch()
 
         config = GitConfig(warm_lane_base_target_dir=str(target_symlink))
-        git_ops = GitOps(config, tmp_path)
+        git_ops = GitOps(config, tmp_path, runner=gitless_runner)
         lane = tmp_path / '_lane-1'
         scripts_dir = lane / 'scripts'
         scripts_dir.mkdir(parents=True)
         (scripts_dir / 'seed-warm-lane.sh').write_text('#!/usr/bin/env bash\nexit 0\n')
 
-        calls: list[list[str]] = []
 
-        async def _fake_run(cmd, **kwargs):
-            calls.append(list(cmd))
-            return (0, '', '')
-
-        with patch('orchestrator.git_ops._run', side_effect=_fake_run):
-            rc = asyncio.run(
-                git_ops._seed_warm_lane(
-                    lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
-                )
+        rc = asyncio.run(
+            git_ops._seed_warm_lane(
+                lane, '--fresh-checkout', lane_lock=SeedLaneLock.HELD_BY_CALLER,
             )
+        )
 
         assert rc == 0, f'expected rc=0 from the fake script; got {rc}'
-        assert len(calls) == 1, f'expected exactly 1 subprocess call; got {calls}'
-        cmd = calls[0]
+        assert len(gitless_runner.calls) == 1, (
+            f'expected exactly 1 subprocess call; got {gitless_runner.calls}'
+        )
+        cmd = gitless_runner.calls[0].argv
         lane_lock = str(lane) + '.lock'
         gen_lock = str(gen_dir) + '.lock'
         assert lane_lock not in cmd, (
             f'expected the OUTER lane lock to be absent from argv; got {cmd!r}'
         )
-        assert cmd[:3] == ['flock', '-s', gen_lock], (
+        assert cmd[:3] == ('flock', '-s', gen_lock), (
             f'expected the INNER flock -s <gen_dir>.lock prefix to remain; got {cmd!r}'
         )
 
@@ -996,10 +945,9 @@ class TestEphemeralWorktreeWarmSeed:
     """
 
     def test_warm_seed_true_and_base_ok_seeds_fresh_checkout_under_the_cm_held_lock(
-        self, tmp_path: Path,
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered_paths: list[Path] = []
 
         async def _body() -> None:
@@ -1010,7 +958,6 @@ class TestEphemeralWorktreeWarmSeed:
                 assert p.exists(), 'expected the minted path to exist inside the CM body'
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=0)) as mock_seed,
             patch.object(git_ops, '_warm_lane_base_resolvable', return_value=WarmBaseHealth.OK),
         ):
@@ -1023,10 +970,9 @@ class TestEphemeralWorktreeWarmSeed:
 
     @pytest.mark.parametrize('seed_rc', [75, 127])
     def test_warm_seed_fails_soft_on_nonzero_seed_rc(
-        self, tmp_path: Path, seed_rc: int,
+        self, tmp_path: Path, seed_rc: int, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1037,19 +983,18 @@ class TestEphemeralWorktreeWarmSeed:
                 entered = True
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=seed_rc)),
             patch.object(git_ops, '_warm_lane_base_resolvable', return_value=WarmBaseHealth.OK),
         ):
             asyncio.run(_body())  # must not raise
 
         assert entered, 'expected the CM body to still run (fail-soft) on a seed fault'
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(remove_calls) == 1, f'expected cleanup remove to still run; got {remove_calls}'
 
     @pytest.mark.parametrize('raiser', ['_warm_lane_base_resolvable', '_seed_warm_lane'])
     def test_warm_seed_gate_exception_is_structural_fail_soft(
-        self, tmp_path: Path, raiser: str,
+        self, tmp_path: Path, raiser: str, gitless_runner: ScriptedGitRunner,
     ) -> None:
         """task 2567 amendment: an unexpected exception escaping the
         warm-seed gate (not just a non-zero seed rc) must not propagate
@@ -1059,8 +1004,7 @@ class TestEphemeralWorktreeWarmSeed:
         on ``_warm_lane_base_resolvable``/``_seed_warm_lane`` each
         catching everything internally today.
         """
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1071,32 +1015,30 @@ class TestEphemeralWorktreeWarmSeed:
                 entered = True
 
         patches = [
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(git_ops, '_warm_lane_base_resolvable', return_value=WarmBaseHealth.OK),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=0)),
         ]
         if raiser == '_warm_lane_base_resolvable':
-            patches[1] = patch.object(
+            patches[0] = patch.object(
                 git_ops, '_warm_lane_base_resolvable', side_effect=RuntimeError('boom'),
             )
         else:
-            patches[2] = patch.object(
+            patches[1] = patch.object(
                 git_ops, '_seed_warm_lane', new=AsyncMock(side_effect=RuntimeError('boom')),
             )
 
-        with patches[0], patches[1], patches[2]:
+        with patches[0], patches[1]:
             asyncio.run(_body())  # must not raise
 
         assert entered, 'expected the CM body to still run (fail-soft) on a gate exception'
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert len(remove_calls) == 1, f'expected cleanup remove to still run; got {remove_calls}'
 
     @pytest.mark.parametrize('health', [WarmBaseHealth.ABSENT, WarmBaseHealth.INDETERMINATE])
     def test_warm_seed_skipped_when_base_not_ok(
-        self, tmp_path: Path, health: WarmBaseHealth,
+        self, tmp_path: Path, health: WarmBaseHealth, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1107,7 +1049,6 @@ class TestEphemeralWorktreeWarmSeed:
                 entered = True
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=0)) as mock_seed,
             patch.object(git_ops, '_warm_lane_base_resolvable', return_value=health),
         ):
@@ -1118,10 +1059,9 @@ class TestEphemeralWorktreeWarmSeed:
 
     @pytest.mark.parametrize('kind', list(WorktreeKind))
     def test_default_warm_seed_false_never_seeds(
-        self, tmp_path: Path, kind: WorktreeKind,
+        self, tmp_path: Path, kind: WorktreeKind, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1130,7 +1070,6 @@ class TestEphemeralWorktreeWarmSeed:
                 entered = True
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], calls)),
             patch.object(git_ops, '_seed_warm_lane', new=AsyncMock(return_value=0)) as mock_seed,
             patch.object(git_ops, '_warm_lane_base_resolvable', return_value=WarmBaseHealth.OK),
         ):
@@ -1158,10 +1097,12 @@ class TestEphemeralWorktreeSharedRetryDriver:
     still runs its own inline loop.
     """
 
-    def test_routes_through_the_shared_driver(self, tmp_path: Path) -> None:
+    def test_routes_through_the_shared_driver(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """Pins "no second retry loop" — this fails the moment someone
         reintroduces an inline one."""
-        git_ops = GitOps(GitConfig(), tmp_path)
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1170,7 +1111,6 @@ class TestEphemeralWorktreeSharedRetryDriver:
                 entered = True
 
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([0], [])),
             patch.object(
                 GitOps, '_worktree_add_with_retry',
                 new_callable=AsyncMock, return_value=(0, '', '', 1),
@@ -1190,13 +1130,14 @@ class TestEphemeralWorktreeSharedRetryDriver:
         )
         assert ref_arg == MAIN_SHA
 
-    def test_enospc_fails_fast_without_retry_or_remove(self, tmp_path: Path) -> None:
+    def test_enospc_fails_fast_without_retry_or_remove(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """NEW behaviour from task 5140: the old inline loop retried a full
         disk three times. A disk does not free itself in 1.5s of backoff."""
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1204,19 +1145,16 @@ class TestEphemeralWorktreeSharedRetryDriver:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 entered = True  # must never run
 
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr='No space left on device',
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run(
-                    [(1, '', 'No space left on device')], calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
             pytest.raises(EphemeralWorktreeError),
         ):
             asyncio.run(_body())
 
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 1, (
             f'expected exactly ONE add attempt on a full disk; got {len(add_calls)}'
         )
@@ -1224,30 +1162,28 @@ class TestEphemeralWorktreeSharedRetryDriver:
             f'expected NO backoff on ENOSPC; got {mock_sleep.await_args_list}'
         )
         assert not entered, 'expected the CM body to NEVER run when the add fails'
-        remove_calls = [c for c in calls if 'worktree' in c and 'remove' in c]
+        remove_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'remove')]
         assert not remove_calls, (
             f'expected NO git worktree remove when add never succeeded; got {remove_calls}'
         )
 
-    def test_error_text_carries_rc_and_both_streams(self, tmp_path: Path) -> None:
+    def test_error_text_carries_rc_and_both_streams(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """Today's message carries rc and stderr only — stdout is discarded,
         the same diagnostic loss task 5140 closes on the merge path."""
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 pass  # must never run
 
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stdout='OUT-MARKER', stderr='ERR-MARKER',
+        )
         with (
-            patch(
-                'orchestrator.git_ops._run',
-                side_effect=make_fake_run(
-                    [(1, 'OUT-MARKER', 'ERR-MARKER')], calls,
-                ),
-            ),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(EphemeralWorktreeError) as exc_info,
         ):
@@ -1258,13 +1194,14 @@ class TestEphemeralWorktreeSharedRetryDriver:
         assert 'ERR-MARKER' in msg, f'expected stderr in the message; got {msg!r}'
         assert 'OUT-MARKER' in msg, f'expected stdout in the message; got {msg!r}'
 
-    def test_non_enospc_retry_contract_is_unchanged(self, tmp_path: Path) -> None:
+    def test_non_enospc_retry_contract_is_unchanged(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The driver swap must be provably BEHAVIOUR-PRESERVING on the
         non-ENOSPC path: same 3 attempts, same [0.5, 1.0] backoff, same
         single target path. (``TestEphemeralWorktreeRetry`` above pins the
         same contract and must also stay green, untouched.)"""
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         entered = False
 
         async def _body() -> None:
@@ -1272,13 +1209,13 @@ class TestEphemeralWorktreeSharedRetryDriver:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 entered = True
 
-        with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 0], calls)),
-            patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep,
-        ):
+        gitless_runner.fail(
+            'git', 'worktree', 'add', returncode=1, stderr='lock contention', times=2,
+        )
+        with patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock) as mock_sleep:
             asyncio.run(_body())
 
-        add_calls = [c for c in calls if 'worktree' in c and 'add' in c]
+        add_calls = [c.argv for c in gitless_runner.matching('git', 'worktree', 'add')]
         assert len(add_calls) == 3, f'expected exactly 3 add attempts; got {len(add_calls)}'
         detach_targets = {c[c.index('--detach') + 1] for c in add_calls}
         assert len(detach_targets) == 1, (
@@ -1289,29 +1226,30 @@ class TestEphemeralWorktreeSharedRetryDriver:
             f'expected backoff sleeps of 0.5s then 1.0s; got {mock_sleep.await_args_list}'
         )
 
-    def test_no_remove_when_add_never_succeeded(self, tmp_path: Path) -> None:
+    def test_no_remove_when_add_never_succeeded(
+        self, tmp_path: Path, gitless_runner: ScriptedGitRunner,
+    ) -> None:
         """The no-remove-when-never-added guarantee survives the extraction
         (design decision 4: the driver issues NO git subprocess between
         attempts — no scoped ``remove --force`` and, under DD5, never a
         ``prune``)."""
         from orchestrator.git_ops import EphemeralWorktreeError
 
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 pass  # must never run
 
+        gitless_runner.fail('git', 'worktree', 'add', returncode=1, stderr='lock contention')
         with (
-            patch('orchestrator.git_ops._run', side_effect=_make_fake_run([1, 1, 1], calls)),
             patch('orchestrator.git_ops.asyncio.sleep', new_callable=AsyncMock),
             pytest.raises(EphemeralWorktreeError),
         ):
             asyncio.run(_body())
 
-        assert not [c for c in calls if 'worktree' in c and 'remove' in c]
-        assert not [c for c in calls if 'worktree' in c and 'prune' in c], (
+        assert not gitless_runner.matching('git', 'worktree', 'remove')
+        assert not gitless_runner.matching('git', 'worktree', 'prune'), (
             'git worktree prune is categorically forbidden (DD5)'
         )
 
@@ -1446,24 +1384,6 @@ class TestEphemeralWorktreeCancellationSafeCleanup:
         _assert_no_residue(repo, minted[0])
 
 
-def _fake_run_with_remove(
-    calls: list[list[str]], remove_outcome: Callable[[], tuple[int, str, str]],
-):
-    """Fake ``_run``: a ``worktree add`` succeeds and mkdirs its target; a
-    ``worktree remove`` answers *remove_outcome* (which may raise)."""
-
-    async def _fake_run(cmd, **kwargs) -> tuple[int, str, str]:
-        calls.append(list(cmd))
-        if 'worktree' in cmd and 'add' in cmd:
-            Path(cmd[-2]).mkdir(parents=True, exist_ok=True)
-            return (0, '', '')
-        if 'worktree' in cmd and 'remove' in cmd:
-            return remove_outcome()
-        return (0, '', '')
-
-    return _fake_run
-
-
 def _git_ops_warnings_naming(caplog: pytest.LogCaptureFixture, path: Path) -> list[logging.LogRecord]:
     return [
         r for r in caplog.records
@@ -1479,21 +1399,17 @@ class TestEphemeralWorktreeRemoveFailureIsReported:
     in test_tree_removal.py."""
 
     def test_nonzero_worktree_remove_is_a_warning(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         minted: list[Path] = []
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
                 minted.append(p)
 
-        fake = _fake_run_with_remove(calls, lambda: (128, '', 'fatal: simulated remove failure'))
-        with (
-            patch('orchestrator.git_ops._run', side_effect=fake),
-            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-        ):
+        gitless_runner.fail('git', 'worktree', 'remove', stderr='fatal: simulated remove failure')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             asyncio.run(_body())
 
         (p,) = minted
@@ -1505,23 +1421,17 @@ class TestEphemeralWorktreeRemoveFailureIsReported:
         assert not p.exists(), 'expected remove_tree to still delete the tree'
 
     def test_worktree_remove_that_raises_is_a_warning_and_does_not_escape(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         minted: list[Path] = []
-
-        def _raise() -> tuple[int, str, str]:
-            raise OSError('simulated spawn failure')
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA) as p:
                 minted.append(p)
 
-        with (
-            patch('orchestrator.git_ops._run', side_effect=_fake_run_with_remove(calls, _raise)),
-            caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
-        ):
+        gitless_runner.answer('git', 'worktree', 'remove', reply=OSError('simulated spawn failure'))
+        with caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'):
             asyncio.run(_body())  # must not raise
 
         (p,) = minted
@@ -1588,29 +1498,26 @@ class TestEphemeralWorktreeResidueKeepsLock:
                 ro.chmod(0o700)
 
     def test_failed_add_with_unremovable_residue_keeps_lock_and_warns(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, gitless_runner: ScriptedGitRunner,
     ) -> None:
-        git_ops = GitOps(GitConfig(), tmp_path)
-        calls: list[list[str]] = []
+        git_ops = GitOps(GitConfig(), tmp_path, runner=gitless_runner)
         targets: list[Path] = []
         pinned: list[Path] = []
-
-        async def _fake_run(cmd, **kwargs) -> tuple[int, str, str]:
-            calls.append(list(cmd))
-            if 'worktree' in cmd and 'add' in cmd:
-                target = Path(cmd[-2])
-                targets.append(target)
-                pinned.append(_make_undeletable(target))
-                return (1, '', 'No space left on device')
-            return (0, '', '')
 
         async def _body() -> None:
             async with git_ops.ephemeral_worktree(WorktreeKind.MAIN_PROBE, MAIN_SHA):
                 pass  # must never run
 
+        async def fail_leaving_an_undeletable_target(call: GitCall) -> GitResult:
+            target = Path(call.argv[-2])
+            targets.append(target)
+            pinned.append(_make_undeletable(target))
+            return GitResult(1, '', 'No space left on device')
+
+        gitless_runner.answer('git', 'worktree', 'add', reply=fail_leaving_an_undeletable_target)
+
         try:
             with (
-                patch('orchestrator.git_ops._run', side_effect=_fake_run),
                 caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
                 pytest.raises(EphemeralWorktreeError),
             ):
@@ -1625,7 +1532,7 @@ class TestEphemeralWorktreeResidueKeepsLock:
                 r for r in _git_ops_warnings_naming(caplog, target)
                 if str(lock_path) in r.getMessage()
             ], 'expected a WARNING naming the residue and its retained lock'
-            assert not [c for c in calls if 'worktree' in c and 'remove' in c]
+            assert not gitless_runner.matching('git', 'worktree', 'remove')
         finally:
             for ro in pinned:
                 ro.chmod(0o700)

@@ -16,8 +16,9 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _git_fault_shim import fail_git
 from _git_fixtures import seed_repo
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.config import GitConfig
@@ -213,20 +214,28 @@ def _red_stands_logged(caplog: pytest.LogCaptureFixture) -> bool:
 class TestAGitErrorClaimsNoStaleness:
     """A git read that cannot answer never makes a candidate stale.
 
-    Each shim is installed after the scene is built, because the fixture's
-    merge and commits run the same subcommands. Two shims chain: the second's
-    real git resolves to the first through the already-prefixed PATH.
+    The reads are ``merge_lane/git_read.py``'s, which runs git on its own
+    runner, not on the scene's GitOps. So ``lane_reads`` puts the scripted
+    runner there, and a fault never touches the scene's own commits.
     """
+
+    @pytest.fixture
+    def lane_reads(
+        self, git_runner: ScriptedGitRunner, monkeypatch: pytest.MonkeyPatch,
+    ) -> ScriptedGitRunner:
+        monkeypatch.setattr(
+            'orchestrator.merge_lane.git_read.run_in_worktree_triple', git_runner.triple,
+        )
+        return git_runner
 
     @pytest.mark.defect('review:3962:6b304ac160e5')
     @pytest.mark.asyncio
     async def test_a_reset_branch_with_unreadable_ancestry_and_commit_list_is_not_stale(
-        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        self, scene: _Scene, lane_reads: ScriptedGitRunner, caplog: pytest.LogCaptureFixture,
     ):
         _git(scene.worktree, 'reset', '--hard', 'main')
-        fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
-        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
+        lane_reads.fail('git', 'merge-base')
+        lane_reads.fail('git', 'rev-list')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None
@@ -235,12 +244,11 @@ class TestAGitErrorClaimsNoStaleness:
     @pytest.mark.defect('review:3962:6b304ac160e5')
     @pytest.mark.asyncio
     async def test_a_patch_equal_rewrite_with_an_unreadable_commit_list_is_not_stale(
-        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        self, scene: _Scene, lane_reads: ScriptedGitRunner, caplog: pytest.LogCaptureFixture,
     ):
         _git(scene.worktree, 'reset', '--hard', 'main')
         await scene.commit('feature.txt', 'feature\n', 'Add feature, rewritten')
-        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
+        lane_reads.fail('git', 'rev-list')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None
@@ -249,11 +257,10 @@ class TestAGitErrorClaimsNoStaleness:
     @pytest.mark.defect('review:3962:6b304ac160e5')
     @pytest.mark.asyncio
     async def test_a_new_commit_with_unreadable_ancestry_claims_nothing(
-        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        self, scene: _Scene, lane_reads: ScriptedGitRunner, caplog: pytest.LogCaptureFixture,
     ):
         await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
-        fail_git(monkeypatch, tmp_path / 'no-merge-base', 'merge-base*')
+        lane_reads.fail('git', 'merge-base')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None
@@ -261,11 +268,10 @@ class TestAGitErrorClaimsNoStaleness:
 
     @pytest.mark.asyncio
     async def test_a_new_commit_with_an_unreadable_commit_list_claims_nothing(
-        self, scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
+        self, scene: _Scene, lane_reads: ScriptedGitRunner, caplog: pytest.LogCaptureFixture,
     ):
         await scene.commit('fix.txt', 'fix\n', 'Fix the bug')
-        fail_git(monkeypatch, tmp_path / 'no-rev-list', 'rev-list*')
+        lane_reads.fail('git', 'rev-list')
         caplog.set_level(logging.WARNING, logger=_LOGGER)
 
         assert await scene.overtaken() is None

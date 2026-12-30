@@ -5336,14 +5336,14 @@ class SpeculativeMergeWorker:
         # Bounds a single periodic-reap sweep (task 3018 amendment —
         # reviewer_comprehensive robustness finding). reap_orphaned_merge_worktrees
         # runs os.scandir plus one `git worktree remove --force` subprocess per
-        # aged orphan via GitOps._run, which has NO internal timeout. A wedged
+        # aged orphan via GitOps._git, which has NO internal timeout. A wedged
         # git (repo lock contention, NFS, many orphans in one sweep) would
         # otherwise block this loop indefinitely — starving step 1's
         # owned-worktree touch well past the liveness-margin's touch-miss
-        # floor (_HEARTBEAT_POLL_S x TOUCH_MISS_TOLERANCE = 600s). _run's own
-        # docstring documents asyncio.wait_for(..., timeout=...) wrapping as
-        # cancellation-safe (best-effort kills + reaps the child before
-        # re-raising) — the same pattern delivered_checks.py's
+        # floor (_HEARTBEAT_POLL_S x TOUCH_MISS_TOLERANCE = 600s).
+        # git_run.py::run_in_worktree documents asyncio.wait_for(..., timeout=...)
+        # wrapping as cancellation-safe (best-effort kills + reaps the child
+        # before re-raising) — the same pattern delivered_checks.py's
         # _run_script_check already relies on. Override in tests for
         # deterministic bounded-hang checks (mirrors the precedents above).
         self._reap_sweep_timeout_s: float = 120.0

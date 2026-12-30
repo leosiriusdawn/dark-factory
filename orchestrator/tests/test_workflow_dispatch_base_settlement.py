@@ -25,7 +25,8 @@ from _dispatch_base_scene import (
     is_ancestor,
     make_repo,
 )
-from _git_fault_shim import fail_git
+from _git_runner_fakes import ScriptedGitRunner
+from _git_runner_fakes import git_runner as git_runner
 from _recording_event_store import _RecordingEventStore
 from _workflow_helpers import AgentStub, _build_workflow, _make_git_ops, agent_side_artifacts
 
@@ -139,8 +140,8 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def git_ops(repo: Path) -> GitOps:
-    return _make_git_ops(repo)
+def git_ops(repo: Path, git_runner: ScriptedGitRunner) -> GitOps:
+    return _make_git_ops(repo, runner=git_runner)
 
 
 async def _run(
@@ -319,14 +320,17 @@ class TestStackedBranchIsNotSettled:
         record = await git_ops.stack_base_read('task/42')
         assert (record.state, record.base) == (StackRecordState.RECORDED, scene.p_tip)
 
-    async def test_an_unreadable_ledger_skips_the_settle(self, repo, git_ops, monkeypatch, tmp_path):
+    async def test_an_unreadable_ledger_skips_the_settle(
+        self, repo, git_ops, git_runner: ScriptedGitRunner, monkeypatch,
+    ):
         scene = await _stacked_scene(git_ops)
         stub = _StopsAtArchitect(MergerAct.RESOLVES, main_sha=scene.main_sha)
-        fail_git(monkeypatch, tmp_path / 'shim' / 'bin', 'for-each-ref *refs/dark-factory/stack-base/*')
+        unreadable = ('for-each-ref', '*', 'refs/dark-factory/stack-base/*')
+        git_runner.fail('git', *unreadable)
 
         _, store = await _run(repo, git_ops, stub, monkeypatch)
 
-        assert (tmp_path / 'shim' / 'bin' / 'matched').exists()
+        assert git_runner.matching('git', *unreadable)
         assert stub.calls[0] == 'architect'
         assert 'merger' not in stub.calls
         assert stub.architect_saw_main is False
