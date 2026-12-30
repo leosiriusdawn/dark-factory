@@ -49,8 +49,15 @@ def unit_report(
     )
 
 
+def divergence(
+    kind: docs.DivergenceKind, subject: str, unit_class: docs.TestUnitClass = RUST,
+) -> docs.Divergence:
+    """A divergence of *kind* that carries no evidence."""
+    return docs.Divergence(kind, subject, unit_class, None, None)
+
+
 def shared_path(test_unit: str, unit_class: docs.TestUnitClass = RUST) -> docs.Divergence:
-    return docs.Divergence(docs.DivergenceKind.SHARED_PATH, test_unit, unit_class, None, None)
+    return divergence(docs.DivergenceKind.SHARED_PATH, test_unit, unit_class)
 
 
 def report(
