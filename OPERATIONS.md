@@ -8987,7 +8987,7 @@ declared registry and its `LoadState`-aware detector).
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
 | 03:45 | Quality-metrics snapshot of main, one instance per Python project (no LLM, never commits) | `quality-snapshot@.timer` |
-| 04:30 | Legibility trickle health probe | `legibility-trickle-health@.timer` |
+| 04:30 | Legibility trickle health probe (starts once that project's 03:00 run has ended) | `legibility-trickle-health@.timer` |
 | 05:00 | Canonical/topic coverage census + retro-stamp rehearsal | `memory-metadata-coverage-census.timer` |
 | 05:30 | Cross-project return brief (Fable prepare + render) | `return-brief.timer` |
 | 06:00 | INV-12 owner sweep | `exception-owner-sweep.timer` |
@@ -10191,6 +10191,20 @@ dark_factory's one-off backfill since 2026-10-08 is task 9986.
 escalation if the pipeline has stopped producing, or if a census the trigger
 fired never advanced census-state.
 
+**When it runs.** The timer fires at 04:30, but the unit is `After=` its own
+project's `legibility-trickle@`, so the probe starts, and its verdict arrives,
+once that night's run has ended, possibly hours later. The slot alone does not
+give that order: since task 8260 each pass waits for its merge-queue landing,
+and the night of 2026-12-17 took 5h24m. systemd reports an empty
+`ExecMainExitTimestamp` while a run is in flight as well as before the first
+one, so `check_trickle_liveness.sh` run by hand during a night still answers
+"has never run". `TimeoutStartSec=82800` on the trickle bounds the wait;
+without it a wedged night would hold the probe back forever, silently.
+One case stays unordered: `After=` waits only for a run already queued, and
+after a boot each timer's catch-up takes its own random delay of up to 300 s,
+so the probe can start first and judge the previous record. The 72 h freshness
+window absorbs that unless the last record is already older than that.
+
 **Why it exists** — this section is the single home for that argument; the
 code, unit and test sites cite it rather than restating it. Before task 4514
 nothing ran either probe. Every repo-wide reference to them was prose, a
@@ -10248,6 +10262,12 @@ checkout without `check_trickle_health.py` goes `Result=failed` nightly):
 ```bash
 scripts/legibility/install-trickle-health-timer.sh <project_id>
 ```
+
+The installed units are copies, so an edit to a unit template reaches the host
+only when its installer is re-run: this one for `legibility-trickle-health@`,
+`install-trickle-timer.sh` for `legibility-trickle@`. Every project's instance
+shares the one installed template, so a re-run for any project updates them
+all.
 
 An agent session cannot run the installer: `~/.config/systemd/user/` is
 outside the sandbox write-set

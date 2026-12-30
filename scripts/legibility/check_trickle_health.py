@@ -52,8 +52,8 @@ CENSUS_PROGRESS_SCRIPT = (
 DEFAULT_MAX_AGE_HOURS = 72
 """Freshness window handed to the progress probe, matching PRD task kappa's.
 
-Deliberately loose enough that a ``Persistent=true`` catch-up firing
-BEFORE the nightly's own catch-up cannot false-alarm."""
+It also absorbs a boot catch-up that starts before the nightly's own:
+OPERATIONS.md §"Legibility trickle health probe (04:30)"."""
 
 EXIT_HEALTHY = 0
 """Every probe ran and passed."""
