@@ -9,6 +9,10 @@ write deletes what has expired, as eviction deletes what it evicts. A unit keeps
 RECORDINGS_PER_UNIT most recent recordings: admitting one deletes the rest in the same transaction.
 A recording can be marked of no use to begin, and the mark is deleted with it. snapshot hands a
 session every live recording as one df.verify-recordings/1 document.
+
+A divergence evicts and pins its subject in one transaction, so nothing is ever evicted and left to
+replay from its next recording before anyone looked at it (A8.6). What a pin is, what a divergence does to
+one and when one lifts are pins.py's.
 """
 
 from __future__ import annotations
@@ -18,13 +22,14 @@ import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, Final, NamedTuple, TypeVar
 
 from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
@@ -34,6 +39,7 @@ from orchestrator.verify_cache.units.documents import (
     CitedBuild,
     CitedRun,
     ClassState,
+    Divergence,
     DivergenceKind,
     RecordedBuild,
     RecordedRun,
@@ -47,7 +53,15 @@ from orchestrator.verify_cache.units.parts import (
     RecordedOutput,
     TestUnitCommand,
 )
-from orchestrator.verify_cache.units.pins import Pin, PinSubject, TaskRef
+from orchestrator.verify_cache.units.pins import (
+    Pin,
+    PinHistory,
+    PinSubject,
+    TaskRef,
+    lifts,
+    pinned_by,
+    subject_kind_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +124,10 @@ CREATE TABLE IF NOT EXISTS test_unit_pins (
     task_project TEXT,
     task_id INTEGER,
     pinned_at TEXT NOT NULL,
+    diverged_at TEXT,
+    held_since TEXT,
+    held_at TEXT,
+    recorded_at TEXT,
     PRIMARY KEY (subject_kind, subject)
 );
 CREATE TABLE IF NOT EXISTS test_unit_classes (
@@ -370,20 +388,39 @@ class TestUnitStore:
         wanted, cutoff = tuple(dict.fromkeys(programs)), self._clock() - RECORDING_MAX_AGE
         return await self._call(lambda conn: _build_recordings(conn, wanted, cutoff))
 
-    async def evict_test_units(self, test_units: Iterable[str], reason: DivergenceKind) -> int:
-        """Delete every recording of *test_units*, for the divergence *reason*; the count deleted."""
-        wanted = tuple(dict.fromkeys(test_units))
-        evicted = await self._call(lambda conn: _delete_where_in(conn, 'test_unit_recordings', 'test_unit', wanted))
-        logger.warning('verify_cache.units.evict test_units=%d recordings=%d reason=%s', len(wanted), evicted,
-                       reason.value)
-        return evicted
+    async def record_divergences(self, divergences: Iterable[Divergence]) -> None:
+        """Evict and pin the subject of each of *divergences* in one transaction: every recording of the
+        unit, or for a wrong build every build recording of the program under every selection. No
+        divergences opens no store."""
+        diverged = tuple(divergences)
+        if not diverged:
+            return
+        now = self._clock()
+        evicted = await self._call(lambda conn: _record_divergences(conn, diverged, now))
+        kinds = Counter(divergence.kind.value for divergence in diverged)
+        logger.warning('verify_cache.units.divergences %s evicted recordings=%d builds=%d',
+                       ' '.join(f'{kind}={count}' for kind, count in sorted(kinds.items())),
+                       evicted.recordings, evicted.builds)
 
-    async def evict_programs(self, programs: Iterable[str], reason: DivergenceKind) -> int:
-        """Delete every build recording of *programs*, for the divergence *reason*; the count deleted."""
-        wanted = tuple(dict.fromkeys(programs))
-        evicted = await self._call(lambda conn: _delete_where_in(conn, 'test_unit_builds', 'program', wanted))
-        logger.warning('verify_cache.units.evict programs=%d builds=%d reason=%s', len(wanted), evicted, reason.value)
-        return evicted
+    async def note_held(self, subject_kind: PinSubject, subjects: Iterable[str]) -> None:
+        """Note, on the pin of each of *subjects* that has one, that a run checked its recording now and
+        it held. No subjects opens no store."""
+        held = frozenset(subjects)
+        if not held:
+            return
+        now = self._clock()
+        await self._call(lambda conn: _note_on_pins(conn, subject_kind, held, lambda history: replace(
+            history, held_since=history.held_since or now, held_at=now)))
+
+    async def lift_pins(self, closed_at: Mapping[TaskRef, datetime]) -> tuple[Pin, ...]:
+        """Remove and return every pin that lifts now, *closed_at* giving the instant each closed task
+        closed; a pin with no task, or whose task it does not name, stays. Leaf E2 calls it with the
+        closing times the task stores give."""
+        now = self._clock()
+        lifted = await self._call(lambda conn: _lift_pins(conn, closed_at, now))
+        if lifted:
+            logger.info('verify_cache.units.lift %s', ' '.join(pin.subject for pin in lifted))
+        return lifted
 
     async def prune(self) -> PrunedTestUnits:
         """Delete every recording and build recording that has expired."""
@@ -398,9 +435,7 @@ class TestUnitStore:
 
     async def remove_pin(self, subject_kind: PinSubject, subject: str) -> bool:
         """Remove the pin of *subject*; whether there was one."""
-        return await self._call(lambda conn: conn.execute(
-            'DELETE FROM test_unit_pins WHERE subject_kind = ? AND subject = ?', (subject_kind.value, subject),
-        ).rowcount > 0)
+        return await self._call(lambda conn: _remove_pin(conn, subject_kind, subject))
 
     async def pins(self) -> tuple[Pin, ...]:
         return await self._call(_pins)
@@ -575,6 +610,7 @@ def _record_runs(
             (test_unit, test_unit, RECORDINGS_PER_UNIT),
         )
     _drop_unreferenced(conn)
+    _note_recorded(conn, PinSubject.TEST_UNIT, {run.test_unit for run in runs}, now)
     return tuple(recorded)
 
 
@@ -677,6 +713,7 @@ def _record_builds(
             ),
         )
         recorded.append(BuildRecording(_inserted_id(cursor), build, host, evidence_event_id, run_id, now))
+    _note_recorded(conn, PinSubject.PROGRAM, {build.program for build in builds}, now)
     return tuple(recorded)
 
 
@@ -749,13 +786,31 @@ def _build_recording(row: tuple[Any, ...], contents: _ContentsReader) -> BuildRe
 # --- deletion ------------------------------------------------------------------------------------
 
 
-def _delete_where_in(conn: sqlite3.Connection, table: str, column: str, values: tuple[str, ...]) -> int:
-    deleted = sum(
-        conn.execute(f'DELETE FROM {table} WHERE {column} IN ({_placeholders(chunk)})', tuple(chunk)).rowcount
-        for chunk in _chunks(values)
+class _RecordedIn(NamedTuple):
+    """Where the recordings of one kind of pinned subject are: the table, the column naming the
+    subject, and the column of the instant they were made at."""
+
+    table: str
+    subject: str
+    made_at: str
+
+
+_RECORDED_IN: Final[Mapping[PinSubject, _RecordedIn]] = MappingProxyType({
+    PinSubject.TEST_UNIT: _RecordedIn('test_unit_recordings', 'test_unit', 'ran_at'),
+    PinSubject.PROGRAM: _RecordedIn('test_unit_builds', 'program', 'built_at'),
+})
+
+
+def _evict(conn: sqlite3.Connection, subject_kind: PinSubject, divergences: tuple[Divergence, ...]) -> int:
+    """Deletes every recording of the subjects of *divergences* that are of *subject_kind*; the count."""
+    subjects = tuple(dict.fromkeys(
+        divergence.subject for divergence in divergences if subject_kind_of(divergence.kind) is subject_kind
+    ))
+    where = _RECORDED_IN[subject_kind]
+    return sum(
+        conn.execute(f'DELETE FROM {where.table} WHERE {where.subject} IN ({_placeholders(chunk)})', tuple(chunk)).rowcount
+        for chunk in _chunks(subjects)
     )
-    _drop_unreferenced(conn)
-    return deleted
 
 
 def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
@@ -772,29 +827,82 @@ def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
 # --- pins and the loop's records -----------------------------------------------------------------
 
 
+def _record_divergences(conn: sqlite3.Connection, divergences: tuple[Divergence, ...], now: datetime) -> PrunedTestUnits:
+    evicted = PrunedTestUnits(_evict(conn, PinSubject.TEST_UNIT, divergences), _evict(conn, PinSubject.PROGRAM, divergences))
+    _drop_unreferenced(conn)
+    pins = {(pin.subject_kind, pin.subject): pin for pin in _pins(conn)}
+    for divergence in divergences:
+        subject = subject_kind_of(divergence.kind), divergence.subject
+        pins[subject] = pinned_by(divergence, pins.get(subject), now)
+        _write_pin(conn, pins[subject])
+    return evicted
+
+
+def _note_recorded(conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str], now: datetime) -> None:
+    """Notes, on the pin of each of *subjects* that has one, that a recording of it was admitted."""
+    _note_on_pins(conn, subject_kind, subjects, lambda history: replace(history, recorded_at=now))
+
+
+def _note_on_pins(
+    conn: sqlite3.Connection, subject_kind: PinSubject, subjects: Collection[str],
+    change: Callable[[PinHistory], PinHistory],
+) -> None:
+    for pin in _pins(conn):
+        if pin.subject_kind is subject_kind and pin.subject in subjects:
+            _write_pin(conn, replace(pin, history=change(pin.history)))
+
+
+def _lift_pins(conn: sqlite3.Connection, closed_at: Mapping[TaskRef, datetime], now: datetime) -> tuple[Pin, ...]:
+    cutoff = now - RECORDING_MAX_AGE
+    lifted = tuple(
+        pin for pin in _pins(conn)
+        if pin.task is not None
+        and lifts(pin, closed_at.get(pin.task), has_recording=_has_recording(conn, pin, cutoff), now=now)
+    )
+    for pin in lifted:
+        _remove_pin(conn, pin.subject_kind, pin.subject)
+    return lifted
+
+
+def _has_recording(conn: sqlite3.Connection, pin: Pin, cutoff: datetime) -> bool:
+    """Whether *pin*'s subject has a live recording: a unit's, or for a program a build recording."""
+    where = _RECORDED_IN[pin.subject_kind]
+    return conn.execute(
+        f'SELECT 1 FROM {where.table} WHERE {where.subject} = ? AND julianday({where.made_at}) >= julianday(?) LIMIT 1',
+        (pin.subject, cutoff.isoformat()),
+    ).fetchone() is not None
+
+
+def _remove_pin(conn: sqlite3.Connection, subject_kind: PinSubject, subject: str) -> bool:
+    return conn.execute(
+        'DELETE FROM test_unit_pins WHERE subject_kind = ? AND subject = ?', (subject_kind.value, subject),
+    ).rowcount > 0
+
+
 def _write_pin(conn: sqlite3.Connection, pin: Pin) -> None:
     conn.execute(
         'INSERT OR REPLACE INTO test_unit_pins '
-        '(subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+        '(subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at, diverged_at, held_since, '
+        'held_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (
             pin.subject_kind.value, pin.subject, pin.unit_class.value, pin.divergence.value,
             None if pin.task is None else pin.task.project, None if pin.task is None else pin.task.task_id,
-            pin.pinned_at.isoformat(),
+            pin.pinned_at.isoformat(), iso_or_none(pin.history.diverged_at), iso_or_none(pin.history.held_since),
+            iso_or_none(pin.history.held_at), iso_or_none(pin.history.recorded_at),
         ),
     )
 
 
 def _pins(conn: sqlite3.Connection) -> tuple[Pin, ...]:
     rows = conn.execute(
-        'SELECT subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at '
-        'FROM test_unit_pins ORDER BY julianday(pinned_at), subject',
+        'SELECT subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at, diverged_at, '
+        'held_since, held_at, recorded_at FROM test_unit_pins ORDER BY julianday(pinned_at), subject',
     )
     return tuple(_pin(row) for row in rows)
 
 
 def _pin(row: tuple[Any, ...]) -> Pin:
-    subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at = row
+    subject_kind, subject, unit_class, divergence, task_project, task_id, pinned_at, *history = row
     return Pin(
         subject_kind=PinSubject(subject_kind),
         subject=subject,
@@ -802,6 +910,7 @@ def _pin(row: tuple[Any, ...]) -> Pin:
         divergence=DivergenceKind(divergence),
         task=None if task_project is None else TaskRef(task_project, task_id),
         pinned_at=datetime.fromisoformat(pinned_at),
+        history=PinHistory(*(datetime_or_none(instant) for instant in history)),
     )
 
 

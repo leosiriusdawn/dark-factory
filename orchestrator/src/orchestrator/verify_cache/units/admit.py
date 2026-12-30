@@ -23,12 +23,10 @@ async def admit_reports(
     """Admit the complete ones of *reports* into *store*, citing *evidence_event_id* and *run_id*;
     the runs and builds of a class not in *classes* are not recorded."""
     complete = tuple(report for report in reports if report.complete)
-    voided = [
-        divergence.subject for report in complete for divergence in report.divergences
+    await store.record_divergences(
+        divergence for report in complete for divergence in report.divergences
         if divergence.kind is DivergenceKind.SHARED_PATH
-    ]
-    if voided:
-        await store.evict_test_units(voided, DivergenceKind.SHARED_PATH)
+    )
     await store.mark_of_no_use_to_begin(
         citation for report in complete for citation in report.citations_of_no_use_to_begin
     )
