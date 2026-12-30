@@ -423,7 +423,7 @@ class TestAutoResumeOnEscalationResolve:
         with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
             await asyncio.to_thread(deliver, harness, escalation)
             (warning,) = await poll_responsive(
-                warnings_about_the_resume, timeout=10.0, label='the failed resume is logged',
+                warnings_about_the_resume, label='the failed resume is logged',
             )
 
         assert verdict in warning
