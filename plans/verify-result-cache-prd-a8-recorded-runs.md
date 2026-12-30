@@ -268,6 +268,11 @@ count, affinity and resource limits the unit starts with are part of the command
 A checkout can be seen at two roots (reify's scripts run at the real path, its cargo children at
 `/opt/reify-canon/ws`); the policy names the second, and both map to one relative path. The path a program was
 built at is a fact of the build, so a host that builds elsewhere does not match.
+A path that a `..` takes across the checkout's edge, out of a root or into one, makes the unit unrecordable,
+unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command does
+not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at the
+next run. A path that stays inside, such as `sub/../data.txt`, and one through a symlink that leads out of the
+checkout are stored as given.
 
 ### Invariants
 
