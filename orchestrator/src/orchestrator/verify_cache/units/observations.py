@@ -657,7 +657,8 @@ class UnitContext:
 @dataclass(frozen=True)
 class _Placed:
     """One given path: as stored (relative to the checkout when given there or at a second root),
-    as asked (absolute, a second root mapped onto the root), and resolved for certain, to classify.
+    as asked (the absolute path a replay in this checkout asks the stored one at), and resolved for
+    certain, to classify.
     *askable* is whether the path as given asks the same question at every root and in every
     checkout; when it does not, *stored* and *asked* are where it resolved to."""
 
@@ -795,10 +796,9 @@ class Moment:
         if certain is None:
             return None
         askable = self._roots.stays_on_its_side(self._roots.stored(given))
-        named = given if askable else certain
+        stored = self._roots.stored(given if askable else certain)
         return _Placed(
-            self._roots.stored(named), self._roots.onto_root(named), PurePosixPath(self._roots.onto_root(certain)),
-            askable,
+            stored, self._roots.asked(stored), PurePosixPath(self._roots.onto_root(certain)), askable,
         )
 
     def set_aside(self, placed: _Placed) -> _Unstored | _ProcEntry | None:
