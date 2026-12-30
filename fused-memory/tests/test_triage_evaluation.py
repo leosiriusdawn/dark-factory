@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -60,6 +61,7 @@ from fused_memory.maintenance.triage_cohort import (
     CohortOp,
     Component,
     FailOpenCounts,
+    OperationalHealth,
     ReaderAnswers,
     ResolvedEvidence,
     RolloutInputs,
@@ -1045,3 +1047,56 @@ class TestEvaluateOnce:
 
         assert (applied.action, applied.outcome) == (AppliedAction.RECORDED, GateOutcome.INERT)
         assert not source.entered.is_set()
+
+
+class TestWhatStatusShows:
+    """The EVALUATION beat publishes the values an evaluation judged, so status answers from the stores alone."""
+
+    @pytest.mark.asyncio
+    async def test_the_beat_holds_the_health_and_the_separation_checks(self, rig):
+        canary = await rig.promoted(Phase.CANARY, T0 - timedelta(minutes=30))
+        treated, [kept] = canary_keys(canary, Arm.TREATED, 3), canary_keys(canary, Arm.CONTROL, 1)
+        for minute, (name, readable) in enumerate(zip(treated, (True, False, None), strict=True), start=1):
+            trial = await rig.trials.trial(
+                name, minute=minute, action=STANDALONE, treated=True, measures=MEASURED,
+            )
+            if readable is not None:
+                await rig.store.record_separation_check(
+                    trial.key, SeparationCheck(duplicate=False, readable=readable, checked_at=NOW),
+                )
+        control = await rig.trials.trial(kept, minute=4, action=STANDALONE, measures=MEASURED)
+        await rig.store.record_separation_check(
+            control.key, SeparationCheck(duplicate=True, readable=None, checked_at=NOW),
+        )
+        source = rig.inputs()
+
+        await evaluate_once(source, store=rig.store, control=rig.control, config=CONFIG, now=NOW)
+
+        detail = await evaluation_beat(rig.control)
+        assert detail['health'] == (await source.collect(canary, NOW)).health.as_record()
+        assert set(detail['health']) == {field.name for field in dataclasses.fields(OperationalHealth)}
+        assert detail['health']['fail_open'] == {'attempts': 3, 'fail_opens': 0}
+        assert detail['health']['add_p95_extra_ms'] is None
+        assert detail['separations'] == {
+            'changed': 4,
+            'duplicate': {'yes': 1, 'no': 2, 'unmeasured': 1},
+            'delivered': {'yes': 1, 'no': 1, 'unmeasured': 1},
+        }
+        assert not [name for name in (*treated, kept) if name in json.dumps(detail)]
+        status = await read_status(rig.store, rig.control, rig.audit, CONFIG, TriageAuditConfig(), NOW)
+        shown = status.as_record()['beats']['evaluation']['detail']
+        assert (shown['health'], shown['separations']) == (detail['health'], detail['separations'])
+
+    @pytest.mark.asyncio
+    async def test_an_evaluation_that_measured_nothing_says_so(self, rig):
+        quick = TriageRolloutConfig(evaluation_timeout_seconds=0.05)
+
+        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=quick, now=NOW)
+        cut = await evaluation_beat(rig.control)
+        await rig.store.stop(rig.epoch.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=NOW)
+        await evaluate_once(HangingInputs(), store=rig.store, control=rig.control, config=CONFIG, now=NOW)
+        inert = await evaluation_beat(rig.control)
+
+        assert [(beat['action'], beat['health'], beat['separations']) for beat in (cut, inert)] == [
+            ('timed_out', None, None), ('recorded', None, None),
+        ]
