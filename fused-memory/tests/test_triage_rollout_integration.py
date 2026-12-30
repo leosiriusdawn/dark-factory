@@ -749,7 +749,9 @@ async def test_a_busy_store_changes_nothing_and_the_next_tick_recovers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.large
 async def test_a_store_busy_for_five_ticks_is_lost_and_stops(tmp_path, build_memory_service, evidences) -> None:
+    """At the shipped latch, so it waits out the store's real 2 s busy timeout on each of the five ticks."""
     evidences(Boundary.RUNTIME_OPERATIONS, Polarity.NEGATIVE)
     async with rollout_world(tmp_path, build_memory_service, phase=Phase.CANARY) as world:
         world.at(days=1 / 24)

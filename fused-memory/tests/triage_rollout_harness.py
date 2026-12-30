@@ -63,7 +63,7 @@ from _triage_rollout_transports import (
     WarmRenderer,
     useful_marker,
 )
-from _triage_writer_fixtures import IN_BAND_SCORE, HookedMem0
+from _triage_writer_fixtures import AGENT, IN_BAND_SCORE, HookedMem0, content_in_arm
 from pydantic_core import to_jsonable_python
 from shared.project_layout import escalation_queue_dir
 
@@ -79,12 +79,12 @@ from fused_memory.maintenance.triage_cohort import (
     RolloutInputs,
 )
 from fused_memory.maintenance.triage_readers import ReaderId, ReaderRoute
-from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
+from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_controller import TriageController, mem0_parent_reader
-from fused_memory.server.triage_evaluation import InputsSource, StoreInputs, arm_of
+from fused_memory.server.triage_evaluation import InputsSource, StoreInputs
 from fused_memory.server.triage_freeze import current_freeze, epoch_scope
 from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.server.triage_writer import build_triage_writer
@@ -110,7 +110,6 @@ audit_command = load_script_module(_FM_SCRIPTS / 'triage_audit.py', mod_name='tr
 Boundary = gate.Boundary
 Polarity = gate.Polarity
 
-AGENT = 'claude-task-14603'
 CATEGORY = 'procedural_knowledge'
 RELEASE = 'rel-integration'
 RENDERER_UNIT = 'orchestrator-dark-factory'
@@ -465,8 +464,7 @@ class World:
         )
 
     async def close(self) -> None:
-        """Stop the service, as a graceful shutdown does; what is measured stays measured across the restart."""
-        self._measurements = self.inputs.measurements
+        """Stop the service, as a graceful shutdown does."""
         await self._stack.aclose()
 
     async def restart(self, *, config: ConfigSections | None = None) -> None:
@@ -562,15 +560,7 @@ class World:
             return text
         epoch = await self.controller.store.current_epoch()
         assert epoch is not None
-        for n in range(1000):
-            routed = f'{text} Case {n}.'
-            key = write_key(
-                project_id=PROJECT, agent_id=AGENT, category=CATEGORY, dual_write=False, content=routed,
-                metadata=None, entities=None,
-            )
-            if arm_of(Phase.CANARY, epoch.bucket(key)) is canary_arm:
-                return routed
-        raise AssertionError(f'no case of the note routes to {canary_arm}')
+        return content_in_arm(replace(epoch, phase=Phase.CANARY), treated=canary_arm is Arm.TREATED, base=text)
 
     def _link(self, child_id: str, parent_id: str, child_text: str, verdict: Verdict) -> SweptLink:
         adjudicator = expected_adjudicator(self.config)

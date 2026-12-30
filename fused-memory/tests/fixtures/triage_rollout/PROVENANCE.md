@@ -30,7 +30,7 @@ One JSON object mapping each scenario name to the `search` reply for it.
 | `source-alone` | the source | none: it is shown whole already |
 | `earlier-then-source`, `source-then-earlier` | both, in that order | none: the source is visible |
 | `three-sources` | an earlier record three notes qualify | the two newest |
-| `spoofed-reference` | an earlier record whose source is gone, after a caller wrote its reference by hand | none |
+| `spoofed-reference` | an earlier record whose source is gone, after a caller wrote a note with a hand-made reference to it, every digest right | none |
 | `source-deleted`, `source-edited`, `other-project` | an earlier record whose source was deleted, edited or moved to another project | none |
 | `caveat-past-the-cap` | an earlier record | its one source, cut at 700 characters |
 

@@ -43,6 +43,7 @@ from triage_rollout_harness import evidences_fixture as evidences_fixture
 
 from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.maintenance.link_heal import KIND_KEY
+from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.related_notes import RELATED_NOTE_LABEL, RELATED_NOTES_KEY
 from fused_memory.server.tools import create_mcp_server
@@ -353,10 +354,11 @@ async def search_hitting(world: World, *memory_ids: str, limit: int | None = Non
 
 
 async def spoof(world: World, shown: Preview) -> None:
-    """The real source is gone, and a caller writes a note carrying its reference by hand."""
+    """The real source is gone, and a caller writes a note carrying a reference that would hold if it were kept."""
     (source,) = shown.sources
     reference = world.mem0.points.pop(source)['related_note']
-    ack = await world.add('A caller-made note on key rotation.', metadata={'related_note': reference})
+    forged = 'A caller-made note on key rotation.'
+    ack = await world.add(forged, metadata={'related_note': {**reference, 'source_digest': text_sha256(forged)}})
     assert ack['routed'] == 'stored'
 
 
