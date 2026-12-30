@@ -673,6 +673,27 @@ def test_decode_falls_back_to_sse_for_an_unlabelled_or_mislabelled_body(headers)
 
 
 @pytest.mark.parametrize(
+    'resp',
+    [
+        _response(200, json_body=_RESULT),
+        _response(200, text=_sse_body(_RESULT), headers=SSE_HEADERS),
+        _response(200, text=_sse_body(_RESULT)),
+    ],
+    ids=['json', 'sse', 'unlabelled-sse'],
+)
+def test_decode_runs_the_object_hook_on_every_json_object(resp):
+    """However the body is framed, nested objects included."""
+    seen: list[dict] = []
+
+    def hook(obj: dict) -> dict:
+        seen.append(obj)
+        return obj
+
+    assert decode_mcp_response_body(resp, object_hook=hook) == _RESULT
+    assert seen == [_RESULT['result'], _RESULT]
+
+
+@pytest.mark.parametrize(
     ('text', 'headers'),
     [
         ('event: ping\nretry: 3000\n\n', SSE_HEADERS),
