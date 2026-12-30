@@ -16,6 +16,7 @@ import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from _injected_backends import injected_backends
@@ -41,6 +42,7 @@ from fused_memory.server.triage_writer import (
     LiveKeep,
     build_triage_writer,
 )
+from fused_memory.server.write_triage import PARENT_ID_KEY
 from fused_memory.services.triage_controls import ControlFault, Pulse
 from fused_memory.services.triage_evidence import (
     ArmRequest,
@@ -304,6 +306,24 @@ class TestTheBaselineIsKept:
 
             assert ack.get('canonical_id') == PARENT_ID, ack
             assert _kept(rig, LiveKeep.DUPLICATE_RISK) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_duplicate_search_with_no_answer_keeps_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport()
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            async def search_goes_away() -> None:
+                rig.mem0.search = AsyncMock(side_effect=ConnectionError('qdrant is away'))
+
+            transport.on_call = search_goes_away
+
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.FAULT) == 1
+            [filed] = rig.mem0.written().values()
+            assert filed[PARENT_ID_KEY] == PARENT_ID
 
     @pytest.mark.asyncio
     async def test_a_throttled_candidate_keeps_baseline_and_backs_off(
