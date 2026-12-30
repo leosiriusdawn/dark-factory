@@ -4169,6 +4169,26 @@ def test_the_derived_ceiling_is_the_one_the_gate_enforces(tmp_path):
     assert "drain verify-wait cap of" not in out, context
 
 
+def test_a_sweep_whose_derived_ceiling_is_clamped_to_zero_still_restarts_its_unit(tmp_path):
+    """A lease too short for even one unit leaves a 0 s ceiling, which the gate
+    finds spent on entry. That ends the wait for a merge verify, never the
+    sweep: an idle unit is still drained and restarted."""
+    bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
+        tmp_path, [UNIT_R], {"ORCH_FLEET_LEASE_MAX_AGE_SECS": "1000"},
+    )
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+    assert [(trip["ceiling"], trip["unit"]) for trip in _ceiling_trips(result.stdout)] == [
+        ("0", UNIT_R),
+    ], f"the gate must have run under the clamped ceiling. {context}"
+
+
 def _assert_the_script_named_the_clock(stderr, clock_path, context):
     """A line of the script's own naming the clock, not bash's diagnostic for
     a redirection from a missing file, which names it too."""
