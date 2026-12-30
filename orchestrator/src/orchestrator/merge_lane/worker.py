@@ -8318,8 +8318,9 @@ class SpeculativeMergeWorker:
             'ε=1890 §5.3 guard (verify-base detector): task %s (rid=%s) dispatched for '
             'real-verify against a base (%r) that is NOT the frozen-prefix tip '
             "(%r) nor the newest live tip; base_landed=%r; verify_depth=%d.  Recorded in snapshot()['verify_base_divergences'] "
-            'and filed as an L1 merge_verify_base_divergence; control flow '
-            'unchanged (esc-3206-3, PRD §5.3).',
+            'and as a runs.db merge_verify_base_divergence row, whose l1 field '
+            'says whether an L1 was filed; control flow unchanged '
+            '(esc-3206-3, PRD §5.3).',
             divergence.task_id,
             divergence.request_id,
             divergence.base_sha,
