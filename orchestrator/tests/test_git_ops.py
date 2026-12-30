@@ -1,6 +1,5 @@
 """Tests for git operations — worktree lifecycle."""
 
-import ast
 import asyncio
 import contextlib
 import fcntl
@@ -49,10 +48,8 @@ from _warm_lane_scenes import (
     holding,
 )
 from _worktree_registrations import lane_admin_dir, registered_worktree_paths
-from shared.git_async import GitResult
 from shared.merge_subject import format_merge_subject
 
-from orchestrator import git_ops as git_ops_module
 from orchestrator.artifacts import ImplementerIteration, TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import (
@@ -74,7 +71,7 @@ from orchestrator.git_ops import (
     _assert_no_conflict_markers,
     _git_stderr_is_unresolved_ref,
 )
-from orchestrator.git_run import GitQueryError, WorktreeMissing
+from orchestrator.git_run import GitQueryError
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_index_lock_holders
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
@@ -6843,245 +6840,6 @@ class TestMergeSubjectContract:
         # find_merge_marker must locate the same commit
         marker_sha = await git_ops.find_merge_marker(full_branch)
         assert marker_sha == result.merge_commit
-
-
-@pytest.mark.asyncio
-class TestRunWorktreeMissing:
-    """``_run`` raises typed :class:`WorktreeMissing` for deleted cwd.
-
-    Distinguishes a deleted task worktree (recoverable race) from a
-    PATH-missing binary (real bug).
-    """
-
-    async def test_deleted_cwd_raises_worktree_missing(self, tmp_path: Path) -> None:
-        missing = tmp_path / 'gone'
-        # Path does not exist — pre-flight should classify it.
-        with pytest.raises(WorktreeMissing) as exc:
-            await _run(['git', 'status'], cwd=missing)
-        assert exc.value.path == missing
-        assert isinstance(exc.value, FileNotFoundError)
-
-    async def test_missing_binary_raises_plain_filenotfound(
-        self, tmp_path: Path
-    ) -> None:
-        # cwd exists, but the binary does not — must be plain FileNotFoundError,
-        # not WorktreeMissing.
-        with pytest.raises(FileNotFoundError) as exc:
-            await _run(['definitely-not-a-real-binary-xyz'], cwd=tmp_path)
-        assert not isinstance(exc.value, WorktreeMissing)
-
-    async def test_no_cwd_does_not_classify(self) -> None:
-        # cwd=None — pre-flight is skipped; missing binary surfaces as plain.
-        with pytest.raises(FileNotFoundError) as exc:
-            await _run(['definitely-not-a-real-binary-xyz'])
-        assert not isinstance(exc.value, WorktreeMissing)
-
-
-async def _wait_for_child_pid(
-    pid_file: Path, *, timeout: float = 30.0, interval: float = 0.1,
-) -> int:
-    """Poll for *pid_file* to appear and return its pid.
-
-    The child writes its pid to a sibling ``<path>.tmp`` file and
-    ``os.replace()``s it into place, so the *moment* ``pid_file.exists()``
-    the file is guaranteed to hold complete, parseable content — no window
-    where the parent can observe a just-created-but-empty file (the old
-    ``open(path, 'w').write(...)`` pattern raced ``open``'s truncate against
-    the buffered ``write``) nor a torn/partial read of an in-progress write
-    (task 3851). Mirrors the monotonic-deadline + ``timeout``/``interval``
-    convention used by ``wait_for_pgid_file`` in
-    test_laptop_warm_verify_boundary.py.
-
-    After task 4109, this poll is the sole remaining startup-timing bound in
-    ``TestRunCancellationReapsChild``. ``timeout`` here is a diagnostic
-    CEILING, not a deadline that must be beaten: the loop returns the
-    instant ``pid_file`` exists, so the value is paid only when the child
-    genuinely never starts. It is kept well under the 60s
-    ``timeout``/``timeout_method = "thread"`` cap configured in
-    ``orchestrator/pyproject.toml``, so a genuine never-started child surfaces
-    as this function's own ``pytest.fail`` message below, not a generic
-    thread-method kill. Contrast ``_assert_child_reaped``'s 5.0s, which is
-    deliberately left unwidened — that is an ASSERTION window (prompt
-    reaping is the property under test), not an arrange wait.
-    """
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if pid_file.exists():
-            with contextlib.suppress(ValueError):
-                return int(pid_file.read_text().strip())
-        await asyncio.sleep(interval)
-    pytest.fail(
-        f'child never wrote its pid to {pid_file} within {timeout}s (it may '
-        'never have started, or was killed before it could flush the pid '
-        'write)'
-    )
-
-
-async def _assert_child_reaped(
-    child_pid: int, *, timeout: float = 5.0, interval: float = 0.1,
-) -> None:
-    """Poll until *child_pid* is gone; fail if it outlives *timeout*."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(interval)
-    pytest.fail(f'child pid {child_pid} was not reaped after cancellation')
-
-
-# Cancellation timeout for the wait_for-shaped caller in
-# TestRunCancellationReapsChild. NOT a tuned threshold: the child sleeps 60s
-# AFTER publishing its pid, and _start_hung_child does not return until that
-# pid is on disk, so this value only has to be SHORTER than 60s (a ~1200x
-# margin). It fails safe — a slower box makes the timeout MORE likely to
-# fire, never less. Contrast the single 5.0s deadline this replaced, which
-# had to do both jobs at once and was tuned down to 0/40 misses on one box
-# rather than eliminated (task 4109).
-#
-# A cancel landing while _run is still inside create_subprocess_exec's
-# post-fork setup is closed structurally (task 6346):
-# shared/src/shared/git_async.py::_spawn_session_leader shields the spawn and
-# kills what it forked.
-_CANCEL_TIMEOUT = 0.05
-
-
-async def _start_hung_child(
-    pid_file: Path, *, startup_delay: float = 0.0,
-) -> tuple[asyncio.Task[tuple[int, str, str]], int]:
-    """Spawn a child that publishes its pid then sleeps, and confirm it started.
-
-    The single spawn-and-confirm arrange path shared by both tests in
-    ``TestRunCancellationReapsChild``. Returns only once the child has
-    PUBLISHED its pid, so the caller's cancellation is guaranteed to hit a
-    live child and no caller-side timeout has to cover interpreter startup
-    (task 4109). ``startup_delay`` exists so the contract guard can inject a
-    startup slower than any caller timeout.
-    """
-    script = (
-        'import os, time\n'
-        f'time.sleep({startup_delay!r})\n'
-        f"tmp = {str(pid_file)!r} + '.tmp'\n"
-        "open(tmp, 'w').write(str(os.getpid()))\n"
-        # Atomic tmp-write + rename — see _wait_for_child_pid (task 3851).
-        f"os.replace(tmp, {str(pid_file)!r})\n"
-        'time.sleep(60)\n'
-    )
-    task = asyncio.ensure_future(_run(['python3', '-c', script]))
-    try:
-        child_pid = await _wait_for_child_pid(pid_file)
-    except BaseException:
-        # Drive the cancellation to completion rather than just scheduling
-        # it: _wait_for_child_pid's pytest.fail() raises a BaseException, and
-        # if we returned immediately after task.cancel() the event loop would
-        # never get a turn to run _run's own except BaseException: proc.kill()
-        # + await proc.wait() cleanup. Without this await, a genuine
-        # never-started-child diagnostic would itself leak the orphan
-        # sleeping child this test class exists to catch (task 4109).
-        task.cancel()
-        with contextlib.suppress(BaseException):
-            await task
-        raise
-    return task, child_pid
-
-
-@pytest.mark.asyncio
-class TestHungChildHelperContract:
-    """Contract for the ``_start_hung_child`` arrange helper.
-
-    Pins that the helper's arrange phase is deadline-independent: it waits
-    for the observable fact of the child's pid landing on disk, however long
-    interpreter startup takes, rather than racing a fixed clock (task 4109).
-    """
-
-    async def test_returns_only_after_pid_published_and_alive(
-        self, tmp_path: Path
-    ) -> None:
-        pid_file = tmp_path / 'child.pid'
-        # 4x _CANCEL_TIMEOUT (0.05s) — the discriminating leg. A helper that
-        # folded the spawn into any sub-second fixed deadline, or that
-        # returned before the pid was published, fails the assertions below
-        # here. This is the slow-interpreter-startup condition the old fixed
-        # 5.0s deadline could only cover probabilistically, applied
-        # deterministically instead of hoped for.
-        task, child_pid = await _start_hung_child(pid_file, startup_delay=0.2)
-
-        try:
-            assert pid_file.read_text().strip() == str(child_pid), (
-                f'pid_file contents {pid_file.read_text().strip()!r} do not '
-                f'match the pid the helper returned ({child_pid!r}) — the '
-                'returned pid must be the one the child actually published, '
-                'not a guess'
-            )
-
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                pytest.fail(
-                    f'child pid {child_pid} is not alive immediately after '
-                    '_start_hung_child returned — any cancellation the '
-                    'caller drives next would race a child that may already '
-                    'be gone'
-                )
-
-            assert not task.done(), (
-                'task is already done right after _start_hung_child '
-                'returned — the _run future must still be pending inside '
-                'await proc.communicate() so cancelling it exercises the '
-                'kill+reap path under test rather than an already-completed '
-                'no-op'
-            )
-        finally:
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            await _assert_child_reaped(child_pid)
-
-
-@pytest.mark.asyncio
-class TestRunCancellationReapsChild:
-    """``_run`` kills+reaps the spawned child on cancellation (task 2608).
-
-    Regression coverage for the orphan-process leak: a caller wrapping
-    ``_run`` in ``asyncio.wait_for(..., timeout=...)`` (as
-    delivered_checks.py's ``_run_script_check`` does for script-kind
-    delivered checks) cancels the ``await proc.communicate()`` inside
-    ``_run`` on timeout. Before the fix, the spawned child kept running as
-    an orphan with its stdout/stderr pipes open, leaking a process + FDs on
-    every scheduler sweep for a persistently-hung script.
-
-    Both tests below arrange through ``_start_hung_child``, which returns
-    only once the child has published its pid, so neither cancellation path
-    depends on interpreter-startup timing (task 4109).
-    """
-
-    async def test_timeout_kills_and_reaps_hung_child(self, tmp_path: Path) -> None:
-        pid_file = tmp_path / 'child.pid'
-        task, child_pid = await _start_hung_child(pid_file)
-
-        # The wait_for-shaped caller this test exists to model
-        # (delivered_checks._run_script_check) — but driven against an
-        # ALREADY-STARTED future. The child is confirmed alive before the clock
-        # starts, so _CANCEL_TIMEOUT does not have to cover interpreter startup;
-        # it only has to be shorter than the child's 60s sleep. That removed a
-        # fixed 5.0s from every run and the load-sensitive miss with it (task 4109).
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(task, timeout=_CANCEL_TIMEOUT)
-
-        # The cancelled _run must have killed + reaped the child — no zombie,
-        # no orphan still sleeping.
-        await _assert_child_reaped(child_pid)
-
-    async def test_cancelled_error_kills_and_reaps_child(self, tmp_path: Path) -> None:
-        pid_file = tmp_path / 'child.pid'
-        task, child_pid = await _start_hung_child(pid_file)
-
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-        await _assert_child_reaped(child_pid)
 
 
 def _write_stored_title(worktree: Path, title: str) -> None:
@@ -14440,33 +14198,6 @@ class TestGetCommitTreeHash:
         assert await git_ops.get_commit_tree_hash('0123456789abcdef' * 2 + '01234567') is None
 
 
-# ---------------------------------------------------------------------------
-# step-1 RED: module-level _run helper feeds optional input_text to child stdin
-# ---------------------------------------------------------------------------
-#
-# git patch-id reads its patch only from stdin, so find_equivalent_commit needs
-# _run to be able to feed a diff to a child process. This is the primitive that
-# capability rests on; keep it hermetic (cat echoes stdin; git --version needs
-# no stdin).
-
-
-@pytest.mark.asyncio
-class TestRunInputText:
-    async def test_input_text_is_fed_to_child_stdin(self):
-        """When input_text is provided, it is written to the child stdin and
-        the child sees it (cat echoes stdin verbatim)."""
-        rc, out, _ = await _run(['cat'], input_text='hello world')
-        assert rc == 0
-        assert out == 'hello world'
-
-    async def test_input_text_omitted_still_runs_with_no_stdin(self):
-        """The default (input_text omitted) path is unchanged: a command that
-        needs no stdin still runs and returns its output."""
-        rc, out, _ = await _run(['git', '--version'])
-        assert rc == 0
-        assert out.startswith('git version')
-
-
 @pytest.mark.asyncio
 class TestDisableSharedRepoAutoMaintenance:
     """PRD plans/os-sandbox-worktree-containment-prd.md task α5 (D2 corollary).
@@ -14592,86 +14323,6 @@ class TestDisableSharedRepoAutoMaintenance:
         assert rc_mt == 0
         assert mt_val.strip() == 'false'
 
-
-# ---------------------------------------------------------------------------
-# task 3778 step-3: _run delegates its spawn to shared.git_async (INV-5)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestRunDelegatesToSharedGitAsync:
-    """``_run`` delegates to ``orchestrator.git_run``; ``shared.git_async`` owns the spawn.
-
-    The WorktreeMissing pre-flight and re-classification live in
-    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` and are
-    tested in test_git_run.py.  What these tests pin is ``_run``'s own
-    surface until it is retired: ``git_ops.run_git`` stays the patchable
-    spawn seam, and the ``(returncode, stdout, stderr)`` 3-tuple that
-    git_ops' call sites destructure is unchanged.
-    """
-
-    @staticmethod
-    async def _git_ops_run(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
-        return await git_ops_module._run(cmd, cwd=cwd)
-
-    async def test_shared_helper_is_the_single_spawn_seam(self, tmp_path: Path) -> None:
-        """Patching the shared entry point AS BOUND IN git_ops intercepts _run.
-
-        Bare-name binding (``from shared.git_async import run_git``) is what
-        makes ``git_ops.run_git`` the patchable seam; a qualified
-        ``shared.git_async.run_git(...)`` call would leave this patch applying
-        cleanly but no longer intercepting.
-        """
-        sentinel = GitResult(returncode=7, stdout='intercepted', stderr='se')
-        with patch('orchestrator.git_ops.run_git', return_value=sentinel) as spawn:
-            rc, out, err = await self._git_ops_run(['git', 'status'], tmp_path)
-
-        assert spawn.await_count == 1, 'the spawn did not route through shared.git_async'
-        assert (rc, out, err) == (7, 'intercepted', 'se')
-
-    async def test_returns_the_same_three_tuple_shape(self, tmp_path: Path) -> None:
-        """Not the new GitResult dataclass — no call site changes."""
-        result = await self._git_ops_run(['git', 'init', '-q'], tmp_path)
-
-        assert isinstance(result, tuple)
-        assert len(result) == 3
-        rc, out, err = result
-        assert isinstance(rc, int)
-        assert isinstance(out, str)
-        assert isinstance(err, str)
-        assert rc == 0
-
-
-class TestGitOpsHoldsNoSecondSpawnPrimitive:
-    """Source-level guard against a REGROWN duplicate of the spawn primitive.
-
-    A source scan rather than a behavioural assertion because the failure mode
-    is additive: a future edit that reintroduces a second
-    ``create_subprocess_exec`` into git_ops would leave every behavioural test
-    in the sibling class green while the two copies silently drift apart.
-
-    AST-based, not a substring scan: prose may legitimately NAME
-    ``asyncio.create_subprocess_exec``, and it should not be collateral
-    damage of a guard aimed at calls.
-    """
-
-    def test_git_ops_makes_no_direct_create_subprocess_exec_call(self) -> None:
-        source = Path(git_ops_module.__file__).read_text()
-        tree = ast.parse(source)
-
-        offenders = [
-            node.lineno
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'create_subprocess_exec'
-        ]
-
-        assert offenders == [], (
-            f'git_ops calls create_subprocess_exec directly at line(s) {offenders}; '
-            'it must delegate its spawn to shared.git_async instead of keeping a '
-            'second copy of the primitive (INV-5 no-lockstep-duplication)'
-        )
 
 # task 3060: advance_main stands off from a FOREIGN project_root index.lock
 # ---------------------------------------------------------------------------

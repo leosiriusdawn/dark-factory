@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from _git_runner_fakes import ScriptedGitRunner
 from _git_runner_fakes import git_runner as git_runner
 from _review_merge_repo import commit_off_main
 
+from orchestrator import git_ops as git_ops_module
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
@@ -106,3 +108,35 @@ class TestWhatTheAdaptersAddToTheRunner:
             await git_ops.get_main_sha()
 
         assert git_runner.calls == []
+
+
+class TestGitOpsHoldsNoSecondSpawnPrimitive:
+    """Source-level guard against a REGROWN duplicate of the spawn primitive.
+
+    A source scan rather than a behavioural assertion because the failure mode
+    is additive: a future edit that reintroduces a second
+    ``create_subprocess_exec`` into git_ops would leave every behavioural test
+    of the runner green while the two copies silently drift apart.
+
+    AST-based, not a substring scan: prose may legitimately NAME
+    ``asyncio.create_subprocess_exec``, and it should not be collateral
+    damage of a guard aimed at calls.
+    """
+
+    def test_git_ops_makes_no_direct_create_subprocess_exec_call(self) -> None:
+        source = Path(git_ops_module.__file__).read_text()
+        tree = ast.parse(source)
+
+        offenders = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == 'create_subprocess_exec'
+        ]
+
+        assert offenders == [], (
+            f'git_ops calls create_subprocess_exec directly at line(s) {offenders}; '
+            'it must delegate its spawn to shared.git_async instead of keeping a '
+            'second copy of the primitive (INV-5 no-lockstep-duplication)'
+        )

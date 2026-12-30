@@ -73,6 +73,8 @@
 # Task 15595 moved the thread-CPU instrument's tests, and with them the one sleep in
 # fused-memory/tests/test_scheduler_state_tools.py, into
 # fused-memory/tests/test_fm_thread_cpu.py under a timing mark; that entry left.
+# Task 9258 moved test_git_ops.py's hung-child helpers to orchestrator/tests/test_git_run.py,
+# where they poll through poll_responsive, so test_git_ops.py dropped from 11 to 9.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -92,7 +94,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_warm_lane_scripts_shipped.py': 15,
     'orchestrator/tests/test_merge_queue_concurrent_verify.py': 10,
     'orchestrator/tests/test_verify_admission_integration_gate.py': 13,
-    'orchestrator/tests/test_git_ops.py': 11,
+    'orchestrator/tests/test_git_ops.py': 9,
     'orchestrator/tests/test_merge_lane_package.py': 12,
     'orchestrator/tests/test_milestone_integration_gate.py': 12,
     'orchestrator/tests/test_verify_cancel.py': 12,
