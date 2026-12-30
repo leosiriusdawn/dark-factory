@@ -59,8 +59,10 @@ a recording needs no declared input list.
 
 It fails only where something the process depends on was not observed. Known cases, which nothing here prevents
 and only the loop or the spot check can find: time and date, randomness (random devices included), scheduling,
-the modification times and sizes a `stat` returns, and a shared path that is changed and put back, or made and
-removed, between a decision and the end of its session. A8.4 closes the others that were found in review.
+the modification times and sizes a `stat` returns, how much memory is free and how fast the processor runs now, a
+file of `/proc` or `/sys` that changed between the test's read and the collector's, and a shared path that is
+changed and put back, or made and removed, between a decision and the end of its session. A8.4 closes the others
+that were found in review.
 
 **Why this is not stage 2's design.** A pytest test shares a process with others, so its inputs must be
 inferred from the functions it executed. These units do not. Stage 2 (task 13342) stays as it is.
@@ -187,9 +189,10 @@ parser drops the rename and removal calls strace prints. It also resolves `..` i
 wrong behind a symbolic link, and it misses changes made through an open descriptor: strace is not asked for
 `fchmod` and `ftruncate`, and a `utimensat` that names no path is not parsed. Leaf B adds a start outside pytest,
 the parsing of writes, those three, and the path as the program gave it; a path it cannot resolve for certain
-makes the unit unrecordable. `df_access_classes.py::classify` stays the one table of what kind of path an access
-touched. The table below says what is stored for each kind, and is where A8 differs from A7: A7 ignores host
-libraries, A8 hashes them.
+makes the unit unrecordable. A `..` behind a directory that does not exist is certain, as the absence it is, when
+nothing above that directory changed since the unit started. `df_access_classes.py::classify` stays the one table
+of what kind of path an access touched. The table below says what is stored for each kind, and is where A8 differs
+from A7: A7 ignores host libraries, A8 hashes them.
 
 | Observed | Stored as |
 |---|---|
@@ -201,6 +204,7 @@ libraries, A8 hashes them.
 | a directory opened | the names and types of its entries |
 | a Python bytecode file | its content, and that of the source file it was compiled from. Without that source, the unit is not recorded. Python compares only the source's time and size, so the source's content is asked too |
 | a device, pipe or terminal | its type |
+| a file or directory of `/proc` or `/sys`, unless a row below names it | as the rows above say for its kind, but of `/proc/cpuinfo` everything except `cpu MHz` and `bogomips`, and of `/proc/meminfo` and each node's `meminfo` only the totals and the huge page size |
 | anything the unit's own process tree made inside its temporary directory | nothing |
 | a path on the ignore list (`/proc/self`, cgroup files, `/dev/null`) | nothing |
 | a write anywhere else, except to an `--output` | the unit is not recorded: another unit may depend on it. A write is an open that is not read-only, and any call that creates, removes, renames, links or changes a file's metadata |
@@ -211,6 +215,13 @@ must know that nothing changed in between. An observed file outside the unit's t
 its change time is older than the unit's start. Otherwise the unit is not recorded. The units that are final when
 the collector looks are read together: each question is asked once, after all of them have ended, and each unit
 compares the answer's change time with its own start.
+
+**The kernel's own files.** The change-time rule leaves out `/proc` and `/sys`. The kernel sets that time when it
+makes the inode in memory, at the first look, so the rule would refuse units that read unchanged files and would
+not show the changed ones. Three kinds of these files also mix what the machine is with what it is doing. In
+`cpuinfo`, `cpu MHz` moves at every read and `bogomips` from one boot to the next; both are left out by name, so a
+line nobody listed costs replays and cannot hide an input. In a `meminfo` about half the lines move, so there the
+lines that are kept are named. All measured on 2026-12-30, kernel 7.0.
 
 **Tests that write for each other.** This concerns paths in a directory a verify can write: `target/`, anything
 untracked in the checkout, `/tmp`. An answer about one counts for a recording only if the path has not changed
@@ -304,7 +315,9 @@ second channel: before the verify, the recordings go as one compressed file into
 runner, readable by its user only; after it, the report comes back the same way. Both are removed with the
 session. A transfer that fails means a verify without the cache, and the event says so. Recordings that would
 exceed a stated size are sent newest first, and the report says how many were not (I10). Recordings serve
-across hosts (A6): a host whose libraries differ observes different content and misses.
+across hosts (A6): a host whose libraries differ observes different content and misses. A test that loads hwloc
+(reify_eval's do, through TBB) reads `/proc/cmdline` and the machine's DMI names, so its recording holds only on
+the host that made it, and until that host's next kernel update.
 
 Preparing, sending, parsing and backing all handle tens of thousands of rows, so they run off the event loop,
 with one batched read (I7).
