@@ -527,18 +527,21 @@ class World:
 
     async def amend(
         self, *, candidate: Candidate = Candidate.KEEP, verdict: Verdict = Verdict.SAME, parent: str | None = None,
-        useful_to: frozenset[ReaderId] = frozenset(), canary_arm: Arm | None = None,
+        useful_to: frozenset[ReaderId] = frozenset(), canary_arm: Arm | None = None, note: str | None = None,
     ) -> dict[str, Any]:
         """One add_memory the judge calls an amendment of *parent* (a new record when None); its ack.
 
-        *candidate* is what the candidate answers, *verdict* what the sweep
+        *note* is what the write says, before the markers the transports read
+        (a note on the parent's key when None). *candidate* is what the candidate answers, *verdict* what the sweep
         will rate the link if the write files as one, *useful_to* the blind
         readers that would call that link useful, and *canary_arm* the arm the
         epoch's canary routes the write to (any when None).
         """
         parent = parent or self.earlier_record()
         self._notes += 1
-        text = await self._routed(self._amendment_text(candidate, useful_to), canary_arm)
+        said = self._note_on_the_key(candidate) if note is None else note
+        markers = (candidate.marker, *(useful_marker(reader) for reader in sorted(useful_to)))
+        text = await self._routed(' '.join((said, *markers)), canary_arm)
         self.judge.candidate_id = parent
         self.mem0.score(parent, IN_BAND_SCORE)
         try:
@@ -549,10 +552,9 @@ class World:
             self.links.append(self._link(ack['memory_ids'][0], parent, text, verdict))
         return ack
 
-    def _amendment_text(self, candidate: Candidate, useful_to: frozenset[ReaderId]) -> str:
-        markers = ' '.join((candidate.marker, *(useful_marker(reader) for reader in sorted(useful_to))))
-        text = f'Note {self._notes} on the {NOTE_TEXT_MARK} key: jobs in flight need a grace period. {markers}'
-        return f'{text} {_LATE_CAVEAT}' if candidate is Candidate.PREVIEW else text
+    def _note_on_the_key(self, candidate: Candidate) -> str:
+        note = f'Note {self._notes} on the {NOTE_TEXT_MARK} key: jobs in flight need a grace period.'
+        return f'{note} {_LATE_CAVEAT}' if candidate is Candidate.PREVIEW else note
 
     async def _routed(self, text: str, canary_arm: Arm | None) -> str:
         """*text*, extended until this epoch's canary would route its write to *canary_arm*."""

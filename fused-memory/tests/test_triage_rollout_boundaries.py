@@ -333,7 +333,8 @@ async def previewed(world: World, *, notes: int = 1) -> Preview:
     earlier = world.earlier_record()
     sources = []
     for hour in range(notes):
-        ack = await world.amend(candidate=Candidate.PREVIEW, parent=earlier, note=caveated_note())
+        note = f'{caveated_note()} Note {hour} on {earlier}.'  # its own text: a repeated call would be replayed
+        ack = await world.amend(candidate=Candidate.PREVIEW, parent=earlier, note=note)
         (source,) = ack['memory_ids']
         created_at = datetime(2026, 12, 20, hour, tzinfo=UTC)
         world.mem0.points[source]['created_at'] = created_at.isoformat()
@@ -525,5 +526,5 @@ async def test_the_recorded_observations_are_what_the_handlers_answer(
     assert produced['earlier-alone']['results'][0][RELATED_NOTES_KEY]
     recorded = json.loads(OBSERVATIONS.read_text()) if OBSERVATIONS.exists() else None
     if produced != recorded:
-        print(json.dumps(produced, indent=2, ensure_ascii=False, sort_keys=True))
+        print(json.dumps(produced, indent=2, ensure_ascii=False, sort_keys=True), flush=True)
     assert produced == recorded, f'{OBSERVATIONS} no longer matches the handlers; re-record it from the output above'

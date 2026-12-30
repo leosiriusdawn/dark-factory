@@ -1,0 +1,385 @@
+{
+  "caveat-past-the-cap": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 1 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b41",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "related_notes": [
+          {
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem…[+297 chars elided]",
+            "created_at": "2026-12-20T00:00:00+00:00",
+            "id": "00000000-0000-0000-0000-0000000003e8",
+            "label": "Related note (separate record)",
+            "metadata": {
+              "project_id": "dark_factory"
+            },
+            "truncation_facts": [
+              {
+                "cap": 700,
+                "elided": 297,
+                "field": "content"
+              }
+            ]
+          }
+        ],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "earlier-alone": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 1 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b41",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "related_notes": [
+          {
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 0 on 00000000-0000-0000-0000-0000004c4b41. [candidate:veto-preview]",
+            "created_at": "2026-12-20T00:00:00+00:00",
+            "id": "00000000-0000-0000-0000-0000000003e8",
+            "label": "Related note (separate record)",
+            "metadata": {
+              "project_id": "dark_factory"
+            }
+          }
+        ],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "earlier-then-source": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 1 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b41",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      },
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 0 on 00000000-0000-0000-0000-0000004c4b41. [candidate:veto-preview]",
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000000003e8",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "category_source": "explicit",
+          "related_note": {
+            "earlier_digest": "1a3d99c4bb28603bf8173812241a507aa800b5b389ff374d7b1443c17db364b8",
+            "earlier_id": "00000000-0000-0000-0000-0000004c4b41",
+            "policy_version": "write_triage_candidate_v1",
+            "scope": "dark_factory",
+            "source_digest": "383e9d1e07bf5fd954cb6d78bc4f737ea1d4cf9da8b2976cf3a933e77a50fe0f"
+          },
+          "store_rank": 2,
+          "store_score": 0.89
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.016129032258064516,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "other-project": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 13 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b4d",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "source-alone": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 0 on 00000000-0000-0000-0000-0000004c4b41. [candidate:veto-preview]",
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000000003e8",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "category_source": "explicit",
+          "related_note": {
+            "earlier_digest": "1a3d99c4bb28603bf8173812241a507aa800b5b389ff374d7b1443c17db364b8",
+            "earlier_id": "00000000-0000-0000-0000-0000004c4b41",
+            "policy_version": "write_triage_candidate_v1",
+            "scope": "dark_factory",
+            "source_digest": "383e9d1e07bf5fd954cb6d78bc4f737ea1d4cf9da8b2976cf3a933e77a50fe0f"
+          },
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "source-deleted": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 9 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b49",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "source-edited": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 11 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b4b",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "source-then-earlier": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 0 on 00000000-0000-0000-0000-0000004c4b41. [candidate:veto-preview]",
+        "created_at": "2026-12-20T00:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000000003e8",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "category_source": "explicit",
+          "related_note": {
+            "earlier_digest": "1a3d99c4bb28603bf8173812241a507aa800b5b389ff374d7b1443c17db364b8",
+            "earlier_id": "00000000-0000-0000-0000-0000004c4b41",
+            "policy_version": "write_triage_candidate_v1",
+            "scope": "dark_factory",
+            "source_digest": "383e9d1e07bf5fd954cb6d78bc4f737ea1d4cf9da8b2976cf3a933e77a50fe0f"
+          },
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      },
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 1 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b41",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 2,
+          "store_score": 0.89
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.016129032258064516,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "spoofed-reference": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 7 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b47",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  },
+  "three-sources": {
+    "results": [
+      {
+        "agent_id": null,
+        "category": "procedural_knowledge",
+        "content": "Rotate quillfeather key 3 only after its worker pool has drained.",
+        "created_at": "2026-12-01T09:00:00+00:00",
+        "entities": [],
+        "id": "00000000-0000-0000-0000-0000004c4b43",
+        "metadata": {
+          "category": "procedural_knowledge",
+          "store_rank": 1,
+          "store_score": 0.9
+        },
+        "project_id": "dark_factory",
+        "provenance": [],
+        "related_notes": [
+          {
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 2 on 00000000-0000-0000-0000-0000004c4b43. [candidate:veto-preview]",
+            "created_at": "2026-12-20T02:00:00+00:00",
+            "id": "00000000-0000-0000-0000-0000000003eb",
+            "label": "Related note (separate record)",
+            "metadata": {
+              "project_id": "dark_factory"
+            }
+          },
+          {
+            "content": "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lo\"caveat 0: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem l\"caveat 1: never rotate the signing key twice\"lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem lor\"caveat 2: never rotate the signing key twice\" Note 1 on 00000000-0000-0000-0000-0000004c4b43. [candidate:veto-preview]",
+            "created_at": "2026-12-20T01:00:00+00:00",
+            "id": "00000000-0000-0000-0000-0000000003ea",
+            "label": "Related note (separate record)",
+            "metadata": {
+              "project_id": "dark_factory"
+            }
+          }
+        ],
+        "relevance_score": 0.01639344262295082,
+        "source_store": "mem0",
+        "task_id": null,
+        "temporal": null,
+        "topic_anchored": false
+      }
+    ],
+    "task_facts": {
+      "unavailable": "no task store configured"
+    }
+  }
+}
