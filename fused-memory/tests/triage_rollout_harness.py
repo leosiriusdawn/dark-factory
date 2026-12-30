@@ -83,9 +83,10 @@ from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
 from fused_memory.server.related_notes import RelatedNotes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
-from fused_memory.server.triage_controller import TriageController
+from fused_memory.server.triage_controller import TriageController, mem0_parent_reader
 from fused_memory.server.triage_evaluation import InputsSource, StoreInputs, arm_of
 from fused_memory.server.triage_freeze import current_freeze, epoch_scope
+from fused_memory.server.triage_observer import TriageObserver
 from fused_memory.server.triage_writer import build_triage_writer
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import Pulse
@@ -96,6 +97,7 @@ from fused_memory.services.triage_evidence import (
     TransitionCause,
     TransitionRequest,
 )
+from fused_memory.services.write_journal import WriteJournal
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _FM_SCRIPTS = _REPO_ROOT / 'fused-memory' / 'scripts'
@@ -339,6 +341,7 @@ class World:
     def __init__(
         self, root: Path, build_memory_service: Callable[..., Any], *, measurements: Measurements = HEALTHY,
         config: ConfigSections | None = None, renderer: WarmRenderer | None = None, observed: bool = True,
+        parked_handoff: int | None = None,
     ) -> None:
         self.root = root
         self.data_dir = root / 'data'
@@ -346,6 +349,7 @@ class World:
         self._build = build_memory_service
         self._renderer = renderer
         self._observed = observed
+        self._parked_handoff = parked_handoff
         self._config_path = root / 'config.yaml'
         self._configure(config or {})
         self.armed_at = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -429,19 +433,35 @@ class World:
             ),
             self._measurements,
         )
-        controller = await TriageController.from_config(
+        self._controller = controller = await TriageController.from_config(
             self.config, data_dir=self.data_dir, memory_service=service, journal=journal,
             operator_root=self.root / 'operator', clock=self.clock, inputs=self.inputs, model_call=self.candidate,
         )
-        assert controller is not None
-        self.controller = controller
-        stack.push_async_callback(controller.aclose)
-        self.writer = build_triage_writer(controller, service)
+        if controller is not None:
+            stack.push_async_callback(controller.aclose)
+            self.writer = build_triage_writer(controller, service)
+            self.observer = self._observer(controller, journal)
+            stack.push_async_callback(self.observer.aclose)
         self._server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
-            triage_observer=controller.observer if self._observed else None, triage_writer=self.writer,
+            triage_observer=self.observer if self._observed and controller is not None else None,
+            triage_writer=None if controller is None else self.writer,
             related_notes=RelatedNotes(journal.related_note_index_store(), service),
+        )
+
+    @property
+    def controller(self) -> TriageController:
+        assert self._controller is not None, 'this world was opened with its rollout disabled'
+        return self._controller
+
+    def _observer(self, controller: TriageController, journal: WriteJournal) -> TriageObserver:
+        """The controller's observer, or one with a parked handoff that nothing drains until a test starts it."""
+        if self._parked_handoff is None:
+            return controller.observer
+        return TriageObserver(
+            controller.store, parent_reader=mem0_parent_reader(self.service), journal=journal, clock=self.clock,
+            handoff_capacity=self._parked_handoff,
         )
 
     async def close(self) -> None:
@@ -479,7 +499,8 @@ class World:
 
     async def add(self, content: str, **arguments: Any) -> dict[str, Any]:
         ack = await self.call('add_memory', content=content, category=CATEGORY, agent_id=AGENT, **arguments)
-        await self.controller.observer.drained()
+        if self._controller is not None and self.observer.status().running:
+            await self.observer.drained()
         return ack
 
     def earlier_record(self) -> str:
@@ -604,6 +625,12 @@ class World:
             return None
         return (await self.controller.control.beats())[Pulse.EVALUATION].detail
 
+    async def collected(self) -> RolloutInputs:
+        """What an evaluation would read of the current epoch now, before any injection."""
+        epoch = await self.controller.store.current_epoch()
+        assert epoch is not None
+        return await self.inputs.inner.collect(epoch, self.clock.now)
+
     async def operator(self, *argv: str) -> CommandRun:
         """One run of ``scripts/triage_rollout.py`` on this world's config and clock."""
         return await self._command(
@@ -628,6 +655,10 @@ class World:
 
     async def status(self) -> dict[str, Any]:
         return await self._answer('status')
+
+    async def gaps(self) -> dict[str, int]:
+        """The writes no trial observed, counted by reason."""
+        return {reason: count for reason, count in (await self.status())['gaps'].items() if count}
 
     async def report(self, report_id: str) -> dict[str, Any]:
         return await self._answer('report', report_id)
@@ -674,14 +705,17 @@ class World:
 async def rollout_world(
     tmp_path: Path, build_memory_service: Callable[..., Any], *, phase: Phase = Phase.BASELINE,
     measurements: Measurements = HEALTHY, config: ConfigSections | None = None, renderer: WarmRenderer | None = None,
-    observed: bool = True,
+    observed: bool = True, parked_handoff: int | None = None,
 ) -> AsyncIterator[World]:
     """A :class:`World` with an epoch armed into *phase* and its service open; closed on exit.
 
-    Its MCP server offers no write to the observer unless *observed*.
+    Its MCP server offers no write to an observer unless *observed*. With
+    *parked_handoff*, the observer it offers to holds that many writes and
+    drains none until the test starts it.
     """
     world = World(
         tmp_path, build_memory_service, measurements=measurements, config=config, renderer=renderer, observed=observed,
+        parked_handoff=parked_handoff,
     )
     with patch('openai.AsyncOpenAI', return_value=world.judge.client()):
         await world.arm(phase)

@@ -146,7 +146,9 @@ def scored(check: Check, **changes: Any) -> Mapping[Check, Mapping[str, Any]]:
         'amended', KeepReason.CHECK_KEPT, scored(Check.SHARED_CLAIM, relation='same'),
     ), id='same-claim'),
     pytest.param(Kept('contested', KeepReason.DISPUTE, verdict='contests'), id='disputed'),
-    pytest.param(Kept('restated', KeepReason.RESTATEMENT, verdict='restates'), id='restated'),
+    pytest.param(Kept(
+        'restated', KeepReason.RESTATEMENT, verdict='restates', content=PARENT_TEXT,
+    ), id='restated'),
     pytest.param(Kept(
         'stored', KeepReason.CALLER_CONTROL, metadata={'allow_near_duplicate': True},
     ), id='caller-decided'),
@@ -200,10 +202,11 @@ async def test_a_write_retried_across_a_restart_is_counted_once_under_the_id_tha
         world.at(days=2)
         await world.tick()
         world.mem0.fail_adds = 1
-        ack = await world.amend(candidate=Candidate.VETO)
+        parent = world.earlier_record()
+        ack = await world.amend(candidate=Candidate.VETO, parent=parent)
         assert (ack['routed'], ack['stores_pending_retry']) == ('stored', ['mem0'])
         await world.tick()
-        assert (await world.status())['pending_count'] == 1
+        (pending,) = await world.controller.store.unsettled(8)
         assert (await world.collected()).ops == ()
 
         await world.restart()
@@ -212,9 +215,9 @@ async def test_a_write_retried_across_a_restart_is_counted_once_under_the_id_tha
         await world.tick()
         (op,) = (await world.collected()).ops
         assert (op.changed, op.delivered) == (True, True)
-        (landed_id,) = [memory_id for memory_id in world.mem0.points if memory_id not in world.earlier]
-        stored = await world.controller.store.trial_evidence((await world.trial_op_ids())[0])
-        assert stored is not None and stored.record.stored_id == landed_id
+        (landed_id,) = world.mem0.points.keys() - {parent}
+        settled = await world.controller.store.trial_evidence(pending.write_op_id)
+        assert settled is not None and settled.record.stored_id == landed_id
         assert await world.gaps() == {}
 
 
