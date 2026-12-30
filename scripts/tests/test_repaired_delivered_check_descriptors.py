@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from audit_delivered_checks import evaluate_row, load_manifest_checks, structural_findings
 from committed_git_repo import committed_repo
+from fixture_consumers import module_consumers_of
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
@@ -647,10 +648,7 @@ def test_probe_module_gate_follows_the_surviving_probe_entry_point(
 
 
 def test_every_sidecar_rows_consumer_shares_one_xdist_worker(request):
-    consumers = [
-        item for item in request.session.items
-        if item.path == request.node.path and "sidecar_rows" in getattr(item, "fixturenames", ())
-    ]
+    consumers = module_consumers_of(request, "sidecar_rows")
     if not consumers:
         pytest.skip("no sidecar_rows consumer is selected in this session")
 

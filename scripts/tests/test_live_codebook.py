@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from codebook_merge_report import clean_merge_report, merge_one, merge_report
+from fixture_consumers import module_consumers_of
 from legibility import codebook as mod
 from legibility import coder, disposition, verdict
 from legibility_task_store_fake import FakeTaskStore
@@ -825,10 +826,7 @@ def test_live_codebook_records_task_5687_as_a_correction_and_never_projects_it_f
 
 
 def test_every_loaded_live_codebook_consumer_shares_one_xdist_worker(request):
-    consumers = [
-        item for item in request.session.items
-        if item.path == request.node.path and "_loaded_live_codebook" in getattr(item, "fixturenames", ())
-    ]
+    consumers = module_consumers_of(request, "_loaded_live_codebook")
     if not consumers:
         pytest.skip("no _loaded_live_codebook consumer is selected in this session")
 

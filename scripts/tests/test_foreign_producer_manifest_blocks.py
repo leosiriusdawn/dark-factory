@@ -13,6 +13,7 @@ import pytest
 import yaml
 from audit_delivered_checks import load_manifest_checks
 from committed_git_repo import committed_repo
+from fixture_consumers import module_consumers_of
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -196,10 +197,7 @@ def test_live_foreign_producer_block_contributes_no_audit_row(
 
 
 def test_every_live_manifest_rows_consumer_shares_one_xdist_worker(request):
-    consumers = [
-        item for item in request.session.items
-        if item.path == request.node.path and "live_manifest_rows" in getattr(item, "fixturenames", ())
-    ]
+    consumers = module_consumers_of(request, "live_manifest_rows")
     if not consumers:
         pytest.skip("no live_manifest_rows consumer is selected in this session")
 
