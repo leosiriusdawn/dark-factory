@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -193,6 +193,11 @@ class TestSession:
         assert session.pinned_programs == frozenset({_PROGRAM})
         assert session.flake_debt.units == frozenset({_UNIT})
         assert session.stop_at == datetime(2026, 12, 25, 18, tzinfo=UTC)
+
+    def test_its_command_ends_the_margin_before_its_stop(self):
+        session = docs.load_session(_text(_session()))
+
+        assert session.stop_at - session.command_ends_at == timedelta(seconds=docs.STOP_MARGIN_SECONDS)
 
     def test_an_unknown_key_is_refused_by_name(self):
         _refused(docs.load_session, {**_session(), 'colour': 'red'}, 'colour')
@@ -422,9 +427,7 @@ class TestReport:
         assert not docs.load_report(_text(raw)).complete
 
     def test_a_shared_path_divergence_voids_the_session(self):
-        divergence = {'kind': 'shared_path', 'subject': _UNIT, 'class': 'rust',
-                      'recording_trace': None, 'failing_trace': None}
-        report = docs.load_report(_text(_report(divergences=[divergence])))
+        report = docs.load_report(_text(_report(divergences=[_divergence('shared_path')])))
 
         assert report.void
 
@@ -506,9 +509,37 @@ class TestReport:
         assert len(report.units) == 20_000
 
     def test_a_wrong_build_names_a_program(self):
-        divergence = {'kind': 'wrong_build', 'subject': _UNIT, 'class': 'rust',
-                      'recording_trace': None, 'failing_trace': None}
-        _refused(docs.load_report, _report(divergences=[divergence]), _UNIT)
+        _refused(docs.load_report, _report(divergences=[_divergence('wrong_build')]), _UNIT)
+
+    def test_a_divergence_carries_what_the_recording_and_the_run_observed_and_how_the_later_runs_ended(self):
+        recorded = _recorded_run()
+        unmatched = parts.ObservationSet((parts.Observation(parts.ObservationKind.FILE, '/etc/hosts', 'sha256:bb'),))
+        held = docs.load_report(_text(_report(recordings=[recorded]))).recordings[0].observations
+        divergence = docs.Divergence(
+            docs.DivergenceKind.UNCLASSIFIED, _UNIT, docs.TestUnitClass.RUST, held, unmatched,
+            (docs.LaterRunOutcome.FAILED, docs.LaterRunOutcome.STOPPED, docs.LaterRunOutcome.FAILED),
+        )
+        report = replace(docs.load_report(_text(_report(recordings=[recorded]))), divergences=(divergence,))
+
+        written = json.loads(docs.dump_report(report))
+
+        assert docs.load_report(_text(written)) == report
+        assert written['recordings'][0]['observations'] == written['divergences'][0]['recorded_observations']
+        assert len(written['parts']['observation_sets']) == 3, "the recording's, the build's inputs and the run's"
+
+    def test_a_divergence_without_a_recording_or_a_run_says_null(self):
+        report = docs.load_report(_text(_report(divergences=[_divergence('unclassified')])))
+
+        [divergence] = report.divergences
+        assert (divergence.recorded_observations, divergence.run_observations, divergence.later_runs) == (None, None, ())
+        assert docs.load_report(docs.dump_report(report)) == report
+
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'later_runs': ['failed', 'exploded']}, 'later_runs'),
+        ({'recorded_observations': 99}, 'recorded_observations'), ({'run_observations': 99}, 'run_observations'),
+    ])
+    def test_an_unknown_outcome_or_a_set_no_table_holds_is_refused_by_name(self, changes, named):
+        _refused(docs.load_report, _report(divergences=[{**_divergence('missed_input'), **changes}]), named)
 
     @pytest.mark.parametrize(('field', 'value'), [
         ('canary', 'maybe'), ('ending', 'exploded'), ('not_recorded', {'bored': 1}), ('not_recorded', {'live': -1}),
@@ -540,6 +571,12 @@ class TestReport:
         _refused(docs.load_report, _report(parts=held), 'kind', 'smell')
 
 
+def _divergence(kind: str, subject: str = _UNIT) -> dict[str, Any]:
+    """A Rust divergence that carries no evidence."""
+    return {'kind': kind, 'subject': subject, 'class': 'rust', 'recorded_observations': None,
+            'run_observations': None, 'later_runs': []}
+
+
 def _units_report(*units: dict[str, Any]) -> docs.SessionReport:
     named = [{**unit, 'test_unit': f'{_PROGRAM}$case_{index}'} for index, unit in enumerate(units)]
     return docs.load_report(_text(_report(units=named)))
@@ -561,6 +598,32 @@ class TestReportTotals:
         )
 
         assert report.checked == 2
+
+    def test_checked_counts_a_pinned_unit_whose_recording_was_compared_and_not_one_that_cites_none(self):
+        pinned = {'decision': 'run', 'reason': 'pinned', 'cpu_seconds': 1.0}
+        report = _units_report(
+            _unit_report(**pinned, ended='passed', cited_cpu_seconds=0.5),
+            _unit_report(**pinned, ended='failed', cited_cpu_seconds=0.5),
+            _unit_report(**pinned, ended='stopped', cited_cpu_seconds=0.5),
+            _unit_report(**pinned, ended='passed', cites=None, cited_cpu_seconds=None),
+        )
+
+        assert report.checked == 2
+
+    def test_a_held_unit_is_a_checked_one_that_passed_and_that_no_divergence_names(self):
+        would_replay = {'decision': 'would_replay', 'cpu_seconds': 1.0, 'cited_cpu_seconds': 0.5}
+        pinned = {'decision': 'run', 'reason': 'pinned', 'cpu_seconds': 1.0, 'cited_cpu_seconds': 0.5}
+        units = {
+            'would_replay': _unit_report(**would_replay, ended='passed'), 'pinned': _unit_report(**pinned, ended='passed'),
+            'failed': _unit_report(**would_replay, ended='failed'), 'diverged': _unit_report(**would_replay, ended='passed'),
+            'replayed': _unit_report(),
+        }
+        report = docs.load_report(_text(_report(
+            units=[{**unit, 'test_unit': f'{_PROGRAM}${name}'} for name, unit in units.items()],
+            divergences=[_divergence('unstable_observations', f'{_PROGRAM}$diverged')],
+        )))
+
+        assert report.held_units == {f'{_PROGRAM}$would_replay', f'{_PROGRAM}$pinned'}
 
     def test_decided_counts_each_reason(self):
         report = _units_report(
