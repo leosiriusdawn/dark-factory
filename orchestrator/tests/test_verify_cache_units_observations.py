@@ -814,6 +814,57 @@ class TestPaths:
         assert observed.reasons == {R.UNRESOLVED_PATH}
         assert observed.observations == ()
 
+    @pytest.mark.defect('review:15614:1fbc0c951f7c')
+    @pytest.mark.parametrize('given', [
+        pytest.param('{canon}//../flag', id='second-root-slash-after'),
+        pytest.param('{root}//../flag', id='root-slash-after'),
+        pytest.param('/{canon}/../flag', id='second-root-slash-before'),
+        pytest.param('/{root}/../flag', id='root-slash-before'),
+        pytest.param('{canon_parent}/./ws/../flag', id='second-root-dot-within'),
+    ])
+    def test_a_dotdot_path_that_climbs_out_is_unresolved_however_the_root_is_spelled(
+        self, scene: _Scene, given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root, canon_parent=canon.parent)
+
+        observed = _observe(scene, _trace(_absent(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        assert observed.reasons == {R.UNRESOLVED_PATH}
+        assert observed.observations == ()
+
+    @pytest.mark.defect('review:15614:1fbc0c951f7c')
+    @pytest.mark.parametrize('given', [
+        pytest.param('{root}//flag', id='root-slash-after'),
+        pytest.param('{canon}//flag', id='second-root-slash-after'),
+        pytest.param('/{root}/flag', id='root-slash-before'),
+        pytest.param('/{canon}/flag', id='second-root-slash-before'),
+        pytest.param('{root}/./flag', id='root-dot-after'),
+        pytest.param('{canon_parent}/./ws/flag', id='second-root-dot-within'),
+    ])
+    def test_a_path_in_the_checkout_is_stored_by_its_names_however_the_root_is_spelled(
+        self, scene: _Scene, given: str,
+    ) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root, canon_parent=canon.parent)
+
+        observed = _observe(scene, _trace(_absent(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ABSENT, 'flag')]
+
+    @pytest.mark.parametrize('given', [
+        pytest.param('{root}/', id='root'), pytest.param('{canon}//', id='second-root'),
+    ])
+    def test_a_root_itself_with_a_trailing_slash_is_stored_as_the_root(self, scene: _Scene, given: str) -> None:
+        canon = _a_second_root_seen_empty(scene)
+        path = given.format(canon=canon, root=scene.root)
+
+        observed = _observe(scene, _trace(_probe(path)), started_ns=time.time_ns(), second_roots=(canon,))
+
+        _recordable(observed)
+        assert _stored(observed) == [(K.ASKED, '.')]
+
     @pytest.mark.defect('followup:15603:5290500775e2e0fe')
     def test_a_dotdot_path_that_climbs_out_is_unresolved_even_with_the_kernels_own_path_for_it(
         self, scene: _Scene,
