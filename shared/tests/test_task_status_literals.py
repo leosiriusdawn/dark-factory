@@ -133,6 +133,18 @@ def test_the_scanner_flags_each_seeded_comparison_and_no_control():
     )
 
 
+def test_the_scans_text_gate_admits_each_seeded_comparison():
+    lines = SEEDED_FIXTURE.read_text(encoding='utf-8').splitlines()
+    seeded_code = [line[:marker.start()].strip() for line in lines if (marker := _SEEDED_MARKER.search(line))]
+    hidden = [code for code in seeded_code if not any(token in code for token in SCAN_TOKENS)]
+
+    assert seeded_code, f'{SEEDED_FIXTURE} seeds no comparison'
+    assert not hidden, (
+        'the scan parses only files that spell a SCAN_TOKENS entry, so it could not see:\n'
+        + '\n'.join(f'  {code}' for code in hidden)
+    )
+
+
 def test_no_task_status_literal_comparison_under_the_scan_roots():
     roots = [REPO_ROOT / root for root in SCAN_ROOTS]
     missing = [root for root, path in zip(SCAN_ROOTS, roots, strict=True) if not path.is_dir()]
