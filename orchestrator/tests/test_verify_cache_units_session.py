@@ -4,13 +4,15 @@ saved pass, with every observation asked through an injected ask."""
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _verify_cache_test_units import NOW, PROGRAM, build, run, rust_unit, session
+from _verify_cache_unit_dirs import write_later_run
 
 from orchestrator.verify_cache.units import collector, decide, journal, parts
 from orchestrator.verify_cache.units import documents as docs
@@ -75,16 +77,19 @@ class Scene:
     def ran(
         self, test_unit: str, unit_dir: str, *, exit_code: int = 0, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
         attempt: int = 1, command_matched: bool | None = None, env: Mapping[str, str] | None = None,
-        observations: tuple[parts.Observation, ...] = (TRACKED,),
+        observations: tuple[parts.Observation, ...] = (TRACKED,), later: Sequence[int] = (), stopped: bool = False,
     ) -> collector.CollectedUnit:
+        """One attempt of *test_unit*, and a later run that ended with each exit code of *later*."""
         self.entered(test_unit, unit_dir, unit_class=unit_class, attempt=attempt, command_matched=command_matched)
-        journal.append(self.directory, journal.Ended(unit_dir, exit_code, None, False, 0.25, 0.5))
-        reasons = {NR.FAILED} if exit_code else set()
+        journal.append(self.directory, journal.Ended(unit_dir, exit_code, None, stopped, 0.25, 0.5))
+        for number, code in enumerate(later, start=1):
+            write_later_run(self.directory, unit_dir, number, exit_code=code)
+        reasons = {NR.INCOMPLETE} if stopped else {NR.FAILED} if exit_code else set()
         if attempt > 1:
             reasons.add(NR.LATER_ATTEMPT)
         collected = collector.CollectedUnit(
             test_unit=test_unit, unit_class=unit_class, unit_dir=unit_dir, attempt=attempt,
-            ended=E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
+            ended=E.STOPPED if stopped else E.PASSED if exit_code == 0 else E.FAILED, exit_code=exit_code, signal=None,
             started_at=NOW + timedelta(seconds=self.clock_ns), wall_seconds=0.5, cpu_seconds=0.25,
             tracer_cpu_seconds=0.125, command=_command(test_unit, env),
             outputs=(parts.RecordedOutput(collector.output_placeholder(1), b'out\n'),),
@@ -314,9 +319,9 @@ def test_a_replayed_unit_whose_shared_observation_changed_voids_the_session(scen
 
     report = scene.report()
 
-    assert report.divergences == (
-        docs.Divergence(docs.DivergenceKind.SHARED_PATH, unit, docs.TestUnitClass.RUST, None, None),
-    )
+    assert report.divergences == (docs.Divergence(
+        docs.DivergenceKind.SHARED_PATH, unit, docs.TestUnitClass.RUST, parts.ObservationSet((TRACKED, SHARED)), None,
+    ),)
     assert report.void
 
 
@@ -414,3 +419,97 @@ def test_a_pass_document_that_cannot_be_typed_is_refused_as_a_document(scene: Sc
 
     with pytest.raises(docs.DocumentError, match='pass'):
         scene.report()
+
+
+# --- divergences (A8.6) --------------------------------------------------------------------------------
+
+DK, LR = docs.DivergenceKind, docs.LaterRunOutcome
+#: Read in place of TRACKED by the run whose observations a case tells apart from its recording's.
+ELSEWHERE = parts.Observation(K.TRACKED, 'crates/reify-eval/data/plate.json', 'blob:2e 100644')
+
+
+def test_a_would_be_replay_that_failed_with_two_later_failures_is_a_missed_input(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY)
+    scene.ran(unit, 'u-missed', exit_code=7, command_matched=True, observations=(TRACKED, ELSEWHERE), later=(7, 7))
+
+    report = scene.report()
+
+    assert report.divergences == (docs.Divergence(
+        DK.MISSED_INPUT, unit, docs.TestUnitClass.RUST, parts.ObservationSet((TRACKED,)),
+        parts.ObservationSet((TRACKED, ELSEWHERE)), (LR.FAILED, LR.FAILED),
+    ),)
+    reported = _unit(report, unit)
+    assert (reported.decision, reported.reason, reported.ended) == (D.WOULD_REPLAY, R.HELD, E.FAILED)
+    assert (report.checked, report.held_units, report.void) == (1, frozenset(), False)
+
+
+def test_the_later_runs_are_neither_units_nor_attempts_nor_recorded_nor_counted(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY)
+    scene.ran(unit, 'u-failed', exit_code=7, command_matched=True)
+    before = scene.report()
+
+    for number, code in enumerate((0, 0), start=1):
+        write_later_run(scene.directory, 'u-failed', number, exit_code=code)
+
+    after = scene.report()
+    assert [divergence.kind for divergence in after.divergences] == [DK.UNSTABLE_RESULT]
+    assert replace(after, divergences=before.divergences) == before, 'the units, recordings and counts are the same'
+
+
+def test_a_pinned_unit_is_compared_as_in_log(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.RUN, reason=R.PINNED)
+    scene.ran(unit, 'u-pinned', exit_code=7, command_matched=True, later=(7, 0, 7))
+
+    assert [divergence.kind for divergence in scene.report().divergences] == [DK.MISSED_INPUT]
+
+
+def test_a_unit_that_ran_because_its_replay_could_not_be_read_is_compared_too(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.REPLAY)
+    scene.ran(unit, 'u-fault', exit_code=7, command_matched=True)
+
+    report = scene.report()
+
+    assert _unit(report, unit).reason is R.FAULT
+    assert [divergence.kind for divergence in report.divergences] == [DK.UNCLASSIFIED]
+
+
+@pytest.mark.parametrize(('decision', 'reason', 'ran'), [
+    (D.WOULD_REPLAY, R.HELD, {'command_matched': False, 'env': {**START.env, 'DF_NEW': 'x'}}),
+    (D.RUN, R.PINNED, {'command_matched': False}), (D.RUN, R.NO_RECORDING, {}),
+    (D.WOULD_REPLAY, R.HELD, {'command_matched': True, 'stopped': True}),
+], ids=['command-differed', 'pinned-and-command-differed', 'held-nothing', 'stopped-by-the-runner'])
+def test_a_failure_that_says_nothing_of_a_recording_is_no_divergence(
+    scene: Scene, decision: docs.TestUnitDecision, reason: docs.DecisionReason, ran: dict[str, Any],
+) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, decision, reason=reason)
+    scene.ran(unit, 'u-failed', exit_code=7, **ran)
+
+    assert scene.report().divergences == ()
+
+
+def test_a_unit_that_passed_reading_a_file_its_recording_does_not_name_diverged_and_is_recorded(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY)
+    scene.ran(unit, 'u-elsewhere', command_matched=True, observations=(TRACKED, ELSEWHERE))
+
+    report = scene.report()
+
+    assert [divergence.kind for divergence in report.divergences] == [DK.UNSTABLE_OBSERVATIONS]
+    assert len(_recordings(report, unit)) == 1
+    assert (report.checked, report.held_units) == (1, frozenset())
+
+
+def test_a_later_attempt_changes_no_divergence(scene: Scene) -> None:
+    unit = rust_unit(TESTS[1])
+    scene.decided(unit, D.WOULD_REPLAY)
+    scene.ran(unit, 'u-first', exit_code=7, command_matched=True, later=(7, 7))
+    before = scene.report().divergences
+
+    scene.ran(unit, 'u-second', attempt=2)
+
+    assert len(before) == 1 and scene.report().divergences == before
