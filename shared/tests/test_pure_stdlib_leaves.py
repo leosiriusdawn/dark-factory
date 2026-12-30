@@ -32,8 +32,15 @@ DESIGN.
   - ``sys.stdlib_module_names`` supplies the exact stdlib set (it includes
     private stdlib modules like ``_abc``), so no underscore heuristic is
     needed. A pydantic-injected ``cython_runtime`` is correctly flagged.
+  - One child, ``leading_pure_leaves``, vouches for every leaf before the first
+    impure one. It drops each loaded ``shared`` module between leaves, so each
+    leaf is imported first, as in its own interpreter, and one that cannot be,
+    because of an import cycle, is still caught. It stops at the first leaf that
+    leaks or fails to import: what that leaf loaded stays loaded, and would hide
+    the same leak in a later one.
   - Parametrized per leaf, so a regression names the offending module rather
-    than failing the package as a whole.
+    than failing the package as a whole. A leaf that child did not vouch for is
+    measured in a child of its own.
 
 References:
   - shared/tests/test_verify_admission.py:188 (``python -c`` child pattern)
@@ -47,6 +54,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -173,17 +181,42 @@ PURE_STDLIB_LEAVES = (
     'write_queue_statuses',
 )
 
-# Child program: snapshot sys.modules, import argv[1], report the top-level
-# names that appeared and are neither stdlib nor `shared` itself, as JSON.
-_CHILD_SRC = """
+# The head of both child programs below: snapshot sys.modules, import a target,
+# return the top-level names that appeared and are neither stdlib nor `shared`.
+_THIRD_PARTY_ADDED_BY_SRC = """
 import importlib
 import json
 import sys
 
-before = set(sys.modules)
-importlib.import_module(sys.argv[1])
-added = {name.split('.')[0] for name in set(sys.modules) - before}
-print(json.dumps(sorted(added - set(sys.stdlib_module_names) - {'shared'})))
+
+def third_party_added_by(target):
+    before = set(sys.modules)
+    importlib.import_module(target)
+    added = {name.split('.')[0] for name in set(sys.modules) - before}
+    return sorted(added - set(sys.stdlib_module_names) - {'shared'})
+
+
+"""
+
+# Child program: report what importing argv[1] adds, as JSON.
+_CHILD_SRC = _THIRD_PARTY_ADDED_BY_SRC + """
+print(json.dumps(third_party_added_by(sys.argv[1])))
+"""
+
+# Child program: import each of argv[1:] with no `shared` module loaded, and
+# report, as JSON, those before the first that adds a third-party name or fails.
+_LEADING_PURE_CHILD_SRC = _THIRD_PARTY_ADDED_BY_SRC + """
+pure = []
+for target in sys.argv[1:]:
+    for name in [name for name in sys.modules if name.split('.')[0] == 'shared']:
+        del sys.modules[name]
+    try:
+        if third_party_added_by(target):
+            break
+    except BaseException:
+        break
+    pure.append(target)
+print(json.dumps(pure))
 """
 
 # Child program: import `shared` and report which `shared.<submodule>` modules it
@@ -238,6 +271,17 @@ def _third_party_after_import(target: str) -> list[str]:
     return run_python_child(_CHILD_SRC, target)
 
 
+def leading_pure_leaves(leaves: Sequence[str]) -> list[str]:
+    """The *leaves*, in order, that one fresh interpreter proves pure, up to the first that is not."""
+    pure = run_python_child(_LEADING_PURE_CHILD_SRC, *(f'shared.{leaf}' for leaf in leaves))
+    return [target.removeprefix('shared.') for target in pure]
+
+
+@pytest.fixture(scope='module')
+def leaves_vouched_for() -> frozenset[str]:
+    return frozenset(leading_pure_leaves(PURE_STDLIB_LEAVES))
+
+
 @pytest.mark.parametrize(('leaves', 'vouched_for'), [
     pytest.param(['locking', 'psi'], ['locking', 'psi'], id='all-pure'),
     pytest.param(['locking', 'config_models', 'psi'], ['locking'], id='stops-at-a-leak'),
@@ -249,8 +293,10 @@ def test_one_interpreter_vouches_for_the_leaves_before_the_first_impure_one(leav
 
 
 @pytest.mark.parametrize('leaf', PURE_STDLIB_LEAVES)
-def test_leaf_imports_without_third_party(leaf):
+def test_leaf_imports_without_third_party(leaf, leaves_vouched_for):
     """`import shared.<leaf>` must load zero third-party packages."""
+    if leaf in leaves_vouched_for:
+        return
     leaked = _third_party_after_import(f'shared.{leaf}')
     assert leaked == [], (
         f'shared.{leaf} is designated a pure-stdlib leaf but importing it '
