@@ -219,8 +219,8 @@ async def test_a_missed_input_is_counted_on_the_row_evicted_pinned_shown_and_run
     dispatcher = _Dispatcher(tmp_path, _SIZED)
     first = await dispatcher.verify()
     assert first.passed, first.summary
-    await dispatcher.recorded(first)
-    assert list(await dispatcher.units.store.recordings([_SIZED_UNIT])) == [_SIZED_UNIT]
+    _, fields = await dispatcher.recorded(first)
+    assert list(await dispatcher.units.store.recordings([_SIZED_UNIT])) == [_SIZED_UNIT], fields
     (dispatcher.checkout / _SIZED_DATA).write_text('no longer five\n')
 
     second = await dispatcher.verify()
