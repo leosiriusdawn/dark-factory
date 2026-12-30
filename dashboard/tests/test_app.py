@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
+from _escalations_wire_read import held_row
 from _provider_health_node import read_provider_health_in_node
 from _task_rows import complete_task_row
 from _task_units import measured_unit
@@ -1623,15 +1624,6 @@ def _get_both(client, canned) -> tuple[dict, dict]:
     return escalations.json(), analytics.json()
 
 
-def _row(body: dict, esc_id: str) -> dict:
-    return next(
-        row
-        for sub in body['ESCALATIONS']['subsections']
-        for row in sub['escalations']
-        if row['id'] == esc_id
-    )
-
-
 _WIRE_KEYS = {'value', 'as_of', 'state', 'reason', 'freshness_bound_seconds'}
 
 
@@ -1734,7 +1726,7 @@ def test_escalation_cards_read_task_lookup(client, tmp_path, escalation_caches):
     with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
         body = client.get('/api/v2/dashboard/escalations').json()
 
-    terminal = _row(body, 'esc-3-1')['task']
+    terminal = held_row(body, 'esc-3-1')['task']
     assert set(terminal) == _WIRE_KEYS
     assert terminal['state'] == 'fresh'
     assert (terminal['value']['title'], terminal['value']['status']) == ('task 3', 'done')
@@ -1744,14 +1736,14 @@ def test_escalation_cards_read_task_lookup(client, tmp_path, escalation_caches):
     ]
     assert len(reads_of_3) == 1
 
-    absent = _row(body, 'esc-999-1')['task']
+    absent = held_row(body, 'esc-999-1')['task']
     assert (absent['value'], absent['state']) == (None, 'unknown')
     assert '999' in absent['reason']
 
-    non_numeric = _row(body, 'esc-x-1')['task']
+    non_numeric = held_row(body, 'esc-x-1')['task']
     assert (non_numeric['value'], non_numeric['state']) == (None, 'unknown')
     assert 'not a number' in non_numeric['reason']
-    assert 'task_unresolved' not in _row(body, 'esc-3-1')
+    assert 'task_unresolved' not in held_row(body, 'esc-3-1')
 
 
 def test_a_reconciliation_row_belongs_to_the_root_its_task_is_active_in(
@@ -1768,15 +1760,15 @@ def test_a_reconciliation_row_belongs_to_the_root_its_task_is_active_in(
                new=_canned_tasks((11, 'in-progress'), (3, 'done'))):
         body = client.get('/api/v2/dashboard/escalations').json()
 
-    orch_row = _row(body, 'esc-11-1')
+    orch_row = held_row(body, 'esc-11-1')
     assert orch_row['project'] == 'projA'
     assert orch_row['task']['value']['title'] == 'task 11'
 
-    recon_row = _row(body, 'esc-11-2')
+    recon_row = held_row(body, 'esc-11-2')
     assert recon_row['project'] == 'projA'
     assert recon_row['task']['value']['title'] == 'task 11'
 
-    orphan = _row(body, 'esc-3-1')
+    orphan = held_row(body, 'esc-3-1')
     assert orphan['project'] is None
     assert (orphan['task']['value'], orphan['task']['state']) == (None, 'unknown')
     assert 'no owning project' in orphan['task']['reason']
@@ -1794,7 +1786,7 @@ def test_each_root_reads_its_own_cards(client, tmp_path, escalation_caches):
     with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
         body = client.get('/api/v2/dashboard/escalations').json()
 
-    row_a, row_b = _row(body, 'esc-a1'), _row(body, 'esc-b1')
+    row_a, row_b = held_row(body, 'esc-a1'), held_row(body, 'esc-b1')
     assert (row_a['project'], row_a['task']['value']['id']) == ('projA', 11)
     assert (row_b['project'], row_b['task']['value']['id']) == ('projB', 22)
     assert sorted(
@@ -1933,7 +1925,7 @@ def test_a_hung_card_read_bounds_the_escalations_request(client, tmp_path, monke
 
     assert first.status_code == 200
     assert elapsed < 5.0, f'two polls took {elapsed:.1f}s against a 0.3s lookup budget'
-    card = _row(first.json(), 'esc-3-1')['task']
+    card = held_row(first.json(), 'esc-3-1')['task']
     assert (card['value'], card['state']) == (None, 'unknown')
     assert card['reason'].startswith(task_lookup.LOOKUP_BUDGET_REASON)
     assert len(canned.calls_to('get_task')) == 2, 'a timed-out read must not be cached'

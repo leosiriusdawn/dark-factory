@@ -37,6 +37,10 @@ const { expandSchedulerWire: expandSchedulerPayload } = window.DF_SCHEDULER_WIRE
 // for the same reason: tasks_wire.js owns the bare name.
 const { expandTasksSnapshot: expandTasksPayload } = window.DF_TASKS_WIRE;
 
+// escalations_wire.js's inverse of the compact /escalations ESCALATIONS block.
+// RENAMED for the same reason: escalations_wire.js owns the bare name.
+const { expandEscalations: expandEscalationsPayload } = window.DF_ESCALATIONS_WIRE;
+
 // How the wire delivers a key: 'plain' is a bare value, 'datum' is the
 // five-key envelope data/datum.py::Datum.to_wire() emits. Two shared frozen
 // objects rather than a fresh literal per row — a spec is a declaration, not
@@ -100,7 +104,7 @@ function endpointsFor(win) {
     [`/api/v2/dashboard/burndown?window=${w}`]:       { 'BURNDOWN': PLAIN, 'BURNDOWN_BY_PROJECT': PLAIN },
     '/api/v2/dashboard/curator':                      { 'CURATOR_STATE': PLAIN },
     '/api/v2/dashboard/scheduler':                    { 'SCHEDULER': decodedBy(expandSchedulerPayload) },
-    '/api/v2/dashboard/escalations':                  { 'ESCALATIONS': PLAIN },
+    '/api/v2/dashboard/escalations':                  { 'ESCALATIONS': decodedBy(expandEscalationsPayload) },
     '/api/v2/dashboard/escalation-analytics':         { 'ESCALATION_ANALYTICS': PLAIN },
     '/api/v2/dashboard/memory-evals':                 { 'MEMORY_EVALS': PLAIN },
     '/api/v2/dashboard/prds':                         { 'PRD_VIEW': PLAIN, 'PRD_CONTENTION': PLAIN },
@@ -364,6 +368,9 @@ window.DF_DATA = {
   // ESCALATIONS is an object (not a captured top-level array), so it is NOT
   // added to STABLE_ARRAY_KEYS. applyKey replaces the reference on each poll;
   // tab_escalations.jsx reads through DF_DATA.ESCALATIONS per render.
+  // The wire's rows are compact (dashboard/src/dashboard/data/
+  // escalations_wire.py::compact_escalations); escalations_wire.js expands
+  // them on arrival, so DF_DATA always holds full rows.
   ESCALATIONS: {
     subsections: [],
     summary: {

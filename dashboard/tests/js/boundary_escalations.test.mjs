@@ -32,3 +32,28 @@ for (const generation of ['a', 'b']) {
     assert.equal(pill.as_of, strip.as_of, 'the pill and the strip must count one walk');
   });
 }
+
+test('the served compact ESCALATIONS lands in DF_DATA as full rows', async () => {
+  const client = loadClient();
+  const body = payload('escalations_a');
+  const served = structuredClone(body.ESCALATIONS);
+  const populated = served.subsections.filter(sub => sub.escalations.length > 0);
+  assert.ok(populated.length > 0, 'the served body lists no escalation');
+  for (const sub of populated) {
+    assert.ok(sub.row_defaults, `${sub.id} is served without row_defaults, so this pin would pass undecoded`);
+    assert.ok(sub.escalations.every(row => !('task' in row)), `${sub.id} is served with whole task Datums`);
+  }
+
+  assert.equal(await applyServed(client, ESCALATIONS, body), 'applied');
+
+  const landed = client.window.DF_DATA.ESCALATIONS;
+  const rows = landed.subsections.flatMap(sub => sub.escalations);
+  assert.equal(rows.length, populated.flatMap(sub => sub.escalations).length);
+  for (const row of rows) {
+    assert.equal(typeof row.status, 'string', row.id);
+    assert.deepEqual(
+      Object.keys(row.task).sort(), ['as_of', 'freshness_bound_seconds', 'reason', 'state', 'value'], row.id,
+    );
+  }
+  assert.deepEqual(landed, client.window.DF_ESCALATIONS_WIRE.expandEscalations(served));
+});

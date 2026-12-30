@@ -1011,6 +1011,9 @@ def shape_escalations(
     ``skipped`` (the queue's unreadable files) and ``summary.skipped_count``
     sit beside the counts they qualify (INV-2), copied so the payload never
     aliases the builder's lists.
+
+    The rows are full; ``api/escalations.py`` compacts them for the wire
+    through :mod:`dashboard.data.escalations_wire`.
     """
     out_subsections: list[dict[str, Any]] = []
     for sub in queues.get('subsections') or []:

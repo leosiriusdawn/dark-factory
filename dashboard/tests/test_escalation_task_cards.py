@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from _canned_mcp import CannedMCP, _raw_row
 from _escalation_rows import escalation_queue_row
+from _escalations_wire_read import held_row
 from _served_reads import forget_served_reads
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -55,15 +56,6 @@ def _config_filing(root, task_ids: dict[str, str]) -> DashboardConfig:
     return config
 
 
-def _task(body: dict, esc_id: str) -> dict:
-    return next(
-        row['task']
-        for sub in body['ESCALATIONS']['subsections']
-        for row in sub['escalations']
-        if row['id'] == esc_id
-    )
-
-
 def test_a_card_carries_only_id_title_and_status(client, tmp_path):
     """A terminal card (one get_task) and an active card (the snapshot) both ship three fields."""
     client.app.state.config = _config_filing(tmp_path, {'esc-3-1': '3', 'esc-11-1': '11'})
@@ -93,9 +85,34 @@ def test_a_card_carries_only_id_title_and_status(client, tmp_path):
         ('esc-3-1', {'id': 3, 'title': 'task 3', 'status': 'done'}),
         ('esc-11-1', {'id': 11, 'title': 'task 11', 'status': 'in-progress'}),
     ):
-        task = _task(body, esc_id)
+        task = held_row(body, esc_id)['task']
         assert task['state'] == 'fresh', esc_id
         assert task['value'] == card, esc_id
+
+
+def test_the_route_serves_each_queue_s_rows_compact(client, tmp_path):
+    client.app.state.config = _config_filing(
+        tmp_path, {'esc-3-1': '3', 'esc-11-1': '11', 'esc-x-1': 'not-a-number'},
+    )
+    canned = CannedMCP(
+        rows=[_raw_row(3, 'in-progress'), _raw_row(11, 'in-progress')],
+        status_map={3: 'in-progress', 11: 'in-progress'},
+        status_page_size=2000,
+    )
+
+    with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+        resp = client.get('/api/v2/dashboard/escalations')
+
+    assert resp.status_code == 200
+    [sub] = [
+        sub for sub in resp.json()['ESCALATIONS']['subsections'] if sub['kind'] == 'orchestrator'
+    ]
+    defaults = sub['row_defaults']
+    assert (defaults['status'], defaults['category']) == ('pending', 'design_concern')
+    assert {row['id'] for row in sub['escalations']} == {'esc-3-1', 'esc-11-1', 'esc-x-1'}
+    for row in sub['escalations']:
+        assert not row.keys() & {'status', 'category', 'task'}, row['id']
+    assert sorted(envelope['state'] for envelope in sub['card_envelopes']) == ['fresh', 'unknown']
 
 
 _MEASURED_AT = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
