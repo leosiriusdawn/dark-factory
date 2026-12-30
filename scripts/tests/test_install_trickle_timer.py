@@ -272,8 +272,8 @@ def test_a_night_is_bounded_so_the_next_elapse_finds_the_unit_inactive(unit_valu
     (delay,) = unit_values(
         TEMPLATES_DIR / "legibility-trickle@.timer", "Timer", "RandomizedDelaySec")
 
-    assert (_PRE_LANDING_BUDGET_SECS + LANDING_TIMEOUT_SECS + _LANDING_OVERRUN_SECS
-            <= int(start_timeout))
+    assert int(start_timeout) >= (
+        _PRE_LANDING_BUDGET_SECS + LANDING_TIMEOUT_SECS + _LANDING_OVERRUN_SECS)
     assert int(start_timeout) + int(delay) < _SECONDS_PER_DAY
 
 
