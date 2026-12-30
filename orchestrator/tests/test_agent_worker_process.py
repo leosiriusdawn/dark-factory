@@ -534,6 +534,41 @@ class TestALostConnectionLosesNothing:
         assert f'transcript/{spec.launch.session_id}.jsonl' in files
         assert len(machine.cli_runs(spec)) == 1
 
+    async def test_a_start_that_loses_to_another_connection_starts_nothing(self, machine: _Machine) -> None:
+        spec = machine.spec()
+
+        async with machine.connection(spec) as controller:
+            await controller.prepare(_MANIFEST, _OBJECTS)
+            await controller.until(Ready)
+            with machine.attempt(spec).supervision():
+                await controller.start(_CREDENTIAL)
+                lost = await controller.until(Status)
+                assert machine.cli_runs(spec) == []
+            await controller.start(_CREDENTIAL)
+            await controller.until(Seal)
+
+        assert lost.phase is Phase.READY
+        assert len(machine.cli_runs(spec)) == 1
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root writes a read-only directory')
+    async def test_a_worker_that_cannot_seal_hangs_up_and_the_next_one_settles_it(self, machine: _Machine) -> None:
+        machine.install_cli(waits_for=_RELEASE)
+        spec = machine.spec()
+
+        async with machine.started(spec) as controller:
+            directory = machine.attempt(spec).workspace_dir.parent
+            directory.chmod(0o500)
+            machine.release(spec)
+            with pytest.raises(AssertionError, match='hung up'):
+                await controller.until(Seal)
+            assert await controller.exit_status() == 1
+        directory.chmod(0o700)
+        async with machine.connection(spec) as later:
+            manifest, _ = await _collected(later)
+
+        assert isinstance(manifest.outcome, Interrupted)
+        assert len(machine.cli_runs(spec)) == 1
+
     async def test_a_cancel_of_an_older_generation_leaves_the_newer_one_running(self, machine: _Machine) -> None:
         machine.install_cli(waits_for=_RELEASE)
         older = machine.spec()

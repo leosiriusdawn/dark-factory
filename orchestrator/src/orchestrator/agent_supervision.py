@@ -26,6 +26,7 @@ from typing import Any, Final
 from pydantic import TypeAdapter
 from shared.cgroup_placement import CgroupPlacement
 from shared.claude_runner import run_cli_subprocess
+from shared.proc_group import reap_process_groups, scan_process_groups_under_path
 from shared.secret_env import AGENT_CREDENTIAL_VAR, secret_env_values
 from shared.secret_redaction import redact_json, redaction_needles
 
@@ -48,7 +49,7 @@ from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.descendant_processes import adopt_orphans, stop_descendants
 
-__all__ = ['AttemptSupervisor', 'seal_unlaunched']
+__all__ = ['AttemptSupervisor', 'seal_unlaunched', 'settle_abandoned']
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,37 @@ class AttemptSupervisor:
 
     async def _seal_unlaunched(self, reason: str) -> None:
         await asyncio.to_thread(seal_unlaunched, self._attempt, reason, boot_id=self._boot_id)
+
+
+async def settle_abandoned(
+    attempt: StoredAttempt, workspace: AgentWorkspace, *, policy: TransportPolicy, boot_id: str,
+) -> None:
+    """End and seal an *attempt* that was started, and whose supervisor died before it could seal it.
+
+    What the dead supervisor left has other parents now, so it is found by what
+    it uses: every process group with its working directory or an open file in
+    the workspace. Raises ``AttemptUnresolved``, and seals nothing, if one of
+    them could not be ended, and ``SupervisedElsewhere`` if somebody runs it after all.
+    """
+    with attempt.supervision():
+        if (await asyncio.to_thread(attempt.record)).phase not in (Phase.STARTING, Phase.RUNNING):
+            return
+        await asyncio.to_thread(_end_whatever_uses, attempt)
+        # The credential died with its supervisor; the controller's own archive redacts what is kept once more.
+        await asyncio.to_thread(
+            _seal_finished, attempt, workspace, Interrupted(reason='the worker that ran it died'),
+            ExitEvidence.PROCESS_GROUP_EMPTY, policy=policy, secrets=secret_env_values(os.environ), boot_id=boot_id,
+        )
+
+
+def _end_whatever_uses(attempt: StoredAttempt) -> None:
+    def groups() -> set[int]:
+        return scan_process_groups_under_path(attempt.workspace_dir, exclude_pgids={os.getpgrp()})
+
+    reap_process_groups(groups(), grace_secs=_STOP_GRACE_SECS)
+    if survivors := groups():
+        raise AttemptUnresolved(
+            attempt.request.request_id, f'process groups {sorted(survivors)} still use {attempt.workspace_dir}')
 
 
 def seal_unlaunched(attempt: StoredAttempt, reason: str, *, boot_id: str) -> None:

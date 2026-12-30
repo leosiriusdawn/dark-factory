@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import pwd
@@ -49,6 +50,7 @@ from orchestrator.agent_protocol import (
     Progress,
     ProtocolViolation,
     Ready,
+    Reap,
     Received,
     Seal,
     SealedManifest,
@@ -60,9 +62,14 @@ from orchestrator.agent_protocol import (
     WorkerIdentity,
     pins_of,
 )
-from orchestrator.agent_supervision import AttemptSupervisor, seal_unlaunched
+from orchestrator.agent_supervision import AttemptSupervisor, seal_unlaunched, settle_abandoned
 from orchestrator.agent_worker_profiles import ProfileRefused, profile_for
-from orchestrator.agent_worker_store import StoredAttempt, SupervisedElsewhere, WorkerStore
+from orchestrator.agent_worker_store import (
+    StoredAttempt,
+    SupervisedElsewhere,
+    WorkerStore,
+    WrongPhase,
+)
 from orchestrator.agent_workspace import AgentWorkspace, WorkspaceRefused
 from orchestrator.deployed_sha import checkout_head, resolve_code_checkout
 
@@ -92,13 +99,15 @@ class AgentWorker:
         self._identity = identity
         self._attempt: StoredAttempt | None = None
         self._supervisor: AttemptSupervisor | None = None
+        """What runs the attempt, if the start that counted came over this connection."""
         self._run: asyncio.Task[None] | None = None
-        """The attempt this process runs, if the start came over this connection."""
         self._watch: asyncio.Task[None] | None = None
         """The look-out for the seal of an attempt that another process runs."""
         self._heard = True
         """Whether anybody still takes what this side says."""
         self._ended = asyncio.Event()
+        self._unresolved = False
+        """Whether something of an attempt may still run that this worker could not end."""
 
     async def serve(self) -> bool:
         """Answer the peer until it is gone, then see an attempt started here to its seal.
@@ -122,8 +131,9 @@ class AgentWorker:
 
     async def terminate(self, reason: str) -> None:
         """Stop what runs here, and end the conversation once its seal was sent."""
-        if self._supervisor is not None and self._run is not None:
+        if self._supervisor is not None:
             self._supervisor.stop(reason)
+        if self._run is not None:
             await asyncio.wait({self._run})
         self._ended.set()
 
@@ -134,7 +144,7 @@ class AgentWorker:
             except AttemptUnresolved as unresolved:
                 logger.error('%s', unresolved)
                 return False
-        return True
+        return not self._unresolved
 
     async def _converse(self) -> bool:
         try:
@@ -197,6 +207,8 @@ class AgentWorker:
                 await self._hand_over()
             case Acknowledge(manifest_digest=digest, stored_at=stored_at):
                 await self._acknowledge(digest, stored_at)
+            case Reap(manifest_digest=digest):
+                await self._reap(digest)
             case Fault():
                 self._heard = False
             case _:
@@ -268,7 +280,7 @@ class AgentWorker:
     async def _start(self, credential: str) -> None:
         """Run the attempt beside this conversation, unless it was started before."""
         attempt = await self._held()
-        if attempt is None or self._run is not None:
+        if attempt is None or self._supervisor is not None:
             return await self._report_status()
         if (await asyncio.to_thread(attempt.record)).phase is not Phase.READY:
             return await self._report_status()
@@ -283,14 +295,44 @@ class AgentWorker:
         self._run = asyncio.create_task(self._supervise(self._supervisor, attempt, credential))
 
     async def _supervise(self, supervisor: AttemptSupervisor, attempt: StoredAttempt, credential: str) -> None:
-        await supervisor.run(credential, on_started=self._report_start)
-        await self._send_seal(attempt)
+        try:
+            await supervisor.run(credential, on_started=self._report_start)
+        except (SupervisedElsewhere, WrongPhase):
+            # A start on another connection came first.
+            self._supervisor = None
+            await self._report_status()
+        except Exception:
+            # Hang up: whoever asks again gets a new worker, and that one settles the attempt.
+            self._ended.set()
+            raise
+        else:
+            await self._send_seal(attempt)
 
     async def _await_seal(self, attempt: StoredAttempt) -> None:
         """Send the seal of an attempt that another process runs, when it appears in the spool."""
         while (await asyncio.to_thread(attempt.record)).phase not in ONCE_SEALED:
             await asyncio.sleep(_SEAL_POLL_SECS)
+            await self._settle_if_abandoned(attempt)
         await self._send_seal(attempt)
+
+    async def _settle_if_abandoned(self, attempt: StoredAttempt) -> None:
+        """Seal an attempt whose worker died; one that cannot be settled stays as far as it got."""
+        if self._supervisor is not None:
+            return
+        if (await asyncio.to_thread(attempt.record)).phase not in _UNDER_WAY:
+            return
+        if await asyncio.to_thread(attempt.is_supervised):
+            return
+        spec = await asyncio.to_thread(attempt.spec)
+        try:
+            await settle_abandoned(
+                attempt, self._workspace_of(attempt, spec), policy=self._stream.policy,
+                boot_id=self._identity.boot_id)
+        except SupervisedElsewhere:
+            pass  # Another connection asked at the same moment, and settles it.
+        except AttemptUnresolved as unresolved:
+            logger.error('%s', unresolved)
+            self._unresolved = True
 
     async def _report_start(self) -> None:
         await self._tell(self._stream.send, Started, started_at=datetime.now(UTC))
@@ -322,6 +364,22 @@ class AgentWorker:
             await asyncio.to_thread(attempt.acknowledge, digest, stored_at)
         await self._report_status()
 
+    async def _reap(self, digest: str) -> None:
+        if (attempt := await self._held()) is not None:
+            try:
+                await attempt.reap(digest, release=functools.partial(self._release, attempt))
+            except (WorkspaceRefused, OSError) as failure:
+                logger.error('attempt %s could not be reaped: %s', attempt.request.request_id, failure)
+        await self._report_status()
+
+    async def _release(self, attempt: StoredAttempt) -> None:
+        """Drop what the attempt's workspace holds in the worker's repository."""
+        try:
+            workspace = self._workspace_of(attempt, await asyncio.to_thread(attempt.spec))
+        except (ProfileRefused, WorkspaceRefused):
+            return  # An attempt refused for its spec never had one.
+        await workspace.remove()
+
     # --- At any time ---
 
     async def _cancel(self, reason: str) -> None:
@@ -348,8 +406,13 @@ class AgentWorker:
         return self._attempt
 
     async def _report_status(self) -> None:
-        """Tell where the attempt stands. Every such answer is made here, from what the spool says now."""
+        """Tell where the attempt stands: the one place that says so, from what the spool holds now.
+
+        One whose worker died is settled first, so nobody is told it runs when nothing runs it.
+        """
         attempt = await self._held()
+        if attempt is not None:
+            await self._settle_if_abandoned(attempt)
         held = None if attempt is None else await asyncio.to_thread(attempt.record)
         phase = Phase.NEW if held is None else held.phase
         await self._tell(
@@ -357,7 +420,7 @@ class AgentWorker:
             spec_digest=None if held is None else held.spec_digest,
             manifest_digest=None if held is None else held.manifest_digest,
         )
-        if attempt is not None and phase in _UNDER_WAY and self._run is None and self._watch is None:
+        if attempt is not None and phase in _UNDER_WAY and self._supervisor is None and self._watch is None:
             self._watch = asyncio.create_task(self._await_seal(attempt))
 
     async def _send_seal(self, attempt: StoredAttempt) -> SealedManifest:
