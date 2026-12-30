@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 from pathlib import Path
+from unittest.mock import ANY
 
 import httpx
 import pytest
@@ -594,17 +596,35 @@ def test_open_mcp_client_resolves_asyncclient_at_call_time(monkeypatch):
     monkeypatch.setattr(httpx, 'AsyncClient', _factory)
 
     assert open_mcp_client() == 'sentinel-client'
-    assert built == [{'follow_redirects': True}]
+    assert built == [{'follow_redirects': True, 'verify': ANY}]
 
 
 def test_open_mcp_client_forwards_extra_kwargs(monkeypatch):
-    """``follow_redirects`` is a DEFAULT, and other kwargs pass through."""
+    """``follow_redirects`` and ``verify`` are DEFAULTS, and other kwargs pass through."""
     built: list[dict] = []
     monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: built.append(kw))
 
-    open_mcp_client(timeout=5, follow_redirects=False)
+    own_context = ssl.create_default_context()
 
-    assert built == [{'timeout': 5, 'follow_redirects': False}]
+    open_mcp_client(timeout=5)
+    open_mcp_client(timeout=5, follow_redirects=False, verify=own_context)
+
+    assert built == [
+        {'timeout': 5, 'follow_redirects': True, 'verify': ANY},
+        {'timeout': 5, 'follow_redirects': False, 'verify': own_context},
+    ]
+
+
+def test_open_mcp_client_gives_every_client_the_same_tls_context(monkeypatch):
+    built: list[dict] = []
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: built.append(kw))
+
+    open_mcp_client()
+    open_mcp_client()
+
+    first, second = (kwargs.get('verify') for kwargs in built)
+    assert isinstance(first, ssl.SSLContext)
+    assert second is first
 
 
 # ---------------------------------------------------------------------------

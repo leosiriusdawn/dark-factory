@@ -10,9 +10,11 @@ script, so no ``httpx.AsyncClient`` is involved at all.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
+import ssl
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -513,6 +515,26 @@ class TestAgainstStubServer:
             await McpSession(server.url, client_name='c').call_tool('update_task', {})
 
         assert excinfo.value.kind is McpFailureKind.UNDECODABLE
+
+    async def test_gathered_calls_build_at_most_one_tls_context(self, monkeypatch):
+        """At most one, not exactly one: an earlier test in this process may have built it."""
+        built: list[ssl.SSLContext] = []
+        create_default_context = ssl.create_default_context
+
+        def recording(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+            built.append(create_default_context(*args, **kwargs))
+            return built[-1]
+
+        monkeypatch.setattr(ssl, 'create_default_context', recording)
+        ids = [str(i) for i in range(5)]
+        with StubMcpServer(stateful=False) as server:
+            session = McpSession(server.url, client_name='c')
+            await session.initialize()
+            await asyncio.gather(*(session.call_tool('get_task', {'id': i}) for i in ids))
+            arrived = server.tool_call_arguments('get_task')
+
+        assert sorted(arguments['id'] for arguments in arrived) == ids
+        assert len(built) <= 1
 
 
 # ---------------------------------------------------------------------------
