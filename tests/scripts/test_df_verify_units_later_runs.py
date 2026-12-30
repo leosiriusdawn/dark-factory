@@ -27,6 +27,7 @@ from orchestrator.verify_cache.units import collector, decide, journal
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.pins import Pin
 from verify_units_scene import (
+    CALL_TIMEOUT_SECONDS,
     WAIT_SECONDS,
     Built,
     Scene,
@@ -34,6 +35,7 @@ from verify_units_scene import (
     collected_of,
     entered_of,
     entries_of,
+    faults_of,
     private_store_of,
     recording_of,
     records_of,
@@ -132,6 +134,44 @@ def _pins(scene: Scene) -> tuple[Pin, ...]:
 
 def _later_directory(session: Mapping[str, str], number: int, unit: str = UNIT) -> Path:
     return journal.later_run_directory(session_dir_of(session), entered_of(session, unit).unit_dir, number)
+
+
+#: Continues a failing Hidden whose $2 is the pids file and $3 an output: it writes the output, and from
+#: its second failure on starts three background trees, one plain, one through timeout and one through
+#: setsid, which each give their command a process group of its own. Each is a shell with a sleeping
+#: child and adds both pids to the file; the script goes on once all three said so over a FIFO.
+OUTPUT_THEN_TREES = r'''echo "run $n" > "$3"; [ "$n" = 1 ] && exit 7
+tree='sleep 600 & echo "$$ $!" >> "$0"; echo up > "$1"; wait'
+up="$TMPDIR/up"; mkfifo "$up"; exec 3<>"$up"
+sh -c "$tree" "$2" "$up" & timeout 300 sh -c "$tree" "$2" "$up" & setsid sh -c "$tree" "$2" "$up" &
+read said <&3; read said <&3; read said <&3
+'''
+
+
+@dataclass(frozen=True)
+class Trees:
+    """A unit that failed once and whose later runs each started OUTPUT_THEN_TREES' trees: its output, the
+    file naming their processes, and the session it runs in."""
+
+    hidden: Hidden
+    output: Path
+    pids: Path
+    session: dict[str, str]
+
+
+def _with_trees(scene: Scene, tmp_path: Path, then: str, *more: Path) -> Trees:
+    """*then* is what a later run does once its trees are up, with *more* as $4 and on."""
+    output, pids = tmp_path / 'one.txt', tmp_path / 'pids'
+    hidden = _hidden(tmp_path, OUTPUT_THEN_TREES + then, pids, output, *more, outputs=(output,))
+    return Trees(hidden, output, pids, _then_edited(scene, hidden))
+
+
+def _none_running(trees: Trees) -> None:
+    """Asserts that the six processes each later run named are all gone."""
+    named = [int(pid) for pid in trees.pids.read_text().split()]
+    later_runs = trees.hidden.times_failed - 1
+    assert later_runs >= 1 and len(named) == 6 * later_runs, (later_runs, named)
+    assert [pid for pid in named if collector.process_running(pid)] == []
 
 
 class TestClassified:
@@ -299,51 +339,71 @@ class TestWhatTheCallerFinds:
             assert program_started(directory / journal.TRACE)
             assert (directory / journal.LATER_OUTPUT).read_text() == f'{number + 1} in {temp}\n{number + 1} complains\n'
 
+    @pytest.mark.defect('review:15451:d85ee20ea9f1')
     def test_later_runs_that_hang_are_stopped_at_their_share_with_every_process_they_started(
         self, scene: Scene, tmp_path: Path,
     ) -> None:
-        pids = tmp_path / 'pids'
-        hidden = _hidden(tmp_path, '[ "$n" = 1 ] && exit 7; sleep 600 & echo "$$ $!" >> "$2"; sleep 600', pids)
-        session = _then_edited(scene, hidden)
+        trees = _with_trees(scene, tmp_path, 'sleep 600')
 
-        ran = scene.call(hidden.arguments(), session)
-        _closed(scene, session)
+        ran = scene.call(trees.hidden.arguments(), trees.session)
+        _none_running(trees)
+        _closed(scene, trees.session)
 
         assert ran.returncode == 7, ran.stderr
-        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,) * 3)
-        _none_running(pids, runs=3)
+        divergence = _divergence(trees.session)
+        assert (divergence.kind, divergence.later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,) * 3)
+        assert trees.output.read_text() == 'run 1\n'
 
+    @pytest.mark.defect('review:15451:d85ee20ea9f1')
+    def test_later_runs_that_end_by_themselves_leave_no_process_they_started(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        trees = _with_trees(scene, tmp_path, 'exit 7')
+
+        ran = scene.call(trees.hidden.arguments(), trees.session)
+        _none_running(trees)
+        _closed(scene, trees.session)
+
+        assert ran.returncode == 7, ran.stderr
+        divergence = _divergence(trees.session)
+        assert (divergence.kind, divergence.later_runs) == (K.MISSED_INPUT, (LR.FAILED, LR.FAILED))
+        assert trees.output.read_text() == 'run 1\n'
+
+    def test_a_later_run_that_kills_its_tracer_leaves_no_process_and_is_no_fault(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        trees = _with_trees(
+            scene, tmp_path, r"""kill -KILL "$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/$$/status)"; exit 7""")
+
+        ran = scene.call(trees.hidden.arguments(), trees.session)
+
+        _none_running(trees)
+        assert ran.returncode == 7, ran.stderr
+        assert faults_of(trees.session, UNIT) == []
+
+    @pytest.mark.defect('review:15451:d85ee20ea9f1')
     def test_a_signal_to_the_client_during_a_later_run_ends_it_with_the_first_failures_status(
         self, scene: Scene, tmp_path: Path,
     ) -> None:
-        output, pids, ready = tmp_path / 'one.txt', tmp_path / 'pids', tmp_path / 'ready'
+        ready = tmp_path / 'ready'
         os.mkfifo(ready)
-        failing = ('echo "run $n" > "$2"; [ "$n" = 1 ] && exit 7; sleep 600 & echo "$$ $!" >> "$3"; '
-                   'echo ready > "$4"; sleep 600')
-        hidden = _hidden(tmp_path, failing, output, pids, ready, outputs=(output,))
-        session = _then_edited(scene, hidden)
-        client = scene.start(hidden.arguments(), session)
+        trees = _with_trees(scene, tmp_path, 'echo ready > "$4"; sleep 600', ready)
+        client = scene.start(trees.hidden.arguments(), trees.session)
         try:
             assert ready.read_text() == 'ready\n'
             client.send_signal(signal.SIGTERM)
             client.wait(timeout=WAIT_SECONDS)
+            _none_running(trees)
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(client.pid, signal.SIGKILL)
             client.communicate()
-        _closed(scene, session)
+        _closed(scene, trees.session)
 
         assert client.returncode == 7
-        assert output.read_text() == 'run 1\n'
-        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,))
-        _none_running(pids, runs=1)
-
-
-def _none_running(pids: Path, *, runs: int) -> None:
-    """Asserts that *pids* names two processes of each of *runs* later runs, none of which still runs."""
-    named = [int(pid) for pid in pids.read_text().split()]
-    assert len(named) == 2 * runs, named
-    assert [pid for pid in named if collector.process_running(pid)] == []
+        assert trees.output.read_text() == 'run 1\n'
+        divergence = _divergence(trees.session)
+        assert (divergence.kind, divergence.later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,))
 
 
 class TestWhatIsNotRunAgain:
@@ -376,6 +436,28 @@ class TestWhatIsNotRunAgain:
 
         assert entered_of(session, UNIT).command_matched is False
         self._failed_once(hidden, session)
+
+    def test_a_unit_whose_client_was_started_with_a_child_of_its_own(
+        self, scene: Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Such a child, a job of the shell that became the client, cannot be told from a later run's."""
+        monkeypatch.setenv('PWD', str(scene.checkout))  # as the shell below corrects it, before it starts the client
+        hidden, job = _hidden(tmp_path, 'exit 7'), tmp_path / 'job'
+        session = _then_edited(scene, hidden)
+        with_a_job = 'sleep 600 > /dev/null 2>&1 & echo $! > "$0"; exec "$@"'
+        try:
+            ran = subprocess.run(
+                ['sh', '-c', with_a_job, str(job), str(scene.built.client), *hidden.arguments()], cwd=scene.checkout,
+                env=scene.env(session), capture_output=True, text=True, timeout=CALL_TIMEOUT_SECONDS, check=False,
+            )
+
+            assert ran.returncode == 7, ran.stderr
+            assert entered_of(session, UNIT).command_matched is True
+            self._failed_once(hidden, session)
+            assert len(faults_of(session, UNIT)) == 1
+            assert collector.process_running(int(job.read_text()))
+        finally:
+            os.kill(int(job.read_text()), signal.SIGKILL)
 
     def test_a_unit_the_client_was_told_to_stop(self, scene: Scene, tmp_path: Path) -> None:
         hidden = _hidden(tmp_path, 'echo ready; exec sleep 600')
