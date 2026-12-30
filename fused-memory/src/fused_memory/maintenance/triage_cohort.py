@@ -51,6 +51,7 @@ from fused_memory.services.triage_evidence import (
     SEPARATIONS,
     EvaluatedTrial,
     Phase,
+    SeparationCheck,
     TrialRecord,
     WorkState,
 )
@@ -350,9 +351,9 @@ class CohortOp:
     readers: Mapping[ReaderId, ReaderAnswers] = field(default_factory=lambda: MappingProxyType({}))
     flags: frozenset[OpFlag] = frozenset()
     cost: WriteCost | None = None
-    #: A treated change reached the store as the candidate decided; ``None`` until known.
+    #: A treated change was stored as the candidate decided and a read shows it; ``None`` until known.
     delivered: bool | None = None
-    #: The separated note duplicates, by exact normalized content, a standalone already in scope.
+    #: The separated note duplicates, by exact normalized content, a standalone already in scope; ``None`` until checked.
     duplicate: bool | None = None
     near_duplicate: bool | None = None
     #: The candidate's verdict on this linked write is still being computed: evidence still owed.
@@ -768,9 +769,9 @@ def cohort_ops(
     link whose candidate work is still pending, so an unhashed link is never
     owed one; a link whose work ended without a verdict is priced
     baseline-only, the candidate never having run. A treated separation takes
-    its parent from its withheld link, with no sweep rating, and its delivery
-    is derived from its receipt (:func:`_delivered`); the duplicate checks are
-    left unknown for the caller to supply.
+    its parent from its withheld link, with no sweep rating. A separation's
+    duplicate, and a treated one's delivery (:func:`_delivered`), need the
+    check recorded for its trial and are unknown until it is.
 
     *prior* maps an op id to the op this function returned at the caller's
     previous evaluation, which the caller persisted unchanged; the caller never
@@ -799,6 +800,7 @@ def cohort_ops(
     ops: list[CohortOp] = []
     for trial in trials:
         record, measures, verdict = trial.evidence.record, trial.evidence.measures, trial.evidence.verdict
+        check = trial.evidence.check
         if record.stored_id is None or record.settled_at is None or (measures is not None and measures.excluded):
             continue
         link = baseline_link(trial)
@@ -841,7 +843,8 @@ def cohort_ops(
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
             verdict_pending=pending,
             pair_erased=trial.pair_erased,
-            delivered=_delivered(record, action, arm),
+            delivered=_delivered(record, action, arm, check),
+            duplicate=check.duplicate if separated and check is not None else None,
         )
         if op.owes_evidence:
             op = dataclasses.replace(op, owed_since=_owed_since(op, before, now), last_resolved=kept)
@@ -849,16 +852,22 @@ def cohort_ops(
     return tuple(ops)
 
 
-def _delivered(record: TrialRecord, action: ObservedAction | None, arm: Arm) -> bool | None:
-    """Whether a treated separation reached the store as decided; ``None`` for any other op.
+def _delivered(
+    record: TrialRecord, action: ObservedAction | None, arm: Arm, check: SeparationCheck | None,
+) -> bool | None:
+    """Whether a treated separation reached its reader as decided; ``None`` for any other op.
 
-    Delivered means the receipt stored a standalone, carrying a related-note
-    reference to the pair's parent exactly when the action asked for a preview.
+    The receipt must have stored a standalone, carrying a related-note
+    reference to the pair's parent exactly when the action asked for a preview;
+    then the recorded *check* says whether a read shows it, ``None`` until one
+    is recorded.
     """
     if arm is not Arm.TREATED or action not in SEPARATIONS:
         return None
     wanted = record.parent_id if action is ObservedAction.STANDALONE_WITH_PREVIEW else None
-    return record.linked_parent_id is None and record.related_earlier_id == wanted
+    if record.linked_parent_id is not None or record.related_earlier_id != wanted:
+        return False
+    return None if check is None else check.readable
 
 
 def _last_resolved(before: CohortOp | None) -> ResolvedEvidence | None:
