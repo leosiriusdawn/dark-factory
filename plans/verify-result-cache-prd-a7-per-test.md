@@ -712,6 +712,10 @@ day, and was inside a pass 58% of the time: about 20 CPU-hours a day by arithmet
   written, the tree cannot be provisioned, the observer does not start, or the pass ends without being
   usable, the command exits non-zero naming no test, and the lane files it as a broken command. A pass
   that was killed part-way is tried again, with at most two passes starting within any 24 hours.
+  *Amended 2026-12-30 (task 15649):* a refusal at that bound is not a broken command. It gives the lane no
+  verdict (`shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS`), and exits 1 only when the lane has not
+  said it reads that status. A start that failed was already red on its own lane pass, and one that an
+  orchestrator restart cut short is not a failure. The bound itself is unchanged.
 - *It keeps inside the lane's time limit.* The lane kills a sub-run that outlasts
   `git.offline_lane_run_timeout_secs`, and a killed pass leaves no record. So a pass has one time budget
   taken from that setting: a module whose time limit no longer fits is not started, is recorded as not
