@@ -1,0 +1,743 @@
+"""The wire protocol between the workstation and an agent worker, for one attempt.
+
+``encode_frame`` writes one frame and ``FrameDecoder`` reads frames back from
+whatever pieces a transport delivers; neither does any IO. ``Exchange`` is the
+conversation about one attempt as either peer sees it, and accepts only the
+frame that may come next.
+
+A frame is a binary prefix (magic, version, schema fingerprint, two lengths),
+a JSON control record and, for a ``Chunk`` only, raw bytes. The prefix settles
+whether the peers speak the same protocol before anything else is read, so a
+peer that differs is refused as such rather than for the first field it gets
+wrong. Every refusal is a ``ProtocolViolation``: a code and the names of the
+fields at fault, never a value from the wire.
+
+Contract: ``plans/remote-agent-workers-prd.md`` §3.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import hashlib
+import json
+import struct
+import uuid
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import PurePosixPath
+from types import MappingProxyType
+from typing import Annotated, Any, Final, Literal, NamedTuple, Self, TypeAlias
+
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    Field,
+    JsonValue,
+    SecretStr,
+    SerializationInfo,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+    model_validator,
+)
+from shared.cli_result import AgentResult, CliSubtype
+
+from orchestrator.agent_execution import (
+    AgentAttemptSpec,
+    CommitSha,
+    ContractRecord,
+    NonBlank,
+    ProtocolIdentity,
+    RemotePins,
+    Sha256Hex,
+)
+
+PROTOCOL_VERSION: Final = 1
+"""Raise it when a frame keeps its shape but changes its meaning; ``protocol_identity`` sees any change of shape."""
+
+
+# --- Refusals ----------------------------------------------------------------
+
+
+class FaultCode(StrEnum):
+    """Why a peer refused what it was sent."""
+
+    MALFORMED = 'malformed'
+    UNSUPPORTED_VERSION = 'unsupported_version'
+    SCHEMA_DRIFT = 'schema_drift'
+    OVERSIZE = 'oversize'
+    TRUNCATED = 'truncated'
+    DUPLICATE_KEY = 'duplicate_key'
+    MISSING_FIELD = 'missing_field'
+    INVALID_FIELD = 'invalid_field'
+    BAD_ORDER = 'bad_order'
+    MISMATCHED_IDENTITY = 'mismatched_identity'
+
+
+_MAX_DETAIL: Final = 500
+
+
+class ProtocolViolation(Exception):
+    """A frame, or a stream, this side refuses. ``detail`` may be logged and sent back as a ``Fault``."""
+
+    def __init__(self, code: FaultCode, detail: str) -> None:
+        self.code = code
+        self.detail = detail[:_MAX_DETAIL]
+        super().__init__(f'{code.value}: {self.detail}')
+
+
+@dataclass(frozen=True, kw_only=True)
+class TransportPolicy:
+    """The most one peer accepts from the other, in bytes."""
+
+    max_control_bytes: int = 16 * 2**20
+    max_chunk_bytes: int = 2**20
+    max_file_bytes: int = 256 * 2**20
+    max_artifact_bytes: int = 2**30
+    """All of one attempt's output files together."""
+
+    def __post_init__(self) -> None:
+        for limit in dataclasses.fields(self):
+            if getattr(self, limit.name) < 1:
+                raise ValueError(f'{limit.name} must be at least 1, got {getattr(self, limit.name)}')
+        for name in ('max_control_bytes', 'max_chunk_bytes'):
+            if getattr(self, name) > _MAX_LENGTH:
+                raise ValueError(f'{name}={getattr(self, name)} does not fit the length field ({_MAX_LENGTH})')
+        if not self.max_chunk_bytes <= self.max_file_bytes <= self.max_artifact_bytes:
+            raise ValueError(
+                f'max_chunk_bytes={self.max_chunk_bytes} <= max_file_bytes={self.max_file_bytes} <= '
+                f'max_artifact_bytes={self.max_artifact_bytes} does not hold'
+            )
+
+
+# --- What frames are about ---------------------------------------------------
+
+
+class RequestRef(ContractRecord):
+    """The attempt a frame is about; an older generation of the same request is another attempt."""
+
+    request_id: uuid.UUID
+    generation: int = Field(ge=1)
+
+    @classmethod
+    def of(cls, spec: AgentAttemptSpec) -> Self:
+        return cls(request_id=spec.identity.request_id, generation=_pins_of(spec).generation)
+
+
+def _pins_of(spec: AgentAttemptSpec) -> RemotePins:
+    if spec.pins is None:
+        raise ValueError(f'attempt {spec.identity.request_id} is not pinned, so it can only run where it was prepared')
+    return spec.pins
+
+
+class WorkerIdentity(ContractRecord):
+    """Who answered: the machine, its login, its boot and the factory code it runs."""
+
+    machine_id: NonBlank
+    principal: NonBlank
+    boot_id: NonBlank
+    factory_sha: CommitSha
+
+
+class Side(StrEnum):
+    CONTROLLER = 'controller'
+    WORKER = 'worker'
+
+
+class Phase(StrEnum):
+    """How far the conversation about one attempt has got."""
+
+    NEW = 'new'
+    PREPARING = 'preparing'
+    READY = 'ready'
+    STARTING = 'starting'
+    RUNNING = 'running'
+    SEALED = 'sealed'
+    ACKNOWLEDGED = 'acknowledged'
+    REAPED = 'reaped'
+    CLOSED = 'closed'
+    """One side refused the other; what became of the attempt is for a new connection to ask."""
+
+
+class ProcessState(StrEnum):
+    NOT_STARTED = 'not_started'
+    RUNNING = 'running'
+    EXITED = 'exited'
+
+
+# --- A sealed attempt --------------------------------------------------------
+
+
+class OutputKind(StrEnum):
+    TRANSCRIPT = 'transcript'
+    VERDICT = 'verdict'
+    MARKUP_OUTBOX = 'markup_outbox'
+    PYTEST_RECORD = 'pytest_record'
+
+
+def _contained(path: str) -> str:
+    pure = PurePosixPath(path)
+    if pure.is_absolute() or '..' in pure.parts or '\0' in path or str(pure) != path or path == '.':
+        raise ValueError('not a normal relative path')
+    return path
+
+
+class OutputEntry(ContractRecord):
+    """One file of a sealed attempt; ``path`` is relative to its attempt's output root."""
+
+    kind: OutputKind
+    path: Annotated[str, AfterValidator(_contained)]
+    size: int = Field(ge=0)
+    sha256: Sha256Hex
+    mode: int = Field(ge=0, le=0o777)
+
+
+class Omission(ContractRecord):
+    """A kind of output the worker could not capture completely, and why."""
+
+    kind: OutputKind
+    reason: NonBlank
+
+
+class ExitEvidence(StrEnum):
+    """What shows that no process of the attempt is left."""
+
+    CGROUP_EMPTY = 'cgroup_empty'
+    PROCESS_GROUP_EMPTY = 'process_group_empty'
+    NEVER_STARTED = 'never_started'
+
+
+class ExitProof(ContractRecord):
+    evidence: ExitEvidence
+    observed_at: AwareDatetime
+    boot_id: NonBlank
+
+
+def _with_parsed_subtype(result: AgentResult) -> AgentResult:
+    """JSON cannot tell a ``CliSubtype`` from its spelling; ``CliSubtype.parse`` restores the member."""
+    return dataclasses.replace(result, subtype=CliSubtype.parse(result.subtype))
+
+
+class Completed(ContractRecord):
+    """The provider process returned a result, successful or not."""
+
+    kind: Literal['completed'] = 'completed'
+    result: Annotated[AgentResult, AfterValidator(_with_parsed_subtype)] = Field(repr=False)
+
+
+class NotLaunched(ContractRecord):
+    """The provider process never started, so running the attempt elsewhere duplicates nothing."""
+
+    kind: Literal['not_launched'] = 'not_launched'
+    reason: NonBlank
+
+
+class Interrupted(ContractRecord):
+    """The provider process was stopped before it returned a result, so what it spent is unknown."""
+
+    kind: Literal['interrupted'] = 'interrupted'
+    reason: NonBlank
+
+
+AttemptOutcome: TypeAlias = Annotated[Completed | NotLaunched | Interrupted, Field(discriminator='kind')]
+
+
+class SealedManifest(ContractRecord):
+    """Everything a finished attempt leaves behind; its digest is what a receipt acknowledges."""
+
+    request: RequestRef
+    input_digest: Sha256Hex
+    base_sha: CommitSha
+    head_sha: CommitSha
+    outcome: AttemptOutcome
+    outputs: tuple[OutputEntry, ...]
+    covered: tuple[OutputKind, ...]
+    """The kinds captured completely, including one that turned out to have no files."""
+    omissions: tuple[Omission, ...]
+    exit_proof: ExitProof
+
+    @model_validator(mode='after')
+    def _is_consistent(self) -> Self:
+        paths = [entry.path for entry in self.outputs]
+        if len(set(paths)) != len(paths):
+            raise ValueError('outputs names a path twice')
+        covered, omitted = set(self.covered), {omission.kind for omission in self.omissions}
+        if covered & omitted:
+            raise ValueError(f'{sorted(covered & omitted)} both covered and omitted')
+        if unaccounted := {entry.kind for entry in self.outputs} - covered - omitted:
+            raise ValueError(f'{sorted(unaccounted)} neither covered nor omitted')
+        never_started = self.exit_proof.evidence is ExitEvidence.NEVER_STARTED
+        if never_started != isinstance(self.outcome, NotLaunched):
+            raise ValueError(f'outcome {self.outcome.kind} contradicts evidence {self.exit_proof.evidence}')
+        return self
+
+
+# --- Frames ------------------------------------------------------------------
+
+
+class FrameBase(ContractRecord):
+    """What every frame says: the attempt it is about, and its place in its sender's stream."""
+
+    request: RequestRef
+    sequence: int = Field(ge=1)
+
+
+class Prepare(FrameBase):
+    kind: Literal['prepare'] = 'prepare'
+    spec: AgentAttemptSpec
+
+    @model_validator(mode='after')
+    def _is_pinned(self) -> Self:
+        _pins_of(self.spec)
+        return self
+
+
+class Ready(FrameBase):
+    """The workspace exists, and this is what the worker built it from."""
+
+    kind: Literal['ready'] = 'ready'
+    worker: WorkerIdentity
+    spec_digest: Sha256Hex
+    input_digest: Sha256Hex
+
+
+_ON_THE_WIRE: Final = 'on-the-wire'
+
+
+class Start(FrameBase):
+    """Launch the prepared attempt with this credential, which only ``encode_frame`` writes out."""
+
+    kind: Literal['start'] = 'start'
+    spec_digest: Sha256Hex
+    credential: SecretStr = Field(min_length=1)
+
+    @field_serializer('credential', when_used='json')
+    def _written_only_to_the_peer(self, credential: SecretStr, info: SerializationInfo) -> str:
+        return credential.get_secret_value() if info.context == _ON_THE_WIRE else str(credential)
+
+
+class Started(FrameBase):
+    kind: Literal['started'] = 'started'
+    started_at: AwareDatetime
+
+
+class Progress(FrameBase):
+    """What the agent has done, apart from whether the connection lives; None is an unavailable reading."""
+
+    kind: Literal['progress'] = 'progress'
+    process: ProcessState
+    transcript_turns: int | None = Field(ge=0)
+    transcript_at: AwareDatetime | None
+
+
+class ToolMethod(StrEnum):
+    LIST = 'tools/list'
+    CALL = 'tools/call'
+
+
+class ToolCall(FrameBase):
+    kind: Literal['tool_call'] = 'tool_call'
+    call_id: NonBlank
+    server: NonBlank
+    method: ToolMethod
+    tool: NonBlank | None
+    arguments: dict[str, JsonValue] = Field(repr=False)
+
+    @model_validator(mode='after')
+    def _names_a_tool_to_call(self) -> Self:
+        if (self.tool is None) != (self.method is ToolMethod.LIST):
+            raise ValueError(f'method {self.method} with tool={self.tool!r}')
+        return self
+
+
+class ToolReply(FrameBase):
+    kind: Literal['tool_reply'] = 'tool_reply'
+    call_id: NonBlank
+    result: JsonValue = Field(repr=False)
+    is_error: bool
+
+
+class Heartbeat(FrameBase):
+    """The connection lives. It says nothing about the agent."""
+
+    kind: Literal['heartbeat'] = 'heartbeat'
+
+
+class Cancel(FrameBase):
+    kind: Literal['cancel'] = 'cancel'
+    reason: NonBlank
+
+
+class Inspect(FrameBase):
+    kind: Literal['inspect'] = 'inspect'
+
+
+class Status(FrameBase):
+    """The answer to an ``Inspect``, or to a ``Start`` the worker had already acted on."""
+
+    kind: Literal['status'] = 'status'
+    worker: WorkerIdentity
+    spec_digest: Sha256Hex | None
+    """The spec the worker holds for this attempt; None exactly while ``phase`` is ``NEW``."""
+    phase: Phase
+    process: ProcessState
+    observed_at: AwareDatetime
+
+    @model_validator(mode='after')
+    def _holds_a_spec_once_prepared(self) -> Self:
+        if (self.spec_digest is None) != (self.phase is Phase.NEW):
+            raise ValueError(f'phase {self.phase} with spec_digest={self.spec_digest}')
+        return self
+
+
+class Seal(FrameBase):
+    kind: Literal['seal'] = 'seal'
+    manifest: SealedManifest
+
+
+class Collect(FrameBase):
+    """Send the sealed manifest and its files; it may be asked again."""
+
+    kind: Literal['collect'] = 'collect'
+
+
+class Chunk(FrameBase):
+    """The next bytes of one file. They follow the control record and are never part of it."""
+
+    kind: Literal['chunk'] = 'chunk'
+    object_sha256: Sha256Hex
+    offset: int = Field(ge=0)
+
+
+class Acknowledge(FrameBase):
+    """The receipt: the manifest and every file it names are durably stored on the workstation."""
+
+    kind: Literal['acknowledge'] = 'acknowledge'
+    manifest_digest: Sha256Hex
+    stored_at: AwareDatetime
+
+
+class Reap(FrameBase):
+    """Delete the acknowledged copy."""
+
+    kind: Literal['reap'] = 'reap'
+    manifest_digest: Sha256Hex
+
+
+class Fault(FrameBase):
+    """The sender refused a frame and ends the conversation."""
+
+    kind: Literal['fault'] = 'fault'
+    code: FaultCode
+    detail: str = Field(max_length=_MAX_DETAIL)
+
+
+Frame: TypeAlias = Annotated[
+    Prepare | Ready | Start | Started | Progress | ToolCall | ToolReply | Heartbeat | Cancel | Inspect
+    | Status | Seal | Collect | Chunk | Acknowledge | Reap | Fault,
+    Field(discriminator='kind'),
+]
+_FRAMES: Final[TypeAdapter[Frame]] = TypeAdapter(Frame)
+
+
+# --- The codec ---------------------------------------------------------------
+
+_MAGIC: Final = b'DFAW'
+_PREAMBLE: Final = struct.Struct('>4sH')
+"""Magic and version. Every version starts with these, so any peer's version can be read."""
+_REST: Final = struct.Struct('>32sII')
+_PREFIX_SIZE: Final = _PREAMBLE.size + _REST.size
+_MAX_LENGTH: Final = 2**32 - 1
+
+
+@functools.cache
+def protocol_identity() -> ProtocolIdentity:
+    """This code's protocol. The fingerprint is a digest of the frames' JSON schema, without its prose."""
+    shape = json.dumps(_without_prose(_FRAMES.json_schema()), sort_keys=True, separators=(',', ':'))
+    return ProtocolIdentity(version=PROTOCOL_VERSION, fingerprint=hashlib.sha256(shape.encode()).hexdigest())
+
+
+def _without_prose(schema: Any) -> Any:
+    # A schema keyword's prose is a str; a field that happens to be called 'title' maps to a dict.
+    if isinstance(schema, dict):
+        return {
+            key: _without_prose(value) for key, value in schema.items()
+            if not (key in ('title', 'description') and isinstance(value, str))
+        }
+    return [_without_prose(item) for item in schema] if isinstance(schema, list) else schema
+
+
+def _require_same_protocol(version: int, fingerprint: str | None) -> None:
+    """Refuse any protocol but this code's; *fingerprint* is None while it is not read yet."""
+    own = protocol_identity()
+    if version != own.version:
+        raise ProtocolViolation(
+            FaultCode.UNSUPPORTED_VERSION, f'version {version}, but this side speaks version {own.version}')
+    if fingerprint is not None and fingerprint != own.fingerprint:
+        raise ProtocolViolation(
+            FaultCode.SCHEMA_DRIFT, f'schema {fingerprint[:12]}, but this side has schema {own.fingerprint[:12]}')
+
+
+def _require_length(name: str, size: int, limit: int) -> None:
+    if size > limit:
+        raise ProtocolViolation(FaultCode.OVERSIZE, f'{name} of {size} bytes, over the limit of {limit}')
+
+
+def _require_sendable(frame: Frame, payload: bytes, policy: TransportPolicy) -> None:
+    """The checks a frame passes on both sides, before it is sent and after it is read."""
+    if isinstance(frame, Chunk) != bool(payload):
+        raise ProtocolViolation(FaultCode.MALFORMED, f'a {frame.kind} frame with {len(payload)} payload bytes')
+    if isinstance(frame, Prepare):
+        pinned = _pins_of(frame.spec).protocol
+        _require_same_protocol(pinned.version, pinned.fingerprint)
+    if isinstance(frame, Seal):
+        for entry in frame.manifest.outputs:
+            _require_length(f'output {entry.kind}', entry.size, policy.max_file_bytes)
+        _require_length(
+            'all outputs', sum(entry.size for entry in frame.manifest.outputs), policy.max_artifact_bytes)
+
+
+def encode_frame(frame: Frame, policy: TransportPolicy, payload: bytes = b'') -> bytes:
+    """*frame* as its peer reads it; *payload* is a ``Chunk``'s bytes. The result can hold a credential."""
+    _require_length('payload', len(payload), policy.max_chunk_bytes)
+    _require_sendable(frame, payload, policy)
+    control = frame.model_dump_json(context=_ON_THE_WIRE).encode()
+    _require_length('control record', len(control), policy.max_control_bytes)
+    own = protocol_identity()
+    return b''.join((
+        _PREAMBLE.pack(_MAGIC, own.version),
+        _REST.pack(bytes.fromhex(own.fingerprint), len(control), len(payload)),
+        control, payload,
+    ))
+
+
+class Received(NamedTuple):
+    """One frame off the wire, with a ``Chunk``'s bytes."""
+
+    frame: Frame
+    payload: bytes
+
+
+class FrameDecoder:
+    """Rebuilds one peer's frames from its byte stream.
+
+    A stream is only readable from its start, so after the first violation
+    every later call raises that violation again.
+    """
+
+    def __init__(self, policy: TransportPolicy) -> None:
+        self._policy = policy
+        self._buffer = bytearray()
+        self._violation: ProtocolViolation | None = None
+
+    def feed(self, data: bytes) -> Iterator[Received]:
+        """Take *data* and yield every frame it completes; a violation is raised after the frames before it."""
+        self._buffer += data
+        return self._complete_frames()
+
+    def finish(self) -> None:
+        """The stream ended: refuse it if it ended inside a frame."""
+        if self._violation is None and self._buffer:
+            self._violation = ProtocolViolation(
+                FaultCode.TRUNCATED, f'the stream ended {len(self._buffer)} bytes into a frame')
+        if self._violation is not None:
+            raise self._violation
+
+    def _complete_frames(self) -> Iterator[Received]:
+        while True:
+            if self._violation is not None:
+                self._buffer.clear()
+                raise self._violation
+            try:
+                received = self._next()
+            except ProtocolViolation as violation:
+                self._violation = violation
+                continue
+            if received is None:
+                return
+            yield received
+
+    def _next(self) -> Received | None:
+        """The first buffered frame, or None until all of it has arrived."""
+        buffer = self._buffer
+        if len(buffer) < _PREAMBLE.size:
+            return None
+        magic, version = _PREAMBLE.unpack_from(buffer)
+        if magic != _MAGIC:
+            raise ProtocolViolation(FaultCode.MALFORMED, 'the stream does not start with a frame')
+        _require_same_protocol(version, None)
+        if len(buffer) < _PREFIX_SIZE:
+            return None
+        fingerprint, control_size, payload_size = _REST.unpack_from(buffer, _PREAMBLE.size)
+        _require_same_protocol(version, fingerprint.hex())
+        _require_length('control record', control_size, self._policy.max_control_bytes)
+        _require_length('payload', payload_size, self._policy.max_chunk_bytes)
+        control_end = _PREFIX_SIZE + control_size
+        end = control_end + payload_size
+        if len(buffer) < end:
+            return None
+        control, payload = bytes(buffer[_PREFIX_SIZE:control_end]), bytes(buffer[control_end:end])
+        del buffer[:end]
+        frame = _parse(control)
+        _require_sendable(frame, payload, self._policy)
+        return Received(frame, payload)
+
+
+def _parse(control: bytes) -> Frame:
+    # The violation is raised outside the except blocks: a JSONDecodeError holds
+    # the whole document, and an exception raised inside one would keep it.
+    try:
+        json.loads(control, object_pairs_hook=_unique_keys, parse_constant=_refuse_constant)
+        return _FRAMES.validate_json(control)
+    except ProtocolViolation as refused:
+        violation = ProtocolViolation(refused.code, refused.detail)
+    except ValidationError as invalid:
+        violation = _field_violation(invalid)
+    except (ValueError, RecursionError) as unreadable:
+        violation = ProtocolViolation(FaultCode.MALFORMED, f'the control record is not JSON ({type(unreadable).__name__})')
+    raise violation
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ProtocolViolation(FaultCode.DUPLICATE_KEY, 'an object in the control record repeats a key')
+    return dict(pairs)
+
+
+def _refuse_constant(name: str) -> None:
+    raise ProtocolViolation(FaultCode.MALFORMED, f'the control record holds {name}, which is not JSON')
+
+
+def _field_violation(invalid: ValidationError) -> ProtocolViolation:
+    """Name each field at fault and what is wrong with it, without its value."""
+    errors = invalid.errors(include_url=False, include_context=False, include_input=False)
+    missing = errors[0]['type'].startswith('missing')
+    named = '; '.join(
+        f'{".".join(str(part) for part in error["loc"]) or "kind"}: {error["type"]}' for error in errors)
+    return ProtocolViolation(FaultCode.MISSING_FIELD if missing else FaultCode.INVALID_FIELD, named)
+
+
+# --- The order of a conversation ---------------------------------------------
+
+
+def _stay(*phases: Phase) -> dict[Phase, Phase]:
+    return {phase: phase for phase in phases}
+
+
+_OPEN: Final = tuple(phase for phase in Phase if phase is not Phase.CLOSED)
+_LAUNCHING: Final = (Phase.PREPARING, Phase.READY, Phase.STARTING, Phase.RUNNING)
+
+#: Who may send which frame in which phase, and the phase it leads to. Both
+#: directions flow at once, so a frame stays legal in the phases its sender may
+#: not yet know have passed, such as a cancel that crosses the seal.
+_MOVES: Final[Mapping[tuple[type[FrameBase], Side], Mapping[Phase, Phase]]] = MappingProxyType({
+    (Prepare, Side.CONTROLLER): {Phase.NEW: Phase.PREPARING},
+    (Chunk, Side.CONTROLLER): _stay(Phase.PREPARING),
+    (Ready, Side.WORKER): {Phase.PREPARING: Phase.READY},
+    (Start, Side.CONTROLLER): {Phase.READY: Phase.STARTING, **_stay(Phase.STARTING, Phase.RUNNING, Phase.SEALED)},
+    (Started, Side.WORKER): {Phase.STARTING: Phase.RUNNING},
+    (Progress, Side.WORKER): _stay(Phase.RUNNING),
+    (ToolCall, Side.WORKER): _stay(Phase.RUNNING),
+    (ToolReply, Side.CONTROLLER): _stay(Phase.RUNNING, Phase.SEALED),
+    (Cancel, Side.CONTROLLER): _stay(Phase.NEW, *_LAUNCHING, Phase.SEALED),
+    (Inspect, Side.CONTROLLER): _stay(*_OPEN),
+    (Status, Side.WORKER): _stay(*_OPEN),
+    (Seal, Side.WORKER): {
+        **dict.fromkeys(_LAUNCHING, Phase.SEALED), **_stay(Phase.SEALED, Phase.ACKNOWLEDGED),
+    },
+    (Collect, Side.CONTROLLER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
+    (Chunk, Side.WORKER): _stay(Phase.SEALED, Phase.ACKNOWLEDGED),
+    (Acknowledge, Side.CONTROLLER): {Phase.SEALED: Phase.ACKNOWLEDGED, **_stay(Phase.ACKNOWLEDGED)},
+    (Reap, Side.CONTROLLER): {Phase.ACKNOWLEDGED: Phase.REAPED, **_stay(Phase.REAPED)},
+    **{(Heartbeat, side): _stay(*_OPEN) for side in Side},
+    **{(Fault, side): dict.fromkeys(_OPEN, Phase.CLOSED) for side in Side},
+})
+
+
+@dataclass(frozen=True)
+class Exchange:
+    """One connection's conversation about one attempt, the same at both ends.
+
+    Each peer passes it every frame it sends or receives. A new connection
+    starts a new exchange; its first ``Status`` moves it to the phase the
+    worker has kept, so a sealed attempt can be collected again without
+    another ``Prepare``.
+    """
+
+    phase: Phase = Phase.NEW
+    request: RequestRef | None = None
+    """None until the first frame names it."""
+    spec_digest: str | None = None
+    pins: RemotePins | None = None
+    manifest_digest: str | None = None
+    frames: Mapping[Side, int] = field(default_factory=lambda: MappingProxyType(dict.fromkeys(Side, 0)))
+
+    @classmethod
+    def of(cls, spec: AgentAttemptSpec) -> Self:
+        """The exchange of a peer that already knows which attempt it is about."""
+        return cls(request=RequestRef.of(spec), spec_digest=spec.content_digest(), pins=_pins_of(spec))
+
+    def after(self, frame: Frame, *, sender: Side) -> Exchange:
+        """The exchange once *sender* has sent *frame*, or a ``ProtocolViolation`` that leaves this one as it is.
+
+        A ``Start`` after the first, or a repeated receipt or reap, is legal
+        and keeps the phase: the receiver answers it without acting again.
+        """
+        _require_same('request', frame.request, self.request)
+        expected = self.frames[sender] + 1
+        if frame.sequence != expected:
+            raise ProtocolViolation(
+                FaultCode.BAD_ORDER, f'frame {frame.sequence} from the {sender}, expected frame {expected}')
+        moves = _MOVES.get((type(frame), sender))
+        if moves is None:
+            raise ProtocolViolation(FaultCode.BAD_ORDER, f'the {sender} may not send a {frame.kind} frame')
+        if self.phase not in moves:
+            raise ProtocolViolation(FaultCode.BAD_ORDER, f'a {frame.kind} frame while {self.phase}')
+        self._require_the_same_attempt(frame)
+        phase = moves[self.phase]
+        learned: dict[str, Any] = {}
+        if isinstance(frame, Prepare):
+            learned = {'spec_digest': frame.spec.content_digest(), 'pins': frame.spec.pins}
+        elif isinstance(frame, Seal):
+            learned = {'manifest_digest': frame.manifest.content_digest()}
+        elif isinstance(frame, Status) and self.phase is Phase.NEW:
+            phase = frame.phase
+        return dataclasses.replace(
+            self, phase=phase, request=frame.request,
+            frames=MappingProxyType({**self.frames, sender: frame.sequence}), **learned,
+        )
+
+    def _require_the_same_attempt(self, frame: Frame) -> None:
+        """Every digest and commit *frame* names is the one this exchange already holds."""
+        pins = self.pins
+        match frame:
+            case Prepare(spec=spec):
+                _require_same('spec', RequestRef.of(spec), frame.request)
+                _require_same('spec', spec.content_digest(), self.spec_digest)
+            case Ready(worker=worker):
+                _require_same('spec_digest', frame.spec_digest, self.spec_digest)
+                _require_same('input_digest', frame.input_digest, pins and pins.input_digest)
+                _require_same('worker.factory_sha', worker.factory_sha, pins and pins.factory_sha)
+            case Start():
+                _require_same('spec_digest', frame.spec_digest, self.spec_digest)
+            case Status(worker=worker):
+                _require_same('spec_digest', frame.spec_digest or self.spec_digest, self.spec_digest)
+                _require_same('worker.factory_sha', worker.factory_sha, pins and pins.factory_sha)
+            case Seal(manifest=manifest):
+                _require_same('manifest.request', manifest.request, frame.request)
+                _require_same('manifest.input_digest', manifest.input_digest, pins and pins.input_digest)
+                _require_same('manifest.base_sha', manifest.base_sha, pins and pins.base_sha)
+                _require_same('manifest', manifest.content_digest(), self.manifest_digest)
+            case Acknowledge() | Reap():
+                _require_same('manifest_digest', frame.manifest_digest, self.manifest_digest)
+            case _:
+                pass
+
+
+def _require_same(name: str, named: object, held: object | None) -> None:
+    """Refuse *named* unless it is what this side holds; None means this side does not know yet."""
+    if held is not None and named != held:
+        raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'{name} is {named}, expected {held}')
