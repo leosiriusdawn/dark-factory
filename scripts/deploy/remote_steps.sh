@@ -97,10 +97,10 @@ say "uv $(uv --version | cut -d' ' -f2); node $(node --version); uv-managed CPyt
 REMOTE
 }
 
-# converge_linger ALIAS: keep the login's processes running after it logs out.
+# converge_linger ALIAS [LOGIN]: keep LOGIN's processes (default: ALIAS's own) running after it logs out.
 converge_linger() {
-    remote "$1" <<'REMOTE'
-user="$(id -un)"
+    remote "$1" "${2:-}" <<'REMOTE'
+user="${1:-$(id -un)}"
 if [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null)" != yes ]; then
     loginctl enable-linger "$user" 2>/dev/null || sudo_n loginctl enable-linger "$user"
 fi

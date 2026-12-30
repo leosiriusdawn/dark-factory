@@ -431,7 +431,7 @@ def test_the_authorized_key_is_added_once(scene: Scene) -> None:
 
 def test_another_cli_version_is_replaced_by_the_vendors_installer(scene: Scene) -> None:
     scene.tool(scene.bin / 'claude', 'echo "1.0.0 (Claude Code)"')
-    scene.tool(scene.bin / 'curl', f'''
+    scene.tool(scene.bin / 'curl', '''
         [ "$*" = "-fsSL https://claude.ai/install.sh" ] || exit 1
         cat <<'INSTALLER'
 mkdir -p "$HOME/.local/bin"
