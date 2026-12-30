@@ -1,0 +1,414 @@
+"""A unit that fails although its recording held, through the compiled client and the real tracer on a
+private store: run again at once, classified at close, evicted and pinned
+(plans/verify-result-cache-prd-a8-recorded-runs.md A8.6; boundary rows 9a, 11, 12, 25 and the second
+half of 28).
+
+The hidden input is the size of data.txt, read with stat: a recording keeps the type and mode of a
+path the test only asked about, not its size, so it still holds after an edit. Each case records its
+unit in one session, edits data.txt, and runs it in a second.
+
+Every case needs cc and a working ptrace, so the whole file is cost class host, as
+test_df_verify_units_run.py is.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import signal
+import stat
+import subprocess
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from orchestrator.verify_cache.units import collector, decide, journal
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units.pins import Pin
+from verify_units_scene import (
+    WAIT_SECONDS,
+    Built,
+    Scene,
+    build_client,
+    collected_of,
+    entered_of,
+    entries_of,
+    private_store_of,
+    recording_of,
+    records_of,
+    replays_of,
+    report_of,
+    run_arguments,
+    scene_over,
+    session_dir_of,
+    stored,
+    unit_report_of,
+    until_the_coarse_clock_passes_the_change_of,
+)
+
+from df_child_trace import program_started
+
+pytestmark = [pytest.mark.host, pytest.mark.whole_tree_guard]
+
+K, LR = docs.DivergenceKind, docs.LaterRunOutcome
+UNIT = 'scripts/size.sh'
+
+
+@pytest.fixture(scope='module')
+def built(tmp_path_factory: pytest.TempPathFactory) -> Built:
+    return build_client(tmp_path_factory.mktemp('bin'))
+
+
+@pytest.fixture
+def scene(tmp_path: Path, built: Built) -> Iterator[Scene]:
+    with scene_over(tmp_path, built) as made:
+        yield made
+
+
+@dataclass(frozen=True)
+class Hidden:
+    """A unit that passes while data.txt has the size it was recorded at. Otherwise it adds a line to
+    *marks*, sets n to how many times it did, and goes on as *failing* says, with *more* as $2 and on."""
+
+    marks: Path
+    failing: str
+    more: tuple[str, ...] = ()
+    outputs: tuple[Path, ...] = ()
+
+    def arguments(self, *, attempt: int = 1, limit: float | None = None, unit_class: str = 'infra', unit: str = UNIT) -> list[str]:
+        script = ('if [ "$(stat -c %s data.txt)" = 9 ]; then exit 0; fi; '
+                  f'echo ran >> "$1"; n=$(wc -l < "$1"); {self.failing}')
+        extra = [option for output in self.outputs for option in ('--output', str(output))]
+        if limit is not None:
+            extra += ['--limit', str(limit)]
+        return run_arguments(unit, 'sh', '-c', script, 'sh', str(self.marks), *self.more, attempt=attempt, extra=extra,
+                             unit_class=unit_class)
+
+    @property
+    def times_failed(self) -> int:
+        return len(self.marks.read_text().splitlines())
+
+
+def _hidden(tmp_path: Path, failing: str, *more: Path, outputs: tuple[Path, ...] = ()) -> Hidden:
+    return Hidden(tmp_path / 'marks', failing, tuple(str(path) for path in more), outputs)
+
+
+def _recorded(scene: Scene, arguments: Sequence[str], unit: str = UNIT) -> dict[str, str]:
+    """*unit* run once and recorded in the private store, in a session now closed."""
+    session = scene.session()
+    ran = scene.call(arguments, session)
+    assert ran.returncode == 0, ran.stderr
+    _closed(scene, session)
+    assert len(stored(scene, unit)) == 1, unit_report_of(session, unit)
+    return session
+
+
+def _then_edited(scene: Scene, hidden: Hidden) -> dict[str, str]:
+    """A new session in which *hidden*'s recording holds and its test fails."""
+    _recorded(scene, hidden.arguments())
+    (scene.checkout / 'data.txt').write_text('the data, edited\n')
+    return scene.session()
+
+
+def _closed(scene: Scene, session: Mapping[str, str]) -> str:
+    closed = scene.call(['close'], session)
+    assert closed.returncode == 0, closed.stderr
+    return closed.stdout
+
+
+def _divergence(session: Mapping[str, str]) -> docs.Divergence:
+    [divergence] = report_of(session).divergences
+    return divergence
+
+
+def _granted(session: Mapping[str, str]) -> list[journal.LaterRunGranted]:
+    return [run for run in journal.later_run_records(session_dir_of(session)) if isinstance(run, journal.LaterRunGranted)]
+
+
+def _pins(scene: Scene) -> tuple[Pin, ...]:
+    return asyncio.run(private_store_of(scene).pins())
+
+
+def _later_directory(session: Mapping[str, str], number: int, unit: str = UNIT) -> Path:
+    return journal.later_run_directory(session_dir_of(session), entered_of(session, unit).unit_dir, number)
+
+
+class TestClassified:
+    def test_a_missed_input_fails_again_and_is_evicted_pinned_and_never_replayed(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        printed = _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert hidden.times_failed == 3
+        assert f'divergence missed_input {UNIT}, later runs: failed failed' in printed.splitlines(), printed
+        kinds = [type(record) for record in records_of(session)]
+        assert kinds.index(journal.Ended) < kinds.index(journal.LaterRunGranted), kinds
+        divergence = _divergence(session)
+        assert (divergence.kind, divergence.later_runs) == (K.MISSED_INPUT, (LR.FAILED, LR.FAILED))
+        assert divergence.recorded_observations and divergence.run_observations
+        assert stored(scene, UNIT) == ()
+        assert [(pin.subject, pin.divergence, pin.task) for pin in _pins(scene)] == [(UNIT, K.MISSED_INPUT, None)]
+        following = scene.session(on=['infra'])
+        assert scene.call(hidden.arguments(), following).returncode == 7
+        _closed(scene, following)
+        assert replays_of(following, UNIT) == [] and _granted(following) == []
+        assert unit_report_of(following, UNIT).reason is docs.DecisionReason.PINNED
+
+    def test_a_pinned_unit_recorded_again_is_compared_though_it_does_not_replay(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+        scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+        (scene.checkout / 'data.txt').write_text('9 bytes.\n')
+        _recorded(scene, hidden.arguments())
+
+        following = scene.session(on=['infra'])
+        ran = scene.call(hidden.arguments(), following)
+        _closed(scene, following)
+
+        assert ran.returncode == 0, ran.stderr
+        assert replays_of(following, UNIT) == [] and entered_of(following, UNIT).command_matched is True
+        unit = unit_report_of(following, UNIT)
+        assert unit.reason is docs.DecisionReason.PINNED and unit.checked
+        [pin] = _pins(scene)
+        assert pin.history.held_at is not None
+
+    def test_an_unstable_result_fails_once_then_passes_and_run_still_returns_the_failure(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, '[ "$n" -gt 1 ]')
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+
+        assert ran.returncode == 1, ran.stderr
+        divergence = _divergence(session)
+        assert (divergence.kind, divergence.later_runs) == (K.UNSTABLE_RESULT, (LR.PASSED, LR.PASSED))
+        assert unit_report_of(session, UNIT).ended is docs.TestUnitEnding.FAILED
+
+    def test_without_the_time_for_three_runs_none_starts_and_it_is_unclassified(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(limit=1), session)
+        _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert hidden.times_failed == 1 and _granted(session) == []
+        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.UNCLASSIFIED, ())
+
+    def test_a_test_that_can_no_longer_be_started_is_unclassified(self, scene: Scene) -> None:
+        unit, script = 'scripts/gone.sh', scene.checkout / 'scripts' / 'gone.sh'
+        script.write_text('#!/bin/sh\nif [ "$(stat -c %s data.txt)" = 9 ]; then exit 0; fi\nrm "$0"\nexit 7\n')
+        script.chmod(0o755)
+        subprocess.run(['git', 'add', str(script)], cwd=scene.checkout, check=True, capture_output=True)
+        arguments = run_arguments(unit, 'scripts/gone.sh')
+        _recorded(scene, arguments, unit)
+        (scene.checkout / 'data.txt').write_text('the data, edited\n')
+        session = scene.session()
+
+        ran = scene.call(arguments, session)
+        _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        divergence = _divergence(session)
+        assert (divergence.kind, divergence.later_runs) == (K.UNCLASSIFIED, (LR.NOT_STARTED,) * 3)
+
+    def test_a_unit_that_dies_of_a_signal_is_run_again_and_run_dies_of_the_first(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, '[ "$n" -gt 1 ] && kill -KILL $$; kill -SEGV $$')
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+
+        assert ran.returncode == -signal.SIGSEGV, ran.stderr
+        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.MISSED_INPUT, (LR.FAILED, LR.FAILED))
+
+    def test_a_replay_a_shared_path_voided_is_pinned_and_the_next_verify_runs_it_and_is_not_void(
+        self, scene: Scene,
+    ) -> None:
+        unit, untracked = 'scripts/shared.sh', scene.checkout / 'untracked.txt'
+        untracked.write_text('before\n')
+        until_the_coarse_clock_passes_the_change_of(untracked)
+        arguments = run_arguments(unit, 'sh', '-c', 'cat data.txt untracked.txt > /dev/null')
+        _recorded(scene, arguments, unit)
+        voided = scene.session(on=['infra'])
+        assert scene.call(arguments, voided).returncode == 0
+        assert len(replays_of(voided, unit)) == 1
+        untracked.write_text('after\n')
+        _closed(scene, voided)
+
+        until_the_coarse_clock_passes_the_change_of(untracked)
+        following = scene.session(on=['infra'])
+        assert scene.call(arguments, following).returncode == 0
+        _closed(scene, following)
+
+        assert report_of(voided).void and _divergence(voided).kind is K.SHARED_PATH
+        assert [(pin.subject, pin.divergence) for pin in _pins(scene)] == [(unit, K.SHARED_PATH)]
+        assert unit_report_of(following, unit).reason is docs.DecisionReason.PINNED
+        assert replays_of(following, unit) == [] and not report_of(following).void
+
+
+class TestWhatTheCallerFinds:
+    def test_the_outputs_are_those_the_first_failure_left(self, scene: Scene, tmp_path: Path) -> None:
+        outputs = tmp_path / 'one.txt', tmp_path / 'two.txt'
+        failing = 'echo "run $n" > "$2"; [ "$n" -gt 1 ] && echo extra > "$3"; [ "$n" = 1 ] && chmod 640 "$2"; exit 7'
+        hidden = _hidden(tmp_path, failing, *outputs, outputs=outputs)
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert hidden.times_failed == 3
+        one, two = outputs
+        assert one.read_text() == 'run 1\n' and stat.S_IMODE(one.stat().st_mode) == 0o640
+        assert not two.exists()
+        assert {path.name for path in tmp_path.glob('*.txt*')} == {'one.txt'}, 'nothing set aside is left behind'
+
+    def test_a_later_run_is_traced_in_a_temporary_directory_of_its_own_and_its_output_is_kept_apart(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        hidden = _hidden(tmp_path, 'echo "$n in $TMPDIR"; echo "$n complains" >&2; exit 7')
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        temps = [granted.unit_temp for granted in _granted(session)]
+        first = entered_of(session, UNIT).unit_temp
+        _closed(scene, session)
+
+        assert ran.stdout == f'1 in {first}\n'
+        assert '1 complains' in ran.stderr and '2 complains' not in ran.stderr and '3 complains' not in ran.stderr
+        assert len({first, *temps}) == 3
+        assert not any(Path(temp).exists() for temp in (first, *temps))
+        for number, temp in enumerate(temps, start=1):
+            directory = _later_directory(session, number)
+            assert program_started(directory / journal.TRACE)
+            assert (directory / journal.LATER_OUTPUT).read_text() == f'{number + 1} in {temp}\n{number + 1} complains\n'
+
+    def test_later_runs_that_hang_are_stopped_at_their_share_with_every_process_they_started(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        pids = tmp_path / 'pids'
+        hidden = _hidden(tmp_path, '[ "$n" = 1 ] && exit 7; sleep 600 & echo "$$ $!" >> "$2"; sleep 600', pids)
+        session = _then_edited(scene, hidden)
+
+        ran = scene.call(hidden.arguments(), session)
+        _closed(scene, session)
+
+        assert ran.returncode == 7, ran.stderr
+        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,) * 3)
+        _none_running(pids, runs=3)
+
+    def test_a_signal_to_the_client_during_a_later_run_ends_it_with_the_first_failures_status(
+        self, scene: Scene, tmp_path: Path,
+    ) -> None:
+        output, pids, ready = tmp_path / 'one.txt', tmp_path / 'pids', tmp_path / 'ready'
+        os.mkfifo(ready)
+        failing = ('echo "run $n" > "$2"; [ "$n" = 1 ] && exit 7; sleep 600 & echo "$$ $!" >> "$3"; '
+                   'echo ready > "$4"; sleep 600')
+        hidden = _hidden(tmp_path, failing, output, pids, ready, outputs=(output,))
+        session = _then_edited(scene, hidden)
+        client = scene.start(hidden.arguments(), session)
+        try:
+            assert ready.read_text() == 'ready\n'
+            client.send_signal(signal.SIGTERM)
+            client.wait(timeout=WAIT_SECONDS)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(client.pid, signal.SIGKILL)
+            client.communicate()
+        _closed(scene, session)
+
+        assert client.returncode == 7
+        assert output.read_text() == 'run 1\n'
+        assert (_divergence(session).kind, _divergence(session).later_runs) == (K.UNCLASSIFIED, (LR.STOPPED,))
+        _none_running(pids, runs=1)
+
+
+def _none_running(pids: Path, *, runs: int) -> None:
+    """Asserts that *pids* names two processes of each of *runs* later runs, none of which still runs."""
+    named = [int(pid) for pid in pids.read_text().split()]
+    assert len(named) == 2 * runs, named
+    assert [pid for pid in named if collector.process_running(pid)] == []
+
+
+class TestWhatIsNotRunAgain:
+    def _failed_once(self, hidden: Hidden, session: Mapping[str, str]) -> None:
+        assert hidden.times_failed == 1
+        assert _granted(session) == []
+
+    def test_a_unit_that_held_nothing(self, scene: Scene, tmp_path: Path) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        (scene.checkout / 'data.txt').write_text('the data, edited\n')
+        session = scene.session()
+
+        assert scene.call(hidden.arguments(), session).returncode == 7
+
+        self._failed_once(hidden, session)
+
+    def test_a_second_attempt(self, scene: Scene, tmp_path: Path) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+
+        assert scene.call(hidden.arguments(attempt=2), session).returncode == 7
+
+        self._failed_once(hidden, session)
+
+    def test_a_unit_whose_command_differed(self, scene: Scene, tmp_path: Path) -> None:
+        hidden = _hidden(tmp_path, 'exit 7')
+        session = _then_edited(scene, hidden)
+
+        assert scene.call(hidden.arguments(), session, extra={'DF_TEST_VARIABLE': 'new'}).returncode == 7
+
+        assert entered_of(session, UNIT).command_matched is False
+        self._failed_once(hidden, session)
+
+    def test_a_unit_the_client_was_told_to_stop(self, scene: Scene, tmp_path: Path) -> None:
+        hidden = _hidden(tmp_path, 'echo ready; exec sleep 600')
+        session = _then_edited(scene, hidden)
+        client = scene.start(hidden.arguments(), session)
+        try:
+            assert client.stdout is not None and client.stdout.readline() == 'ready\n'
+            client.send_signal(signal.SIGTERM)
+            client.wait(timeout=WAIT_SECONDS)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(client.pid, signal.SIGKILL)
+            client.communicate()
+
+        assert client.returncode == -signal.SIGTERM
+        assert entered_of(session, UNIT).command_matched is True
+        self._failed_once(hidden, session)
+
+
+def test_a_rust_unit_decided_at_open_is_run_again_too(scene: Scene, tmp_path: Path) -> None:
+    unit, hidden = 'fixture::reads@debug$size', _hidden(tmp_path, 'exit 7')
+    arguments = hidden.arguments(unit_class='rust', unit=unit)
+    first = scene.session()
+    assert scene.call(arguments, first).returncode == 0
+    _closed(scene, first)
+    held = docs.CitedRun(docs.Citation(1, 1), recording_of(collected_of(first)[unit]))
+    (scene.checkout / 'data.txt').write_text('the data, edited\n')
+    session = scene.session()
+    decide.write_decision(session_dir_of(session), decide.Decided(
+        unit, docs.TestUnitClass.RUST, docs.TestUnitDecision.WOULD_REPLAY, docs.DecisionReason.HELD, held))
+
+    ran = scene.call(arguments, session)
+
+    assert ran.returncode == 7, ran.stderr
+    assert len(entries_of(session, unit)) == 1 and len(_granted(session)) == 2
+    assert hidden.times_failed == 3

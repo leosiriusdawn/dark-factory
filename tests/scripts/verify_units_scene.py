@@ -18,7 +18,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from orchestrator.verify_cache.units import collector, journal
+from orchestrator.verify_cache.units import collector, journal, parts
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units import store as store_module
 
@@ -172,6 +172,16 @@ def faults_of(session: Mapping[str, str], unit: str) -> list[journal.Fault]:
 
 def collected_of(session: Mapping[str, str]) -> dict[str, collector.CollectedUnit]:
     return {unit.test_unit: unit for unit in collector.load_collected(session_dir_of(session))}
+
+
+def recording_of(unit: collector.CollectedUnit) -> docs.RecordedRun:
+    """*unit* as a recording, whatever kept close from recording it."""
+    assert unit.command is not None, unit
+    return docs.RecordedRun(
+        test_unit=unit.test_unit, unit_class=unit.unit_class, code=(), command=unit.command,
+        launch=parts.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
+        outputs=unit.outputs, cpu_seconds=unit.cpu_seconds, wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
+    )
 
 
 def report_of(session: Mapping[str, str]) -> docs.SessionReport:

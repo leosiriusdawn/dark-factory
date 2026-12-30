@@ -37,6 +37,7 @@ from verify_units_scene import (
     entered_of,
     entries_of,
     faults_of,
+    recording_of,
     records_of,
     replays_of,
     report_of,
@@ -452,15 +453,6 @@ class Replayable:
                               extra=('--output', str(self.output)))
 
 
-def _recording(unit: collector.CollectedUnit) -> docs.RecordedRun:
-    assert unit.command is not None, unit
-    return docs.RecordedRun(
-        test_unit=unit.test_unit, unit_class=unit.unit_class, code=(), command=unit.command,
-        launch=parts.RecordedLaunch(unit.command.start, files={}, facts={}), observations=unit.observations,
-        outputs=unit.outputs, cpu_seconds=unit.cpu_seconds, wall_seconds=unit.wall_seconds, ran_at=unit.started_at,
-    )
-
-
 def _recorded_once(scene: Scene, tmp_path: Path, unit: str, extra: Mapping[str, str] | None = None) -> Replayable:
     output, mark = tmp_path / 'out.txt', tmp_path / 'started.txt'
     arguments = run_arguments(unit, *OUTPUT_AND_MARK, str(output), str(mark), extra=('--output', str(output)))
@@ -470,7 +462,7 @@ def _recorded_once(scene: Scene, tmp_path: Path, unit: str, extra: Mapping[str, 
     assert scene.call(['close'], session).returncode == 0
     output.unlink()
     mark.unlink()
-    return Replayable(unit, output, mark, _recording(collected_of(session)[unit]))
+    return Replayable(unit, output, mark, recording_of(collected_of(session)[unit]))
 
 
 def _decided(replayable: Replayable, decision: docs.TestUnitDecision) -> decide.Decided:
