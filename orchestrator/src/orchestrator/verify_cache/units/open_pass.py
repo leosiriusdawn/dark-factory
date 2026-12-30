@@ -2,9 +2,10 @@
 pass is built, and before any of its units runs, decide every unit of it.
 
 open_pass prepares the session's conf for the policy, so open may be a session's first call. It
-records each built program (build_recording.py) and the session's launch (launch.py), decides each
-unit <program>$<test> (decide.py) with the program's content identity now as its code, saves the
-pass document under PASSES_DIR, journals Opened naming it and the programs' absolute paths, and
+reads every program's content identity, several at a time since their content is most of what a call
+reads, records each built program (build_recording.py) and the session's launch (launch.py), decides
+each unit <program>$<test> (decide.py) with its program's identity as its code, saves the pass
+document under PASSES_DIR, journals Opened naming it and the programs' absolute paths, and
 answers that every program is built: a program built although begin left it out counts as built.
 
 The project treats a begin or open that has not answered within CALL_DEADLINE_SECONDS as late, and
@@ -15,7 +16,8 @@ from __future__ import annotations
 import os
 import posixpath
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -26,9 +28,10 @@ from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.units import client_setup, collector, decide, journal
 from orchestrator.verify_cache.units.build_recording import record_build
-from orchestrator.verify_cache.units.content_identity import ElfError, content_identity
+from orchestrator.verify_cache.units.content_identity import ElfError
 from orchestrator.verify_cache.units.documents import (
     BuildAnswer,
+    BuiltProgram,
     DocumentError,
     Policy,
     ProgramEntry,
@@ -48,6 +51,9 @@ from orchestrator.verify_cache.units.launch import process_start_now, recorded_l
 from orchestrator.verify_cache.units.observations import Asker, Moment, new_asker
 
 CALL_DEADLINE_SECONDS: Final = 120
+#: How many programs open reads, and decisions it writes, at a time: the threads wait for the disk,
+#: or hash with the interpreter's lock released.
+IO_THREADS: Final = 16
 
 
 @dataclass(frozen=True)
@@ -76,17 +82,21 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
-    moment = Moment(checkout, seams.make_asker(checkout.object_format))
+    asker = seams.make_asker(checkout.object_format)
+    moment = Moment(checkout, asker)
     now = seams.clock()
-    saved = SavedPass(
-        programs.unit_class,
-        recorded_launch(programs.launch, moment, process_start_now(policy, os.environ)),
-        tuple(_saved(entry, programs.unit_class, moment, session, policy, now) for entry in programs.programs),
-    )
-    recordings = decide.session_recordings(session)
-    for program in saved.programs:
-        for test in program.tests:
-            decide.write_decision(session_dir, _decided(saved.unit_class, program, test, session, recordings, moment))
+    paths = tuple(_path_of(entry, moment) for entry in programs.programs)
+    with ThreadPoolExecutor(IO_THREADS) as pool:
+        identities = tuple(pool.map(lambda path: _identity(asker, path), paths))
+        saved = SavedPass(
+            programs.unit_class,
+            recorded_launch(programs.launch, moment, process_start_now(policy, os.environ)),
+            tuple(_saved(entry, path, identity, programs.unit_class, moment, session, policy, now)
+                  for entry, path, identity in zip(programs.programs, paths, identities, strict=True)),
+        )
+        decisions = _decisions(saved, session, decide.session_recordings(session), decide.Changes(moment.ask_stored))
+        for _written in pool.map(lambda decided: decide.write_decision(session_dir, decided), decisions):
+            pass
     pass_name = f'{secrets.token_hex(8)}.json'
     passes = session_dir / journal.PASSES_DIR
     passes.mkdir(exist_ok=True)
@@ -95,24 +105,48 @@ def open_pass(session_dir: Path, programs_path: Path, policy_path: Path, seams: 
     return BuildAnswer(tuple(program.program for program in saved.programs), (), ())
 
 
-def _saved(
-    entry: ProgramEntry, unit_class: TestUnitClass, moment: Moment, session: Session, policy: Policy, now: datetime,
-) -> SavedProgram:
-    built = entry.built
-    if built is None:
+def _built(entry: ProgramEntry) -> BuiltProgram:
+    if entry.built is None:
         raise DocumentError(f'programs: {entry.program!r} names no built program')
-    path = posixpath.normpath(moment.checkout.roots.asked(built.path))
+    return entry.built
+
+
+def _path_of(entry: ProgramEntry, moment: Moment) -> str:
+    """The absolute path of *entry*'s program."""
+    return posixpath.normpath(moment.checkout.roots.asked(_built(entry).path))
+
+
+def _identity(asker: Asker, path: str) -> str | None:
+    """The content identity of the program at *path*; None when it cannot be read."""
     try:
-        build = record_build(entry, moment, session, policy, now, unit_class=unit_class)
-        identity = build.identity if build is not None else content_identity(Path(path)).digest
+        return asker.program_identity(path)
     except (OSError, ElfError):
-        build, identity = None, None
-    return SavedProgram(entry.program, path, identity, built.tests, build)
+        return None
+
+
+def _saved(
+    entry: ProgramEntry, path: str, identity: str | None, unit_class: TestUnitClass, moment: Moment,
+    session: Session, policy: Policy, now: datetime,
+) -> SavedProgram:
+    """*entry*'s program with its build recording; one with no identity gets none."""
+    build = None
+    if identity is not None:
+        build = record_build(entry, identity, moment, session, policy, now, unit_class=unit_class)
+    return SavedProgram(entry.program, path, identity, _built(entry).tests, build)
+
+
+def _decisions(
+    saved: SavedPass, session: Session, recordings: SessionRecordings | None, changes: decide.Changes,
+) -> Iterator[decide.Decided]:
+    """The decision of every unit of *saved*, in its order."""
+    for program in saved.programs:
+        for test in program.tests:
+            yield _decided(saved.unit_class, program, test, session, recordings, changes)
 
 
 def _decided(
     unit_class: TestUnitClass, program: SavedProgram, test: str, session: Session,
-    recordings: SessionRecordings | None, moment: Moment,
+    recordings: SessionRecordings | None, changes: decide.Changes,
 ) -> decide.Decided:
     test_unit = rust_unit_id(program.program, test)
     if recordings is None or program.identity is None:
@@ -120,5 +154,5 @@ def _decided(
     code = (program.identity,)
     return decide.decide(
         unit_class, test_unit, session, recordings.runs_of(test_unit),
-        lambda cited: decide.why_not_held(cited.run, code, moment.ask_stored),
+        lambda cited: decide.why_not_held(cited.run, code, changes.first),
     )

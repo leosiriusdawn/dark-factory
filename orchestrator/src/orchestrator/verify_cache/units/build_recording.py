@@ -8,10 +8,8 @@ the same program. Paths in the programs document are resolved against the checko
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 from types import MappingProxyType
 
-from orchestrator.verify_cache.units.content_identity import content_identity
 from orchestrator.verify_cache.units.documents import (
     Policy,
     ProgramEntry,
@@ -20,29 +18,30 @@ from orchestrator.verify_cache.units.documents import (
     TestUnitClass,
 )
 from orchestrator.verify_cache.units.observations import Moment, input_file, input_tree
+from orchestrator.verify_cache.units.parts import ObservationSet
 
 
 def record_build(
-    entry: ProgramEntry, moment: Moment, session: Session, policy: Policy, now: datetime, *,
+    entry: ProgramEntry, identity: str, moment: Moment, session: Session, policy: Policy, now: datetime, *,
     unit_class: TestUnitClass,
 ) -> RecordedBuild | None:
-    """The build recording of *entry*'s program, from a pass of *unit_class*, its inputs as they
-    are at *moment*; None for a program built without inputs, one the policy never build-records,
+    """The build recording of *entry*'s program, whose content identity is *identity*, from a pass of
+    *unit_class*, its inputs as they are at *moment*; None for a program built without inputs, one the policy never build-records,
     and every program of a retry session."""
     built = entry.built
     if built is None or built.inputs is None or session.retry:
         return None
     if any(row.program == entry.program for row in policy.never_record_build):
         return None
-    inputs = (
+    inputs = ObservationSet((
         *(input_file(path, moment) for path in built.inputs.files),
         *(input_tree(path, moment) for path in built.inputs.dirs),
-    )
+    ))
     return RecordedBuild(
         program=entry.program,
         unit_class=unit_class,
         selection=entry.selection,
-        identity=content_identity(Path(moment.checkout.roots.asked(built.path))).digest,
+        identity=identity,
         tests=built.tests,
         inputs=inputs,
         input_env=MappingProxyType(dict(built.inputs.env)),

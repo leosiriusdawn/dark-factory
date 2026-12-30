@@ -26,8 +26,8 @@ begin left out may still be built, and open then decides its units.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
@@ -44,7 +44,6 @@ from orchestrator.verify_cache.units.documents import (
     Programs,
     ProgramsCall,
     ProgramTests,
-    RecordedRun,
     Session,
     SessionRecordings,
     TestUnitClass,
@@ -55,13 +54,16 @@ from orchestrator.verify_cache.units.documents import (
 )
 from orchestrator.verify_cache.units.launch import process_start_now, recorded_launch
 from orchestrator.verify_cache.units.observations import (
-    Ask,
     Asker,
     Moment,
-    answers_as_stored,
     program_answer,
 )
-from orchestrator.verify_cache.units.parts import Observation, ObservationKind, RecordedLaunch
+from orchestrator.verify_cache.units.parts import (
+    Observation,
+    ObservationKind,
+    ObservationSet,
+    RecordedLaunch,
+)
 
 #: How long begin waits for the collector: half of the time a caller gives begin to answer.
 DRAIN_SECONDS: Final = open_pass.CALL_DEADLINE_SECONDS // 2
@@ -146,15 +148,52 @@ class Seams:
     collector: collector.Seams = collector.REAL_SEAMS
 
 
+class _Judged:
+    """What begin makes of the observations of a unit of a program of some identity, worked out once
+    for each distinct set and identity, since the units of one program mostly share theirs. The
+    unit's own program is left out: the identity answers for it."""
+
+    def __init__(self, changes: decide.Changes, places: shared_paths.SharedPlaces) -> None:
+        self._changes = changes
+        self._places = places
+        self._others: dict[tuple[ObservationSet, str], ObservationSet] = {}
+        self._writable: dict[tuple[ObservationSet, str], bool] = {}
+
+    def first_change(self, observations: Iterable[Observation], identity: str) -> Observation | None:
+        """The first of *observations*, but for the program *identity* itself, that no longer answers."""
+        return self._changes.first(self._others_of(ObservationSet.of(observations), identity))
+
+    def reads_writable_content(self, observations: Iterable[Observation], identity: str) -> bool:
+        """Whether *observations* read another test program than *identity*, or content a verify can write."""
+        held = ObservationSet.of(observations), identity
+        if held not in self._writable:
+            self._writable[held] = any(
+                observation.kind is ObservationKind.PROGRAM
+                or (observation.kind in _CONTENT and shared_paths.is_shared(observation, self._places))
+                for observation in self._others_of(*held)
+            )
+        return self._writable[held]
+
+    def _others_of(self, observations: ObservationSet, identity: str) -> ObservationSet:
+        held = observations, identity
+        if held not in self._others:
+            own = program_answer(identity)
+            self._others[held] = ObservationSet(
+                observation for observation in observations
+                if observation.kind is not ObservationKind.PROGRAM or observation.answer != own
+            )
+        return self._others[held]
+
+
 @dataclass(frozen=True)
 class _Now:
-    """What begin compares a recording with: the launch now, an observation asked again, its own
-    environment, and the places a verify can write outside the checkout."""
+    """What begin compares a recording with: the launch now, its own environment, what changed of a
+    build's inputs, and what it makes of a unit's observations."""
 
     launch: RecordedLaunch
-    ask: Ask
     environ: Mapping[str, str]
-    places: shared_paths.SharedPlaces
+    changes: decide.Changes
+    judged: _Judged
 
 
 def begin_pass(
@@ -172,9 +211,10 @@ def begin_pass(
     policy = load_policy(Path(os.path.join(os.getcwd(), policy_path)).read_text())
     checkout = collector.checkout_from_conf(session_dir, conf.name)
     moment = Moment(checkout, Asker(object_format=checkout.object_format))
+    changes = decide.Changes(moment.ask_stored)
     now = _Now(
         launch=recorded_launch(programs.launch, moment, process_start_now(policy, environ)),
-        ask=moment.ask_stored, environ=environ, places=_places(environ),
+        environ=environ, changes=changes, judged=_Judged(changes, _places(environ)),
     )
     verdicts = _judge(programs, session, decide.session_recordings(session), now)
     return Begun(_answer(programs.unit_class, session, verdicts), verdicts)
@@ -263,7 +303,7 @@ def _units_verdict(
         if decided.held is None:
             differed = _differed(runs[0].run.launch, now.launch) if runs else ()
             return Built(program, BuildReason.UNIT_RUNS, test_unit, decided.reason, differed)
-        if _reads_writable_content(decided.held.run, identity, now.places):
+        if now.judged.reads_writable_content(decided.held.run.observations, identity):
             return Built(program, BuildReason.WRITABLE_CONTENT, test_unit)
         units.append(decided)
     return LeftOut(program, held, tuple(units))
@@ -271,9 +311,8 @@ def _units_verdict(
 
 def _build_holds(cited: CitedBuild, now: _Now) -> bool:
     build = cited.build
-    return all(now.environ.get(name) == value for name, value in build.input_env.items()) and all(
-        answers_as_stored(observation, now.ask) for observation in build.inputs
-    )
+    same_env = all(now.environ.get(name) == value for name, value in build.input_env.items())
+    return same_env and now.changes.first(build.inputs) is None
 
 
 def _why_not_held(cited: CitedRun, identity: str, now: _Now) -> decide.NotHeld | None:
@@ -282,20 +321,7 @@ def _why_not_held(cited: CitedRun, identity: str, now: _Now) -> decide.NotHeld |
     run = cited.run
     if cited.of_no_use_to_begin or run.launch != now.launch:
         return decide.NotHeld(None)
-    others = tuple(observation for observation in run.observations if not _is_own_program(observation, identity))
-    return decide.why_not_held(replace(run, observations=others), (identity,), now.ask)
-
-
-def _is_own_program(observation: Observation, identity: str) -> bool:
-    return observation.kind is ObservationKind.PROGRAM and observation.answer == program_answer(identity)
-
-
-def _reads_writable_content(run: RecordedRun, identity: str, places: shared_paths.SharedPlaces) -> bool:
-    return any(
-        (observation.kind is ObservationKind.PROGRAM and not _is_own_program(observation, identity))
-        or (observation.kind in _CONTENT and shared_paths.is_shared(observation, places))
-        for observation in run.observations
-    )
+    return decide.why_not_held(run, (identity,), lambda observations: now.judged.first_change(observations, identity))
 
 
 def _differed(recorded: RecordedLaunch, now: RecordedLaunch) -> tuple[str, ...]:

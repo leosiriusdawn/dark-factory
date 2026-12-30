@@ -36,7 +36,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, TypeAlias
@@ -74,7 +74,7 @@ from orchestrator.verify_cache.units.observations import (
     Moment,
     answers_as_stored,
 )
-from orchestrator.verify_cache.units.parts import ObservationKind
+from orchestrator.verify_cache.units.parts import Observation, ObservationKind, ObservationSet
 from orchestrator.verify_cache.units.store import RECORDINGS_PER_UNIT
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -204,13 +204,31 @@ def _ran_because(unit_class: TestUnitClass, test_unit: str, session: Session) ->
     return None
 
 
-def why_not_held(run: RecordedRun, code: Sequence[str], ask: Ask) -> NotHeld | None:
+class Changes:
+    """What no longer answers *ask* as it was stored, each distinct set of observations judged once,
+    since the units of one binary mostly share theirs."""
+
+    def __init__(self, ask: Ask) -> None:
+        self._ask = ask
+        self._first: dict[ObservationSet, Observation | None] = {}
+
+    def first(self, observations: Iterable[Observation]) -> Observation | None:
+        """The first of *observations*, in their order, that no longer answers; None when each does."""
+        held = ObservationSet.of(observations)
+        if held not in self._first:
+            self._first[held] = next((item for item in held if not answers_as_stored(item, self._ask)), None)
+        return self._first[held]
+
+
+def why_not_held(
+    run: RecordedRun, code: Sequence[str], first_change: Callable[[Iterable[Observation]], Observation | None],
+) -> NotHeld | None:
     """None when *run* holds: its code is *code* (a Rust unit's program identity now, () for a class
-    decided at run) and every observation asked again answers as it did. Otherwise what did not: for
-    other code the program the run's command names, else the first such observation as stored."""
+    decided at run) and *first_change* finds none among its observations. Otherwise what did not: for
+    other code the program the run's command names, else that observation."""
     if run.code != tuple(code):
         return NotHeld(Unheld(ObservationKind.PROGRAM, run.command.argv[0].removeprefix(f'{CHECKOUT_PLACEHOLDER}/')))
-    changed = next((observation for observation in run.observations if not answers_as_stored(observation, ask)), None)
+    changed = first_change(run.observations)
     return None if changed is None else NotHeld(Unheld(changed.kind, changed.path))
 
 
@@ -280,9 +298,9 @@ def decide_at_run(session_dir: Path, unit_class: TestUnitClass, test_unit: str, 
     except (OSError, DocumentError):
         decided = faulted(unit_class, test_unit, session)
     else:
-        moment = Moment(checkout, Asker(object_format=checkout.object_format))
+        changes = Changes(Moment(checkout, Asker(object_format=checkout.object_format)).ask_stored)
         decided = decide(
-            unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), moment.ask_stored),
+            unit_class, test_unit, session, candidates, lambda cited: why_not_held(cited.run, (), changes.first),
         )
     write_decision(session_dir, decided)
     return decided

@@ -281,6 +281,14 @@ class Asker:
             case ObservationKind.TREE:
                 return self._tree(path)
 
+    def program_identity(self, path: str) -> str:
+        """The content identity of the program at *path*, kept with what a PROGRAM question reads.
+        ElfError when it is no ELF64 program, OSError when it cannot be read."""
+        read = self._content(path, _IDENTITY, _identity_digest)
+        if read.digest is None:
+            raise ElfError(f'{path}: a {_type(read.found)}, not a regular file')
+        return read.digest
+
     def _tracked(self, path: str) -> Asked:
         """What git would store for the file: its blob id, and its mode as git records it."""
         try:
