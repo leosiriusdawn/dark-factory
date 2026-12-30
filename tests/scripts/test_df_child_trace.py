@@ -605,6 +605,71 @@ class TestGiven:
             parsed.bound_ports, parsed.pids, parsed.ended, parsed.unparsed,
         )
 
+    def test_one_relative_open_by_pids_in_different_directories_joins_to_each_pids_own(self) -> None:
+        given = _given(
+            b'10 clone(child_stack=NULL, flags=SIGCHLD) = 11\n'
+            b'11 chdir("/x") = 0\n'
+            b'10 openat(AT_FDCWD, "f", O_RDONLY) = 3\n'
+            b'11 openat(AT_FDCWD, "f", O_RDONLY) = 3\n'
+        )
+
+        assert [access.given for access in given.accesses if access.kind is READ] == [f'{W}/f', '/x/f']
+        assert given.unparsed == ()
+
+    def test_one_call_before_and_after_an_exec_carries_the_program_its_pid_ran_then(self) -> None:
+        given = _given(
+            b'10 access("/e", F_OK) = 0\n'
+            b'10 execve("/bin/p", ["p"], 0x7ffe /* 3 vars */) = 0\n'
+            b'10 access("/e", F_OK) = 0\n'
+        )
+
+        assert [access.program for access in given.accesses if access.given == '/e'] == [None, '/bin/p']
+
+    def test_one_call_in_two_traces_joins_to_each_traces_own_root(self) -> None:
+        trace = b'10 access("f", F_OK) = 0\n'
+
+        joined = [[access.given for access in read_given(trace, P(root)).accesses] for root in ('/one', '/two')]
+
+        assert joined == [['/one/f'], ['/two/f']]
+
+    def test_one_call_handed_back_for_two_pids_keeps_each_ones_pid_line_directory_and_program(self) -> None:
+        given = _given(
+            b'10 clone(child_stack=NULL, flags=SIGCHLD) = 11\n'
+            b'11 chdir("/x") = 0\n'
+            b'11 execve("/bin/mv", ["mv", "a", "b"], 0x7ffe /* 3 vars */) = 0\n'
+            b'10 rename("a", "b") = 0\n'
+            b'11 rename("a", "b") = 0\n',
+            also=frozenset({'rename'}),
+        )
+
+        assert [(traced.call.pid, traced.call.line, traced.cwd, traced.program) for traced in given.other_calls] == [
+            (10, '10 rename("a", "b") = 0', W, None), (11, '11 rename("a", "b") = 0', '/x', '/bin/mv'),
+        ]
+
+    @pytest.mark.parametrize('moved', [b'chdir("/x") = 0', b'fchdir(3</x>) = 0'], ids=['chdir', 'fchdir'])
+    def test_a_change_of_directory_repeated_by_another_pid_moves_that_pid_too(self, moved: bytes) -> None:
+        given = _given(
+            b'10 clone(child_stack=NULL, flags=SIGCHLD) = 11\n'
+            b'11 access("/e", F_OK) = 0\n'
+            b'10 ' + moved + b'\n'
+            b'11 access("before", F_OK) = 0\n'
+            b'11 ' + moved + b'\n'
+            b'11 access("after", F_OK) = 0\n'
+        )
+
+        assert [access.given for access in given.accesses if access.given.endswith(('before', 'after'))] == [
+            f'{W}/before', '/x/after',
+        ]
+
+    @pytest.mark.parametrize('unreadable', [
+        '10 openat(AT_FDCWD, "trunc"..., O_RDONLY) = 3', '10 openat(AT_FDCWD, "open',
+    ], ids=['truncated-string', 'no-closing-parenthesis'])
+    def test_an_unreadable_line_that_appears_twice_is_unparsed_twice(self, unreadable: str) -> None:
+        given = _given(f'{unreadable}\n{unreadable}\n'.encode())
+
+        assert given.unparsed == (unreadable, unreadable)
+        assert given.accesses == ()
+
     @pytest.mark.parametrize('trace', [SHELL_RUN, SHELL_PROBES, PYTHON_FORK, PYTHON_FCHDIR, GIVEN_RUN],
                              ids=['shell-run', 'shell-probes', 'python-fork', 'python-fchdir', 'given-run'])
     def test_parse_trace_is_read_given_with_each_path_normalized(self, trace: bytes) -> None:
