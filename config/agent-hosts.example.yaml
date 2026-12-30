@@ -1,0 +1,58 @@
+# Example agent-host roster: the shape of the PRIVATE file that names the
+# machines this operator trusts to run agents (plans/remote-agent-workers-prd.md §2).
+#
+# The real file lives at $XDG_CONFIG_HOME/orchestrator/agent-hosts.yaml
+# (~/.config/orchestrator/agent-hosts.yaml), or wherever ORCH_AGENT_HOSTS_FILE
+# points. It is never tracked: it names machines, users and paths that belong to
+# one operator, and it is what grants them the operator's source and credential.
+# No default file means agents run on this workstation only. Every name below is
+# a placeholder, and nothing below is granted.
+#
+# scripts/deploy/provision_agent_host.sh prepares a host from it, and
+# `orchestrator agent-host check --host NAME` reports whether the host is ready.
+# A host named only in verify-hosts.yaml is never an agent host, and the two
+# files may not name the same ssh_host: a verify login holds no credential.
+
+hosts:
+  example-agent-host:
+    # An alias from ~/.ssh/config. It must log in as `principal` below.
+    ssh_host: example-agent-host
+    # The machine's own public host key, "<type> <base64>". Read it with
+    #   ssh-keyscan -t ed25519 <address>
+    # and compare it on the machine's console with
+    #   cat /etc/ssh/ssh_host_ed25519_key.pub
+    # ~/.ssh/known_hosts is not consulted.
+    host_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEXAMPLEEX
+    # `cat /etc/machine-id` on the machine.
+    machine_id: "00000000000000000000000000000000"
+    # A login of its own for agents: not root, not yours, not the verify user.
+    principal: example-agent
+    # Absolute paths on the machine, neither inside the other.
+    worker_root: /home/example-agent/agent-work
+    gate_root: /home/example-agent/agent-gate
+    # Free space the worker root's volume must have, in GiB.
+    min_free_disk_gib: 40
+    # A directory on THIS workstation holding the CLAUDE.md, settings.json,
+    # settings.local.json and hooks/ the login must carry, and nothing else.
+    # Not your own ~/.claude: that holds a login.
+    approved_files: /home/<user>/.config/orchestrator/agent-approved-files
+    # One entry per project, by canonical project id. A project not listed here
+    # has nothing on this machine.
+    projects:
+      example_project:
+        # The project's bare repository on the machine.
+        git_target: /home/example-agent/repos/example-project.git
+        roles: [reviewer_comprehensive]
+        # How many agents of this project may run there at once.
+        slots: 1
+        # Commands the project's sessions need on the machine's PATH.
+        required_tools: [git, uv]
+        # Each true is your statement that this machine may hold that.
+        trust:
+          source: false
+          prompts: false
+          provider_credential: false
+          # Needed only for roles that use the shared task and memory tools.
+          task_operations: false
+        # Refused as true until the trust its roles need is given above.
+        enabled: false
