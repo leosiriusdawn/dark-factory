@@ -22,6 +22,7 @@ from typing import Any, ClassVar
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _merge_lane_fakes import FakeClock
+from _orch_helpers import wait_responsive
 from _verify_boundary_harness import fast_spec
 from escalation.queue import EscalationQueue
 
@@ -1283,7 +1284,7 @@ async def _retire_with_a_failed_cancel(
     verify = asyncio.create_task(
         lease.runner.run_merge_verify('abc123', fast_spec()),
     )
-    await asyncio.wait_for(host.verify_started.wait(), timeout=5)
+    await wait_responsive(host.verify_started.wait(), label='the leased verify reaches the host')
     scene.reload([_disabled()])
     assert isinstance(scene.allocator, HostAllocator)
     assert await scene.allocator.cancel_and_release(lease, max_attempts=0) is False
