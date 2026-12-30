@@ -7,8 +7,12 @@ pass against the stub and fail in the fleet (INV-10).
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
+import socket
+import threading
+from http.server import ThreadingHTTPServer
 
 import httpx
 import pytest
@@ -26,6 +30,10 @@ from shared.testing_mcp_stub import (
 pytestmark = pytest.mark.medium
 
 PAYLOAD = {"success": True, "id": "7"}
+#: Caps every wait on a socket, event or thread; a passing run never waits it out.
+_WAIT_CAP_SECONDS = 5.0
+#: Well above socketserver's default listen backlog of 5, and well below the stub's own.
+_CONNECT_BURST = 32
 
 
 def _request(method: str, params: dict | None = None, *, request_id: int = 1) -> dict:
@@ -52,6 +60,12 @@ def _post(server: StubMcpServer, body: dict, *, session_id: str | None = None) -
     if session_id is not None:
         headers["mcp-session-id"] = session_id
     return httpx.post(f"{server.url}/mcp", json=body, headers=headers, follow_redirects=False)
+
+
+def _address(server: StubMcpServer) -> tuple[str, int]:
+    url = httpx.URL(server.url)
+    assert url.port is not None
+    return url.host, url.port
 
 
 def _open_session(server: StubMcpServer) -> str | None:
@@ -470,3 +484,28 @@ class TestWrappedToolReplyBody:
 
     def test_the_request_id_defaults_to_one(self):
         assert wrapped_tool_reply_body([])["id"] == 1
+
+
+class TestLoadedServer:
+    def test_connects_the_accept_loop_has_not_reached_all_complete(self, monkeypatch):
+        accepted = threading.Event()
+        release = threading.Event()
+        process_request = ThreadingHTTPServer.process_request
+
+        def held(server, request, client_address):
+            accepted.set()
+            release.wait()
+            process_request(server, request, client_address)
+
+        monkeypatch.setattr(ThreadingHTTPServer, "process_request", held)
+
+        with StubMcpServer(stateful=False) as server, contextlib.ExitStack() as cleanup:
+            cleanup.callback(release.set)
+
+            def connect() -> None:
+                cleanup.enter_context(socket.create_connection(_address(server), timeout=_WAIT_CAP_SECONDS))
+
+            connect()
+            assert accepted.wait(_WAIT_CAP_SECONDS)
+            for _ in range(_CONNECT_BURST):
+                connect()
