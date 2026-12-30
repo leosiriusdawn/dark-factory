@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from _agent_worker_peer import review_spec
+from df_pytest_child_env import workspace_child_env
 from shared.cgroup_placement import AttemptResources, CgroupCapture
 from shared.cli_result import AgentResult, CliSubtype
 
@@ -286,7 +287,7 @@ def _supervised_by_another_process(root: Path, spec: AgentAttemptSpec) -> Iterat
     request = RequestRef.of(spec)
     with subprocess.Popen(
         [sys.executable, '-c', _HOLD_SUPERVISION, str(root), str(request.request_id), str(request.generation)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env=workspace_child_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as child:
         assert child.stdout is not None
         assert child.stdout.readline() == 'held\n'

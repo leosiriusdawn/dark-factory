@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from df_pytest_child_env import workspace_child_env
 from shared.proc_group import pid_running
 
 pytestmark = pytest.mark.medium
@@ -58,7 +59,8 @@ def run() -> Iterator[Any]:
 
     def run(script: str) -> dict[str, Any]:
         done = subprocess.run(
-            [sys.executable, '-c', _PRELUDE + script], capture_output=True, text=True, timeout=300, check=False)
+            [sys.executable, '-c', _PRELUDE + script], env=workspace_child_env(), capture_output=True, text=True,
+            timeout=300, check=False)
         assert done.returncode == 0, done.stderr
         answer = json.loads(done.stdout.splitlines()[-1])
         strays.extend(answer.get('strays', []))

@@ -27,6 +27,7 @@ from _agent_worker_peer import Checkouts, Controller, input_objects
 from _fake_review_cli import FakeReview
 from _landlock_required import LANDLOCK_SKIP_REASON, skip_without_landlock
 from _scene_git import git
+from df_pytest_child_env import workspace_child_env
 from shared.cgroup_placement import CgroupCapture
 from shared.proc_group import pid_running
 
@@ -164,7 +165,7 @@ class _Machine:
         ]
 
     def _environment(self) -> dict[str, str]:
-        return {**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)}
+        return workspace_child_env({**os.environ, 'HOME': str(self.home), 'CLAUDE_BINARY': str(self._claude)})
 
     async def answers_to(self, *sent: bytes) -> tuple[int, list[Frame]]:
         """The exit status and the frames of a worker that is sent exactly these bytes and then nothing more.

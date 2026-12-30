@@ -22,6 +22,7 @@ from _agent_worker_peer import (
     input_objects,
     worker_host,
 )
+from df_pytest_child_env import workspace_child_env
 from shared.backends import Backend
 from shared.testing_sandbox import fake_sandbox_probes
 
@@ -352,6 +353,6 @@ def test_a_worker_runs_without_the_orchestrators_own_machinery() -> None:
         'import sys, orchestrator.agent_worker; '
         "print([m for m in ('orchestrator.workflow', 'orchestrator.harness') if m in sys.modules])"
     )
-    done = subprocess.run([sys.executable, '-c', probe], capture_output=True, text=True, check=False)
+    done = subprocess.run([sys.executable, '-c', probe], env=workspace_child_env(), capture_output=True, text=True, check=False)
 
     assert (done.returncode, done.stdout.strip()) == (0, '[]'), done.stderr

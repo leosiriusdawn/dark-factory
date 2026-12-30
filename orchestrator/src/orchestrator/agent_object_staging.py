@@ -85,17 +85,20 @@ class ObjectStaging:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if offset else os.O_TRUNC), 0o600)
         with os.fdopen(fd, 'wb') as file:
             file.write(data)
-            file.flush()
-            arriving.size += len(data)
-            arriving.digest.update(data)
-            self._unfinished[sha256] = arriving
-            if arriving.size < expected:
-                return
-            durable_fsync(file.fileno())
-        del self._unfinished[sha256]
-        if (arrived := arriving.digest.hexdigest()) != sha256:
+        arriving.size += len(data)
+        arriving.digest.update(data)
+        self._unfinished[sha256] = arriving
+        if arriving.size == expected:
+            del self._unfinished[sha256]
+            self._publish(part, sha256, arrived=arriving.digest.hexdigest())
+
+    def _publish(self, part: Path, sha256: str, *, arrived: str) -> None:
+        """Make the whole file *part* readable as *sha256*, if that is what it *arrived* as."""
+        if arrived != sha256:
             part.unlink()
             raise ProtocolViolation(FaultCode.MISMATCHED_IDENTITY, f'object {sha256} arrived as {arrived}')
+        with part.open('rb') as file:
+            durable_fsync(file.fileno())
         part.replace(self._directory / sha256)
 
     def _finished(self, sha256: str) -> bool:

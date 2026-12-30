@@ -160,6 +160,10 @@ _ALLOWED_RENAMERS = {
         'shared.safe_io is open under ticket tkt_0RW29CREM5XVXNE710FGF4W5MA. '
         'Moved here unchanged by task 9778 (S19 theta-1). Do not "finish" '
         'that migration here.',
+    ('orchestrator/src/orchestrator/agent_object_staging.py', 'ObjectStaging._publish'):
+        'MOVES a finished file: a remote attempt object arrives in many chunks, '
+        'up to 256 MiB, and is renamed onto its digest only once the whole of it '
+        'is verified. atomic_write_text takes the complete text in one call.',
     ('orchestrator/src/orchestrator/session_hooks.py', '_run_install'):
         'Out of task 3223 enumerated scope; left alone deliberately.',
     ('escalation/src/escalation/queue.py', 'EscalationQueue._atomic_write_path'):
