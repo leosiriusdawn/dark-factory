@@ -290,6 +290,29 @@ class TestClose:
             'scripts/reads.sh would_replay held, passed, cpu 0.500s, tracer cpu 0.030s, recorded',
         ]
 
+    def test_close_names_what_no_longer_answered_for_a_unit_whose_recording_no_longer_held(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        decide.write_decision(session_dir, decide.Decided(
+            'scripts/reads.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.RUN, docs.DecisionReason.NOT_HELD, None,
+            docs.Unheld(parts.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json'),
+        ))
+        decide.write_decision(session_dir, decide.Decided(
+            'scripts/writes.sh', docs.TestUnitClass.INFRA, docs.TestUnitDecision.RUN, docs.DecisionReason.NO_RECORDING,
+            None,
+        ))
+        _with_collected(session_dir, RECORDED, NOT_RECORDED)
+
+        assert df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams()) == 0
+
+        not_held, no_recording = capsys.readouterr().out.splitlines()
+        assert not_held == (
+            'scripts/reads.sh run not_held, passed, cpu 0.500s, tracer cpu 0.030s, '
+            'no longer answers: tracked crates/reify-eval/data/beam.json, recorded'
+        )
+        assert no_recording.startswith('scripts/writes.sh run no_recording, ') and 'no longer' not in no_recording
+
     def test_a_unit_only_the_reports_checks_refuse_is_printed_not_recorded_at_close(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
     ) -> None:

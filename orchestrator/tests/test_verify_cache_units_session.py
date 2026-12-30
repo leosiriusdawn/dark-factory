@@ -101,7 +101,7 @@ class Scene:
     def decided(
         self, test_unit: str, decision: docs.TestUnitDecision, *, observations: tuple[parts.Observation, ...] = (TRACKED,),
         reason: docs.DecisionReason = R.HELD, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
-        launch: parts.RecordedLaunch | None = None,
+        launch: parts.RecordedLaunch | None = None, unheld: docs.Unheld | None = None,
     ) -> docs.CitedRun | None:
         """Writes *test_unit*'s decision; a held recording is made under *launch*, or else under the
         launch of the run() helper, which is not the pass's LAUNCH."""
@@ -112,7 +112,7 @@ class Scene:
             if launch is not None:
                 recorded = replace(recorded, launch=launch)
             held = docs.CitedRun(docs.Citation(3, 7), recorded)
-        decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held))
+        decide.write_decision(self.directory, decide.Decided(test_unit, unit_class, decision, reason, held, unheld))
         return held
 
     def report(self) -> docs.SessionReport:
@@ -213,6 +213,17 @@ def test_a_would_be_replay_held_under_the_pass_launch_whose_command_matched_is_o
     reported = _unit(report, unit)
     assert (reported.decision, reported.of_no_use_to_begin) == (D.WOULD_REPLAY, False)
     assert report.citations_of_no_use_to_begin == ()
+
+
+def test_a_unit_whose_recording_no_longer_held_reports_what_no_longer_answered(scene: Scene) -> None:
+    unit = rust_unit(TESTS[3])
+    unheld = docs.Unheld(TRACKED.kind, TRACKED.path)
+    scene.decided(unit, D.RUN, reason=R.NOT_HELD, unheld=unheld)
+    scene.ran(unit, 'u-not-held')
+
+    reported = _unit(scene.report(), unit)
+
+    assert (reported.decision, reported.reason, reported.unheld) == (D.RUN, R.NOT_HELD, unheld)
 
 
 def test_a_unit_no_call_decided_ran_undecided_and_one_with_no_end_is_unended(scene: Scene) -> None:

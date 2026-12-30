@@ -37,6 +37,9 @@ _INFRA = 'scripts/probe.sh'
 _OBSERVATION = parts.Observation(ObservationKind.TRACKED, 'data/beam.json', 'answer-1')
 
 
+_WhyNot = Callable[[docs.CitedRun], 'decide.NotHeld | None']
+
+
 def _cited(recording_id: int, *, hours_ago: int = 0, test_unit: str = _UNIT,
            unit_class: TestUnitClass = TestUnitClass.RUST, code: tuple[str, ...] = ('identity-1',)) -> docs.CitedRun:
     recorded = run(test_unit, unit_class=unit_class, ran_at=NOW - timedelta(hours=hours_ago),
@@ -44,18 +47,23 @@ def _cited(recording_id: int, *, hours_ago: int = 0, test_unit: str = _UNIT,
     return docs.CitedRun(docs.Citation(recording_id, 7), recorded)
 
 
-def _holding(*recording_ids: int) -> Callable[[docs.CitedRun], bool]:
-    return lambda cited: cited.cites.recording_id in recording_ids
+def _holding(*recording_ids: int) -> _WhyNot:
+    """The recordings *recording_ids* hold; every other names an observation of its own."""
+    return lambda cited: None if cited.cites.recording_id in recording_ids else decide.NotHeld(
+        _seen_by(cited.cites.recording_id))
+
+
+def _seen_by(recording_id: int) -> docs.Unheld:
+    return docs.Unheld(ObservationKind.FILE, f'seen-by-{recording_id}')
 
 
 _CANDIDATES = tuple(_cited(recording_id, hours_ago=recording_id) for recording_id in range(1, 7))
 
 
 def _decide(
-    candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, holds: Callable[[docs.CitedRun], bool] = lambda _cited: True,
-    **given: Any,
+    candidates: tuple[docs.CitedRun, ...] = _CANDIDATES, why_not: _WhyNot = lambda _cited: None, **given: Any,
 ) -> decide.Decided:
-    return decide.decide(TestUnitClass.RUST, _UNIT, session(**given), candidates, holds)
+    return decide.decide(TestUnitClass.RUST, _UNIT, session(**given), candidates, why_not)
 
 
 class TestDecide:
@@ -84,68 +92,101 @@ class TestDecide:
     def test_no_candidate_runs_for_want_of_a_recording(self) -> None:
         assert _decide(()).reason is DecisionReason.NO_RECORDING
 
-    def test_candidates_none_of_which_holds_run_as_not_held(self) -> None:
-        decided = _decide(holds=lambda _cited: False)
+    def test_candidates_none_of_which_holds_run_as_not_held_naming_what_the_most_recent_saw(self) -> None:
+        decided = _decide(tuple(reversed(_CANDIDATES)), why_not=_holding())
 
         assert (decided.decision, decided.reason, decided.held) == (TestUnitDecision.RUN, DecisionReason.NOT_HELD, None)
+        assert decided.unheld == _seen_by(1)
+
+    def test_a_recording_no_observation_kept_from_holding_names_nothing(self) -> None:
+        decided = _decide(_CANDIDATES[:2], why_not=lambda cited: decide.NotHeld(
+            None if cited.cites.recording_id == 1 else _seen_by(cited.cites.recording_id)))
+
+        assert (decided.reason, decided.unheld) == (DecisionReason.NOT_HELD, None)
+
+    def test_a_decision_that_holds_or_runs_for_any_other_reason_names_nothing(self) -> None:
+        for decided in (_decide(why_not=_holding(3)), _decide(why_not=_holding(), retry=True), _decide(())):
+            assert decided.unheld is None, decided
+
+    @pytest.mark.parametrize('reason', [DecisionReason.NO_RECORDING, DecisionReason.RETRY])
+    def test_what_did_not_hold_with_another_reason_is_refused(self, reason: DecisionReason) -> None:
+        with pytest.raises(ValueError, match='seen-by-1'):
+            decide.Decided(_UNIT, TestUnitClass.RUST, TestUnitDecision.RUN, reason, None, _seen_by(1))
 
     def test_a_holding_candidate_replays_when_the_class_is_on_and_would_in_log(self) -> None:
-        on = _decide(holds=_holding(3), classes={TestUnitClass.RUST: ClassState.ON})
-        log = _decide(holds=_holding(3), classes={TestUnitClass.RUST: ClassState.LOG})
+        on = _decide(why_not=_holding(3), classes={TestUnitClass.RUST: ClassState.ON})
+        log = _decide(why_not=_holding(3), classes={TestUnitClass.RUST: ClassState.LOG})
 
         assert (on.decision, on.reason) == (TestUnitDecision.REPLAY, DecisionReason.HELD)
         assert (log.decision, log.reason) == (TestUnitDecision.WOULD_REPLAY, DecisionReason.HELD)
         assert on.held is not None and on.held.cites.recording_id == 3
 
     def test_the_most_recent_holding_candidate_is_held_whatever_the_order_given(self) -> None:
-        decided = _decide(tuple(reversed(_CANDIDATES)), holds=_holding(2, 3))
+        decided = _decide(tuple(reversed(_CANDIDATES)), why_not=_holding(2, 3))
 
         assert decided.held is not None and decided.held.cites.recording_id == 2
 
     def test_at_most_the_most_recent_recordings_per_unit_are_tried(self) -> None:
         tried: list[int] = []
 
-        def holds(cited: docs.CitedRun) -> bool:
+        def why_not(cited: docs.CitedRun) -> decide.NotHeld | None:
             tried.append(cited.cites.recording_id)
-            return False
+            return decide.NotHeld(None)
 
-        _decide(holds=holds)
+        _decide(why_not=why_not)
 
         assert tried == [1, 2, 3, 4]
-        assert _decide(holds=_holding(5, 6)).reason is DecisionReason.NOT_HELD
+        assert _decide(why_not=_holding(5, 6)).reason is DecisionReason.NOT_HELD
 
 
 def _ask(answers: Mapping[tuple[ObservationKind, str], Asked | NotAskable]):
     return lambda kind, path: answers[(kind, path)]
 
 
-class TestHolds:
+_DATA = (ObservationKind.TRACKED, 'data/beam.json')
+_LIBRARY = parts.Observation(ObservationKind.ABSENT, 'target/debug/libfoo.so', 'absent')
+_STORED = {_DATA: Asked('answer-1', 1), (_LIBRARY.kind, _LIBRARY.path): Asked('absent', None)}
+
+
+def _why_not_held(
+    changes: Mapping[tuple[ObservationKind, str], Asked | NotAskable], code: tuple[str, ...] = ('identity-1',),
+) -> decide.NotHeld | None:
+    """Why a recording of code identity-1 that observed the data file, then the library's absence,
+    does not hold when its questions answer as stored but for *changes*."""
+    recorded = replace(_cited(1).run, observations=(_OBSERVATION, _LIBRARY))
+    return decide.why_not_held(recorded, code, _ask({**_STORED, **changes}))
+
+
+class TestWhyNotHeld:
     def test_equal_code_and_equal_answers_hold(self) -> None:
-        recorded = _cited(1).run
+        assert _why_not_held({}) is None
 
-        assert decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-1', 1)}))
+    def test_the_first_observation_in_stored_order_that_answers_differently_is_named(self) -> None:
+        library_only = _why_not_held({(_LIBRARY.kind, _LIBRARY.path): Asked('present', 1)})
+        both = _why_not_held({_DATA: Asked('answer-2', 1), (_LIBRARY.kind, _LIBRARY.path): Asked('present', 1)})
 
-    def test_other_code_does_not_hold(self) -> None:
-        recorded = _cited(1).run
+        assert library_only == decide.NotHeld(docs.Unheld(ObservationKind.ABSENT, 'target/debug/libfoo.so'))
+        assert both == decide.NotHeld(docs.Unheld(ObservationKind.TRACKED, 'data/beam.json'))
 
-        assert not decide.holds(recorded, ('identity-2',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-1', 1)}))
-
-    def test_another_answer_does_not_hold(self) -> None:
-        recorded = _cited(1).run
-
-        assert not decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): Asked('answer-2', 1)}))
-
-    def test_a_question_with_no_answer_does_not_hold(self) -> None:
-        recorded = _cited(1).run
+    def test_a_question_with_no_answer_names_itself(self) -> None:
         not_askable = NotAskable(docs.NotRecordedReason.UNRESOLVED_PATH, 'gone')
 
-        assert not decide.holds(recorded, ('identity-1',), _ask({(ObservationKind.TRACKED, 'data/beam.json'): not_askable}))
+        assert _why_not_held({_DATA: not_askable}) == decide.NotHeld(docs.Unheld(*_DATA))
+
+    @pytest.mark.parametrize('argv0', ['@DF_CHECKOUT@/target/debug/deps/units-0123', 'target/debug/deps/units-0123'])
+    def test_other_code_names_the_program_the_recordings_command_ran(self, argv0: str) -> None:
+        recorded = _cited(1).run
+        recorded = replace(recorded, command=replace(recorded.command, argv=(argv0, '--exact')))
+
+        assert decide.why_not_held(recorded, ('identity-2',), _ask(_STORED)) == decide.NotHeld(
+            docs.Unheld(ObservationKind.PROGRAM, 'target/debug/deps/units-0123'))
 
 
 def _decided(decision: TestUnitDecision, cited: docs.CitedRun | None = None) -> decide.Decided:
     reason = DecisionReason.NOT_HELD if decision is TestUnitDecision.RUN else DecisionReason.HELD
     held = None if decision is TestUnitDecision.RUN else (cited or _cited(1))
-    return decide.Decided(_UNIT, TestUnitClass.RUST, decision, reason, held)
+    unheld = docs.Unheld(*_DATA) if decision is TestUnitDecision.RUN else None
+    return decide.Decided(_UNIT, TestUnitClass.RUST, decision, reason, held, unheld)
 
 
 _HELD_ARITY = {'unit': 1, 'decision': 1, 'output': 1}
@@ -267,8 +308,9 @@ class TestDecideAtRun:
         session_dir = _session_dir(tmp_path, self._recordings(root))
         (root / 'data/beam.json').write_text('{"span": 4}\n')
 
-        assert decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root)).reason \
-            is DecisionReason.NOT_HELD
+        decided = decide.decide_at_run(session_dir, TestUnitClass.INFRA, _INFRA, _checkout(root))
+
+        assert (decided.reason, decided.unheld) == (DecisionReason.NOT_HELD, docs.Unheld(*_DATA))
 
     def test_recordings_with_no_slices_run_as_a_fault(self, tmp_path: Path, root: Path) -> None:
         session_dir = _session_dir(tmp_path, None)

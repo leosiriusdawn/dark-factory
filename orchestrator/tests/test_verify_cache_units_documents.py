@@ -139,6 +139,7 @@ def _unit_report(**changes: Any) -> dict[str, Any]:
         'differing': [],
         'differed': [],
         'of_no_use_to_begin': False,
+        'unheld': None,
     }
     entry.update(changes)
     return entry
@@ -478,6 +479,21 @@ class TestReport:
         assert docs.load_report(docs.dump_report(report)) == report
         assert report.citations_of_no_use_to_begin == (docs.Citation(4, 77),)
         assert docs.load_report(_text(_report())).citations_of_no_use_to_begin == ()
+
+    def test_a_unit_that_no_longer_held_names_what_no_longer_answered(self):
+        not_held = _unit_report(**_RUN_UNCITED, reason='not_held', ended='passed', cpu_seconds=1.0,
+                                unheld={'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json'})
+        report = docs.load_report(_text(_report(units=[not_held])))
+
+        assert docs.load_report(docs.dump_report(report)) == report
+        assert report.units[0].unheld == docs.Unheld(parts.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json')
+
+    @pytest.mark.parametrize('changes', [
+        {'reason': 'not_held'}, {'reason': 'no_recording', 'unheld': {'kind': 'tracked', 'path': 'a'}},
+    ], ids=['not-held-naming-nothing', 'another-reason-naming-something'])
+    def test_what_no_longer_answered_is_given_exactly_for_a_unit_that_no_longer_held(self, changes):
+        unit = _unit_report(**_RUN_UNCITED, ended='passed', cpu_seconds=1.0, **changes)
+        _refused(docs.load_report, _report(units=[unit]), 'unheld', 'not_held')
 
     def test_a_unit_reported_twice_is_refused(self):
         _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)
