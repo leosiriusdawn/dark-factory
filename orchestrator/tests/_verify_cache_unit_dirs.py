@@ -61,6 +61,7 @@ class UnitSpec:
     cpu_seconds: float = 0.5
     wall_seconds: float = 1.25
     policy_key: str = '0123456789abcdef'
+    command_matched: bool | None = None
 
 
 def write_unit(
@@ -88,6 +89,7 @@ def write_unit(
         test_unit=spec.test_unit, unit_class=spec.unit_class, attempt=spec.attempt, limit_seconds=None,
         unit_dir=spec.unit_dir, policy_key=spec.policy_key, untraced_reason=spec.untraced_reason,
         started_ns=started_ns, pid=4200, cwd=str(cwd), unit_temp=str(unit_temp), outputs=tuple(spec.outputs),
+        command_matched=spec.command_matched,
     )
     journal.append(session_dir, entered)
     if not ended:

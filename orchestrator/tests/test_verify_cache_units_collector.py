@@ -21,7 +21,14 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, held, write_unit
+from _verify_cache_unit_dirs import (
+    COMMAND,
+    UnitSpec,
+    ended_trace,
+    held,
+    write_later_run,
+    write_unit,
+)
 from df_access_classes import TrackedTree
 
 from orchestrator.verify_cache.units import collector, journal, observations, parts, tagged_fields
@@ -329,6 +336,40 @@ class TestSweep:
         assert not (unit / journal.TRACE).exists() and not Path(entered.unit_temp).exists()
         assert (unit / journal.COLLECTED).exists() and (unit / journal.OUTPUTS_DIR / '1').read_bytes() == b'3'
 
+    @pytest.mark.parametrize(('ended', 'kept'), [
+        ({'exit_code': 7, 'command_matched': True}, True),
+        ({'exit_code': None, 'signal': 11, 'command_matched': True}, True),
+        ({'exit_code': 0, 'command_matched': True}, False), ({'exit_code': 7, 'command_matched': None}, False),
+        ({'exit_code': 7, 'command_matched': False}, False),
+        ({'exit_code': 7, 'command_matched': True, 'stopped': True}, False),
+    ], ids=['failed', 'died-of-a-signal', 'passed', 'held-nothing', 'command-differed', 'stopped-by-the-runner'])
+    def test_it_keeps_the_trace_a_divergence_needs_that_of_a_unit_that_failed_though_its_recording_held(
+        self, scene: _Scene, ended: dict[str, Any], kept: bool,
+    ) -> None:
+        entered = _ended_unit(scene, **ended)
+
+        collector.Collector(scene.session_dir, _seams(scene)).sweep()
+
+        unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
+        assert (unit / journal.COLLECTED).exists() and (unit / journal.TRACE).exists() is kept
+        assert not Path(entered.unit_temp).exists()
+
+    def test_a_later_runs_temp_is_deleted_by_the_sweep_that_reads_its_end_and_not_before(
+        self, scene: _Scene, tmp_path: Path,
+    ) -> None:
+        entered = _ended_unit(scene, exit_code=7, command_matched=True)
+        temps = [_later_run(scene, tmp_path, entered.unit_dir, number, ended=number == 1) for number in (1, 2)]
+        serving = collector.Collector(scene.session_dir, _seams(scene))
+
+        serving.sweep()
+        after_the_first = [temp.exists() for temp in temps]
+        journal.append(scene.session_dir, journal.LaterRunEnded(entered.unit_dir, 2, 7, None, False, 1.0))
+        serving.sweep()
+
+        assert after_the_first == [False, True]
+        assert not temps[1].exists()
+        assert (journal.later_run_directory(scene.session_dir, entered.unit_dir, 1) / journal.TRACE).exists()
+
     @pytest.mark.parametrize(('unprinted', 'running'), [
         (b'', lambda pid: pid == 200),
         (_EXITED, lambda pid: False),
@@ -497,6 +538,26 @@ class _Temps:
         return self.own.is_dir() and all(other.is_dir() for other in self.others)
 
 
+def _later_run(scene: _Scene, tmp_path: Path, unit_dir: str, number: int, *, ended: bool) -> Path:
+    """A later run of the unit in *unit_dir*, and the temporary directory it was given."""
+    temp = tmp_path / f'{journal.UNIT_TEMP_PREFIX}later-{unit_dir}-{number}'
+    temp.mkdir()
+    write_later_run(scene.session_dir, unit_dir, number, ended=ended, unit_temp=str(temp))
+    return temp
+
+
+@pytest.fixture
+def unended_later(scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Temps:
+    """The temporary directory of a later run whose client was killed, and two that no client made."""
+    monkeypatch.chdir(tmp_path)
+    own = _later_run(scene, tmp_path, 'u-later-0', 1, ended=False)
+    relative, unprefixed = Path(f'{journal.UNIT_TEMP_PREFIX}relative-later'), tmp_path / 'somebody-elses-files'
+    for index, temp in enumerate((relative, unprefixed), start=1):
+        temp.mkdir()
+        write_later_run(scene.session_dir, f'u-later-{index}', 1, ended=False, unit_temp=str(temp))
+    return _Temps(own, (tmp_path / relative, unprefixed))
+
+
 @pytest.fixture
 def unended(scene: _Scene, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Temps:
     monkeypatch.chdir(tmp_path)
@@ -618,6 +679,16 @@ class TestServe:
         assert collector.read_ending(scene.session_dir) is docs.SessionEnding.ABANDONED
         assert not Path(traced.unit_temp).exists() and unended.deleted_but_the_others()
         assert _collected_dirs(scene) == []
+
+    def test_ending_by_itself_it_deletes_the_temp_of_a_later_run_that_never_ended(
+        self, scene: _Scene, unended_later: _Temps,
+    ) -> None:
+        _first_use(scene)
+
+        assert collector.Collector(scene.session_dir, _seams(scene, alive=lambda sid: False)).serve() \
+            is collector.Served.ABANDONED
+
+        assert unended_later.deleted_but_the_others()
 
     def test_a_session_directory_removed_between_two_sweeps_ends_it(self, scene: _Scene, unended: _Temps) -> None:
         def at_pause(clock: _Clock) -> None:
@@ -794,6 +865,20 @@ class TestStop:
 
         assert stopped == collector.Drained() and _collected_dirs(scene) == [collected.unit_dir]
         assert unended.deleted_but_the_others()
+
+    def test_stop_deletes_the_temp_of_a_later_run_that_never_ended(self, scene: _Scene, unended_later: _Temps) -> None:
+        seams = _seams(scene)
+
+        assert collector.stop(scene.session_dir, seams.clock() + 5, seams) == collector.Drained()
+
+        assert unended_later.deleted_but_the_others()
+
+    def test_a_session_no_collector_reads_any_longer_has_its_later_runs_temps_deleted(
+        self, scene: _Scene, unended_later: _Temps,
+    ) -> None:
+        collector.delete_unit_temps(scene.session_dir)
+
+        assert unended_later.deleted_but_the_others()
 
     def test_a_late_stop_deletes_the_temps_of_every_unit_left(self, scene: _Scene, unended: _Temps) -> None:
         uncollected = _ended_unit(scene)
