@@ -22,6 +22,7 @@ __all__ = [
     'VERIFY_LOGS_RELPATH',
     'CheckoutRootError',
     'StrPath',
+    'agent_attempts_db',
     'agent_transcripts_dir',
     'default_project_root',
     'escalation_queue_dir',
@@ -119,6 +120,10 @@ def verify_outcomes_db(root: StrPath) -> Path:
 
 def landing_test_probe_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'landing_test_probe.db'
+
+
+def agent_attempts_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'agent_attempts.db'
 
 
 def usage_accounts_file(root: StrPath) -> Path:

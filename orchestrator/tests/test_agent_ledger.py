@@ -365,7 +365,8 @@ class TestTheStore:
         snapshot = await ledger.snapshot()
         assert snapshot.attempts == (intact,)
         [unreadable] = snapshot.unreadable
-        assert (unreadable.ref, unreadable.project_id, unreadable.task_id) == (damaged.ref, PROJECT, TASK)
+        assert (unreadable.request_id, unreadable.generation) == (str(damaged.ref.request_id), 1)
+        assert (unreadable.project_id, unreadable.task_id) == (PROJECT, TASK)
         assert 'worker' in unreadable.detail
 
     async def test_waiting_for_the_store_leaves_the_event_loop_free(self, journal: _Journal) -> None:
