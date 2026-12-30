@@ -208,7 +208,12 @@ def journeys(record: AttemptRecord) -> dict[str, tuple[Move, ...]]:
     """Ways one attempt can go from its reservation to its end; together they visit every state."""
     ref, launch = record.ref, _launch(record)
     lost = (*launch, Move(LOST, AttemptState.RECONCILING))
-    held = (*lost, Move(UNANSWERED, AttemptState.RECONCILING, _RECOVERY), Move(UNREACHABLE, AttemptState.HELD, _RECOVERY))
+    held = (
+        *lost,
+        Move(UNANSWERED, AttemptState.RECONCILING, _RECOVERY),
+        Move(UNANSWERED, AttemptState.RECONCILING, _RECOVERY),
+        Move(UNREACHABLE, AttemptState.HELD, _RECOVERY),
+    )
     return {
         'clean': (
             *launch,

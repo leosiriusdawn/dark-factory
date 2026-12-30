@@ -446,6 +446,7 @@ class TestProbes:
         silent = _after(_after(record_in(S.RECONCILING), UNANSWERED), UNANSWERED)
         assert silent.unanswered_probes == 2
         assert _after(silent, STILL_RUNNING).unanswered_probes == 0
+        assert _after(silent, result_sealed(silent.ref)).unanswered_probes == 0
 
     def test_a_probe_says_both_who_answered_and_what_runs_there(self) -> None:
         with pytest.raises(ValidationError):

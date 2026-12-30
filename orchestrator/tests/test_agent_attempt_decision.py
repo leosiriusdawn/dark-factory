@@ -15,6 +15,7 @@ from _agent_attempt_fakes import (
     GIVE_UP,
     LOST,
     NOW,
+    PLAN,
     POLICY,
     RETRY,
     STILL_RUNNING,
@@ -139,6 +140,21 @@ class TestRecoveryGivesUp:
         twice = _decide(_after(once, UNANSWERED))
         assert (twice.step, twice.hold_reason) == (Step.HOLD, HoldReason.WORKER_UNREACHABLE)
         assert _decide(_after(once, STILL_RUNNING, UNANSWERED)).step is Step.PROBE
+
+    @pytest.mark.defect('review:15638:293e8fe0d452')
+    def test_but_not_once_the_silent_worker_has_sealed_after_all(self) -> None:
+        held = _after(record_in(S.RUNNING), LOST, UNANSWERED, UNANSWERED, UNREACHABLE)
+        sealed = _after(held, result_sealed(held.ref))
+        staged = _after(sealed, result_stored(sealed.ref))
+        publishing = _after(staged, PLAN)
+        steps = [_decide(record).step for record in (held, sealed, staged, publishing)]
+        assert steps == [Step.PROBE, Step.COLLECT, Step.PUBLISH, Step.PUBLISH]
+
+    @pytest.mark.defect('review:15638:293e8fe0d452')
+    def test_nor_when_a_sealed_worker_falls_silent_before_its_result_is_stored(self) -> None:
+        reconciling = record_in(S.RECONCILING)
+        held = _after(reconciling, result_sealed(reconciling.ref), UNREACHABLE, UNANSWERED, UNANSWERED)
+        assert _decide(_after(held, result_stored(held.ref))).step is Step.PUBLISH
 
     def test_at_the_deadline_naming_what_is_missing(self) -> None:
         reconciling = _after(record_in(S.RUNNING), EFFECT, LOST)
