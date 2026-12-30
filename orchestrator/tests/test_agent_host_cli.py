@@ -25,6 +25,8 @@ class _Operator:
         self.scene = scene
         for name, value in scene.environ.items():
             monkeypatch.setenv(name, value)
+        # The suite pins it for every test, and it outranks the config file's own project_root.
+        monkeypatch.delenv('ORCH_PROJECT_ROOT', raising=False)
         monkeypatch.setattr('orchestrator.deployed_sha.resolve_code_checkout', lambda: scene.factory)
 
     def config(self, project: str) -> Path:

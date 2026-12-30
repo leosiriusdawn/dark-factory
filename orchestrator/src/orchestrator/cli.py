@@ -22,6 +22,7 @@ from shared.project_layout import CheckoutRootError, escalation_queue_dir, main_
 from shared.spawn_temp_files import sweep_orphaned_spawn_temp_files
 
 from orchestrator import host_disk, routing
+from orchestrator.agent_host_cli import agent_host_cli
 from orchestrator.cli_config import (
     CONFIG_OPTION_HELP_PREFIX,
     load_program_dotenv,
@@ -2058,6 +2059,7 @@ main.add_command(landing_probe_cli)
 
 # The known-red book's operator commands (task 12435).
 main.add_command(known_red_group)
+main.add_command(agent_host_cli)
 
 # The task-role test selector's index (task 8396).
 main.add_command(task_selector_group)
