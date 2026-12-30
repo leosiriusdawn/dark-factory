@@ -242,7 +242,7 @@ async def _pinned_as_a_shared_path(access: TestUnitsAccess) -> None:
         config, role='task', worktree=Path('/work/tree'), dispatch_reason=None, retry=False, environ={},
     )
     async with prepared as sessions, sessions.session(
-        'alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=60.0,
+        'alpha', Leg.TEST, leg_env={}, first_of_leg=True, timeout=None,
     ) as handed:
         session = docs.load_session((Path(handed.exports[docs.SESSION_VARIABLE]) / journal.SESSION_FILE).read_bytes())
     assert session.pinned_units == {_SHARED}
