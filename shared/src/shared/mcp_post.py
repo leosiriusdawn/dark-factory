@@ -94,11 +94,15 @@ which is the seam every transport test in this repo relies on.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.mcp_envelope import parse_tool_result
+
+if TYPE_CHECKING:
+    import ssl
 
 __all__ = [
     'MCP_POST_HEADERS',
@@ -273,6 +277,19 @@ def mcp_tool_call_payload(
     }
 
 
+@functools.cache
+def _tls_context() -> ssl.SSLContext:
+    """The one TLS context of this process's MCP clients.
+
+    Building one loads the CA bundle, about 10 ms of CPU on the calling
+    thread, which httpx otherwise repeats for every client it constructs,
+    plain-http endpoints included.
+    """
+    import httpx
+
+    return httpx.create_ssl_context()
+
+
 def open_mcp_client(**kwargs: Any) -> Any:
     """Return an ``httpx.AsyncClient`` configured for raw MCP POSTs.
 
@@ -288,13 +305,14 @@ def open_mcp_client(**kwargs: Any) -> Any:
     repo constructs.  Binding it at import time here would silently blind every
     transport test.
 
-    Extra *kwargs* are forwarded to ``AsyncClient``; ``follow_redirects`` is a
-    default, so an explicit override is still possible (nothing needs one
-    today).
+    Extra *kwargs* are forwarded to ``AsyncClient``; ``follow_redirects`` and
+    ``verify``, the process-wide TLS context, are defaults, so an explicit
+    override is still possible (nothing needs one today).
     """
     import httpx
 
     kwargs.setdefault('follow_redirects', True)
+    kwargs.setdefault('verify', _tls_context())
     return httpx.AsyncClient(**kwargs)
 
 
