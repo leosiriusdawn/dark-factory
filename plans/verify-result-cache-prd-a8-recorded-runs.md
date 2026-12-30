@@ -272,7 +272,8 @@ A path that a `..` takes across the checkout's edge, out of a root or into one, 
 unless it leads somewhere nothing is stored for. The roots have different neighbours, and the stored command does
 not say at which root the unit ran, so neither a relative nor an absolute path would name the same file at the
 next run. A path that stays inside, such as `sub/../data.txt`, and one through a symlink that leads out of the
-checkout are stored as given.
+checkout are stored as given. A path is found to lie beneath a root by its names, so a repeated `/` and a `.`
+count for nothing there and are left out of the stored relative path.
 
 ### Invariants
 
