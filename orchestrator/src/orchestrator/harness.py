@@ -18547,10 +18547,10 @@ class Harness:
             return
 
         def _log_if_raised(f) -> None:
-            try:
-                exc = f.exception()
-            except Exception:
+            if f.cancelled():
+                logger.warning('%s: scheduled coro was cancelled before it finished', label)
                 return
+            exc = f.exception()
             if exc is not None:
                 logger.warning('%s: scheduled coro raised: %r', label, exc)
 

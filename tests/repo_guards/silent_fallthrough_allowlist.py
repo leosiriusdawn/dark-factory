@@ -91,13 +91,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
     # Each is a pre-existing benign handler outside the 48-site remediation
     # scope.  Fixing them requires editing files in multiple packages — a
     # cross-package scope violation for this task (scope: shared/tests/ only).
-    (
-        "orchestrator/src/orchestrator/harness.py",
-        "Harness._schedule_coro_threadsafe._log_if_raised",
-        "87f35df5cdcf",
-        "deliberate: future.exception() may itself raise CancelledError; "
-        "bare return avoids infinite escalation loop inside done-callback",
-    ),
 ]
 
 # ---------------------------------------------------------------------------
