@@ -20,7 +20,7 @@ from orchestrator.agent_protocol import (
     Chunk,
     Exchange,
     Fault,
-    FrameBase,
+    Frame,
     FrameDecoder,
     Phase,
     ProtocolViolation,
@@ -89,7 +89,7 @@ class FrameStream:
             raise PeerSilent(f'no byte from the {self._peer} for {self.policy.lease_secs} seconds') from None
 
     async def send(
-        self, kind: type[FrameBase], *, request: RequestRef | None = None, payload: bytes = b'', **fields: Any,
+        self, kind: type[Frame], *, request: RequestRef | None = None, payload: bytes = b'', **fields: Any,
     ) -> None:
         """Send one *kind* frame about *request*, by default the attempt this conversation is about.
 
@@ -100,7 +100,7 @@ class FrameStream:
             about = request or self._exchange.request
             if about is None:
                 raise ValueError(f'a {kind.__name__} needs a request: no frame has named one yet')
-            frame: Any = kind(request=about, sequence=self._exchange.frames[self._side] + 1, **fields)
+            frame = kind(request=about, sequence=self._exchange.frames[self._side] + 1, **fields)
             after = self._exchange.after(frame, sender=self._side)
             encoded = encode_frame(frame, self.policy, payload)
             self._writer.write(encoded)

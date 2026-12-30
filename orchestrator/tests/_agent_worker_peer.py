@@ -25,6 +25,7 @@ from orchestrator.agent_frame_stream import FrameStream
 from orchestrator.agent_protocol import (
     Chunk,
     Collect,
+    Frame,
     FrameBase,
     Heartbeat,
     InputEntry,
@@ -136,7 +137,7 @@ class Controller:
         self.request = RequestRef.of(spec)
         self.received: list[Received] = []
 
-    async def send(self, kind: type[FrameBase], *, payload: bytes = b'', **fields: Any) -> None:
+    async def send(self, kind: type[Frame], *, payload: bytes = b'', **fields: Any) -> None:
         await self.stream.send(kind, request=self.request, payload=payload, **fields)
 
     async def prepare(self, manifest: InputManifest = NO_INPUTS, objects: Mapping[str, bytes] = NO_OBJECTS) -> None:

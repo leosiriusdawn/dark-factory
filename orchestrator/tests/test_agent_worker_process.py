@@ -42,7 +42,6 @@ from orchestrator.agent_protocol import (
     Fault,
     FaultCode,
     Frame,
-    FrameBase,
     FrameDecoder,
     Heartbeat,
     Inspect,
@@ -430,8 +429,8 @@ class TestAnAttemptThatEndsByItself:
         assert (outcome.result.timed_out, outcome.result.transcript_turns) == (True, 0)
 
 
-def _frame(kind: type[FrameBase], spec: AgentAttemptSpec, sequence: int, **fields: Any) -> bytes:
-    frame: Any = kind(request=RequestRef.of(spec), sequence=sequence, **fields)
+def _frame(kind: type[Frame], spec: AgentAttemptSpec, sequence: int, **fields: Any) -> bytes:
+    frame = kind(request=RequestRef.of(spec), sequence=sequence, **fields)
     return encode_frame(frame, TransportPolicy())
 
 
