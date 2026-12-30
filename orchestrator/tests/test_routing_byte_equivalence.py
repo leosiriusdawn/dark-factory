@@ -172,13 +172,12 @@ class TestShippedRuleTable:
             'simple-saturated-full-path', 'retry-tier-up',
         ]
 
-    def test_large_plan_modules_lifts_every_three_module_plan(self):
+    def test_large_plan_modules_threshold_is_three_modules(self):
         cfg = OrchestratorConfig()
         rule = next(r for r in cfg.routing.rules if r.id == 'large-plan-modules')
 
         assert rule.match.role == ['implementer', 'debugger']
         assert rule.match.plan_min_modules == 3
-        assert rule.match.split is None
         assert (rule.set.model, rule.set.max_turns) == ('opus', 120)
 
     def test_no_shipped_rule_is_split(self):
