@@ -35,7 +35,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_MERGE,
     STATE_ACTIVE,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
+from fused_memory.recon_state.standing_decision_writer import (
     expire_entity_standing_decision,
 )
 from fused_memory.services.agent_project_storm_counters import AgentProjectStormCounters
@@ -1369,7 +1369,7 @@ class GraphMutations:
         Enumerates ACTIVE standing rows via ``list_entity_standing_decisions``
         (state=active) and filters to those whose ``entity_uuid`` is one of the
         two merged uuids, flipping each through the single-source
-        :func:`~fused_memory.reconciliation.standing_decision_writer.expire_entity_standing_decision`
+        :func:`~fused_memory.recon_state.standing_decision_writer.expire_entity_standing_decision`
         primitive with ``reason='merge'``. List+filter is used (NOT
         ``get_active_entity_standing_decision``, which raises on >1 active
         grounds for one entity) so this stays robust to the future

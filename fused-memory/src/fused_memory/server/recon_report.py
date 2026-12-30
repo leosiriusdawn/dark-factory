@@ -2972,7 +2972,7 @@ class ReconReportState:
         """Write an entity standing decision to α's ledger (Stage-2, always gated).
 
         Delegates to
-        :func:`~fused_memory.reconciliation.standing_decision_writer.write_entity_standing_decision`
+        :func:`~fused_memory.recon_state.standing_decision_writer.write_entity_standing_decision`
         WITHOUT ``authorized_by`` — so the two-armed evidence gate is enforced on
         this (the sole Stage-2) write path; the operator/backfill (η) bypass seam
         lives on the helper, never on this tool.
@@ -2989,11 +2989,11 @@ class ReconReportState:
         if self._memory_service is None:
             return _ERR_SERVICE_UNAVAILABLE.copy()
 
-        from fused_memory.reconciliation.standing_decision_writer import (
+        from fused_memory.recon_state.standing_decision_writer import (
             EvidenceGateRejected,
             LedgerUnavailable,
         )
-        from fused_memory.reconciliation.standing_decision_writer import (
+        from fused_memory.recon_state.standing_decision_writer import (
             write_entity_standing_decision as _write_helper,
         )
 

@@ -31,7 +31,7 @@ inventing a second taxonomy is deliberate: two near-identical vocabularies for
 
 WHY THE CITATION REGEX DELIBERATELY DIFFERS FROM ``TASK_REF_RE``
 ----------------------------------------------------------------
-``fused_memory.reconciliation.recon_prose_grammar.TASK_REF_RE`` is deliberately
+``fused_memory.recon_state.recon_prose_grammar.TASK_REF_RE`` is deliberately
 PERMISSIVE — it matches ``task N``, ``df N`` and ``#N`` alike, because its job
 is to find ANY reference in free prose.  This module's job is the opposite:
 per PTODO §6.4 the canonical form is ``#NNNN`` STRICTLY, and ``task NNNN`` is

@@ -15,12 +15,12 @@ from shared.gate_declaration import gate_declaration
 
 from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 from fused_memory.middleware.recurring_gate_guard import find_open_gate, is_gate_submission
-from fused_memory.reconciliation.blocked_gate_audit_section import select_blocked_gate_tasks
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     declared_gate_topic,
     handrolled_member_enumeration,
 )
+from fused_memory.reconciliation.blocked_gate_audit_section import select_blocked_gate_tasks
 from fused_memory.reconciliation.curator_gate_resolution_sweep import extract_open_gate_task_ids
 from fused_memory.reconciliation.gate_owned_finding_phrasing import extract_human_gated_task_ids
 

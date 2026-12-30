@@ -11,11 +11,11 @@ from fused_memory.recon_state.recon_self_model import (
     ENTITY_STANDING_DECISIONS_HEADING,
     INVESTIGATION_OUTCOME_RECORDS_HEADING,
 )
+from fused_memory.recon_state.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.reconciliation.dangling_citation import (
     DANGLING_CITATION_LINE_LABEL,
     DANGLING_CROSS_RUN_CITATION_FLAG_TYPE,
 )
-from fused_memory.reconciliation.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
 
 logger = logging.getLogger(__name__)
@@ -281,7 +281,7 @@ def render_entity_standing_decision_write_section() -> str:
     ``DISALLOW_RECON_REPORT_LEDGER_WRITES``, and naming a tool a stage cannot call
     surfaces as a silently missing tool rather than a refusal it could act on.
 
-    Interpolates :data:`~fused_memory.reconciliation.standing_decision_writer.ARM2_MIN_DISTINCT_RUNS`
+    Interpolates :data:`~fused_memory.recon_state.standing_decision_writer.ARM2_MIN_DISTINCT_RUNS`
     into the arm-2 sentence, so the threshold the writer actually enforces reaches the
     agent as a number it can plan toward rather than as a hint it must provoke a
     rejection to read.  Everything else it states is a tool-contract fact with no

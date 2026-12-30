@@ -26,6 +26,7 @@ from _fm_git_repos import _init_git_repo
 
 from fused_memory.models.reconciliation import Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.live_workflow_section import (
     LIVE_WORKFLOW_SECTION_HEADER,
@@ -38,7 +39,6 @@ from fused_memory.reconciliation.live_workflow_section import (
     render_live_workflow_section,
 )
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
 from reconciliation.stage_builders import assemble, build_stage, mock_stage_deps

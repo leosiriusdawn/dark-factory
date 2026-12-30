@@ -9,7 +9,7 @@ previously duplicated across the codebase, plus the new ``infra-hold`` value
   ``ACTIVE_TASK_STATUSES``, ``WORKFLOW_PRESERVE_STATUSES``)
 - ``fused-memory/src/fused_memory/middleware/task_interceptor.py``
   (``TERMINAL_STATUSES``, ``STATUS_TRIGGERS``)
-- ``fused-memory/src/fused_memory/reconciliation/task_filter.py``
+- ``fused-memory/src/fused_memory/recon_state/task_filter.py``
   (``ACTIVE_TASK_STATUSES``)
 - ``fused-memory/src/fused_memory/server/tools.py`` (``_VALID_TASK_STATUSES``)
 
@@ -71,7 +71,7 @@ TERMINAL: frozenset[TaskStatus] = frozenset({TaskStatus.DONE, TaskStatus.CANCELL
 # not this module.
 #
 # MIGRATION HAZARD for rho1a/omega2: every legacy ACTIVE_TASK_STATUSES copy
-# (orchestrator/task_status.py, fused_memory/reconciliation/task_filter.py)
+# (orchestrator/task_status.py, fused_memory/recon_state/task_filter.py)
 # has exactly 6 members and excludes infra-hold. Once a call site is rewired
 # to import this ACTIVE constant instead, infra-hold tasks newly satisfy
 # `status in ACTIVE_TASK_STATUSES` — e.g. task_filter.py's classification

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fused_memory.maintenance.topic_slug_plan import Rename
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.topic_slug import is_valid_topic_slug
 
 
@@ -194,7 +194,7 @@ def pair_gate_blocks(renames, gate_tasks) -> tuple[list[GateGroup], list[dict]]:
     ``(groups, skips)``.
 
     ``metadata.x_recon_consolidation_gate`` is a Tier-C block on TASK
-    metadata, read by ``reconciliation/consolidation_gate.py`` and enforced on
+    metadata, read by ``recon_state/consolidation_gate.py`` and enforced on
     the ``done`` transition by ``middleware/task_interceptor.py``.  Its
     ``topic`` is what the closure scroll matches on, so a gate left behind on
     a slug this sweep vacated becomes permanently uncloseable — the trap this

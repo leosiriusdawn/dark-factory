@@ -56,6 +56,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
@@ -75,7 +76,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.services.landed_on_main import LandingVerdict
 from fused_memory.services.live_workflow_detector import WorkflowLiveness
 

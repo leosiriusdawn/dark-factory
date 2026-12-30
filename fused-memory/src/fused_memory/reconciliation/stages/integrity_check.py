@@ -10,6 +10,10 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.task_filter import (
+    available_tree,
+    detect_task_dump_contamination,
+)
 from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE3_DISALLOWED,
@@ -30,10 +34,6 @@ from fused_memory.reconciliation.stage_report_format import (
     format_stage_report,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.reconciliation.task_filter import (
-    available_tree,
-    detect_task_dump_contamination,
-)
 
 logger = logging.getLogger(__name__)
 

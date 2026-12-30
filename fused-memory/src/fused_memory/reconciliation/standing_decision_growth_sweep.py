@@ -14,7 +14,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     STATE_ACTIVE,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
+from fused_memory.recon_state.standing_decision_writer import (
     expire_entity_standing_decision,
 )
 

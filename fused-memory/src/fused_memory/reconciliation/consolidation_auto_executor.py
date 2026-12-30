@@ -30,6 +30,15 @@ from typing import TYPE_CHECKING, Any
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.consolidation_gate import (
+    GATE_METADATA_KEY,
+    ClosureVerdict,
+    build_consolidation_gate_task,
+    closure_exists_probe,
+    declared_gate_topic,
+    evaluate_closure,
+    resolve_unstamped_live_ids,
+)
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
 from fused_memory.reconciliation.consolidation_adjudicator import (
     Adjudication,
@@ -94,15 +103,6 @@ from fused_memory.reconciliation.consolidation_auto_switches import (
 from fused_memory.reconciliation.consolidation_flood_control import (
     FloodCandidate,
     rank_and_cap,
-)
-from fused_memory.reconciliation.consolidation_gate import (
-    GATE_METADATA_KEY,
-    ClosureVerdict,
-    build_consolidation_gate_task,
-    closure_exists_probe,
-    declared_gate_topic,
-    evaluate_closure,
-    resolve_unstamped_live_ids,
 )
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,

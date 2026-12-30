@@ -53,7 +53,7 @@ from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.falkor_read_only import PagedQuery, ReadOnlyGraphReader
 from fused_memory.backends.paged_read import PagedRead
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     is_batch_plan_framing,
     is_proposed_resolution_framing,
 )

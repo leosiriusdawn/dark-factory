@@ -1,4 +1,4 @@
-"""Tests for reconciliation/task_filter.py — FilteredTaskTree, filter_task_tree, format_filtered_task_tree."""
+"""Tests for recon_state/task_filter.py — FilteredTaskTree, filter_task_tree, format_filtered_task_tree."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 from _fm_helpers import assert_id_title_pairing, make_8df8_scenario
 from shared.task_statuses import TaskStatus
 
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.recon_state.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     MAX_ACTIVE_TASKS_RENDERED,
     MAX_CANCELLED_TASKS_RETAINED,
@@ -2544,7 +2544,7 @@ class TestDetectTaskDumpContamination:
     """
 
     def _helper(self):
-        from fused_memory.reconciliation.task_filter import detect_task_dump_contamination
+        from fused_memory.recon_state.task_filter import detect_task_dump_contamination
         return detect_task_dump_contamination
 
     def test_clean_stamped_dump_is_not_contaminated(self):

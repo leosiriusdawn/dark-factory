@@ -31,6 +31,7 @@ import copy
 
 import pytest
 
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
     build_gate_resolution_flag,
@@ -45,7 +46,6 @@ from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     render_gate_owned_action_norm,
     stamp_curator_gate_sweep_provenance,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 
 
 class TestExtractHumanGatedTaskIds:

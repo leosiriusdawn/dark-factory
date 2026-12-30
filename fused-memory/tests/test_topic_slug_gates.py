@@ -19,7 +19,7 @@ from fused_memory.maintenance.topic_slug_gates import (
     pair_gate_blocks,
 )
 from fused_memory.maintenance.topic_slug_plan import Rename
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 
 
 class TestPairGateBlocks:

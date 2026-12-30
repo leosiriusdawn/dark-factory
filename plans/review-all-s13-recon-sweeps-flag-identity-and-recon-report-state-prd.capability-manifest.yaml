@@ -112,7 +112,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "^PRIOR_STATE_RE"
-          paths: ["fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py"]
           expect: present
       - name: "task-filter-holds-no-regex"
         binding: "anti-inversion — the tree half compiles no regex (measured: all 17 re.compile sites are in the grammar half)"
@@ -120,7 +120,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "re\\.compile\\("
-          paths: ["fused-memory/src/fused_memory/reconciliation/task_filter.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/task_filter.py"]
           expect: absent
   - label: "δ2"
     task_id: 9736
@@ -133,7 +133,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "^STATUS_WORD_ALTERNATION"
-          paths: ["fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py"]
           expect: present
       - name: "status-rank-public"
         binding: "built here — task_filter.py::status_rank, total over TaskStatus (D6)"
@@ -141,7 +141,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "^def status_rank\\("
-          paths: ["fused-memory/src/fused_memory/reconciliation/task_filter.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/task_filter.py"]
           expect: present
       - name: "terminal-literal-gone"
         binding: "anti-inversion — terminal sets are shared.task_statuses.TERMINAL (the three named recon sets, 3 matching lines at 97be1d71fa)"
@@ -157,7 +157,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "-> tuple\\[list\\[dict\\], str \\| None, str, str, str\\]"
-          paths: ["fused-memory/src/fused_memory/reconciliation/task_filter.py"]
+          paths: ["fused-memory/src/fused_memory/recon_state/task_filter.py"]
           expect: absent
       - name: "task-statuses-substrate"
         binding: "`grep:shared/src/shared/task_statuses.py::TaskStatus` `grep:shared/src/shared/task_statuses.py::TERMINAL` substrate — are on main"

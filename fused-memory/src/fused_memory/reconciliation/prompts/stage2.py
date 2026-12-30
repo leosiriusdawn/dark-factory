@@ -16,6 +16,9 @@ from fused_memory.middleware.task_text_write_guard import (
 from fused_memory.recon_state.audit_trail_rotation import (
     render_audit_trail_rotation_section,
 )
+from fused_memory.recon_state.consolidation_gate import (
+    render_consolidation_gate_section,
+)
 from fused_memory.recon_state.graphiti_degradation_probe import (
     render_graphiti_degradation_probe_section,
 )
@@ -28,10 +31,11 @@ from fused_memory.recon_state.recon_self_model import (
     render_task_creation_accounting_section,
     render_task_hints_update_accounting_section,
 )
-from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
-from fused_memory.reconciliation.consolidation_gate import (
-    render_consolidation_gate_section,
+from fused_memory.recon_state.stale_gate_citation_guard import (
+    render_gate_citation_section,
 )
+from fused_memory.recon_state.task_filter import ACTIVE_TASK_TREE_HEADER
+from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
 from fused_memory.reconciliation.enumeration_guard import (
     render_enumeration_guard_section,
 )
@@ -64,10 +68,6 @@ from fused_memory.reconciliation.prompts import (
     render_escalation_boundary_note,
     render_finding_provenance_section,
 )
-from fused_memory.reconciliation.stale_gate_citation_guard import (
-    render_gate_citation_section,
-)
-from fused_memory.reconciliation.task_filter import ACTIVE_TASK_TREE_HEADER
 
 STAGE2_SYSTEM_PROMPT = f"""\
 You are a Task-Knowledge Sync agent operating in sleep mode. Your role is to reconcile \

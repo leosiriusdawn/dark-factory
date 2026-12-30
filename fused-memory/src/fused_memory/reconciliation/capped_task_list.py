@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 
-from fused_memory.reconciliation.task_filter import format_task_list
+from fused_memory.recon_state.task_filter import format_task_list
 from fused_memory.utils.clip_disclosure import clip_note
 
 logger = logging.getLogger(__name__)

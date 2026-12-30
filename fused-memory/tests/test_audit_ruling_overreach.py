@@ -17,7 +17,7 @@ from _fm_helpers import load_script_module
 
 from fused_memory.backends.falkor_read_only import PagedQuery
 from fused_memory.models.enums import MemoryCategory
-from fused_memory.reconciliation import recon_prose_grammar
+from fused_memory.recon_state import recon_prose_grammar
 from fused_memory.services import completion_claim_gate, overreach_guard
 from fused_memory.services.overreach_guard import is_guarded_category
 

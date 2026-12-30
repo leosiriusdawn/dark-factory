@@ -21,6 +21,11 @@ from fused_memory.recon_state.recon_pool_map import (
 from fused_memory.recon_state.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
 )
+from fused_memory.recon_state.task_filter import (
+    available_tree,
+    detect_census_inconsistency,
+    format_filtered_task_tree,
+)
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE1_DISALLOWED,
 )
@@ -100,11 +105,6 @@ from fused_memory.reconciliation.standing_decision_storm_escape import (
 )
 from fused_memory.reconciliation.summary_pool import (
     write_cycle_summary,
-)
-from fused_memory.reconciliation.task_filter import (
-    available_tree,
-    detect_census_inconsistency,
-    format_filtered_task_tree,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.reconciliation.unlanded_path_check import (

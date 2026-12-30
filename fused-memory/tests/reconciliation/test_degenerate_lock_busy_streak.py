@@ -18,12 +18,12 @@ from shared.streak import KeyedStreaks
 
 from fused_memory.backends.identity_lock import IdentityLockBusy
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
 )
 from fused_memory.reconciliation.stages import memory_consolidator as consolidator_module
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import (
     make_harness_config,

@@ -10931,7 +10931,7 @@ class TestOrchestratorStatusSetsMatchShared:
 class TestSharedStatusesMatchFusedMemoryMirror:
     """Guard: shared.task_statuses stays in sync with fused-memory's own copies.
 
-    fused-memory (fused_memory/reconciliation/task_filter.py,
+    fused-memory (fused_memory/recon_state/task_filter.py,
     fused_memory/middleware/task_interceptor.py) is the runtime authority for
     what get_tasks returns, but it has NOT yet been rewired onto
     shared.task_statuses — that rewire is owned by a sibling task (rho1a; see
@@ -10957,7 +10957,7 @@ class TestSharedStatusesMatchFusedMemoryMirror:
     TestCrossPackageDriftGuardPlaceholder, currently skipped pending that).
     """
 
-    # Mirror of fused_memory/reconciliation/task_filter.py ACTIVE_TASK_STATUSES.
+    # Mirror of fused_memory/recon_state/task_filter.py ACTIVE_TASK_STATUSES.
     # fused-memory has no 'infra-hold' member yet, so this lines up with
     # shared.ACTIVE minus infra-hold, not the raw 7-member shared.ACTIVE.
     _FM_ACTIVE_TASK_STATUSES: frozenset[str] = frozenset(
@@ -10983,9 +10983,9 @@ class TestSharedStatusesMatchFusedMemoryMirror:
             "shared.task_statuses.ACTIVE (minus infra-hold) has drifted from "
             "fused-memory's ACTIVE_TASK_STATUSES!\n"
             f"  shared minus infra-hold: {sorted(live)}\n"
-            "  fused_memory/reconciliation/task_filter.py (mirrored here): "
+            "  fused_memory/recon_state/task_filter.py (mirrored here): "
             f"{sorted(self._FM_ACTIVE_TASK_STATUSES)}\n"
-            "Update BOTH this mirror and fused_memory/reconciliation/task_filter.py "
+            "Update BOTH this mirror and fused_memory/recon_state/task_filter.py "
             "(or shared/task_statuses.py, whichever changed) so they match again."
         )
 

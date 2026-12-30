@@ -300,15 +300,15 @@ from fused_memory.recon_state.audit_trail_rotation import (
     bound_audit_trail,
     task_fingerprint,
 )
-from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     declared_gate_topic,
     evaluate_closure,
     handrolled_member_enumeration,
     resolve_unstamped_live_ids,
 )
-from fused_memory.reconciliation.stale_gate_citation_guard import (
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
 from fused_memory.utils.candidate_key import normalize_title
@@ -3505,7 +3505,7 @@ class TaskInterceptor:
         with this project's ``project_id``), so a foreign path in its prose is
         quoted memory content.  Any declared deliverable leaves attribution to
         :meth:`_local_attesting_signals`.  See
-        ``reconciliation/consolidation_gate.py::declared_gate_topic`` and
+        ``recon_state/consolidation_gate.py::declared_gate_topic`` and
         outcome (3) of :mod:`fused_memory.middleware.path_scope_guard`.
 
         "Declares" means ``metadata.files`` carries a value at all, malformed

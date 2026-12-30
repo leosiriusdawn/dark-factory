@@ -176,10 +176,10 @@ def _auto_config(**overrides: Any):
 class TestImportLeafAndSingleHomes:
     """``reconciliation/consolidation_auto.py`` is a STDLIB-ONLY import leaf.
 
-    Its stated precedent is ``reconciliation/consolidation_gate.py``, but this
+    Its stated precedent is ``recon_state/consolidation_gate.py``, but this
     module holds a STRICTLY STRONGER property, which is the point of the test
     below. MEASURED on this branch: ``import
-    fused_memory.reconciliation.consolidation_gate`` pulls 1030 modules,
+    fused_memory.recon_state.consolidation_gate`` pulls 1030 modules,
     including pydantic, yaml, mem0 and ``fused_memory.config.schema`` — the
     last three arriving via ``memory_metadata`` -> ``backends.mem0_client`` ->
     ``config.schema``. ``import fused_memory.reconciliation`` alone pulls 38
@@ -261,7 +261,7 @@ class TestImportLeafAndSingleHomes:
     def test_imports_with_the_gate_first(self):
         """The gate leaf first, then this one."""
         result = self._probe(
-            'import fused_memory.reconciliation.consolidation_gate as cg\n'
+            'import fused_memory.recon_state.consolidation_gate as cg\n'
             'import fused_memory.reconciliation.consolidation_auto as ca\n'
             'assert cg is not None and ca is not None\n',
         )
@@ -272,7 +272,7 @@ class TestImportLeafAndSingleHomes:
         executor will hold together, so both orders are production orders."""
         result = self._probe(
             'import fused_memory.reconciliation.consolidation_auto as ca\n'
-            'import fused_memory.reconciliation.consolidation_gate as cg\n'
+            'import fused_memory.recon_state.consolidation_gate as cg\n'
             'assert cg is not None and ca is not None\n',
         )
         assert result.returncode == 0, result.stderr

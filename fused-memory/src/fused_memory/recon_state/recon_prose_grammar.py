@@ -26,7 +26,7 @@ from shared.task_statuses import TaskStatus
 #
 # Detection is deterministic lexical matching (word-boundary alternation over
 # a fixed marker list), mirroring
-# fused-memory/src/fused_memory/reconciliation/task_filter.py::detect_task_dump_contamination
+# fused-memory/src/fused_memory/recon_state/task_filter.py::detect_task_dump_contamination
 # rather than semantic/LLM classification: no fragile thresholds, fully
 # unit-testable. This may
 # occasionally false-positive on prose that combines both marker classes
@@ -222,7 +222,7 @@ TASK_REF_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
-# Out-of-module importer: reconciliation/stale_gate_citation_guard.py
+# Out-of-module importer: recon_state/stale_gate_citation_guard.py
 # (retrospective cue after a gate-citation id list).
 TERMINAL_OUTCOME_RE: re.Pattern[str] = re.compile(
     r'\b(?:merged|landed|merge\s+commit|done|cancell?ed|completed|shipped)\b',

@@ -899,7 +899,7 @@ def combine_surfacing(observations: list[SurfacingObservation]) -> SurfacingObse
 # Family (3) — entries asserting LIVE task state for a terminal task
 #
 # Every predicate this family needs already has a single home in
-# fused_memory.reconciliation.recon_prose_grammar. Nothing here re-derives one:
+# fused_memory.recon_state.recon_prose_grammar. Nothing here re-derives one:
 # TASK_REF_RE decides what a task reference is, and
 # frames_live_task_status_as_current_fact decides what counts as asserting
 # live state. See referenced_task_ids/terminal_staleness for why that matters
@@ -942,7 +942,7 @@ def referenced_task_ids(record: dict) -> set[str]:
     live records carrying ``task_id`` — and is normalised to ``str`` because
     it is written as both an int and a string.
     """
-    from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+    from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
     ids = set(TASK_REF_RE.findall(record.get('content') or ''))
     raw = (record.get('metadata') or {}).get('task_id')
@@ -992,7 +992,7 @@ def terminal_staleness(records: list[dict], terminal_task_ids) -> StalenessObser
     only. ``deferred`` is NOT terminal, and an entry asserting live state for
     a deferred task is not making a false claim.
     """
-    from fused_memory.reconciliation import recon_prose_grammar
+    from fused_memory.recon_state import recon_prose_grammar
 
     statuses = terminal_task_ids if isinstance(terminal_task_ids, dict) else {}
     terminal = set(terminal_task_ids)

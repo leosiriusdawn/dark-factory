@@ -5,7 +5,7 @@ import copy
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 
 
 @dataclass(frozen=True)

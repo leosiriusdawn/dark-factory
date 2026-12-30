@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     STRICT_CLAUSE_BOUNDARY_RE,
     TASK_REF_RE,
 )

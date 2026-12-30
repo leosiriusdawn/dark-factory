@@ -21,7 +21,7 @@ from fused_memory.models.reconciliation import (
     StageId,
 )
 from fused_memory.models.scope import ProjectScope
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.utils.validation import require_run_id
 
 if TYPE_CHECKING:
