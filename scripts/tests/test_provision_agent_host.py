@@ -4,6 +4,7 @@ HOME, the host's directories, the roster, the approved files and every tool a
 step could install or run are under tmp_path.
 """
 
+import functools
 import getpass
 import json
 import os
@@ -145,10 +146,11 @@ def scene(tmp_path: Path) -> Scene:
     return Scene(tmp_path)
 
 
-def _step_ids() -> list[str]:
-    return subprocess.run(
+@functools.cache
+def _step_ids() -> tuple[str, ...]:
+    return tuple(subprocess.run(
         [sys.executable, str(PLAN), 'steps'], capture_output=True, text=True, timeout=CLI_TIMEOUT, check=True,
-    ).stdout.splitlines()
+    ).stdout.splitlines())
 
 
 def _mode(path: Path) -> int:
@@ -163,7 +165,7 @@ def _mode(path: Path) -> int:
 def test_the_scripts_steps_are_the_checks_requirements(scene: Scene) -> None:
     proc = scene.run('--list-steps')
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.splitlines() == _step_ids()
+    assert tuple(proc.stdout.splitlines()) == _step_ids()
 
 
 def test_a_step_list_out_of_step_with_the_table_is_refused(scene: Scene) -> None:
@@ -195,7 +197,7 @@ def test_a_dry_run_says_what_each_step_would_do_and_contacts_nothing(scene: Scen
 
     assert proc.returncode == 0, proc.stderr
     lines = {line.split(':', 1)[0]: line for line in proc.stdout.splitlines()}
-    assert [name for name in lines if name in _step_ids()] == _step_ids()
+    assert tuple(name for name in lines if name in _step_ids()) == _step_ids()
     assert {step for step in _step_ids() if 'only checked' in lines[step]} == CHECK_ONLY
     for value in ('box-alias', getpass.getuser(), str(scene.remote / 'agent work'), str(scene.remote / 'gate'),
                   str(scene.remote / 'repos/dark_factory.git'), CLI_VERSION):
