@@ -292,6 +292,9 @@ MAIN_REF="${REIFY_WARM_LANE_AUDIT_MAIN_REF:-main}"
 SAFETY="${REIFY_WARM_LANE_AUDIT_SAFETY:-1.5}"
 DF="${REIFY_WARM_LANE_AUDIT_DF:-df}"
 RESIDUE_GLOB="${REIFY_WARM_LANE_AUDIT_RESIDUE_GLOB:-data/queue/*.db*}"
+# Empty means the first resident lane. Never this script's own repo: the report
+# would then describe a stack nobody asked about.
+STASH_REPO="${REIFY_WARM_LANE_AUDIT_STASH_REPO:-}"
 # Resolved after arg parsing (the default is derived from the final --mount).
 STATE_DIR="${REIFY_WARM_LANE_AUDIT_STATE_DIR:-}"
 
@@ -843,6 +846,59 @@ _json_escape() {
     printf '%s' "$s"
 }
 
+# _comma_joined [<item>...] — the items as the body of a JSON array.
+_comma_joined() {
+    local IFS=,
+    printf '%s' "$*"
+}
+
+# ── the shared stash stack ────────────────────────────────────────────────────
+# _read_stash_stack <repo>
+# refs/stash is one ref in the git dir all worktrees share, so one query answers
+# for the whole pool. Publishes, so call it WITHOUT $(...):
+#   STASH_ENTRIES        the stack's depth; 0 when it could not be read
+#   STASH_LINES          one table line per entry
+#   STASH_JSON_OBJS      one JSON object per entry
+#   STASH_UNKNOWN_CAUSE  why the stack could not be read; empty when it was
+STASH_ENTRIES=0
+STASH_LINES=()
+STASH_JSON_OBJS=()
+STASH_UNKNOWN_CAUSE=''
+_read_stash_stack() {
+    local repo="$1" listing rc=0 ref subject rest branch message
+    if [ -z "$repo" ]; then
+        STASH_UNKNOWN_CAUSE='no-repo-resolved'
+        return 0
+    fi
+    if ! _is_git_worktree "$repo"; then
+        STASH_UNKNOWN_CAUSE='not-a-git-worktree'
+        return 0
+    fi
+    listing="$(git -C "$repo" stash list --format='%gd%x1f%gs' 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        STASH_UNKNOWN_CAUSE="stash-list-failed:exit=$rc"
+        return 0
+    fi
+
+    while IFS=$'\x1f' read -r ref subject; do
+        [ -n "$ref" ] || continue
+        # git writes "On <branch>: <message>" for `stash push -m` and
+        # "WIP on <branch>: <sha> <subject>" for a bare push.
+        branch='-'
+        message="$subject"
+        rest="${subject#WIP on }"
+        rest="${rest#On }"
+        if [[ "$rest" != "$subject" && "$rest" == *': '* ]]; then
+            branch="${rest%%: *}"
+            message="${rest#*: }"
+        fi
+        message="${message//[[:cntrl:]]/ }"
+        STASH_ENTRIES=$((STASH_ENTRIES + 1))
+        STASH_LINES+=("STASH entry ref=$ref branch=$branch message=$message")
+        STASH_JSON_OBJS+=("{\"ref\":\"$(_json_escape "$ref")\",\"branch\":\"$(_json_escape "$branch")\",\"message\":\"$(_json_escape "$message")\"}")
+    done <<< "$listing"
+}
+
 # ── resident walk ──────────────────────────────────────────────────────────────
 # HEADROOM's occupancy figures are an ORDERED, mutually exclusive PARTITION of
 # the resident set -- live > pinned > quarantined > free, mirroring the
@@ -857,7 +913,8 @@ _json_escape() {
 # they may overlap any bucket (an ASSIGNED lane is live or pinned; an idle
 # UNKNOWN-state lane falls to free, a live one is counted live) and must never
 # be added into the identity. So are the PLAN_* counts: whether a lane's ref still
-# holds its plan's work says nothing about whether the lane is occupied.
+# holds its plan's work says nothing about whether the lane is occupied. The stash
+# figures count no lane at all.
 RESIDENT=0
 LIVE_COUNT=0
 PINNED_COUNT=0
@@ -885,6 +942,7 @@ LEAK_UNKNOWN_COUNT=0
 DIVERGENT_TOTAL_BYTES=0
 TABLE_OUT=""
 JSON_LANE_OBJS=()
+FIRST_GIT_LANE=""
 
 # ── A5 observability, at DIRECTORY scope ──────────────────────────────────────
 # Resolved ONCE, before the walk: does the state dir exist at all? When it does
@@ -914,6 +972,7 @@ for entry in "$MOUNT"/*/; do
     [ -d "$entry" ] || continue
     name="${entry##*/}"
     _is_git_worktree "$entry" || continue
+    [ -n "$FIRST_GIT_LANE" ] || FIRST_GIT_LANE="$entry"
 
     RESIDENT=$((RESIDENT + 1))
     role="$(_lane_role "$name")"
@@ -1086,6 +1145,14 @@ else
     warn "df ($DF) failed or returned unparseable avail bytes for mount '$MOUNT'; free_gib/budget_gib degraded to 0."
 fi
 
+_stash_repo="${STASH_REPO:-$FIRST_GIT_LANE}"
+_read_stash_stack "$_stash_repo"
+STASH_UNKNOWN=0
+if [ -n "$STASH_UNKNOWN_CAUSE" ]; then
+    STASH_UNKNOWN=1
+    warn "shared stash stack could not be read ($STASH_UNKNOWN_CAUSE) at repo '${_stash_repo:-<none>}': stash_entries=0 here means not measured, not empty. REIFY_WARM_LANE_AUDIT_STASH_REPO selects the repo. See HEADROOM stash_unknown."
+fi
+
 # ── emit: table (default) or json ─────────────────────────────────────────────
 # The machine report goes to stdout; all diagnostics above went to stderr
 # (unchanged stdout-contract convention, mirroring warm-lane-disk-guard.sh).
@@ -1110,6 +1177,8 @@ HEADROOM_FIELDS=(
     plan_unknown:PLAN_UNKNOWN_COUNT
     plan_rewritten:PLAN_REWRITTEN_COUNT
     plan_mismatch:PLAN_MISMATCH_COUNT
+    stash_entries:STASH_ENTRIES
+    stash_unknown:STASH_UNKNOWN
 )
 
 # _headroom_join <out-var> <printf template> <separator>
@@ -1134,18 +1203,14 @@ _headroom_join() {
 
 if [ "$FORMAT" = "json" ]; then
     _headroom_join headroom_json '"%s":%d' ','
-    lanes_json=""
-    if [ "${#JSON_LANE_OBJS[@]}" -gt 0 ]; then
-        IFS=,
-        lanes_json="${JSON_LANE_OBJS[*]}"
-        unset IFS
-    fi
     # pinned_by_status sits ALONGSIDE headroom rather than inside it, and
     # carries only the six buckets: their total is headroom.pinned, so
     # repeating it here would be a second copy of a number that must agree.
-    printf '{"lanes":[%s],"headroom":{%s},"pinned_by_status":{"pending":%d,"infra-hold":%d,"blocked":%d,"terminal":%d,"other":%d,"unknown":%d}}\n' \
-        "$lanes_json" "$headroom_json" \
-        "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT"
+    # stash_stack likewise leaves its count to headroom.stash_entries.
+    printf '{"lanes":[%s],"headroom":{%s},"pinned_by_status":{"pending":%d,"infra-hold":%d,"blocked":%d,"terminal":%d,"other":%d,"unknown":%d},"stash_stack":[%s]}\n' \
+        "$(_comma_joined "${JSON_LANE_OBJS[@]}")" "$headroom_json" \
+        "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT" \
+        "$(_comma_joined "${STASH_JSON_OBJS[@]}")"
 else
     _headroom_join headroom_text '%s=%d' ' '
     printf '%s' "$TABLE_OUT"
@@ -1154,6 +1219,10 @@ else
     # as a value an operator can see, never as an absent line.
     printf 'PINNED total=%d pending=%d infra-hold=%d blocked=%d terminal=%d other=%d unknown=%d\n' \
         "$PINNED_COUNT" "$PIN_PENDING_COUNT" "$PIN_INFRA_HOLD_COUNT" "$PIN_BLOCKED_COUNT" "$PIN_TERMINAL_COUNT" "$PIN_OTHER_COUNT" "$PIN_UNKNOWN_COUNT"
+    printf 'STASH total=%d unknown=%d\n' "$STASH_ENTRIES" "$STASH_UNKNOWN"
+    for stash_line in "${STASH_LINES[@]}"; do
+        printf '%s\n' "$stash_line"
+    done
 fi
 
 exit 0
