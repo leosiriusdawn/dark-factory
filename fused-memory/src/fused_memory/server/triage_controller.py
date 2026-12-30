@@ -16,7 +16,8 @@ the lifecycle and the authority:
 * :func:`open_or_baseline` is how the server opens it: a failed open is logged,
   escalated once (``server/triage_alerts.py::emit_triage_startup_fault_escalation``)
   and answered with None, so the server serves baseline rather than exiting.
-* :meth:`TriageController.run_tick`: the WORKER beat, the worker passes and
+* :meth:`TriageController.run_tick`: the WORKER beat, the worker passes (the
+  check of each settled separation against the live stores among them) and
   their PRODUCER beat, stamped when it is written rather than at the tick's
   start, the latch of any fault (which stops the epoch), the due
   evaluation, and alert delivery (``server/triage_alerts.py``). A tick never
@@ -88,6 +89,7 @@ from fused_memory.server.triage_alerts import (
 )
 from fused_memory.server.triage_candidate import TargetRecord, candidate_model_call
 from fused_memory.server.triage_candidate_lane import CandidateLane
+from fused_memory.server.triage_duplicates import mem0_duplicate_probe
 from fused_memory.server.triage_evaluation import (
     Applied,
     InputsSource,
@@ -97,6 +99,7 @@ from fused_memory.server.triage_evaluation import (
 )
 from fused_memory.server.triage_freeze import current_freeze, drifted_fields
 from fused_memory.server.triage_observer import ParentReader, TriageObserver
+from fused_memory.server.triage_separation_checks import SeparationChecks, related_note_reader
 from fused_memory.server.triage_worker import TickReport, WorkerPasses
 from fused_memory.server.write_triage import PARENT_ID_KEY
 from fused_memory.server.write_triage_judge import candidate_client_kwargs
@@ -347,7 +350,13 @@ class TriageController:
             controller = cls(
                 config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
                 observer=observer, candidates=candidates,
-                passes=WorkerPasses(store, observer, candidates, config=config.triage_rollout),
+                passes=WorkerPasses(
+                    store, observer, candidates, config=config.triage_rollout,
+                    checks=SeparationChecks(
+                        store, duplicate_probe=mem0_duplicate_probe(memory_service),
+                        reader=related_note_reader(journal.related_note_index_store(), memory_service), clock=clock,
+                    ),
+                ),
                 inputs=inputs, operator_root=None if operator_root is None else str(operator_root), clock=clock,
             )
             await controller._startup()

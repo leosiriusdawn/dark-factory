@@ -4,7 +4,9 @@
 passes (``server/triage_observer.py::TriageObserver``): settle OFFERED trials
 from the journal, audit one journal page, score pending linked trials (never
 a treated trial, by the phases of its own epoch, which the live writer
-decides), and purge what retention has expired. Each pass runs under its own
+decides), check up to :data:`SEPARATIONS_PER_TICK` settled separations against
+the live stores (``server/triage_separation_checks.py``), and purge what
+retention has expired. Each pass runs under its own
 deadline, and a tick never raises: any other failure is named, by exception class only,
 in the beat detail. :class:`StoreLossWatch` decides when a store that cannot
 answer is the STORE_LOST fault: at once for a closed, unreadable, refused or
@@ -33,6 +35,7 @@ instants only, never note text. Operations: ``OPERATIONS.md``
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
@@ -62,6 +65,7 @@ from fused_memory.server.triage_observer import (
     ScoreSummary,
     TriageObserver,
 )
+from fused_memory.server.triage_separation_checks import SeparationChecks
 from fused_memory.services.triage_controls import ControlFault
 from fused_memory.services.triage_evidence import TriageLimits, TrialRecord
 from fused_memory.services.triage_store import (
@@ -73,6 +77,9 @@ from fused_memory.services.triage_store import (
 logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
+
+#: Each check is a search and up to three reads of the stores live traffic uses, so one tick takes few.
+SEPARATIONS_PER_TICK = 8
 
 
 @dataclass
@@ -196,6 +203,7 @@ class WorkerPasses:
         observer: TriageObserver,
         lane: CandidateLane,
         *,
+        checks: SeparationChecks,
         config: TriageRolloutConfig,
         limits: TriageLimits | None = None,
         score_deadline_seconds: float | None = None,
@@ -205,6 +213,7 @@ class WorkerPasses:
         self._store = store
         self._observer = observer
         self._lane = lane
+        self._checks = checks
         self._page = config.pass_page
         self._store_deadline = config.store_deadline_seconds
         self._capacity = (TriageLimits() if limits is None else limits).pending_capacity
@@ -271,11 +280,16 @@ class WorkerPasses:
         tick.detail['audit_gaps'] = {} if audit is None else _counts(audit.gaps)
 
     async def run_tick(self, now: datetime) -> TickReport:
-        """Settle, audit, score and purge once at *now*, each pass bounded; never raises."""
+        """Settle, audit, score, check separations and purge once at *now*, each pass bounded; never raises."""
         tick = _Tick()
         page, deadline = self._page, self._store_deadline
         await self._settle_and_audit(tick)
         await self._score(tick)
+        checked = await self._bounded(
+            tick, 'separations', deadline * (SEPARATIONS_PER_TICK + 1),
+            lambda: self._checks.run(SEPARATIONS_PER_TICK),
+        )
+        tick.detail['separations'] = {} if checked is None else dataclasses.asdict(checked)
         purged = await self._bounded(
             tick, 'purge', deadline, lambda: self._store.purge_expired(now, limit=page),
         )

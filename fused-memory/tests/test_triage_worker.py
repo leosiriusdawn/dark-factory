@@ -162,7 +162,7 @@ class TestSeparationChecks:
         async with worker_rig(tmp_path) as rig:
             ops = await rig.linked('c-1', 'c-2')
 
-            async def finds_one(_project_id: str, content: str, **_kwargs: Any) -> bool:
+            async def finds_one(project_id: str, content: str, **_kwargs: Any) -> bool:
                 return 'trial-c-2' in content
 
             report = await _passes(rig, CandidateTransport(), checks=_checks(rig, finds_one)).run_tick(rig.clock())
