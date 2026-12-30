@@ -1,4 +1,4 @@
-"""The daemon's one owner of per-attempt agent cgroups inside its service.
+"""Per-attempt agent cgroups: the daemon's one owner of them inside its service, and a remote worker's.
 
 PRD plans/per-consumer-resource-recording-prd.md D9, D10 and C5; the contract
 is docs/cgroup-slice-topology.md §Agent cgroups.
@@ -72,13 +72,17 @@ def prepare_service_split(
 ) -> SplitService | SplitRefusal:
     """Enable the memory controller, and only it, for the children of the daemon's service; never raises."""
     try:
-        service = _project_service_of(project_id, own_cgroup_path)
-        service_dir = cgroup_root / service.relative_to('/')
-        _require_memory_controller(service_dir)
-        _enable_memory(service_dir / _SUBTREE_CONTROL)
+        return SplitService(_split(_project_service_of(project_id, own_cgroup_path), cgroup_root))
     except _Refused as refused:
         return SplitRefusal(str(refused))
-    return SplitService(service_dir)
+
+
+def _split(unit: PurePosixPath, cgroup_root: Path) -> Path:
+    """Let *unit*'s children each be measured; returns its directory."""
+    unit_dir = cgroup_root / unit.relative_to('/')
+    _require_memory_controller(unit_dir)
+    _enable_memory(unit_dir / _SUBTREE_CONTROL)
+    return unit_dir
 
 
 def _project_service_of(project_id: str, own_cgroup_path: str) -> PurePosixPath:
@@ -86,21 +90,26 @@ def _project_service_of(project_id: str, own_cgroup_path: str) -> PurePosixPath:
         slice_name = project_slice_name(project_id)
     except ValueError as exc:
         raise _Refused(str(exc)) from exc
-    own = PurePosixPath(own_cgroup_path)
-    service = own.parent
-    shaped = (
-        own.is_absolute()
-        and own.name == DAEMON_SUBGROUP
-        and service.name.startswith(_SERVICE_PREFIX)
+    service = _delegating_unit_of(own_cgroup_path)
+    is_the_projects = (
+        service.name.startswith(_SERVICE_PREFIX)
         and service.name.endswith(_SERVICE_SUFFIX)
         and service.parent.name == slice_name
     )
-    if not shaped:
+    if not is_the_projects:
         raise _Refused(
             f'own cgroup {own_cgroup_path!r} is not '
             f'{slice_name}/{_SERVICE_PREFIX}*{_SERVICE_SUFFIX}/{DAEMON_SUBGROUP}'
         )
     return service
+
+
+def _delegating_unit_of(own_cgroup_path: str) -> PurePosixPath:
+    """The unit that keeps this process in its ``daemon`` subgroup, which is how a unit delegates its children."""
+    own = PurePosixPath(own_cgroup_path)
+    if not own.is_absolute() or own.name != DAEMON_SUBGROUP:
+        raise _Refused(f'own cgroup {own_cgroup_path!r} is not the {DAEMON_SUBGROUP} subgroup of a unit')
+    return own.parent
 
 
 def _require_memory_controller(service_dir: Path) -> None:
@@ -290,6 +299,30 @@ class _RefusedPlacement:
 
     def after_attempt(self, placed: SpawnPlacement) -> AttemptResources:
         raise AgentCgroupUnavailable(f'a refused split placed no attempt, yet {placed.cgroup_dir} was read')
+
+
+def worker_placement(
+    own_cgroup_path: str,
+    *,
+    task_id: str,
+    role: str,
+    cgroup_root: Path = CGROUP_FS,
+    remove_child: Callable[[Path], None] = os.rmdir,
+    exit_settle_secs: float = EXIT_SETTLE_SECS,
+) -> CgroupPlacement:
+    """Measure one remote attempt in a child of the worker's own delegated unit, whatever the unit is called.
+
+    A worker that has no such unit gets a placement that names the reason at
+    every spawn, so its attempt is recorded as unavailable, never as unmeasured
+    without a word.
+    """
+    try:
+        unit_dir = _split(_delegating_unit_of(own_cgroup_path), cgroup_root)
+    except _Refused as refused:
+        return _RefusedPlacement(str(refused))
+    return AgentChildPlacement(
+        unit_dir, _LiveChildren(), remove_child, task_id=task_id, role=role, exit_settle_secs=exit_settle_secs,
+    )
 
 
 class AgentCgroups:

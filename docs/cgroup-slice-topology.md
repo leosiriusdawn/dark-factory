@@ -121,6 +121,12 @@ are `orchestrator/src/orchestrator/agent_cgroups.py` and
 - **Failure.** Any failure leaves the agent in `daemon/`, with the reason on
   its row.
 - **CPU.** The cpu controller is never enabled, so CPU sharing is unchanged.
+- **Remote workers.** An agent worker (`orchestrator.agent_worker`) measures its
+  attempts the same way, in its own unit, when that unit has `Delegate=memory`
+  and `DelegateSubgroup=daemon` (task 15637 provisions it). The unit may have
+  any name and be in any slice. Otherwise the attempt is recorded as
+  `unavailable` with the reason. The child only measures: what proves a
+  worker's attempt over is that its supervisor has no descendant left.
 - **Unsplit service.** `orchestrator-scoping-intake.service` has no committed
   unit, so it is not split. Its rows record `unavailable`.
 
