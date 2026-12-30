@@ -15,8 +15,9 @@ The collector's life: ``df_verify_units.py collect`` serves one session, detache
 on collector.lock for its life (a dead collector releases it). drain answers C1's begin through
 the drain request and done files, or collects in-process while the lock is free; either way it
 returns once every unit whose end the journal held at the call is collected, whatever ended
-since. stop, for close, ends the serving collector and sweeps until the same holds. A journal line
-that is no record is skipped; close prints it. A serving collector ends by itself, recording
+since. stop, for close, tells the serving collector to stop, which then gives up its lock after the
+unit in hand, and sweeps until the same holds. A journal line that is no record is skipped; close
+prints it. A serving collector ends by itself, recording
 SessionEnding.ABANDONED, when no live process carries the session id journalled at first use
 (asked every ALIVE_CHECK_SECONDS) or the session's stop_at has passed.
 """
@@ -537,6 +538,26 @@ class Seams:
 REAL_SEAMS: Final = Seams()
 
 
+def _never() -> bool:
+    return False
+
+
+@dataclass(frozen=True)
+class _End:
+    """A unit's end, and the byte offset of its journal line."""
+
+    record: journal.Ended
+    offset: int
+
+
+@dataclass(frozen=True)
+class _Uncollected:
+    """A unit the journal entered and nobody has collected yet, and its end, if it ended."""
+
+    entered: journal.Entered
+    end: _End | None = None
+
+
 @dataclass(frozen=True)
 class _Unended:
     """The pids a unit's trace leaves unended, as read from its first *size* bytes."""
@@ -554,15 +575,12 @@ class Collector:
         self._seams = seams
         self._session = load_session((session_dir / journal.SESSION_FILE).read_bytes())
         self._offset = 0
-        self._entered: dict[str, journal.Entered] = {}
-        self._ended: dict[str, journal.Ended] = {}
-        self._ended_at: dict[str, int] = {}
+        self._uncollected: dict[str, _Uncollected] = {}
         self._first_use: journal.FirstUse | None = None
         self._programs: frozenset[PurePosixPath] = frozenset()
         self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
         self._unended: dict[str, _Unended] = {}
-        self._done: set[str] = set()
         self._checkouts: dict[str, Checkout | str] = {}
         self._askers: dict[str, Asker] = {}
 
@@ -571,30 +589,36 @@ class Collector:
         """The journal offset this collector has read to."""
         return self._offset
 
-    def sweep(self) -> Swept:
+    def sweep(self, stopping: Callable[[], bool] = _never) -> Swept:
         """Collects every ended unit whose trace is final, or whose tracer kept its lock
         FINAL_WAIT_SECONDS past the end while its trace names a process still running, then deletes
         its trace and its temporary directory. A tracer with nothing left to trace is waited for
-        until it lets go."""
+        until it lets go. *stopping* is asked before each unit, and ends the sweep there."""
         self._read()
         collected = pending = 0
-        for unit_dir, ended in self._ended.items():
-            entered = self._entered.get(unit_dir)
-            if unit_dir in self._done or entered is None:
+        for unit_dir, unit in tuple(self._uncollected.items()):
+            if unit.end is None:
                 continue
             directory = journal.unit_directory(self._session_dir, unit_dir)
             if (directory / journal.COLLECTED).exists():
-                self._done.add(unit_dir)
+                self._forget(unit_dir)
                 continue
-            if self._waiting(entered, directory):
+            if self._waiting(unit.entered, directory):
                 pending += 1
                 continue
-            dump_collected(self._session_dir, self._collect(entered, ended))
-            _clear(directory, entered)
-            self._done.add(unit_dir)
-            self._unended.pop(unit_dir, None)
+            if stopping():
+                break
+            dump_collected(self._session_dir, self._collect(unit.entered, unit.end.record))
+            _clear(directory, unit.entered)
+            self._forget(unit_dir)
             collected += 1
         return Swept(collected, pending)
+
+    def _forget(self, unit_dir: str) -> None:
+        """Drops what this collector keeps of a unit that is collected."""
+        del self._uncollected[unit_dir]
+        self._first_seen.pop(unit_dir, None)
+        self._unended.pop(unit_dir, None)
 
     def drained(self, offset: int) -> bool:
         """Whether every unit whose end the journal holds before byte *offset* is collected: this
@@ -602,8 +626,7 @@ class Collector:
         return self._offset >= offset and not self._uncollected_before(offset)
 
     def _uncollected_before(self, offset: int) -> int:
-        return sum(1 for unit_dir, at in self._ended_at.items()
-                   if at < offset and unit_dir in self._entered and unit_dir not in self._done)
+        return sum(1 for unit in self._uncollected.values() if unit.end is not None and unit.end.offset < offset)
 
     def settle(self, offset: int, deadline: float) -> Drained | Late:
         """Sweeps until drained to *offset*, or until *deadline* on the seams' clock."""
@@ -617,15 +640,16 @@ class Collector:
             self._seams.pause(POLL_SECONDS)
 
     def serve(self) -> Served:
-        """Holds collector.lock and sweeps until told to stop, or until the session's process tree
-        is gone or its stop_at has passed, which it records as ABANDONED; returns HELD at once while
-        another collector holds the lock."""
+        """Holds collector.lock and sweeps until told to stop, which it looks for before each unit
+        it collects, or until the session's process tree is gone or its stop_at has passed, which it
+        records as ABANDONED; returns HELD at once while another collector holds the lock."""
         descriptor = os.open(self._session_dir / journal.COLLECTOR_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
             if not self._lock(descriptor):
                 return Served.HELD
-            while not (self._session_dir / journal.COLLECTOR_STOP).exists():
-                self.sweep()
+            stop = self._session_dir / journal.COLLECTOR_STOP
+            while not stop.exists():
+                self.sweep(stop.exists)
                 self._answer_drain()
                 if self._abandoned():
                     atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
@@ -641,10 +665,11 @@ class Collector:
         for line in lines:
             record = line.record
             if isinstance(record, journal.Entered):
-                self._entered[record.unit_dir] = record
+                self._uncollected[record.unit_dir] = _Uncollected(record)
             elif isinstance(record, journal.Ended):
-                self._ended[record.unit_dir] = record
-                self._ended_at.setdefault(record.unit_dir, line.offset)
+                unit = self._uncollected.get(record.unit_dir)
+                if unit is not None:
+                    self._uncollected[record.unit_dir] = replace(unit, end=_End(record, line.offset))
             elif isinstance(record, journal.FirstUse) and self._first_use is None:
                 self._first_use = record
             elif isinstance(record, journal.Opened):
