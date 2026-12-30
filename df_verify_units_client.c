@@ -9,13 +9,16 @@
    replaying and defines no format of its own. Before the first attempt of a unit of a class open
    does not decide, it calls `decide` once. It then reads the unit's held descriptor, compares the
    command it renders with the held command byte for byte, and replays a held REPLAY whose command
-   matched. Every file it reads or writes is defined in Python:
+   matched. A unit that then failed although its recording held is run again, up to DF_VU_LATER_RUNS
+   times: Python's `later-run` call decides before each whether it is made and for how long, and this
+   client performs it as it did the first attempt. Every file it reads or writes is defined in Python:
    - the client conf it reads, and fnv_key, the conf's and a decision directory's name:
      orchestrator/src/orchestrator/verify_cache/units/client_setup.py (framing: tagged_fields.py);
    - the decision directory, its held descriptor, the held command and the recorded outputs:
      orchestrator/src/orchestrator/verify_cache/units/decide.py;
-   - the journal records it appends (Entered, Ended, Replayed, Fault) and every name inside a
-     session directory: orchestrator/src/orchestrator/verify_cache/units/journal.py;
+   - the journal records it appends (Entered, Ended, Replayed, LaterRunEnded, Fault) and every name
+     inside a session directory: orchestrator/src/orchestrator/verify_cache/units/journal.py;
+   - the limit a granted later run may take: orchestrator/src/orchestrator/verify_cache/units/later_runs.py;
    - the unit's command file, its placeholders, the output copies and the untraced mark:
      orchestrator/src/orchestrator/verify_cache/units/collector.py;
    - strace's command line and its whole-token sentinels: df_child_trace.py::strace_template.
@@ -23,12 +26,14 @@
    still spelled here. A
    disagreement there is loud: a conf it cannot read makes it run the test untraced and journal a
    Fault, a command file Python cannot read is that unit's FAULT, and close names every journal
-   line that is no record. tests/scripts/test_df_verify_units_run.py pins that the two sides agree. */
+   line that is no record. tests/scripts/test_df_verify_units_run.py and test_df_verify_units_later_runs.py
+   pin that the two sides agree. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -36,8 +41,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -763,14 +770,28 @@ static int append_entered(const Unit *unit, long long started_ns, const char *co
     return append_record(unit->session, &record);
 }
 
+static void add_ending(Buffer *record, int status, int stopped) {
+    if (WIFSIGNALED(status)) add_format(record, ",\"exit_code\":null,\"signal\":%d", WTERMSIG(status));
+    else add_format(record, ",\"exit_code\":%d,\"signal\":null", WEXITSTATUS(status));
+    add_format(record, ",\"stopped\":%s", stopped ? "true" : "false");
+}
+
 static void append_ended(const Unit *unit, int status, int stopped, double cpu_seconds, double wall_seconds) {
     Buffer record = {0};
     add_text(&record, "{\"record\":\"ended\",\"unit_dir\":");
     add_json_string(&record, unit->unit_dir_name);
-    if (WIFSIGNALED(status)) add_format(&record, ",\"exit_code\":null,\"signal\":%d", WTERMSIG(status));
-    else add_format(&record, ",\"exit_code\":%d,\"signal\":null", WEXITSTATUS(status));
-    add_format(&record, ",\"stopped\":%s,\"cpu_seconds\":%.6f,\"wall_seconds\":%.6f", stopped ? "true" : "false",
-               cpu_seconds, wall_seconds);
+    add_ending(&record, status, stopped);
+    add_format(&record, ",\"cpu_seconds\":%.6f,\"wall_seconds\":%.6f", cpu_seconds, wall_seconds);
+    append_record(unit->session, &record);
+}
+
+static void append_later_run_ended(const Unit *unit, int number, int status, int stopped, double wall_seconds) {
+    Buffer record = {0};
+    add_text(&record, "{\"record\":\"later_run_ended\",\"unit_dir\":");
+    add_json_string(&record, unit->unit_dir_name);
+    add_format(&record, ",\"number\":%d", number);
+    add_ending(&record, status, stopped);
+    add_format(&record, ",\"wall_seconds\":%.6f", wall_seconds);
     append_record(unit->session, &record);
 }
 
@@ -887,16 +908,20 @@ static const char *untraced_reason(const Options *options, const Conf *conf) {
 
 static const int FORWARDED[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
 #define FORWARDED_COUNT (sizeof FORWARDED / sizeof *FORWARDED)
+/* The signal that stopped this client, and where to pass one on: the running test's pid, a later
+   run's process group as a negative number, or 0 while neither runs. */
 static volatile sig_atomic_t stopped_by, test_pid;
+/* Which of FORWARDED this process handles; the others it was started ignoring. */
+static int handled[FORWARDED_COUNT];
 
 static void forward(int signo) {
     stopped_by = signo;
-    if (test_pid > 0) kill((pid_t)test_pid, signo);
+    if (test_pid != 0) kill((pid_t)test_pid, signo);
 }
 
 /* Passes each forwarded signal this process does not ignore on to the test; an ignored one stays
-   ignored, so the test inherits it so. *handled* says which were installed. */
-static void install_forwarding(int handled[FORWARDED_COUNT]) {
+   ignored, so the test inherits it so. */
+static void install_forwarding(void) {
     for (size_t index = 0; index < FORWARDED_COUNT; index++) {
         struct sigaction current, action;
         sigaction(FORWARDED[index], NULL, &current);
@@ -909,12 +934,185 @@ static void install_forwarding(int handled[FORWARDED_COUNT]) {
     }
 }
 
-static void reset_forwarding(const int handled[FORWARDED_COUNT]) {
+static void reset_forwarding(void) {
     for (size_t index = 0; index < FORWARDED_COUNT; index++)
         if (handled[index]) signal(FORWARDED[index], SIG_DFL);
 }
 
+/* Holds the forwarded signals back, and gives the mask to restore. */
+static sigset_t block_forwarded(void) {
+    sigset_t forwarded, previous;
+    sigemptyset(&forwarded);
+    for (size_t index = 0; index < FORWARDED_COUNT; index++) sigaddset(&forwarded, FORWARDED[index]);
+    sigprocmask(SIG_BLOCK, &forwarded, &previous);
+    return previous;
+}
+
+/* --- the later runs (units/later_runs.py) ------------------------------------------------------ */
+
+/* A failed first attempt that is run again: its unit, when this client began it, and how long it took. */
+typedef struct {
+    const Unit *unit;
+    struct timespec began;
+    double seconds;
+} FailedAttempt;
+
+/* Moves each output the first attempt wrote aside, beside itself so that a rename moves it back, its
+   place then in *aside*, which keeps NULL for one never written; -1, with every output where it was,
+   when one cannot be moved. */
+static int set_outputs_aside(const Unit *unit, char **aside) {
+    for (size_t index = 0; index < unit->options.output_count; index++) {
+        const char *output = unit->outputs[index];
+        if (access(output, F_OK) != 0) continue;
+        char *beside = format("%s.%s", output, unit->unit_dir_name);
+        if (rename(output, beside) == 0) {
+            aside[index] = beside;
+            continue;
+        }
+        while (index-- > 0)
+            if (aside[index]) rename(aside[index], unit->outputs[index]);
+        return -1;
+    }
+    return 0;
+}
+
+/* Leaves exactly the outputs set_outputs_aside moved, each in its own place. */
+static void put_outputs_back(const Unit *unit, char *const *aside) {
+    for (size_t index = 0; index < unit->options.output_count; index++) unlink(unit->outputs[index]);
+    for (size_t index = 0; index < unit->options.output_count; index++)
+        if (aside[index]) rename(aside[index], unit->outputs[index]);
+}
+
+/* Asks Python whether the later run *number*, whose temporary directory is *unit_temp*, is made. */
+static int ask_for_later_run(const FailedAttempt *first, const char *unit_temp, int number) {
+    const Unit *unit = first->unit;
+    char *arguments[] = {
+        "later-run", "--session", (char *)unit->session, "--unit", (char *)unit->options.unit,
+        "--unit-dir", (char *)unit->unit_dir_name, "--unit-temp", (char *)unit_temp, "--number", format("%d", number),
+        "--first-seconds", format("%.6f", first->seconds), "--elapsed", format("%.6f", elapsed(first->began)),
+        unit->options.has_limit ? "--limit" : NULL, format("%.17g", unit->options.limit_seconds), NULL,
+    };
+    return call_entry(arguments, DF_VU_CALL_DEADLINE_SECONDS);
+}
+
+/* The seconds the later run in *directory* may take; 0 when no such run was granted. */
+static double granted_seconds(const char *directory) {
+    Buffer text = {0};
+    char *path = format("%s/%s", directory, DF_VU_LATER_LIMIT);
+    double limit = read_file(path, &text) == 0 ? strtod(text.data, NULL) : 0;
+    free(path);
+    free(text.data);
+    return isfinite(limit) && limit > 0 ? limit : 0;
+}
+
+static void open_onto(const char *path, int flags, int target) {
+    int descriptor = open(path, flags, 0644);
+    if (descriptor < 0 || dup2(descriptor, target) < 0) _exit(127);
+    if (descriptor != target) close(descriptor);
+}
+
+/* Waits for *child*, which it leaves unreaped, until it ends, *limit* seconds have passed since *since*
+   or a forwarded signal comes; whether the child ended. Those signals are blocked but for the wait
+   itself, under *mask*, so none comes unnoticed between a look and the wait. */
+static int ended_within(pid_t child, double limit, struct timespec since, const sigset_t *mask) {
+    struct pollfd ended = {(int)syscall(SYS_pidfd_open, child, 0), POLLIN, 0};
+    int ready = 0;
+    while (ended.fd >= 0 && ready == 0 && !stopped_by) {
+        double left = limit - elapsed(since);
+        if (left <= 0) break;
+        struct timespec timeout = {(time_t)left, (long)((left - (double)(time_t)left) * 1e9)};
+        ready = ppoll(&ended, 1, &timeout, mask);
+        if (ready < 0 && errno == EINTR) ready = 0;
+    }
+    if (ended.fd >= 0) close(ended.fd);
+    return ready > 0;
+}
+
+/* Runs *unit*, a later run's copy of the first attempt's, traced and started as that was, except that it
+   leads a process group of its own, reads /dev/null and prints into its own directory. At its limit, or
+   when a signal stops this client, it is stopped. Its whole group is killed before its leader is reaped,
+   so nothing it started outlives it and the group's number cannot be another's yet. A strace that cannot
+   be started ends the run: one that is not observed says nothing. */
+static void perform_later_run(const Unit *unit, int number, double limit) {
+    Environment test = test_environment(unit->conf, unit->unit_temp);
+    char **strace = strace_argv(unit->conf, unit, &test);
+    Environment strace_env = strace_environment(unit->conf, unit, &test);
+    char *printed = format("%s/%s", unit->unit_dir, DF_VU_LATER_OUTPUT);
+    for (size_t index = 0; index < unit->options.output_count; index++) unlink(unit->outputs[index]);
+
+    pid_t client = getpid();
+    sigset_t previous = block_forwarded();
+    struct timespec wall;
+    clock_gettime(CLOCK_MONOTONIC, &wall);
+    pid_t child = fork();
+    if (child == 0) {
+        setpgid(0, 0);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != client) _exit(127);
+        reset_forwarding();
+        sigprocmask(SIG_SETMASK, &previous, NULL);
+        open_onto("/dev/null", O_RDONLY, STDIN_FILENO);
+        open_onto(printed, O_WRONLY | O_CREAT | O_TRUNC, STDOUT_FILENO);
+        dup2(STDOUT_FILENO, STDERR_FILENO);
+        execve(strace[0], strace, strace_env.entries);
+        _exit(127);
+    }
+    if (child < 0) {
+        sigprocmask(SIG_SETMASK, &previous, NULL);
+        journal_fault("a later run cannot be started: fork failed");
+        return;
+    }
+    setpgid(child, child);
+    test_pid = -child;
+    int ended = ended_within(child, limit, wall, &previous);
+    double wall_seconds = elapsed(wall);
+    kill(-child, SIGKILL);
+    int status;
+    pid_t reaped;
+    while ((reaped = waitpid(child, &status, 0)) < 0 && errno == EINTR) continue;
+    test_pid = 0;
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    if (reaped == child) append_later_run_ended(unit, number, status, !ended || stopped_by != 0, wall_seconds);
+}
+
+/* Makes the later run *number* when Python grants it; whether another may be asked for. */
+static int later_run(const FailedAttempt *first, int number) {
+    char *unit_temp = make_unit_temp();
+    if (!unit_temp) {
+        journal_fault("a later run's temporary directory cannot be made");
+        return 0;
+    }
+    Unit unit = *first->unit;
+    unit.unit_temp = unit_temp;
+    unit.unit_dir = format("%s/%s%d", first->unit->unit_dir, DF_VU_LATER_RUN_PREFIX, number);
+    double limit = 0;
+    if (ask_for_later_run(first, unit_temp, number) == 0) limit = granted_seconds(unit.unit_dir);
+    else journal_fault("the later-run call failed; the unit is not run again");
+    if (limit == 0 || stopped_by) {
+        rmdir(unit_temp);
+        return 0;
+    }
+    perform_later_run(&unit, number, limit);
+    return !stopped_by;
+}
+
+/* Runs a unit that failed although its recording held again, so that close can tell why (A8.6). The
+   caller finds what the first failure left: its outputs, and no process of a later run. */
+static void run_again(const FailedAttempt *first) {
+    char **aside = calloc(first->unit->options.output_count + 1, sizeof *aside);
+    if (!aside || set_outputs_aside(first->unit, aside) != 0) {
+        journal_fault("an output cannot be set aside; the unit is not run again");
+        return;
+    }
+    for (int number = 1; number <= (int)DF_VU_LATER_RUNS && later_run(first, number); number++) continue;
+    put_outputs_back(first->unit, aside);
+}
+
+/* --- the first attempt -------------------------------------------------------------------------- */
+
 static int run(int argc, char **argv) {
+    struct timespec began;
+    clock_gettime(CLOCK_MONOTONIC, &began);
     Unit unit = {0};
     const char *why = parse_options(argc, argv, &unit.options);
     fault_argv = unit.options.argv;
@@ -968,22 +1166,18 @@ static int run(int argc, char **argv) {
     char **strace = unit.untraced ? NULL : strace_argv(&conf, &unit, &test);
     Environment strace_env = unit.untraced ? test : strace_environment(&conf, &unit, &test);
 
-    sigset_t forwarded, previous;
-    sigemptyset(&forwarded);
-    for (size_t index = 0; index < FORWARDED_COUNT; index++) sigaddset(&forwarded, FORWARDED[index]);
-    sigprocmask(SIG_BLOCK, &forwarded, &previous);
-    int handled[FORWARDED_COUNT];
-    install_forwarding(handled);
+    sigset_t previous = block_forwarded();
+    install_forwarding();
     struct timespec wall;
     clock_gettime(CLOCK_MONOTONIC, &wall);
     pid_t child = fork();
     if (child < 0) {
-        reset_forwarding(handled);
+        reset_forwarding();
         sigprocmask(SIG_SETMASK, &previous, NULL);
         fallback("fork failed");
     }
     if (child == 0) {
-        reset_forwarding(handled);
+        reset_forwarding();
         sigprocmask(SIG_SETMASK, &previous, NULL);
         if (strace) {
             execve(strace[0], strace, strace_env.entries);
@@ -999,9 +1193,12 @@ static int run(int argc, char **argv) {
     struct rusage usage;
     while (wait4(child, &status, 0, &usage) < 0)
         if (errno != EINTR) _exit(70);
+    test_pid = 0;
     double wall_seconds = elapsed(wall);
     copy_outputs(&unit);
     append_ended(&unit, status, stopped_by != 0, seconds(usage.ru_utime) + seconds(usage.ru_stime), wall_seconds);
+    if (status != 0 && !unit.untraced && !stopped_by && strcmp(command_matched, "true") == 0)
+        run_again(&(FailedAttempt){&unit, began, wall_seconds});
     exit_as(status);
     return 1;
 }
