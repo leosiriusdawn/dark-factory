@@ -13,6 +13,12 @@ PASSING_VERIFY = VerifyResult(
     passed=True, summary='OK', test_output='', lint_output='', type_output='',
 )
 
+RED_TEST = 'tests/a.py::test_b'
+RED_VERIFY = VerifyResult(
+    passed=False, summary='1 failed', test_output=f'FAILED {RED_TEST} - boom\n', lint_output='', type_output='',
+    test_leg_failed=True,
+)
+
 
 def phase1_result(
     verify: VerifyResult = PASSING_VERIFY,

@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _review_landings import record_landing
-from _review_phase1 import phase1_runner
+from _review_phase1 import RED_TEST, RED_VERIFY, phase1_result, phase1_runner
 from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 
@@ -31,11 +31,13 @@ from orchestrator.review_checkpoint import (
     ReviewCheckpoint,
     ReviewOutcome,
 )
+from orchestrator.reviewer_failure import ReviewerFailureKind
 
 pytestmark = pytest.mark.medium
 
 _BRIEFING_PATH = 'review/briefing.yaml'
 _YAML_FENCE = '```yaml'
+_PHASE1_LOGS = Path('/srv/logs/review-phase1/stamp-cccccccccccc')
 
 
 @pytest.fixture
@@ -51,7 +53,8 @@ def review_root() -> Iterator[Path]:
 
 
 def _make_checkpoint(
-    review_root: Path, tmp_path: Path, *, full_review_on_complete: bool = True,
+    review_root: Path, tmp_path: Path, *,
+    full_review_on_complete: bool = True, phase1: AsyncMock | None = None,
 ) -> ReviewCheckpoint:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = review_root
@@ -77,7 +80,7 @@ def _make_checkpoint(
     mcp = MagicMock()
     mcp.mcp_config_json.return_value = {'mcpServers': {}}
 
-    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1_runner())
+    cp = ReviewCheckpoint(config, mcp=mcp, usage_gate=None, phase1=phase1 or phase1_runner())
     cp.event_store = EventStore(tmp_path / 'runs.db', 'run-A')
     return cp
 
@@ -211,6 +214,86 @@ async def test_a_review_without_a_verdict_uses_up_its_trigger_but_not_its_landin
         (False, 2), (True, 4),
     ]
     assert _due(checkpoint) is None
+
+
+@pytest.mark.asyncio
+class TestAReviewWithoutAVerdictSaysWhy:
+    async def test_a_turn_capped_reviewer_is_named_with_its_session(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+    ) -> None:
+        reviewer.return_value = _turn_capped(session_id='rv-1')
+
+        report = await checkpoint.run_focused()
+
+        assert report.reviewer_failure is not None
+        assert report.reviewer_failure.kind is ReviewerFailureKind.TURN_CAP
+        saved = _saved_report(tmp_path, report.review_id)
+        assert saved['reviewer_failure']['kind'] == 'turn_cap'
+        assert saved['reviewer_session_id'] == 'rv-1'
+        assert saved['parse_failed'] is True
+
+    @pytest.mark.parametrize('output', [
+        'this is not json at all',
+        '{"summary": "looked fine"}',
+        '{"findings": "none"}',
+        '{"findings": ["a finding in prose"]}',
+    ])
+    async def test_a_reviewer_that_finished_without_a_findings_list_left_no_verdict(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, output: str,
+    ) -> None:
+        reviewer.return_value = AgentResult(success=True, output=output, subtype='success')
+
+        report = await checkpoint.run_focused()
+
+        assert report.reviewer_failure is not None
+        assert report.reviewer_failure.kind is ReviewerFailureKind.NO_VERDICT
+
+    async def test_a_reviewer_that_reported_leaves_no_failure(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+    ) -> None:
+        report = await checkpoint.run_focused()
+
+        assert report.reviewer_failure is None
+        saved = _saved_report(tmp_path, report.review_id)
+        assert saved['reviewer_failure'] is None
+        assert saved['parse_failed'] is False
+
+    async def test_a_review_skipped_for_capped_accounts_names_the_cap(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
+    ) -> None:
+        _cap(reviewer)
+
+        report = await checkpoint.run_focused()
+
+        assert report.outcome is ReviewOutcome.SKIPPED_CAPPED
+        assert report.reviewer_failure is not None
+        assert 'AllAccountsCappedException' in report.reviewer_failure.describe()
+
+
+@pytest.mark.asyncio
+class TestTheSavedReportKeepsARedPhase1:
+    @pytest.mark.parametrize('reported', [True, False])
+    async def test_a_red_phase1_is_saved_with_its_failing_output_and_logs(
+        self, review_root: Path, tmp_path: Path, reviewer: AsyncMock, reported: bool,
+    ) -> None:
+        checkpoint = _make_checkpoint(
+            review_root, tmp_path, phase1=phase1_runner(phase1_result(RED_VERIFY, log_dir=_PHASE1_LOGS)),
+        )
+        if not reported:
+            reviewer.return_value = _turn_capped()
+
+        report = await checkpoint.run_focused()
+
+        saved = _saved_report(tmp_path, report.review_id)
+        assert RED_TEST in saved['phase1_failure_report']
+        assert saved['phase1_log_dir'] == str(_PHASE1_LOGS)
+
+    async def test_a_green_phase1_has_no_failure_report(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+    ) -> None:
+        report = await checkpoint.run_focused()
+
+        assert 'phase1_failure_report' not in _saved_report(tmp_path, report.review_id)
 
 
 @pytest.mark.asyncio

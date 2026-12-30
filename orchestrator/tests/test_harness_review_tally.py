@@ -22,6 +22,7 @@ from orchestrator.config import DeliveredChecksConfig, OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
+from orchestrator.reviewer_failure import ReviewerFailure, ReviewerFailureKind
 
 
 def _harness_with_review(tmp_path: Path, review: ReviewReport) -> Harness:
@@ -89,3 +90,22 @@ class TestReviewCallSitesRecordOutcome:
         await _land_a_merge_that_makes_a_focused_review_due(harness)
 
         assert harness.report.review_checkpoints == 1
+
+    async def test_a_review_that_ran_without_a_verdict_is_counted_and_says_why(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cut_off = ReviewerFailure(ReviewerFailureKind.TURN_CAP, 'hit max_turns (turns=180)')
+        harness = _harness_with_review(
+            tmp_path, review_report(ReviewOutcome.RAN, review_id='r-cut-off', reviewer_failure=cut_off),
+        )
+        caplog.set_level(logging.WARNING, logger='orchestrator.harness')
+
+        await _land_a_merge_that_makes_a_focused_review_due(harness)
+
+        assert harness.report.review_checkpoints == 1
+        assert any(
+            record.levelno == logging.WARNING
+            and 'r-cut-off' in record.getMessage()
+            and cut_off.describe() in record.getMessage()
+            for record in caplog.records
+        ), [record.getMessage() for record in caplog.records]
