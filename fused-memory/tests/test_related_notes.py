@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -60,7 +61,11 @@ from fused_memory.server.related_notes import (
 )
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.write_triage_judge import resolve_judge_field_chars
-from fused_memory.services.related_note_index import RelatedNoteIndexStore, RelatedNoteStaleness
+from fused_memory.services.related_note_index import (
+    RelatedNoteIncident,
+    RelatedNoteIndexStore,
+    RelatedNoteStaleness,
+)
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY
 
 CAP = DEFAULT_AMENDMENT_TEXT_CHARS
@@ -759,6 +764,101 @@ class TestExactAndMetadataDecoration:
 
         assert reply == {**plain, RELATED_NOTES_UNAVAILABLE_KEY: {'error_type': 'RuntimeError'}}
         assert related.status().faults == 1
+
+
+class _Timer:
+    """A ``ReadTimer`` on a hand-moved clock: each sample is ``(elapsed, noted)``."""
+
+    def __init__(self, *, broken: bool = False) -> None:
+        self.at = 0.0
+        self.samples: list[tuple[float, bool]] = []
+        self._broken = broken
+
+    def now(self) -> float:
+        if self._broken:
+            raise OSError('no clock')
+        return self.at
+
+    def note_read(self, since: float, *, noted: bool) -> None:
+        self.samples.append((self.at - since, noted))
+
+
+class _SlowIncidentIndex(CountingIncidentIndex):
+    """Opening an incident takes two seconds of *timer*."""
+
+    def __init__(self, store: RelatedNoteIndexStore, timer: _Timer) -> None:
+        super().__init__(store)
+        self._timer = timer
+
+    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
+        self._timer.at += 2.0
+        return await super().open_related_note_incidents(incidents)
+
+
+class TestReadTiming:
+    @pytest.mark.asyncio
+    async def test_a_reply_with_nothing_to_consider_is_a_plain_sample(self, service, notes, journal, index_store):
+        seed_earlier(notes)
+        timer = _Timer()
+        server = create_mcp_server(
+            service, write_journal=journal, related_notes=RelatedNotes(index_store, service, timer=timer),
+        )
+
+        await _search_earlier_alone(server)
+
+        assert timer.samples == [(0.0, False)]
+
+    @pytest.mark.asyncio
+    async def test_a_reply_that_considered_a_note_is_timed_to_its_incident(self, service, notes, journal, index_store):
+        earlier_id = seed_earlier(notes)
+        source_id = await write_source(service, earlier_id)
+        notes.points.pop(source_id)
+        timer = _Timer()
+        related = RelatedNotes(_SlowIncidentIndex(index_store, timer), service, timer=timer)
+
+        await _search_earlier_alone(create_mcp_server(service, write_journal=journal, related_notes=related))
+
+        assert timer.samples == [(2.0, True)]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_decoration_is_a_noted_sample(self, service, notes, journal, index_store, monkeypatch):
+        earlier_id = seed_earlier(notes)
+        await write_source(service, earlier_id)
+        monkeypatch.setattr(service, 'get_memories_by_ids', AsyncMock(side_effect=RuntimeError('store away')))
+        timer = _Timer()
+        related = RelatedNotes(index_store, service, timer=timer)
+
+        reply = await _search_earlier_alone(create_mcp_server(service, write_journal=journal, related_notes=related))
+
+        assert RELATED_NOTES_UNAVAILABLE_KEY in reply
+        assert timer.samples == [(0.0, True)]
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_read_is_no_sample(self, service, notes, journal, index_store):
+        seed_earlier(notes)
+        timer = _Timer()
+        related = RelatedNotes(index_store, service, reads_suppressed=lambda: True, timer=timer)
+
+        await _search_earlier_alone(create_mcp_server(service, write_journal=journal, related_notes=related))
+
+        assert timer.samples == []
+        assert not related.showing()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('broken', [False, True])
+    async def test_a_timer_changes_no_reply_even_when_it_fails(
+        self, service, notes, journal, index_store, decorated, related, broken: bool,
+    ):
+        await write_source(service, seed_earlier(notes))
+        timer = _Timer(broken=broken)
+        timed = create_mcp_server(
+            service, write_journal=journal, related_notes=RelatedNotes(index_store, service, timer=timer),
+        )
+
+        assert await _search_earlier_alone(timed) == await _search_earlier_alone(decorated)
+
+        assert len(timer.samples) == (0 if broken else 1)
+        assert related.showing()
 
 
 class TestFaultsAndBounds:

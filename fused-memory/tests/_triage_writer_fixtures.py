@@ -44,7 +44,7 @@ from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.maintenance.triage_cohort import Arm
 from fused_memory.server import triage_prompts
 from fused_memory.server.add_memory_replay import AddMemoryReplay, write_key
-from fused_memory.server.related_notes import RelatedNotes
+from fused_memory.server.main import build_related_notes
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check
 from fused_memory.server.triage_controller import (
@@ -416,7 +416,7 @@ async def writer_rig(
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
             triage_observer=controller.observer,
             triage_writer=writer if wire_writer else None,
-            related_notes=RelatedNotes(journal.related_note_index_store(), service) if previews else None,
+            related_notes=build_related_notes(config, service, journal, latency) if previews else None,
             triage_latency=latency if timed else None,
         )
         with patch('openai.AsyncOpenAI', return_value=amends_client()):

@@ -1,4 +1,4 @@
-"""The rollout controller's config section: inert by default, the PRD §6 bounds, and one green-tier leaf."""
+"""The rollout controller's config section: inert by default, the PRD §6 bounds, and two green-tier leaves."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ class TestDefaults:
         assert section == TriageRolloutConfig()
         assert section.enabled is False
         assert section.suspend_overrides is False
+        assert section.suspend_related_notes is False
         assert section.release_id is None
         assert section.operator_project_root is None
 
@@ -78,9 +79,11 @@ class TestBounds:
 
 
 class TestReloadTiers:
-    def test_suspend_overrides_is_the_only_reloadable_leaf(self):
+    def test_the_two_emergency_switches_are_the_only_reloadable_leaves(self):
         rollout_leaves = {path for path in RELOADABLE_FIELDS if path.startswith('triage_rollout')}
-        assert rollout_leaves == {'triage_rollout.suspend_overrides'}
+        assert rollout_leaves == {
+            'triage_rollout.suspend_overrides', 'triage_rollout.suspend_related_notes',
+        }
 
     def test_an_edited_restart_only_leaf_reports_restart_required_and_changes_nothing(self):
         live = FusedMemoryConfig()
@@ -103,19 +106,20 @@ class TestReloadTiers:
         assert held.enabled is False
         assert held.release_id is None
 
-    def test_suspend_overrides_applies_in_place_on_the_shared_object(self):
+    @pytest.mark.parametrize('switch', ['suspend_overrides', 'suspend_related_notes'])
+    def test_an_emergency_switch_applies_in_place_on_the_shared_object(self, switch: str):
         live = FusedMemoryConfig()
         held = live.triage_rollout
-        fresh = FusedMemoryConfig(triage_rollout=TriageRolloutConfig(suspend_overrides=True))
+        fresh = FusedMemoryConfig(triage_rollout=TriageRolloutConfig.model_validate({switch: True}))
 
         report = apply_reload(live, fresh)
 
         assert report['reloaded'] is True
         assert report['applied'] == {
-            'triage_rollout.suspend_overrides': {'old': False, 'new': True},
+            f'triage_rollout.{switch}': {'old': False, 'new': True},
         }
         assert live.triage_rollout is held
-        assert held.suspend_overrides is True
+        assert getattr(held, switch) is True
 
         apply_reload(live, FusedMemoryConfig())
-        assert held.suspend_overrides is False
+        assert getattr(held, switch) is False

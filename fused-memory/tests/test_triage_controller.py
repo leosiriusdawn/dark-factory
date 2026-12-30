@@ -35,6 +35,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from _related_note_fixtures import reference_for
 from _triage_controller_fixtures import HangingTransport
 from _triage_gate_fixtures import (
     DAY,
@@ -82,7 +83,7 @@ from fused_memory.maintenance.triage_rollout_status import (
 )
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
-from fused_memory.server.main import start_triage_controller
+from fused_memory.server.main import build_related_notes, start_triage_controller
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.triage_alerts import watch_alert_key, watch_alert_prefix
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, TargetRecord
@@ -1053,6 +1054,66 @@ class TestServingWiring:
 
         with pytest.raises(TriageStoreUnavailable):
             await controller.store.current_epoch()
+
+
+async def _bound_note(rig: Rig) -> str:
+    """The parent, with one separate note bound to it by a related-note reference; the note's id."""
+    text = 'The drain takes an hour on the second worker pool.'
+    rig.mem0.put(_PARENT_ID, _PARENT_BODY, category='procedural_knowledge')
+    written = await rig.service.add_memory(
+        content=text, category='procedural_knowledge', project_id=PROJECT, agent_id=_AGENT,
+        related_note=reference_for(earlier_id=_PARENT_ID, earlier_text=_PARENT_BODY, source_text=text),
+    )
+    [memory_id] = written.memory_ids
+    return memory_id
+
+
+class TestRelatedNoteWiring:
+    """server/main.py::build_related_notes: the read decoration a rollout serves, and its emergency switch."""
+
+    @staticmethod
+    async def _shown(server: Any) -> list[str]:
+        """The related notes an exact read of the parent shows."""
+        reply = await server._tool_manager.call_tool('get_memory_by_id', {
+            'memory_id': _PARENT_ID, 'project_id': PROJECT,
+        })
+        assert 'error' not in reply, reply
+        return [note['id'] for note in reply.get('related_notes', ())]
+
+    @pytest.mark.asyncio
+    async def test_the_default_config_serves_undecorated_reads(self, rig):
+        assert build_related_notes(rig.config, rig.service, rig.journal, None) is None
+
+    @pytest.mark.asyncio
+    async def test_an_enabled_rollout_decorates_and_times_reads_until_they_are_suspended(self, rig):
+        await rig.arm(Phase.SHADOW)
+        controller = await rig.open()
+        note_id = await _bound_note(rig)
+        server = create_mcp_server(
+            rig.service, write_journal=rig.journal,
+            related_notes=build_related_notes(rig.config, rig.service, rig.journal, controller.latency),
+        )
+
+        assert await self._shown(server) == [note_id]
+        assert controller.latency.status().buffered == 1
+
+        rig.config.triage_rollout.suspend_related_notes = True
+        assert await self._shown(server) == []
+        assert controller.latency.status().buffered == 1
+
+        rig.config.triage_rollout.suspend_related_notes = False
+        assert await self._shown(server) == [note_id]
+
+    @pytest.mark.asyncio
+    async def test_a_controller_that_failed_to_open_hides_no_existing_note(self, rig):
+        rig.config.triage_rollout = TriageRolloutConfig(enabled=True)
+        note_id = await _bound_note(rig)
+        server = create_mcp_server(
+            rig.service, write_journal=rig.journal,
+            related_notes=build_related_notes(rig.config, rig.service, rig.journal, None),
+        )
+
+        assert await self._shown(server) == [note_id]
 
 
 class TestSeparationsAreChecked:

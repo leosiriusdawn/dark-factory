@@ -129,6 +129,19 @@ class TestOneAuthorizedOverride:
             [point] = rig.mem0.written().values()
             assert point['parent_id'] == PARENT_ID
             assert _kept(rig, LiveKeep.PREVIEW_UNREADABLE) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_preview_is_not_filed_while_reads_are_suspended(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies=dict(EXTENSION))
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            rig.config.triage_rollout.suspend_related_notes = True
+
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.PREVIEW_UNREADABLE) == 1
             assert rig.writer.status().applied == 0
 
     @pytest.mark.asyncio
