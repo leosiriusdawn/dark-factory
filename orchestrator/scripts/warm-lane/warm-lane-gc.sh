@@ -142,8 +142,8 @@
 #        WARM_LANE_WORKTREES_RETIRED, scripts/lib_warm_lane_worktrees.sh), or a
 #        missing sibling library
 #        (scripts/lib_live_refs.sh, scripts/lib_lane_state.sh,
-#        scripts/lib_lane_seed.sh, scripts/lib_warm_lane_worktrees.sh). The
-#        library case is a wiring error, not a
+#        scripts/lib_lane_seed.sh, scripts/lib_warm_lane_worktrees.sh,
+#        scripts/lib_lane_lock.sh). The library case is a wiring error, not a
 #        runtime one: nothing about the
 #        invocation could have avoided it and no retry will fix it — the
 #        deployment is incomplete. Same class as an unknown flag, hence 2.
@@ -211,7 +211,7 @@
 #     worktree and a per-entry warn would drown the signal.
 #   - inv.preserve shared predicate (_is_reclaimable): skip on dirty tracked changes
 #     (git status --porcelain), unlanded ahead-of-main (merge-base --is-ancestor),
-#     or live consumer (flock -n -x <dir>.lock fails).
+#     or live consumer (<dir>.lock cannot be taken: lib_lane_lock.sh).
 #     A fourth preserve reason sits OUTSIDE that predicate, in BOTH pass loops:
 #     a live PROCESS REFERENCE at or under the entry (cwd / open fd / mmap;
 #     live_ref_present, task 5572). It is checked per entry immediately before
@@ -395,6 +395,16 @@ if [ ! -f "$SCRIPT_DIR/lib_warm_lane_worktrees.sh" ]; then
 fi
 # shellcheck source=scripts/lib_warm_lane_worktrees.sh
 source "$SCRIPT_DIR/lib_warm_lane_worktrees.sh"
+
+# Both passes' lane lock (lane_lock_path / lane_lock_acquire / lane_lock_release,
+# on LANE_LOCK_FD 8), task 14403. Same guard, same exit 2, ordered after the
+# older ones (test_warm_lane_gc.sh A9b).
+if [ ! -f "$SCRIPT_DIR/lib_lane_lock.sh" ]; then
+    echo "warm-lane-gc.sh: ERROR — scripts/lib_lane_lock.sh not found next to warm-lane-gc.sh" >&2
+    exit 2
+fi
+# shellcheck source=scripts/lib_lane_lock.sh
+source "$SCRIPT_DIR/lib_lane_lock.sh"
 
 # ── log helpers (all write to stderr) ─────────────────────────────────────────
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*" >&2; }
@@ -1117,16 +1127,23 @@ _do_reclaim() {
     local lane
     for lane in "${lane_candidates[@]+${lane_candidates[@]}}"; do
         name="${lane##*/}"
-        local lane_lock="${WORKTREES_DIR}/${name}.lock"
 
         # Acquire the lane lock NON-BLOCKING in the PARENT shell so the same
         # file description (and advisory lock) spans the reclaimability check
         # AND the seed-script call — no check→act race window.
         # Mirror: refresh-warm-base.sh §GC (flock held across the rm).
-        exec 8>"$lane_lock"
-        if ! flock -n 8; then
-            exec 8>&-
+        #
+        # A lock that could not even be tried (it cannot be opened, flock is
+        # broken) proves nothing about the lane's consumer, so it preserves this
+        # lane too, and the sweep goes on. The lib's own stderr line says why.
+        local lock_rc=0
+        lane_lock_acquire "$lane" 0 || lock_rc=$?
+        if [ "$lock_rc" -eq 75 ]; then
             warn "preserving $name: live consumer (flock held)"
+            preserved_count=$((preserved_count + 1))
+            continue
+        elif [ "$lock_rc" -ne 0 ]; then
+            warn "preserving $name: lane lock unavailable (lane_lock_acquire rc $lock_rc)"
             preserved_count=$((preserved_count + 1))
             continue
         fi
@@ -1220,7 +1237,7 @@ _do_reclaim() {
                 warn "downgrading record gate for $name: $downgrade_reason (state=$LANE_STATE_RAW, $assigned_desc); falling through to the live-reference gate"
                 downgraded_assigned_count=$((downgraded_assigned_count + 1))
             else
-                exec 8>&-
+                lane_lock_release
                 # The `(state=<raw>)` suffix keeps the PRD-pinned prefix
                 # `preserving _lane-5: assigned to task 5334` matching as a
                 # substring while surfacing `in_use` vs `assigned` — the
@@ -1260,7 +1277,7 @@ _do_reclaim() {
         # never waits on a heuristic. Rationale: README.md "Delta 14".
         if [ -z "$DISK_PRESSURE" ]; then
             if lane_seed_unchanged "$lane" "$(_resolve_base_gen)"; then
-                exec 8>&-
+                lane_lock_release
                 info "  skipping unchanged lane: $name ($LANE_SEED_REASON)"
                 skipped_unchanged_count=$((skipped_unchanged_count + 1))
                 continue
@@ -1296,7 +1313,7 @@ _do_reclaim() {
         # process, and a lingering reference is reclaimed on the next pass once
         # it clears. Under-preserving corrupts a live build.
         if live_ref_present "$lane"; then
-            exec 8>&-
+            lane_lock_release
             warn "preserving $name: live consumer (process reference)"
             preserved_count=$((preserved_count + 1))
             preserved_live_ref_count=$((preserved_live_ref_count + 1))
@@ -1355,10 +1372,11 @@ _do_reclaim() {
             # seam) — both via _reseed_lane_pinned, which passes
             # --assume-lane-lock-held: seed-warm-lane.sh acquires the
             # lane lock BY DEFAULT under --fresh-checkout (esc-5214/task 5354
-            # fail-safe), and its own FD-9 acquire would BOTH self-refuse against
-            # gc's FD-8 lane lock AND clobber gc's FD-9 gen lock. The opt-out
-            # makes seed skip its own acquire; gc's held locks already provide the
-            # inv.2 one-consumer exclusivity + the gen reader-refcount.
+            # fail-safe), and its own acquire would re-open FD 8 and self-refuse
+            # against gc's held lane lock. The opt-out makes seed take none of its
+            # own; gc's held locks already provide the inv.2 one-consumer
+            # exclusivity + the gen reader-refcount. Seed VERIFIES the hold: a
+            # missing one reaches gc as an ordinary non-zero seed exit, below.
             info "  resetting lane: $name"
             if ! _seed_script_invocable; then
                 # No seed can run, so none can certify or refuse: the discard
@@ -1437,21 +1455,24 @@ _do_reclaim() {
                 fi
             fi
         fi
-        exec 8>&-  # release lane lock; NOT removed — persists as per-lane mutex
+        lane_lock_release  # the lock FILE persists as the per-lane mutex
     done
 
     # ── Pass 2: remove reclaimable orphans ────────────────────────────────────
     local orphan
     for orphan in "${orphan_candidates[@]+${orphan_candidates[@]}}"; do
         name="${orphan##*/}"
-        local orphan_lock="${WORKTREES_DIR}/${name}.lock"
 
         # Same single-acquisition pattern as Pass 1: non-blocking exclusive
         # acquire in the parent shell held across reclaimability check + remove.
-        exec 8>"$orphan_lock"
-        if ! flock -n 8; then
-            exec 8>&-
+        local lock_rc=0
+        lane_lock_acquire "$orphan" 0 || lock_rc=$?
+        if [ "$lock_rc" -eq 75 ]; then
             warn "preserving $name: live consumer (flock held)"
+            preserved_count=$((preserved_count + 1))
+            continue
+        elif [ "$lock_rc" -ne 0 ]; then
+            warn "preserving $name: lane lock unavailable (lane_lock_acquire rc $lock_rc)"
             preserved_count=$((preserved_count + 1))
             continue
         fi
@@ -1470,7 +1491,7 @@ _do_reclaim() {
         # is naming liveness on an orphan that git would have preserved regardless,
         # which changes no outcome.)
         if ! _is_reclaimable "$orphan"; then
-            exec 8>&-
+            lane_lock_release
             preserved_count=$((preserved_count + 1))
             continue
         fi
@@ -1481,7 +1502,7 @@ _do_reclaim() {
         # (see that comment), and immediately before the remove so no snapshot
         # can go stale between verdict and action.
         if live_ref_present "$orphan"; then
-            exec 8>&-
+            lane_lock_release
             warn "preserving $name: live consumer (process reference)"
             preserved_count=$((preserved_count + 1))
             preserved_live_ref_count=$((preserved_live_ref_count + 1))
@@ -1495,7 +1516,7 @@ _do_reclaim() {
         local primary
         primary="$(git -C "$orphan" worktree list --porcelain 2>/dev/null \
             | awk '/^worktree /{print substr($0,10); exit}')" || {
-            exec 8>&-
+            lane_lock_release
             warn "  cannot determine primary worktree for $name; skipping"
             preserved_count=$((preserved_count + 1))
             continue
@@ -1511,12 +1532,12 @@ _do_reclaim() {
             # no longer exists, the lock file has no future coordination role.
             # Lane lock files (Pass 1) intentionally persist across sweeps as
             # permanent per-lane mutexes for consumer coordination (see inv.2).
-            rm -f "$orphan_lock" 2>/dev/null || true
+            rm -f "$(lane_lock_path "$orphan")" 2>/dev/null || true
         else
             warn "  remove failed for $name; continuing"
             preserved_count=$((preserved_count + 1))
         fi
-        exec 8>&-  # release orphan lock
+        lane_lock_release
     done
 
     # ── Summary ───────────────────────────────────────────────────────────────
