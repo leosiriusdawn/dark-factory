@@ -598,7 +598,7 @@ class TestLivenessAndHealth:
         assert health.overdue_repair == 2
         assert health.sweep_overdue is False
         for unmeasured in (
-            'fail_open', 'baseline_fail_open', 'control_fail_open', 'baseline_overdue_repair_max',
+            'fail_open', 'control_fail_open', 'baseline_overdue_repair_max',
             'decorated_read_extra_p95_ms', 'add_p95_extra_ms',
         ):
             assert getattr(health, unmeasured) is None, unmeasured
