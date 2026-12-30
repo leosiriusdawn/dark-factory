@@ -493,7 +493,7 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     Returns the paths whose ``mkdir`` raised ``OSError``; an empty list means
     every carve-out exists after the call (created or already present). Each
     path is attempted independently, so one failure never suppresses the
-    rest. Does no logging: the caller (``TaskWorkflow._ensure_sandbox_dirs``)
+    rest. Does no logging: the caller (``agent_preparation.py::prepare_launch``)
     owns the operator-facing warning and the ``task_id`` triage context.
 
     The codex rows, when present, are created first by ``ensure_codex_home``

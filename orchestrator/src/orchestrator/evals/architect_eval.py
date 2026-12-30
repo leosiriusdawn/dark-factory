@@ -402,8 +402,8 @@ class _ArchitectCall:
 def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
     """Pre-create the write set's carve-outs outside the sandbox; WARN for each that could not be.
 
-    The cell's counterpart of ``workflow.py::TaskWorkflow._ensure_sandbox_dirs``,
-    and like it best-effort for the claude carve-outs only: a missing one
+    The cell's counterpart of what ``agent_preparation.py::prepare_launch``
+    does for a live launch, and like it best-effort for the claude carve-outs only: a missing one
     costs the one capability that writes beneath it, not the cell. A codex
     candidate's codex-home rows are fail-loud
     (``agents/write_set.py::ensure_codex_home``): their ``OSError`` propagates
