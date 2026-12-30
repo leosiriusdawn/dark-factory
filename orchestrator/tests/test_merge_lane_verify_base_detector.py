@@ -41,7 +41,8 @@ from orchestrator.merge_lane.verify_base_detector import (
 )
 
 _WIRE_KEYS = {
-    'request_id', 'task_id', 'base_sha', 'expected_tip', 'verify_depth', 'observed_at', 'kind',
+    'request_id', 'task_id', 'base_sha', 'expected_tip', 'verify_depth', 'observed_at',
+    'base_landed', 'kind',
 }
 
 
@@ -79,9 +80,11 @@ def _real_item(
 
 def _detect(
     item: RealMergeItem | DecidedItem, expected_tip: str, *, live_tip: str | None = None,
+    base_landed: bool | None = False,
 ) -> VerifyBaseDivergence | None:
     return detect_verify_base_divergence(
-        item, expected_tip, live_tip=live_tip, verify_depth=2, observed_at=123.5,
+        item, expected_tip, live_tip=live_tip, base_landed=base_landed,
+        verify_depth=2, observed_at=123.5,
     )
 
 
@@ -141,18 +144,18 @@ class TestDetectVerifyBaseDivergence:
         assert divergence is not None
         assert divergence.kind is VerifyBaseDivergenceKind.OFF_FROZEN_TIP
 
-    async def test_a_live_tip_reanchor_off_the_tip_is_reanchor_onto_dead_tip(
+    async def test_a_live_tip_reanchor_off_the_tip_is_reanchored_off_tip(
         self, config: OrchestratorConfig,
     ) -> None:
-        """Its tip died or was vacated between re-merge and dispatch
-        (plans/merge-lane-policy-prd.md D12)."""
+        """Its tip died, was vacated or was superseded between re-merge and
+        dispatch (plans/merge-lane-policy-prd.md D12)."""
         item = _real_item(
             config, base_sha='sha-old-tip',
             remerge_base=RemergeBase('sha-old-tip', RemergeReason.LIVE_TIP),
         )
         divergence = _detect(item, 'sha-tip')
         assert divergence is not None
-        assert divergence.kind is VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP
+        assert divergence.kind is VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
 
     async def test_base_on_the_tip_is_no_divergence(self, config: OrchestratorConfig) -> None:
         assert _detect(_real_item(config, base_sha=' sha-tip\n'), 'sha-tip') is None
@@ -172,7 +175,7 @@ class TestDetectVerifyBaseDivergence:
         (None, VerifyBaseDivergenceKind.OFF_FROZEN_TIP),
         (
             RemergeBase('sha-live', RemergeReason.LIVE_TIP),
-            VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP,
+            VerifyBaseDivergenceKind.REANCHORED_OFF_TIP,
         ),
     ], ids=['stacked', 'live-tip-reanchor'])
     @pytest.mark.parametrize('live_tip', [None, 'sha-other'], ids=['no-live-tip', 'neither'])
@@ -200,7 +203,56 @@ class TestDetectVerifyBaseDivergence:
             expected_tip='sha-tip',
             verify_depth=2,
             observed_at=123.5,
+            base_landed=False,
         )
+
+    @pytest.mark.parametrize('anchor', [
+        None, RemergeBase('sha-live', RemergeReason.LIVE_TIP),
+    ], ids=['ordinary', 'live-tip-reanchor'])
+    @pytest.mark.parametrize(('base_sha', 'expected_tip'), [
+        ('sha-main', 'sha-tip'),
+        ('sha-older-main', 'sha-tip'),
+        ('sha-main', 'sha-own'),
+    ], ids=['mains-tip', 'older-main', 'expected-is-own-merge-commit'])
+    async def test_a_landed_base_is_never_a_divergence(
+        self, config: OrchestratorConfig,
+        anchor: RemergeBase | None, base_sha: str, expected_tip: str,
+    ) -> None:
+        """Task 9482: a base main contains, tip or older, is a throughput
+        fact recorded on the merge_verify row, never an alarm.  The third row
+        is the reify -31/-32 shape: expected_tip is the dispatched request's
+        own merge commit ('sha-own')."""
+        item = _real_item(config, base_sha=base_sha, remerge_base=anchor)
+        assert _detect(item, expected_tip, live_tip='sha-other', base_landed=True) is None
+
+    async def test_an_undecided_base_off_both_tips_is_judged_unlanded(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        divergence = _detect(_real_item(config, base_sha='sha-spec'), 'sha-tip', base_landed=None)
+        assert divergence is not None
+        assert divergence.base_landed is None
+
+    async def test_an_unlanded_base_off_both_tips_records_false(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        divergence = _detect(_real_item(config, base_sha='sha-spec'), 'sha-tip', base_landed=False)
+        assert divergence is not None
+        assert divergence.base_landed is False
+
+    async def test_the_2026_12_02_specimen_is_reanchored_off_tip(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        """A live-tip re-anchor whose tip is still live but superseded by a
+        newer frozen tip: neither tip at dispatch, and the kind names no death
+        (plans/merge-lane-base-choice-early-trigger-2026-12-02.md)."""
+        item = _real_item(
+            config, base_sha='sha-superseded',
+            remerge_base=RemergeBase('sha-superseded', RemergeReason.LIVE_TIP),
+        )
+        divergence = _detect(item, 'sha-newer-tip', live_tip='sha-newer-tip')
+        assert divergence is not None
+        assert divergence.kind is VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
+        assert divergence.kind.value == 'reanchored_off_tip'
 
     async def test_divergence_is_immutable(self, config: OrchestratorConfig) -> None:
         divergence = _divergence(config)
@@ -257,7 +309,7 @@ class TestAlarmVerifyBaseDivergence:
         alarm_verify_base_divergence(escalations, divergence)
 
         [filed] = escalations.filed
-        assert 'reanchor_onto_dead_tip' in filed.summary
+        assert 'reanchored_off_tip' in filed.summary
 
     async def test_filing_emits_one_self_describing_event(
         self, config: OrchestratorConfig,

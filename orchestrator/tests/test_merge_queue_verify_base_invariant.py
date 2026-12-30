@@ -393,7 +393,9 @@ class TestRemergeCarveOutAfterTheSplit:
             dispatch_worker = _make_worker(git_ops)
             caplog.clear()
             with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
-                record = dispatch_worker._verify_base_divergence_at_dispatch(item, 'M0')
+                record = dispatch_worker._verify_base_divergence_at_dispatch(
+                    item, 'M0', base_landed=False,
+                )
             logged = any(r.levelno >= logging.WARNING for r in caplog.records)
 
             assert logged == (record is not None) == want_fire, (
@@ -671,11 +673,17 @@ class TestAdvisoryContractRegressionPins:
             worker, config, git_repo, verifies, dead_commit='DEADPHANTOM',
         )
 
+        # Off main (task 9482): a base on main is never an alarm, so the
+        # victim's base is an unlanded commit git cannot resolve, which the
+        # detector judges unlanded and so still exercises the alarm path.
         _, item = _make_fake_item(
-            't-victim2', base_sha=live_main, merge_commit='c-victim2',
+            't-victim2', base_sha='UNLANDED', merge_commit='c-victim2',
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)
+        # Speculative, so Mechanism 2 does not discard the off-main item
+        # before the detector sees it.
+        item = dataclasses.replace(item, speculative=True)
         worker._host_allocator = fake_local_allocator()
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
             return_value=InflightVerifyResult(outcome=None, merge_wt=item.merge_wt)
@@ -715,11 +723,15 @@ class TestAdvisoryContractRegressionPins:
             worker, config, git_repo, verifies, dead_commit='DEADPHANTOM',
         )
 
+        # Off main (task 9482), so the mismatch path is the one exercised.
         _, item = _make_fake_item(
-            't-victim3', base_sha=live_main, merge_commit='c-victim3',
+            't-victim3', base_sha='UNLANDED', merge_commit='c-victim3',
             config=config, git_repo=git_repo,
         )
         assert isinstance(item, RealMergeItem)
+        # Speculative, so Mechanism 2 does not discard the off-main item
+        # before the detector sees it.
+        item = dataclasses.replace(item, speculative=True)
         allocator = fake_local_allocator()
         worker._host_allocator = allocator
         worker.verify_dispatch.run_inflight_verify = AsyncMock(
@@ -818,7 +830,7 @@ async def _straggler_dispatch(
 @pytest.mark.asyncio
 class TestReanchorDivergenceAtTheWorker:
     """A recovery re-merge stacked on a live tip is judged like any stacked
-    dispatch; a hit on one is ``reanchor_onto_dead_tip``, and one that fell to
+    dispatch; a hit on one is ``reanchored_off_tip``, and one that fell to
     main stays exempt (plans/merge-lane-policy-prd.md D1, D12; §7 row 3)."""
 
     async def test_a_vacated_tip_owner_sends_the_reanchor_to_main_with_no_divergence(
@@ -866,8 +878,8 @@ class TestReanchorDivergenceAtTheWorker:
         )
         item = dataclasses.replace(item, remerge_base=RemergeBase('C-tip', RemergeReason.LIVE_TIP))
 
-        record = worker._verify_base_divergence_at_dispatch(item, 'M0')
+        record = worker._verify_base_divergence_at_dispatch(item, 'M0', base_landed=False)
 
         assert record is not None
-        assert record.kind is VerifyBaseDivergenceKind.REANCHOR_ONTO_DEAD_TIP
+        assert record.kind is VerifyBaseDivergenceKind.REANCHORED_OFF_TIP
         assert (record.base_sha, record.expected_tip) == ('C-tip', 'M0')

@@ -164,6 +164,7 @@ class _Ports:
         self.build_gate: asyncio.Event | None = None
         self.live_trees: tuple[tested_tree.TestedTree, ...] = ()
         self.live_trees_error: BaseException | None = None
+        self.detector_calls: list[tuple[str, str, bool | None]] = []
         self._streak = 0
         self._cap_outs = 0
 
@@ -256,6 +257,12 @@ class _Ports:
         assert slot.entry is not None
         self.record('decide_successor_base', slot.entry.chain, slot.entry.tree)
 
+    def _verify_base_divergence(
+        self, item: SpeculativeItem, main: str, landed: bool | None,
+    ) -> None:
+        """Record what the §5.3 detector was handed; never a hit."""
+        self.detector_calls.append((item.request.task_id, main, landed))
+
     def _live_trees(self) -> tuple[tested_tree.TestedTree, ...]:
         if self.live_trees_error is not None:
             raise self.live_trees_error
@@ -290,7 +297,7 @@ class _Ports:
             has_inflight_verify=lambda: self.in_verify,
             frontier_depth=lambda: 0,
             frontier_base_commits=lambda: (set(), set()),
-            verify_base_divergence=lambda item, main: None,
+            verify_base_divergence=self._verify_base_divergence,
             live_trees=self._live_trees,
         )
 
@@ -1963,6 +1970,44 @@ class TestTheBaseRelationOnTheVerify:
         item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
 
         assert await self._relation_of(dispatcher, item) is BaseRelation.UNLANDED
+
+
+@pytest.mark.asyncio
+class TestTheDetectorReadsTheDispatchsLandedness:
+    """The §5.3 detector is handed the dispatch's own landedness, read
+    against the main it read (task 9482)."""
+
+    async def test_an_older_main_base_is_handed_as_landed(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await scene.merged_item()
+        advanced = await _advance_main(scene.config.project_root, item.base_sha)
+        scene.ports.in_verify = True
+
+        await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == [('vd-1', advanced, True)]
+
+    async def test_an_unlanded_commit_is_handed_as_not_landed(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        merged = await scene.merged_item()
+        unlanded = await _unlanded_commit(scene.config.project_root, merged.base_sha)
+        item = dataclasses.replace(merged, base_sha=unlanded, speculative=True)
+
+        await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == [('vd-1', merged.base_sha, False)]
+
+    async def test_a_failed_main_read_skips_the_detector(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(await scene.merged_item(), speculative=True)
+
+        with mock.patch.object(
+            scene.git_ops, 'get_main_sha', side_effect=RuntimeError('main unreadable'),
+        ):
+            entry = await _launched(await dispatcher.dispatch(item))
+
+        assert scene.ports.detector_calls == []
+        assert entry.verify_task is not None
 
 
 def _plan_for(item: RealMergeItem) -> ChainPlan:
