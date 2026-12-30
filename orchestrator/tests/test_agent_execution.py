@@ -35,6 +35,15 @@ from orchestrator.agent_execution import (
     AttemptRefused,
     AttemptUnresolved,
     LocalExecutor,
+    RemotePins,
+)
+from orchestrator.agent_protocol import (
+    FrameDecoder,
+    Prepare,
+    RequestRef,
+    TransportPolicy,
+    encode_frame,
+    protocol_identity,
 )
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.roles import IMPLEMENTER, REVIEWER_COMPREHENSIVE, AgentRole
@@ -342,6 +351,21 @@ echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":
 '''
 
 
+def _sent_and_received(spec: AgentAttemptSpec) -> AgentAttemptSpec:
+    """*spec* as a worker would hold it: pinned, written to the wire and read back."""
+    pins = RemotePins(
+        protocol=protocol_identity(), profile='reviewer', generation=1, factory_sha='a' * 40,
+        base_sha='b' * 40, tip_sha='c' * 40, input_digest='d' * 64,
+    )
+    pinned = AgentAttemptSpec(**{**dict(spec), 'pins': pins})
+    policy = TransportPolicy()
+    [received] = FrameDecoder(policy).feed(
+        encode_frame(Prepare(request=RequestRef.of(pinned), sequence=1, spec=pinned), policy))
+    assert isinstance(received.frame, Prepare)
+    assert received.frame.spec == pinned
+    return received.frame.spec
+
+
 def _executable(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -428,6 +452,9 @@ class TestTheWorkflowRunsItsAttemptsLocally:
         assert spec.launch.required_mcp_servers == {'verdict-tools'}
         assert context.cwd == session.lane
         assert str(tmp_path) not in spec.model_dump_json()
+        assert _sent_and_received(spec).launch.arguments() == {
+            'resume_prior_total_cost_usd': None, **spec.launch.arguments(),
+        }
         [run] = session.cli_runs
         assert run['prompt'] == spec.launch.prompt
         assert run['argv'][run['argv'].index('--session-id') + 1] == spec.launch.session_id
