@@ -6,7 +6,7 @@ import asyncio
 import logging
 from typing import Any
 
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily
+from fused_memory.recon_state.flag_identity import FlagTypeFamily
 from fused_memory.reconciliation.internal_writers import is_internal_writer
 
 logger = logging.getLogger(__name__)

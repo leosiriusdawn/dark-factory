@@ -93,7 +93,7 @@ from fused_memory.middleware.recurring_gate_guard import (
     is_gate_submission,
 )
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.flag_identity import parse_flag_subject
+from fused_memory.recon_state.flag_identity import parse_flag_subject
 from fused_memory.reconciliation.preservation_specimen_guard import (
     STRANDED_ACTION_TARGET_FAMILY,
     STRANDED_ACTION_VERB_FAMILY,

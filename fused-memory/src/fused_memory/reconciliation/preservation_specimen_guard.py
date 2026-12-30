@@ -102,15 +102,15 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.reconciliation import StageId
-from fused_memory.recon_state.standing_decision_constants import (
-    MEM0_KIND_INVESTIGATION_OUTCOME,
-)
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     FamilyMatch,
     FlagTypeFamily,
     parse_flag_subject,
 )
-from fused_memory.reconciliation.flag_shape import contains_any_casefolded
+from fused_memory.recon_state.flag_shape import contains_any_casefolded
+from fused_memory.recon_state.standing_decision_constants import (
+    MEM0_KIND_INVESTIGATION_OUTCOME,
+)
 from fused_memory.utils.mem0_content_keys import metadata_row_text
 
 if TYPE_CHECKING:
@@ -448,7 +448,7 @@ def _flag_task_ids(flag: dict[str, Any]) -> tuple[str, ...]:
     """The usable component ids of *flag*'s OWN task_id, in order, deduped; ``()`` when none.
 
     Decomposed by
-    :func:`~fused_memory.reconciliation.flag_identity.parse_flag_subject` and
+    :func:`~fused_memory.recon_state.flag_identity.parse_flag_subject` and
     screened per component by :func:`_is_usable_task_id`.  Why decomposition is
     required at all is the module docstring's COMPOSITE TASK IDS paragraph.
 

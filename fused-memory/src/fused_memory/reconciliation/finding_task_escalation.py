@@ -49,7 +49,7 @@ from typing import Any, Protocol
 
 from shared.timestamps import parse_timestamp_or_warn
 
-from fused_memory.reconciliation.flag_identity import parse_flag_subject
+from fused_memory.recon_state.flag_identity import parse_flag_subject
 
 __all__ = [
     'FINDING_TASK_ESCALATION_CATEGORY',
@@ -227,14 +227,14 @@ def _sole_task_id_part(value: object) -> str | None:
     """Return the single task id inside *value*, or None if it is not exactly one.
 
     *value* is read with
-    ``fused_memory/reconciliation/flag_identity.py::parse_flag_subject``, so
+    ``fused_memory/recon_state/flag_identity.py::parse_flag_subject``, so
     only a ``str`` or an ``int`` names a task: a bool, a float, a list or a
     dict is never stringified into a routable id.
 
     A ``task_id`` field is NOT guaranteed to hold one id. A comma-joined value
     (e.g. ``'5040,5149'``) is a DOCUMENTED supported shape: ``add_finding``
     stores the value canonicalized by
-    ``fused_memory/reconciliation/flag_identity.py::recon_signature_task_id``,
+    ``fused_memory/recon_state/flag_identity.py::recon_signature_task_id``,
     which sorts the components and REJOINS them with ``','`` — and
     ``flagged_items`` copies that straight through. So a finding about two
     tasks arrives here as a single joined string.

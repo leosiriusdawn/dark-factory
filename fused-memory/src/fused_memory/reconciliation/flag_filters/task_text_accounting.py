@@ -9,8 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily, parse_flag_subject
-from fused_memory.reconciliation.flag_shape import collect_str_values
+from fused_memory.recon_state.flag_identity import FlagTypeFamily, parse_flag_subject
+from fused_memory.recon_state.flag_shape import collect_str_values
 from fused_memory.reconciliation.task_corroboration import safe_get_task_or_none
 
 logger = logging.getLogger(__name__)
@@ -164,7 +164,7 @@ def _flag_candidate_task_ids(flag: dict[str, Any]) -> list[str]:
     """Return every task id *flag* points at, in resolution order (task 3476).
 
     Two channels, top-level first, each value decomposed by
-    :func:`~fused_memory.reconciliation.flag_identity.parse_flag_subject`:
+    :func:`~fused_memory.recon_state.flag_identity.parse_flag_subject`:
 
     1. ``flag['task_id']``.
     2. ``flag['cited_tasks'][].task_id``, non-dict entries skipped.

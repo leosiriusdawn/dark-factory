@@ -29,12 +29,12 @@ from fused_memory.models.reconciliation import (
     FINDING_SEVERITY_VALUES,
     StageId,
 )
-from fused_memory.reconciliation import citation_repair
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     parse_flag_subject,
     recon_signature_task_id,
     signature_field,
 )
+from fused_memory.reconciliation import citation_repair
 from fused_memory.server.recon_finding_index import (
     PersistedSlice,
     RunFindingIndex,
@@ -1221,7 +1221,7 @@ class ReconReportState:
         ``(task_id, None)`` row.
 
         A comma-joined ``task_id`` (e.g. ``'5040,5149'``) is canonicalized
-        via :func:`~fused_memory.reconciliation.flag_identity.recon_signature_task_id`
+        via :func:`~fused_memory.recon_state.flag_identity.recon_signature_task_id`
         (task-2432 bullet 4) BEFORE
         the dedup signature is computed and BEFORE it is stored on the
         resulting ``_Finding`` — split/stripped/deduped/sorted and rejoined,
@@ -2142,7 +2142,7 @@ class ReconReportState:
         to reconstruct the derived sig it must clear — so registration,
         cleanup and this guard all agree on which citation owns the key.
         Comparison runs through
-        :func:`~fused_memory.reconciliation.flag_identity.signature_field`, the coercion
+        :func:`~fused_memory.recon_state.flag_identity.signature_field`, the coercion
         the index itself uses, so an int-vs-str ``task_id`` (common in LLM
         output) cannot make a genuine pin look like a different task.
         """
@@ -2490,7 +2490,7 @@ class ReconReportState:
            collide), and only when ``finding.task_id is None`` or this
            citation's task_id (canonicalized) is a MEMBER of
            ``finding.task_id``'s components
-           (:func:`~fused_memory.reconciliation.flag_identity.parse_flag_subject`)
+           (:func:`~fused_memory.recon_state.flag_identity.parse_flag_subject`)
            — a single-value top-level task_id is a singleton part set, so
            this subsumes the equality case. A None, a foreign-single, a
            local-single, and a comma-joined top-level task_id therefore all

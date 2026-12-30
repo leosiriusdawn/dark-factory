@@ -15,7 +15,7 @@ from types import MappingProxyType
 from typing import Any, Generic, Protocol, TypeVar
 
 from fused_memory.models.reconciliation import StageId
-from fused_memory.reconciliation.flag_identity import (
+from fused_memory.recon_state.flag_identity import (
     description_digest,
     normalize_description,
     parse_flag_subject,

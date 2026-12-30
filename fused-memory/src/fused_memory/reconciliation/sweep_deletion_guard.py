@@ -33,11 +33,11 @@ from collections.abc import Iterable
 from typing import Any
 
 from fused_memory.models.reconciliation import EventType, ReconciliationEvent
+from fused_memory.recon_state.flag_identity import FlagTypeFamily, extract_flag_uuids
 from fused_memory.recon_state.recon_self_model import (
     MCP_DELETE_MEMORY_DELETER,
     MEM0_TOMBSTONE_DELETERS,
 )
-from fused_memory.reconciliation.flag_identity import FlagTypeFamily, extract_flag_uuids
 from fused_memory.reconciliation.mem0_tombstone import is_protected_mirror_record
 
 logger = logging.getLogger(__name__)
