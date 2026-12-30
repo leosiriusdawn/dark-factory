@@ -32,7 +32,7 @@ _SUGGESTED_ACTION: Final = (
 class UnheardPhase1:
     """A red Phase 1 whose reviewer reported no findings, and why.
 
-    ``reviewer_session_id`` is empty when no reviewer session ran.
+    ``reviewer_session_id`` is empty when the reviewer returned no result.
     """
 
     review_id: str
@@ -71,7 +71,7 @@ A later red Phase 1 without a verdict refreshes this record in place while it is
 
 def _session_line(unheard: UnheardPhase1) -> str:
     if not unheard.reviewer_session_id:
-        return 'Reviewer session: no reviewer session ran'
+        return 'Reviewer session: none recorded'
     return (
         f'Reviewer session: {unheard.reviewer_session_id}. Tasks it filed or amended before it stopped '
         f'carry metadata.review_id = {unheard.review_id}.'

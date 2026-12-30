@@ -251,6 +251,23 @@ class TestAReviewWithoutAVerdictSaysWhy:
         assert report.reviewer_failure is not None
         assert report.reviewer_failure.kind is ReviewerFailureKind.NO_VERDICT
 
+    @pytest.mark.parametrize('description', ['missing } in x', 'missing { in x', 'an example: {"a": 1}'])
+    @pytest.mark.parametrize('template', [
+        '{verdict}', 'Traced f(){{...}}:\n\n```json\n{verdict}\n```\nThe {{}} case is minor.',
+    ])
+    async def test_braces_in_the_findings_or_around_them_do_not_hide_the_verdict(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, description: str, template: str,
+    ) -> None:
+        verdict = json.dumps({'findings': [{'description': description}, {'description': 'plain'}]}, indent=2)
+        reviewer.return_value = AgentResult(
+            success=True, output=template.format(verdict=verdict), subtype='success',
+        )
+
+        report = await checkpoint.run_focused()
+
+        assert report.reviewer_failure is None
+        assert report.findings_count == 2
+
     async def test_a_reviewer_that_reported_leaves_no_failure(
         self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
     ) -> None:
@@ -317,6 +334,16 @@ def _hit_the_turn_cap(reviewer: AsyncMock) -> None:
     reviewer.return_value = _turn_capped()
 
 
+def _fail_before_the_reviewer_starts(checkpoint: ReviewCheckpoint, reviewer: AsyncMock) -> None:
+    mcp = MagicMock()
+    mcp.mcp_config_json.side_effect = RuntimeError('boom')
+    checkpoint.mcp = mcp
+
+
+def _fail_in_the_reviewer(checkpoint: ReviewCheckpoint, reviewer: AsyncMock) -> None:
+    reviewer.side_effect = RuntimeError('boom')
+
+
 @pytest.mark.asyncio
 class TestARedPhase1WithoutAVerdictIsEscalated:
     @pytest.fixture
@@ -342,6 +369,33 @@ class TestARedPhase1WithoutAVerdictIsEscalated:
         assert filed.task_id == 'review-phase1'
         assert report.review_id in filed.detail
         assert RED_TEST in filed.detail
+
+    @pytest.mark.parametrize('break_review', [_fail_before_the_reviewer_starts, _fail_in_the_reviewer])
+    async def test_a_review_that_raises_after_a_red_phase1_files_it_and_still_raises(
+        self, red_checkpoint: ReviewCheckpoint, reviewer: AsyncMock,
+        break_review: Callable[[ReviewCheckpoint, AsyncMock], None],
+    ) -> None:
+        break_review(red_checkpoint, reviewer)
+
+        with pytest.raises(RuntimeError, match='boom'):
+            await red_checkpoint.run_focused()
+
+        [filed] = self._filed(red_checkpoint)
+        assert filed.task_id == 'review-phase1'
+        assert 'RuntimeError: boom' in filed.detail
+        assert RED_TEST in filed.detail
+        assert _run_rows(red_checkpoint) == []
+
+    async def test_a_review_that_raises_after_a_green_phase1_files_nothing(
+        self, checkpoint: ReviewCheckpoint, reviewer: AsyncMock, tmp_path: Path,
+    ) -> None:
+        checkpoint.escalation_queue = EscalationQueue(tmp_path / 'esc')
+        _fail_in_the_reviewer(checkpoint, reviewer)
+
+        with pytest.raises(RuntimeError, match='boom'):
+            await checkpoint.run_focused()
+
+        assert self._filed(checkpoint) == []
 
     async def test_a_red_phase1_the_reviewer_reported_on_files_nothing(
         self, red_checkpoint: ReviewCheckpoint, reviewer: AsyncMock,

@@ -492,19 +492,20 @@ plan, summary or junit, and the retention above covers them.
 **A `review-phase1` escalation means a red Phase 1 that no reviewer verdict
 reported**
 (`orchestrator/src/orchestrator/review_phase1_escalation.py::file_unheard_phase1`):
-the deep reviewer hit a cap, left no findings list, or never started because every
-account was capped. There is one open level-1 record per project. A later such
-Phase 1 refreshes it in place, so it always describes the newest one. Its detail
-names the commit, the log directory above, the failing output and why there was no
-verdict. Triage the failure as a possible red on main: file or confirm a fix task,
+the deep reviewer hit a cap or left no findings list, the review was skipped because
+every account was capped, or it ended in an error. There is one open level-1 record
+per project. A later such Phase 1 refreshes it in place, so it always describes the
+newest one. Its detail names the commit, the log directory above, the failing output
+and why there was no verdict. Triage the failure as a possible red on main: file or confirm a fix task,
 or resolve the record naming the flake or environment cause.
 
 When the reviewer ran, its saved report (`review.reports_dir`, file
 `review-<review_id>.json`) keeps the same evidence after a refresh, in
 `reviewer_failure`, `reviewer_session_id`, `phase1_log_dir` and
-`phase1_failure_report`; a review skipped for capped accounts saves none. Tasks the
-reviewer filed or amended before it stopped are not listed in that report. Find them
-by the review's id: `find_tasks_by_metadata(key="review_id", value="<review_id>")`.
+`phase1_failure_report`; a review skipped for capped accounts or ended by an
+error saves none. Tasks the reviewer filed or amended before it stopped are not
+listed in that report. Find them by the review's id:
+`find_tasks_by_metadata(project_root="<project_root>", key="review_id", value="<review_id>")`.
 
 ### The per-test outcome store (`data/orchestrator/verify_outcomes.db`)
 

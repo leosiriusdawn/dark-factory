@@ -551,8 +551,8 @@ For a normal task, `TaskWorkflow._drive()`
    at its command timeout, one that a retry replaced included, reaches the
    reviewer and the saved report with its last output and the path of its log.
    A red Phase 1 that no reviewer verdict carries, that of a review skipped for
-   capped accounts included, is filed as one level-1 escalation under
-   `review-phase1`
+   capped accounts or ended by an error included, is filed as one level-1
+   escalation under `review-phase1`
    (`orchestrator/src/orchestrator/review_phase1_escalation.py::file_unheard_phase1`).
    If the worktree cannot be made, the review does not run, and the next landing
    checks again.

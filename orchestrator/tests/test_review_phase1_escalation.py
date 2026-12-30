@@ -56,11 +56,11 @@ async def test_the_detail_says_what_failed_and_where_to_look(queue: EscalationQu
     assert [needle for needle in needles if needle not in filed.detail] == []
 
 
-async def test_a_review_whose_reviewer_never_started_says_so(queue: EscalationQueue) -> None:
+async def test_a_review_whose_reviewer_returned_no_result_says_so(queue: EscalationQueue) -> None:
     await file_unheard_phase1(queue, replace(_UNHEARD, reviewer_session_id=''))
 
     [filed] = _open(queue)
-    assert 'no reviewer session ran' in filed.detail
+    assert 'Reviewer session: none recorded' in filed.detail
     assert 'metadata.review_id' not in filed.detail
 
 

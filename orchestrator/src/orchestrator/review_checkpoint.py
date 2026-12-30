@@ -195,27 +195,28 @@ def _ran_anyway(review_id: str, step: str) -> Iterator[None]:
 
 def _reported_findings(result: AgentResult) -> list[dict] | None:
     """The findings the reviewer reported, or None when its output holds no findings list."""
-    reported = result.structured_output or _last_json_object(result.output)
+    reported = result.structured_output or _last_verdict_object(result.output)
     findings = reported.get('findings') if isinstance(reported, dict) else None
     if isinstance(findings, list) and all(isinstance(finding, dict) for finding in findings):
         return findings
     return None
 
 
-def _last_json_object(text: str) -> dict | None:
-    last_brace = text.rfind('}')
-    depth = 0
-    for i in range(last_brace, -1, -1):
-        if text[i] == '}':
-            depth += 1
-        elif text[i] == '{':
-            depth -= 1
-            if depth == 0:
-                try:
-                    return json.loads(text[i:last_brace + 1])
-                except json.JSONDecodeError:
-                    return None
-    return None
+def _last_verdict_object(text: str) -> dict | None:
+    """The last JSON object in *text* with a ``findings`` key of its own; objects nested in another are not candidates."""
+    decoder = json.JSONDecoder()
+    verdict = None
+    start = text.find('{')
+    while start != -1:
+        try:
+            candidate, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            end = start + 1
+        else:
+            if 'findings' in candidate:
+                verdict = candidate
+        start = text.find('{', end)
+    return verdict
 
 
 def _triaged_task_ids(findings: Sequence[dict], triage: Triage) -> list[str]:
@@ -312,14 +313,12 @@ class ReviewCheckpoint:
             report = await self._run_review(mode, merges)
             if report.ran:
                 self._record_run(mode, backlog, report)
-            await self._escalate_unheard_phase1(report)
+            if report.unheard_phase1 is not None:
+                await self._escalate_unheard_phase1(report.unheard_phase1)
         return report
 
-    async def _escalate_unheard_phase1(self, report: ReviewReport) -> None:
+    async def _escalate_unheard_phase1(self, unheard: UnheardPhase1) -> None:
         """Escalate a red Phase 1 no verdict carries; a failure to file it is logged, never raised."""
-        unheard = report.unheard_phase1
-        if unheard is None:
-            return
         try:
             if self.escalation_queue is None:
                 raise RuntimeError('no escalation queue is wired')
@@ -328,12 +327,12 @@ class ReviewCheckpoint:
             logger.error(
                 'Review [%s]: Phase 1 is red at %s, no verdict reports it and it could not be escalated; '
                 'its logs: %s',
-                report.review_id, unheard.phase1.commit, unheard.phase1.log_dir, exc_info=True,
+                unheard.review_id, unheard.phase1.commit, unheard.phase1.log_dir, exc_info=True,
             )
             return
         logger.warning(
             'Review [%s]: Phase 1 is red at %s and no verdict reports it: escalation %r',
-            report.review_id, unheard.phase1.commit, outcome,
+            unheard.review_id, unheard.phase1.commit, outcome,
         )
 
     def _record_run(self, mode: ReviewMode, backlog: ReviewBacklog, report: ReviewReport) -> None:
@@ -404,7 +403,27 @@ class ReviewCheckpoint:
             'Review [%s]: Phase 1 complete at %s — %s',
             review_id, phase1.commit, phase1.verify.summary,
         )
+        try:
+            return await self._review_after_phase1(
+                review_id=review_id, mode=mode, scope=scope, phase1=phase1, start=start,
+            )
+        except Exception as e:
+            if not phase1.verify.passed:
+                await self._escalate_unheard_phase1(UnheardPhase1(
+                    review_id=review_id,
+                    phase1=phase1,
+                    reviewer_failure=classify_reviewer_exception(e),
+                    reviewer_session_id='',
+                ))
+            raise
 
+    async def _review_after_phase1(
+        self, *, review_id: str, mode: str, scope: MergeWindow | None, phase1: Phase1Result, start: float,
+    ) -> ReviewReport:
+        """Run the deep reviewer on *phase1*'s result and report what it found.
+
+        ``start`` is the clock reading at the start of the whole review, which the report's duration counts from.
+        """
         briefing_content = self._load_briefing()
         briefing_missing = briefing_content is None
 
