@@ -3,7 +3,8 @@
 # the work its .task/plan.json says it committed? Designed to be sourced, not
 # executed.
 #
-#   plan_sync_read <lane-dir>   publishes the six globals below
+#   plan_sync_read <lane-dir>                        publishes the six globals below
+#   plan_task_binding <plan-task-id> <backing-id>    prints MATCH, MISMATCH or -
 #
 # The ANCHOR is the last done plan entry that carries a commit. Steps commit
 # atop each other, so an anchor still on the branch means every earlier one is.
@@ -77,6 +78,21 @@ _plan_sync_load() {
     done <<< "${framed%$'\001'*}"
 }
 
+# _plan_sync_patch_verdict <lane-dir> <anchor>
+# For an anchor HEAD does not descend from: prints REWRITTEN when an equivalent
+# patch is in HEAD's history, STRANDED when none is, nothing when git cannot say.
+_plan_sync_patch_verdict() {
+    local cherry
+    cherry="$(git -C "$1" cherry HEAD "$2" "$2^" 2>/dev/null)" || return 0
+    # The one line must name the anchor itself. A root commit prints nothing, and
+    # a merge prints its side commits instead, marked + although nothing is lost.
+    case "$cherry" in
+        *$'\n'*)  ;;
+        "- $2"*)  printf 'REWRITTEN' ;;
+        "+ $2"*)  printf 'STRANDED' ;;
+    esac
+}
+
 # plan_sync_read <lane-dir>
 # Call it as a plain statement: in $(...) its globals would be lost. They all
 # describe one read of the plan, which its writers rewrite mid-run.
@@ -95,6 +111,38 @@ plan_sync_read() {
     _plan_sync_load "$record"
     if [ -n "$PLAN_SYNC_CAUSE" ]; then
         PLAN_SYNC_STATE='UNKNOWN'
+        return 0
+    fi
+
+    local anchor="$PLAN_ANCHOR_COMMIT"
+    [ -n "$anchor" ] || return 0
+
+    # Existence first: merge-base also fails on an object this repo does not
+    # hold, and an absent object must never read as a clobbered ref.
+    if ! git -C "$1" cat-file -e "$anchor^{commit}" 2>/dev/null; then
+        PLAN_SYNC_STATE='UNKNOWN'
+        PLAN_SYNC_CAUSE="anchor-object-absent:$anchor"
+    elif git -C "$1" merge-base --is-ancestor "$anchor" HEAD 2>/dev/null; then
+        PLAN_SYNC_STATE='OK'
+    else
+        PLAN_SYNC_STATE="$(_plan_sync_patch_verdict "$1" "$anchor")"
+        if [ -z "$PLAN_SYNC_STATE" ]; then
+            PLAN_SYNC_STATE='UNKNOWN'
+            PLAN_SYNC_CAUSE="equivalence-undecidable:$anchor"
+        fi
     fi
     return 0
+}
+
+# plan_task_binding <plan-task-id> <backing-id>
+# Is the lane checked out on the branch of the task its plan belongs to? `-` when
+# either id is empty. Compared as strings: 05876 against 5876 is worth reporting.
+plan_task_binding() {
+    if [ -z "$1" ] || [ -z "$2" ]; then
+        printf '%s' '-'
+    elif [ "$1" = "$2" ]; then
+        printf 'MATCH'
+    else
+        printf 'MISMATCH'
+    fi
 }
